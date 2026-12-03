@@ -115,7 +115,7 @@ impl Locale {
     /// Localized label for the tray menu / error toasts.
     pub fn tr(&self, label: Label) -> &'static str {
         match (self, label) {
-            (Locale::En, Label::AppTitle) => "Rust YouTube Music",
+            (Locale::En, Label::AppTitle) => "UltraFastYT",
             (Locale::En, Label::Play) => "Play",
             (Locale::En, Label::Pause) => "Pause",
             (Locale::En, Label::Next) => "Next track",
@@ -135,7 +135,7 @@ impl Locale {
             (Locale::En, Label::ErrorConfigLoad) => "Could not load settings; using defaults.",
             (Locale::En, Label::ErrorCacheFull) => "Cache limit reached - trimming oldest entries.",
 
-            (Locale::Ja, Label::AppTitle) => "Rust YouTube Music",
+            (Locale::Ja, Label::AppTitle) => "UltraFastYT",
             (Locale::Ja, Label::Play) => "再生",
             (Locale::Ja, Label::Pause) => "一時停止",
             (Locale::Ja, Label::Next) => "次の曲",
@@ -238,6 +238,8 @@ mod tests {
                 assert!(!text.is_empty(), "{:?}/{:?} must not be empty", locale, label);
             }
         }
+        assert_eq!(Locale::En.tr(Label::AppTitle), "UltraFastYT");
+        assert_eq!(Locale::Ja.tr(Label::AppTitle), "UltraFastYT");
         assert_eq!(Locale::En.tr(Label::Play), "Play");
         assert_eq!(Locale::Ja.tr(Label::Play), "再生");
         assert_eq!(Locale::Ja.tr(Label::Quit), "終了");

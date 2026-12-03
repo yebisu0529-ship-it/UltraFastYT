@@ -48,11 +48,27 @@
       this.setEnabled(!this.enabled);
     }
 
+    readSnapshotAxis(snapshot) {
+      try {
+        if (RYTM.api && typeof RYTM.api.normalizeAxis === "function") {
+          return RYTM.api.normalizeAxis(snapshot.axis);
+        }
+      } catch (_) {}
+      return snapshot.axis === "youtube" ? "youtube" : "music";
+    }
+
     sync(snapshot) {
       if (!snapshot) return;
-      const track = snapshot.current_track;
+      const track = snapshot.current_track || null;
+      const video = snapshot.current_video || null;
+      const axis = this.readSnapshotAxis(snapshot);
+      // Dual-axis: on the YouTube axis (or whenever no music track is active)
+      // mirror the playing video's title/channel/thumbnail/live time instead of
+      // stale music metadata.
+      const useVideo = Boolean(video && (axis === "youtube" || !track));
+      const media = useVideo ? video : track;
       const playing = snapshot.status && (snapshot.status.state === "playing" || snapshot.status === "playing");
-      this.durationMs = snapshot.duration_ms || (track ? track.duration_ms : 0) || 0;
+      this.durationMs = snapshot.duration_ms || (media ? (media.duration_ms || media.durationMs || 0) : 0) || 0;
       this.progress = this.durationMs > 0 ? Math.min(1, (snapshot.position_ms || 0) / this.durationMs) : 0;
 
       const art = document.getElementById("miniArt");
@@ -62,9 +78,9 @@
       const playIcon = document.getElementById("miniPlayIcon");
       const likeBtn = document.getElementById("miniLikeBtn");
 
-      if (art && track && track.thumbnail_url) art.src = track.thumbnail_url;
-      if (title) title.textContent = track ? track.title : "RYTM";
-      if (artist) artist.textContent = track ? track.artist : "Ready";
+      if (art && media && media.thumbnail_url) art.src = media.thumbnail_url;
+      if (title) title.textContent = media ? (media.title || "UltraFastYT") : "UltraFastYT";
+      if (artist) artist.textContent = media ? (media.artist || media.channel || "Select a track") : "Select a track";
       if (time) time.textContent = formatTime(snapshot.position_ms || 0);
       if (playIcon) {
         playIcon.innerHTML = playing
@@ -72,8 +88,9 @@
           : '<polygon points="7 4 20 12 7 20 7 4"/>';
       }
       if (likeBtn) {
-        likeBtn.classList.toggle("active", Boolean(track && track.is_liked));
-        likeBtn.style.color = (track && track.is_liked) ? "var(--danger)" : "";
+        const liked = Boolean(media && media.is_liked);
+        likeBtn.classList.toggle("active", liked);
+        likeBtn.style.color = liked ? "var(--danger)" : "";
       }
       this.drawWave();
     }
@@ -86,6 +103,28 @@
       this.drawWave();
     }
 
+    // Canvas fillStyle cannot parse raw custom-property values like
+    // color-mix(...); RYTM.themes.getComputedColors() resolves them through a
+    // hidden probe, so all 12 themes render accurately. Falls back to a
+    // computed-style read when the themes module is unavailable.
+    readThemeColors() {
+      const themesApi = RYTM.themes;
+      if (themesApi && typeof themesApi.getComputedColors === "function") {
+        try {
+          const c = themesApi.getComputedColors();
+          return {
+            played: c.accentLuminous || c.accent || null,
+            idle: c.borderStrong || c.border || null
+          };
+        } catch (_) {}
+      }
+      const rootStyle = getComputedStyle(document.documentElement);
+      return {
+        played: rootStyle.getPropertyValue("--accent-luminous").trim() || null,
+        idle: rootStyle.getPropertyValue("--border-strong").trim() || null
+      };
+    }
+
     drawWave() {
       if (!this.canvas || !this.enabled) return;
       const ctx = this.canvas.getContext("2d");
@@ -94,9 +133,9 @@
       const h = this.canvas.height;
       ctx.clearRect(0, 0, w, h);
 
-      const rootStyle = getComputedStyle(document.documentElement);
-      const playedColor = rootStyle.getPropertyValue("--accent-luminous").trim() || "#e8b66c";
-      const idleColor = rootStyle.getPropertyValue("--border-strong").trim() || "rgba(255,255,255,0.22)";
+      const colors = this.readThemeColors();
+      const playedColor = colors.played || "#e8b66c";
+      const idleColor = colors.idle || "rgba(255,255,255,0.22)";
 
       const n = this.bars.length;
       const step = w / n;

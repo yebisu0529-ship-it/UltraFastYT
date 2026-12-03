@@ -1,42 +1,32 @@
-# RustYouTubeMusic
+# UltraFastYT (`YT & YTM UltraFast`)
 
-Lightweight native Windows desktop client for YouTube Music, written in Rust. Audiophile-grade playback, a bilingual KODAMA UI, and an optional YouTube video cinema axis.
+Lightweight native Windows desktop client for YouTube Music & YouTube Cinema, written in Rust (`UltraFastYT.exe`, `rytm.exe`, `ryt.exe`). Audiophile-grade playback, Zero-Gap Synced HD/4K Cinema, 12 Themes Studio, and a bilingual EN/JA WebView2 shell.
 
 日本語 README: [README.ja.md](README.ja.md)
 
-## What is `rytm`?
+## What is UltraFastYT?
 
-`rytm` is a native Windows YouTube Music client. The audio pipeline is native Rust, and the UI runs in a WebView2 shell.
+UltraFastYT (`rytm`) is a native Windows YouTube Music & YouTube Cinema client. The audio pipeline runs in native Rust, and the UI runs in an ultra-light WebView2 shell.
 
-- **Audio engine**: `symphonia` decoding with `cpal` output, a 10-band parametric EQ, and a 64-band FFT visualizer.
+- **Audiophile native audio engine**: `symphonia` + `rusty-opus` SIMD 48 kHz Opus decoding (`1:1` bit-exact pass-through at 48 kHz or `Rubato` FFT64 resampling), 10-band `f64` parametric EQ with 5 Hz DC blocker, BS2B Crossfeed, ITU-R BS.1770-4 Annex 2 48-tap (12x4 polyphase) FIR 4x True-Peak Limiter (`-1.0 dBTP`), Momentary/Short-Term LUFS + True-Peak metering, 60 dB perceptual logarithmic volume curve, live Signal Path inspector, Sleep Timer with smooth fade-out, local audio file drop playback, and gapless / equal-power crossfade playback.
+- **WASAPI Exclusive + live Device Switcher**: opt-in event-driven Windows WASAPI Exclusive Mode (`IAudioClient`) with automatic fallback to WASAPI Shared Mode, plus live audio output device switching without restarting the app.
+- **Discovery Lab & Popular Mixes**: dedicated Discovery Lab (`Unheard Radar`, `New Artists Only`, `Taste Bridge`, 8 mood pills, 1-click "Dive Into Unknown", and Popular Mixes with unheard percentage badges).
+- **Zero-Gap Synced HD/4K Cinema**: separate YouTube video cinema axis (`ryt.exe` / `--youtube`) with adaptive HD/4K streams up to 2160p (H.264 / VP9 / AV1), closed captions (`WEBVTT`), Home Feed, Auto-Resume Progress bars, YouTube Comments drawer, Channel Videos pages, Corner Mini-Cinema PiP while browsing Music, and `SyncedNative` audio mode so pressing `M` hands off Music <-> YouTube on the same media ID with zero audio interruption.
+- **Shorts Default-Off**: YouTube Shorts are filtered out by default (`hide_shorts = true`) across search, Home Feed, related videos, channel pages, and subscriptions, toggleable anytime.
+- **12 WCAG-verified Themes + UI Density**: `studio-noir` (default), `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, and `catppuccin-mocha`, paired with `compact | standard | comfortable` UI density (`ui_density`), automatic migration from legacy theme IDs, and opt-in `album_art_adaptive_tint` (off by default).
 - **Official YouTube Music login**: isolated WebView2 sign-in window (`accounts.google.com` to `music.youtube.com`), Windows DPAPI encrypted session (`session.dpapi`), `SAPISIDHASH` authentication, Cloud Library (`Liked`, `Playlists`, `History`), and 2-way like sync. External browser cookies are never accessed.
-- **Synced lyrics**: line by line LRCLIB lyrics on the Lyrics Stage.
-- **SponsorBlock**: `music_offtopic` segments are skipped automatically.
-- **Offline cache**: LRU cache for streams and artwork.
-- **Windows integration**: SMTC media controls, system tray, global hotkeys, and WebView2 tray hibernation.
-- **KODAMA UI**: EN/JA bilingual interface, 4 themes, and a 360x112 Mini-Player.
-- **Discord RPC**: the current track shows up as Rich Presence.
-
-Measured on Windows 11 x86_64 MSVC:
-
-| Metric | Value |
-| --- | --- |
-| `rytm.exe` size | 15.61 MiB (16,364,544 bytes) |
-| `ryt.exe` size | 15.61 MiB (16,364,544 bytes) |
-| Headless `--web` RAM | 19.37 MiB at boot, 25.40 MiB after live E2E |
-| Desktop Rust process RAM | 49.95 MiB (`rytm.exe`, plus 135.39 MiB WebView2) |
-| Cold startup | 347 ms desktop, 257 ms `--web` |
-| Test count | 262 passed, 0 failed across 8 crates |
+- **Synced lyrics & SponsorBlock**: line-by-line LRCLIB lyrics on the Lyrics Stage and automatic SponsorBlock segment skipping.
+- **Offline cache & Windows integration**: SQLite WAL + LRU cache for streams and artwork, SMTC media controls, system tray, global hotkeys, WebView2 tray hibernation, Discord RPC, and a 360x112 Mini-Player.
 
 ## The YouTube cinema axis (`ryt`)
 
-`ryt` is a separate, optional YouTube video cinema axis.
+`ryt` / `UltraFastYT --youtube` launches the dedicated YouTube video cinema axis:
 
 - Enabled by default via the `rustyoutube` cargo feature (`--features rustyoutube`).
 - Toggleable at runtime with `youtube_axis_enabled`.
-- Launch it directly with `ryt.exe`, or from Music with `rytm --youtube`.
-- Ambient Cinema Glow, chapter timeline, SponsorBlock segment skip, Shorts filter, and Subscriptions RSS.
-- One press of `M` hands the timestamp over between Music and Video.
+- Launch it directly with `ryt.exe`, or from Music with `UltraFastYT --youtube` / `rytm --youtube`.
+- Synced native 48 kHz Opus audio alongside up to 4K video (`SyncedNative`), automatic `MuxedBrowser` fallback, codec/quality selector, caption tracks, chapter timeline, SponsorBlock segment skip, Shorts Default-Off filter, and Subscriptions RSS.
+- One press of `M` hands off between Music and YouTube while keeping your timestamp, queue, and A-B loop intact.
 
 ## Build
 
@@ -48,7 +38,7 @@ Music only build:
 cargo build --release --no-default-features -p rytm-app --bin rytm
 ```
 
-Full dual axis build. Produces `rytm.exe` and `ryt.exe`:
+Full dual axis build (produces `rytm.exe`, `ryt.exe`, and `UltraFastYT.exe` when staged):
 
 ```powershell
 cargo build --release --workspace
@@ -73,36 +63,42 @@ Or download `install.ps1` and run it with options:
 .\install.ps1 -Uninstall             # remove an existing install
 ```
 
-Binaries land in `%LOCALAPPDATA%\RustYouTubeMusic\bin`. `install.ps1` verifies the download against `SHA256SUMS.txt` from the release. `uninstall.ps1` removes the binaries, the PATH entry, and the startup registry key.
+Binaries land in `%LOCALAPPDATA%\RustYouTubeMusic\bin` (user data remains in `%APPDATA%\RustYouTubeMusic` for 100% upgrade compatibility). `install.ps1` verifies the download against `SHA256SUMS.txt` from the release. `uninstall.ps1` removes the binaries, the PATH entry, and the startup registry key.
 
 ## CLI
 
+(`UltraFastYT`, `rytm`, and `ryt` share the same CLI flags; `ryt` defaults to the YouTube axis.)
+
 | Command | Action |
 | --- | --- |
-| `rytm` | Open the Music app |
+| `UltraFastYT` / `rytm` | Open the Music app |
 | `rytm --youtube` | Open the YouTube cinema axis |
+| `rytm --axis <music\|youtube>` | Explicit startup axis (`music` or `youtube`) |
 | `rytm --mini` | Open the 360x112 Mini-Player |
-| `rytm --web [--port <PORT>]` | Serve the web UI. `--port <PORT>` is optional |
-| `rytm --portable` | Run in portable mode |
+| `rytm --web [--port <PORT>]` | Serve the headless web UI (`--port <PORT>` defaults to `0`) |
+| `rytm --portable` | Store config/DB/cache in `rytm-portable` next to the binary |
 | `rytm --no-tray` | Disable the system tray icon |
-| `rytm play <QUERY_OR_URL>` | Play a search query or URL |
+| `rytm --print-url` | Print the authenticated localhost URL (`http://127.0.0.1:<port>/?token=<token>`) |
+| `rytm play [QUERY_OR_URL]` | Resume playback, or play a search query or URL |
 | `rytm pause` | Pause playback |
 | `rytm next` | Next track |
 | `rytm prev` | Previous track |
 | `rytm status` | Print playback status |
-| `rytm yt <QUERY_OR_URL>` | Hand a query or URL to the YouTube axis |
+| `rytm search <QUERY>` | Search YouTube Music through the running instance |
+| `rytm yt [QUERY_OR_URL]` | Switch to the YouTube axis (optionally searching a query) |
 | `ryt [QUERY_OR_URL]` | Launch the YouTube cinema directly |
 
 ## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
-| `Space` | Play / Pause |
+| `Space` | Play / Pause (Cinema-scoped when on YouTube axis) |
 | `Ctrl+K` or `/` | Command Palette |
-| `M` | Music / YouTube handoff |
+| `M` | Seamless Music / YouTube handoff |
 | `L` | Lyrics Stage |
 | `E` | EQ Studio |
-| `J` / `K` | Seek -10s / +10s |
+| `J` / `L` (or `Left` / `Right`) | Seek -10s / +10s (Cinema) |
+| `F` / `C` | Fullscreen / Captions CC (Cinema) |
 | `[` / `]` | Speed -0.25x / +0.25x |
 | `Alt+M` | Mini-Player |
 | `Ctrl+Alt+Space` | Global play / pause |
@@ -115,17 +111,18 @@ Binaries land in `%LOCALAPPDATA%\RustYouTubeMusic\bin`. `install.ps1` verifies t
 
 ```mermaid
 flowchart LR
-    UI["KODAMA UI<br>WebView2"] <--> SRV["rytm-server<br>Axum + WS"]
-    SRV <--> AUD["rytm-audio<br>Symphonia + cpal + FFT"]
+    UI["UltraFastYT UI<br>WebView2"] <--> SRV["rytm-server<br>Axum + WS"]
+    SRV <--> AUD["rytm-audio<br>Symphonia + rusty-opus + Rubato + WASAPI"]
     SRV <--> ITB["rytm-innertube<br>InnerTube / yt-dlp / Invidious"]
     SRV <--> DB["rytm-db<br>SQLite WAL + LRU Cache"]
     SRV <--> SVC["rytm-services<br>LRCLIB / SponsorBlock / Discord RPC"]
     SRV <--> WIN["rytm-win<br>SMTC / Tray / DWM / Hotkeys"]
 ```
 
-- `rytm-server`: the Axum HTTP and WebSocket server the KODAMA UI talks to.
-- `rytm-audio`: Symphonia decoding, cpal output, EQ, FFT.
-- `rytm-innertube`: InnerTube, yt-dlp, and Invidious as YouTube data sources.
+- `rytm-core`: pure domain types (`PlaybackSnapshot`, `SignalPath`, `LoudnessMeterSnapshot`, `VideoStreamCatalog`, `AppConfig`), state reducer, Oklab palette extraction, config, and i18n.
+- `rytm-server`: Axum HTTP + WebSocket server, authenticated media proxy with Range/403 self-healing, and device/stream/caption routes.
+- `rytm-audio`: Symphonia + `rusty-opus` decoding, Rubato FFT64 resampler, 10-band `f64` EQ, BS2B crossfeed, 4x true-peak limiter, ITU-R BS.1770-4 loudness meter, gapless/crossfade engine, and cpal / WASAPI Exclusive output.
+- `rytm-innertube`: resilient multi-client InnerTube resolver (streams, catalogs, VTT captions, Home Feed), yt-dlp, and Invidious.
 - `rytm-db`: SQLite in WAL mode plus the LRU offline cache.
 - `rytm-services`: LRCLIB lyrics, SponsorBlock segments, Discord RPC.
 - `rytm-win`: SMTC, tray, DWM, and global hotkeys.

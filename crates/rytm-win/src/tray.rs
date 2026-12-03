@@ -1,9 +1,9 @@
-//! System tray icon + context menu for KODAMA.
+//! System tray icon + context menu for UltraFastYT.
 //!
 //! # Threading
 //!
 //! On Windows, `tray-icon` needs a Win32 message loop pumped on the thread
-//! that created the [`TrayController`] — for KODAMA that is the main thread
+//! that created the [`TrayController`] — for UltraFastYT that is the main thread
 //! running the `tao` event loop. Create the controller there, keep it there,
 //! and call [`TrayController::poll`] from the loop's tick; it drains both
 //! `MenuEvent` and `TrayIconEvent` channels non-blockingly.
@@ -118,25 +118,25 @@ struct TrayLabels {
 }
 
 const EN_LABELS: TrayLabels = TrayLabels {
-    show_hide: "Show / Hide Window",
+    show_hide: "Show / Hide UltraFastYT",
     play_pause: "Play / Pause",
     next: "Next Track",
     prev: "Previous Track",
     switch_axis: "Switch Music ↔ YouTube",
     toggle_mini: "Toggle Mini Player",
     hibernate_ui: "Hibernate UI",
-    quit: "Quit",
+    quit: "Quit UltraFastYT",
 };
 
 const JA_LABELS: TrayLabels = TrayLabels {
-    show_hide: "ウィンドウ 表示 / 非表示",
+    show_hide: "UltraFastYT 表示 / 非表示",
     play_pause: "再生 / 一時停止",
     next: "次の曲",
     prev: "前の曲",
     switch_axis: "Music ↔ YouTube 切替",
     toggle_mini: "ミニプレーヤー切替",
     hibernate_ui: "UI を休止",
-    quit: "終了",
+    quit: "UltraFastYT 終了",
 };
 
 fn label_of(labels: &TrayLabels, action: TrayAction) -> &'static str {
@@ -184,7 +184,7 @@ impl TrayController {
         let mut items = Vec::new();
         append_menu(&menu, &mut items, locale)?;
 
-        let default_tooltip = "KODAMA — RustYouTubeMusic";
+        let default_tooltip = "UltraFastYT — YT & YTM UltraFast";
         let tray = TrayIconBuilder::new()
             .with_id(TRAY_ICON_ID)
             .with_menu(Box::new(menu))

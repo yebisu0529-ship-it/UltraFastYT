@@ -126,7 +126,7 @@ pub fn resolve_config_dir(portable: bool) -> Result<PathBuf, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::EqSettings;
+    use crate::types::{normalize_theme_id, EqSettings, CANONICAL_THEMES};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -149,7 +149,7 @@ mod tests {
     fn sample_config() -> AppConfig {
         let mut config = AppConfig::default();
         config.locale = "ja".to_string();
-        config.theme = "aurora-vinyl".to_string();
+        config.theme = "studio-noir".to_string();
         config.cache_max_mb = 4096;
         config.invidious_url = Some("https://inv.example".to_string());
         config.yt_dlp_path = None;
@@ -204,6 +204,48 @@ bass_boost = 0.0
         assert!(eq.true_peak_limiter);
         assert!(eq.auto_headroom);
         assert_eq!(eq.crossfeed, "off");
+    }
+
+    #[test]
+    fn app_config_deserialize_without_new_fields() {
+        let legacy_toml = r#"
+locale = "ja"
+theme = "obsidian-vinyl"
+youtube_axis_enabled = true
+audio_engine = "native"
+audio_quality = "high"
+sponsorblock_music_skip = true
+sponsorblock_video_categories = ["sponsor", "intro"]
+discord_rpc_enabled = true
+tray_hibernate_webview = true
+cache_max_mb = 2048
+
+[eq]
+enabled = true
+preset = "Flat"
+bands_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+loudness_norm = true
+crossfade_secs = 0.0
+bass_boost = 0.0
+"#;
+        let cfg: AppConfig = toml::from_str(legacy_toml).expect("legacy app config toml");
+        assert_eq!(cfg.theme, "obsidian-vinyl");
+        assert_eq!(normalize_theme_id(&cfg.theme), "studio-noir");
+        assert_eq!(normalize_theme_id("kyoto-paper"), "kyoto-washi");
+        assert_eq!(normalize_theme_id("oled-pure"), "oled-ink");
+        assert_eq!(normalize_theme_id("phosphor-studio"), "amber-tape");
+        assert_eq!(normalize_theme_id("unknown-theme"), "studio-noir");
+        assert_eq!(CANONICAL_THEMES.len(), 12);
+        for &theme in CANONICAL_THEMES {
+            assert_eq!(normalize_theme_id(theme), theme);
+        }
+        assert!(cfg.hide_shorts);
+        assert!(!cfg.album_art_adaptive_tint);
+        assert_eq!(cfg.audio_output_device, None);
+        assert!(!cfg.wasapi_exclusive);
+        assert_eq!(cfg.video_preferred_quality, "1080p");
+        assert!(cfg.video_sync_native_audio);
+        assert_eq!(cfg.ui_density, "standard");
     }
 
     #[test]

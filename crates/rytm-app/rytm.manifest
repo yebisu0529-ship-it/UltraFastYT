@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="0.1.0.0" processorArchitecture="*" name="Yebisu.RustYouTubeMusic.App" type="win32"/>
-  <description>RustYouTubeMusic desktop client with optional RustYoutube cinema axis</description>
+  <description>UltraFastYT desktop client with optional YouTube cinema axis</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

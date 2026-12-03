@@ -52,8 +52,8 @@ if (-not $SkipBuild) {
     Push-Location $Root
     try {
         if ($MusicOnly) {
-            Write-Host 'Building the music only binary (cargo build --release --no-default-features -p rytm-app --bin rytm)...'
-            cargo build --release --no-default-features -p rytm-app --bin rytm
+            Write-Host 'Building the music only binaries (cargo build --release --no-default-features -p rytm-app --bin rytm --bin UltraFastYT)...'
+            cargo build --release --no-default-features -p rytm-app --bin rytm --bin UltraFastYT
         } else {
             Write-Host 'Building the full dual axis workspace (cargo build --release --workspace)...'
             cargo build --release --workspace
@@ -81,6 +81,12 @@ try {
         throw "rytm.exe not found at $rytmExe. Build it first or drop -SkipBuild."
     }
     Copy-Item -LiteralPath $rytmExe -Destination $stageBin -Force
+
+    $ultrafastytExe = Join-Path $ReleaseDir 'UltraFastYT.exe'
+    if (-not (Test-Path -LiteralPath $ultrafastytExe)) {
+        throw "UltraFastYT.exe not found at $ultrafastytExe. Build it first or drop -SkipBuild."
+    }
+    Copy-Item -LiteralPath $ultrafastytExe -Destination $stageBin -Force
 
     if (-not $MusicOnly) {
         $rytExe = Join-Path $ReleaseDir 'ryt.exe'

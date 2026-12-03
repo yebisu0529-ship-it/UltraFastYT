@@ -6,6 +6,7 @@
 //! panic-free JSON walkers. Every `parse_*` function is pure, so unit tests
 //! exercise the parsing without network access.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -43,6 +44,17 @@ pub struct RemotePlaylist {
     pub cover_url: Option<String>,
     pub tracks: Vec<Track>,
 }
+
+const CURATED_MIX_QUERIES: &[&str] = &[
+    "popular mix",
+    "night drive mix",
+    "city pop mix",
+    "deep focus mix",
+    "acoustic chill mix",
+    "late night jazz mix",
+    "indie gems mix",
+    "high energy workout mix",
+];
 
 /// YouTube Music `WEB_REMIX` client.
 #[derive(Debug, Clone)]
@@ -271,6 +283,150 @@ impl MusicClient {
         self.post(endpoint, json!({ "target": { "videoId": video_id } }))
             .await?;
         Ok(())
+    }
+
+    /// Discover mix & playlist collections from `FEmusic_explore`,
+    /// `FEmusic_moods_and_genres` (`FEmusic_moods_and_genres_category`), and
+    /// curated mix searches, deduplicated by playlist ID.
+    pub async fn explore_mixes(&self, mood: Option<&str>) -> Result<Vec<MusicShelfPlaylist>> {
+        let mood_filter = mood
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| m.to_ascii_lowercase());
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut any_ok = false;
+        let mut last_err: Option<InnerTubeError> = None;
+
+        if let Some(ref req_mood) = mood_filter {
+            let genres_fut = self.post("browse", json!({ "browseId": "FEmusic_moods_and_genres" }));
+            let search_query = if req_mood.contains("mix") {
+                req_mood.clone()
+            } else {
+                format!("{req_mood} mix")
+            };
+            let search_fut = self.search(&search_query);
+            let (genres_res, search_res) = tokio::join!(genres_fut, search_fut);
+
+            if let Ok(genres_root) = genres_res {
+                any_ok = true;
+                let categories = parse_mood_category_endpoints(&genres_root);
+                let matching: Vec<_> = categories
+                    .into_iter()
+                    .filter(|(label, _, _)| {
+                        let l = label.to_ascii_lowercase();
+                        l.contains(req_mood) || req_mood.contains(&l)
+                    })
+                    .take(2)
+                    .collect();
+
+                let mut cat_set = tokio::task::JoinSet::new();
+                for (_, browse_id, params) in matching {
+                    let client = self.clone();
+                    cat_set.spawn(async move {
+                        let mut body = json!({ "browseId": browse_id });
+                        if let Some(p) = params {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("params".to_string(), json!(p));
+                            }
+                        }
+                        client.post("browse", body).await
+                    });
+                }
+                while let Some(joined) = cat_set.join_next().await {
+                    if let Ok(Ok(cat_root)) = joined {
+                        any_ok = true;
+                        push_unique_mixes(&mut out, &mut seen, parse_explore_mixes(&cat_root));
+                    }
+                }
+            } else if let Err(e) = genres_res {
+                last_err = Some(e);
+            }
+
+            match search_res {
+                Ok(res) => {
+                    any_ok = true;
+                    push_unique_mixes(&mut out, &mut seen, filter_mix_playlists(res.playlists));
+                }
+                Err(e) => last_err = Some(e),
+            }
+
+            for q in CURATED_MIX_QUERIES {
+                if q.contains(req_mood.as_str()) {
+                    if let Ok(res) = self.search(q).await {
+                        any_ok = true;
+                        push_unique_mixes(&mut out, &mut seen, filter_mix_playlists(res.playlists));
+                    }
+                }
+            }
+        } else {
+            let explore_fut = self.post("browse", json!({ "browseId": "FEmusic_explore" }));
+            let moods_fut = self.post("browse", json!({ "browseId": "FEmusic_moods_and_genres" }));
+
+            let mut search_set: tokio::task::JoinSet<(usize, Result<MusicSearchResults>)> =
+                tokio::task::JoinSet::new();
+            for (idx, &q) in CURATED_MIX_QUERIES.iter().enumerate() {
+                let client = self.clone();
+                search_set.spawn(async move { (idx, client.search(q).await) });
+            }
+
+            let (explore_res, moods_res) = tokio::join!(explore_fut, moods_fut);
+            match explore_res {
+                Ok(root) => {
+                    any_ok = true;
+                    push_unique_mixes(&mut out, &mut seen, parse_explore_mixes(&root));
+                }
+                Err(e) => last_err = Some(e),
+            }
+
+            // Pick a couple of mood categories when `FEmusic_moods_and_genres` succeeds.
+            if let Ok(moods_root) = moods_res {
+                any_ok = true;
+                let cats = parse_mood_category_endpoints(&moods_root);
+                let mut cat_set = tokio::task::JoinSet::new();
+                for (_, browse_id, params) in cats.into_iter().take(2) {
+                    let client = self.clone();
+                    cat_set.spawn(async move {
+                        let mut body = json!({ "browseId": browse_id });
+                        if let Some(p) = params {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("params".to_string(), json!(p));
+                            }
+                        }
+                        client.post("browse", body).await
+                    });
+                }
+                while let Some(joined) = cat_set.join_next().await {
+                    if let Ok(Ok(cat_root)) = joined {
+                        push_unique_mixes(&mut out, &mut seen, parse_explore_mixes(&cat_root));
+                    }
+                }
+            } else if let Err(e) = moods_res {
+                last_err = Some(e);
+            }
+
+            let mut ordered_results: Vec<(usize, Vec<MusicShelfPlaylist>)> = Vec::new();
+            while let Some(joined) = search_set.join_next().await {
+                if let Ok((idx, Ok(res))) = joined {
+                    any_ok = true;
+                    ordered_results.push((idx, filter_mix_playlists(res.playlists)));
+                } else if let Ok((_, Err(e))) = joined {
+                    last_err = Some(e);
+                }
+            }
+            ordered_results.sort_by_key(|(idx, _)| *idx);
+            for (_, pls) in ordered_results {
+                push_unique_mixes(&mut out, &mut seen, pls);
+            }
+        }
+
+        if !any_ok {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -782,6 +938,122 @@ pub fn track_from_panel_video(v: &Value) -> Option<Track> {
         source: MediaSource::YouTubeMusic,
         ..Track::default()
     })
+}
+
+/// Parse `FEmusic_explore` / `FEmusic_moods_and_genres_category` responses
+/// into playable mix/playlist cards (`VL`/`PL`/`RD`/`OLAK` IDs).
+pub fn parse_explore_mixes(root: &Value) -> Vec<MusicShelfPlaylist> {
+    let mut items = Vec::new();
+    collect_by_keys(
+        root,
+        &["musicTwoRowItemRenderer", "musicResponsiveListItemRenderer"],
+        &mut items,
+    );
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(pl) = mix_playlist_from_item(item) {
+            let key = normalize_playlist_dedup_key(&pl.id);
+            if seen.insert(key) {
+                out.push(pl);
+            }
+        }
+    }
+    out
+}
+
+/// Extract `(label, browseId, params)` mood/genre tiles from
+/// `FEmusic_moods_and_genres` (`musicNavigationButtonRenderer`).
+pub fn parse_mood_category_endpoints(root: &Value) -> Vec<(String, String, Option<String>)> {
+    let mut buttons = Vec::new();
+    collect_by_keys(root, &["musicNavigationButtonRenderer"], &mut buttons);
+    let mut out = Vec::new();
+    for btn in buttons {
+        let label = btn
+            .get("buttonText")
+            .map(runs_text)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let Some(browse_id) = walk(btn, &["clickCommand", "browseEndpoint", "browseId"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let params = walk(btn, &["clickCommand", "browseEndpoint", "params"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if !label.is_empty() {
+            out.push((label, browse_id.to_string(), params));
+        }
+    }
+    out
+}
+
+fn is_playable_mix_id(id: &str) -> bool {
+    id.starts_with("VL") || id.starts_with("PL") || id.starts_with("RD") || id.starts_with("OLAK")
+}
+
+fn normalize_playlist_dedup_key(id: &str) -> String {
+    id.strip_prefix("VL").unwrap_or(id).to_string()
+}
+
+fn filter_mix_playlists(playlists: Vec<MusicShelfPlaylist>) -> Vec<MusicShelfPlaylist> {
+    playlists
+        .into_iter()
+        .filter(|p| is_playable_mix_id(&p.id))
+        .collect()
+}
+
+fn push_unique_mixes(
+    out: &mut Vec<MusicShelfPlaylist>,
+    seen: &mut HashSet<String>,
+    items: Vec<MusicShelfPlaylist>,
+) {
+    for item in items {
+        if item.id.trim().is_empty() || item.title.trim().is_empty() {
+            continue;
+        }
+        let key = normalize_playlist_dedup_key(&item.id);
+        if seen.insert(key) {
+            out.push(item);
+        }
+    }
+}
+
+fn mix_playlist_from_item(v: &Value) -> Option<MusicShelfPlaylist> {
+    if let Some(id) = walk(v, &["navigationEndpoint", "browseEndpoint", "browseId"])
+        .or_else(|| walk(v, &["navigationEndpoint", "watchPlaylistEndpoint", "playlistId"]))
+        .and_then(Value::as_str)
+        .filter(|id| is_playable_mix_id(id))
+    {
+        let title = v
+            .get("title")
+            .map(runs_text)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| flex_text(v, 0));
+        if title.trim().is_empty() {
+            return None;
+        }
+        let subtitle = v
+            .get("subtitle")
+            .map(runs_text)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let f = flex_text(v, 1);
+                (!f.trim().is_empty()).then_some(f)
+            });
+        return Some(MusicShelfPlaylist {
+            id: id.to_string(),
+            title: title.trim().to_string(),
+            subtitle,
+            thumbnail_url: best_thumbnail_url(v).unwrap_or_default(),
+        });
+    }
+    playlist_from_list_item(v).filter(|p| is_playable_mix_id(&p.id))
 }
 
 /// Map any shelf item to a playlist / album card.
@@ -1570,5 +1842,65 @@ mod tests {
         assert!(parse_library_tracks(&json!({})).is_empty());
         assert!(parse_library_tracks(&json!(null)).is_empty());
         assert!(parse_library_playlists(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn parses_explore_mixes_and_mood_category_endpoints_from_live_shapes() {
+        let explore = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [
+                    { "musicCarouselShelfRenderer": {
+                        "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                            "title": { "runs": [ { "text": "Mood Mixes" } ] }
+                        } },
+                        "contents": [
+                            { "musicTwoRowItemRenderer": {
+                                "title": { "runs": [ { "text": "Night Drive Mix" } ] },
+                                "subtitle": { "runs": [ { "text": "YouTube Music" }, { "text": " • 60 曲" } ] },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "VLRDCLAK5uy_night1" } },
+                                "thumbnailRenderer": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                                    { "url": "https://mix1", "width": 544 }
+                                ] } } }
+                            } },
+                            { "musicTwoRowItemRenderer": {
+                                "title": { "runs": [ { "text": "Album Only" } ] },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_album1" } }
+                            } },
+                            { "musicTwoRowItemRenderer": {
+                                "title": { "runs": [ { "text": "Duplicate Night Drive" } ] },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "RDCLAK5uy_night1" } }
+                            } }
+                        ]
+                    } }
+                ] }
+            } } } ] } }
+        });
+        let mixes = parse_explore_mixes(&explore);
+        assert_eq!(mixes.len(), 1);
+        assert_eq!(mixes[0].id, "VLRDCLAK5uy_night1");
+        assert_eq!(mixes[0].title, "Night Drive Mix");
+        assert_eq!(mixes[0].subtitle.as_deref(), Some("YouTube Music • 60 曲"));
+        assert_eq!(mixes[0].thumbnail_url, "https://mix1");
+
+        let moods = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [
+                    { "gridRenderer": { "items": [
+                        { "musicNavigationButtonRenderer": {
+                            "buttonText": { "runs": [ { "text": "Chill" } ] },
+                            "clickCommand": { "browseEndpoint": {
+                                "browseId": "FEmusic_moods_and_genres_category",
+                                "params": "ggMPOg1uX1hOSERQSk00VWpo"
+                            } }
+                        } }
+                    ] } }
+                ] }
+            } } } ] } }
+        });
+        let cats = parse_mood_category_endpoints(&moods);
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].0, "Chill");
+        assert_eq!(cats[0].1, "FEmusic_moods_and_genres_category");
+        assert_eq!(cats[0].2.as_deref(), Some("ggMPOg1uX1hOSERQSk00VWpo"));
     }
 }

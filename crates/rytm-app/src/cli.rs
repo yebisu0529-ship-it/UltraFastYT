@@ -15,10 +15,10 @@ use rytm_win::ipc::{
 #[command(
     name = "rytm",
     version,
-    about = "KODAMA — Lightweight audiophile YouTube Music desktop client in Rust"
+    about = "UltraFastYT — YT & YTM UltraFast desktop client"
 )]
 pub struct CliArgs {
-    /// Launch directly into the RustYoutube cinema axis.
+    /// Launch directly into the YouTube cinema axis.
     #[arg(long)]
     pub youtube: bool,
 
@@ -94,7 +94,7 @@ pub enum CliCommand {
         #[arg(trailing_var_arg = true, required = true)]
         query: Vec<String>,
     },
-    /// Switch to the RustYoutube cinema axis, optionally searching a query.
+    /// Switch to the YouTube cinema axis, optionally searching a query.
     Yt {
         /// Optional YouTube search query.
         #[arg(trailing_var_arg = true)]

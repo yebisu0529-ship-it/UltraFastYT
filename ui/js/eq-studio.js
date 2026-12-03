@@ -17,11 +17,21 @@
     { id: "jmeier", label: "Jan Meier" }
   ];
 
+  const SP_ROLES = [
+    { key: "source", label: "Source", match: ["source", "stream", "input", "fetch", "provider", "ytm", "youtube"] },
+    { key: "decoder", label: "Decoder", match: ["decoder", "decode", "symphonia", "codec", "demux", "opus", "aac"] },
+    { key: "resampler", label: "Resampler", match: ["resampler", "resample", "sample rate", "samplerate", "src", "rate"] },
+    { key: "dsp", label: "DSP", match: ["dsp", "eq", "equalizer", "processing", "limiter", "crossfeed", "chain", "loudness"] },
+    { key: "output", label: "Output", match: ["output", "sink", "device", "cpal", "wasapi", "render", "exclusive"] }
+  ];
+
   class EqStudio {
     constructor() {
       this.container = null;
       this.onChange = null;
       this.debounceTimer = null;
+      this.isDraggingBand = false;
+      this.telemetry = { signalPath: null, loudness: null, outputDevice: null, exclusiveActive: null };
       this.eq = {
         enabled: true,
         preset: "Flat",
@@ -45,13 +55,20 @@
 
     setEq(eq, rerender = true) {
       if (!eq) return;
+      // EQ band drag echo fix: while a band node is being dragged, echoed state
+      // (backend/IPC round-trip) must never overwrite bands_db or re-render the
+      // DOM, otherwise the active pointer drag is interrupted and jumps back.
+      const dragging = this.isDraggingBand === true;
+      const keepLocalBands = dragging && Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
       const cf = String(eq.crossfeed || "off").toLowerCase();
       this.eq = {
         enabled: Boolean(eq.enabled),
-        preset: eq.preset || "Custom",
-        bands_db: Array.isArray(eq.bands_db) && eq.bands_db.length === 10
-          ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
-          : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        preset: keepLocalBands ? "Custom" : (eq.preset || "Custom"),
+        bands_db: keepLocalBands
+          ? this.eq.bands_db.slice()
+          : (Array.isArray(eq.bands_db) && eq.bands_db.length === 10
+            ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
+            : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         loudness_norm: Boolean(eq.loudness_norm),
         crossfade_secs: Math.max(0, Math.min(12, Number(eq.crossfade_secs) || 0)),
         bass_boost: Math.max(0, Math.min(12, Number(eq.bass_boost) || 0)),
@@ -60,7 +77,7 @@
         auto_headroom: eq.auto_headroom !== undefined ? Boolean(eq.auto_headroom) : true,
         crossfeed: CROSSFEED_MODES.some((m) => m.id === cf) ? cf : "off"
       };
-      if (rerender && this.container) this.render();
+      if (rerender && !dragging && this.container) this.render();
     }
 
     emitUpdate(immediate = false) {
@@ -111,6 +128,8 @@
             </div>
             <div class="eq-readout-row" id="eqReadoutRow"></div>
           </div>
+
+          ${this.buildTelemetryCardsHtml()}
 
           <div class="eq-controls-grid">
             <div class="control-card">
@@ -171,6 +190,7 @@
 
       this.bindControls();
       this.drawCurve();
+      this.updateTelemetryDom();
     }
 
     bindControls() {
@@ -254,6 +274,172 @@
       bass.addEventListener("change", () => this.emitUpdate(true));
     }
 
+    // --- Signal Path HUD & EBU R128 Loudness Meter --------------------------
+    // setTelemetry is designed to be fed on every backend telemetry tick and
+    // NEVER triggers a full re-render: it only touches textContent / style on
+    // pre-built nodes, so active EQ drags and slider interactions are safe.
+
+    setTelemetry(payload = {}) {
+      const snap = payload.snapshot || null;
+      const signalPath = payload.signalPath !== undefined ? payload.signalPath
+        : (payload.signal_path !== undefined ? payload.signal_path
+          : (snap && snap.signal_path ? snap.signal_path : null));
+      const loudness = payload.loudness !== undefined ? payload.loudness
+        : (snap && snap.loudness ? snap.loudness : null);
+      const outputDevice = payload.outputDevice !== undefined ? payload.outputDevice
+        : (payload.output_device !== undefined ? payload.output_device
+          : (snap && snap.output_device ? snap.output_device : null));
+      const exclusiveActive = payload.exclusiveActive !== undefined ? Boolean(payload.exclusiveActive)
+        : (payload.exclusive_active !== undefined ? Boolean(payload.exclusive_active)
+          : Boolean(snap && snap.wasapi_exclusive_active));
+      this.telemetry = { signalPath, loudness, outputDevice, exclusiveActive };
+      this.updateTelemetryDom();
+    }
+
+    buildTelemetryCardsHtml() {
+      const stageHtml = (role) => `
+        <div class="signal-stage">
+          <span class="sp-dot" data-sp-dot="${role.key}" aria-hidden="true" style="width:7px;height:7px;border-radius:999px;background:var(--text-muted);flex:none"></span>
+          <span style="display:inline-flex;flex-direction:column;line-height:1.3;min-width:0">
+            <span style="font-size:9.5px;letter-spacing:0.07em;text-transform:uppercase;font-weight:600;color:var(--text-muted)">${role.label}</span>
+            <span class="signal-stage-detail" data-sp-detail="${role.key}">—</span>
+          </span>
+        </div>`;
+      const meterHtml = (key, label) => `
+        <div class="lufs-card">
+          <span class="lufs-label">${label}</span>
+          <span class="lufs-val" data-lufs-val="${key}">—</span>
+          <div class="lufs-bar"><div class="lufs-bar-fill" data-lufs-bar="${key}" style="width:0%"></div></div>
+        </div>`;
+      return `
+        <div class="eq-telemetry-row" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px">
+          <div class="control-card" id="signalPathCard">
+            <div class="control-card-head">
+              <span>Signal Path</span>
+              <span class="tag-pill mono" id="spExclusiveBadge">Shared</span>
+            </div>
+            <div class="signal-chain" id="spChain">
+              ${SP_ROLES.map((r, i) => `${i > 0 ? '<span class="signal-arrow" aria-hidden="true">→</span>' : ""}${stageHtml(r)}`).join("")}
+            </div>
+            <div class="section-sub mono" id="spDeviceLine">Device: —</div>
+          </div>
+          <div class="control-card" id="lufsMeterCard">
+            <div class="control-card-head">
+              <span>EBU R128 Loudness</span>
+              <span class="tag-pill mono" id="lufsModeBadge">—</span>
+            </div>
+            <div class="lufs-meter-grid">
+              ${meterHtml("momentary", "Momentary LUFS")}
+              ${meterHtml("short_term", "Short-Term LUFS")}
+              ${meterHtml("true_peak", "True Peak dBTP")}
+              ${meterHtml("headroom", "Headroom dB")}
+              ${meterHtml("track", "Track LKFS")}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    ensureTelemetryCards() {
+      if (!this.container) return false;
+      if (this.container.querySelector("#signalPathCard") && this.container.querySelector("#lufsMeterCard")) return true;
+      const shell = this.container.querySelector(".eq-shell") || this.container;
+      const holder = document.createElement("div");
+      holder.innerHTML = this.buildTelemetryCardsHtml();
+      const rowEl = holder.firstElementChild;
+      if (!rowEl) return false;
+      const anchor = shell.querySelector(".eq-canvas-card");
+      if (anchor && anchor.parentElement === shell) anchor.after(rowEl);
+      else shell.appendChild(rowEl);
+      return true;
+    }
+
+    updateTelemetryDom() {
+      if (!this.container) return;
+      if (!this.ensureTelemetryCards()) return;
+      this.updateSignalPathDom();
+      this.updateLoudnessDom();
+    }
+
+    updateSignalPathDom() {
+      const tm = this.telemetry || {};
+      const stages = (tm.signalPath && Array.isArray(tm.signalPath.stages)) ? tm.signalPath.stages : [];
+      const assigned = new Array(SP_ROLES.length).fill(null);
+
+      for (const st of stages) {
+        if (!st) continue;
+        const hay = `${st.name || ""} ${st.detail || ""}`.toLowerCase();
+        const idx = SP_ROLES.findIndex((r) => r.match.some((k) => hay.includes(k)));
+        if (idx >= 0 && !assigned[idx]) assigned[idx] = st;
+      }
+      let cursor = 0;
+      for (let i = 0; i < SP_ROLES.length; i++) {
+        if (assigned[i]) continue;
+        while (cursor < stages.length) {
+          const cand = stages[cursor++];
+          if (cand && !assigned.includes(cand)) {
+            assigned[i] = cand;
+            break;
+          }
+        }
+      }
+
+      SP_ROLES.forEach((role, i) => {
+        const detailEl = this.container.querySelector(`[data-sp-detail="${role.key}"]`);
+        const dotEl = this.container.querySelector(`[data-sp-dot="${role.key}"]`);
+        if (!detailEl || !dotEl) return;
+        const st = assigned[i];
+        detailEl.textContent = st ? (st.detail || st.name || "—") : "—";
+        const tier = st ? String(st.quality_tier || st.qualityTier || "") : "";
+        dotEl.style.background = tierDotColor(tier);
+        dotEl.title = tier ? `Quality: ${tier}` : "";
+      });
+
+      const badge = this.container.querySelector("#spExclusiveBadge");
+      if (badge) {
+        const exclusive = tm.exclusiveActive === true;
+        badge.textContent = exclusive ? "Exclusive" : "Shared";
+        badge.classList.toggle("accent", exclusive);
+      }
+      const deviceLine = this.container.querySelector("#spDeviceLine");
+      if (deviceLine) {
+        deviceLine.textContent = `Device: ${tm.outputDevice || "Default"}`;
+      }
+    }
+
+    updateLoudnessDom() {
+      const lm = (this.telemetry && this.telemetry.loudness) || {};
+      const rows = [
+        { key: "momentary", value: firstFinite(lm.momentary_lufs, lm.momentaryLufs, lm.momentary), min: -48, max: 0, hot: (v) => v > -6 },
+        { key: "short_term", value: firstFinite(lm.short_term_lufs, lm.shortTermLufs, lm.short_term), min: -48, max: 0, hot: (v) => v > -6 },
+        { key: "true_peak", value: firstFinite(lm.true_peak_dbtp, lm.truePeakDbtp, lm.true_peak), min: -36, max: 0, hot: (v) => v > -1 },
+        { key: "headroom", value: firstFinite(lm.headroom_db, lm.headroomDb, lm.headroom), min: 0, max: 12, hot: (v) => v < 1 },
+        { key: "track", value: firstFinite(lm.track_lkfs, lm.trackLkfs, lm.integrated_lufs, lm.integrated, lm.lkfs), min: -48, max: 0, hot: (v) => v > -6 }
+      ];
+
+      rows.forEach((row) => {
+        const valEl = this.container.querySelector(`[data-lufs-val="${row.key}"]`);
+        const barEl = this.container.querySelector(`[data-lufs-bar="${row.key}"]`);
+        if (!valEl || !barEl) return;
+        const v = row.value;
+        valEl.textContent = (typeof v === "number")
+          ? `${v > 0 && (row.key === "true_peak" || row.key === "headroom") ? "+" : ""}${v.toFixed(1)}`
+          : "—";
+        const pct = (typeof v === "number")
+          ? Math.max(0, Math.min(100, ((v - row.min) / (row.max - row.min)) * 100))
+          : 0;
+        barEl.style.width = `${pct.toFixed(1)}%`;
+        barEl.style.background = (typeof v === "number" && row.hot(v)) ? "var(--danger)" : "";
+      });
+
+      const modeBadge = this.container.querySelector("#lufsModeBadge");
+      if (modeBadge) {
+        const live = rows.some((r) => typeof r.value === "number");
+        modeBadge.textContent = live ? "Live" : "—";
+        modeBadge.classList.toggle("accent", live);
+      }
+    }
+
     drawCurve() {
       const svg = this.container?.querySelector("#eqSvg");
       const readouts = this.container?.querySelector("#eqReadoutRow");
@@ -328,6 +514,7 @@
         });
         g.addEventListener("pointerdown", (ev) => {
           ev.preventDefault();
+          this.isDraggingBand = true;
           const rect = svg.getBoundingClientRect();
           const updateFromEvent = (e) => {
             const relY = ((e.clientY - rect.top) / rect.height) * H;
@@ -342,12 +529,15 @@
           updateFromEvent(ev);
           const onMove = (e) => updateFromEvent(e);
           const onUp = () => {
+            this.isDraggingBand = false;
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", onUp);
+            window.removeEventListener("pointercancel", onUp);
             this.emitUpdate(true);
           };
           window.addEventListener("pointermove", onMove);
           window.addEventListener("pointerup", onUp);
+          window.addEventListener("pointercancel", onUp);
         });
       });
     }
@@ -355,6 +545,24 @@
 
   function clampDb(v) {
     return Math.max(-12, Math.min(12, v));
+  }
+
+  function firstFinite(...vals) {
+    for (const v of vals) {
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  }
+
+  function tierDotColor(tier) {
+    const t = String(tier || "").toLowerCase();
+    if (!t || t === "none" || t === "unknown") return "var(--text-muted)";
+    if (t.includes("lossless") || t.includes("bit-perfect") || t.includes("bitperfect") || t.includes("exclusive")) {
+      return "var(--accent-luminous)";
+    }
+    if (t.includes("lossy") || t.includes("low") || t.includes("downgrade")) return "var(--danger)";
+    return "var(--accent-secondary)";
   }
 
   function buildSmoothPath(pts) {

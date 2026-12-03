@@ -91,7 +91,7 @@ impl SmtcController {
         let hwnd: Option<*mut c_void> = hwnd_raw.map(|raw| raw as *mut c_void);
 
         let mut controls = MediaControls::new(PlatformConfig {
-            display_name: "KODAMA",
+            display_name: "UltraFastYT",
             dbus_name: "kodama",
             hwnd,
         })

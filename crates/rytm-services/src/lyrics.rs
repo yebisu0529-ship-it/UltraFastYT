@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::error::{Result, ServiceError};
 
 const LRCLIB_BASE: &str = "https://lrclib.net";
-const USER_AGENT_VALUE: &str = concat!("RustYouTubeMusic/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT_VALUE: &str = concat!("UltraFastYT/", env!("CARGO_PKG_VERSION"));
 const GET_TIMEOUT: Duration = Duration::from_secs(6);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 

@@ -3,21 +3,26 @@
 //!
 //! Implements, in order (unless `enabled == false` or `pure_direct == true`,
 //! in which case the signal passes through bit-identically):
-//! 1. Loudness normalization toward −14 LUFS: static ReplayGain-style gain when
+//! 1. 5 Hz single-pole DC blocker (`y[n] = x[n] - x[n-1] + R*y[n-1]`,
+//!    `R = exp(-2*pi*5/fs)`).
+//! 2. Loudness normalization toward −14 LUFS: static ReplayGain-style gain when
 //!    per-track YouTube loudness metadata (`trackAbsoluteLoudnessLkfs`) is
 //!    known, falling back to an ITU-R BS.1770-4 K-weighted stereo-linked RMS
 //!    envelope follower.
-//! 2. Auto-Headroom preamp attenuating positive EQ/shelf boosts to prevent
+//! 3. Auto-Headroom preamp attenuating positive EQ/shelf boosts to prevent
 //!    internal overload.
-//! 3. A 10-band `f64` stereo peaking EQ (RBJ Audio EQ Cookbook biquads) driven
+//! 4. A 10-band `f64` stereo peaking EQ (RBJ Audio EQ Cookbook biquads) driven
 //!    by [`rytm_core::EQ_FREQUENCIES_HZ`], updated click-free without state reset.
-//! 4. An `f64` bass-boost low-shelf "warmth" stage.
-//! 5. Complementary Bauer `bs2b` headphone crossfeed (`off`, `default`, `cmoy`,
+//! 5. An `f64` bass-boost low-shelf "warmth" stage.
+//! 6. Complementary Bauer `bs2b` headphone crossfeed (`off`, `default`, `cmoy`,
 //!    `jmeier`) with zero mono tonal coloration.
-//! 6. A stereo-linked 4x Catmull-Rom block-lookahead True-Peak limiter pinned to
-//!    −1.0 dBTP (plus `tanh` soft-clipping safety when disabled).
+//! 7. A stereo-linked 48-tap (12x4 polyphase) ITU-R BS.1770-4 Annex 2 4x
+//!    True-Peak limiter pinned to −1.0 dBTP (plus `tanh` soft-clipping safety
+//!    when disabled).
 
-use rytm_core::{EqSettings, EQ_FREQUENCIES_HZ};
+use rytm_core::{EqSettings, SignalStage, EQ_FREQUENCIES_HZ};
+
+use crate::meter::TruePeak4xFir;
 
 /// Quality factor for the peaking EQ bands (Audio EQ Cookbook recommends 1.0-1.2
 /// for graphic EQ stages).
@@ -30,8 +35,9 @@ const BASS_SHELF_HZ: f64 = 80.0;
 /// Target integrated loudness (−14 LUFS).
 const TARGET_LUFS: f64 = -14.0;
 
-/// RMS target matching −14 LUFS (`10^(-14/20)`).
-const TARGET_RMS: f64 = 0.199_526_231_496_887_97;
+/// RMS target matching -14.0 LUFS under BS.1770-4 (-0.691 dB calibration
+/// offset and two-channel sum: `10^((-14.0 + 0.691) / 20) / sqrt(2)`).
+const TARGET_RMS: f64 = 0.152_745_040_602_274_14;
 
 /// Authority limits of the loudness normalizer (±12 dB), so silence is never
 /// blown up and quiet passages are not crushed.
@@ -356,21 +362,44 @@ impl Bs2bCrossfeed {
     }
 }
 
-/// Catmull-Rom cubic interpolation used to estimate 4x oversampled intersample peaks.
-#[inline]
-fn catmull_rom(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * ((2.0 * y1)
-        + (-y0 + y2) * t
-        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
-        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+/// Cutoff frequency of the single-pole DC blocker (Hz).
+const DC_BLOCKER_HZ: f64 = 5.0;
+
+/// Single-pole 5 Hz DC blocker (`y[n] = x[n] - x[n-1] + R * y[n-1]`).
+#[derive(Debug, Clone, Copy)]
+struct DcBlocker {
+    r: f64,
+    x1: f64,
+    y1: f64,
 }
 
-/// Stereo-linked block-lookahead True-Peak limiter pinned to −1.0 dBTP.
+impl DcBlocker {
+    fn new(sample_rate: f64) -> Self {
+        Self {
+            r: (-std::f64::consts::TAU * DC_BLOCKER_HZ / sample_rate).exp(),
+            x1: 0.0,
+            y1: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = x - self.x1 + self.r * self.y1;
+        self.x1 = x;
+        self.y1 = y;
+        y
+    }
+}
+
+/// Stereo-linked block-lookahead 4x ITU-R BS.1770-4 FIR True-Peak limiter pinned to −1.0 dBTP.
 #[derive(Debug, Clone)]
 struct TruePeakLimiter {
-    hist: [[f64; 3]; 2],
+    fir: [TruePeak4xFir; 2],
     gain_env: f64,
     release_coef: f64,
     peak_scratch: Vec<f64>,
@@ -379,32 +408,17 @@ struct TruePeakLimiter {
 impl TruePeakLimiter {
     fn new(sample_rate: f64) -> Self {
         TruePeakLimiter {
-            hist: [[0.0; 3]; 2],
+            fir: [TruePeak4xFir::new(), TruePeak4xFir::new()],
             gain_env: 1.0,
             release_coef: smoothing_coef(TRUE_PEAK_RELEASE_TAU_SECS, sample_rate),
-            peak_scratch: Vec::new(),
+            peak_scratch: Vec::with_capacity(8_192),
         }
     }
 
     fn reset(&mut self) {
-        self.hist = [[0.0; 3]; 2];
+        self.fir[0].reset();
+        self.fir[1].reset();
         self.gain_env = 1.0;
-    }
-
-    #[inline]
-    fn channel_true_peak(hist: &mut [f64; 3], x: f64) -> f64 {
-        let y0 = hist[0];
-        let y1 = hist[1];
-        let y2 = hist[2];
-        let y3 = x;
-        let mut peak = x.abs().max(y1.abs()).max(y2.abs());
-        for t in [0.25, 0.50, 0.75] {
-            peak = peak.max(catmull_rom(y0, y1, y2, y3, t).abs());
-        }
-        hist[0] = y1;
-        hist[1] = y2;
-        hist[2] = y3;
-        peak
     }
 
     /// Apply −1.0 dBTP true-peak limiting across an interleaved stereo buffer.
@@ -416,8 +430,8 @@ impl TruePeakLimiter {
         self.peak_scratch.clear();
         self.peak_scratch.reserve(frames);
         for f in 0..frames {
-            let lp = Self::channel_true_peak(&mut self.hist[0], work[f * 2]);
-            let rp = Self::channel_true_peak(&mut self.hist[1], work[f * 2 + 1]);
+            let lp = self.fir[0].process(work[f * 2]);
+            let rp = self.fir[1].process(work[f * 2 + 1]);
             self.peak_scratch.push(lp.max(rp));
         }
 
@@ -494,6 +508,8 @@ fn compute_auto_headroom_gain(bands_db: &[f32; 10], bass_boost: f32) -> f64 {
 #[derive(Debug, Clone)]
 pub struct EqProcessor {
     sample_rate: f64,
+    // 5 Hz single-pole DC blocker per channel (bypassed in Pure Direct).
+    dc_blocker: [DcBlocker; 2],
     // 10 peaking bands, one filter per channel.
     bands: [Vec<BiquadFilter>; 2],
     // Bass-boost low shelf, one filter per channel.
@@ -516,6 +532,12 @@ pub struct EqProcessor {
     crossfeed_raw: String,
     // Optional per-track YouTube metadata loudness (`trackAbsoluteLoudnessLkfs`).
     track_loudness_lkfs: Option<f32>,
+    // Smooth 10 ms static ReplayGain ramp across gapless seams.
+    has_processed_audio: bool,
+    static_gain_cur: f64,
+    static_gain_target: f64,
+    static_gain_step: f64,
+    static_gain_ramp_left: usize,
     // Fallback K-weighted stereo-linked RMS envelope state.
     rms_window: f64,
     gain_attack: f64,
@@ -532,6 +554,7 @@ impl EqProcessor {
         let sr = f64::from(sample_rate.max(8_000));
         let mut proc = EqProcessor {
             sample_rate: sr,
+            dc_blocker: [DcBlocker::new(sr), DcBlocker::new(sr)],
             bands: [
                 (0..EQ_FREQUENCIES_HZ.len()).map(|_| BiquadFilter::identity()).collect(),
                 (0..EQ_FREQUENCIES_HZ.len()).map(|_| BiquadFilter::identity()).collect(),
@@ -550,12 +573,17 @@ impl EqProcessor {
             true_peak_limiter: true,
             crossfeed_raw: "off".to_string(),
             track_loudness_lkfs: None,
+            has_processed_audio: false,
+            static_gain_cur: 1.0,
+            static_gain_target: 1.0,
+            static_gain_step: 0.0,
+            static_gain_ramp_left: 0,
             rms_window: smoothing_coef(RMS_WINDOW_TAU_SECS, sr),
             gain_attack: smoothing_coef(GAIN_ATTACK_TAU_SECS, sr),
             gain_release: smoothing_coef(GAIN_RELEASE_TAU_SECS, sr),
             rms_env: 0.0,
             gain_env: 1.0,
-            work_f64: Vec::new(),
+            work_f64: Vec::with_capacity(8_192),
         };
         proc.apply_settings(&EqSettings::default());
         proc
@@ -564,8 +592,116 @@ impl EqProcessor {
     /// Supply static per-track loudness in LKFS (typically YouTube's
     /// `trackAbsoluteLoudnessLkfs`) so normalization uses static ReplayGain math
     /// instead of dynamic gain riding. Pass `None` when unknown.
+    ///
+    /// When updated mid-stream (e.g. at a gapless seam), smoothly ramps over
+    /// 10 ms to avoid clicks.
     pub fn set_track_loudness_lkfs(&mut self, lkfs: Option<f32>) {
-        self.track_loudness_lkfs = lkfs.filter(|v| v.is_finite());
+        let cleaned = lkfs.filter(|v| v.is_finite());
+        let was_static = self.track_loudness_lkfs.is_some();
+        self.track_loudness_lkfs = cleaned;
+
+        if let Some(v) = cleaned {
+            let new_target = 10f64
+                .powf((TARGET_LUFS - f64::from(v)) / 20.0)
+                .clamp(GAIN_MIN, GAIN_MAX);
+            if !self.has_processed_audio {
+                self.static_gain_cur = new_target;
+                self.static_gain_target = new_target;
+                self.static_gain_step = 0.0;
+                self.static_gain_ramp_left = 0;
+            } else {
+                let ramp_frames = ((0.010 * self.sample_rate).round() as usize).max(1);
+                self.static_gain_target = new_target;
+                self.static_gain_step = (new_target - self.static_gain_cur) / ramp_frames as f64;
+                self.static_gain_ramp_left = ramp_frames;
+            }
+        } else {
+            if self.has_processed_audio && was_static {
+                self.gain_env = self.static_gain_cur;
+            }
+            self.static_gain_ramp_left = 0;
+            self.static_gain_step = 0.0;
+            self.static_gain_target = self.gain_env;
+            self.static_gain_cur = self.gain_env;
+        }
+    }
+
+    /// Current static track loudness in LKFS, if supplied.
+    pub fn track_loudness_lkfs(&self) -> Option<f32> {
+        self.track_loudness_lkfs
+    }
+
+    /// Describe active DSP stages for `SignalPath` telemetry.
+    pub fn describe(&self) -> Vec<SignalStage> {
+        if self.is_bypassed() {
+            return vec![SignalStage {
+                name: "Pure Direct Bypass".to_string(),
+                detail: if self.pure_direct {
+                    "Bit-exact DSP bypass (Pure Direct)".to_string()
+                } else {
+                    "EQ & DSP disabled".to_string()
+                },
+                quality_tier: "lossless".to_string(),
+            }];
+        }
+
+        let mut stages = Vec::new();
+        if self.loudness_norm {
+            let detail = match self.track_loudness_lkfs {
+                Some(lkfs) => format!("ReplayGain {lkfs:.1} LKFS -> -14.0 LUFS"),
+                None => "ITU-R BS.1770-4 Dynamic -> -14.0 LUFS".to_string(),
+            };
+            stages.push(SignalStage {
+                name: "K-Weighted Loudness".to_string(),
+                detail,
+                quality_tier: "enhanced".to_string(),
+            });
+        }
+        if self.auto_headroom && self.auto_headroom_gain < 0.9999 {
+            let cut_db = 20.0 * self.auto_headroom_gain.log10();
+            stages.push(SignalStage {
+                name: "Auto-Headroom".to_string(),
+                detail: format!("{cut_db:.1} dB preamp"),
+                quality_tier: "enhanced".to_string(),
+            });
+        }
+        if self.bands_db.iter().any(|g| g.abs() > 0.01) {
+            let active_count = self.bands_db.iter().filter(|g| g.abs() > 0.01).count();
+            stages.push(SignalStage {
+                name: "10-Band f64 Parametric EQ".to_string(),
+                detail: format!("{active_count} active bands (RBJ f64)"),
+                quality_tier: "enhanced".to_string(),
+            });
+        }
+        if self.bass_boost.abs() > 0.01 {
+            stages.push(SignalStage {
+                name: "Low-Shelf Bass Boost".to_string(),
+                detail: format!("{:+.1} dB @ {BASS_SHELF_HZ:.0} Hz", self.bass_boost),
+                quality_tier: "enhanced".to_string(),
+            });
+        }
+        if self.crossfeed.mode != CrossfeedMode::Off {
+            stages.push(SignalStage {
+                name: "BS2B Crossfeed".to_string(),
+                detail: format!("Profile: {}", self.crossfeed_raw),
+                quality_tier: "enhanced".to_string(),
+            });
+        }
+        if self.true_peak_limiter {
+            stages.push(SignalStage {
+                name: "4x True-Peak Limiter (-1.0 dBTP)".to_string(),
+                detail: "ITU-R BS.1770-4 48-tap FIR 4x lookahead".to_string(),
+                quality_tier: "enhanced".to_string(),
+            });
+        }
+        if stages.is_empty() {
+            stages.push(SignalStage {
+                name: "Unity Pass-Through".to_string(),
+                detail: "Flat DSP chain (unity)".to_string(),
+                quality_tier: "lossless".to_string(),
+            });
+        }
+        stages
     }
 
     /// Push new user settings; biquad coefficients update click-free without
@@ -617,6 +753,7 @@ impl EqProcessor {
     /// Clear envelope and filter state (seek / restart / track stop).
     pub fn reset_state(&mut self) {
         for ch in 0..2 {
+            self.dc_blocker[ch].reset();
             for filter in self.bands[ch].iter_mut() {
                 filter.reset();
             }
@@ -627,6 +764,19 @@ impl EqProcessor {
         self.limiter.reset();
         self.rms_env = 0.0;
         self.gain_env = 1.0;
+        self.has_processed_audio = false;
+        self.static_gain_ramp_left = 0;
+        self.static_gain_step = 0.0;
+        let reset_static = self
+            .track_loudness_lkfs
+            .map(|v| {
+                10f64
+                    .powf((TARGET_LUFS - f64::from(v)) / 20.0)
+                    .clamp(GAIN_MIN, GAIN_MAX)
+            })
+            .unwrap_or(1.0);
+        self.static_gain_cur = reset_static;
+        self.static_gain_target = reset_static;
     }
 
     /// Process an interleaved stereo buffer in place.
@@ -639,28 +789,29 @@ impl EqProcessor {
             return;
         }
 
-        let static_loudness_gain = if self.loudness_norm {
-            self.track_loudness_lkfs.map(|lkfs| {
-                10f64
-                    .powf((TARGET_LUFS - f64::from(lkfs)) / 20.0)
-                    .clamp(GAIN_MIN, GAIN_MAX)
-            })
-        } else {
-            None
-        };
+        let has_static = self.loudness_norm && self.track_loudness_lkfs.is_some();
         let headroom = if self.auto_headroom { self.auto_headroom_gain } else { 1.0 };
 
+        self.has_processed_audio = true;
         self.work_f64.clear();
         self.work_f64.reserve(frames * 2);
 
         for f in 0..frames {
-            let mut l = interleaved[f * 2] as f64;
-            let mut r = interleaved[f * 2 + 1] as f64;
+            // 0. 5 Hz single-pole DC blocker (bypassed in Pure Direct).
+            let mut l = self.dc_blocker[0].process(interleaved[f * 2] as f64);
+            let mut r = self.dc_blocker[1].process(interleaved[f * 2 + 1] as f64);
 
             // 1. Loudness normalization toward −14 LUFS.
             if self.loudness_norm {
-                let g = if let Some(static_g) = static_loudness_gain {
-                    static_g
+                let g = if has_static {
+                    if self.static_gain_ramp_left > 0 {
+                        self.static_gain_cur += self.static_gain_step;
+                        self.static_gain_ramp_left -= 1;
+                        if self.static_gain_ramp_left == 0 {
+                            self.static_gain_cur = self.static_gain_target;
+                        }
+                    }
+                    self.static_gain_cur
                 } else {
                     let kl = self.k_weight[0].process(l);
                     let kr = self.k_weight[1].process(r);
@@ -671,6 +822,7 @@ impl EqProcessor {
                     let gcoef =
                         if target_gain > self.gain_env { self.gain_attack } else { self.gain_release };
                     self.gain_env += gcoef * (target_gain - self.gain_env);
+                    self.static_gain_cur = self.gain_env;
                     self.gain_env
                 };
                 l *= g;
@@ -764,11 +916,39 @@ mod tests {
         proc.apply_settings(&settings([0.0; 10], 0.0, false));
         assert!(!proc.is_bypassed());
         let input = sine(997.0, 0.5, 0.25, SR);
+        let rms_in = (input[input.len() / 2..]
+            .iter()
+            .map(|s| f64::from(*s) * f64::from(*s))
+            .sum::<f64>()
+            / (input.len() / 2) as f64)
+            .sqrt();
+        let rms_out = processed_rms(&mut proc, &input);
+        assert!(
+            (rms_out - rms_in).abs() < 5e-4,
+            "flat chain altered AC RMS: {rms_out} vs {rms_in}"
+        );
+    }
+
+    #[test]
+    fn dc_blocker_rejects_dc_when_active_and_bypasses_in_pure_direct() {
+        let mut active = EqProcessor::new(SR);
+        active.apply_settings(&settings([0.0; 10], 0.0, false));
+        let mut buf = vec![0.4_f32; SR as usize * 2]; // 1 second DC offset
+        active.process(&mut buf);
+        let tail_dc = buf[buf.len() - 2].abs();
+        assert!(
+            tail_dc < 1e-4,
+            "5 Hz DC blocker did not attenuate steady DC: tail={tail_dc}"
+        );
+
+        let mut direct = EqProcessor::new(SR);
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.pure_direct = true;
+        direct.apply_settings(&eq);
+        let input = vec![0.4_f32; 256];
         let mut out = input.clone();
-        proc.process(&mut out);
-        for (a, b) in input.iter().zip(out.iter()) {
-            assert!((a - b).abs() < 1e-5, "bypassed chain altered the signal: {a} vs {b}");
-        }
+        direct.process(&mut out);
+        assert_eq!(out, input, "Pure Direct must bypass the DC blocker bit-exactly");
     }
 
     #[test]
@@ -840,10 +1020,15 @@ mod tests {
         for s in &out {
             assert!((-1.0..=1.0).contains(s), "limiter leaked {s}");
         }
-        // Soft knee keeps moderate values untouched.
-        let mut mid = vec![0.5_f32; 256];
-        proc.process(&mut mid);
-        assert!((mid[128] - 0.5).abs() < 1e-5, "limiter engaged below knee: {}", mid[128]);
+        // Soft knee keeps moderate AC signals untouched in amplitude (reset after 1e9 DC step).
+        proc.reset_state();
+        let mid_in = sine(1000.0, 0.5, 0.1, SR);
+        let rms_in = 0.5_f64 / std::f64::consts::SQRT_2;
+        let rms_out = processed_rms(&mut proc, &mid_in);
+        assert!(
+            (rms_out - rms_in).abs() < 1e-3,
+            "limiter engaged below knee: {rms_out} vs {rms_in}"
+        );
     }
 
     #[test]
@@ -951,21 +1136,20 @@ mod tests {
 
     #[test]
     fn static_track_loudness_lkfs_applies_exact_gain_without_pumping() {
-        let mut eq = settings([0.0; 10], 0.0, true);
+        let eq = settings([0.0; 10], 0.0, true);
         let mut proc = EqProcessor::new(SR);
         proc.set_track_loudness_lkfs(Some(-8.0));
         proc.apply_settings(&eq);
-        // −14 − (−8) = −6 dB static attenuation across every frame.
+        // −14 − (−8) = −6 dB static attenuation across the entire tone.
         let expected_gain = 10f64.powf(-6.0 / 20.0);
-        let mut buf = vec![0.4_f32, -0.4, 0.8, -0.8];
-        let orig = buf.clone();
-        proc.process(&mut buf);
-        for (a, b) in orig.iter().zip(buf.iter()) {
-            let expected = (*a as f64) * expected_gain;
-            assert!(((*b as f64) - expected).abs() < 1e-5, "{b} != {expected}");
-        }
-        eq.loudness_norm = false;
-        proc.apply_settings(&eq);
+        let input = sine(1000.0, 0.4, 0.25, SR);
+        let in_rms = 0.4_f64 / std::f64::consts::SQRT_2;
+        let out_rms = processed_rms(&mut proc, &input);
+        let ratio = out_rms / in_rms;
+        assert!(
+            (ratio - expected_gain).abs() < 1e-3,
+            "gain ratio {ratio} != {expected_gain}"
+        );
     }
 
     #[test]
@@ -998,10 +1182,14 @@ mod tests {
             eq.crossfeed = "default".into();
             let mut proc = EqProcessor::new(SR);
             proc.apply_settings(&eq);
+            let mut flat = EqProcessor::new(SR);
+            flat.apply_settings(&settings([0.0; 10], 0.0, false));
             let input = sine(freq, 0.5, 0.2, SR);
             let mut out = input.clone();
+            let mut flat_out = input.clone();
             proc.process(&mut out);
-            for (a, b) in input.iter().zip(out.iter()) {
+            flat.process(&mut flat_out);
+            for (a, b) in flat_out.iter().zip(out.iter()) {
                 assert!((a - b).abs() < 1e-5, "mono coloration at {freq}Hz: {a} vs {b}");
             }
         }
@@ -1036,18 +1224,23 @@ mod tests {
         let mut proc = EqProcessor::new(SR);
         proc.apply_settings(&eq);
 
-        // Quiet audio passes untouched.
+        // Quiet audio passes untouched vs limiter-off chain.
+        let mut no_lim = EqProcessor::new(SR);
+        no_lim.apply_settings(&settings([0.0; 10], 0.0, false));
         let quiet = sine(440.0, 0.4, 0.1, SR);
         let mut out_q = quiet.clone();
+        let mut out_nolim = quiet.clone();
         proc.process(&mut out_q);
-        for (a, b) in quiet.iter().zip(out_q.iter()) {
+        no_lim.process(&mut out_nolim);
+        for (a, b) in out_nolim.iter().zip(out_q.iter()) {
             assert!((a - b).abs() < 1e-6, "true-peak limiter altered quiet sample: {a} vs {b}");
         }
 
-        // Nyquist/2 sequence with sample peak 0.88 (< 0.891), but Catmull-Rom intersample peak ~1.015 (> -1 dBTP).
+        // Worst-case Nyquist/2 sequence [-1.0, +1.0, +1.0, -1.0] (~+3.05 dBTP true peak)
+        // must be attenuated so the output true peak never exceeds -1.0 dBTP (0.89125).
         let mut proc2 = EqProcessor::new(SR);
         proc2.apply_settings(&eq);
-        let pattern = [-0.20_f32, 0.88, 0.88, -0.20];
+        let pattern = [-1.0_f32, 1.0, 1.0, -1.0];
         let mut isp = Vec::with_capacity(256 * 2);
         for i in 0..256 {
             let v = pattern[i % 4];
@@ -1057,8 +1250,87 @@ mod tests {
         proc2.process(&mut isp);
         let tail_max = isp[128..].iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(
-            tail_max < 0.87,
-            "true-peak limiter did not attenuate >0 dBFS intersample peak: tail_max={tail_max}"
+            tail_max <= 0.64,
+            "true-peak limiter did not attenuate worst-case Nyquist/2 intersample peak: tail_max={tail_max}"
+        );
+        // Verify steady-state true peak on the limiter tail (warming FIR across prefix).
+        let mut verify_fir = TruePeak4xFir::new();
+        let mut tail_tp = 0.0_f64;
+        for (idx, &s) in isp.iter().step_by(2).enumerate() {
+            let p = verify_fir.process(f64::from(s));
+            if idx >= 64 {
+                tail_tp = tail_tp.max(p);
+            }
+        }
+        assert!(
+            tail_tp <= TRUE_PEAK_CEILING + 1e-3,
+            "limited Nyquist/2 output true peak exceeded -1.0 dBTP: {tail_tp}"
+        );
+    }
+
+    #[test]
+    fn describe_reports_pure_direct_or_active_stages() {
+        let mut proc = EqProcessor::new(SR);
+        let mut eq = settings([0.0; 10], 0.0, true);
+        eq.pure_direct = true;
+        proc.apply_settings(&eq);
+        let stages = proc.describe();
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].name, "Pure Direct Bypass");
+
+        eq.pure_direct = false;
+        eq.bands_db[2] = 4.5;
+        eq.bass_boost = 3.0;
+        eq.auto_headroom = true;
+        eq.true_peak_limiter = true;
+        eq.crossfeed = "default".into();
+        proc.set_track_loudness_lkfs(Some(-11.0));
+        proc.apply_settings(&eq);
+        let names: Vec<String> = proc.describe().into_iter().map(|s| s.name).collect();
+        assert!(names.contains(&"K-Weighted Loudness".to_string()));
+        assert!(names.contains(&"Auto-Headroom".to_string()));
+        assert!(names.contains(&"10-Band f64 Parametric EQ".to_string()));
+        assert!(names.contains(&"Low-Shelf Bass Boost".to_string()));
+        assert!(names.contains(&"BS2B Crossfeed".to_string()));
+        assert!(names.contains(&"4x True-Peak Limiter (-1.0 dBTP)".to_string()));
+    }
+
+    #[test]
+    fn gapless_lkfs_update_ramps_smoothly_over_10ms() {
+        let eq = settings([0.0; 10], 0.0, true);
+        let mut proc = EqProcessor::new(SR);
+        proc.set_track_loudness_lkfs(Some(-8.0)); // -6 dB -> ~0.5012
+        proc.apply_settings(&eq);
+
+        // Process initial AC tone block so processor is mid-stream.
+        let full = sine(1000.0, 0.4, 0.025, SR);
+        let split = 64 * 2;
+        let mut init_buf = full[..split].to_vec();
+        proc.process(&mut init_buf);
+        let prev_l = init_buf[init_buf.len() - 2];
+
+        // Seam transition to quiet track (-20 LKFS -> +6 dB -> ~1.995).
+        proc.set_track_loudness_lkfs(Some(-20.0));
+        let mut seam_buf = full[split..].to_vec();
+        proc.process(&mut seam_buf);
+
+        // First sample after seam must NOT jump immediately by 4x (~1.995/0.501).
+        let step_at_seam = (seam_buf[0] - prev_l).abs();
+        assert!(
+            step_at_seam < 0.06,
+            "seam jumped too sharply: {prev_l} -> {} (step={step_at_seam})",
+            seam_buf[0]
+        );
+
+        // After 10 ms (480 frames), tail RMS converges to -14 LUFS (+6 dB over 0.4).
+        let tail = &seam_buf[500 * 2..];
+        let tail_rms = (tail.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>()
+            / tail.len() as f64)
+            .sqrt();
+        let expected_rms = (0.4 * 10f64.powf(6.0 / 20.0)) / std::f64::consts::SQRT_2;
+        assert!(
+            (tail_rms - expected_rms).abs() < 1e-2,
+            "did not converge after 10ms ramp: {tail_rms} vs {expected_rms}"
         );
     }
 }

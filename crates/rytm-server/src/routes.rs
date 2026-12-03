@@ -14,7 +14,9 @@ use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, QueueState, WsEvent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::backend::{BackendError, EnqueueRequest, ExportFormat, PlayRequest, SignInResponse};
+use crate::backend::{
+    AudioOutputState, BackendError, EnqueueRequest, ExportFormat, PlayRequest, SignInResponse,
+};
 use crate::{proxy, ServerState};
 
 /// Engine label reported by `/api/health`.
@@ -45,9 +47,26 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/music/radio/{id}", get(music_radio))
         .route("/api/music/playlist/{id}", get(music_playlist))
         .route("/api/music/palette/{id}", get(music_palette))
+        .route("/api/music/discover", get(music_discover))
+        .route("/api/music/mixes", get(music_mixes))
+        // Audio devices & output
+        .route("/api/audio/devices", get(audio_devices))
+        .route("/api/audio/output", post(set_audio_output))
         // RustYoutube axis
+        .route("/api/youtube/home", get(youtube_home))
         .route("/api/youtube/search", get(youtube_search))
         .route("/api/youtube/video/{id}", get(youtube_video))
+        .route("/api/youtube/streams/{id}", get(youtube_streams))
+        .route("/api/youtube/captions/{id}", get(youtube_captions))
+        .route("/api/youtube/comments/{id}", get(youtube_comments))
+        .route(
+            "/api/youtube/channel/{channel_id}/videos",
+            get(youtube_channel_videos),
+        )
+        .route(
+            "/api/youtube/progress",
+            get(youtube_list_progress).post(youtube_save_progress),
+        )
         .route(
             "/api/youtube/subscriptions",
             get(youtube_subscriptions).post(youtube_subscribe),
@@ -76,6 +95,13 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/player/volume", post(player_volume))
         .route("/api/player/eq", post(player_eq))
         .route("/api/player/ab-loop", post(player_ab_loop))
+        .route("/api/player/prefetch", post(player_prefetch))
+        .route("/api/player/video-ended", post(player_video_ended))
+        .route(
+            "/api/player/sleep-timer",
+            get(player_sleep_timer).post(player_set_sleep_timer),
+        )
+        .route("/api/player/play-file", post(player_play_file))
         .route(
             "/api/player/queue",
             get(player_queue).post(player_enqueue).put(player_reorder),
@@ -274,6 +300,52 @@ async fn music_palette(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+struct DiscoverParams {
+    mode: Option<String>,
+    mood: Option<String>,
+    new_artists_only: Option<bool>,
+    reroll: Option<u64>,
+}
+
+async fn music_discover(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<DiscoverParams>,
+) -> Result<Json<rytm_core::DiscoveryFeed>, BackendError> {
+    let mode = params
+        .mode
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "radar".to_string());
+    let mood = params.mood.filter(|s| !s.trim().is_empty());
+    let new_artists_only = params.new_artists_only.unwrap_or(false);
+    let reroll = params.reroll.unwrap_or(0);
+    Ok(Json(
+        state
+            .backend
+            .music_discover(mode, mood, new_artists_only, reroll)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct MixesParams {
+    mood: Option<String>,
+    country: Option<String>,
+}
+
+async fn music_mixes(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<MixesParams>,
+) -> Result<Json<Value>, BackendError> {
+    let mood = params.mood.filter(|s| !s.trim().is_empty());
+    let country = params
+        .country
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "US".to_string());
+    let mixes = state.backend.music_mixes(mood, country).await?;
+    Ok(Json(json!({ "mixes": mixes })))
+}
+
 // ---------------------------------------------------------------------------------------
 // YouTube axis
 // ---------------------------------------------------------------------------------------
@@ -289,6 +361,31 @@ async fn require_youtube_axis(state: &ServerState) -> Result<(), BackendError> {
 }
 
 #[derive(Debug, Deserialize)]
+struct YoutubeHomeParams {
+    hide_shorts: Option<bool>,
+}
+
+async fn youtube_home(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<YoutubeHomeParams>,
+) -> Result<Json<rytm_core::YouTubeHomeData>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let hide_shorts = match params.hide_shorts {
+        Some(value) => value,
+        None => state.backend.get_config().await?.hide_shorts,
+    };
+    let mut home = state.backend.youtube_home(hide_shorts).await?;
+    if hide_shorts {
+        for section in &mut home.sections {
+            let items = std::mem::take(&mut section.items);
+            section.items = rytm_core::filter_shorts(items, true);
+        }
+        home.sections.retain(|section| !section.items.is_empty());
+    }
+    Ok(Json(home))
+}
+
+#[derive(Debug, Deserialize)]
 struct YoutubeSearchParams {
     q: Option<String>,
     hide_shorts: Option<bool>,
@@ -300,10 +397,17 @@ async fn youtube_search(
 ) -> Result<Json<Value>, BackendError> {
     require_youtube_axis(&state).await?;
     let query = params.q.unwrap_or_default();
-    let items = state
-        .backend
-        .youtube_search(query.clone(), params.hide_shorts.unwrap_or(false))
-        .await?;
+    let hide_shorts = match params.hide_shorts {
+        Some(value) => value,
+        None => state.backend.get_config().await?.hide_shorts,
+    };
+    let items = rytm_core::filter_shorts(
+        state
+            .backend
+            .youtube_search(query.clone(), hide_shorts)
+            .await?,
+        hide_shorts,
+    );
     Ok(Json(json!({ "query": query, "items": items })))
 }
 
@@ -312,7 +416,105 @@ async fn youtube_video(
     Path(id): Path<String>,
 ) -> Result<Json<rytm_core::VideoDetails>, BackendError> {
     require_youtube_axis(&state).await?;
-    Ok(Json(state.backend.youtube_video(id).await?))
+    let cfg = state.backend.get_config().await?;
+    let mut details = state.backend.youtube_video(id).await?;
+    details.related = rytm_core::filter_shorts(details.related, cfg.hide_shorts);
+    Ok(Json(details))
+}
+
+async fn youtube_streams(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<rytm_core::VideoStreamCatalog>, BackendError> {
+    require_youtube_axis(&state).await?;
+    Ok(Json(state.backend.youtube_streams(id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct CaptionsParams {
+    lang: Option<String>,
+}
+
+async fn youtube_captions(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Query(params): Query<CaptionsParams>,
+) -> Result<Response, BackendError> {
+    require_youtube_axis(&state).await?;
+    let vtt = state.backend.youtube_captions(id, params.lang).await?;
+    let mut response = (StatusCode::OK, Body::from(vtt)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/vtt; charset=utf-8"),
+    );
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct CommentsParams {
+    limit: Option<usize>,
+}
+
+async fn youtube_comments(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Query(params): Query<CommentsParams>,
+) -> Result<Json<Value>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let comments = state.backend.youtube_comments(id, limit).await?;
+    Ok(Json(json!({ "comments": comments })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelVideosParams {
+    hide_shorts: Option<bool>,
+}
+
+async fn youtube_channel_videos(
+    State(state): State<Arc<ServerState>>,
+    Path(channel_id): Path<String>,
+    Query(params): Query<ChannelVideosParams>,
+) -> Result<Json<rytm_core::ChannelVideosPage>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let hide_shorts = match params.hide_shorts {
+        Some(value) => value,
+        None => state.backend.get_config().await?.hide_shorts,
+    };
+    let mut page = state
+        .backend
+        .youtube_channel_videos(channel_id, hide_shorts)
+        .await?;
+    page.items = rytm_core::filter_shorts(page.items, hide_shorts);
+    Ok(Json(page))
+}
+
+async fn youtube_list_progress(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let items = state.backend.youtube_list_progress().await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct SaveProgressBody {
+    video_id: String,
+    position_ms: u64,
+    duration_ms: u64,
+}
+
+async fn youtube_save_progress(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<SaveProgressBody>,
+) -> Result<Json<Value>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let item = state
+        .backend
+        .youtube_save_progress(body.video_id, body.position_ms, body.duration_ms)
+        .await?;
+    Ok(Json(json!({ "ok": true, "item": item })))
 }
 
 async fn youtube_subscriptions(
@@ -357,8 +559,39 @@ async fn youtube_feed(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<Value>, BackendError> {
     require_youtube_axis(&state).await?;
-    let items = state.backend.youtube_feed().await?;
+    let cfg = state.backend.get_config().await?;
+    let items = rytm_core::filter_shorts(state.backend.youtube_feed().await?, cfg.hide_shorts);
     Ok(Json(json!({ "items": items })))
+}
+
+// ---------------------------------------------------------------------------------------
+// Audio devices & output
+// ---------------------------------------------------------------------------------------
+
+async fn audio_devices(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<AudioOutputState>, BackendError> {
+    Ok(Json(state.backend.audio_devices().await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct AudioOutputBody {
+    device_id: Option<String>,
+    #[serde(default)]
+    exclusive: bool,
+}
+
+async fn set_audio_output(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<AudioOutputBody>,
+) -> Result<Json<AudioOutputState>, BackendError> {
+    Ok(Json(
+        state
+            .backend
+            .set_audio_output(body.device_id, body.exclusive)
+            .await?,
+    ))
 }
 
 async fn youtube_watch_later(
@@ -485,6 +718,87 @@ async fn player_ab_loop(
             .set_ab_loop(body.a_ms, body.b_ms, body.clear.unwrap_or(false))
             .await?,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct PrefetchBody {
+    id: String,
+    #[serde(default)]
+    is_video: bool,
+}
+
+async fn player_prefetch(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<PrefetchBody>,
+) -> Result<Json<Value>, BackendError> {
+    state
+        .backend
+        .prefetch_media(body.id.clone(), body.is_video)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "id": body.id,
+        "is_video": body.is_video,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct VideoEndedBody {
+    media_id: String,
+    #[serde(default)]
+    sync_epoch: u64,
+}
+
+async fn player_video_ended(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<VideoEndedBody>,
+) -> Result<Json<PlaybackSnapshot>, BackendError> {
+    Ok(Json(
+        state
+            .backend
+            .video_ended(body.media_id, body.sync_epoch)
+            .await?,
+    ))
+}
+
+async fn player_sleep_timer(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<rytm_core::SleepTimerStatus>, BackendError> {
+    Ok(Json(state.backend.sleep_timer_status().await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct SleepTimerBody {
+    mode: String,
+    minutes: Option<u32>,
+}
+
+async fn player_set_sleep_timer(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<SleepTimerBody>,
+) -> Result<Json<rytm_core::SleepTimerStatus>, BackendError> {
+    Ok(Json(
+        state
+            .backend
+            .set_sleep_timer(body.mode, body.minutes)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct PlayFileBody {
+    path: String,
+}
+
+async fn player_play_file(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<PlayFileBody>,
+) -> Result<Json<PlaybackSnapshot>, BackendError> {
+    Ok(Json(state.backend.play_local_file(body.path).await?))
 }
 
 async fn player_queue(

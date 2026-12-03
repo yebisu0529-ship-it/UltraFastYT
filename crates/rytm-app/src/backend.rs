@@ -5,27 +5,29 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
-use rytm_audio::{AudioEngine, AudioInput};
+use rytm_audio::{AudioEngine, AudioInput, UrlRefreshFn};
 use rytm_core::config::ConfigManager;
 use rytm_core::i18n::Locale;
 use rytm_core::palette::extract_palette_from_bytes;
 use rytm_core::state::{Advance, PlayerEngineState};
 use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription,
-    EqSettings, HandoffPayload, ListeningStats, LyricsBundle, MediaSource, MusicChartsData,
-    MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus,
-    Playlist, QueueState, SponsorSegment, Track, VideoDetails, VideoItem, WsEvent,
+    ChannelVideosPage, CinemaVideoMode, DiscoveryFeed, DiscoveryTrack, EqSettings, HandoffPayload,
+    ListeningStats, LyricsBundle, MediaSource, MusicChartsData, MusicHomeData, MusicSearchResults,
+    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PopularMix, QueueState,
+    SleepTimerStatus, SponsorSegment, Track, VideoDetails, VideoItem, VideoProgressItem,
+    VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData, CANONICAL_THEMES,
 };
 use rytm_db::{AudioCacheManager, LibraryDb};
 use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
 use rytm_server::backend::SignInResponse;
 use rytm_server::{
-    BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat, PlayRequest, RytmBackend,
-    ServerState, SpectrumFrame, StreamResolution,
+    AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
+    PlayRequest, RytmBackend, ServerState, SpectrumFrame, StreamResolution,
 };
 use rytm_services::{Activity, DiscordRpc, LyricsClient, SponsorBlockClient};
 use tokio::task::JoinHandle;
@@ -33,7 +35,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::desktop::{DesktopSignal, DesktopSignalSender};
 
-/// Discord application client id for KODAMA Rich Presence (optional best-effort decoration).
+/// Discord application client id for UltraFastYT Rich Presence (optional best-effort decoration).
 const DISCORD_CLIENT_ID: &str = "1314000000000000000";
 
 /// Maximum entries retained in the in-memory cover-art palette cache.
@@ -66,6 +68,22 @@ struct DiscordSyncKey {
     axis: AppAxis,
 }
 
+#[derive(Debug, Clone, Default)]
+enum SleepTimerMode {
+    #[default]
+    Off,
+    Minutes {
+        deadline: Instant,
+        mode_label: String,
+    },
+    EndOfTrack,
+}
+
+#[derive(Debug, Default)]
+struct SleepTimerState {
+    mode: SleepTimerMode,
+}
+
 struct LiveInner {
     config_manager: ConfigManager,
     config: RwLock<AppConfig>,
@@ -83,6 +101,14 @@ struct LiveInner {
     palette_cache: RwLock<HashMap<String, AdaptivePalette>>,
     active_sponsors: RwLock<ActiveSponsors>,
     play_generation: AtomicU64,
+    active_video_seq: AtomicU64,
+    sync_epoch: AtomicU64,
+    audio_media_id: RwLock<Option<String>>,
+    video_mode: RwLock<Option<CinemaVideoMode>>,
+    last_video_ended: Mutex<Option<(String, u64)>>,
+    gapless_prepared_id: Mutex<Option<String>>,
+    gapless_prepare_in_flight: AtomicBool,
+    sleep_timer: Mutex<SleepTimerState>,
     last_audio_status: Mutex<PlaybackStatus>,
     eof_in_flight: AtomicBool,
     ws_hub: OnceLock<Weak<ServerState>>,
@@ -110,6 +136,8 @@ impl LiveBackend {
     ) -> Result<Self, String> {
         #[allow(unused_mut)]
         let mut config = config_manager.load_or_default();
+        config.theme = normalize_config_theme(&config.theme);
+        config.eq.crossfade_secs = sanitize_crossfade(config.eq.crossfade_secs);
         #[cfg(not(feature = "rustyoutube"))]
         {
             config.youtube_axis_enabled = false;
@@ -159,11 +187,30 @@ impl LiveBackend {
 
         let audio = AudioEngine::new();
         audio.set_eq(config.eq.clone());
+        let native_enabled = !web_only && config.audio_engine.eq_ignore_ascii_case("native");
+        if native_enabled && (config.audio_output_device.is_some() || config.wasapi_exclusive) {
+            if let Err(err) = audio.set_output_device(
+                config.audio_output_device.clone(),
+                config.wasapi_exclusive,
+            ) {
+                tracing::warn!(error = %err, "failed to apply configured audio output device at startup");
+            }
+        }
+
+        let initial_video_mode = if initial_axis == AppAxis::YouTube {
+            Some(if native_enabled && config.video_sync_native_audio {
+                CinemaVideoMode::SyncedNative
+            } else {
+                CinemaVideoMode::MuxedBrowser
+            })
+        } else {
+            None
+        };
 
         let mut player = PlayerEngineState::default();
         player.apply_eq(config.eq.clone());
         player.set_axis(initial_axis);
-        player.snapshot.audio_engine = if !web_only && config.audio_engine == "native" {
+        player.snapshot.audio_engine = if native_enabled {
             "rust-cpal-symphonia".to_string()
         } else {
             "browser-html5".to_string()
@@ -203,6 +250,14 @@ impl LiveBackend {
                 palette_cache: RwLock::new(HashMap::new()),
                 active_sponsors: RwLock::new(ActiveSponsors::default()),
                 play_generation: AtomicU64::new(0),
+                active_video_seq: AtomicU64::new(0),
+                sync_epoch: AtomicU64::new(1),
+                audio_media_id: RwLock::new(None),
+                video_mode: RwLock::new(initial_video_mode),
+                last_video_ended: Mutex::new(None),
+                gapless_prepared_id: Mutex::new(None),
+                gapless_prepare_in_flight: AtomicBool::new(false),
+                sleep_timer: Mutex::new(SleepTimerState::default()),
                 last_audio_status: Mutex::new(PlaybackStatus::Stopped),
                 eof_in_flight: AtomicBool::new(false),
                 ws_hub: OnceLock::new(),
@@ -372,13 +427,23 @@ impl LiveBackend {
 
     /// Toggle play/pause and return the resulting snapshot.
     pub async fn toggle_play_pause(&self) -> BackendResult<PlaybackSnapshot> {
-        let status = self.inner.player.read().snapshot.status.clone();
+        let (status, has_track, has_video, axis) = {
+            let player = self.inner.player.read();
+            (
+                player.snapshot.status.clone(),
+                player.snapshot.current_track.is_some(),
+                player.snapshot.current_video.is_some(),
+                player.snapshot.axis,
+            )
+        };
         match status {
             PlaybackStatus::Playing | PlaybackStatus::Loading => self.pause().await,
             PlaybackStatus::Paused => self.resume().await,
             PlaybackStatus::Stopped | PlaybackStatus::Error(_) => {
-                let has_track = self.inner.player.read().snapshot.current_track.is_some();
-                if has_track {
+                if (axis == AppAxis::Music && has_track)
+                    || (axis == AppAxis::YouTube && has_video)
+                    || has_track
+                {
                     self.resume().await
                 } else {
                     self.next().await
@@ -390,7 +455,11 @@ impl LiveBackend {
     /// Stop audio playback cleanly (used on app shutdown or SMTC Stop).
     pub fn stop_playback(&self) {
         self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
         self.inner.audio.stop();
+        *self.inner.audio_media_id.write() = None;
+        *self.inner.video_mode.write() = None;
+        *self.inner.gapless_prepared_id.lock() = None;
         {
             let mut player = self.inner.player.write();
             player.set_status(PlaybackStatus::Stopped);
@@ -420,9 +489,18 @@ impl LiveBackend {
         if let Some(id) = media_id {
             self.handoff(axis, Some(id), None).await
         } else {
-            if axis == AppAxis::YouTube {
-                self.inner.audio.stop();
-            }
+            self.inner.audio.stop();
+            *self.inner.audio_media_id.write() = None;
+            *self.inner.gapless_prepared_id.lock() = None;
+            *self.inner.video_mode.write() = if axis == AppAxis::YouTube {
+                Some(if self.should_use_synced_cinema_audio() {
+                    CinemaVideoMode::SyncedNative
+                } else {
+                    CinemaVideoMode::MuxedBrowser
+                })
+            } else {
+                None
+            };
             {
                 let mut player = self.inner.player.write();
                 player.set_axis(axis);
@@ -434,8 +512,9 @@ impl LiveBackend {
     }
 
     /// Spawn the lightweight background ticker that syncs audio engine metrics,
-    /// handles EOF (including Infinite Autoplay Radio), SponsorBlock auto-skip,
-    /// AB-loop enforcement, Discord RPC, SMTC state, and live spectrum frames.
+    /// handles gapless promotions & EOF (including Infinite Autoplay Radio),
+    /// SponsorBlock auto-skip, AB-loop enforcement, Discord RPC, SMTC state,
+    /// loudness/signal-path telemetry, Cinema `VideoSync`, and live spectrum frames.
     pub fn spawn_background_ticker(&self) -> JoinHandle<()> {
         if self.inner.account_status.read().auth_source == "dpapi_restoring" {
             let auth_bg = self.clone();
@@ -446,7 +525,7 @@ impl LiveBackend {
 
         let backend = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(60));
+            let mut interval = tokio::time::interval(Duration::from_millis(50));
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut tick_count: u64 = 0;
 
@@ -459,10 +538,25 @@ impl LiveBackend {
     }
 
     async fn ticker_step(&self, tick_count: u64) {
-        let use_native = self.should_use_native_audio();
-        let axis = self.inner.player.read().snapshot.axis;
+        self.tick_sleep_timer().await;
 
-        if axis == AppAxis::Music && use_native {
+        let use_native = self.should_use_native_audio();
+        let (axis, video_mode) = {
+            let axis = self.inner.player.read().snapshot.axis;
+            let vm = *self.inner.video_mode.read();
+            (axis, vm)
+        };
+        let is_synced_cinema =
+            axis == AppAxis::YouTube && video_mode == Some(CinemaVideoMode::SyncedNative);
+        let native_active = use_native && (axis == AppAxis::Music || is_synced_cinema);
+
+        if native_active {
+            let mut state_changed = false;
+
+            if axis == AppAxis::Music && self.handle_gapless_promotions() {
+                state_changed = true;
+            }
+
             let metrics = self.inner.audio.snapshot_metrics();
             let prev_audio_status = {
                 let mut guard = self.inner.last_audio_status.lock();
@@ -473,13 +567,18 @@ impl LiveBackend {
 
             let mut eof_detected = false;
             let mut ab_wrap_to: Option<u64> = None;
-            let mut state_changed = false;
             let mut error_toast: Option<String> = None;
+            let mut cinema_fallback_id: Option<String> = None;
             let current_media_id: Option<String>;
 
             {
                 let mut player = self.inner.player.write();
-                current_media_id = player.snapshot.current_track.as_ref().map(|t| t.id.clone());
+                current_media_id = match player.snapshot.axis {
+                    AppAxis::Music => player.snapshot.current_track.as_ref().map(|t| t.id.clone()),
+                    AppAxis::YouTube => {
+                        player.snapshot.current_video.as_ref().map(|v| v.id.clone())
+                    }
+                };
 
                 if metrics.status == PlaybackStatus::Playing
                     || metrics.status == PlaybackStatus::Loading
@@ -508,7 +607,12 @@ impl LiveBackend {
                         state_changed = true;
                     }
                 } else if matches!(metrics.status, PlaybackStatus::Error(_)) {
-                    if player.snapshot.status != metrics.status {
+                    if is_synced_cinema {
+                        cinema_fallback_id = current_media_id.clone();
+                        if let PlaybackStatus::Error(ref msg) = metrics.status {
+                            tracing::warn!(error = %msg, "synced native cinema audio failed; falling back to muxed browser");
+                        }
+                    } else if player.snapshot.status != metrics.status {
                         if let PlaybackStatus::Error(ref msg) = metrics.status {
                             error_toast = Some(msg.clone());
                         }
@@ -527,12 +631,23 @@ impl LiveBackend {
                         PlaybackStatus::Error(_) | PlaybackStatus::Stopped
                     )
                 {
-                    player.snapshot.status = PlaybackStatus::Stopped;
-                    state_changed = true;
+                    if is_synced_cinema {
+                        cinema_fallback_id = current_media_id.clone();
+                    } else {
+                        player.snapshot.status = PlaybackStatus::Stopped;
+                        state_changed = true;
+                    }
                 }
             }
 
+            if let Some(vid) = cinema_fallback_id {
+                self.fallback_cinema_to_muxed(&vid, false);
+                return;
+            }
+
             if let Some(target_ms) = ab_wrap_to {
+                self.inner.audio.cancel_next();
+                *self.inner.gapless_prepared_id.lock() = None;
                 self.inner.audio.seek_ms(target_ms);
             }
 
@@ -544,7 +659,8 @@ impl LiveBackend {
             }
 
             // SponsorBlock auto-skip on Music axis.
-            if metrics.status == PlaybackStatus::Playing
+            if axis == AppAxis::Music
+                && metrics.status == PlaybackStatus::Playing
                 && self.inner.config.read().sponsorblock_music_skip
             {
                 if let Some(media_id) = current_media_id.as_deref() {
@@ -584,6 +700,11 @@ impl LiveBackend {
                 }
             }
 
+            // Gapless next-track pre-resolve at >= 75% progress on Music axis.
+            if axis == AppAxis::Music && metrics.status == PlaybackStatus::Playing {
+                self.maybe_prepare_gapless_next(metrics.position_ms, metrics.duration_ms);
+            }
+
             // Push live 64-band FFT spectrum while playing.
             if metrics.status == PlaybackStatus::Playing {
                 let (bands, peak) = self.inner.audio.spectrum();
@@ -594,33 +715,335 @@ impl LiveBackend {
                 });
             }
 
-            if eof_detected
-                && !self
-                    .inner
-                    .eof_in_flight
-                    .swap(true, Ordering::AcqRel)
-            {
-                let bg = self.clone();
-                tokio::spawn(async move {
-                    bg.handle_track_eof().await;
-                    bg.inner.eof_in_flight.store(false, Ordering::Release);
-                });
+            // Push ~10 Hz loudness meter and Cinema VideoSync clock frames.
+            if tick_count % 2 == 0 {
+                if metrics.status == PlaybackStatus::Playing {
+                    self.emit_ws(WsEvent::Loudness(self.inner.audio.loudness()));
+                }
+                if is_synced_cinema && (metrics.status == PlaybackStatus::Playing || state_changed)
+                {
+                    let mut frame = self.inner.audio.sync_clock();
+                    frame.sync_epoch = self.current_sync_epoch();
+                    if frame.media_id.is_empty() {
+                        if let Some(id) = current_media_id.as_ref() {
+                            frame.media_id = id.clone();
+                        }
+                    }
+                    self.emit_ws(WsEvent::VideoSync(frame));
+                }
             }
 
-            if state_changed || tick_count % 8 == 0 {
+            if state_changed || (metrics.status == PlaybackStatus::Playing && tick_count % 10 == 0)
+            {
+                self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
+            }
+
+            if eof_detected && !self.inner.eof_in_flight.swap(true, Ordering::AcqRel) {
+                if axis == AppAxis::Music {
+                    let bg = self.clone();
+                    tokio::spawn(async move {
+                        bg.handle_track_eof().await;
+                        bg.inner.eof_in_flight.store(false, Ordering::Release);
+                    });
+                } else {
+                    self.inner.player.write().set_status(PlaybackStatus::Stopped);
+                    if self.disarm_end_of_track_sleep_timer() {
+                        self.inner.audio.set_sleep_fade_gain(1.0);
+                        self.emit_ws(WsEvent::Toast {
+                            level: "info".to_string(),
+                            message: "Sleep timer paused playback at end of track.".to_string(),
+                        });
+                    }
+                    if is_synced_cinema {
+                        let mut frame = self.inner.audio.sync_clock();
+                        frame.sync_epoch = self.current_sync_epoch();
+                        frame.running = false;
+                        if frame.media_id.is_empty() {
+                            if let Some(id) = current_media_id {
+                                frame.media_id = id;
+                            }
+                        }
+                        self.emit_ws(WsEvent::VideoSync(frame));
+                    }
+                    self.inner.eof_in_flight.store(false, Ordering::Release);
+                    state_changed = true;
+                }
+            }
+
+            if state_changed || tick_count % 10 == 0 {
                 let snap = self.current_snapshot();
                 self.refresh_smtc_state(&snap);
                 self.maybe_update_discord(&snap);
-                if state_changed || (metrics.status == PlaybackStatus::Playing && tick_count % 8 == 0)
+                if state_changed || (metrics.status == PlaybackStatus::Playing && tick_count % 10 == 0)
                 {
                     self.emit_ws(WsEvent::State(snap));
                 }
             }
-        } else if tick_count % 10 == 0 {
+        } else if tick_count % 12 == 0 {
             let snap = self.current_snapshot();
             self.refresh_smtc_state(&snap);
             self.maybe_update_discord(&snap);
         }
+    }
+
+    async fn tick_sleep_timer(&self) {
+        let action = {
+            let mut timer = self.inner.sleep_timer.lock();
+            match &timer.mode {
+                SleepTimerMode::Off | SleepTimerMode::EndOfTrack => None,
+                SleepTimerMode::Minutes { deadline, .. } => {
+                    let remaining_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64;
+                    if remaining_ms == 0 {
+                        timer.mode = SleepTimerMode::Off;
+                        Some(None)
+                    } else if remaining_ms <= 15_000 {
+                        let progress = 1.0 - (remaining_ms as f64 / 15_000.0);
+                        let gain = (0.5 * (1.0 + (std::f64::consts::PI * progress).cos())) as f32;
+                        Some(Some(gain.clamp(0.0, 1.0)))
+                    } else {
+                        Some(Some(1.0))
+                    }
+                }
+            }
+        };
+
+        match action {
+            Some(Some(gain)) => {
+                self.inner.audio.set_sleep_fade_gain(gain);
+            }
+            Some(None) => {
+                let _ = self.pause().await;
+                self.inner.audio.set_sleep_fade_gain(1.0);
+                self.emit_ws(WsEvent::Toast {
+                    level: "info".to_string(),
+                    message: "Sleep timer paused playback.".to_string(),
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn disarm_end_of_track_sleep_timer(&self) -> bool {
+        let mut timer = self.inner.sleep_timer.lock();
+        if matches!(timer.mode, SleepTimerMode::EndOfTrack) {
+            timer.mode = SleepTimerMode::Off;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn compute_sleep_status(&self) -> SleepTimerStatus {
+        let mode = self.inner.sleep_timer.lock().mode.clone();
+        match mode {
+            SleepTimerMode::Off => SleepTimerStatus {
+                active: false,
+                mode: "off".to_string(),
+                remaining_ms: 0,
+                fading: false,
+            },
+            SleepTimerMode::Minutes {
+                deadline,
+                mode_label,
+            } => {
+                let remaining_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                SleepTimerStatus {
+                    active: true,
+                    mode: mode_label,
+                    remaining_ms,
+                    fading: remaining_ms > 0 && remaining_ms <= 15_000,
+                }
+            }
+            SleepTimerMode::EndOfTrack => {
+                let remaining_ms = {
+                    let player = self.inner.player.read();
+                    if matches!(
+                        player.snapshot.status,
+                        PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Loading
+                    ) {
+                        player
+                            .snapshot
+                            .duration_ms
+                            .saturating_sub(player.snapshot.position_ms)
+                    } else {
+                        0
+                    }
+                };
+                SleepTimerStatus {
+                    active: true,
+                    mode: "end_of_track".to_string(),
+                    remaining_ms,
+                    fading: false,
+                }
+            }
+        }
+    }
+
+    fn handle_gapless_promotions(&self) -> bool {
+        let promotions = self.inner.audio.drain_promotions();
+        if promotions.is_empty() {
+            return false;
+        }
+        let mut promoted_any = false;
+        for promo in promotions {
+            let sleep_triggered = self.disarm_end_of_track_sleep_timer();
+            let (prev_track, next_track, outcome) = {
+                let mut player = self.inner.player.write();
+                if player.snapshot.axis != AppAxis::Music {
+                    continue;
+                }
+                let prev = player.snapshot.current_track.clone();
+                let outcome = player.next();
+                if outcome != Advance::Stopped {
+                    if promo.duration_ms > 0 {
+                        player.snapshot.duration_ms = promo.duration_ms;
+                    }
+                    if !promo.codec_info.is_empty() {
+                        player.snapshot.codec_info = promo.codec_info.clone();
+                    }
+                    player.snapshot.position_ms = 0;
+                    player.snapshot.status = if sleep_triggered {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Playing
+                    };
+                }
+                let next = player.snapshot.current_track.clone();
+                (prev, next, outcome)
+            };
+
+            if sleep_triggered {
+                self.inner.audio.pause();
+                self.inner.audio.set_sleep_fade_gain(1.0);
+                self.emit_ws(WsEvent::Toast {
+                    level: "info".to_string(),
+                    message: "Sleep timer paused playback at end of track.".to_string(),
+                });
+            }
+
+            if let Some(prev) = prev_track {
+                if prev.duration_ms > 0 {
+                    let _ = self.inner.db.record_play(&prev, prev.duration_ms);
+                }
+            }
+            *self.inner.gapless_prepared_id.lock() = None;
+
+            if outcome != Advance::Stopped {
+                if let Some(mut track) = next_track {
+                    self.hydrate_track(&mut track);
+                    {
+                        let mut player = self.inner.player.write();
+                        player.snapshot.cache_hit = track.is_cached;
+                        player.snapshot.current_track = Some(track.clone());
+                    }
+                    *self.inner.audio_media_id.write() = Some(track.id.clone());
+                    self.bump_sync_epoch();
+                    {
+                        let mut sponsors = self.inner.active_sponsors.write();
+                        sponsors.media_id = track.id.clone();
+                        sponsors.segments.clear();
+                        sponsors.skipped_uuids.clear();
+                    }
+                    if !sleep_triggered {
+                        let _ = self.inner.db.record_play(&track, 0);
+                    }
+                    let thumb = (!track.thumbnail_url.is_empty()).then(|| track.thumbnail_url.clone());
+                    self.spawn_palette_update(track.id.clone(), thumb);
+                    if self.inner.config.read().sponsorblock_music_skip {
+                        self.spawn_sponsor_prefetch(track.id.clone(), AppAxis::Music);
+                    }
+                }
+                self.persist_queue_best_effort();
+                promoted_any = true;
+            }
+        }
+        promoted_any
+    }
+
+    fn maybe_prepare_gapless_next(&self, position_ms: u64, duration_ms: u64) {
+        if duration_ms <= 5_000 || position_ms.saturating_mul(100) < duration_ms.saturating_mul(75)
+        {
+            return;
+        }
+        let next_track = {
+            let player = self.inner.player.read();
+            if player.snapshot.axis != AppAxis::Music || player.snapshot.ab_loop.is_some() {
+                return;
+            }
+            match player.peek_next() {
+                Some(t) => t,
+                None => return,
+            }
+        };
+
+        {
+            let mut prepared = self.inner.gapless_prepared_id.lock();
+            if prepared.as_deref() == Some(next_track.id.as_str()) {
+                return;
+            }
+            if self.inner.gapless_prepare_in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            *prepared = Some(next_track.id.clone());
+        }
+
+        let play_gen = self.inner.play_generation.load(Ordering::Acquire);
+        let bg = self.clone();
+        let next_id = next_track.id.clone();
+        let next_duration_ms = next_track.duration_ms;
+
+        tokio::spawn(async move {
+            let cached = bg.inner.cache.read().get_cached_file(&next_id);
+            if let Some((path, mime)) = cached {
+                let still_valid = bg.inner.play_generation.load(Ordering::Acquire) == play_gen
+                    && bg.inner.player.read().snapshot.axis == AppAxis::Music
+                    && bg.inner.player.read().snapshot.ab_loop.is_none();
+                if still_valid {
+                    let codec = format!("Cached · {mime}");
+                    if let Err(err) = bg.inner.audio.prepare_next_with_id(
+                        AudioInput::File(path),
+                        next_duration_ms,
+                        codec,
+                        None,
+                        Some(next_id.clone()),
+                    ) {
+                        tracing::debug!(track_id = %next_id, error = %err, "gapless prepare cached next failed");
+                    }
+                }
+                bg.inner.gapless_prepare_in_flight.store(false, Ordering::Release);
+                return;
+            }
+
+            let it = bg.innertube();
+            match it.resolve_audio(&next_id).await {
+                Ok(stream) => {
+                    let still_valid = bg.inner.play_generation.load(Ordering::Acquire) == play_gen
+                        && bg.inner.player.read().snapshot.axis == AppAxis::Music
+                        && bg.inner.player.read().snapshot.ab_loop.is_none();
+                    if still_valid {
+                        let codec_info = format_codec_info(&stream);
+                        let input = bg.url_input_with_refresh(&next_id, stream.url);
+                        if let Err(err) = bg.inner.audio.prepare_next_with_id(
+                            input,
+                            next_duration_ms,
+                            codec_info,
+                            stream.loudness_lkfs,
+                            Some(next_id.clone()),
+                        ) {
+                            tracing::debug!(track_id = %next_id, error = %err, "gapless prepare remote next failed");
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(track_id = %next_id, error = %err, "gapless pre-resolve failed");
+                }
+            }
+            bg.inner.gapless_prepare_in_flight.store(false, Ordering::Release);
+        });
     }
 
     async fn handle_track_eof(&self) {
@@ -631,6 +1054,23 @@ impl LiveBackend {
             if listen_ms > 0 {
                 let _ = self.inner.db.record_play(&track, listen_ms);
             }
+        }
+
+        if self.disarm_end_of_track_sleep_timer() {
+            self.inner.audio.set_sleep_fade_gain(1.0);
+            {
+                let mut player = self.inner.player.write();
+                player.set_status(PlaybackStatus::Paused);
+            }
+            let snap = self.current_snapshot();
+            self.refresh_smtc_state(&snap);
+            self.maybe_update_discord(&snap);
+            self.emit_ws(WsEvent::State(snap));
+            self.emit_ws(WsEvent::Toast {
+                level: "info".to_string(),
+                message: "Sleep timer paused playback at end of track.".to_string(),
+            });
+            return;
         }
 
         if let Err(err) = self.next().await {
@@ -646,6 +1086,66 @@ impl LiveBackend {
                 .read()
                 .audio_engine
                 .eq_ignore_ascii_case("native")
+    }
+
+    fn should_use_browser_audio(&self) -> bool {
+        !self.should_use_native_audio()
+    }
+
+    fn should_use_synced_cinema_audio(&self) -> bool {
+        !self.should_use_browser_audio() && self.inner.config.read().video_sync_native_audio
+    }
+
+    fn is_native_playback_active(&self, axis: AppAxis) -> bool {
+        self.should_use_native_audio()
+            && (axis == AppAxis::Music
+                || (axis == AppAxis::YouTube
+                    && *self.inner.video_mode.read() == Some(CinemaVideoMode::SyncedNative)))
+    }
+
+    fn bump_sync_epoch(&self) -> u64 {
+        let audio_epoch = self.inner.audio.sync_clock().sync_epoch;
+        let next = self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let target = next.max(audio_epoch + 1);
+        self.inner.sync_epoch.fetch_max(target, Ordering::AcqRel);
+        target
+    }
+
+    fn current_sync_epoch(&self) -> u64 {
+        let audio_epoch = self.inner.audio.sync_clock().sync_epoch;
+        self.inner
+            .sync_epoch
+            .fetch_max(audio_epoch, Ordering::AcqRel)
+            .max(audio_epoch)
+    }
+
+    fn url_input_with_refresh(&self, media_id: &str, url: String) -> AudioInput {
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                let backend = self.clone();
+                let id = media_id.to_string();
+                let refresh: UrlRefreshFn = Arc::new(move || {
+                    let it = backend.innertube();
+                    it.invalidate_stream(&id);
+                    let id_inner = id.clone();
+                    rt.block_on(async move {
+                        it.resolve_audio(&id_inner).await.ok().map(|s| s.url)
+                    })
+                });
+                AudioInput::UrlWithRefresh { url, refresh }
+            }
+            Err(_) => AudioInput::Url(url),
+        }
+    }
+
+    fn current_audio_output_state(&self) -> AudioOutputState {
+        let (dev_id, dev_name, exclusive_active) = self.inner.audio.active_output_info();
+        let devices = self.inner.audio.list_output_devices();
+        AudioOutputState {
+            active_device: dev_id.unwrap_or(dev_name),
+            exclusive_active,
+            devices,
+        }
     }
 
     fn ensure_youtube_enabled(&self) -> BackendResult<()> {
@@ -680,12 +1180,37 @@ impl LiveBackend {
 
     fn current_snapshot(&self) -> PlaybackSnapshot {
         let mut snap = self.inner.player.read().snapshot.clone();
+        let native = self.should_use_native_audio();
+        let (_dev_id, dev_name, excl_active) = self.inner.audio.active_output_info();
         snap.ram_mb = rytm_win::memory::current_process_ram_mb();
-        snap.audio_engine = if self.should_use_native_audio() {
+        snap.audio_engine = if native {
             "rust-cpal-symphonia".to_string()
         } else {
             "browser-html5".to_string()
         };
+        snap.sync_epoch = self.current_sync_epoch();
+        snap.audio_media_id = if native {
+            self.inner.audio_media_id.read().clone()
+        } else {
+            None
+        };
+        snap.video_mode = if snap.axis == AppAxis::YouTube {
+            *self.inner.video_mode.read()
+        } else {
+            None
+        };
+        snap.signal_path = if native {
+            Some(self.inner.audio.signal_path())
+        } else {
+            None
+        };
+        snap.loudness = if native {
+            Some(self.inner.audio.loudness())
+        } else {
+            None
+        };
+        snap.output_device = Some(dev_name);
+        snap.wasapi_exclusive_active = native && excl_active;
         snap
     }
 
@@ -722,7 +1247,7 @@ impl LiveBackend {
                     guard.media_id = Some(video.id.clone());
                     guard.title = video.title.clone();
                     guard.artist = Some(video.channel.clone()).filter(|s| !s.is_empty());
-                    guard.album = Some("RustYoutube".to_string());
+                    guard.album = Some("YouTube".to_string());
                     guard.cover_url =
                         Some(video.thumbnail_url.clone()).filter(|s| !s.is_empty());
                     guard.duration_ms = (snap.duration_ms > 0).then_some(snap.duration_ms);
@@ -808,10 +1333,13 @@ impl LiveBackend {
                     start_ms,
                     end_ms,
                     large_image: Some(track.thumbnail_url.clone()).filter(|s| !s.is_empty()),
-                    large_text: track.album.clone().or_else(|| Some("KODAMA Music".into())),
+                    large_text: track
+                        .album
+                        .clone()
+                        .or_else(|| Some("UltraFastYT Music".into())),
                     small_image: None,
                     small_text: Some(if snap.status == PlaybackStatus::Playing {
-                        "Listening on rytm".into()
+                        "Listening on UltraFastYT".into()
                     } else {
                         "Paused".into()
                     }),
@@ -827,9 +1355,13 @@ impl LiveBackend {
                     start_ms,
                     end_ms,
                     large_image: Some(video.thumbnail_url.clone()).filter(|s| !s.is_empty()),
-                    large_text: Some("RustYoutube Cinema".into()),
+                    large_text: Some("YouTube Cinema".into()),
                     small_image: None,
-                    small_text: Some("Watching on ryt".into()),
+                    small_text: Some(if snap.status == PlaybackStatus::Playing {
+                        "Watching on UltraFastYT".into()
+                    } else {
+                        "Paused".into()
+                    }),
                 }
             }
         };
@@ -879,6 +1411,10 @@ impl LiveBackend {
 
     async fn start_music_track(&self, mut track: Track, start_pos_ms: Option<u64>) {
         let play_gen = self.inner.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
+        self.inner.audio.cancel_next();
+        *self.inner.gapless_prepared_id.lock() = None;
+        *self.inner.video_mode.write() = None;
         self.hydrate_track(&mut track);
 
         let initial_pos = start_pos_ms.unwrap_or(0);
@@ -901,6 +1437,7 @@ impl LiveBackend {
         }
 
         if !self.should_use_native_audio() {
+            *self.inner.audio_media_id.write() = None;
             {
                 let mut player = self.inner.player.write();
                 player.snapshot.position_ms = initial_pos;
@@ -916,8 +1453,12 @@ impl LiveBackend {
         }
 
         // Stop any previous native audio stream immediately so track switches never overlap.
+        self.inner.audio.set_sleep_fade_gain(1.0);
         self.inner.audio.stop();
         *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+        self.inner.audio.set_active_media_id(Some(track.id.clone()));
+        *self.inner.audio_media_id.write() = Some(track.id.clone());
+        self.bump_sync_epoch();
 
         // Check local LRU audio cache first for instant playback.
         let cached = self.inner.cache.read().get_cached_file(&track.id);
@@ -982,8 +1523,9 @@ impl LiveBackend {
                     }
                     let codec_info = format_codec_info(&stream);
                     bg.inner.audio.set_track_loudness_lkfs(stream.loudness_lkfs);
+                    let input = bg.url_input_with_refresh(&track_id, stream.url);
                     match bg.inner.audio.play_source(
-                        AudioInput::Url(stream.url),
+                        input,
                         duration_ms,
                         codec_info.clone(),
                     ) {
@@ -1028,6 +1570,168 @@ impl LiveBackend {
                         message: msg,
                     });
                     bg.emit_ws(WsEvent::State(bg.current_snapshot()));
+                }
+            }
+        });
+    }
+
+    fn fallback_cinema_to_muxed(&self, video_id: &str, start_paused: bool) {
+        self.inner.audio.stop();
+        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+        *self.inner.audio_media_id.write() = None;
+        *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
+        self.bump_sync_epoch();
+        {
+            let mut player = self.inner.player.write();
+            if player.snapshot.axis == AppAxis::YouTube
+                && player
+                    .snapshot
+                    .current_video
+                    .as_ref()
+                    .is_some_and(|v| v.id == video_id)
+            {
+                player.set_status(if start_paused {
+                    PlaybackStatus::Paused
+                } else {
+                    PlaybackStatus::Playing
+                });
+                player.snapshot.codec_info = "Cinema Video".to_string();
+            }
+        }
+        let snap = self.current_snapshot();
+        self.refresh_smtc_state(&snap);
+        self.maybe_update_discord(&snap);
+        self.emit_ws(WsEvent::State(snap));
+    }
+
+    fn start_youtube_synced_audio(
+        &self,
+        video: VideoItem,
+        start_pos_ms: Option<u64>,
+        start_paused: bool,
+    ) {
+        let video_id = video.id.clone();
+        let duration_ms = video.duration_ms;
+        let initial_pos = start_pos_ms.unwrap_or(0);
+        let seq = self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let play_gen = self.inner.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
+
+        self.inner.audio.set_sleep_fade_gain(1.0);
+        self.inner.audio.stop();
+        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+        *self.inner.gapless_prepared_id.lock() = None;
+        self.inner.audio.set_active_media_id(Some(video_id.clone()));
+        *self.inner.audio_media_id.write() = Some(video_id.clone());
+        *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+        self.bump_sync_epoch();
+
+        let cached = self.inner.cache.read().get_cached_file(&video_id);
+        if let Some((path, mime)) = cached {
+            let codec = format!("Cached · {mime}");
+            self.inner.audio.set_track_loudness_lkfs(None);
+            match self
+                .inner
+                .audio
+                .play_source(AudioInput::File(path), duration_ms, codec.clone())
+            {
+                Ok(()) => {
+                    if initial_pos > 0 {
+                        self.inner.audio.seek_ms(initial_pos);
+                    }
+                    if start_paused {
+                        self.inner.audio.pause();
+                    }
+                    let mut player = self.inner.player.write();
+                    player.play_video(video);
+                    player.seek(initial_pos);
+                    player.snapshot.cache_hit = true;
+                    player.snapshot.codec_info = codec;
+                    player.set_status(if start_paused {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Loading
+                    });
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(video_id = %video_id, error = %err, "cached cinema audio failed; falling back to muxed");
+                    {
+                        let mut player = self.inner.player.write();
+                        player.play_video(video);
+                        player.seek(initial_pos);
+                    }
+                    self.fallback_cinema_to_muxed(&video_id, start_paused);
+                    return;
+                }
+            }
+        }
+
+        {
+            let mut player = self.inner.player.write();
+            player.play_video(video);
+            player.seek(initial_pos);
+            player.snapshot.cache_hit = false;
+            player.snapshot.codec_info = "Resolving Cinema Audio...".to_string();
+            player.set_status(if start_paused {
+                PlaybackStatus::Paused
+            } else {
+                PlaybackStatus::Loading
+            });
+        }
+
+        let bg = self.clone();
+        tokio::spawn(async move {
+            let innertube = bg.innertube();
+            match innertube.resolve_audio(&video_id).await {
+                Ok(stream) => {
+                    let still_current = bg.inner.active_video_seq.load(Ordering::Acquire) == seq
+                        && bg.inner.play_generation.load(Ordering::Acquire) == play_gen
+                        && bg.inner.player.read().snapshot.axis == AppAxis::YouTube
+                        && bg.should_use_synced_cinema_audio();
+                    if !still_current {
+                        return;
+                    }
+                    let codec_info = format_codec_info(&stream);
+                    bg.inner.audio.set_track_loudness_lkfs(stream.loudness_lkfs);
+                    let input = bg.url_input_with_refresh(&video_id, stream.url);
+                    match bg
+                        .inner
+                        .audio
+                        .play_source(input, duration_ms, codec_info.clone())
+                    {
+                        Ok(()) => {
+                            if initial_pos > 0 {
+                                bg.inner.audio.seek_ms(initial_pos);
+                            }
+                            if start_paused {
+                                bg.inner.audio.pause();
+                            }
+                            {
+                                let mut player = bg.inner.player.write();
+                                player.snapshot.cache_hit = false;
+                                player.snapshot.codec_info = codec_info;
+                                player.snapshot.position_ms = initial_pos;
+                            }
+                            let snap = bg.current_snapshot();
+                            bg.refresh_smtc_state(&snap);
+                            bg.maybe_update_discord(&snap);
+                            bg.emit_ws(WsEvent::State(snap));
+                        }
+                        Err(err) => {
+                            tracing::warn!(video_id = %video_id, error = %err, "cinema native play_source failed; falling back to muxed");
+                            bg.fallback_cinema_to_muxed(&video_id, start_paused);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let still_current = bg.inner.active_video_seq.load(Ordering::Acquire) == seq
+                        && bg.inner.play_generation.load(Ordering::Acquire) == play_gen
+                        && bg.inner.player.read().snapshot.axis == AppAxis::YouTube;
+                    if !still_current {
+                        return;
+                    }
+                    tracing::warn!(video_id = %video_id, error = %err, "cinema audio resolution failed; falling back to muxed");
+                    bg.fallback_cinema_to_muxed(&video_id, start_paused);
                 }
             }
         });
@@ -1118,6 +1822,9 @@ impl LiveBackend {
     }
 
     async fn advance_with_radio(&self) -> BackendResult<PlaybackSnapshot> {
+        self.inner.audio.cancel_next();
+        *self.inner.gapless_prepared_id.lock() = None;
+
         let (outcome, next_track, seed_id, autoplay_radio) = {
             let mut player = self.inner.player.write();
             let seed_id = player
@@ -1134,6 +1841,11 @@ impl LiveBackend {
         match outcome {
             Advance::Restarted => {
                 if self.should_use_native_audio() {
+                    self.inner
+                        .audio
+                        .set_active_media_id(next_track.as_ref().map(|t| t.id.clone()));
+                    *self.inner.audio_media_id.write() = next_track.as_ref().map(|t| t.id.clone());
+                    self.bump_sync_epoch();
                     self.inner.audio.seek_ms(0);
                     self.inner.audio.resume();
                 }
@@ -1190,6 +1902,8 @@ impl LiveBackend {
                     }
                 }
                 self.inner.audio.stop();
+                *self.inner.audio_media_id.write() = None;
+                *self.inner.video_mode.write() = None;
             }
         }
 
@@ -1198,6 +1912,244 @@ impl LiveBackend {
         self.refresh_smtc_state(&snap);
         self.emit_ws(WsEvent::State(snap.clone()));
         Ok(snap)
+    }
+
+    async fn build_popular_mixes(
+        &self,
+        raw_mixes: Vec<MusicShelfPlaylist>,
+        known_ids: &HashSet<String>,
+        fallback_mood: &str,
+    ) -> Vec<PopularMix> {
+        let mut selected: Vec<MusicShelfPlaylist> = raw_mixes.into_iter().take(16).collect();
+        let hydrate_count = selected.len().min(4);
+        let it = self.innertube();
+
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, mix) in selected.iter().take(hydrate_count).enumerate() {
+            let client = it.clone();
+            let id = mix.id.clone();
+            set.spawn(async move {
+                let res = client.music_playlist(&id).await.ok();
+                (idx, res)
+            });
+        }
+
+        let mut hydrated: HashMap<usize, Vec<Track>> = HashMap::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((idx, Some(remote))) = joined {
+                hydrated.insert(idx, remote.tracks);
+            }
+        }
+
+        selected
+            .drain(..)
+            .enumerate()
+            .map(|(idx, mix)| {
+                let subtitle = mix.subtitle.clone().unwrap_or_default();
+                let inferred_mood = if fallback_mood != "all" {
+                    fallback_mood.to_string()
+                } else {
+                    infer_mix_mood(&mix.title, &subtitle)
+                };
+                if let Some(mut tracks) = hydrated.remove(&idx) {
+                    self.hydrate_tracks(&mut tracks);
+                    let total = tracks.len();
+                    let unheard = tracks.iter().filter(|t| !known_ids.contains(&t.id)).count();
+                    let unheard_ratio = (total > 0).then_some(unheard as f32 / total as f32);
+                    let count_hint = u32::try_from(total).ok();
+                    tracks.truncate(12);
+                    PopularMix {
+                        id: mix.id,
+                        title: mix.title,
+                        subtitle,
+                        thumbnail_url: mix.thumbnail_url,
+                        mood: inferred_mood,
+                        track_count_hint: count_hint,
+                        unheard_ratio,
+                        tracks,
+                    }
+                } else {
+                    PopularMix {
+                        id: mix.id,
+                        title: mix.title,
+                        subtitle,
+                        thumbnail_url: mix.thumbnail_url,
+                        mood: inferred_mood,
+                        track_count_hint: None,
+                        unheard_ratio: None,
+                        tracks: Vec::new(),
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+fn normalize_discover_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "new_artists" | "new-artists" | "new_artists_only" => "new_artists",
+        "taste_bridge" | "bridge" => "taste_bridge",
+        _ => "unheard_radar",
+    }
+}
+
+fn mood_search_queries(mood: Option<&str>) -> (&'static str, Vec<String>) {
+    match mood
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("all") => (
+            "all",
+            vec![
+                "indie electronic discovery".to_string(),
+                "city pop late night".to_string(),
+                "acoustic sessions live".to_string(),
+            ],
+        ),
+        Some("night-drive") | Some("night_drive") => (
+            "night-drive",
+            vec![
+                "night drive synthwave mix".to_string(),
+                "midnight electronic chill".to_string(),
+            ],
+        ),
+        Some("deep-focus") | Some("deep_focus") => (
+            "deep-focus",
+            vec![
+                "deep focus ambient instrumental".to_string(),
+                "study beats instrumental".to_string(),
+            ],
+        ),
+        Some("city-pop") | Some("city_pop") => (
+            "city-pop",
+            vec![
+                "japanese city pop".to_string(),
+                "80s city pop groove".to_string(),
+            ],
+        ),
+        Some("jazz") => (
+            "jazz",
+            vec![
+                "late night jazz trio".to_string(),
+                "nu jazz instrumental".to_string(),
+            ],
+        ),
+        Some("acoustic") => (
+            "acoustic",
+            vec![
+                "acoustic chill session".to_string(),
+                "unplugged indie folk".to_string(),
+            ],
+        ),
+        Some("indie") => (
+            "indie",
+            vec![
+                "indie gems underground".to_string(),
+                "dream pop indie".to_string(),
+            ],
+        ),
+        Some("energy") => (
+            "energy",
+            vec![
+                "high energy workout electronic".to_string(),
+                "upbeat drum and bass".to_string(),
+            ],
+        ),
+        Some(custom) => (
+            "custom",
+            vec![
+                format!("{custom} discovery"),
+                format!("{custom} mix"),
+            ],
+        ),
+    }
+}
+
+fn infer_mix_mood(title: &str, subtitle: &str) -> String {
+    let hay = format!("{} {}", title, subtitle).to_ascii_lowercase();
+    if hay.contains("night") || hay.contains("drive") || hay.contains("midnight") {
+        "night-drive".to_string()
+    } else if hay.contains("focus") || hay.contains("ambient") || hay.contains("study") {
+        "deep-focus".to_string()
+    } else if hay.contains("city pop") || hay.contains("city-pop") {
+        "city-pop".to_string()
+    } else if hay.contains("jazz") {
+        "jazz".to_string()
+    } else if hay.contains("acoustic") || hay.contains("chill") {
+        "acoustic".to_string()
+    } else if hay.contains("indie") {
+        "indie".to_string()
+    } else if hay.contains("workout") || hay.contains("energy") {
+        "energy".to_string()
+    } else {
+        "all".to_string()
+    }
+}
+
+fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15_u64;
+    if state == 0 {
+        state = 0xD1B5_4A32_D192_ED03;
+    }
+    for i in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+fn local_track_id(path: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!("local:{hash:016x}")
+}
+
+/// Normalize the 4 legacy theme IDs to their canonical UltraFastYT names while
+/// allowing custom theme strings (e.g. `"aurora-shard"`) to round-trip cleanly.
+fn normalize_config_theme(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "studio-noir".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "obsidian-vinyl" => "studio-noir".to_string(),
+        "kyoto-paper" => "kyoto-washi".to_string(),
+        "oled-pure" => "oled-ink".to_string(),
+        "phosphor-studio" => "amber-tape".to_string(),
+        other if CANONICAL_THEMES.contains(&other) => other.to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn sanitize_crossfade(secs: f32) -> f32 {
+    if secs.is_finite() {
+        secs.clamp(0.0, 12.0)
+    } else {
+        0.0
+    }
+}
+
+fn stream_resolution_from_resolved(resolved: ResolvedStream) -> StreamResolution {
+    StreamResolution {
+        url: resolved.url,
+        mime_type: resolved.mime_type,
+        content_length: resolved.content_length,
+        bitrate: resolved.bitrate,
+        codec: resolved.codec,
+        is_video: resolved.is_video,
+        itag: resolved.itag,
+        is_hls: resolved.is_hls,
     }
 }
 
@@ -1305,7 +2257,6 @@ fn track_from_video(video: &VideoItem) -> Track {
     }
 }
 
-#[cfg(feature = "rustyoutube")]
 fn video_from_track(track: &Track) -> VideoItem {
     VideoItem {
         id: track.id.clone(),
@@ -1377,7 +2328,11 @@ impl RytmBackend for LiveBackend {
     }
 
     fn get_config(&self) -> BoxedFut<'_, BackendResult<AppConfig>> {
-        Box::pin(async { Ok(self.inner.config.read().clone()) })
+        Box::pin(async {
+            let mut cfg = self.inner.config.read().clone();
+            cfg.theme = normalize_config_theme(&cfg.theme);
+            Ok(cfg)
+        })
     }
 
     #[allow(unused_mut)]
@@ -1387,20 +2342,32 @@ impl RytmBackend for LiveBackend {
             {
                 config.youtube_axis_enabled = false;
             }
+            config.theme = normalize_config_theme(&config.theme);
+            config.eq.crossfade_secs = sanitize_crossfade(config.eq.crossfade_secs);
 
             self.inner
                 .config_manager
                 .save(&config)
                 .map_err(|e| BackendError::internal(format!("failed to save config: {e}")))?;
 
-            let (rebuild_innertube, rebuild_cache) = {
+            let (rebuild_innertube, rebuild_cache, output_changed, engine_changed, sync_pref_changed) = {
                 let prev = self.inner.config.read();
                 let it_changed = prev.yt_dlp_path != config.yt_dlp_path
                     || prev.cookies_path != config.cookies_path
                     || prev.invidious_url != config.invidious_url
                     || prev.locale != config.locale;
                 let cache_changed = prev.cache_max_mb != config.cache_max_mb;
-                (it_changed, cache_changed)
+                let output_changed = prev.audio_output_device != config.audio_output_device
+                    || prev.wasapi_exclusive != config.wasapi_exclusive;
+                let engine_changed = !prev.audio_engine.eq_ignore_ascii_case(&config.audio_engine);
+                let sync_pref_changed = prev.video_sync_native_audio != config.video_sync_native_audio;
+                (
+                    it_changed,
+                    cache_changed,
+                    output_changed,
+                    engine_changed,
+                    sync_pref_changed,
+                )
             };
 
             if rebuild_innertube {
@@ -1423,11 +2390,50 @@ impl RytmBackend for LiveBackend {
                 self.inner.discord.disconnect();
             }
 
+            let new_native = !self.inner.web_only && config.audio_engine.eq_ignore_ascii_case("native");
+            if engine_changed && !new_native {
+                self.inner.audio.stop();
+                *self.inner.audio_media_id.write() = None;
+            } else if (output_changed || (engine_changed && new_native)) && new_native {
+                if let Err(err) = self.inner.audio.set_output_device(
+                    config.audio_output_device.clone(),
+                    config.wasapi_exclusive,
+                ) {
+                    tracing::warn!(error = %err, "failed to switch audio output device in update_config");
+                }
+            }
+
             self.inner.audio.set_eq(config.eq.clone());
             self.inner.player.write().apply_eq(config.eq.clone());
             *self.inner.config.write() = config.clone();
 
-            self.emit_ws(WsEvent::State(self.current_snapshot()));
+            if (sync_pref_changed || engine_changed)
+                && self.inner.player.read().snapshot.axis == AppAxis::YouTube
+            {
+                if new_native && config.video_sync_native_audio {
+                    if *self.inner.video_mode.read() == Some(CinemaVideoMode::MuxedBrowser) {
+                        *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+                    }
+                } else if *self.inner.video_mode.read() == Some(CinemaVideoMode::SyncedNative) {
+                    let cur_vid = self
+                        .inner
+                        .player
+                        .read()
+                        .snapshot
+                        .current_video
+                        .as_ref()
+                        .map(|v| v.id.clone())
+                        .unwrap_or_default();
+                    let paused = self.inner.player.read().snapshot.status == PlaybackStatus::Paused;
+                    self.fallback_cinema_to_muxed(&cur_vid, paused);
+                }
+            }
+
+            let snap = self.current_snapshot();
+            if new_native {
+                self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
+            }
+            self.emit_ws(WsEvent::State(snap));
             Ok(config)
         })
     }
@@ -1633,7 +2639,227 @@ impl RytmBackend for LiveBackend {
         Box::pin(async move { self.compute_palette(&id, url).await })
     }
 
+    fn music_discover(
+        &self,
+        mode: String,
+        mood: Option<String>,
+        new_artists_only: bool,
+        reroll: u64,
+    ) -> BoxedFut<'_, BackendResult<DiscoveryFeed>> {
+        Box::pin(async move {
+            let norm_mode = normalize_discover_mode(&mode);
+            let filter_new_artists = new_artists_only || norm_mode == "new_artists";
+
+            let (known_ids, known_artists) = self
+                .inner
+                .db
+                .known_track_ids_and_artists(500)
+                .unwrap_or_default();
+
+            let mut seeds: Vec<Track> = Vec::new();
+            let mut seen_seed_ids: HashSet<String> = HashSet::new();
+            for t in self
+                .inner
+                .db
+                .list_history(24)
+                .unwrap_or_default()
+                .into_iter()
+                .chain(self.inner.db.list_liked().unwrap_or_default())
+            {
+                if !t.id.starts_with("local:") && seen_seed_ids.insert(t.id.clone()) {
+                    seeds.push(t);
+                    if seeds.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+            if !seeds.is_empty() {
+                let shift = (reroll as usize) % seeds.len();
+                seeds.rotate_left(shift);
+            }
+            let top_artist = seeds
+                .first()
+                .map(|t| t.artist.trim().to_string())
+                .filter(|s| !s.is_empty());
+            seeds.truncate(3);
+
+            let mood_clean = mood.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+            let (canon_mood, mut queries) = mood_search_queries(mood_clean.as_deref());
+            if norm_mode == "taste_bridge" {
+                if let Some(artist) = top_artist {
+                    let mood_kw = if canon_mood == "all" {
+                        "similar artists"
+                    } else {
+                        canon_mood
+                    };
+                    queries.insert(0, format!("{artist} {mood_kw}"));
+                }
+            }
+
+            let it = self.innertube();
+            let mut radio_set = tokio::task::JoinSet::new();
+            for seed in seeds {
+                let client = it.clone();
+                let seed_id = seed.id.clone();
+                let seed_title = seed.title.clone();
+                let seed_artist = seed.artist.clone();
+                let reason = if norm_mode == "taste_bridge" {
+                    format!("Taste Bridge from {seed_artist}")
+                } else {
+                    format!("Because you listened to {seed_title}")
+                };
+                radio_set.spawn(async move {
+                    let tracks = client.music_radio(&seed_id).await.unwrap_or_default();
+                    (tracks, reason, Some(seed_artist))
+                });
+            }
+
+            let mut search_set = tokio::task::JoinSet::new();
+            let mood_label = mood_clean
+                .clone()
+                .unwrap_or_else(|| canon_mood.to_string());
+            for q in queries.into_iter().take(3) {
+                let client = it.clone();
+                let reason = if canon_mood == "all" {
+                    "Fresh discovery radar".to_string()
+                } else {
+                    format!("Fresh {mood_label} discovery")
+                };
+                let label = Some(mood_label.clone());
+                search_set.spawn(async move {
+                    let res = client.music_search(&q).await.unwrap_or_default();
+                    (res.tracks, reason, label)
+                });
+            }
+
+            let mixes_fut = it.music_explore_mixes(mood_clean.as_deref());
+
+            let (raw_mixes_res, radio_batches, search_batches) = tokio::join!(
+                mixes_fut,
+                async {
+                    let mut out = Vec::new();
+                    while let Some(res) = radio_set.join_next().await {
+                        if let Ok(batch) = res {
+                            out.push(batch);
+                        }
+                    }
+                    out
+                },
+                async {
+                    let mut out = Vec::new();
+                    while let Some(res) = search_set.join_next().await {
+                        if let Ok(batch) = res {
+                            out.push(batch);
+                        }
+                    }
+                    out
+                }
+            );
+
+            let mut seen_candidates: HashSet<String> = HashSet::new();
+            let mut excluded_known_count = 0usize;
+            let mut discovered: Vec<DiscoveryTrack> = Vec::new();
+
+            for (tracks, reason, seed_label) in
+                radio_batches.into_iter().chain(search_batches.into_iter())
+            {
+                for mut track in tracks {
+                    if track.id.trim().is_empty() || !seen_candidates.insert(track.id.clone()) {
+                        continue;
+                    }
+                    if known_ids.contains(&track.id) {
+                        excluded_known_count += 1;
+                        continue;
+                    }
+                    let artist_norm = track.artist.trim().to_lowercase();
+                    let is_new_artist =
+                        !artist_norm.is_empty() && !known_artists.contains(&artist_norm);
+                    if filter_new_artists && !is_new_artist {
+                        continue;
+                    }
+                    self.hydrate_track(&mut track);
+                    discovered.push(DiscoveryTrack {
+                        track,
+                        reason: reason.clone(),
+                        is_new_artist,
+                        seed_label: seed_label.clone(),
+                    });
+                }
+            }
+
+            let shuffle_seed = reroll
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(discovered.len() as u64);
+            deterministic_shuffle(&mut discovered, shuffle_seed);
+            discovered.truncate(24);
+
+            let raw_mixes = raw_mixes_res.unwrap_or_default();
+            let mixes = self
+                .build_popular_mixes(raw_mixes, &known_ids, canon_mood)
+                .await;
+
+            Ok(DiscoveryFeed {
+                mode: norm_mode.to_string(),
+                mood: mood_clean,
+                excluded_known_count,
+                tracks: discovered,
+                mixes,
+            })
+        })
+    }
+
+    fn music_mixes(
+        &self,
+        mood: Option<String>,
+        _country: String,
+    ) -> BoxedFut<'_, BackendResult<Vec<PopularMix>>> {
+        Box::pin(async move {
+            let mood_clean = mood.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+            let (canon_mood, _) = mood_search_queries(mood_clean.as_deref());
+            let (known_ids, _) = self
+                .inner
+                .db
+                .known_track_ids_and_artists(500)
+                .unwrap_or_default();
+            let raw_mixes = self
+                .innertube()
+                .music_explore_mixes(mood_clean.as_deref())
+                .await
+                .map_err(map_innertube_err)?;
+            Ok(self
+                .build_popular_mixes(raw_mixes, &known_ids, canon_mood)
+                .await)
+        })
+    }
+
     // ---------------------------------------------------------------- youtube axis
+
+    fn youtube_home(&self, hide_shorts: bool) -> BoxedFut<'_, BackendResult<YouTubeHomeData>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            #[cfg(feature = "rustyoutube")]
+            {
+                let mut home = self
+                    .innertube()
+                    .youtube_home(hide_shorts)
+                    .await
+                    .map_err(map_innertube_err)?;
+                if hide_shorts {
+                    for section in &mut home.sections {
+                        let items = std::mem::take(&mut section.items);
+                        section.items = rytm_core::filter_shorts(items, true);
+                    }
+                    home.sections.retain(|s| !s.items.is_empty());
+                }
+                Ok(home)
+            }
+            #[cfg(not(feature = "rustyoutube"))]
+            {
+                let _ = hide_shorts;
+                Err(BackendError::YoutubeDisabled)
+            }
+        })
+    }
 
     fn youtube_search(
         &self,
@@ -1665,16 +2891,44 @@ impl RytmBackend for LiveBackend {
             self.ensure_youtube_enabled()?;
             #[cfg(feature = "rustyoutube")]
             {
-                self.innertube()
+                let mut details = self
+                    .innertube()
                     .youtube_video_details(&id)
                     .await
-                    .map_err(map_innertube_err)
+                    .map_err(map_innertube_err)?;
+                let hide_shorts = self.inner.config.read().hide_shorts;
+                details.related = rytm_core::filter_shorts(details.related, hide_shorts);
+                Ok(details)
             }
             #[cfg(not(feature = "rustyoutube"))]
             {
                 let _ = id;
                 Err(BackendError::YoutubeDisabled)
             }
+        })
+    }
+
+    fn youtube_streams(&self, id: String) -> BoxedFut<'_, BackendResult<VideoStreamCatalog>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            self.innertube()
+                .resolve_video_catalog(&id)
+                .await
+                .map_err(map_innertube_err)
+        })
+    }
+
+    fn youtube_captions(
+        &self,
+        id: String,
+        lang: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<String>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            self.innertube()
+                .fetch_captions_vtt(&id, lang.as_deref())
+                .await
+                .map_err(map_innertube_err)
         })
     }
 
@@ -1721,6 +2975,7 @@ impl RytmBackend for LiveBackend {
             self.ensure_youtube_enabled()?;
             #[cfg(feature = "rustyoutube")]
             {
+                let hide_shorts = self.inner.config.read().hide_shorts;
                 let subs = self.inner.db.list_subscriptions().map_err(map_db_err)?;
                 let innertube = self.innertube();
                 let mut set = tokio::task::JoinSet::new();
@@ -1742,7 +2997,12 @@ impl RytmBackend for LiveBackend {
                 items.sort_by(|a, b| b.published_text.cmp(&a.published_text));
                 if innertube.is_authenticated() {
                     match innertube.youtube.subscriptions_feed_authenticated().await {
-                        Ok(cloud) => return Ok(merge_videos_dedup(cloud, items)),
+                        Ok(cloud) => {
+                            return Ok(rytm_core::filter_shorts(
+                                merge_videos_dedup(cloud, items),
+                                hide_shorts,
+                            ))
+                        }
                         Err(err) => {
                             tracing::debug!(
                                 error = %err,
@@ -1751,7 +3011,7 @@ impl RytmBackend for LiveBackend {
                         }
                     }
                 }
-                Ok(items)
+                Ok(rytm_core::filter_shorts(items, hide_shorts))
             }
             #[cfg(not(feature = "rustyoutube"))]
             {
@@ -1798,6 +3058,158 @@ impl RytmBackend for LiveBackend {
         })
     }
 
+    fn youtube_comments(
+        &self,
+        id: String,
+        limit: usize,
+    ) -> BoxedFut<'_, BackendResult<Vec<YouTubeComment>>> {
+        Box::pin(async move {
+            let trimmed = id.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(BackendError::bad_request("video id must not be empty"));
+            }
+            #[cfg(feature = "rustyoutube")]
+            {
+                self.ensure_youtube_enabled()?;
+                let clamped = limit.clamp(1, 100);
+                self.innertube()
+                    .youtube_video_comments(&trimmed, clamped)
+                    .await
+                    .map_err(map_innertube_err)
+            }
+            #[cfg(not(feature = "rustyoutube"))]
+            {
+                let _ = limit;
+                Ok(Vec::new())
+            }
+        })
+    }
+
+    fn youtube_channel_videos(
+        &self,
+        channel_id: String,
+        hide_shorts: bool,
+    ) -> BoxedFut<'_, BackendResult<ChannelVideosPage>> {
+        Box::pin(async move {
+            let trimmed = channel_id.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(BackendError::bad_request("channel_id must not be empty"));
+            }
+            #[cfg(feature = "rustyoutube")]
+            {
+                self.ensure_youtube_enabled()?;
+                self.innertube()
+                    .youtube_channel_videos(&trimmed, hide_shorts)
+                    .await
+                    .map_err(map_innertube_err)
+            }
+            #[cfg(not(feature = "rustyoutube"))]
+            {
+                let _ = hide_shorts;
+                Ok(ChannelVideosPage {
+                    channel_id: trimmed,
+                    ..Default::default()
+                })
+            }
+        })
+    }
+
+    fn youtube_list_progress(&self) -> BoxedFut<'_, BackendResult<Vec<VideoProgressItem>>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            let rows = self
+                .inner
+                .db
+                .list_video_progress(200)
+                .map_err(map_db_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|row| VideoProgressItem {
+                    video_id: row.video_id,
+                    position_ms: row.position_ms,
+                    duration_ms: row.duration_ms,
+                    updated_at: row.updated_at,
+                })
+                .collect())
+        })
+    }
+
+    fn youtube_save_progress(
+        &self,
+        video_id: String,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> BoxedFut<'_, BackendResult<Option<VideoProgressItem>>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            let row = self
+                .inner
+                .db
+                .upsert_video_progress(&video_id, position_ms, duration_ms)
+                .map_err(map_db_err)?;
+            Ok(row.map(|r| VideoProgressItem {
+                video_id: r.video_id,
+                position_ms: r.position_ms,
+                duration_ms: r.duration_ms,
+                updated_at: r.updated_at,
+            }))
+        })
+    }
+
+    // ---------------------------------------------------------------- audio output devices
+
+    fn audio_devices(&self) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        Box::pin(async { Ok(self.current_audio_output_state()) })
+    }
+
+    fn set_audio_output(
+        &self,
+        device_id: Option<String>,
+        exclusive: bool,
+    ) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        Box::pin(async move {
+            let normalized_id = device_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if self.should_use_native_audio() {
+                let (cur_id, _cur_name, cur_excl) = self.inner.audio.active_output_info();
+                let same_device = match (&normalized_id, &cur_id) {
+                    (Some(req), Some(cur)) => req == cur,
+                    (None, _) => self.inner.config.read().audio_output_device.is_none(),
+                    _ => false,
+                };
+                if !(same_device && cur_excl == exclusive) {
+                    self.inner
+                        .audio
+                        .set_output_device(normalized_id.clone(), exclusive)
+                        .map_err(|e| BackendError::internal(format!("audio output switch failed: {e}")))?;
+                }
+            }
+
+            {
+                let mut cfg = self.inner.config.write();
+                cfg.audio_output_device = normalized_id;
+                cfg.wasapi_exclusive = exclusive;
+                let _ = self.inner.config_manager.save(&cfg);
+            }
+
+            let state = self.current_audio_output_state();
+            if exclusive && !state.exclusive_active && self.should_use_native_audio() {
+                self.emit_ws(WsEvent::Toast {
+                    level: "warn".to_string(),
+                    message: "WASAPI Exclusive unavailable on this device; using Shared Mode.".to_string(),
+                });
+            }
+            let snap = self.current_snapshot();
+            if self.should_use_native_audio() {
+                self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
+            }
+            self.emit_ws(WsEvent::State(snap));
+            Ok(state)
+        })
+    }
+
     // ---------------------------------------------------------------- player / queue / handoff
 
     fn snapshot(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
@@ -1816,10 +3228,6 @@ impl RytmBackend for LiveBackend {
 
             if target_axis == AppAxis::YouTube {
                 self.ensure_youtube_enabled()?;
-                // Stop native Rust audio so the browser `<video>` element plays without double audio.
-                self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
-                self.inner.audio.stop();
-                *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
 
                 let video = if let Some(v) = request.video {
                     v
@@ -1848,13 +3256,78 @@ impl RytmBackend for LiveBackend {
                 let thumb = (!video.thumbnail_url.is_empty()).then(|| video.thumbnail_url.clone());
 
                 {
-                    let mut player = self.inner.player.write();
-                    player.play_video(video);
-                    if let Some(pos) = request.position_ms {
-                        player.seek(pos);
+                    let mut sponsors = self.inner.active_sponsors.write();
+                    sponsors.media_id = video_id.clone();
+                    sponsors.segments.clear();
+                    sponsors.skipped_uuids.clear();
+                }
+
+                if self.should_use_synced_cinema_audio() {
+                    let metrics = self.inner.audio.snapshot_metrics();
+                    let already_carrying = self.inner.audio.is_carrying(&video_id)
+                        && matches!(
+                            metrics.status,
+                            PlaybackStatus::Playing
+                                | PlaybackStatus::Paused
+                                | PlaybackStatus::Loading
+                        );
+
+                    if already_carrying {
+                        self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
+                        if let Some(pos) = request.position_ms {
+                            if (pos as i64 - metrics.position_ms as i64).abs() > 250 {
+                                self.inner.audio.seek_ms(pos);
+                            }
+                        }
+                        if metrics.status == PlaybackStatus::Paused {
+                            self.inner.audio.set_sleep_fade_gain(1.0);
+                            self.inner.audio.resume();
+                        }
+                        *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+                        *self.inner.audio_media_id.write() = Some(video_id.clone());
+                        self.bump_sync_epoch();
+                        {
+                            let mut player = self.inner.player.write();
+                            let keep_track = player
+                                .snapshot
+                                .current_track
+                                .as_ref()
+                                .is_some_and(|t| t.id == video_id);
+                            player.switch_axis_preserve_session(
+                                AppAxis::YouTube,
+                                Some(video),
+                                None,
+                                keep_track,
+                            );
+                            if let Some(pos) = request.position_ms {
+                                player.seek(pos);
+                            } else {
+                                player.snapshot.position_ms = metrics.position_ms;
+                            }
+                            player.set_status(PlaybackStatus::Playing);
+                        }
+                    } else {
+                        self.start_youtube_synced_audio(video, request.position_ms, false);
                     }
-                    player.set_status(PlaybackStatus::Playing);
-                    player.snapshot.codec_info = "Cinema Video".to_string();
+                } else {
+                    self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+                    self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
+                    self.inner.audio.stop();
+                    *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+                    *self.inner.gapless_prepared_id.lock() = None;
+                    *self.inner.audio_media_id.write() = None;
+                    *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
+                    self.bump_sync_epoch();
+
+                    {
+                        let mut player = self.inner.player.write();
+                        player.play_video(video);
+                        if let Some(pos) = request.position_ms {
+                            player.seek(pos);
+                        }
+                        player.set_status(PlaybackStatus::Playing);
+                        player.snapshot.codec_info = "Cinema Video".to_string();
+                    }
                 }
 
                 self.spawn_palette_update(video_id.clone(), thumb);
@@ -1864,6 +3337,11 @@ impl RytmBackend for LiveBackend {
                 self.refresh_smtc_state(&snap);
                 self.maybe_update_discord(&snap);
                 self.emit_ws(WsEvent::State(snap.clone()));
+                if snap.video_mode == Some(CinemaVideoMode::SyncedNative) {
+                    let mut frame = self.inner.audio.sync_clock();
+                    frame.sync_epoch = snap.sync_epoch;
+                    self.emit_ws(WsEvent::VideoSync(frame));
+                }
                 return Ok(snap);
             }
 
@@ -1901,6 +3379,8 @@ impl RytmBackend for LiveBackend {
             let has_current = self.inner.player.read().snapshot.current_track.is_some();
             if request.append_queue == Some(true) && has_current {
                 self.inner.player.write().enqueue(track);
+                self.inner.audio.cancel_next();
+                *self.inner.gapless_prepared_id.lock() = None;
                 self.persist_queue_best_effort();
                 let snap = self.current_snapshot();
                 self.emit_ws(WsEvent::State(snap.clone()));
@@ -1925,13 +3405,21 @@ impl RytmBackend for LiveBackend {
 
     fn pause(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
-            if self.should_use_native_audio() {
+            let axis = self.inner.player.read().snapshot.axis;
+            if self.is_native_playback_active(axis) {
                 self.inner.audio.pause();
             }
             self.inner.player.write().set_status(PlaybackStatus::Paused);
             let snap = self.current_snapshot();
             self.refresh_smtc_state(&snap);
             self.maybe_update_discord(&snap);
+            if snap.axis == AppAxis::YouTube && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+            {
+                let mut frame = self.inner.audio.sync_clock();
+                frame.sync_epoch = snap.sync_epoch;
+                frame.running = false;
+                self.emit_ws(WsEvent::VideoSync(frame));
+            }
             self.emit_ws(WsEvent::State(snap.clone()));
             Ok(snap)
         })
@@ -1939,16 +3427,18 @@ impl RytmBackend for LiveBackend {
 
     fn resume(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
-            let (axis, current_track, position_ms) = {
+            let (axis, current_track, current_video, position_ms) = {
                 let player = self.inner.player.read();
                 (
                     player.snapshot.axis,
                     player.snapshot.current_track.clone(),
+                    player.snapshot.current_video.clone(),
                     player.snapshot.position_ms,
                 )
             };
 
-            if axis == AppAxis::Music && self.should_use_native_audio() {
+            if self.is_native_playback_active(axis) {
+                self.inner.audio.set_sleep_fade_gain(1.0);
                 let metrics = self.inner.audio.snapshot_metrics();
                 match metrics.status {
                     PlaybackStatus::Paused => {
@@ -1964,11 +3454,18 @@ impl RytmBackend for LiveBackend {
                             .write()
                             .set_status(PlaybackStatus::Playing);
                     }
-                    PlaybackStatus::Stopped | PlaybackStatus::Error(_) => {
-                        if let Some(track) = current_track {
-                            self.start_music_track(track, Some(position_ms)).await;
+                    PlaybackStatus::Stopped | PlaybackStatus::Error(_) => match axis {
+                        AppAxis::Music => {
+                            if let Some(track) = current_track {
+                                self.start_music_track(track, Some(position_ms)).await;
+                            }
                         }
-                    }
+                        AppAxis::YouTube => {
+                            if let Some(video) = current_video {
+                                self.start_youtube_synced_audio(video, Some(position_ms), false);
+                            }
+                        }
+                    },
                 }
             } else {
                 self.inner
@@ -1980,6 +3477,12 @@ impl RytmBackend for LiveBackend {
             let snap = self.current_snapshot();
             self.refresh_smtc_state(&snap);
             self.maybe_update_discord(&snap);
+            if snap.axis == AppAxis::YouTube && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+            {
+                let mut frame = self.inner.audio.sync_clock();
+                frame.sync_epoch = snap.sync_epoch;
+                self.emit_ws(WsEvent::VideoSync(frame));
+            }
             self.emit_ws(WsEvent::State(snap.clone()));
             Ok(snap)
         })
@@ -1991,6 +3494,9 @@ impl RytmBackend for LiveBackend {
 
     fn prev(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
+            self.inner.audio.cancel_next();
+            *self.inner.gapless_prepared_id.lock() = None;
+
             let (outcome, track) = {
                 let mut player = self.inner.player.write();
                 let outcome = player.prev();
@@ -2000,6 +3506,11 @@ impl RytmBackend for LiveBackend {
             match outcome {
                 Advance::Restarted => {
                     if self.should_use_native_audio() {
+                        self.inner
+                            .audio
+                            .set_active_media_id(track.as_ref().map(|t| t.id.clone()));
+                        *self.inner.audio_media_id.write() = track.as_ref().map(|t| t.id.clone());
+                        self.bump_sync_epoch();
                         self.inner.audio.seek_ms(0);
                         self.inner.audio.resume();
                     }
@@ -2011,6 +3522,8 @@ impl RytmBackend for LiveBackend {
                 }
                 Advance::Stopped => {
                     self.inner.audio.stop();
+                    *self.inner.audio_media_id.write() = None;
+                    *self.inner.video_mode.write() = None;
                 }
             }
 
@@ -2029,11 +3542,22 @@ impl RytmBackend for LiveBackend {
                 player.seek(position_ms);
                 player.snapshot.axis
             };
-            if axis == AppAxis::Music && self.should_use_native_audio() {
+            if self.is_native_playback_active(axis) {
+                self.inner.audio.cancel_next();
+                *self.inner.gapless_prepared_id.lock() = None;
                 self.inner.audio.seek_ms(position_ms);
             }
             let snap = self.current_snapshot();
             self.refresh_smtc_state(&snap);
+            *self.inner.last_discord.lock() = DiscordSyncKey::default();
+            self.maybe_update_discord(&snap);
+            if snap.axis == AppAxis::YouTube && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+            {
+                let mut frame = self.inner.audio.sync_clock();
+                frame.sync_epoch = snap.sync_epoch;
+                frame.media_pts_ms = snap.position_ms;
+                self.emit_ws(WsEvent::VideoSync(frame));
+            }
             self.emit_ws(WsEvent::State(snap.clone()));
             Ok(snap)
         })
@@ -2063,13 +3587,22 @@ impl RytmBackend for LiveBackend {
                 }
             }
             let snap = self.current_snapshot();
+            if playback_rate.is_some()
+                && snap.axis == AppAxis::YouTube
+                && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+            {
+                let mut frame = self.inner.audio.sync_clock();
+                frame.sync_epoch = snap.sync_epoch;
+                self.emit_ws(WsEvent::VideoSync(frame));
+            }
             self.emit_ws(WsEvent::State(snap.clone()));
             Ok(snap)
         })
     }
 
-    fn set_eq(&self, eq: EqSettings) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+    fn set_eq(&self, mut eq: EqSettings) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
+            eq.crossfade_secs = sanitize_crossfade(eq.crossfade_secs);
             self.inner.audio.set_eq(eq.clone());
             self.inner.player.write().apply_eq(eq.clone());
             {
@@ -2078,6 +3611,9 @@ impl RytmBackend for LiveBackend {
                 let _ = self.inner.config_manager.save(&cfg);
             }
             let snap = self.current_snapshot();
+            if self.should_use_native_audio() {
+                self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
+            }
             self.emit_ws(WsEvent::State(snap.clone()));
             Ok(snap)
         })
@@ -2095,6 +3631,8 @@ impl RytmBackend for LiveBackend {
                 if clear {
                     player.set_ab_loop(None);
                 } else {
+                    self.inner.audio.cancel_next();
+                    *self.inner.gapless_prepared_id.lock() = None;
                     match (a_ms, b_ms) {
                         (Some(a), Some(b)) => player.set_ab_loop(Some((a, b))),
                         (Some(a), None) => {
@@ -2159,6 +3697,11 @@ impl RytmBackend for LiveBackend {
                 }
             }
 
+            if play_first.is_none() {
+                self.inner.audio.cancel_next();
+                *self.inner.gapless_prepared_id.lock() = None;
+            }
+
             if let Some(track) = play_first {
                 self.start_music_track(track, Some(0)).await;
             }
@@ -2186,6 +3729,8 @@ impl RytmBackend for LiveBackend {
                     )));
                 }
             }
+            self.inner.audio.cancel_next();
+            *self.inner.gapless_prepared_id.lock() = None;
             self.persist_queue_best_effort();
             let snap = self.current_snapshot();
             let queue = snap.queue.clone();
@@ -2208,10 +3753,15 @@ impl RytmBackend for LiveBackend {
                     "queue index {index} out of range"
                 )));
             }
+            self.inner.audio.cancel_next();
+            *self.inner.gapless_prepared_id.lock() = None;
             if was_current {
                 match replacement {
                     Some(track) => self.start_music_track(track, Some(0)).await,
-                    None => self.inner.audio.stop(),
+                    None => {
+                        self.inner.audio.stop();
+                        *self.inner.audio_media_id.write() = None;
+                    }
                 }
             }
             self.persist_queue_best_effort();
@@ -2244,7 +3794,6 @@ impl RytmBackend for LiveBackend {
                 )
             };
 
-            let target_pos = position_ms.unwrap_or(current_pos);
             let target_id = media_id
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| cur_track.as_ref().map(|t| t.id.clone()))
@@ -2253,21 +3802,162 @@ impl RytmBackend for LiveBackend {
                     BackendError::bad_request("handoff requires an active track/video or media_id")
                 })?;
 
+            let audio_metrics = self.inner.audio.snapshot_metrics();
+            let same_media_carrying = self.should_use_native_audio()
+                && self.inner.audio.is_carrying(&target_id)
+                && matches!(
+                    audio_metrics.status,
+                    PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Loading
+                );
+            let can_preserve_native = same_media_carrying
+                && (to_axis == AppAxis::Music
+                    || (to_axis == AppAxis::YouTube && self.should_use_synced_cinema_audio()));
+
+            let target_pos = if can_preserve_native {
+                position_ms.unwrap_or(audio_metrics.position_ms)
+            } else {
+                position_ms.unwrap_or(current_pos)
+            };
+
             let payload = HandoffPayload {
                 from_axis,
                 to_axis,
                 media_id: target_id.clone(),
                 position_ms: target_pos,
-                was_playing,
+                was_playing: if can_preserve_native {
+                    audio_metrics.status == PlaybackStatus::Playing
+                } else {
+                    was_playing
+                },
             };
 
+            if can_preserve_native {
+                // Zero-Gap Same-ID Handoff: keep AudioEngine, AB-loop, queue, and history intact.
+                let seq = self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some(explicit_pos) = position_ms {
+                    if (explicit_pos as i64 - audio_metrics.position_ms as i64).abs() > 350 {
+                        self.inner.audio.seek_ms(explicit_pos);
+                    }
+                }
+
+                match to_axis {
+                    AppAxis::YouTube => {
+                        let immediate_video = cur_video
+                            .clone()
+                            .filter(|v| v.id == target_id)
+                            .or_else(|| {
+                                cur_track
+                                    .as_ref()
+                                    .filter(|t| t.id == target_id)
+                                    .map(video_from_track)
+                            })
+                            .unwrap_or_else(|| fallback_video(&target_id));
+                        let thumb = (!immediate_video.thumbnail_url.is_empty())
+                            .then(|| immediate_video.thumbnail_url.clone());
+
+                        *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+                        *self.inner.audio_media_id.write() = Some(target_id.clone());
+                        {
+                            let mut player = self.inner.player.write();
+                            player.switch_axis_preserve_session(
+                                AppAxis::YouTube,
+                                Some(immediate_video),
+                                None,
+                                true,
+                            );
+                            player.snapshot.status = audio_metrics.status.clone();
+                            player.snapshot.position_ms = target_pos;
+                        }
+
+                        self.spawn_palette_update(target_id.clone(), thumb);
+                        self.spawn_sponsor_prefetch(target_id.clone(), AppAxis::YouTube);
+
+                        #[cfg(feature = "rustyoutube")]
+                        {
+                            let bg = self.clone();
+                            let vid = target_id.clone();
+                            tokio::spawn(async move {
+                                if let Ok(details) = bg.innertube().youtube_video_details(&vid).await {
+                                    if bg.inner.active_video_seq.load(Ordering::Acquire) != seq {
+                                        return;
+                                    }
+                                    let updated = {
+                                        let mut player = bg.inner.player.write();
+                                        if player.snapshot.axis == AppAxis::YouTube
+                                            && player
+                                                .snapshot
+                                                .current_video
+                                                .as_ref()
+                                                .is_some_and(|v| v.id == vid)
+                                        {
+                                            player.snapshot.current_video = Some(details.video);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if updated {
+                                        let snap = bg.current_snapshot();
+                                        bg.refresh_smtc_state(&snap);
+                                        bg.emit_ws(WsEvent::State(snap));
+                                    }
+                                }
+                            });
+                        }
+                        #[cfg(not(feature = "rustyoutube"))]
+                        let _ = seq;
+                    }
+                    AppAxis::Music => {
+                        let _ = seq;
+                        let mut immediate_track = cur_track
+                            .clone()
+                            .filter(|t| t.id == target_id)
+                            .or_else(|| {
+                                cur_video
+                                    .as_ref()
+                                    .filter(|v| v.id == target_id)
+                                    .map(track_from_video)
+                            })
+                            .unwrap_or_else(|| fallback_track(&target_id));
+                        self.hydrate_track(&mut immediate_track);
+
+                        *self.inner.video_mode.write() = None;
+                        *self.inner.audio_media_id.write() = Some(target_id.clone());
+                        {
+                            let mut player = self.inner.player.write();
+                            player.switch_axis_preserve_session(
+                                AppAxis::Music,
+                                None,
+                                Some(immediate_track),
+                                true,
+                            );
+                            player.snapshot.status = audio_metrics.status.clone();
+                            player.snapshot.position_ms = target_pos;
+                        }
+                        if self.inner.config.read().sponsorblock_music_skip {
+                            self.spawn_sponsor_prefetch(target_id, AppAxis::Music);
+                        }
+                    }
+                }
+
+                let snap = self.current_snapshot();
+                self.refresh_smtc_state(&snap);
+                self.maybe_update_discord(&snap);
+                self.emit_ws(WsEvent::Handoff(payload));
+                if snap.axis == AppAxis::YouTube
+                    && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+                {
+                    let mut frame = self.inner.audio.sync_clock();
+                    frame.sync_epoch = snap.sync_epoch;
+                    self.emit_ws(WsEvent::VideoSync(frame));
+                }
+                self.emit_ws(WsEvent::State(snap.clone()));
+                return Ok(snap);
+            }
+
+            // Standard handoff when audio is not already carrying target_id or browser/muxed applies.
             match to_axis {
                 AppAxis::YouTube => {
-                    // Stop native Rust audio immediately so `<video>` plays without double audio.
-                    self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
-                    self.inner.audio.stop();
-                    *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-
                     let video = {
                         #[cfg(feature = "rustyoutube")]
                         {
@@ -2285,22 +3975,44 @@ impl RytmBackend for LiveBackend {
                         }
                         #[cfg(not(feature = "rustyoutube"))]
                         {
-                            fallback_video(&target_id)
+                            cur_track
+                                .as_ref()
+                                .filter(|t| t.id == target_id)
+                                .map(video_from_track)
+                                .unwrap_or_else(|| fallback_video(&target_id))
                         }
                     };
 
                     let thumb =
                         (!video.thumbnail_url.is_empty()).then(|| video.thumbnail_url.clone());
-                    {
-                        let mut player = self.inner.player.write();
-                        player.play_video(video);
-                        player.seek(target_pos);
-                        player.set_status(if was_playing {
-                            PlaybackStatus::Playing
-                        } else {
-                            PlaybackStatus::Paused
-                        });
-                        player.snapshot.codec_info = "Cinema Video".to_string();
+
+                    let start_paused = (from_axis == AppAxis::YouTube
+                        || cur_track.as_ref().is_some_and(|t| t.id == target_id))
+                        && !was_playing;
+
+                    if self.should_use_synced_cinema_audio() {
+                        self.start_youtube_synced_audio(video, Some(target_pos), start_paused);
+                    } else {
+                        self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+                        self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
+                        self.inner.audio.stop();
+                        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+                        *self.inner.gapless_prepared_id.lock() = None;
+                        *self.inner.audio_media_id.write() = None;
+                        *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
+                        self.bump_sync_epoch();
+
+                        {
+                            let mut player = self.inner.player.write();
+                            player.play_video(video);
+                            player.seek(target_pos);
+                            player.set_status(if was_playing {
+                                PlaybackStatus::Playing
+                            } else {
+                                PlaybackStatus::Paused
+                            });
+                            player.snapshot.codec_info = "Cinema Video".to_string();
+                        }
                     }
 
                     self.spawn_palette_update(target_id.clone(), thumb);
@@ -2350,6 +4062,103 @@ impl RytmBackend for LiveBackend {
                 peak,
                 position_ms,
             })
+        })
+    }
+
+    fn prefetch_media(&self, id: String, is_video: bool) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            let trimmed = id.trim().to_string();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            if is_video {
+                self.ensure_youtube_enabled()?;
+                let it = self.innertube();
+                if self.should_use_synced_cinema_audio() {
+                    let _ = tokio::join!(
+                        it.resolve_video_catalog(&trimmed),
+                        it.resolve_audio(&trimmed),
+                    );
+                } else {
+                    let _ = it.resolve_video_catalog(&trimmed).await;
+                }
+            } else {
+                let _ = self.innertube().resolve_audio(&trimmed).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn video_ended(
+        &self,
+        media_id: String,
+        sync_epoch: u64,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let cur_epoch = self.current_sync_epoch();
+            if sync_epoch != 0 && sync_epoch < cur_epoch {
+                return Ok(self.current_snapshot());
+            }
+
+            {
+                let player = self.inner.player.read();
+                let matches_video = player.snapshot.axis == AppAxis::YouTube
+                    && player
+                        .snapshot
+                        .current_video
+                        .as_ref()
+                        .is_some_and(|v| v.id == media_id);
+                if !matches_video {
+                    return Ok(self.current_snapshot());
+                }
+            }
+
+            {
+                let mut last = self.inner.last_video_ended.lock();
+                if last.as_ref() == Some(&(media_id.clone(), sync_epoch)) {
+                    return Ok(self.current_snapshot());
+                }
+                *last = Some((media_id, sync_epoch));
+            }
+
+            let ab_start = {
+                let player = self.inner.player.read();
+                player
+                    .snapshot
+                    .ab_loop
+                    .and_then(|(a, b)| (b > a).then_some(a))
+            };
+
+            if let Some(a_ms) = ab_start {
+                return self.seek(a_ms).await;
+            }
+
+            if self.disarm_end_of_track_sleep_timer() {
+                self.inner.audio.set_sleep_fade_gain(1.0);
+                self.emit_ws(WsEvent::Toast {
+                    level: "info".to_string(),
+                    message: "Sleep timer paused playback at end of video.".to_string(),
+                });
+            }
+
+            if self.should_use_native_audio() {
+                self.inner.audio.stop();
+                *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+            }
+            *self.inner.audio_media_id.write() = None;
+            {
+                let mut player = self.inner.player.write();
+                player.set_status(PlaybackStatus::Stopped);
+                if player.snapshot.duration_ms > 0 {
+                    player.snapshot.position_ms = player.snapshot.duration_ms;
+                }
+            }
+
+            let snap = self.current_snapshot();
+            self.refresh_smtc_state(&snap);
+            self.maybe_update_discord(&snap);
+            self.emit_ws(WsEvent::State(snap.clone()));
+            Ok(snap)
         })
     }
 
@@ -2570,25 +4379,197 @@ impl RytmBackend for LiveBackend {
         id: String,
         is_video: bool,
     ) -> BoxedFut<'_, BackendResult<StreamResolution>> {
+        self.resolve_stream_ex(id, is_video, None, None)
+    }
+
+    fn resolve_stream_ex(
+        &self,
+        id: String,
+        is_video: bool,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+    ) -> BoxedFut<'_, BackendResult<StreamResolution>> {
         Box::pin(async move {
             if is_video {
                 self.ensure_youtube_enabled()?;
             }
             let resolved = if is_video {
-                self.innertube().resolve_video(&id).await
+                self.innertube()
+                    .resolve_video_by_itag(&id, itag, max_height)
+                    .await
             } else {
                 self.innertube().resolve_audio(&id).await
             }
             .map_err(map_innertube_err)?;
 
-            Ok(StreamResolution {
-                url: resolved.url,
-                mime_type: resolved.mime_type,
-                content_length: resolved.content_length,
-                bitrate: resolved.bitrate,
-                codec: resolved.codec,
-                is_video: resolved.is_video,
-            })
+            Ok(stream_resolution_from_resolved(resolved))
+        })
+    }
+
+    fn invalidate_stream(&self, id: String, _is_video: bool) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.innertube().invalidate_stream(&id);
+            Ok(())
+        })
+    }
+
+    fn sleep_timer_status(&self) -> BoxedFut<'_, BackendResult<SleepTimerStatus>> {
+        Box::pin(async { Ok(self.compute_sleep_status()) })
+    }
+
+    fn set_sleep_timer(
+        &self,
+        mode: String,
+        minutes: Option<u32>,
+    ) -> BoxedFut<'_, BackendResult<SleepTimerStatus>> {
+        Box::pin(async move {
+            let norm = mode.trim().to_ascii_lowercase();
+            let new_mode = match norm.as_str() {
+                "off" => SleepTimerMode::Off,
+                "minutes" | "duration" | "countdown" => {
+                    let mins = minutes.unwrap_or(30);
+                    if mins == 0 {
+                        SleepTimerMode::Off
+                    } else {
+                        let clamped = mins.clamp(1, 480);
+                        SleepTimerMode::Minutes {
+                            deadline: Instant::now() + Duration::from_secs(u64::from(clamped) * 60),
+                            mode_label: norm,
+                        }
+                    }
+                }
+                "end_of_track" => SleepTimerMode::EndOfTrack,
+                _ => {
+                    return Err(BackendError::bad_request(format!(
+                        "invalid sleep timer mode: {mode}"
+                    )))
+                }
+            };
+
+            {
+                let mut timer = self.inner.sleep_timer.lock();
+                timer.mode = new_mode;
+            }
+            self.inner.audio.set_sleep_fade_gain(1.0);
+            Ok(self.compute_sleep_status())
+        })
+    }
+
+    fn play_local_file(&self, path: String) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            const ALLOWED_EXTS: &[&str] = &[
+                "flac", "wav", "mp3", "opus", "m4a", "ogg", "aac", "aiff", "webm",
+            ];
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(BackendError::bad_request(
+                    "local audio path must not be empty",
+                ));
+            }
+            let raw_path = PathBuf::from(trimmed);
+            let meta = std::fs::metadata(&raw_path).map_err(|err| {
+                BackendError::bad_request(format!("local file unavailable: {err}"))
+            })?;
+            if !meta.is_file() {
+                return Err(BackendError::bad_request(
+                    "local audio path is not a regular file",
+                ));
+            }
+            let ext = raw_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !ALLOWED_EXTS.contains(&ext.as_str()) {
+                return Err(BackendError::bad_request(format!(
+                    "unsupported local audio extension: {ext}"
+                )));
+            }
+            let canonical = std::fs::canonicalize(&raw_path).map_err(|err| {
+                BackendError::bad_request(format!("failed to resolve local audio path: {err}"))
+            })?;
+
+            let title = canonical
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Local Audio")
+                .to_string();
+            let album = canonical
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string());
+            let track_id = local_track_id(&canonical);
+            let codec_label = format!("Local · {}", ext.to_ascii_uppercase());
+
+            let track = Track {
+                id: track_id.clone(),
+                title,
+                artist: "Local File".to_string(),
+                artist_id: None,
+                album,
+                album_id: None,
+                duration_ms: 0,
+                thumbnail_url: String::new(),
+                is_explicit: false,
+                is_liked: self.inner.db.is_liked(&track_id).unwrap_or(false),
+                is_cached: false,
+                source: MediaSource::Local,
+            };
+
+            self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+            self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
+            self.inner.audio.cancel_next();
+            *self.inner.gapless_prepared_id.lock() = None;
+            *self.inner.video_mode.write() = None;
+            self.inner.audio.set_sleep_fade_gain(1.0);
+            self.inner.audio.stop();
+            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+            self.inner.audio.set_active_media_id(Some(track_id.clone()));
+            *self.inner.audio_media_id.write() = Some(track_id.clone());
+            self.bump_sync_epoch();
+
+            {
+                let mut sponsors = self.inner.active_sponsors.write();
+                sponsors.media_id = track_id;
+                sponsors.segments.clear();
+                sponsors.skipped_uuids.clear();
+            }
+
+            {
+                let mut player = self.inner.player.write();
+                player.play_track(track);
+                player.snapshot.cache_hit = false;
+                player.snapshot.codec_info = codec_label.clone();
+            }
+            self.persist_queue_best_effort();
+
+            if self.should_use_native_audio() {
+                self.inner.audio.set_track_loudness_lkfs(None);
+                self.inner
+                    .audio
+                    .play_source(AudioInput::File(canonical), 0, codec_label)
+                    .map_err(|err| {
+                        let msg = format!("local audio playback failed: {err}");
+                        self.inner
+                            .player
+                            .write()
+                            .set_status(PlaybackStatus::Error(msg.clone()));
+                        BackendError::bad_request(msg)
+                    })?;
+            } else {
+                self.inner
+                    .player
+                    .write()
+                    .set_status(PlaybackStatus::Playing);
+            }
+
+            let snap = self.current_snapshot();
+            self.refresh_smtc_state(&snap);
+            self.maybe_update_discord(&snap);
+            self.emit_ws(WsEvent::State(snap.clone()));
+            Ok(snap)
         })
     }
 
@@ -2774,5 +4755,386 @@ mod tests {
         let ids: Vec<&str> = merged.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
         assert_eq!(merged[1].title, "cloud-b");
+    }
+
+    #[tokio::test]
+    async fn theme_migration_preserves_custom_themes_and_clamps_crossfade() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-theme-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+                .expect("construct backend");
+
+        let mut cfg = backend.get_config().await.expect("get_config");
+        assert_eq!(cfg.theme, "studio-noir");
+        assert!(cfg.hide_shorts);
+        assert!(!cfg.album_art_adaptive_tint);
+
+        cfg.theme = "obsidian-vinyl".to_string();
+        cfg.eq.crossfade_secs = 25.0;
+        let updated = backend.update_config(cfg).await.expect("update_config");
+        assert_eq!(updated.theme, "studio-noir");
+        assert_eq!(updated.eq.crossfade_secs, 12.0);
+
+        let mut custom_cfg = updated;
+        custom_cfg.theme = "aurora-shard".to_string();
+        let updated_custom = backend
+            .update_config(custom_cfg)
+            .await
+            .expect("update custom theme");
+        assert_eq!(updated_custom.theme, "aurora-shard");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn smtc_and_snapshot_reflect_ultrafastyt_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-smtc-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
+                .expect("construct backend");
+
+        let snap = backend.snapshot().await.expect("snapshot");
+        assert!(snap.signal_path.is_some());
+        assert!(snap.loudness.is_some());
+        assert!(snap.output_device.is_some());
+        assert!(snap.sync_epoch >= 1);
+
+        let mut video = fallback_video("dQw4w9WgXcQ");
+        video.title = "Test Cinema".to_string();
+        {
+            let mut player = backend.inner.player.write();
+            player.play_video(video);
+            player.set_status(PlaybackStatus::Playing);
+        }
+        let yt_snap = backend.current_snapshot();
+        backend.refresh_smtc_state(&yt_snap);
+        let smtc = backend.smtc_state();
+        assert_eq!(smtc.album.as_deref(), Some("YouTube"));
+        assert_eq!(smtc.title, "Test Cinema");
+
+        let devices = backend.audio_devices().await.expect("audio_devices");
+        assert!(!devices.active_device.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "rustyoutube")]
+    fn write_test_wav(path: &std::path::Path) {
+        use std::io::Write;
+        let rate = 48_000_u32;
+        let frames = rate as usize;
+        let mut pcm = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let v = (std::f32::consts::TAU * 440.0 * (i as f32) / rate as f32).sin() * 0.2;
+            let s = (v * 32_767.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut file = std::fs::File::create(path).expect("create wav");
+        let data_len = pcm.len() as u32;
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16_u32.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&2_u16.to_le_bytes()).unwrap();
+        file.write_all(&rate.to_le_bytes()).unwrap();
+        file.write_all(&(rate * 4).to_le_bytes()).unwrap();
+        file.write_all(&4_u16.to_le_bytes()).unwrap();
+        file.write_all(&16_u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_len.to_le_bytes()).unwrap();
+        file.write_all(&pcm).unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn same_id_handoff_preserves_native_audio_session_and_video_ended_dedups() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-handoff-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let wav_path = dir.join("tone.wav");
+        write_test_wav(&wav_path);
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
+                .expect("construct backend");
+
+        let media_id = "CnlMTBwsBHs";
+        let track = Track {
+            id: media_id.to_string(),
+            title: "Same ID Track".to_string(),
+            artist: "Artist".to_string(),
+            duration_ms: 1_000,
+            ..Default::default()
+        };
+        {
+            let mut player = backend.inner.player.write();
+            player.play_track(track);
+            player.set_ab_loop(Some((100, 800)));
+            player.set_status(PlaybackStatus::Playing);
+        }
+        backend
+            .inner
+            .audio
+            .set_active_media_id(Some(media_id.to_string()));
+        *backend.inner.audio_media_id.write() = Some(media_id.to_string());
+        backend
+            .inner
+            .audio
+            .play_source(AudioInput::File(wav_path), 1_000, "PCM 48kHz".to_string())
+            .expect("play wav");
+
+        // Wait briefly for AudioEngine to transition out of Stopped/Loading.
+        for _ in 0..40 {
+            if matches!(
+                backend.inner.audio.snapshot_metrics().status,
+                PlaybackStatus::Playing | PlaybackStatus::Loading
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(backend.inner.audio.is_carrying(media_id));
+
+        let yt_snap = backend
+            .handoff(AppAxis::YouTube, Some(media_id.to_string()), None)
+            .await
+            .expect("handoff to youtube");
+        assert_eq!(yt_snap.axis, AppAxis::YouTube);
+        assert_eq!(yt_snap.video_mode, Some(CinemaVideoMode::SyncedNative));
+        assert_eq!(yt_snap.audio_media_id.as_deref(), Some(media_id));
+        assert_eq!(yt_snap.ab_loop, Some((100, 800)));
+        assert_eq!(
+            yt_snap.current_track.as_ref().map(|t| t.id.as_str()),
+            Some(media_id)
+        );
+        assert!(backend.inner.audio.is_carrying(media_id));
+
+        let music_snap = backend
+            .handoff(AppAxis::Music, Some(media_id.to_string()), None)
+            .await
+            .expect("handoff back to music");
+        assert_eq!(music_snap.axis, AppAxis::Music);
+        assert_eq!(music_snap.video_mode, None);
+        assert_eq!(music_snap.ab_loop, Some((100, 800)));
+        assert!(backend.inner.audio.is_carrying(media_id));
+
+        // Clear AB loop and test video_ended + dedup on YouTube axis.
+        backend.set_ab_loop(None, None, true).await.expect("clear ab");
+        let yt_again = backend
+            .handoff(AppAxis::YouTube, Some(media_id.to_string()), None)
+            .await
+            .expect("handoff back to youtube");
+        let epoch = yt_again.sync_epoch;
+        let stale = backend
+            .video_ended(media_id.to_string(), epoch.saturating_sub(1).max(1))
+            .await
+            .expect("stale video_ended");
+        if epoch > 1 {
+            assert!(backend.inner.audio.is_carrying(media_id));
+            let _ = stale;
+        }
+        let ended = backend
+            .video_ended(media_id.to_string(), epoch)
+            .await
+            .expect("current video_ended");
+        assert_eq!(ended.status, PlaybackStatus::Stopped);
+        assert!(!backend.inner.audio.is_carrying(media_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sleep_timer_modes_clamp_and_reject_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-sleep-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+                .expect("construct backend");
+
+        let init = backend.sleep_timer_status().await.expect("initial status");
+        assert!(!init.active);
+        assert_eq!(init.mode, "off");
+
+        let clamped = backend
+            .set_sleep_timer("minutes".to_string(), Some(999))
+            .await
+            .expect("minutes clamped");
+        assert!(clamped.active);
+        assert_eq!(clamped.mode, "minutes");
+        assert!(clamped.remaining_ms <= 480 * 60_000);
+        assert!(clamped.remaining_ms >= 479 * 60_000);
+        assert!(!clamped.fading);
+
+        let countdown = backend
+            .set_sleep_timer("countdown".to_string(), Some(15))
+            .await
+            .expect("countdown 15m");
+        assert!(countdown.active);
+        assert_eq!(countdown.mode, "countdown");
+        assert!(countdown.remaining_ms <= 15 * 60_000);
+        assert!(countdown.remaining_ms >= 14 * 60_000);
+
+        let duration = backend
+            .set_sleep_timer("duration".to_string(), Some(30))
+            .await
+            .expect("duration 30m");
+        assert!(duration.active);
+        assert_eq!(duration.mode, "duration");
+        assert!(duration.remaining_ms <= 30 * 60_000);
+        assert!(duration.remaining_ms >= 29 * 60_000);
+
+        let zero_disarms = backend
+            .set_sleep_timer("countdown".to_string(), Some(0))
+            .await
+            .expect("countdown 0 disarms");
+        assert!(!zero_disarms.active);
+        assert_eq!(zero_disarms.mode, "off");
+
+        let eot = backend
+            .set_sleep_timer("end_of_track".to_string(), None)
+            .await
+            .expect("end_of_track");
+        assert!(eot.active);
+        assert_eq!(eot.mode, "end_of_track");
+
+        let off = backend
+            .set_sleep_timer("off".to_string(), None)
+            .await
+            .expect("off");
+        assert!(!off.active);
+        assert_eq!(off.mode, "off");
+
+        let err = backend
+            .set_sleep_timer("bogus".to_string(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::BadRequest(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn youtube_progress_roundtrip_and_clears_near_completion() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-progress-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+                .expect("construct backend");
+
+        let saved = backend
+            .youtube_save_progress("vid_abc".to_string(), 42_000, 180_000)
+            .await
+            .expect("save progress")
+            .expect("progress stored");
+        assert_eq!(saved.video_id, "vid_abc");
+        assert_eq!(saved.position_ms, 42_000);
+
+        let list = backend.youtube_list_progress().await.expect("list progress");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].video_id, "vid_abc");
+
+        // >=95% watched removes resume entry automatically.
+        let cleared = backend
+            .youtube_save_progress("vid_abc".to_string(), 175_000, 180_000)
+            .await
+            .expect("clear near end");
+        assert!(cleared.is_none());
+        assert!(backend
+            .youtube_list_progress()
+            .await
+            .expect("list after clear")
+            .is_empty());
+
+        assert!(matches!(
+            backend.youtube_comments("   ".to_string(), 10).await,
+            Err(BackendError::BadRequest(_))
+        ));
+        assert!(matches!(
+            backend.youtube_channel_videos("".to_string(), true).await,
+            Err(BackendError::BadRequest(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn play_local_file_validates_extension_and_plays_wav() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-localfile-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let txt_path = dir.join("notes.txt");
+        std::fs::write(&txt_path, b"not audio").unwrap();
+        let wav_path = dir.join("local_sample.wav");
+        write_test_wav(&wav_path);
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
+                .expect("construct backend");
+
+        assert!(matches!(
+            backend.play_local_file("  ".to_string()).await,
+            Err(BackendError::BadRequest(_))
+        ));
+        assert!(matches!(
+            backend.play_local_file(txt_path.to_string_lossy().to_string()).await,
+            Err(BackendError::BadRequest(_))
+        ));
+
+        let snap = backend
+            .play_local_file(wav_path.to_string_lossy().to_string())
+            .await
+            .expect("play valid wav");
+        let track = snap.current_track.expect("current_track");
+        assert_eq!(track.source, MediaSource::Local);
+        assert_eq!(track.title, "local_sample");
+        assert!(track.id.starts_with("local:"));
+        assert_eq!(snap.audio_media_id.as_deref(), Some(track.id.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_helpers_normalize_and_shuffle() {
+        assert_eq!(normalize_discover_mode("uncharted"), "unheard_radar");
+        assert_eq!(normalize_discover_mode("new-artists"), "new_artists");
+        assert_eq!(normalize_discover_mode("bridge"), "taste_bridge");
+
+        let mut a = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let mut b = a.clone();
+        deterministic_shuffle(&mut a, 1);
+        deterministic_shuffle(&mut b, 2);
+        assert_ne!(a, b);
     }
 }

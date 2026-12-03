@@ -4,18 +4,23 @@
 //! shorts detection, video details with chapter extraction (description lines
 //! and player overlay markers), and a clean RSS channel feed reader.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{json, Value};
 
-use rytm_core::{Chapter, VideoDetails, VideoItem};
+use rytm_core::{
+    filter_shorts, ChannelVideosPage, Chapter, VideoDetails, VideoItem, YouTubeComment,
+    YouTubeHomeData, YouTubeSection,
+};
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
-use crate::error::Result;
+use crate::error::{InnerTubeError, Result};
+use crate::resolver::extract_captions_from_player;
 use crate::util::{
-    best_thumbnail_url, collect_by_keys, innertube_post, parse_hms_to_ms, runs_text, value_u64,
-    walk, DESKTOP_UA, split_locale,
+    best_thumbnail_url, collect_by_keys, innertube_post, parse_hms_to_ms, runs_text,
+    split_locale, value_u64, walk, DESKTOP_UA,
 };
 
 const API_BASE: &str = "https://www.youtube.com/youtubei/v1";
@@ -37,6 +42,14 @@ pub struct YouTubeClient {
     /// through [`crate::client::InnerTubeClient`].
     auth: SharedAuth,
 }
+
+/// Curated fallback search sections when `FEwhat_to_watch` and `FEtrending`
+/// return no items (e.g., signed-out `feedNudgeRenderer` responses).
+const HOME_FALLBACK_QUERIES: &[(&str, &str)] = &[
+    ("Music Live & 4K", "music live concert 4K"),
+    ("Acoustic Sessions", "acoustic session"),
+    ("Tech Documentaries", "tech documentary"),
+];
 
 impl YouTubeClient {
     /// Build a client; `locale` may be `en`, `en-US`, ...
@@ -139,6 +152,49 @@ impl YouTubeClient {
         Ok(parse_authenticated_feed(&root))
     }
 
+    /// YouTube Home feed (`FEwhat_to_watch`) with `FEtrending` and curated
+    /// search fallbacks when signed out, respecting `hide_shorts`.
+    pub async fn home_feed(&self, hide_shorts: bool) -> Result<YouTubeHomeData> {
+        let root = self
+            .post("browse", json!({ "browseId": "FEwhat_to_watch" }))
+            .await?;
+        let home = parse_home_feed(&root, hide_shorts);
+        if home.sections.iter().any(|s| !s.items.is_empty()) {
+            return Ok(home);
+        }
+
+        if let Ok(trending_root) = self.post("browse", json!({ "browseId": "FEtrending" })).await {
+            let trending = parse_home_feed(&trending_root, hide_shorts);
+            if trending.sections.iter().any(|s| !s.items.is_empty()) {
+                return Ok(trending);
+            }
+        }
+
+        let mut sections = Vec::new();
+        let mut last_err = None;
+        for &(section_title, query) in HOME_FALLBACK_QUERIES {
+            match self.search_videos(query, hide_shorts).await {
+                Ok(items) => {
+                    let mut filtered = filter_shorts(items, hide_shorts);
+                    filtered.truncate(12);
+                    if !filtered.is_empty() {
+                        sections.push(YouTubeSection {
+                            title: section_title.to_string(),
+                            items: filtered,
+                        });
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if sections.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok(YouTubeHomeData { sections })
+    }
+
     /// WEB search returning videos (and shorts unless `hide_shorts`).
     pub async fn search_videos(&self, query: &str, hide_shorts: bool) -> Result<Vec<VideoItem>> {
         let root = self.post("search", json!({ "query": query })).await?;
@@ -173,6 +229,89 @@ impl YouTubeClient {
         );
         let text = self.http.get(&url).send().await?.error_for_status()?.text().await?;
         Ok(parse_rss_feed(&text))
+    }
+
+    /// Channel Videos tab via InnerTube `browse` (`params: EgZ2aWRlb3PyBgQKAjoA`),
+    /// falling back to the public RSS feed if `browse` fails or yields 0 items.
+    pub async fn channel_videos(
+        &self,
+        channel_id: &str,
+        hide_shorts: bool,
+    ) -> Result<ChannelVideosPage> {
+        let cid = channel_id.trim();
+        if cid.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty channel id".into()));
+        }
+        let browse_res = self
+            .post(
+                "browse",
+                json!({
+                    "browseId": cid,
+                    "params": "EgZ2aWRlb3PyBgQKAjoA",
+                }),
+            )
+            .await;
+
+        let mut page = match &browse_res {
+            Ok(root) => parse_channel_videos(root, cid, hide_shorts),
+            Err(_) => ChannelVideosPage {
+                channel_id: cid.to_string(),
+                channel_name: String::new(),
+                items: Vec::new(),
+            },
+        };
+        if !page.items.is_empty() {
+            return Ok(page);
+        }
+
+        match self.channel_rss_feed(cid).await {
+            Ok(rss_items) => {
+                let items = filter_shorts(rss_items, hide_shorts);
+                if page.channel_name.is_empty() || page.channel_name == "Unknown channel" {
+                    if let Some(first) = items.first() {
+                        if !first.channel.is_empty() && first.channel != "Unknown channel" {
+                            page.channel_name = first.channel.clone();
+                        }
+                    }
+                }
+                if page.channel_name.is_empty() {
+                    page.channel_name = "Unknown channel".to_string();
+                }
+                page.items = items;
+                Ok(page)
+            }
+            Err(rss_err) => match browse_res {
+                Ok(_) => {
+                    if page.channel_name.is_empty() {
+                        page.channel_name = "Unknown channel".to_string();
+                    }
+                    Ok(page)
+                }
+                Err(_) => Err(rss_err),
+            },
+        }
+    }
+
+    /// Top-level video comments fetched via `/next` continuation token from
+    /// `engagement-panel-comments-section` and parsed from `commentEntityPayload`.
+    pub async fn video_comments(
+        &self,
+        video_id: &str,
+        limit: usize,
+    ) -> Result<Vec<YouTubeComment>> {
+        let id = video_id.trim();
+        if id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let next = self.post("next", json!({ "videoId": id })).await?;
+        let Some(token) = extract_comments_continuation(&next) else {
+            return Ok(Vec::new());
+        };
+        let comments_root = self.post("next", json!({ "continuation": token })).await?;
+        Ok(parse_video_comments(&comments_root, limit))
     }
 }
 
@@ -244,6 +383,462 @@ pub fn parse_authenticated_feed(root: &Value) -> Vec<VideoItem> {
     out
 }
 
+/// Parse a YouTube browse response (`FEwhat_to_watch` / `FEtrending`) into
+/// titled sections, filtering Shorts when `hide_shorts` is enabled.
+pub fn parse_home_feed(root: &Value, hide_shorts: bool) -> YouTubeHomeData {
+    let mut sections: Vec<YouTubeSection> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    // 1. `richGridRenderer` (standard `FEwhat_to_watch` layout)
+    let mut rich_grids = Vec::new();
+    collect_by_keys(root, &["richGridRenderer"], &mut rich_grids);
+    let mut top_level_items = Vec::new();
+    for grid in rich_grids {
+        let Some(contents) = grid.get("contents").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in contents {
+            if let Some(rich_item) = entry.get("richItemRenderer") {
+                if let Some(content) = rich_item.get("content") {
+                    if let Some(item) = extract_home_video_item(content) {
+                        if seen_ids.insert(item.id.clone()) {
+                            top_level_items.push(item);
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(section_content) = walk(entry, &["richSectionRenderer", "content"]) {
+                if section_content.get("feedNudgeRenderer").is_some() {
+                    continue;
+                }
+                if let Some(reel_shelf) = section_content.get("reelShelfRenderer") {
+                    if !hide_shorts {
+                        let items = collect_home_items_in(reel_shelf, hide_shorts, &mut seen_ids);
+                        if !items.is_empty() {
+                            sections.push(YouTubeSection {
+                                title: "Shorts".to_string(),
+                                items,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rich_shelf) = section_content.get("richShelfRenderer") {
+                    let title = rich_shelf
+                        .get("title")
+                        .map(runs_text)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Featured".to_string());
+                    let is_shorts_shelf = rich_shelf
+                        .get("isShorts")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || title.eq_ignore_ascii_case("Shorts");
+                    if hide_shorts && is_shorts_shelf {
+                        continue;
+                    }
+                    let items = collect_home_items_in(rich_shelf, hide_shorts, &mut seen_ids);
+                    if !items.is_empty() {
+                        sections.push(YouTubeSection { title, items });
+                    }
+                }
+            }
+        }
+    }
+    let top_level_items = filter_shorts(top_level_items, hide_shorts);
+    if !top_level_items.is_empty() {
+        sections.insert(
+            0,
+            YouTubeSection {
+                title: "Home".to_string(),
+                items: top_level_items,
+            },
+        );
+    }
+
+    // 2. `shelfRenderer` (used by `FEtrending` and shelf-based browse views)
+    let mut shelves = Vec::new();
+    collect_by_keys(root, &["shelfRenderer"], &mut shelves);
+    for shelf in shelves {
+        let title = shelf
+            .get("title")
+            .map(runs_text)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Trending".to_string());
+        if hide_shorts && title.eq_ignore_ascii_case("Shorts") {
+            continue;
+        }
+        let items = collect_home_items_in(shelf, hide_shorts, &mut seen_ids);
+        if !items.is_empty() {
+            sections.push(YouTubeSection { title, items });
+        }
+    }
+
+    // 3. Fallback sweep for `videoRenderer` / `gridVideoRenderer` / `richItemRenderer`
+    //    outside `richGridRenderer` / `shelfRenderer`.
+    if sections.is_empty() {
+        let items = collect_home_items_in(root, hide_shorts, &mut seen_ids);
+        if !items.is_empty() {
+            sections.push(YouTubeSection {
+                title: "Home".to_string(),
+                items,
+            });
+        }
+    }
+
+    YouTubeHomeData { sections }
+}
+
+fn collect_home_items_in(
+    node: &Value,
+    hide_shorts: bool,
+    seen_ids: &mut HashSet<String>,
+) -> Vec<VideoItem> {
+    let mut candidates = Vec::new();
+    collect_by_keys(
+        node,
+        &[
+            "richItemRenderer",
+            "videoRenderer",
+            "gridVideoRenderer",
+            "lockupViewModel",
+            "compactVideoRenderer",
+            "reelItemRenderer",
+            "shortsLockupViewModel",
+        ],
+        &mut candidates,
+    );
+    let mut items = Vec::new();
+    for cand in candidates {
+        let target = cand.get("content").unwrap_or(cand);
+        if let Some(item) = extract_home_video_item(target) {
+            if seen_ids.insert(item.id.clone()) {
+                items.push(item);
+            }
+        }
+    }
+    filter_shorts(items, hide_shorts)
+}
+
+fn extract_home_video_item(node: &Value) -> Option<VideoItem> {
+    if let Some(inner) = node.get("videoRenderer").or_else(|| node.get("gridVideoRenderer")) {
+        return video_item_from_video_renderer(inner);
+    }
+    if let Some(inner) = node.get("lockupViewModel") {
+        return video_item_from_lockup(inner);
+    }
+    if let Some(inner) = node.get("reelItemRenderer") {
+        return video_item_from_reel_item(inner);
+    }
+    if let Some(inner) = node.get("shortsLockupViewModel") {
+        return video_item_from_shorts_lockup(inner);
+    }
+    video_item_from_video_renderer(node)
+        .or_else(|| video_item_from_lockup(node))
+        .or_else(|| video_item_from_compact(node))
+        .or_else(|| video_item_from_reel_item(node))
+        .or_else(|| video_item_from_shorts_lockup(node))
+}
+
+/// Parse a Channel Videos `browse` response (`richItemRenderer` / `lockupViewModel` /
+/// `videoRenderer` / `gridVideoRenderer`), enforcing `hide_shorts`.
+pub fn parse_channel_videos(root: &Value, channel_id: &str, hide_shorts: bool) -> ChannelVideosPage {
+    let mut seen_ids = HashSet::new();
+    let mut items = collect_home_items_in(root, hide_shorts, &mut seen_ids);
+
+    let channel_name = non_empty_text(walk(root, &["metadata", "channelMetadataRenderer", "title"]))
+        .or_else(|| non_empty_text(walk(root, &["header", "c4TabbedHeaderRenderer", "title"])))
+        .or_else(|| {
+            non_empty_text(walk(
+                root,
+                &[
+                    "header",
+                    "pageHeaderRenderer",
+                    "content",
+                    "pageHeaderViewModel",
+                    "title",
+                    "dynamicTextViewModel",
+                    "text",
+                ],
+            ))
+        })
+        .or_else(|| non_empty_text(walk(root, &["header", "pageHeaderRenderer", "pageTitle"])))
+        .or_else(|| {
+            items
+                .first()
+                .map(|v| v.channel.clone())
+                .filter(|c| !c.is_empty() && c != "Unknown channel")
+        })
+        .unwrap_or_else(|| "Unknown channel".to_string());
+
+    for item in &mut items {
+        if item.channel.is_empty() || item.channel == "Unknown channel" {
+            item.channel = channel_name.clone();
+        }
+        if item.channel_id.is_none() {
+            item.channel_id = Some(channel_id.to_string());
+        }
+    }
+
+    ChannelVideosPage {
+        channel_id: channel_id.to_string(),
+        channel_name,
+        items,
+    }
+}
+
+/// Extract the comments continuation token from a `/next` response's
+/// `engagement-panel-comments-section`.
+pub fn extract_comments_continuation(next: &Value) -> Option<String> {
+    let mut panels = Vec::new();
+    collect_by_keys(next, &["engagementPanelSectionListRenderer"], &mut panels);
+    for panel in panels {
+        if panel.get("panelIdentifier").and_then(Value::as_str)
+            == Some("engagement-panel-comments-section")
+        {
+            let mut cmds = Vec::new();
+            collect_by_keys(panel, &["continuationCommand"], &mut cmds);
+            if let Some(tok) = cmds
+                .into_iter()
+                .filter_map(|c| c.get("token").and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    collect_by_keys(next, &["itemSectionRenderer"], &mut sections);
+    for sec in sections {
+        if sec.get("sectionIdentifier").and_then(Value::as_str) == Some("comment-item-section") {
+            let mut cmds = Vec::new();
+            collect_by_keys(sec, &["continuationCommand"], &mut cmds);
+            if let Some(tok) = cmds
+                .into_iter()
+                .filter_map(|c| c.get("token").and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse top-level comments from a `/next` comments continuation response,
+/// supporting both `frameworkUpdates.entityBatchUpdate.mutations[*].payload.commentEntityPayload`
+/// and legacy `commentRenderer`.
+pub fn parse_video_comments(root: &Value, limit: usize) -> Vec<YouTubeComment> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let mut by_key: HashMap<String, &Value> = HashMap::new();
+    let mut ordered_payloads: Vec<&Value> = Vec::new();
+    if let Some(mutations) =
+        walk(root, &["frameworkUpdates", "entityBatchUpdate", "mutations"]).and_then(Value::as_array)
+    {
+        for m in mutations {
+            if let Some(payload) = walk(m, &["payload", "commentEntityPayload"]) {
+                ordered_payloads.push(payload);
+                if let Some(k) = payload.get("key").and_then(Value::as_str) {
+                    by_key.insert(k.to_string(), payload);
+                }
+                if let Some(cid) = walk(payload, &["properties", "commentId"]).and_then(Value::as_str) {
+                    by_key.insert(cid.to_string(), payload);
+                }
+            }
+        }
+    }
+    if ordered_payloads.is_empty() {
+        collect_by_keys(root, &["commentEntityPayload"], &mut ordered_payloads);
+        for payload in &ordered_payloads {
+            if let Some(k) = payload.get("key").and_then(Value::as_str) {
+                by_key.insert(k.to_string(), payload);
+            }
+            if let Some(cid) = walk(payload, &["properties", "commentId"]).and_then(Value::as_str) {
+                by_key.insert(cid.to_string(), payload);
+            }
+        }
+    }
+
+    let mut threads = Vec::new();
+    collect_by_keys(root, &["commentThreadRenderer"], &mut threads);
+
+    let mut seen_ids = HashSet::new();
+    let mut out = Vec::new();
+
+    for thread in threads {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(cvm) = walk(thread, &["commentViewModel", "commentViewModel"]) {
+            let key = cvm.get("commentKey").and_then(Value::as_str);
+            let cid = cvm.get("commentId").and_then(Value::as_str);
+            if let Some(payload) = key
+                .and_then(|k| by_key.get(k).copied())
+                .or_else(|| cid.and_then(|id| by_key.get(id).copied()))
+            {
+                if let Some(comment) = comment_from_entity_payload(payload) {
+                    if seen_ids.insert(comment.id.clone()) {
+                        out.push(comment);
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(legacy) = walk(thread, &["comment", "commentRenderer"]) {
+            if let Some(comment) = comment_from_legacy_renderer(legacy) {
+                if seen_ids.insert(comment.id.clone()) {
+                    out.push(comment);
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        for payload in ordered_payloads {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(comment) = comment_from_entity_payload(payload) {
+                if seen_ids.insert(comment.id.clone()) {
+                    out.push(comment);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn comment_from_entity_payload(p: &Value) -> Option<YouTubeComment> {
+    let props = p.get("properties")?;
+    let id = props
+        .get("commentId")
+        .and_then(Value::as_str)
+        .or_else(|| p.get("key").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let text = non_empty_text(props.get("content"))?;
+    let published_text = props
+        .get("publishedTime")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let author_obj = p.get("author");
+    let author = author_obj
+        .and_then(|a| a.get("displayName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown")
+        .to_string();
+    let author_channel_id = author_obj
+        .and_then(|a| a.get("channelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let avatar_url = author_obj
+        .and_then(|a| a.get("avatarThumbnailUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let is_creator = author_obj
+        .and_then(|a| a.get("isCreator"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_verified = author_obj
+        .and_then(|a| a.get("isVerified").and_then(Value::as_bool))
+        .unwrap_or(false)
+        || author_obj
+            .and_then(|a| a.get("isArtist").and_then(Value::as_bool))
+            .unwrap_or(false);
+
+    let toolbar = p.get("toolbar");
+    let like_count_text = toolbar
+        .and_then(|t| t.get("likeCountNotliked").or_else(|| t.get("likeCountLiked")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let reply_count_text = toolbar
+        .and_then(|t| t.get("replyCount"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(String::from);
+
+    Some(YouTubeComment {
+        id,
+        author,
+        author_channel_id,
+        avatar_url,
+        text,
+        like_count_text,
+        published_text,
+        reply_count_text,
+        is_creator,
+        is_verified,
+    })
+}
+
+fn comment_from_legacy_renderer(c: &Value) -> Option<YouTubeComment> {
+    let id = c
+        .get("commentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let text = non_empty_text(c.get("contentText"))?;
+    let author = non_empty_text(c.get("authorText")).unwrap_or_else(|| "Unknown".to_string());
+    let author_channel_id = walk(c, &["authorEndpoint", "browseEndpoint", "browseId"])
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let avatar_url = walk(c, &["authorThumbnail", "thumbnails"]).and_then(best_thumbnail_url);
+    let like_count_text = non_empty_text(c.get("voteCount")).unwrap_or_default();
+    let published_text = non_empty_text(c.get("publishedTimeText")).unwrap_or_default();
+    let reply_count_text = c
+        .get("replyCount")
+        .and_then(value_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n.to_string());
+    let is_creator = c
+        .get("authorIsChannelOwner")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_verified = c
+        .get("authorBadges")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+
+    Some(YouTubeComment {
+        id,
+        author,
+        author_channel_id,
+        avatar_url,
+        text,
+        like_count_text,
+        published_text,
+        reply_count_text,
+        is_creator,
+        is_verified,
+    })
+}
+
 /// Parse a `/player` + `/next` pair into full video details.
 pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
     let id = walk(player, &["videoDetails", "videoId"])
@@ -266,8 +861,9 @@ pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
         .and_then(value_u64)
         .unwrap_or(0)
         .saturating_mul(1000);
-    let views = walk(player, &["videoDetails", "viewCount"])
+    let player_views = walk(player, &["videoDetails", "viewCount"])
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
     let published = walk(player, &["microformat", "playerMicroformatRenderer", "publishDate"])
@@ -284,6 +880,32 @@ pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
     let category = walk(player, &["microformat", "playerMicroformatRenderer", "category"])
         .and_then(Value::as_str)
         .unwrap_or("");
+    let captions = extract_captions_from_player(player);
+
+    let (primary_views, like_count_text, primary_is_live) = extract_primary_info(next);
+    let (desc_header_views, desc_like_text, desc_avatar) =
+        extract_description_header_info(next);
+    let (channel_avatar_owner, subscriber_count_text) = extract_owner_info(next);
+
+    let views = primary_views.or(desc_header_views).or(player_views);
+    let like_count_text = like_count_text.or(desc_like_text);
+    let channel_avatar = channel_avatar_owner.or(desc_avatar);
+
+    let is_live = walk(player, &["videoDetails", "isLive"])
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || walk(
+            player,
+            &[
+                "microformat",
+                "playerMicroformatRenderer",
+                "liveBroadcastDetails",
+                "isLiveNow",
+            ],
+        )
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || primary_is_live;
 
     // Chapters: player overlay markers win; description chapters fill gaps.
     let markers = chapters_from_player_response(player);
@@ -296,20 +918,27 @@ pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
     // Shorts are effectively always <= 60s; the player page has no other signal.
     let is_short = duration_ms > 0 && duration_ms <= 60_000;
 
-    let mut compact = Vec::new();
+    let related_root = walk(next, &["contents", "twoColumnWatchNextResults", "secondaryResults"])
+        .unwrap_or(next);
+    let mut raw_related = Vec::new();
     collect_by_keys(
-        next,
-        &["compactVideoRenderer", "videoWithContextRenderer"],
-        &mut compact,
+        related_root,
+        &["compactVideoRenderer", "videoWithContextRenderer", "lockupViewModel"],
+        &mut raw_related,
     );
-    let related: Vec<VideoItem> = compact.iter().filter_map(|c| video_item_from_compact(c)).collect();
+    let mut seen_related = HashSet::new();
+    let related: Vec<VideoItem> = raw_related
+        .iter()
+        .filter_map(|node| video_item_from_compact(node).or_else(|| video_item_from_lockup(node)))
+        .filter(|item| seen_related.insert(item.id.clone()))
+        .collect();
 
     let video = VideoItem {
         id,
         title,
         channel,
         channel_id,
-        channel_avatar: None,
+        channel_avatar,
         duration_ms,
         view_count_text: views,
         published_text: published,
@@ -323,7 +952,129 @@ pub fn parse_video_details(player: &Value, next: &Value) -> VideoDetails {
         video,
         related,
         has_music_counterpart: category == "Music",
+        captions,
+        like_count_text,
+        subscriber_count_text,
+        is_live,
     }
+}
+
+fn non_empty_text(v: Option<&Value>) -> Option<String> {
+    v.map(runs_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_primary_info(next: &Value) -> (Option<String>, Option<String>, bool) {
+    let mut primaries = Vec::new();
+    collect_by_keys(next, &["videoPrimaryInfoRenderer"], &mut primaries);
+    let Some(p) = primaries.first().copied() else {
+        return (None, None, false);
+    };
+    let views = non_empty_text(walk(p, &["viewCount", "videoViewCountRenderer", "viewCount"]))
+        .or_else(|| non_empty_text(p.get("viewCount")));
+    let is_live = walk(p, &["viewCount", "videoViewCountRenderer", "isLive"])
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let likes = extract_like_count_from_primary(p);
+    (views, likes, is_live)
+}
+
+fn extract_like_count_from_primary(p: &Value) -> Option<String> {
+    let buttons = walk(p, &["videoActions", "menuRenderer", "topLevelButtons"])
+        .and_then(Value::as_array)?;
+    for btn in buttons {
+        if let Some(title) = walk(
+            btn,
+            &[
+                "segmentedLikeDislikeButtonViewModel",
+                "likeButtonViewModel",
+                "likeButtonViewModel",
+                "toggleButtonViewModel",
+                "toggleButtonViewModel",
+                "defaultButtonViewModel",
+                "buttonViewModel",
+                "title",
+            ],
+        )
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        {
+            return Some(title.to_string());
+        }
+        if let Some(text) = non_empty_text(walk(
+            btn,
+            &[
+                "segmentedLikeDislikeButtonRenderer",
+                "likeButton",
+                "toggleButtonRenderer",
+                "defaultText",
+            ],
+        )) {
+            return Some(text);
+        }
+        if let Some(toggle) = btn.get("toggleButtonRenderer") {
+            let icon = walk(toggle, &["defaultIcon", "iconType"])
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if icon.contains("LIKE") {
+                if let Some(text) = non_empty_text(toggle.get("defaultText")) {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_description_header_info(
+    next: &Value,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut panels = Vec::new();
+    collect_by_keys(next, &["structuredDescriptionContentRenderer"], &mut panels);
+    let mut headers = Vec::new();
+    for panel in &panels {
+        collect_by_keys(panel, &["videoDescriptionHeaderRenderer"], &mut headers);
+    }
+    if headers.is_empty() {
+        collect_by_keys(next, &["videoDescriptionHeaderRenderer"], &mut headers);
+    }
+    let Some(hdr) = headers.first().copied() else {
+        return (None, None, None);
+    };
+    let views = non_empty_text(hdr.get("views"));
+    let avatar = walk(hdr, &["channelThumbnail", "thumbnails"]).and_then(best_thumbnail_url);
+    let mut likes = None;
+    if let Some(factoids) = hdr.get("factoid").and_then(Value::as_array) {
+        for f in factoids {
+            let fr = f.get("factoidRenderer").unwrap_or(f);
+            let label = non_empty_text(fr.get("label")).unwrap_or_default().to_ascii_lowercase();
+            if label.contains("like") || label.contains("高評価") {
+                if let Some(val) = non_empty_text(fr.get("value")) {
+                    likes = Some(val);
+                    break;
+                }
+            }
+        }
+    }
+    (views, likes, avatar)
+}
+
+fn extract_owner_info(next: &Value) -> (Option<String>, Option<String>) {
+    let mut secondaries = Vec::new();
+    collect_by_keys(next, &["videoSecondaryInfoRenderer"], &mut secondaries);
+    for s in secondaries {
+        let Some(owner) = walk(s, &["owner", "videoOwnerRenderer"]) else {
+            continue;
+        };
+        let avatar = walk(owner, &["thumbnail", "thumbnails"]).and_then(best_thumbnail_url);
+        let subs = non_empty_text(owner.get("subscriberCountText"));
+        if avatar.is_some() || subs.is_some() {
+            return (avatar, subs);
+        }
+    }
+    (None, None)
 }
 
 /// Chapters from description lines like `00:00 Intro` or `1:02:03 Deep dive`.
@@ -418,11 +1169,44 @@ pub fn parse_rss_feed(xml: &str) -> Vec<VideoItem> {
 // Shorts detection
 // ---------------------------------------------------------------------------
 
-/// Heuristic shorts detection for a `videoRenderer`.
+/// Heuristic shorts detection for a `videoRenderer` / `gridVideoRenderer`.
 pub fn video_renderer_is_short(v: &Value) -> bool {
     let title = v.get("title").map(runs_text).unwrap_or_default().to_lowercase();
     if title.contains("#shorts") {
         return true;
+    }
+    if walk(v, &["navigationEndpoint", "reelWatchEndpoint"]).is_some() {
+        return true;
+    }
+    if walk(
+        v,
+        &[
+            "navigationEndpoint",
+            "commandMetadata",
+            "webCommandMetadata",
+            "url",
+        ],
+    )
+    .and_then(Value::as_str)
+    .is_some_and(|u| u.starts_with("/shorts/"))
+    {
+        return true;
+    }
+    if let Some(overlays) = v.get("thumbnailOverlays").and_then(Value::as_array) {
+        for ov in overlays {
+            if let Some(ts) = ov.get("thumbnailOverlayTimeStatusRenderer") {
+                if ts
+                    .get("style")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("SHORTS"))
+                {
+                    return true;
+                }
+                if ts.get("text").is_some() {
+                    return false;
+                }
+            }
+        }
     }
     // A videoRenderer without a length text is either a short or a live
     // stream; the LIVE badge disambiguates.
@@ -490,6 +1274,17 @@ fn video_item_from_video_renderer(v: &Value) -> Option<VideoItem> {
         .get("lengthText")
         .map(runs_text)
         .and_then(|s| parse_hms_to_ms(s.trim()))
+        .or_else(|| {
+            v.get("thumbnailOverlays")?
+                .as_array()?
+                .iter()
+                .find_map(|ov| {
+                    ov.get("thumbnailOverlayTimeStatusRenderer")?
+                        .get("text")
+                        .map(runs_text)
+                        .and_then(|s| parse_hms_to_ms(s.trim()))
+                })
+        })
         .unwrap_or(0);
     let view_count_text = v
         .get("viewCountText")
@@ -592,6 +1387,17 @@ pub fn video_item_from_compact(v: &Value) -> Option<VideoItem> {
         .get("lengthText")
         .map(runs_text)
         .and_then(|s| parse_hms_to_ms(s.trim()))
+        .or_else(|| {
+            v.get("thumbnailOverlays")?
+                .as_array()?
+                .iter()
+                .find_map(|ov| {
+                    ov.get("thumbnailOverlayTimeStatusRenderer")?
+                        .get("text")
+                        .map(runs_text)
+                        .and_then(|s| parse_hms_to_ms(s.trim()))
+                })
+        })
         .unwrap_or(0);
     let fallback_thumb = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
     Some(VideoItem {
@@ -612,6 +1418,192 @@ pub fn video_item_from_compact(v: &Value) -> Option<VideoItem> {
         thumbnail_url: best_thumbnail_url(v).unwrap_or(fallback_thumb),
         description: walk(v, &["descriptionSnippet"]).map(runs_text).filter(|s| !s.is_empty()),
         is_short: video_renderer_is_short(v),
+        chapters: Vec::new(),
+    })
+}
+
+/// Map a modern InnerTube `lockupViewModel` into a `VideoItem`.
+pub fn video_item_from_lockup(v: &Value) -> Option<VideoItem> {
+    if let Some(ct) = v.get("contentType").and_then(Value::as_str) {
+        if ct.contains("PLAYLIST") || ct.contains("CHANNEL") || ct.contains("ALBUM") {
+            return None;
+        }
+    }
+    let id = v
+        .get("contentId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            walk(
+                v,
+                &[
+                    "rendererContext",
+                    "commandContext",
+                    "onTap",
+                    "innertubeCommand",
+                    "watchEndpoint",
+                    "videoId",
+                ],
+            )
+            .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("OLAK5uy_") && !s.starts_with("PL"))?
+        .to_string();
+
+    let meta = walk(v, &["metadata", "lockupMetadataViewModel"]);
+    let title = meta
+        .and_then(|m| m.get("title"))
+        .map(runs_text)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if title.is_empty() {
+        return None;
+    }
+
+    let thumbnail_url = walk(v, &["contentImage", "thumbnailViewModel", "image", "sources"])
+        .and_then(best_thumbnail_url)
+        .or_else(|| best_thumbnail_url(v))
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+
+    let mut duration_ms = 0u64;
+    let mut is_short = title.to_ascii_lowercase().contains("#shorts")
+        || walk(
+            v,
+            &[
+                "rendererContext",
+                "commandContext",
+                "onTap",
+                "innertubeCommand",
+                "reelWatchEndpoint",
+            ],
+        )
+        .is_some();
+
+    if let Some(overlays) =
+        walk(v, &["contentImage", "thumbnailViewModel", "overlays"]).and_then(Value::as_array)
+    {
+        for ov in overlays {
+            let Some(badges) =
+                walk(ov, &["thumbnailOverlayBadgeViewModel", "thumbnailBadges"]).and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for badge in badges {
+                let bvm = badge.get("thumbnailBadgeViewModel").unwrap_or(badge);
+                let text = bvm
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let style = bvm
+                    .get("badgeStyle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if text.eq_ignore_ascii_case("SHORTS") || style.contains("SHORTS") {
+                    is_short = true;
+                }
+                if duration_ms == 0 {
+                    if let Some(ms) = parse_hms_to_ms(text) {
+                        duration_ms = ms;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut channel = "Unknown channel".to_string();
+    let mut view_count_text: Option<String> = None;
+    let mut published_text: Option<String> = None;
+    if let Some(rows) = meta
+        .and_then(|m| walk(m, &["metadata", "contentMetadataViewModel", "metadataRows"]))
+        .and_then(Value::as_array)
+    {
+        for (row_idx, row) in rows.iter().enumerate() {
+            let Some(parts) = row.get("metadataParts").and_then(Value::as_array) else {
+                continue;
+            };
+            let texts: Vec<String> = parts
+                .iter()
+                .filter_map(|p| non_empty_text(p.get("text")))
+                .collect();
+            if row_idx == 0 {
+                if let Some(first) = texts.first() {
+                    channel = first.clone();
+                }
+                continue;
+            }
+            for t in texts {
+                let lower = t.to_ascii_lowercase();
+                if view_count_text.is_none()
+                    && (lower.contains("view")
+                        || lower.contains("watching")
+                        || t.contains("視聴"))
+                {
+                    view_count_text = Some(t);
+                } else if published_text.is_none()
+                    && (lower.contains("ago")
+                        || lower.contains("streamed")
+                        || t.contains("前")
+                        || t.contains("配信"))
+                {
+                    published_text = Some(t);
+                } else if view_count_text.is_none() {
+                    view_count_text = Some(t);
+                } else if published_text.is_none() {
+                    published_text = Some(t);
+                }
+            }
+        }
+    }
+
+    let channel_avatar = meta
+        .and_then(|m| {
+            walk(
+                m,
+                &[
+                    "image",
+                    "decoratedAvatarViewModel",
+                    "avatar",
+                    "avatarViewModel",
+                    "image",
+                    "sources",
+                ],
+            )
+        })
+        .and_then(best_thumbnail_url);
+
+    let channel_id = meta
+        .and_then(|m| {
+            walk(
+                m,
+                &[
+                    "image",
+                    "decoratedAvatarViewModel",
+                    "rendererContext",
+                    "commandContext",
+                    "onTap",
+                    "innertubeCommand",
+                    "browseEndpoint",
+                    "browseId",
+                ],
+            )
+        })
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    Some(VideoItem {
+        id,
+        title,
+        channel,
+        channel_id,
+        channel_avatar,
+        duration_ms,
+        view_count_text,
+        published_text,
+        thumbnail_url,
+        description: None,
+        is_short,
         chapters: Vec::new(),
     })
 }
@@ -1091,5 +2083,330 @@ mod tests {
     fn authenticated_feed_garbage_is_safe() {
         assert!(parse_authenticated_feed(&json!({})).is_empty());
         assert!(parse_authenticated_feed(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn parses_video_details_lockup_related_captions_and_desc_header_views() {
+        let player = json!({
+            "videoDetails": {
+                "videoId": "main1111111",
+                "title": "Live Session",
+                "author": "Studio",
+                "channelId": "UCstudio",
+                "lengthSeconds": "420",
+                "isLive": true,
+                "thumbnail": { "thumbnails": [ { "url": "https://hq", "width": 480 } ] }
+            },
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=main1111111&lang=ja",
+                          "name": { "simpleText": "Japanese" }, "languageCode": "ja" }
+                    ]
+                }
+            }
+        });
+        let next = json!({
+            "contents": { "twoColumnWatchNextResults": {
+                "results": { "results": { "contents": [
+                    { "videoPrimaryInfoRenderer": {
+                        "viewCount": { "videoViewCountRenderer": { "viewCount": { "simpleText": "" } } },
+                        "videoActions": { "menuRenderer": { "topLevelButtons": [
+                            { "segmentedLikeDislikeButtonViewModel": {
+                                "likeButtonViewModel": { "likeButtonViewModel": {
+                                    "toggleButtonViewModel": { "toggleButtonViewModel": {
+                                        "defaultButtonViewModel": { "buttonViewModel": { "title": "42K" } }
+                                    } }
+                                } }
+                            } }
+                        ] } }
+                    } },
+                    { "videoSecondaryInfoRenderer": {
+                        "owner": { "videoOwnerRenderer": {
+                            "thumbnail": { "thumbnails": [ { "url": "https://avatar-owner", "width": 88 } ] },
+                            "subscriberCountText": { "simpleText": "1.5M subscribers" }
+                        } }
+                    } }
+                ] } },
+                "secondaryResults": { "secondaryResults": { "results": [
+                    { "lockupViewModel": {
+                        "contentId": "relLockup01",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "metadata": { "lockupMetadataViewModel": {
+                            "title": { "content": "Modern Lockup Related" },
+                            "metadata": { "contentMetadataViewModel": { "metadataRows": [
+                                { "metadataParts": [ { "text": { "content": "Lockup Channel" } } ] },
+                                { "metadataParts": [ { "text": { "content": "88K views" } }, { "text": { "content": "1 day ago" } } ] }
+                            ] } }
+                        } },
+                        "contentImage": { "thumbnailViewModel": {
+                            "image": { "sources": [ { "url": "https://lockup-thumb", "width": 720 } ] },
+                            "overlays": [ { "thumbnailOverlayBadgeViewModel": { "thumbnailBadges": [
+                                { "thumbnailBadgeViewModel": { "text": "4:30" } }
+                            ] } } ]
+                        } }
+                    } }
+                ] } }
+            } },
+            "engagementPanels": [
+                { "engagementPanelSectionListRenderer": { "content": {
+                    "structuredDescriptionContentRenderer": { "items": [
+                        { "videoDescriptionHeaderRenderer": {
+                            "views": { "simpleText": "987,654 views" }
+                        } }
+                    ] }
+                } } }
+            ]
+        });
+
+        let details = parse_video_details(&player, &next);
+        assert_eq!(details.video.view_count_text.as_deref(), Some("987,654 views"));
+        assert_eq!(details.video.channel_avatar.as_deref(), Some("https://avatar-owner"));
+        assert_eq!(details.like_count_text.as_deref(), Some("42K"));
+        assert_eq!(details.subscriber_count_text.as_deref(), Some("1.5M subscribers"));
+        assert!(details.is_live);
+        assert_eq!(details.captions.len(), 1);
+        assert_eq!(details.captions[0].lang_code, "ja");
+
+        assert_eq!(details.related.len(), 1);
+        assert_eq!(details.related[0].id, "relLockup01");
+        assert_eq!(details.related[0].title, "Modern Lockup Related");
+        assert_eq!(details.related[0].channel, "Lockup Channel");
+        assert_eq!(details.related[0].duration_ms, 270_000);
+        assert_eq!(details.related[0].view_count_text.as_deref(), Some("88K views"));
+        assert_eq!(details.related[0].published_text.as_deref(), Some("1 day ago"));
+        assert_eq!(details.related[0].thumbnail_url, "https://lockup-thumb");
+    }
+
+    #[test]
+    fn parses_home_feed_and_enforces_hide_shorts_and_signed_out_nudge() {
+        let signed_out_nudge = json!({
+            "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "richGridRenderer": { "contents": [
+                    { "richSectionRenderer": { "content": { "feedNudgeRenderer": { "title": { "runs": [ { "text": "Try searching" } ] } } } } }
+                ] }
+            } } } ] } }
+        });
+        assert!(parse_home_feed(&signed_out_nudge, true).sections.is_empty());
+
+        let home_fixture = json!({
+            "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "richGridRenderer": { "contents": [
+                    { "richItemRenderer": { "content": { "videoRenderer": {
+                        "videoId": "homeVid0001",
+                        "title": { "runs": [ { "text": "4K Concert" } ] },
+                        "ownerText": { "runs": [ { "text": "Live Channel" } ] },
+                        "lengthText": { "simpleText": "12:00" },
+                        "thumbnail": { "thumbnails": [ { "url": "https://h1", "width": 480 } ] }
+                    } } } },
+                    { "richItemRenderer": { "content": { "shortsLockupViewModel": {
+                        "onTap": { "innertubeCommand": { "reelWatchEndpoint": { "videoId": "short000001" } } },
+                        "overlayMetadata": { "primaryText": { "content": "Quick Short" } }
+                    } } } },
+                    { "richSectionRenderer": { "content": { "richShelfRenderer": {
+                        "title": { "runs": [ { "text": "Shorts" } ] },
+                        "isShorts": true,
+                        "contents": [
+                            { "richItemRenderer": { "content": { "reelItemRenderer": {
+                                "videoId": "short000002",
+                                "headline": { "simpleText": "Shelf Short" }
+                            } } } }
+                        ]
+                    } } } },
+                    { "richSectionRenderer": { "content": { "richShelfRenderer": {
+                        "title": { "runs": [ { "text": "Featured Mix" } ] },
+                        "contents": [
+                            { "richItemRenderer": { "content": { "lockupViewModel": {
+                                "contentId": "homeVid0002",
+                                "metadata": { "lockupMetadataViewModel": {
+                                    "title": { "content": "Acoustic Session" }
+                                } },
+                                "contentImage": { "thumbnailViewModel": {
+                                    "image": { "sources": [ { "url": "https://h2", "width": 480 } ] }
+                                } }
+                            } } } }
+                        ]
+                    } } } }
+                ] }
+            } } } ] } }
+        });
+
+        let hidden = parse_home_feed(&home_fixture, true);
+        assert_eq!(hidden.sections.len(), 2);
+        assert_eq!(hidden.sections[0].items.len(), 1);
+        assert_eq!(hidden.sections[0].items[0].id, "homeVid0001");
+        assert_eq!(hidden.sections[1].title, "Featured Mix");
+        assert_eq!(hidden.sections[1].items[0].id, "homeVid0002");
+
+        let with_shorts = parse_home_feed(&home_fixture, false);
+        assert_eq!(with_shorts.sections.len(), 3);
+        assert_eq!(with_shorts.sections[0].items.len(), 2);
+        assert!(with_shorts.sections.iter().any(|s| s.title == "Shorts"));
+    }
+
+    #[test]
+    fn parses_channel_videos_lockup_and_skips_albums() {
+        let browse = json!({
+            "metadata": {
+                "channelMetadataRenderer": {
+                    "title": "Vaundy",
+                    "externalId": "UC1FQWQ3y3-e8l1pCtWhJt5A"
+                }
+            },
+            "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "richGridRenderer": { "contents": [
+                    { "richItemRenderer": { "content": { "lockupViewModel": {
+                        "contentId": "7UoPWPkK15I",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "metadata": { "lockupMetadataViewModel": {
+                            "title": { "content": "Vaundy LIVE" },
+                            "metadata": { "contentMetadataViewModel": { "metadataRows": [
+                                { "metadataParts": [ { "text": { "content": "Vaundy" } } ] },
+                                { "metadataParts": [ { "text": { "content": "500K views" } }, { "text": { "content": "2 weeks ago" } } ] }
+                            ] } }
+                        } },
+                        "contentImage": { "thumbnailViewModel": {
+                            "image": { "sources": [ { "url": "https://v-live", "width": 720 } ] },
+                            "overlays": [ { "thumbnailOverlayBadgeViewModel": { "thumbnailBadges": [
+                                { "thumbnailBadgeViewModel": { "text": "5:12" } }
+                            ] } } ]
+                        } }
+                    } } } },
+                    { "richItemRenderer": { "content": { "lockupViewModel": {
+                        "contentId": "OLAK5uy_album123",
+                        "contentType": "LOCKUP_CONTENT_TYPE_ALBUM",
+                        "metadata": { "lockupMetadataViewModel": {
+                            "title": { "content": "Topic Album" }
+                        } }
+                    } } } },
+                    { "richItemRenderer": { "content": { "shortsLockupViewModel": {
+                        "onTap": { "innertubeCommand": { "reelWatchEndpoint": { "videoId": "sh111111111" } } },
+                        "overlayMetadata": { "primaryText": { "content": "Channel Short" } }
+                    } } } }
+                ] }
+            } } } ] } }
+        });
+
+        let hidden = parse_channel_videos(&browse, "UC1FQWQ3y3-e8l1pCtWhJt5A", true);
+        assert_eq!(hidden.channel_id, "UC1FQWQ3y3-e8l1pCtWhJt5A");
+        assert_eq!(hidden.channel_name, "Vaundy");
+        assert_eq!(hidden.items.len(), 1);
+        assert_eq!(hidden.items[0].id, "7UoPWPkK15I");
+        assert_eq!(hidden.items[0].channel, "Vaundy");
+        assert_eq!(hidden.items[0].duration_ms, 312_000);
+
+        let all = parse_channel_videos(&browse, "UC1FQWQ3y3-e8l1pCtWhJt5A", false);
+        assert_eq!(all.items.len(), 2);
+    }
+
+    #[test]
+    fn extracts_comments_continuation_and_parses_entity_payloads() {
+        let next = json!({
+            "engagementPanels": [
+                { "engagementPanelSectionListRenderer": {
+                    "panelIdentifier": "engagement-panel-structured-description",
+                    "content": {}
+                } },
+                { "engagementPanelSectionListRenderer": {
+                    "panelIdentifier": "engagement-panel-comments-section",
+                    "content": { "sectionListRenderer": { "contents": [
+                        { "itemSectionRenderer": { "contents": [
+                            { "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": { "token": "COMMENTS_CONT_TOKEN_123" }
+                                }
+                            } }
+                        ] } }
+                    ] } }
+                } }
+            ]
+        });
+        assert_eq!(
+            extract_comments_continuation(&next).as_deref(),
+            Some("COMMENTS_CONT_TOKEN_123")
+        );
+
+        let comments_resp = json!({
+            "onResponseReceivedEndpoints": [
+                { "reloadContinuationItemsCommand": { "continuationItems": [
+                    { "commentThreadRenderer": {
+                        "commentViewModel": { "commentViewModel": {
+                            "commentKey": "KEY_1",
+                            "commentId": "Ugx1"
+                        } }
+                    } },
+                    { "commentThreadRenderer": {
+                        "commentViewModel": { "commentViewModel": {
+                            "commentKey": "KEY_2",
+                            "commentId": "Ugx2"
+                        } }
+                    } }
+                ] } }
+            ],
+            "frameworkUpdates": {
+                "entityBatchUpdate": {
+                    "mutations": [
+                        { "payload": { "commentEntityPayload": {
+                            "key": "KEY_2",
+                            "properties": {
+                                "commentId": "Ugx2",
+                                "content": { "content": "Second thread" },
+                                "publishedTime": "1 day ago"
+                            },
+                            "author": {
+                                "channelId": "UCuser2",
+                                "displayName": "@fan",
+                                "avatarThumbnailUrl": "https://av2",
+                                "isVerified": false,
+                                "isCreator": false
+                            },
+                            "toolbar": {
+                                "likeCountNotliked": "12",
+                                "replyCount": "0"
+                            }
+                        } } },
+                        { "payload": { "commentEntityPayload": {
+                            "key": "KEY_1",
+                            "properties": {
+                                "commentId": "Ugx1",
+                                "content": { "content": "Pinned creator note" },
+                                "publishedTime": "3 年前"
+                            },
+                            "author": {
+                                "channelId": "UCcreator",
+                                "displayName": "Vaundy",
+                                "avatarThumbnailUrl": "https://av1",
+                                "isVerified": true,
+                                "isCreator": true
+                            },
+                            "toolbar": {
+                                "likeCountNotliked": "913",
+                                "replyCount": "14"
+                            }
+                        } } }
+                    ]
+                }
+            }
+        });
+
+        let comments = parse_video_comments(&comments_resp, 20);
+        assert_eq!(comments.len(), 2);
+        // Preserves commentThreadRenderer display order (KEY_1 then KEY_2).
+        assert_eq!(comments[0].id, "Ugx1");
+        assert_eq!(comments[0].author, "Vaundy");
+        assert_eq!(comments[0].author_channel_id.as_deref(), Some("UCcreator"));
+        assert_eq!(comments[0].avatar_url.as_deref(), Some("https://av1"));
+        assert_eq!(comments[0].text, "Pinned creator note");
+        assert_eq!(comments[0].like_count_text, "913");
+        assert_eq!(comments[0].published_text, "3 年前");
+        assert_eq!(comments[0].reply_count_text.as_deref(), Some("14"));
+        assert!(comments[0].is_creator);
+        assert!(comments[0].is_verified);
+
+        assert_eq!(comments[1].id, "Ugx2");
+        assert_eq!(comments[1].reply_count_text, None);
+        assert!(!comments[1].is_creator);
+
+        assert_eq!(parse_video_comments(&comments_resp, 1).len(), 1);
     }
 }

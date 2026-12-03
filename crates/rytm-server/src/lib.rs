@@ -20,15 +20,17 @@ pub mod ws;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::routing::get;
 use axum::Router;
 use tokio::task::JoinHandle;
 
 pub use backend::{
-    BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat, PlayRequest, RytmBackend,
-    SpectrumFrame, StreamResolution,
+    AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
+    PlayRequest, RytmBackend, SignInResponse, SpectrumFrame, StreamResolution,
 };
 pub use mock::MockBackend;
 pub use ws::{WsBroadcaster, SPECTRUM_INTERVAL};
@@ -68,9 +70,16 @@ pub struct ServerState {
 }
 
 impl ServerState {
-    /// Create a state with a default HTTP client and no static assets.
+    /// Create a state with a hardened HTTP client and no static assets.
     pub fn new(backend: Arc<dyn RytmBackend>, token: impl Into<String>) -> Self {
+        // Deliberately omit total `.timeout()` so long media streams are never truncated.
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -95,6 +104,29 @@ impl ServerState {
     }
 }
 
+/// Scrub `?token=...` query parameters before logging a request URI.
+pub(crate) fn scrub_token_from_uri(uri: &axum::http::Uri) -> String {
+    let Some(query) = uri.query() else {
+        return uri.path().to_string();
+    };
+    let scrubbed: Vec<Cow<'_, str>> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            if pair == "token" || pair.starts_with("token=") {
+                Cow::Borrowed("token=[redacted]")
+            } else {
+                Cow::Borrowed(pair)
+            }
+        })
+        .collect();
+    if scrubbed.is_empty() {
+        uri.path().to_string()
+    } else {
+        format!("{}?{}", uri.path(), scrubbed.join("&"))
+    }
+}
+
 /// Build the full application router: authenticated `/api/*` + `/ws`, plus unauthenticated
 /// static UI routes (`/` and the asset catch-all).
 pub fn build_router(state: Arc<ServerState>) -> Router {
@@ -112,9 +144,21 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/", get(routes::index))
         .route("/{*path}", get(routes::static_asset));
 
+    let trace = tower_http::trace::TraceLayer::new_for_http().make_span_with(
+        |request: &axum::http::Request<axum::body::Body>| {
+            let sanitized_uri = scrub_token_from_uri(request.uri());
+            tracing::debug_span!(
+                "http_request",
+                method = %request.method(),
+                uri = %sanitized_uri,
+                version = ?request.version(),
+            )
+        },
+    );
+
     api.merge(ws_router)
         .merge(assets)
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(trace)
         .with_state(state)
 }
 

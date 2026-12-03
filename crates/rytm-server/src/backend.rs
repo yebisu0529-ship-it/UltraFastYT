@@ -14,10 +14,12 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription,
-    EqSettings, ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults,
-    MusicShelfPlaylist, PlaybackSnapshot, Playlist, QueueState, SponsorSegment, Track,
-    VideoDetails, VideoItem,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, AudioDeviceInfo, CacheSummary,
+    ChannelSubscription, ChannelVideosPage, DiscoveryFeed, EqSettings, ListeningStats,
+    LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults, MusicShelfPlaylist,
+    PlaybackSnapshot, Playlist, PopularMix, QueueState, SleepTimerStatus, SponsorSegment, Track,
+    VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, YouTubeComment,
+    YouTubeHomeData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -99,6 +101,20 @@ pub struct StreamResolution {
     pub codec: String,
     /// `true` for the video (`ryt`) axis, `false` for audio (`rytm`).
     pub is_video: bool,
+    /// Selected YouTube format `itag`, if known.
+    #[serde(default)]
+    pub itag: Option<u32>,
+    /// `true` when the resolved URL is an HLS manifest rather than a direct byte stream.
+    #[serde(default)]
+    pub is_hls: bool,
+}
+
+/// Current audio output device selection and available hardware endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AudioOutputState {
+    pub active_device: String,
+    pub exclusive_active: bool,
+    pub devices: Vec<AudioDeviceInfo>,
 }
 
 /// One FFT frame delivered over `/ws` as `WsEvent::Spectrum`.
@@ -250,6 +266,31 @@ pub trait RytmBackend: Send + Sync + 'static {
         id: String,
         url: Option<String>,
     ) -> BoxedFut<'_, BackendResult<AdaptivePalette>>;
+    /// `GET /api/music/discover?mode=..&mood=..&new_artists_only=..&reroll=..`.
+    fn music_discover(
+        &self,
+        mode: String,
+        mood: Option<String>,
+        new_artists_only: bool,
+        reroll: u64,
+    ) -> BoxedFut<'_, BackendResult<DiscoveryFeed>> {
+        let _ = (mood, new_artists_only, reroll);
+        Box::pin(async move {
+            Ok(DiscoveryFeed {
+                mode,
+                ..Default::default()
+            })
+        })
+    }
+    /// `GET /api/music/mixes?mood=..&country=..`.
+    fn music_mixes(
+        &self,
+        mood: Option<String>,
+        country: String,
+    ) -> BoxedFut<'_, BackendResult<Vec<PopularMix>>> {
+        let _ = (mood, country);
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     // ---------------------------------------------------------------- youtube axis
     /// `GET /api/youtube/search?q=..&hide_shorts=..`.
@@ -279,6 +320,81 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn youtube_add_watch_later(&self, item: VideoItem) -> BoxedFut<'_, BackendResult<()>>;
     /// `DELETE /api/youtube/watch-later/:id` (idempotent).
     fn youtube_remove_watch_later(&self, id: String) -> BoxedFut<'_, BackendResult<()>>;
+    /// `GET /api/youtube/home`.
+    fn youtube_home(&self, hide_shorts: bool) -> BoxedFut<'_, BackendResult<YouTubeHomeData>> {
+        let _ = hide_shorts;
+        Box::pin(async { Ok(YouTubeHomeData::default()) })
+    }
+    /// `GET /api/youtube/streams/:id`.
+    fn youtube_streams(&self, id: String) -> BoxedFut<'_, BackendResult<VideoStreamCatalog>> {
+        Box::pin(async move {
+            Ok(VideoStreamCatalog {
+                video_id: id,
+                ..Default::default()
+            })
+        })
+    }
+    /// `GET /api/youtube/captions/:id?lang=..`.
+    fn youtube_captions(
+        &self,
+        id: String,
+        lang: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<String>> {
+        let _ = (id, lang);
+        Box::pin(async { Ok("WEBVTT\n\n".to_string()) })
+    }
+    /// `GET /api/youtube/comments/:id?limit=..`.
+    fn youtube_comments(
+        &self,
+        id: String,
+        limit: usize,
+    ) -> BoxedFut<'_, BackendResult<Vec<YouTubeComment>>> {
+        let _ = (id, limit);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// `GET /api/youtube/channel/:channel_id/videos`.
+    fn youtube_channel_videos(
+        &self,
+        channel_id: String,
+        hide_shorts: bool,
+    ) -> BoxedFut<'_, BackendResult<ChannelVideosPage>> {
+        let _ = hide_shorts;
+        Box::pin(async move {
+            Ok(ChannelVideosPage {
+                channel_id,
+                ..Default::default()
+            })
+        })
+    }
+    /// `GET /api/youtube/progress`.
+    fn youtube_list_progress(&self) -> BoxedFut<'_, BackendResult<Vec<VideoProgressItem>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// `POST /api/youtube/progress`.
+    fn youtube_save_progress(
+        &self,
+        video_id: String,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> BoxedFut<'_, BackendResult<Option<VideoProgressItem>>> {
+        let _ = (video_id, position_ms, duration_ms);
+        Box::pin(async { Ok(None) })
+    }
+
+    // ---------------------------------------------------------------- audio output devices
+    /// `GET /api/audio/devices`.
+    fn audio_devices(&self) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        Box::pin(async { Ok(AudioOutputState::default()) })
+    }
+    /// `POST /api/audio/output`.
+    fn set_audio_output(
+        &self,
+        device_id: Option<String>,
+        exclusive: bool,
+    ) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        let _ = (device_id, exclusive);
+        Box::pin(async { Ok(AudioOutputState::default()) })
+    }
 
     // ---------------------------------------------------------------- player / queue / handoff
     /// `GET /api/player/state`.
@@ -332,6 +448,42 @@ pub trait RytmBackend: Send + Sync + 'static {
     ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// One spectrum frame; polled by `/ws` while playback is running.
     fn spectrum(&self) -> BoxedFut<'_, BackendResult<SpectrumFrame>>;
+    /// `POST /api/player/prefetch`.
+    fn prefetch_media(&self, id: String, is_video: bool) -> BoxedFut<'_, BackendResult<()>> {
+        let _ = (id, is_video);
+        Box::pin(async { Ok(()) })
+    }
+    /// `POST /api/player/video-ended`.
+    fn video_ended(
+        &self,
+        media_id: String,
+        sync_epoch: u64,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        let _ = (media_id, sync_epoch);
+        Box::pin(async move { self.snapshot().await })
+    }
+    /// `GET /api/player/sleep-timer`.
+    fn sleep_timer_status(&self) -> BoxedFut<'_, BackendResult<SleepTimerStatus>> {
+        Box::pin(async { Ok(SleepTimerStatus::default()) })
+    }
+    /// `POST /api/player/sleep-timer`.
+    fn set_sleep_timer(
+        &self,
+        mode: String,
+        minutes: Option<u32>,
+    ) -> BoxedFut<'_, BackendResult<SleepTimerStatus>> {
+        let _ = (mode, minutes);
+        Box::pin(async { Ok(SleepTimerStatus::default()) })
+    }
+    /// `POST /api/player/play-file`.
+    fn play_local_file(&self, path: String) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        let _ = path;
+        Box::pin(async {
+            Err(BackendError::bad_request(
+                "local file playback not implemented",
+            ))
+        })
+    }
 
     // ---------------------------------------------------------------- library / services / cache
     /// `GET /api/library/liked`.
@@ -386,6 +538,22 @@ pub trait RytmBackend: Send + Sync + 'static {
     /// Resolve the playable URL for `/api/stream/{audio,video}/:id`.
     fn resolve_stream(&self, id: String, is_video: bool)
         -> BoxedFut<'_, BackendResult<StreamResolution>>;
+    /// Resolve the playable URL with optional `itag` / `max_height` constraints.
+    fn resolve_stream_ex(
+        &self,
+        id: String,
+        is_video: bool,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+    ) -> BoxedFut<'_, BackendResult<StreamResolution>> {
+        let _ = (itag, max_height);
+        self.resolve_stream(id, is_video)
+    }
+    /// Invalidate any cached stream resolution for `id` (used for 403/410 self-healing).
+    fn invalidate_stream(&self, id: String, is_video: bool) -> BoxedFut<'_, BackendResult<()>> {
+        let _ = (id, is_video);
+        Box::pin(async { Ok(()) })
+    }
     /// Absolute path of the locally cached audio for `id`, if one is stored.
     fn get_cached_audio_path(&self, id: String) -> BoxedFut<'_, Option<PathBuf>>;
     /// Write-through cache: persist downloaded audio bytes and return the stored path.

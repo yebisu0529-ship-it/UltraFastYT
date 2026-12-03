@@ -21,6 +21,20 @@ use crate::schema;
 /// How many entries `listening_stats` keeps in its ranked lists.
 const TOP_LIST_LIMIT: usize = 10;
 
+/// Positions below this are too trivial to persist as resume points: a video
+/// watched for less than the first 5 s restarts from the beginning.
+const MIN_RESUME_POSITION_MS: u64 = 5_000;
+
+/// One row of `video_progress`, describing where a video's playback left off
+/// so it can be resumed later.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VideoProgress {
+    pub video_id: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: String,
+}
+
 /// One row of `audio_cache_index`, describing a cached audio file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioCacheEntry {
@@ -702,6 +716,163 @@ impl LibraryDb {
             created_at: row.get(5)?,
         })
     }
+
+    // ------------------------------------------------------ video progress
+
+    /// Stores (or refreshes) the resume position of one video.
+    ///
+    /// * Blank or whitespace-only ids are ignored and return `Ok(None)`.
+    /// * A position at or beyond 95% of a known duration counts as finished:
+    ///   the stored entry is removed so the video restarts from 0 next time.
+    /// * Positions below 5 s are too trivial to keep; a stored entry is
+    ///   removed so the video restarts from the beginning.
+    /// * Otherwise the row is written and returned.
+    pub fn upsert_video_progress(
+        &self,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> Result<Option<VideoProgress>> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Ok(None);
+        }
+
+        let conn = self.conn.lock();
+        if duration_ms > 0 && position_ms.saturating_mul(100) >= duration_ms.saturating_mul(95) {
+            conn.execute(
+                "DELETE FROM video_progress WHERE video_id = ?1",
+                params![video_id],
+            )?;
+            return Ok(None);
+        }
+        if position_ms < MIN_RESUME_POSITION_MS {
+            conn.execute(
+                "DELETE FROM video_progress WHERE video_id = ?1",
+                params![video_id],
+            )?;
+            return Ok(None);
+        }
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO video_progress (video_id, position_ms, duration_ms, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (video_id) DO UPDATE SET
+                position_ms = excluded.position_ms,
+                duration_ms = excluded.duration_ms,
+                updated_at = excluded.updated_at",
+            params![
+                video_id,
+                i64::try_from(position_ms).unwrap_or(i64::MAX),
+                i64::try_from(duration_ms).unwrap_or(i64::MAX),
+                now
+            ],
+        )?;
+
+        Ok(Some(VideoProgress {
+            video_id: video_id.to_string(),
+            position_ms,
+            duration_ms,
+            updated_at: now,
+        }))
+    }
+
+    /// Reads the stored resume position of one video, if any.
+    pub fn get_video_progress(&self, video_id: &str) -> Result<Option<VideoProgress>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT video_id, position_ms, duration_ms, updated_at
+                 FROM video_progress
+                 WHERE video_id = ?1",
+                params![video_id.trim()],
+                Self::video_progress_row,
+            )
+            .optional()?)
+    }
+
+    /// Lists stored resume positions, most recently updated first.
+    pub fn list_video_progress(&self, limit: usize) -> Result<Vec<VideoProgress>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT video_id, position_ms, duration_ms, updated_at
+             FROM video_progress
+             ORDER BY updated_at DESC, video_id ASC
+             LIMIT ?1",
+        )?;
+        let entries = stmt
+            .query_map(
+                params![i64::try_from(limit).unwrap_or(i64::MAX)],
+                Self::video_progress_row,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(entries)
+    }
+
+    /// Removes one video's resume position; returns whether it existed.
+    pub fn delete_video_progress(&self, video_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let removed = conn.execute(
+            "DELETE FROM video_progress WHERE video_id = ?1",
+            params![video_id.trim()],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Collects what the user already knows, powering unheard-music discovery:
+    /// every liked track id plus the track ids and lowercased artist names of
+    /// the most recent `history_limit` plays. Liked artists are always part of
+    /// the result regardless of the limit.
+    pub fn known_track_ids_and_artists(
+        &self,
+        history_limit: usize,
+    ) -> Result<(HashSet<String>, HashSet<String>)> {
+        let conn = self.conn.lock();
+
+        let mut track_ids = HashSet::new();
+        let mut artists = HashSet::new();
+
+        let mut liked_stmt = conn.prepare("SELECT id, artist FROM liked_tracks")?;
+        let liked = liked_stmt
+            .query_map(params![], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (id, artist) in liked {
+            track_ids.insert(id);
+            if !artist.is_empty() {
+                artists.insert(artist.to_lowercase());
+            }
+        }
+
+        let mut history_stmt =
+            conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
+        let rows = history_stmt
+            .query_map(
+                params![i64::try_from(history_limit).unwrap_or(i64::MAX)],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for json in rows {
+            let played: Track = serde_json::from_str(&json)?;
+            track_ids.insert(played.id);
+            if !played.artist.is_empty() {
+                artists.insert(played.artist.to_lowercase());
+            }
+        }
+
+        Ok((track_ids, artists))
+    }
+
+    fn video_progress_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoProgress> {
+        Ok(VideoProgress {
+            video_id: row.get(0)?,
+            position_ms: row.get::<_, i64>(1)?.max(0) as u64,
+            duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
+            updated_at: row.get(3)?,
+        })
+    }
 }
 
 /// Reads one `playlists` row (without its tracks).
@@ -1327,6 +1498,191 @@ mod tests {
             worker.join().expect("worker thread panicked")?;
         }
         assert_eq!(db.list_liked()?.len(), 200);
+        Ok(())
+    }
+
+    // -------------------------------------------------- video progress tests
+
+    #[test]
+    fn video_progress_upsert_get_list_round_trip() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+
+        assert_eq!(db.get_video_progress("v1")?, None);
+        assert!(db.list_video_progress(10)?.is_empty());
+
+        let first = db.upsert_video_progress("v1", 30_000, 180_000)?;
+        assert_eq!(first.as_ref().map(|p| p.video_id.as_str()), Some("v1"));
+        assert_eq!(first.as_ref().map(|p| p.position_ms), Some(30_000));
+        assert_eq!(first.as_ref().map(|p| p.duration_ms), Some(180_000));
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(db.upsert_video_progress("v2", 60_000, 240_000)?.is_some());
+
+        let got = db.get_video_progress("v1")?.expect("v1 stored");
+        assert_eq!(got, first.unwrap());
+
+        let listed = db.list_video_progress(10)?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].video_id, "v2"); // newest update first
+        assert_eq!(listed[1].video_id, "v1");
+
+        let limited = db.list_video_progress(1)?;
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].video_id, "v2");
+        assert!(db.list_video_progress(0)?.is_empty());
+
+        // Updating an existing row overwrites position and bumps updated_at.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let updated = db
+            .upsert_video_progress("v1", 90_000, 180_000)?
+            .expect("stored");
+        assert_eq!(updated.position_ms, 90_000);
+
+        let listed = db.list_video_progress(10)?;
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].video_id, "v1"); // v1 is now the most recent update
+        assert_eq!(listed[0].position_ms, 90_000);
+        assert_eq!(db.get_video_progress("v1")?, Some(updated));
+        Ok(())
+    }
+
+    #[test]
+    fn video_progress_ignores_blank_ids_and_trims_lookups() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+
+        assert_eq!(db.upsert_video_progress("", 60_000, 180_000)?, None);
+        assert_eq!(db.upsert_video_progress("   ", 60_000, 180_000)?, None);
+        assert!(db.list_video_progress(10)?.is_empty());
+
+        let stored = db
+            .upsert_video_progress("  v7  ", 60_000, 180_000)?
+            .expect("stored");
+        assert_eq!(stored.video_id, "v7");
+        assert_eq!(db.get_video_progress(" v7 ")?.expect("found"), stored);
+        Ok(())
+    }
+
+    #[test]
+    fn video_progress_clears_when_95_percent_watched() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+
+        assert!(db.upsert_video_progress("v1", 100_000, 180_000)?.is_some());
+        assert!(db.get_video_progress("v1")?.is_some());
+
+        // just below the threshold keeps the row
+        assert!(db.upsert_video_progress("v1", 170_999, 180_000)?.is_some());
+        assert!(db.get_video_progress("v1")?.is_some());
+
+        // at exactly 95% the entry is dropped: the video restarts from 0
+        assert_eq!(db.upsert_video_progress("v1", 171_000, 180_000)?, None);
+        assert_eq!(db.get_video_progress("v1")?, None);
+        assert!(db.list_video_progress(10)?.is_empty());
+
+        // an unknown duration never triggers the finish rule
+        assert!(db.upsert_video_progress("v2", 500_000, 0)?.is_some());
+        assert_eq!(
+            db.get_video_progress("v2")?.map(|p| p.duration_ms),
+            Some(0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn video_progress_skips_positions_below_five_seconds() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+
+        assert_eq!(db.upsert_video_progress("v1", 4_999, 180_000)?, None);
+        assert_eq!(db.get_video_progress("v1")?, None);
+
+        // rewinding into the first 5 s also clears the old resume point
+        assert!(db.upsert_video_progress("v1", 60_000, 180_000)?.is_some());
+        assert_eq!(db.upsert_video_progress("v1", 2_000, 180_000)?, None);
+        assert_eq!(db.get_video_progress("v1")?, None);
+
+        // the 5 s boundary itself is kept
+        assert!(db.upsert_video_progress("v1", 5_000, 180_000)?.is_some());
+        assert_eq!(
+            db.get_video_progress("v1")?.map(|p| p.position_ms),
+            Some(5_000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn video_progress_delete_reports_existence() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+
+        assert!(!db.delete_video_progress("v1")?);
+        assert!(db.upsert_video_progress("v1", 30_000, 180_000)?.is_some());
+        assert!(db.delete_video_progress("v1")?);
+        assert!(!db.delete_video_progress("v1")?);
+        assert_eq!(db.get_video_progress("v1")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn video_progress_persists_across_reopen() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("progress.db");
+
+        {
+            let db = LibraryDb::open(&db_path)?;
+            db.upsert_video_progress("v1", 42_000, 180_000)?;
+        }
+
+        let db = LibraryDb::open(&db_path)?;
+        let progress = db.get_video_progress("v1")?.expect("survives reopen");
+        assert_eq!(progress.position_ms, 42_000);
+        assert_eq!(progress.duration_ms, 180_000);
+        Ok(())
+    }
+
+    #[test]
+    fn video_progress_serializes_to_json() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let progress = db
+            .upsert_video_progress("v1", 30_000, 180_000)?
+            .expect("stored");
+
+        let json = serde_json::to_string(&progress)?;
+        let parsed: VideoProgress = serde_json::from_str(&json)?;
+        assert_eq!(parsed, progress);
+        Ok(())
+    }
+
+    #[test]
+    fn known_track_ids_and_artists_collect_likes_and_history() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+
+        // liked tracks are known even with zero history
+        db.toggle_like(&track("L1", "Liked One", "Mixed Case Artist"))?;
+        db.toggle_like(&track("L2", "Liked Two", "other artist"))?;
+
+        let (ids, artists) = db.known_track_ids_and_artists(0)?;
+        assert!(ids.contains("L1") && ids.contains("L2"));
+        assert!(artists.contains("mixed case artist"));
+        assert!(artists.contains("other artist"));
+        assert_eq!(ids.len(), 2);
+        assert_eq!(artists.len(), 2);
+
+        // history plays add to both sets
+        db.record_play(&track("H1", "Played One", "History Artist"), 1_000)?;
+        db.record_play(&track("H2", "Played Two", "history artist"), 1_000)?;
+        db.record_play(&track("H3", "Played Three", "Third Artist"), 1_000)?;
+
+        let (ids, artists) = db.known_track_ids_and_artists(10)?;
+        assert!(ids.contains("H1") && ids.contains("H2") && ids.contains("H3"));
+        assert_eq!(ids.len(), 5);
+        assert!(artists.contains("history artist")); // case-folded across sources
+        assert!(artists.contains("third artist"));
+        assert_eq!(artists.len(), 4);
+
+        // the limit keeps only the newest plays
+        let (ids, artists) = db.known_track_ids_and_artists(2)?;
+        assert!(ids.contains("H2") && ids.contains("H3"));
+        assert!(!ids.contains("H1"));
+        assert_eq!(ids.len(), 4);
+        assert_eq!(artists.len(), 4);
         Ok(())
     }
 }

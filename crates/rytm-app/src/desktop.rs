@@ -243,7 +243,14 @@ async fn dispatch_instance_command(
                         })
                         .await
                 } else {
-                    match backend.youtube_search(q.clone(), false).await {
+                    // Respect the user's Shorts filter; default to hiding Shorts if the
+                    // config cannot be read (previous hardcoded `false` leaked Shorts in).
+                    let hide_shorts = backend
+                        .get_config()
+                        .await
+                        .map(|c| c.hide_shorts)
+                        .unwrap_or(true);
+                    match backend.youtube_search(q.clone(), hide_shorts).await {
                         Ok(mut items) if !items.is_empty() => {
                             let first = items.remove(0);
                             backend
@@ -289,7 +296,7 @@ async fn dispatch_instance_command(
                         }
                         InstanceReply {
                             ok: true,
-                            message: "switched to RustYoutube axis".to_string(),
+                            message: "switched to YouTube axis".to_string(),
                         }
                     }
                     Err(e) => InstanceReply {
@@ -409,8 +416,8 @@ pub fn run_desktop(
     }
 
     let window_title = match cfg.initial_axis {
-        AppAxis::YouTube => "RustYoutube",
-        AppAxis::Music => "RustYouTubeMusic",
+        AppAxis::YouTube => "UltraFastYT — YouTube",
+        AppAxis::Music => "UltraFastYT — Music",
     };
 
     let (init_w, init_h) = if cfg.initial_mini {
@@ -477,8 +484,14 @@ pub fn run_desktop(
         }
     };
 
+    // Reusable main WebView2 context: pins the user-data folder inside the app data
+    // directory (no `<exe>.WebView2` beside the release binary) and survives hibernation
+    // wakeups so the same environment is reused instead of recreated.
+    let mut main_web_ctx = WebContext::new(Some(cfg.data_dir.join("webview")));
+
     let mut webview: Option<WebView> = Some(build_webview(
         &window,
+        &mut main_web_ctx,
         bound_port,
         &token,
         cfg.initial_axis,
@@ -526,6 +539,7 @@ pub fn run_desktop(
                         &mut webview,
                         &mut is_visible,
                         &backend,
+                        &runtime,
                         no_tray,
                         false,
                         control_flow,
@@ -537,6 +551,7 @@ pub fn run_desktop(
                     show_or_wake_window(
                         &window,
                         &mut webview,
+                        &mut main_web_ctx,
                         &mut is_visible,
                         bound_port,
                         &token,
@@ -583,6 +598,7 @@ pub fn run_desktop(
                         &mut webview,
                         &mut is_visible,
                         &backend,
+                        &runtime,
                         no_tray,
                         force,
                         control_flow,
@@ -597,6 +613,7 @@ pub fn run_desktop(
                 WebIpcCommand::Hibernate => {
                     if !no_tray {
                         tracing::info!("hibernating WebView2 to tray; Rust audio engine remains active");
+                        hibernate_cleanup_on_tray(&backend, &runtime);
                         webview = None;
                         window.set_visible(false);
                         is_visible = false;
@@ -662,6 +679,7 @@ pub fn run_desktop(
                                     show_or_wake_window(
                                         &window,
                                         &mut webview,
+                                        &mut main_web_ctx,
                                         &mut is_visible,
                                         bound_port,
                                         &token,
@@ -711,6 +729,7 @@ pub fn run_desktop(
                             }
                             TrayAction::HibernateUi => {
                                 tracing::info!("tray requested WebView2 hibernation");
+                                hibernate_cleanup_on_tray(&backend, &runtime);
                                 webview = None;
                                 window.set_visible(false);
                                 is_visible = false;
@@ -817,6 +836,7 @@ pub fn run_desktop(
                                 show_or_wake_window(
                                     &window,
                                     &mut webview,
+                                    &mut main_web_ctx,
                                     &mut is_visible,
                                     bound_port,
                                     &token,
@@ -1013,6 +1033,7 @@ fn collect_auth_session_from_cookies<'a>(
 
 fn build_webview(
     window: &Window,
+    web_context: &mut WebContext,
     port: u16,
     token: &str,
     axis: AppAxis,
@@ -1033,7 +1054,7 @@ fn build_webview(
     });
     let init_script = format!("window.__RYTM_BOOTSTRAP__ = {bootstrap_json};");
 
-    WebViewBuilder::new()
+    WebViewBuilder::new_with_web_context(web_context)
         .with_url(&url)
         .with_initialization_script(&init_script)
         .with_autoplay(true)
@@ -1056,6 +1077,7 @@ fn build_webview(
 fn show_or_wake_window(
     window: &Window,
     webview: &mut Option<WebView>,
+    web_context: &mut WebContext,
     is_visible: &mut bool,
     port: u16,
     token: &str,
@@ -1065,7 +1087,15 @@ fn show_or_wake_window(
 ) {
     if webview.is_none() {
         let axis = backend.current_axis();
-        match build_webview(window, port, token, axis, is_mini, proxy.clone()) {
+        match build_webview(
+            window,
+            web_context,
+            port,
+            token,
+            axis,
+            is_mini,
+            proxy.clone(),
+        ) {
             Ok(wv) => {
                 *webview = Some(wv);
                 tracing::info!("recreated WebView2 after tray hibernation");
@@ -1087,6 +1117,7 @@ fn handle_close_request(
     webview: &mut Option<WebView>,
     is_visible: &mut bool,
     backend: &LiveBackend,
+    runtime: &Runtime,
     no_tray: bool,
     force: bool,
     control_flow: &mut ControlFlow,
@@ -1098,10 +1129,32 @@ fn handle_close_request(
     let hibernate = backend.config_snapshot().tray_hibernate_webview;
     if hibernate {
         tracing::info!("closing to tray with WebView2 hibernation");
+        hibernate_cleanup_on_tray(backend, runtime);
         *webview = None;
     }
     window.set_visible(false);
     *is_visible = false;
+}
+
+/// While hibernating to the tray the main WebView2 is dropped. Playback carried by
+/// browser HTML5 audio would die with it, so pause the backend for a clean state;
+/// native Rust audio keeps playing through hibernation and must not be paused.
+fn hibernate_cleanup_on_tray(backend: &LiveBackend, runtime: &Runtime) {
+    let b = backend.clone();
+    runtime.spawn(async move {
+        let Ok(snap) = b.snapshot().await else {
+            return;
+        };
+        if snap.audio_engine == "browser-html5"
+            && matches!(
+                snap.status,
+                PlaybackStatus::Playing | PlaybackStatus::Loading
+            )
+        {
+            tracing::info!("hibernating with browser audio; pausing for clean state");
+            let _ = b.pause().await;
+        }
+    });
 }
 
 fn toggle_mini_with_webview(
@@ -1216,7 +1269,10 @@ mod tests {
             .expect("index request");
         assert_eq!(index.status(), reqwest::StatusCode::OK);
         let html = index.text().await.expect("index text");
-        assert!(html.contains("RustYouTubeMusic") && html.contains("kodama.css"));
+        assert!(
+            (html.contains("UltraFastYT") || html.contains("RustYouTubeMusic"))
+                && html.contains("kodama.css")
+        );
 
         // 4. POST /cli rejects bad token and accepts valid InstanceCommand::Status.
         let bad_cli = send_instance_command(port, "wrong-token", &InstanceCommand::Status).await;

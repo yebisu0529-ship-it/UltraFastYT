@@ -9,19 +9,23 @@
 //!
 //! Results are memoised in an in-memory TTL cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use rytm_core::{CaptionTrack, VideoFormatInfo, VideoStreamCatalog};
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
-use crate::util::{split_mime, value_u64, walk, DESKTOP_UA};
+use crate::util::{runs_text, split_mime, value_u64, walk, DESKTOP_UA};
 
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YT_SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
@@ -52,6 +56,10 @@ pub struct ResolvedStream {
     pub sample_rate: Option<u32>,
     #[serde(default)]
     pub loudness_lkfs: Option<f32>,
+    #[serde(default)]
+    pub itag: Option<u32>,
+    #[serde(default)]
+    pub is_hls: bool,
 }
 
 /// Optional configuration for the resolver.
@@ -69,8 +77,124 @@ pub struct ResolverConfig {
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
+    video_id: String,
     stream: ResolvedStream,
-    expires_at: Instant,
+    expires_at: SystemTime,
+}
+
+#[derive(Debug, Clone)]
+struct CatalogCacheEntry {
+    candidates: Vec<StreamCandidate>,
+    captions: Vec<CaptionTrack>,
+    expires_at: SystemTime,
+}
+
+#[derive(Clone)]
+enum FlightError {
+    HttpStatus(u16),
+    TimedOut(String),
+    NoStream(String),
+}
+
+impl FlightError {
+    fn from_err(e: &InnerTubeError) -> Self {
+        match e {
+            InnerTubeError::HttpStatus(code) => Self::HttpStatus(*code),
+            InnerTubeError::TimedOut(msg) => Self::TimedOut(msg.clone()),
+            other => Self::NoStream(other.to_string()),
+        }
+    }
+
+    fn into_err(self) -> InnerTubeError {
+        match self {
+            Self::HttpStatus(code) => InnerTubeError::HttpStatus(code),
+            Self::TimedOut(msg) => InnerTubeError::TimedOut(msg),
+            Self::NoStream(msg) => InnerTubeError::NoStream(msg),
+        }
+    }
+}
+
+type FlightResult<V> = std::result::Result<V, FlightError>;
+
+/// Coalesces concurrent async resolutions for the same key so InnerTube is only
+/// hit once while remaining cancellation-safe if the leader future is dropped.
+struct SingleFlight<V: Clone> {
+    flights: Mutex<HashMap<String, watch::Receiver<Option<FlightResult<V>>>>>,
+}
+
+impl<V: Clone> SingleFlight<V> {
+    fn new() -> Self {
+        Self {
+            flights: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn run_coalesced<F, Fut>(&self, key: String, mut work: F) -> Result<V>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<V>>,
+    {
+        loop {
+            enum Role<V: Clone> {
+                Leader(watch::Sender<Option<FlightResult<V>>>),
+                Follower(watch::Receiver<Option<FlightResult<V>>>),
+            }
+            let role = {
+                let mut map = self.flights.lock();
+                if let Some(rx) = map.get(&key) {
+                    Role::Follower(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(key.clone(), rx);
+                    Role::Leader(tx)
+                }
+            };
+            match role {
+                Role::Leader(tx) => {
+                    struct Guard<'a, V: Clone> {
+                        flights: &'a Mutex<HashMap<String, watch::Receiver<Option<FlightResult<V>>>>>,
+                        key: String,
+                        completed: bool,
+                    }
+                    impl<V: Clone> Drop for Guard<'_, V> {
+                        fn drop(&mut self) {
+                            if !self.completed {
+                                self.flights.lock().remove(&self.key);
+                            }
+                        }
+                    }
+
+                    let mut guard = Guard {
+                        flights: &self.flights,
+                        key: key.clone(),
+                        completed: false,
+                    };
+                    let res = work().await;
+                    self.flights.lock().remove(&guard.key);
+                    guard.completed = true;
+                    let shared = match &res {
+                        Ok(v) => Ok(v.clone()),
+                        Err(e) => Err(FlightError::from_err(e)),
+                    };
+                    let _ = tx.send(Some(shared));
+                    return res;
+                }
+                Role::Follower(mut rx) => {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res.map_err(FlightError::into_err);
+                    }
+                    match rx.changed().await {
+                        Ok(()) => {
+                            if let Some(res) = rx.borrow().clone() {
+                                return res.map_err(FlightError::into_err);
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// 3-tier stream resolver with an in-memory TTL cache.
@@ -78,6 +202,9 @@ pub struct StreamResolver {
     http: reqwest::Client,
     config: ResolverConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    catalog_cache: RwLock<HashMap<String, CatalogCacheEntry>>,
+    in_flight_stream: SingleFlight<ResolvedStream>,
+    in_flight_catalog: SingleFlight<CatalogCacheEntry>,
     ytdlp_exe: RwLock<Option<PathBuf>>,
     visitor_data: RwLock<Option<(String, Instant)>>,
     /// Live sign-in slot; shared with the other rytm clients when wired
@@ -101,6 +228,9 @@ impl StreamResolver {
             http,
             config,
             cache: RwLock::new(HashMap::new()),
+            catalog_cache: RwLock::new(HashMap::new()),
+            in_flight_stream: SingleFlight::new(),
+            in_flight_catalog: SingleFlight::new(),
             ytdlp_exe: RwLock::new(None),
             visitor_data: RwLock::new(None),
             auth,
@@ -149,9 +279,20 @@ impl StreamResolver {
         self.cache.read().len()
     }
 
-    /// Drop every cached stream.
+    /// Drop every cached stream and catalog entry.
     pub fn clear_cache(&self) {
         self.cache.write().clear();
+        self.catalog_cache.write().clear();
+    }
+
+    /// Remove cached audio, video, and catalog entries for `video_id`.
+    pub fn invalidate(&self, video_id: &str) {
+        let id = video_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.cache.write().retain(|_, entry| entry.video_id != id);
+        self.catalog_cache.write().remove(id);
     }
 
     fn ttl(&self) -> Duration {
@@ -162,25 +303,59 @@ impl StreamResolver {
         format!("{}:{video_id}", if want_video { "v" } else { "a" })
     }
 
+    fn cache_key_for_video_query(
+        video_id: &str,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+    ) -> String {
+        match (itag, max_height) {
+            (Some(it), _) => format!("v:{video_id}:itag:{it}"),
+            (None, Some(h)) => format!("v:{video_id}:h:{h}"),
+            (None, None) => Self::cache_key(video_id, true),
+        }
+    }
+
     fn cache_get(&self, key: &str) -> Option<ResolvedStream> {
+        let now = SystemTime::now();
         let guard = self.cache.read();
         guard
             .get(key)
-            .filter(|e| e.expires_at > Instant::now())
+            .filter(|e| e.expires_at > now)
             .map(|e| e.stream.clone())
     }
 
-    fn cache_store(&self, key: String, stream: ResolvedStream) {
+    fn cache_store(&self, key: String, video_id: String, stream: ResolvedStream) {
+        let now = SystemTime::now();
+        let expires_at = compute_expires_at(now, self.ttl(), &stream.url);
         let mut guard = self.cache.write();
         guard.insert(
             key,
             CacheEntry {
+                video_id,
                 stream,
-                expires_at: Instant::now() + self.ttl(),
+                expires_at,
             },
         );
         if guard.len() > CACHE_MAX_ENTRIES {
-            guard.retain(|_, e| e.expires_at > Instant::now());
+            guard.retain(|_, e| e.expires_at > now);
+        }
+    }
+
+    fn catalog_cache_get(&self, video_id: &str) -> Option<CatalogCacheEntry> {
+        let now = SystemTime::now();
+        self.catalog_cache
+            .read()
+            .get(video_id)
+            .filter(|e| e.expires_at > now)
+            .cloned()
+    }
+
+    fn catalog_cache_store(&self, video_id: String, entry: CatalogCacheEntry) {
+        let now = SystemTime::now();
+        let mut guard = self.catalog_cache.write();
+        guard.insert(video_id, entry);
+        if guard.len() > CACHE_MAX_ENTRIES {
+            guard.retain(|_, e| e.expires_at > now);
         }
     }
 
@@ -194,6 +369,124 @@ impl StreamResolver {
         self.resolve(video_id, true).await
     }
 
+    /// Resolve all direct video formats, best audio itag, and caption tracks.
+    pub async fn resolve_video_catalog(&self, video_id: &str) -> Result<VideoStreamCatalog> {
+        let id = video_id.trim();
+        if id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        let entry = self.resolve_catalog_entry(id, false).await?;
+        let expires_in_secs = entry
+            .expires_at
+            .duration_since(SystemTime::now())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok(build_video_stream_catalog(
+            id,
+            &entry.candidates,
+            entry.captions,
+            expires_in_secs,
+        ))
+    }
+
+    /// Resolve a specific video format by `itag` or `max_height` cap.
+    pub async fn resolve_video_by_itag(
+        &self,
+        video_id: &str,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+    ) -> Result<ResolvedStream> {
+        let id = video_id.trim();
+        if id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        if itag.is_none() && max_height.is_none() {
+            return self.resolve_video(id).await;
+        }
+
+        let key = Self::cache_key_for_video_query(id, itag, max_height);
+        if let Some(hit) = self.cache_get(&key) {
+            tracing::debug!(video_id = id, key = %key, "stream cache hit");
+            return Ok(hit);
+        }
+
+        let key_clone = key.clone();
+        self.in_flight_stream
+            .run_coalesced(key, || {
+                let key_inner = key_clone.clone();
+                async move {
+                    if let Some(hit) = self.cache_get(&key_inner) {
+                        return Ok(hit);
+                    }
+                    let stream = match itag {
+                        Some(target) => {
+                            let had_cached_catalog = self.catalog_cache_get(id).is_some();
+                            let entry = self.resolve_catalog_entry(id, false).await?;
+                            if let Some(found) = find_candidate_by_itag(&entry.candidates, target) {
+                                to_resolved(found, found.has_video)
+                            } else if had_cached_catalog {
+                                let fresh = self.resolve_catalog_entry(id, true).await?;
+                                let found = find_candidate_by_itag(&fresh.candidates, target)
+                                    .ok_or_else(|| {
+                                        InnerTubeError::NoStream(format!(
+                                            "{id} (itag {target} not found)"
+                                        ))
+                                    })?;
+                                to_resolved(found, found.has_video)
+                            } else {
+                                return Err(InnerTubeError::NoStream(format!(
+                                    "{id} (itag {target} not found)"
+                                )));
+                            }
+                        }
+                        None => {
+                            let cap = max_height.unwrap_or(1080);
+                            let entry = self.resolve_catalog_entry(id, false).await?;
+                            select_video_with_max_height(&entry.candidates, cap)
+                                .ok_or_else(|| InnerTubeError::NoStream(id.to_string()))?
+                        }
+                    };
+                    self.cache_store(key_inner, id.to_string(), stream.clone());
+                    Ok(stream)
+                }
+            })
+            .await
+    }
+
+    /// Fetch the selected caption track as `WEBVTT` text.
+    pub async fn fetch_captions_vtt(
+        &self,
+        video_id: &str,
+        lang: Option<&str>,
+    ) -> Result<String> {
+        let id = video_id.trim();
+        if id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        let catalog = self.resolve_video_catalog(id).await?;
+        let track = select_caption_track(&catalog.captions, lang)
+            .ok_or_else(|| InnerTubeError::NoStream(format!("no captions for {id}")))?;
+        let url = ensure_vtt_format_url(&track.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, DESKTOP_UA)
+            .send()
+            .await
+            .map_err(InnerTubeError::Network)?;
+        if !resp.status().is_success() {
+            return Err(InnerTubeError::HttpStatus(resp.status().as_u16()));
+        }
+        let raw = resp.text().await.map_err(InnerTubeError::Network)?;
+        let normalized = raw.trim_start_matches('\u{feff}').trim_start();
+        if !normalized.starts_with("WEBVTT") {
+            return Err(InnerTubeError::NoStream(format!(
+                "caption response for {id} was not WEBVTT"
+            )));
+        }
+        Ok(normalized.to_string())
+    }
+
     async fn resolve(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
         let id = video_id.trim();
         if id.is_empty() {
@@ -205,40 +498,145 @@ impl StreamResolver {
             return Ok(hit);
         }
 
-        let first_err = match self.resolve_innertube(id, want_video).await {
-            Ok(stream) => {
-                self.cache_store(key, stream.clone());
-                return Ok(stream);
-            }
-            Err(e) => {
-                tracing::warn!(tier = 1, video_id = id, error = %e, "innertube player tier failed");
-                e
-            }
-        };
-        let ytdlp_err = match self.resolve_ytdlp(id, want_video).await {
-            Ok(stream) => {
-                self.cache_store(key, stream.clone());
-                return Ok(stream);
-            }
-            Err(e) => {
-                tracing::warn!(tier = 2, video_id = id, error = %e, "yt-dlp tier failed");
-                e
-            }
-        };
-        match self.resolve_invidious(id, want_video).await {
-            Ok(stream) => {
-                self.cache_store(key, stream.clone());
-                return Ok(stream);
-            }
-            Err(e) => {
-                tracing::warn!(tier = 3, video_id = id, error = %e, "invidious tier failed");
+        let key_clone = key.clone();
+        self.in_flight_stream
+            .run_coalesced(key, || {
+                let key_inner = key_clone.clone();
+                async move {
+                    if let Some(hit) = self.cache_get(&key_inner) {
+                        return Ok(hit);
+                    }
+                    if let Some(entry) = self.catalog_cache_get(id) {
+                        if let Some(stream) = select_stream(&entry.candidates, want_video) {
+                            self.cache_store(key_inner, id.to_string(), stream.clone());
+                            return Ok(stream);
+                        }
+                    }
+
+                    let first_err = match self.resolve_innertube_catalog(id).await {
+                        Ok(entry) => {
+                            if let Some(stream) = select_stream(&entry.candidates, want_video) {
+                                self.cache_store(key_inner, id.to_string(), stream.clone());
+                                return Ok(stream);
+                            }
+                            InnerTubeError::NoStream(id.to_string())
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                tier = 1,
+                                video_id = id,
+                                error = %e,
+                                "innertube player tier failed"
+                            );
+                            e
+                        }
+                    };
+                    let ytdlp_err = match self.resolve_ytdlp(id, want_video).await {
+                        Ok(stream) => {
+                            self.cache_store(key_inner, id.to_string(), stream.clone());
+                            return Ok(stream);
+                        }
+                        Err(e) => {
+                            tracing::warn!(tier = 2, video_id = id, error = %e, "yt-dlp tier failed");
+                            e
+                        }
+                    };
+                    match self.resolve_invidious(id, want_video).await {
+                        Ok(stream) => {
+                            self.cache_store(key_inner, id.to_string(), stream.clone());
+                            return Ok(stream);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                tier = 3,
+                                video_id = id,
+                                error = %e,
+                                "invidious tier failed"
+                            );
+                        }
+                    }
+                    match ytdlp_err {
+                        InnerTubeError::YtDlpNotFound(_) => Err(first_err),
+                        other => Err(InnerTubeError::NoStream(format!(
+                            "{first_err}; yt-dlp: {other}"
+                        ))),
+                    }
+                }
+            })
+            .await
+    }
+
+    async fn resolve_catalog_entry(
+        &self,
+        video_id: &str,
+        force_refresh: bool,
+    ) -> Result<CatalogCacheEntry> {
+        if !force_refresh {
+            if let Some(hit) = self.catalog_cache_get(video_id) {
+                return Ok(hit);
             }
         }
-        match ytdlp_err {
-            InnerTubeError::YtDlpNotFound(_) => Err(first_err),
-            other => Err(InnerTubeError::NoStream(format!(
-                "{first_err}; yt-dlp: {other}"
-            ))),
+        let flight_key = if force_refresh {
+            format!("cat-refresh:{video_id}")
+        } else {
+            format!("cat:{video_id}")
+        };
+        self.in_flight_catalog
+            .run_coalesced(flight_key, || async move {
+                if !force_refresh {
+                    if let Some(hit) = self.catalog_cache_get(video_id) {
+                        return Ok(hit);
+                    }
+                }
+                let first_err = match self.resolve_innertube_catalog(video_id).await {
+                    Ok(entry) => return Ok(entry),
+                    Err(e) => {
+                        tracing::warn!(
+                            tier = 1,
+                            video_id,
+                            error = %e,
+                            "innertube catalog tier failed"
+                        );
+                        e
+                    }
+                };
+                let ytdlp_err = match self.resolve_ytdlp_candidates(video_id).await {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        let entry = self.make_catalog_entry(candidates, Vec::new());
+                        self.catalog_cache_store(video_id.to_string(), entry.clone());
+                        return Ok(entry);
+                    }
+                    Ok(_) => InnerTubeError::NoStream(video_id.to_string()),
+                    Err(e) => e,
+                };
+                if let Ok(candidates) = self.resolve_invidious_candidates(video_id).await {
+                    if !candidates.is_empty() {
+                        let entry = self.make_catalog_entry(candidates, Vec::new());
+                        self.catalog_cache_store(video_id.to_string(), entry.clone());
+                        return Ok(entry);
+                    }
+                }
+                match ytdlp_err {
+                    InnerTubeError::YtDlpNotFound(_) => Err(first_err),
+                    other => Err(InnerTubeError::NoStream(format!(
+                        "{first_err}; yt-dlp: {other}"
+                    ))),
+                }
+            })
+            .await
+    }
+
+    fn make_catalog_entry(
+        &self,
+        candidates: Vec<StreamCandidate>,
+        captions: Vec<CaptionTrack>,
+    ) -> CatalogCacheEntry {
+        let now = SystemTime::now();
+        let expires_at = compute_catalog_expires_at(now, self.ttl(), &candidates);
+        CatalogCacheEntry {
+            candidates,
+            captions,
+            expires_at,
         }
     }
 
@@ -294,11 +692,10 @@ impl StreamResolver {
     async fn try_innertube_client(
         &self,
         video_id: &str,
-        want_video: bool,
         spec: &PlayerClientSpec,
         session: Option<&YouTubeAuthSession>,
         visitor_data: Option<&str>,
-    ) -> Result<ResolvedStream> {
+    ) -> Result<(Vec<StreamCandidate>, Vec<CaptionTrack>)> {
         let body = json!({
             "videoId": video_id,
             "contentCheckOk": true,
@@ -351,32 +748,40 @@ impl StreamResolver {
             return Err(InnerTubeError::NoStream(detail));
         }
         let candidates = candidates_from_player(&root);
-        select_stream(&candidates, want_video)
-            .ok_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
+        if candidates.is_empty() {
+            return Err(InnerTubeError::NoStream(video_id.to_string()));
+        }
+        let captions = extract_captions_from_player(&root);
+        Ok((candidates, captions))
     }
 
-    async fn resolve_innertube(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+    async fn resolve_innertube_catalog(&self, video_id: &str) -> Result<CatalogCacheEntry> {
         let auth = self.auth_snapshot();
-        let visitor_data = self.get_visitor_data(video_id).await;
+        let mut cached_visitor_data: Option<String> = None;
         let mut last_err: Option<InnerTubeError> = None;
         for spec in PLAYER_CLIENTS {
-            let attempts: [Option<&YouTubeAuthSession>; 2] = match auth.as_ref() {
-                Some(s) => [Some(s), None],
-                None => [None, None],
+            if spec.needs_visitor_data && cached_visitor_data.is_none() {
+                cached_visitor_data = self.get_visitor_data(video_id).await;
+            }
+            let vd = if spec.needs_visitor_data {
+                cached_visitor_data.as_deref()
+            } else {
+                None
             };
-            let count = if auth.is_some() { 2 } else { 1 };
+            let (attempts, count) = match (spec.allow_auth, auth.as_ref()) {
+                (true, Some(s)) => ([Some(s), None], 2),
+                _ => ([None, None], 1),
+            };
             for session in attempts.into_iter().take(count) {
                 match self
-                    .try_innertube_client(
-                        video_id,
-                        want_video,
-                        spec,
-                        session,
-                        visitor_data.as_deref(),
-                    )
+                    .try_innertube_client(video_id, spec, session, vd)
                     .await
                 {
-                    Ok(stream) => return Ok(stream),
+                    Ok((candidates, captions)) => {
+                        let entry = self.make_catalog_entry(candidates, captions);
+                        self.catalog_cache_store(video_id.to_string(), entry.clone());
+                        return Ok(entry);
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -388,15 +793,13 @@ impl StreamResolver {
     // Tier 2 — yt-dlp
     // -----------------------------------------------------------------------
 
-    async fn run_ytdlp_once(
+    async fn run_ytdlp_json(
         &self,
         exe: &Path,
         watch_url: &str,
         fmt_spec: &str,
         cookie_arg: Option<&str>,
-        want_video: bool,
-        video_id: &str,
-    ) -> Result<ResolvedStream> {
+    ) -> Result<Value> {
         let mut raw = std::process::Command::new(exe);
         raw.arg("-J")
             .arg("--no-warnings")
@@ -435,31 +838,21 @@ impl StreamResolver {
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let trimmed = stdout.trim();
-        let root: Value = serde_json::from_str(trimmed)
-            .or_else(|orig_err| {
-                trimmed
-                    .lines()
-                    .rev()
-                    .find(|l| l.trim_start().starts_with('{'))
-                    .ok_or(orig_err)
-                    .and_then(serde_json::from_str)
-            })?;
-        parse_ytdlp_output(&root, want_video)
-            .ok_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
+        let root: Value = serde_json::from_str(trimmed).or_else(|orig_err| {
+            trimmed
+                .lines()
+                .rev()
+                .find(|l| l.trim_start().starts_with('{'))
+                .ok_or(orig_err)
+                .and_then(serde_json::from_str)
+        })?;
+        Ok(root)
     }
 
-    async fn resolve_ytdlp(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+    async fn fetch_ytdlp_candidates(&self, video_id: &str, fmt_spec: &str) -> Result<Vec<StreamCandidate>> {
         let exe = self.discover_ytdlp().await?;
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-        let fmt_spec = if want_video {
-            "best/bestvideo+bestaudio/best"
-        } else {
-            "bestaudio/best"
-        };
 
-        // Signed-in without an explicit cookie jar: serialise the live
-        // session into a unique temp Netscape file for this one invocation,
-        // deleted again when this function returns (RAII drop).
         let auth = self.auth_snapshot();
         let explicit_cookies = self
             .config
@@ -478,21 +871,33 @@ impl StreamResolver {
             .map(|jar| jar.path.to_string_lossy().into_owned())
             .or_else(|| explicit_cookies.map(String::from));
 
-        let first = self
-            .run_ytdlp_once(
-                &exe,
-                &watch_url,
-                fmt_spec,
-                cookie_arg.as_deref(),
-                want_video,
-                video_id,
-            )
-            .await;
-        if first.is_ok() || cookie_arg.is_none() {
-            return first;
-        }
-        tracing::debug!(video_id, "yt-dlp with cookies failed; retrying without cookies");
-        self.run_ytdlp_once(&exe, &watch_url, fmt_spec, None, want_video, video_id)
+        let root = match self
+            .run_ytdlp_json(&exe, &watch_url, fmt_spec, cookie_arg.as_deref())
+            .await
+        {
+            Ok(val) => val,
+            Err(err) if cookie_arg.is_some() => {
+                tracing::debug!(video_id, error = %err, "yt-dlp with cookies failed; retrying without cookies");
+                self.run_ytdlp_json(&exe, &watch_url, fmt_spec, None).await?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(candidates_from_ytdlp(&root))
+    }
+
+    async fn resolve_ytdlp(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+        let fmt_spec = if want_video {
+            "best/bestvideo+bestaudio/best"
+        } else {
+            "bestaudio/best"
+        };
+        let candidates = self.fetch_ytdlp_candidates(video_id, fmt_spec).await?;
+        select_stream(&candidates, want_video)
+            .ok_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
+    }
+
+    async fn resolve_ytdlp_candidates(&self, video_id: &str) -> Result<Vec<StreamCandidate>> {
+        self.fetch_ytdlp_candidates(video_id, "best/bestvideo+bestaudio/best")
             .await
     }
 
@@ -539,7 +944,7 @@ impl StreamResolver {
     // Tier 3 — Invidious
     // -----------------------------------------------------------------------
 
-    async fn resolve_invidious(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+    async fn resolve_invidious_candidates(&self, video_id: &str) -> Result<Vec<StreamCandidate>> {
         let Some(base) = self
             .config
             .invidious_url
@@ -557,7 +962,12 @@ impl StreamResolver {
             return Err(InnerTubeError::HttpStatus(status.as_u16()));
         }
         let root: Value = resp.json().await?;
-        select_stream(&candidates_from_invidious(&root), want_video)
+        Ok(candidates_from_invidious(&root))
+    }
+
+    async fn resolve_invidious(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+        let candidates = self.resolve_invidious_candidates(video_id).await?;
+        select_stream(&candidates, want_video)
             .ok_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
     }
 }
@@ -611,12 +1021,31 @@ struct PlayerClientSpec {
     version: &'static str,
     /// User agent matching the client family.
     ua: &'static str,
+    /// Whether this client requires `visitorData` from `sw.js_data`.
+    needs_visitor_data: bool,
+    /// Whether WEB SAPISID cookies should be attempted before keyless fallback.
+    allow_auth: bool,
     /// Extra `context.client` fields for this device family.
     extra: fn() -> Value,
 }
 
+const IOS_UA: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const VISIONOS_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const ANDROID_VR_UA: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+
+fn ios_extra() -> Value {
+    json!({
+        "deviceMake": "Apple",
+        "deviceModel": "iPhone16,2",
+        "osName": "iPhone",
+        "osVersion": "18.3.2.22D82",
+        "hl": "ja",
+        "gl": "JP",
+    })
+}
 
 fn visionos_extra() -> Value {
     json!({
@@ -630,13 +1059,46 @@ fn visionos_extra() -> Value {
     })
 }
 
-const PLAYER_CLIENTS: &[PlayerClientSpec] = &[PlayerClientSpec {
-    client_name: "101",
-    client: "VISIONOS",
-    version: "1.02",
-    ua: VISIONOS_UA,
-    extra: visionos_extra,
-}];
+fn android_vr_extra() -> Value {
+    json!({
+        "deviceMake": "Oculus",
+        "deviceModel": "Quest 3",
+        "osName": "Android",
+        "osVersion": "12L",
+        "hl": "ja",
+        "gl": "JP",
+    })
+}
+
+const PLAYER_CLIENTS: &[PlayerClientSpec] = &[
+    PlayerClientSpec {
+        client_name: "101",
+        client: "VISIONOS",
+        version: "1.02",
+        ua: VISIONOS_UA,
+        needs_visitor_data: true,
+        allow_auth: true,
+        extra: visionos_extra,
+    },
+    PlayerClientSpec {
+        client_name: "5",
+        client: "IOS",
+        version: "20.10.4",
+        ua: IOS_UA,
+        needs_visitor_data: false,
+        allow_auth: false,
+        extra: ios_extra,
+    },
+    PlayerClientSpec {
+        client_name: "28",
+        client: "ANDROID_VR",
+        version: "1.60.19",
+        ua: ANDROID_VR_UA,
+        needs_visitor_data: false,
+        allow_auth: true,
+        extra: android_vr_extra,
+    },
+];
 
 fn player_client_context(spec: &PlayerClientSpec, visitor_data: Option<&str>) -> Value {
     let mut client = json!({
@@ -730,6 +1192,7 @@ async fn probe_ytdlp(exe: &Path) -> Result<()> {
 /// One playable-format candidate extracted from any tier's metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StreamCandidate {
+    pub itag: u32,
     pub url: String,
     pub mime_type: String,
     pub codec: String,
@@ -738,9 +1201,12 @@ pub(crate) struct StreamCandidate {
     pub has_audio: bool,
     pub has_video: bool,
     pub height: Option<u64>,
+    pub width: Option<u32>,
+    pub fps: Option<u32>,
     pub is_hls: bool,
     pub sample_rate: Option<u32>,
     pub loudness_lkfs: Option<f32>,
+    pub audio_is_default: bool,
 }
 
 fn value_f32(v: &Value) -> Option<f32> {
@@ -748,6 +1214,10 @@ fn value_f32(v: &Value) -> Option<f32> {
         .filter(|f| f.is_finite())
         .map(|f| f as f32)
         .or_else(|| v.as_str()?.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
+}
+
+fn value_u32(v: &Value) -> Option<u32> {
+    value_u64(v).and_then(|n| u32::try_from(n).ok())
 }
 
 fn extract_player_loudness_lkfs(root: &Value) -> Option<f32> {
@@ -758,6 +1228,191 @@ fn extract_player_loudness_lkfs(root: &Value) -> Option<f32> {
         }
     }
     None
+}
+
+fn parse_audio_is_default(f: &Value) -> bool {
+    match f.get("audioTrack") {
+        None => true,
+        Some(track) => track
+            .get("audioIsDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                track
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("original"))
+            }),
+    }
+}
+
+/// Extract `CaptionTrack`s from `/player` `captions.playerCaptionsTracklistRenderer.captionTracks`.
+pub(crate) fn extract_captions_from_player(root: &Value) -> Vec<CaptionTrack> {
+    let Some(arr) = walk(
+        root,
+        &["captions", "playerCaptionsTracklistRenderer", "captionTracks"],
+    )
+    .and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for t in arr {
+        let base_url = t
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let lang_code = t
+            .get("languageCode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if base_url.is_empty() || lang_code.is_empty() {
+            continue;
+        }
+        let name_raw = t.get("name").map(runs_text).unwrap_or_default();
+        let name = if name_raw.trim().is_empty() {
+            lang_code.to_string()
+        } else {
+            name_raw.trim().to_string()
+        };
+        let is_asr = t.get("kind").and_then(Value::as_str) == Some("asr");
+        out.push(CaptionTrack {
+            lang_code: lang_code.to_string(),
+            name,
+            is_asr,
+            base_url: base_url.to_string(),
+        });
+    }
+    out
+}
+
+/// Parse `expire=<unix_secs>` from a googlevideo (or generic) stream URL.
+pub(crate) fn parse_url_expire_secs(raw_url: &str) -> Option<u64> {
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        for (k, v) in parsed.query_pairs() {
+            if k == "expire" {
+                if let Ok(secs) = v.trim().parse::<u64>() {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    let query = raw_url.split_once('?')?.1.split('#').next()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "expire" {
+                if let Ok(secs) = v.trim().parse::<u64>() {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compute `SystemTime` expiration clamped to `min(ttl, expire - now - 60s)`.
+pub(crate) fn compute_expires_at(now: SystemTime, ttl: Duration, raw_url: &str) -> SystemTime {
+    let effective_ttl = match parse_url_expire_secs(raw_url) {
+        Some(expire_secs) => {
+            let now_secs = now
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let remaining = expire_secs.saturating_sub(now_secs).saturating_sub(60);
+            ttl.min(Duration::from_secs(remaining))
+        }
+        None => ttl,
+    };
+    now + effective_ttl
+}
+
+fn compute_catalog_expires_at(
+    now: SystemTime,
+    ttl: Duration,
+    candidates: &[StreamCandidate],
+) -> SystemTime {
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let min_remaining = candidates
+        .iter()
+        .filter_map(|c| parse_url_expire_secs(&c.url))
+        .map(|exp| exp.saturating_sub(now_secs).saturating_sub(60))
+        .min();
+    let effective_ttl = match min_remaining {
+        Some(rem) => ttl.min(Duration::from_secs(rem)),
+        None => ttl,
+    };
+    now + effective_ttl
+}
+
+pub(crate) fn select_caption_track<'a>(
+    tracks: &'a [CaptionTrack],
+    lang: Option<&str>,
+) -> Option<&'a CaptionTrack> {
+    if tracks.is_empty() {
+        return None;
+    }
+    if let Some(req) = lang.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exact) = tracks
+            .iter()
+            .filter(|t| t.lang_code.eq_ignore_ascii_case(req))
+            .min_by_key(|t| t.is_asr)
+        {
+            return Some(exact);
+        }
+        let req_lower = req.to_ascii_lowercase();
+        let req_base = req_lower.split(['-', '_']).next().unwrap_or(&req_lower);
+        if let Some(prefix) = tracks
+            .iter()
+            .filter(|t| {
+                let code = t.lang_code.to_ascii_lowercase();
+                let code_base = code.split(['-', '_']).next().unwrap_or(&code);
+                code.starts_with(&req_lower) || code_base == req_base
+            })
+            .min_by_key(|t| t.is_asr)
+        {
+            return Some(prefix);
+        }
+    }
+    tracks
+        .iter()
+        .find(|t| !t.is_asr)
+        .or_else(|| tracks.first())
+}
+
+pub(crate) fn ensure_vtt_format_url(base_url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(base_url) {
+        let already_vtt = parsed
+            .query_pairs()
+            .any(|(k, v)| k == "fmt" && v.eq_ignore_ascii_case("vtt"));
+        if already_vtt {
+            return base_url.to_string();
+        }
+        let has_other_fmt = parsed.query_pairs().any(|(k, _)| k == "fmt");
+        if has_other_fmt {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k != "fmt")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+        parsed.query_pairs_mut().append_pair("fmt", "vtt");
+        return parsed.into();
+    }
+    let query = base_url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let has_vtt = query
+        .split('&')
+        .any(|pair| pair.eq_ignore_ascii_case("fmt=vtt"));
+    if has_vtt {
+        base_url.to_string()
+    } else if base_url.contains('?') {
+        format!("{base_url}&fmt=vtt")
+    } else {
+        format!("{base_url}?fmt=vtt")
+    }
 }
 
 /// Extract direct-URL candidates from an InnerTube `/player` response.
@@ -786,6 +1441,7 @@ pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
             let is_audio_mime = mime.starts_with("audio/");
             let is_video_mime = mime.starts_with("video/");
             out.push(StreamCandidate {
+                itag: f.get("itag").and_then(value_u32).unwrap_or(0),
                 url: url.to_string(),
                 mime_type: mime,
                 codec,
@@ -795,12 +1451,12 @@ pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
                     || (is_video_mime && f.get("audioChannels").is_some()),
                 has_video: is_video_mime,
                 height: f.get("height").and_then(value_u64),
+                width: f.get("width").and_then(value_u32),
+                fps: f.get("fps").and_then(value_u32),
                 is_hls: false,
-                sample_rate: f
-                    .get("audioSampleRate")
-                    .and_then(value_u64)
-                    .and_then(|v| u32::try_from(v).ok()),
+                sample_rate: f.get("audioSampleRate").and_then(value_u32),
                 loudness_lkfs,
+                audio_is_default: parse_audio_is_default(f),
             });
         }
     }
@@ -859,6 +1515,11 @@ fn ytdlp_format_candidate(f: &Value) -> Option<StreamCandidate> {
         acodec.to_string()
     };
     Some(StreamCandidate {
+        itag: f
+            .get("format_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0),
         url: url.to_string(),
         mime_type: mime,
         codec,
@@ -870,12 +1531,12 @@ fn ytdlp_format_candidate(f: &Value) -> Option<StreamCandidate> {
         has_audio,
         has_video,
         height: f.get("height").and_then(value_u64),
+        width: f.get("width").and_then(value_u32),
+        fps: f.get("fps").and_then(value_u32),
         is_hls: protocol.contains("m3u8") || protocol.contains("dash"),
-        sample_rate: f
-            .get("asr")
-            .and_then(value_u64)
-            .and_then(|v| u32::try_from(v).ok()),
+        sample_rate: f.get("asr").and_then(value_u32),
         loudness_lkfs: None,
+        audio_is_default: true,
     })
 }
 
@@ -929,6 +1590,7 @@ pub(crate) fn candidates_from_invidious(root: &Value) -> Vec<StreamCandidate> {
                 continue;
             }
             out.push(StreamCandidate {
+                itag: f.get("itag").and_then(value_u32).unwrap_or(0),
                 url: url.to_string(),
                 mime_type: mime,
                 codec,
@@ -940,12 +1602,12 @@ pub(crate) fn candidates_from_invidious(root: &Value) -> Vec<StreamCandidate> {
                     .get("resolution")
                     .and_then(Value::as_str)
                     .and_then(resolution_height),
+                width: f.get("width").and_then(value_u32),
+                fps: f.get("fps").and_then(value_u32),
                 is_hls: false,
-                sample_rate: f
-                    .get("audioSampleRate")
-                    .and_then(value_u64)
-                    .and_then(|v| u32::try_from(v).ok()),
+                sample_rate: f.get("audioSampleRate").and_then(value_u32),
                 loudness_lkfs: None,
+                audio_is_default: true,
             });
         }
     }
@@ -957,7 +1619,7 @@ fn resolution_height(s: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u64) {
+fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u8, u64) {
     let mime = c.mime_type.to_ascii_lowercase();
     let codec = c.codec.to_ascii_lowercase();
     // Normalise kbps-reported yt-dlp `tbr`/`abr` (< 10_000) into bps so ranking
@@ -974,7 +1636,7 @@ fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u64) {
     let is_standard_compat =
         is_aac_lc || (mime.contains("ogg") && !is_opus) || mime.contains("mpeg") || mime.contains("mp3");
 
-    if is_lossless {
+    let (tier, score_bps) = if is_lossless {
         (5, eff_bps)
     } else if is_opus && eff_bps >= 200_000 {
         (4, eff_bps.saturating_add(10_000))
@@ -986,44 +1648,237 @@ fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u64) {
         (2, eff_bps)
     } else {
         (1, eff_bps)
+    };
+    (u8::from(c.audio_is_default), tier, score_bps)
+}
+
+fn codec_is_h264(codec: &str) -> bool {
+    let c = codec.to_ascii_lowercase();
+    c.contains("avc1") || c.contains("h264")
+}
+
+fn codec_is_vp9(codec: &str) -> bool {
+    let c = codec.to_ascii_lowercase();
+    c.contains("vp9") || c.contains("vp09")
+}
+
+fn codec_is_vp9_or_av1(codec: &str) -> bool {
+    let c = codec.to_ascii_lowercase();
+    codec_is_vp9(&c) || c.contains("av01") || c.contains("av1")
+}
+
+fn direct_or_hls_pool(candidates: &[StreamCandidate]) -> Vec<&StreamCandidate> {
+    let pool: Vec<&StreamCandidate> = candidates
+        .iter()
+        .filter(|c| !c.url.is_empty() && !c.is_hls)
+        .collect();
+    if pool.is_empty() {
+        candidates.iter().filter(|c| !c.url.is_empty()).collect()
+    } else {
+        pool
+    }
+}
+
+fn select_best_audio_candidate(candidates: &[StreamCandidate]) -> Option<&StreamCandidate> {
+    let pool = direct_or_hls_pool(candidates);
+    let mut audio_only: Vec<&StreamCandidate> = pool
+        .iter()
+        .copied()
+        .filter(|c| c.has_audio && !c.has_video)
+        .collect();
+    audio_only.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
+    if let Some(best) = audio_only.first() {
+        return Some(*best);
+    }
+    let mut any_audio: Vec<&StreamCandidate> =
+        pool.iter().copied().filter(|c| c.has_audio).collect();
+    any_audio.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
+    any_audio.first().copied()
+}
+
+fn find_candidate_by_itag(candidates: &[StreamCandidate], target_itag: u32) -> Option<&StreamCandidate> {
+    candidates
+        .iter()
+        .filter(|c| !c.url.is_empty() && c.itag == target_itag)
+        .min_by_key(|c| (c.is_hls, !c.audio_is_default))
+}
+
+pub(crate) fn select_video_with_max_height(
+    candidates: &[StreamCandidate],
+    max_height: u32,
+) -> Option<ResolvedStream> {
+    let mut pool = direct_or_hls_pool(candidates);
+    pool.retain(|c| c.has_video);
+    if pool.is_empty() {
+        return None;
+    }
+
+    let under_cap: Vec<&StreamCandidate> = pool
+        .iter()
+        .copied()
+        .filter(|c| c.height.is_some_and(|h| h <= u64::from(max_height)))
+        .collect();
+
+    if under_cap.is_empty() {
+        return pool
+            .into_iter()
+            .min_by_key(|c| (c.height.unwrap_or(u64::MAX), std::cmp::Reverse(c.bitrate)))
+            .map(|c| to_resolved(c, true));
+    }
+
+    if max_height <= 360 {
+        if let Some(muxed) = under_cap
+            .iter()
+            .copied()
+            .filter(|c| c.has_audio)
+            .max_by_key(|c| (c.height.unwrap_or(0), c.bitrate))
+        {
+            return Some(to_resolved(muxed, true));
+        }
+        return under_cap
+            .into_iter()
+            .max_by_key(|c| {
+                (
+                    c.height.unwrap_or(0),
+                    codec_is_h264(&c.codec),
+                    c.fps.unwrap_or(0),
+                    c.bitrate,
+                )
+            })
+            .map(|c| to_resolved(c, true));
+    }
+
+    if max_height <= 1080 {
+        return under_cap
+            .into_iter()
+            .max_by_key(|c| {
+                (
+                    c.height.unwrap_or(0),
+                    codec_is_h264(&c.codec),
+                    c.fps.unwrap_or(0),
+                    c.bitrate,
+                )
+            })
+            .map(|c| to_resolved(c, true));
+    }
+
+    let above_1080: Vec<&StreamCandidate> = under_cap
+        .iter()
+        .copied()
+        .filter(|c| c.height.unwrap_or(0) > 1080)
+        .collect();
+    if !above_1080.is_empty() {
+        return above_1080
+            .into_iter()
+            .max_by_key(|c| {
+                (
+                    c.height.unwrap_or(0),
+                    codec_is_vp9_or_av1(&c.codec),
+                    codec_is_vp9(&c.codec),
+                    c.fps.unwrap_or(0),
+                    c.bitrate,
+                )
+            })
+            .map(|c| to_resolved(c, true));
+    }
+
+    under_cap
+        .into_iter()
+        .max_by_key(|c| {
+            (
+                c.height.unwrap_or(0),
+                codec_is_h264(&c.codec),
+                c.fps.unwrap_or(0),
+                c.bitrate,
+            )
+        })
+        .map(|c| to_resolved(c, true))
+}
+
+pub(crate) fn build_video_stream_catalog(
+    video_id: &str,
+    candidates: &[StreamCandidate],
+    captions: Vec<CaptionTrack>,
+    expires_in_secs: u64,
+) -> VideoStreamCatalog {
+    let mut seen_itags = HashSet::new();
+    let mut formats = Vec::new();
+    for c in candidates {
+        if !c.has_video || c.is_hls || c.url.is_empty() {
+            continue;
+        }
+        if c.itag != 0 && !seen_itags.insert(c.itag) {
+            continue;
+        }
+        formats.push(VideoFormatInfo {
+            itag: c.itag,
+            height: c.height.and_then(|h| u32::try_from(h).ok()).unwrap_or(0),
+            width: c.width.unwrap_or(0),
+            fps: c.fps.unwrap_or(0),
+            bitrate: c.bitrate,
+            mime_type: c.mime_type.clone(),
+            codec: c.codec.clone(),
+            is_muxed: c.has_video && c.has_audio,
+            content_length: c.content_length,
+        });
+    }
+    formats.sort_by_key(|f| {
+        std::cmp::Reverse((f.height, f.fps, codec_is_h264(&f.codec), f.bitrate))
+    });
+    let best_audio_itag = select_best_audio_candidate(candidates)
+        .map(|c| c.itag)
+        .filter(|&it| it != 0);
+    VideoStreamCatalog {
+        video_id: video_id.to_string(),
+        formats,
+        best_audio_itag,
+        captions,
+        expires_in_secs,
     }
 }
 
 /// Apply the selection policy shared by all three tiers.
 ///
 /// Direct HTTP streams (`!is_hls`) are preferred over HLS manifests; HLS is
-/// only used if no direct stream is available. Audio ranks by audiophile
-/// fidelity: Lossless (FLAC/WAV) > Premium 256k Opus (itag 774) > Premium 256k
-/// AAC-LC (itag 141) > High-Fidelity 48 kHz Opus (>=100 kbps, itag 251) >
-/// AAC-LC (itag 140) / Vorbis / MP3 > HE-AAC / low-bitrate Opus. Video prefers
-/// highest-bitrate muxed formats, falling back to the tallest video-only stream.
+/// only used if no direct stream is available. Audio ranks by original-track
+/// flag (`audio_is_default`) then audiophile fidelity: Lossless (FLAC/WAV) >
+/// Premium 256k Opus (itag 774) > Premium 256k AAC-LC (itag 141) > High-Fidelity
+/// 48 kHz Opus (>=100 kbps, itag 251) > AAC-LC (itag 140) / Vorbis / MP3 >
+/// HE-AAC / low-bitrate Opus. Video prefers highest-bitrate muxed formats,
+/// falling back to the best `<= 1080p` H.264/VP9 stream (or best available).
 pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) -> Option<ResolvedStream> {
-    let mut pool: Vec<&StreamCandidate> = candidates
-        .iter()
-        .filter(|c| !c.url.is_empty() && !c.is_hls)
-        .collect();
-    if pool.is_empty() {
-        pool = candidates.iter().filter(|c| !c.url.is_empty()).collect();
-    }
+    let mut pool = direct_or_hls_pool(candidates);
     if want_video {
         pool.retain(|c| c.has_video);
+        if pool.is_empty() {
+            return None;
+        }
         let mut combined: Vec<&StreamCandidate> = pool.iter().copied().filter(|c| c.has_audio).collect();
         combined.sort_by_key(|c| std::cmp::Reverse(c.bitrate));
         if let Some(best) = combined.first() {
             return Some(to_resolved(best, true));
         }
+        let under_1080: Vec<&StreamCandidate> = pool
+            .iter()
+            .copied()
+            .filter(|c| c.height.is_some_and(|h| h <= 1080))
+            .collect();
+        if let Some(best) = under_1080.into_iter().max_by_key(|c| {
+            let codec_rank: u8 = if codec_is_h264(&c.codec) {
+                2
+            } else if codec_is_vp9(&c.codec) {
+                1
+            } else {
+                0
+            };
+            (c.height.unwrap_or(0), codec_rank, c.fps.unwrap_or(0), c.bitrate)
+        }) {
+            return Some(to_resolved(best, true));
+        }
         pool.sort_by_key(|c| (c.height.unwrap_or(0), c.bitrate));
         pool.last().map(|c| to_resolved(c, true))
     } else {
-        let mut audio_only: Vec<&StreamCandidate> =
-            pool.iter().copied().filter(|c| c.has_audio && !c.has_video).collect();
-        audio_only.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
-        if let Some(best) = audio_only.first() {
-            return Some(to_resolved(best, false));
-        }
-        let mut any_audio: Vec<&StreamCandidate> = pool.iter().copied().filter(|c| c.has_audio).collect();
-        any_audio.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
-        any_audio.first().map(|c| to_resolved(c, false))
+        select_best_audio_candidate(candidates).map(|c| to_resolved(c, false))
     }
 }
 
@@ -1037,10 +1892,13 @@ fn to_resolved(c: &StreamCandidate, is_video: bool) -> ResolvedStream {
         is_video,
         sample_rate: c.sample_rate,
         loudness_lkfs: c.loudness_lkfs,
+        itag: (c.itag != 0).then_some(c.itag),
+        is_hls: c.is_hls,
     }
 }
 
 /// Parse a yt-dlp JSON dump and select a stream.
+#[cfg(test)]
 pub(crate) fn parse_ytdlp_output(root: &Value, want_video: bool) -> Option<ResolvedStream> {
     select_stream(&candidates_from_ytdlp(root), want_video)
 }
@@ -1060,6 +1918,8 @@ mod tests {
             is_video: false,
             sample_rate: Some(44_100),
             loudness_lkfs: None,
+            itag: Some(140),
+            is_hls: false,
         }
     }
 
@@ -1115,6 +1975,7 @@ mod tests {
     #[test]
     fn audio_selection_ranks_audiophile_tiers_and_hls_fallback() {
         let cand = |url: &str, mime: &str, codec: &str, bitrate: u64, is_hls: bool| StreamCandidate {
+            itag: 0,
             url: url.into(),
             mime_type: mime.into(),
             codec: codec.into(),
@@ -1123,9 +1984,12 @@ mod tests {
             has_audio: true,
             has_video: false,
             height: None,
+            width: None,
+            fps: None,
             is_hls,
             sample_rate: Some(48_000),
             loudness_lkfs: None,
+            audio_is_default: true,
         };
 
         let opus_774 = cand("https://opus-774", "audio/webm", "opus", 256_000, false);
@@ -1265,6 +2129,7 @@ mod tests {
     #[test]
     fn selection_without_audio_is_none() {
         let cands = vec![StreamCandidate {
+            itag: 136,
             url: "https://v".into(),
             mime_type: "video/mp4".into(),
             codec: "avc1".into(),
@@ -1273,9 +2138,12 @@ mod tests {
             has_audio: false,
             has_video: true,
             height: Some(720),
+            width: Some(1280),
+            fps: Some(30),
             is_hls: false,
             sample_rate: None,
             loudness_lkfs: None,
+            audio_is_default: true,
         }];
         assert!(select_stream(&cands, false).is_none());
         assert!(select_stream(&cands, true).is_some());
@@ -1287,7 +2155,7 @@ mod tests {
             cache_ttl: Some(Duration::from_millis(50)),
             ..ResolverConfig::default()
         });
-        resolver.cache_store("k".to_string(), sample());
+        resolver.cache_store("k".to_string(), "abc".to_string(), sample());
         assert_eq!(resolver.cache_get("k"), Some(sample()));
         tokio::time::sleep(Duration::from_millis(90)).await;
         assert_eq!(resolver.cache_get("k"), None);
@@ -1320,7 +2188,7 @@ mod tests {
     #[test]
     fn set_auth_clears_stream_cache_on_change() {
         let resolver = StreamResolver::new(ResolverConfig::default());
-        resolver.cache_store("a:abc".into(), sample());
+        resolver.cache_store("a:abc".into(), "abc".into(), sample());
         assert_eq!(resolver.cache_len(), 1);
         assert!(!resolver.is_authenticated());
 
@@ -1334,7 +2202,7 @@ mod tests {
         assert!(resolver.is_authenticated());
 
         // Re-setting the identical session keeps the (re)built cache stable.
-        resolver.cache_store("a:abc".into(), sample());
+        resolver.cache_store("a:abc".into(), "abc".into(), sample());
         let same = resolver.auth.read().clone();
         assert!(same.is_some());
         resolver.set_auth(same);
@@ -1387,5 +2255,216 @@ mod tests {
             Some("Cgtsb2NhbC12aXNpdG9yLWRhdGE=")
         );
         assert_eq!(extract_visitor_data_from_html("<html>empty</html>"), None);
+    }
+
+    #[test]
+    fn player_clients_roster_order_and_specs() {
+        assert_eq!(PLAYER_CLIENTS.len(), 3);
+        assert_eq!(PLAYER_CLIENTS[0].client, "VISIONOS");
+        assert_eq!(PLAYER_CLIENTS[0].client_name, "101");
+        assert!(PLAYER_CLIENTS[0].needs_visitor_data);
+
+        assert_eq!(PLAYER_CLIENTS[1].client, "IOS");
+        assert_eq!(PLAYER_CLIENTS[1].client_name, "5");
+        assert_eq!(PLAYER_CLIENTS[1].version, "20.10.4");
+        assert!(!PLAYER_CLIENTS[1].needs_visitor_data);
+        assert!(!PLAYER_CLIENTS[1].allow_auth);
+
+        assert_eq!(PLAYER_CLIENTS[2].client, "ANDROID_VR");
+        assert_eq!(PLAYER_CLIENTS[2].client_name, "28");
+        assert_eq!(PLAYER_CLIENTS[2].version, "1.60.19");
+    }
+
+    #[test]
+    fn expire_ttl_parses_googlevideo_and_clamps_to_system_time() {
+        let url = "https://rr3---sn-ogueln7s.googlevideo.com/videoplayback?expire=1700001000&itag=251&clen=123";
+        assert_eq!(parse_url_expire_secs(url), Some(1_700_001_000));
+        assert_eq!(parse_url_expire_secs("https://example.com/no-expire"), None);
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let long_ttl = Duration::from_secs(6 * 3600);
+        // Remaining = 1000 - 60 = 940s < 6h -> clamps to 940s.
+        let exp = compute_expires_at(now, long_ttl, url);
+        assert_eq!(exp.duration_since(now).unwrap(), Duration::from_secs(940));
+
+        // Short TTL wins when < remaining.
+        let short_ttl = Duration::from_secs(120);
+        let exp_short = compute_expires_at(now, short_ttl, url);
+        assert_eq!(exp_short.duration_since(now).unwrap(), Duration::from_secs(120));
+
+        // Expired or <= 60s remaining clamps to 0.
+        let almost_expired = "https://rr.googlevideo.com/videoplayback?expire=1700000030";
+        let exp_zero = compute_expires_at(now, long_ttl, almost_expired);
+        assert_eq!(exp_zero.duration_since(now).unwrap(), Duration::ZERO);
+    }
+
+    #[test]
+    fn video_stream_catalog_deduplicates_extracts_captions_and_prefers_default_audio() {
+        let player = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "formats": [
+                    { "itag": 18, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                      "bitrate": 500_000, "width": 640, "height": 360, "fps": 30,
+                      "audioChannels": 2, "url": "https://muxed-360" }
+                ],
+                "adaptiveFormats": [
+                    { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                      "bitrate": 165_000, "audioSampleRate": "48000",
+                      "audioTrack": { "displayName": "Japanese (dubbed)", "id": "ja.3", "audioIsDefault": false },
+                      "url": "https://audio-dub" },
+                    { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
+                      "bitrate": 150_000, "audioSampleRate": "48000",
+                      "audioTrack": { "displayName": "English original", "id": "en.4", "audioIsDefault": true },
+                      "url": "https://audio-orig" },
+                    { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                      "bitrate": 3_000_000, "width": 1920, "height": 1080, "fps": 30,
+                      "contentLength": "12000000", "url": "https://v-1080-avc" },
+                    { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                      "bitrate": 2_900_000, "width": 1920, "height": 1080, "fps": 30,
+                      "url": "https://v-1080-avc-dup" },
+                    { "itag": 313, "mimeType": "video/webm; codecs=\"vp9\"",
+                      "bitrate": 12_000_000, "width": 3840, "height": 2160, "fps": 30,
+                      "url": "https://v-2160-vp9" },
+                    { "itag": 401, "mimeType": "video/mp4; codecs=\"av01.0.12M.08\"",
+                      "bitrate": 10_000_000, "width": 3840, "height": 2160, "fps": 30,
+                      "url": "https://v-2160-av1" }
+                ]
+            },
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=en",
+                          "name": { "simpleText": "English" }, "languageCode": "en" },
+                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=ja&kind=asr",
+                          "name": { "runs": [ { "text": "Japanese (auto-generated)" } ] },
+                          "languageCode": "ja", "kind": "asr" }
+                    ]
+                }
+            }
+        });
+
+        let cands = candidates_from_player(&player);
+        let captions = extract_captions_from_player(&player);
+        assert_eq!(captions.len(), 2);
+        assert_eq!(captions[0].lang_code, "en");
+        assert!(!captions[0].is_asr);
+        assert_eq!(captions[1].lang_code, "ja");
+        assert!(captions[1].is_asr);
+
+        // Original/default audio track wins even when dubbed track has slightly higher bitrate.
+        let audio = select_stream(&cands, false).expect("audio");
+        assert_eq!(audio.url, "https://audio-orig");
+        assert_eq!(audio.itag, Some(251));
+
+        let catalog = build_video_stream_catalog("abc", &cands, captions, 3600);
+        assert_eq!(catalog.video_id, "abc");
+        assert_eq!(catalog.best_audio_itag, Some(251));
+        assert_eq!(catalog.expires_in_secs, 3600);
+        // Deduplicated by itag: 18, 137 (once), 313, 401 => 4 formats.
+        assert_eq!(catalog.formats.len(), 4);
+        assert_eq!(catalog.formats[0].height, 2160);
+        assert!(catalog.formats.iter().any(|f| f.itag == 18 && f.is_muxed));
+
+        // Max height selection: <= 1080 prefers avc1; > 1080 prefers vp9/av1; <= 360 prefers muxed.
+        let v1080 = select_video_with_max_height(&cands, 1080).expect("1080");
+        assert_eq!(v1080.itag, Some(137));
+        let v2160 = select_video_with_max_height(&cands, 2160).expect("2160");
+        assert_eq!(v2160.itag, Some(313));
+        let v360 = select_video_with_max_height(&cands, 360).expect("360");
+        assert_eq!(v360.itag, Some(18));
+
+        // Adaptive-only resolve_video (without muxed) picks <= 1080p avc1/vp9 instead of 4K.
+        let adaptive_only: Vec<StreamCandidate> =
+            cands.into_iter().filter(|c| c.itag != 18).collect();
+        let default_video = select_stream(&adaptive_only, true).expect("adaptive video");
+        assert_eq!(default_video.itag, Some(137));
+    }
+
+    #[test]
+    fn invalidate_removes_all_video_id_entries() {
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        resolver.cache_store("a:vid1".into(), "vid1".into(), sample());
+        resolver.cache_store("v:vid1:itag:137".into(), "vid1".into(), sample());
+        resolver.cache_store("a:vid2".into(), "vid2".into(), sample());
+        resolver.catalog_cache_store(
+            "vid1".into(),
+            CatalogCacheEntry {
+                candidates: vec![],
+                captions: vec![],
+                expires_at: SystemTime::now() + Duration::from_secs(60),
+            },
+        );
+        assert_eq!(resolver.cache_len(), 3);
+
+        resolver.invalidate("vid1");
+        assert_eq!(resolver.cache_len(), 1);
+        assert!(resolver.cache_get("a:vid1").is_none());
+        assert!(resolver.cache_get("v:vid1:itag:137").is_none());
+        assert!(resolver.catalog_cache_get("vid1").is_none());
+        assert!(resolver.cache_get("a:vid2").is_some());
+    }
+
+    #[test]
+    fn caption_url_and_track_selection() {
+        let tracks = vec![
+            CaptionTrack {
+                lang_code: "ja".into(),
+                name: "Japanese (auto)".into(),
+                is_asr: true,
+                base_url: "https://www.youtube.com/api/timedtext?v=1&lang=ja".into(),
+            },
+            CaptionTrack {
+                lang_code: "en".into(),
+                name: "English".into(),
+                is_asr: false,
+                base_url: "https://www.youtube.com/api/timedtext?v=1&lang=en&fmt=vtt".into(),
+            },
+        ];
+        assert_eq!(
+            select_caption_track(&tracks, Some("ja")).map(|t| t.lang_code.as_str()),
+            Some("ja")
+        );
+        assert_eq!(
+            select_caption_track(&tracks, None).map(|t| t.lang_code.as_str()),
+            Some("en")
+        );
+        assert_eq!(
+            ensure_vtt_format_url(&tracks[0].base_url),
+            "https://www.youtube.com/api/timedtext?v=1&lang=ja&fmt=vtt"
+        );
+        assert_eq!(
+            ensure_vtt_format_url(&tracks[1].base_url),
+            "https://www.youtube.com/api/timedtext?v=1&lang=en&fmt=vtt"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_concurrent_calls() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let flight = Arc::new(SingleFlight::<u32>::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let f = flight.clone();
+            let c = calls.clone();
+            tasks.push(tokio::spawn(async move {
+                f.run_coalesced("a:same".to_string(), || {
+                    let c = c.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Ok(42)
+                    }
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap().unwrap(), 42);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,28 +1,36 @@
 //! Thread-safe audio output engine.
 //!
-//! [`AudioEngine`] owns a `cpal` output stream fed through a bounded ring
-//! buffer by background decoder threads ([`DecodedSource`]), applies the DSP
-//! chain ([`EqProcessor`]) and a volume/mute stage inside the real-time
-//! callback, and exposes a [`SpectrumAnalyzer`] tap plus [`AudioMetrics`]
-//! snapshots. When no output device is available it falls back to a silent
-//! headless clock so state transitions, seeking and spectrum still work in
-//! tests and headless deployments.
+//! [`AudioEngine`] owns either a `cpal` shared output stream or an opt-in
+//! Windows WASAPI Exclusive stream ([`crate::wasapi_excl`]), fed through bounded
+//! ring buffers by background decoder threads ([`DecodedSource`] / [`crate::gapless`]).
+//! The realtime render path applies the DSP chain ([`EqProcessor`]), post-DSP /
+//! pre-volume BS.1770-4 metering ([`LoudnessMeter`]), and lock-free spectrum tap
+//! forwarding with zero heap allocations, zero FFT, and zero heavy locks.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use parking_lot::{Condvar, Mutex, RwLock};
-use rytm_core::{EqSettings, PlaybackStatus};
+use parking_lot::{Mutex, RwLock};
+use rytm_core::{
+    AudioDeviceInfo, EqSettings, LoudnessMeterSnapshot, PlaybackStatus, SignalPath, SignalStage,
+    VideoSyncFrame,
+};
 
-use crate::decoder::DecodedSource;
+use crate::decoder::{DecodedSource, DecoderDescription, ResamplerKind, UrlRefreshFn};
 use crate::dsp::EqProcessor;
 use crate::fft::SpectrumAnalyzer;
+use crate::gapless::{
+    spawn_standby_predecoder, GaplessController, GaplessPromotion, PullResult, RingBuffer,
+    SourceTap, TapSourceSpec, STANDBY_RING_SAMPLES,
+};
+use crate::meter::{LoudnessMeter, MeterTelemetry, METER_TAP_LABEL};
+use crate::wasapi_excl::{self, ExclusiveStreamHandle};
 use crate::AudioError;
 
 const STATUS_STOPPED: u8 = 0;
@@ -42,6 +50,8 @@ const DECODER_CHUNK_MS: usize = 10;
 const DEFAULT_RATE: u32 = 48_000;
 /// Initial volume, matching `rytm_core::PlaybackSnapshot`.
 const DEFAULT_VOLUME: f32 = 0.85;
+/// Capacity of the non-blocking visualizer tap ring (in stereo samples).
+const VIZ_RING_SAMPLES: usize = 16_384;
 
 #[inline]
 fn f32_bits(v: f32) -> u32 {
@@ -53,13 +63,80 @@ fn bits_f32(bits: u32) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Perceptual ~60 dB logarithmic volume taper (`0.0 -> 0.0`, `1.0 -> 1.0`,
+/// `(10^(3*v) - 1) / 999`).
+#[inline]
+pub fn volume_to_linear_gain(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        (10_f32.powf(3.0 * v) - 1.0) / 999.0
+    }
+}
+
 /// What the engine should play.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum AudioInput {
     /// A local audio file (Symphonia first, ffmpeg fallback).
     File(PathBuf),
     /// A remote/streaming URL, or a `file://` URL / plain local path.
     Url(String),
+    /// A remote/streaming URL with a refresh callback invoked on HTTP 403/410.
+    UrlWithRefresh { url: String, refresh: UrlRefreshFn },
+}
+
+impl fmt::Debug for AudioInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(p) => f.debug_tuple("File").field(p).finish(),
+            Self::Url(u) => f.debug_tuple("Url").field(u).finish(),
+            Self::UrlWithRefresh { url, .. } => f
+                .debug_struct("UrlWithRefresh")
+                .field("url", url)
+                .field("refresh", &"<fn>")
+                .finish(),
+        }
+    }
+}
+
+impl AudioInput {
+    fn validate(&self) -> Result<(), AudioError> {
+        match self {
+            Self::File(path) => {
+                if path.is_file() {
+                    Ok(())
+                } else {
+                    Err(AudioError::InvalidInput(format!(
+                        "file not found: {}",
+                        path.display()
+                    )))
+                }
+            }
+            Self::Url(url) | Self::UrlWithRefresh { url, .. } => {
+                if !url.trim().is_empty() {
+                    Ok(())
+                } else {
+                    Err(AudioError::InvalidInput(format!("empty URL: {url:?}")))
+                }
+            }
+        }
+    }
+
+    fn to_tap_spec(&self) -> TapSourceSpec {
+        match self {
+            Self::File(path) => TapSourceSpec::File(path.clone()),
+            Self::Url(url) => TapSourceSpec::Url {
+                url: url.clone(),
+                refresh: None,
+            },
+            Self::UrlWithRefresh { url, refresh } => TapSourceSpec::Url {
+                url: url.clone(),
+                refresh: Some(Arc::clone(refresh)),
+            },
+        }
+    }
 }
 
 /// A consistent snapshot of the engine state.
@@ -74,144 +151,37 @@ pub struct AudioMetrics {
     pub playback_rate: f32,
 }
 
-/// Bounded single-producer / single-consumer ring of interleaved samples.
+/// Playback-rate adapter sitting between [`GaplessController`] and the output.
 ///
-/// The producer (decoder thread) reserves space via [`RingBuffer::wait_for_free`]
-/// and pushes without blocking; the consumer (audio callback / headless clock)
-/// pops without blocking and wakes the producer through the condition variable.
-struct RingBuffer {
-    shared: Mutex<RingShared>,
-    space_cv: Condvar,
-}
-
-struct RingShared {
-    buf: Vec<f32>,
-    head: usize,
-    len: usize,
-    closed: bool,
-}
-
-impl RingBuffer {
-    fn new(cap_samples: usize) -> Self {
-        RingBuffer {
-            shared: Mutex::new(RingShared {
-                buf: vec![0.0; cap_samples],
-                head: 0,
-                len: 0,
-                closed: false,
-            }),
-            space_cv: Condvar::new(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.shared.lock().len
-    }
-
-    fn free(&self) -> usize {
-        let g = self.shared.lock();
-        g.buf.len() - g.len
-    }
-
-    /// Drop all buffered audio and reopen the ring.
-    fn clear(&self) {
-        let mut g = self.shared.lock();
-        g.head = 0;
-        g.len = 0;
-        g.closed = false;
-        self.space_cv.notify_all();
-    }
-
-    /// Mark the ring closed so producers stop waiting on it.
-    fn close(&self) {
-        let mut g = self.shared.lock();
-        g.closed = true;
-        self.space_cv.notify_all();
-    }
-
-    /// Push as many samples as fit. Non-blocking; the caller reserved space.
-    fn push(&self, samples: &[f32]) -> usize {
-        let mut g = self.shared.lock();
-        if g.closed {
-            return 0;
-        }
-        let cap = g.buf.len();
-        let n = samples.len().min(cap - g.len);
-        if n == 0 {
-            return 0;
-        }
-        let tail = (g.head + g.len) % cap;
-        let first = n.min(cap - tail);
-        g.buf[tail..tail + first].copy_from_slice(&samples[..first]);
-        let second = n - first;
-        if second > 0 {
-            g.buf[..second].copy_from_slice(&samples[first..first + second]);
-        }
-        g.len += n;
-        n
-    }
-
-    /// Pop up to `out.len()` samples into `out`. Non-blocking.
-    fn pop(&self, out: &mut [f32]) -> usize {
-        let mut g = self.shared.lock();
-        let n = out.len().min(g.len);
-        if n == 0 {
-            return 0;
-        }
-        let cap = g.buf.len();
-        let first = n.min(cap - g.head);
-        out[..first].copy_from_slice(&g.buf[g.head..g.head + first]);
-        let second = n - first;
-        if second > 0 {
-            out[first..first + second].copy_from_slice(&g.buf[..second]);
-        }
-        g.head = (g.head + n) % cap;
-        g.len -= n;
-        drop(g);
-        self.space_cv.notify_all();
-        n
-    }
-
-    /// Block until at least `min_free` samples of space exist (or the ring
-    /// closes / the timeout elapses).
-    fn wait_for_free(&self, min_free: usize, timeout: Duration) {
-        let mut g = self.shared.lock();
-        while g.buf.len() - g.len < min_free && !g.closed {
-            let _ = self.space_cv.wait_for(&mut g, timeout);
-        }
-    }
-}
-
-/// Playback-rate adapter sitting between the ring buffer and the output.
-///
-/// Consumes stereo samples from the ring and produces output frames at
-/// `output_rate` while advancing the *source* position at `playback_rate`
-/// through linear interpolation. Also owns the position accumulator so that
-/// both the real callback and the headless clock report identical positions.
+/// Consumes stereo frames from `gapless` and produces output frames at
+/// `output_rate` while advancing the *source* position at `playback_rate`.
+/// At `rate == 1.0`, operates in bit-exact 1:1 mode without frame duplication.
 struct RateAdapter {
     rate: f64,
     frac: f64,
-    prev: [f32; 2],
-    cur: [f32; 2],
+    prev: [f32; STEREO],
+    cur: [f32; STEREO],
+    has_cur: bool,
     started: bool,
     discontinuity: bool,
     buffered: VecDeque<f32>,
     stage: Vec<f32>,
-    /// Source frames consumed since the last reset (drives `position_ms`).
+    /// Source frames consumed since the last reset / track promotion.
     src_frames_total: f64,
 }
 
 impl RateAdapter {
     fn new() -> Self {
-        RateAdapter {
+        Self {
             rate: 1.0,
             frac: 0.0,
             prev: [0.0; STEREO],
             cur: [0.0; STEREO],
+            has_cur: false,
             started: false,
             discontinuity: false,
-            buffered: VecDeque::new(),
-            stage: Vec::new(),
+            buffered: VecDeque::with_capacity(8_192),
+            stage: vec![0.0; 4_096 * STEREO],
             src_frames_total: 0.0,
         }
     }
@@ -225,116 +195,230 @@ impl RateAdapter {
         self.frac = 0.0;
         self.prev = [0.0; STEREO];
         self.cur = [0.0; STEREO];
+        self.has_cur = false;
         self.started = false;
         self.discontinuity = false;
         self.buffered.clear();
         self.src_frames_total = 0.0;
     }
 
-    /// Pull up to `out.len()/2` output frames from `ring` into `out`.
-    /// Returns the number of frames actually filled (the remainder of `out`
-    /// is zero-filled).
-    fn pull(&mut self, ring: &RingBuffer, out: &mut [f32]) -> usize {
+    #[inline]
+    fn pop_buffered_frame(&mut self) -> Option<[f32; STEREO]> {
+        if self.buffered.len() < STEREO {
+            return None;
+        }
+        let l = self.buffered.pop_front().unwrap_or(0.0);
+        let r = self.buffered.pop_front().unwrap_or(0.0);
+        Some([l, r])
+    }
+
+    /// Pull up to `out.len()/2` output frames from `gapless` into `out`.
+    fn pull_from_gapless(
+        &mut self,
+        gapless: &mut GaplessController,
+        out: &mut [f32],
+        output_rate: u32,
+        crossfade_secs: f32,
+    ) -> PullResult {
         let frames = out.len() / STEREO;
         if frames == 0 {
-            return 0;
-        }
-        if self.discontinuity {
-            self.started = false;
-            self.discontinuity = false;
-            self.frac = 0.0;
+            return PullResult {
+                frames_written: 0,
+                promoted: false,
+                promotion_frame_offset: 0,
+                new_track_lkfs: None,
+            };
         }
 
-        // Top up the internal queue with roughly what this call needs.
-        let need_samples =
-            ((frames as f64 * self.rate).ceil() as usize + 2) * STEREO;
-        if self.stage.len() < 4_096 * STEREO {
-            self.stage.resize(4_096 * STEREO, 0.0);
+        if self.discontinuity {
+            self.started = false;
+            self.has_cur = false;
+            self.frac = 0.0;
+            self.discontinuity = false;
         }
+
+        // Bit-exact 1:1 pass-through when rate == 1.0 and interpolator is aligned.
+        if (self.rate - 1.0).abs() <= 1e-6
+            && !self.has_cur
+            && self.frac.abs() <= 1e-9
+            && self.buffered.is_empty()
+        {
+            let res = gapless.pull_interleaved(out, output_rate, crossfade_secs);
+            if res.frames_written > 0 {
+                let last_idx = (res.frames_written - 1) * STEREO;
+                self.prev = [out[last_idx], out[last_idx + 1]];
+                self.started = true;
+            }
+            if res.promoted {
+                self.src_frames_total = gapless.active_frames_pulled() as f64;
+            } else {
+                self.src_frames_total += res.frames_written as f64;
+            }
+            if res.frames_written < frames && gapless.active_ring_len() == 0 {
+                self.discontinuity = true;
+            }
+            return res;
+        }
+
+        // Top up internal queue from gapless controller.
+        let need_samples = ((frames as f64 * self.rate).ceil() as usize + 4) * STEREO;
+        if self.stage.len() < need_samples {
+            self.stage.resize(need_samples, 0.0);
+        }
+
+        let mut promoted = false;
+        let mut promotion_frame_offset = 0usize;
+        let mut new_track_lkfs = None;
+
         while self.buffered.len() < need_samples {
-            let got = ring.pop(&mut self.stage);
-            if got == 0 {
+            let max_pull = (need_samples - self.buffered.len()).min(self.stage.len());
+            let pull_samples = max_pull & !1;
+            if pull_samples == 0 {
                 break;
             }
-            self.buffered.extend(&self.stage[..got]);
+            let res =
+                gapless.pull_interleaved(&mut self.stage[..pull_samples], output_rate, crossfade_secs);
+            if res.promoted {
+                promoted = true;
+                promotion_frame_offset = ((self.buffered.len() / STEREO) + res.promotion_frame_offset).min(frames);
+                new_track_lkfs = res.new_track_lkfs;
+            }
+            if res.frames_written == 0 {
+                break;
+            }
+            self.buffered
+                .extend(&self.stage[..res.frames_written * STEREO]);
+            if res.frames_written * STEREO < pull_samples {
+                break;
+            }
         }
 
         let mut w = 0;
         while w < frames {
             if !self.started {
-                if self.buffered.len() < STEREO {
+                let Some(f0) = self.pop_buffered_frame() else {
                     break;
-                }
-                let l = self.buffered.pop_front().unwrap_or(0.0);
-                let r = self.buffered.pop_front().unwrap_or(0.0);
-                self.prev = [l, r];
-                self.cur = [l, r];
+                };
+                self.prev = f0;
+                self.cur = f0;
+                self.has_cur = false;
+                self.frac = 0.0;
                 self.started = true;
             }
+
             let mut ran_dry = false;
             while self.frac >= 1.0 {
-                if self.buffered.len() < STEREO {
+                if self.has_cur {
+                    self.prev = self.cur;
+                    self.has_cur = false;
+                } else if let Some(next_f) = self.pop_buffered_frame() {
+                    self.prev = next_f;
+                } else {
                     ran_dry = true;
                     break;
                 }
-                let l = self.buffered.pop_front().unwrap_or(0.0);
-                let r = self.buffered.pop_front().unwrap_or(0.0);
-                self.prev = self.cur;
-                self.cur = [l, r];
                 self.frac -= 1.0;
             }
             if ran_dry {
                 break;
             }
-            let t = self.frac as f32;
-            out[w * STEREO] = self.prev[0] + (self.cur[0] - self.prev[0]) * t;
-            out[w * STEREO + 1] = self.prev[1] + (self.cur[1] - self.prev[1]) * t;
+
+            if self.frac == 0.0 {
+                out[w * STEREO] = self.prev[0];
+                out[w * STEREO + 1] = self.prev[1];
+            } else {
+                if !self.has_cur {
+                    let Some(next_f) = self.pop_buffered_frame() else {
+                        break;
+                    };
+                    self.cur = next_f;
+                    self.has_cur = true;
+                }
+                let t = self.frac as f32;
+                out[w * STEREO] = self.prev[0] + (self.cur[0] - self.prev[0]) * t;
+                out[w * STEREO + 1] = self.prev[1] + (self.cur[1] - self.prev[1]) * t;
+            }
+
             w += 1;
             self.frac += self.rate;
-            self.src_frames_total += self.rate;
+            if !promoted {
+                self.src_frames_total += self.rate;
+            }
         }
-        for s in &mut out[w * STEREO..] {
-            *s = 0.0;
+
+        if promoted {
+            self.src_frames_total = gapless.active_frames_pulled() as f64;
         }
-        if w < frames && ring.len() == 0 {
-            // Producer is gone or slow: restart cleanly next time.
-            self.discontinuity = true;
+
+        if w < frames {
+            out[w * STEREO..].fill(0.0);
+            if gapless.active_ring_len() == 0 && self.buffered.is_empty() {
+                self.discontinuity = true;
+            }
         }
-        w
+
+        PullResult {
+            frames_written: w,
+            promoted,
+            promotion_frame_offset,
+            new_track_lkfs,
+        }
     }
 }
 
-/// Everything shared between the API, the decoder threads, the audio callback
-/// and the headless clock. All fields are `Send + Sync`.
+struct PlaybackPipeline {
+    adapter: RateAdapter,
+    gapless: GaplessController,
+}
+
+/// Everything shared between the API, decoder threads, audio callbacks, and
+/// headless clock. All fields are `Send + Sync`.
 struct Inner {
     // Real-time control surfaces.
     volume_bits: AtomicU32,
     muted: AtomicBool,
+    sleep_fade_target_bits: AtomicU32,
+    sleep_fade_current_bits: AtomicU32,
     rate_bits: AtomicU32,
     eq: RwLock<EqSettings>,
+    eq_dirty: AtomicBool,
+    eq_stages: RwLock<Vec<SignalStage>>,
     status: AtomicU8,
-    // Session state.
+    // Session & continuity state.
     generation: AtomicU64,
+    standby_generation: Arc<AtomicU64>,
     seek_base_ms: AtomicU64,
     duration_hint_ms: AtomicU64,
     decoded_duration_ms: AtomicU64,
     codec_info: RwLock<String>,
+    active_media_id: RwLock<Option<String>>,
+    active_decoder_desc: RwLock<Option<DecoderDescription>>,
+    sync_epoch: AtomicU64,
+    sync_seq: AtomicU64,
     error: Mutex<Option<String>>,
-    eof: AtomicBool,
+    stream_error: Mutex<Option<String>>,
     output_rate: AtomicU32,
     device_channels: AtomicU32,
     headless: AtomicBool,
+    clock_enabled: AtomicBool,
+    headless_thread_started: AtomicBool,
     underruns: AtomicU64,
-    // Buffers and DSP.
-    ring: RingBuffer,
+    // Active output device state.
+    active_device_id: RwLock<Option<String>>,
+    active_device_name: RwLock<String>,
+    output_format_label: RwLock<String>,
+    wasapi_exclusive_active: AtomicBool,
+    // Audio pipeline, DSP, metering, and non-blocking visualizer tap.
+    pipeline: Mutex<PlaybackPipeline>,
     eq_proc: Mutex<EqProcessor>,
+    meter: Mutex<LoudnessMeter>,
+    telemetry: Arc<MeterTelemetry>,
+    viz_ring: RingBuffer,
     analyzer: Mutex<SpectrumAnalyzer>,
-    adapter: Mutex<RateAdapter>,
-    seek_req: Mutex<Option<u64>>,
-    pump: Mutex<()>,
-    pump_cv: Condvar,
-    // The live cpal stream; kept alive for the lifetime of the engine.
+    viz_scratch: Mutex<Vec<f32>>,
+    // Live streams (dropped on switch or engine drop).
     stream: Mutex<Option<cpal::Stream>>,
+    exclusive_stream: Mutex<Option<ExclusiveStreamHandle>>,
 }
 
 impl Inner {
@@ -345,7 +429,7 @@ impl Inner {
     fn current_position_ms(&self) -> u64 {
         let base = self.seek_base_ms.load(Ordering::Relaxed);
         let rate = self.output_rate.load(Ordering::Relaxed).max(1);
-        let src_frames = self.adapter.lock().src_frames_total;
+        let src_frames = self.pipeline.lock().adapter.src_frames_total;
         base + (src_frames * 1000.0 / rate as f64) as u64
     }
 
@@ -355,7 +439,19 @@ impl Inner {
                 .store(position_ms, Ordering::Relaxed);
         }
         self.status.store(STATUS_STOPPED, Ordering::Release);
-        self.pump_cv.notify_all();
+        if let Some(act) = self.pipeline.lock().gapless.active() {
+            act.notify_pump();
+        }
+    }
+
+    fn refresh_eq_stages_snapshot(&self) {
+        let eq = self.eq.read().clone();
+        let lkfs = self.telemetry.snapshot().track_lkfs;
+        let rate = self.output_rate.load(Ordering::Relaxed).max(8_000);
+        let mut tmp = EqProcessor::new(rate);
+        tmp.set_track_loudness_lkfs(lkfs);
+        tmp.apply_settings(&eq);
+        *self.eq_stages.write() = tmp.describe();
     }
 }
 
@@ -419,7 +515,158 @@ impl SampleSink for &mut [u16] {
     }
 }
 
-/// The realtime audio callback: pull -> EQ/limiter -> spectrum tap -> volume -> TPDF dither.
+/// Core realtime render step shared across cpal, WASAPI Exclusive, and headless
+/// clock: pull (with gapless splice/crossfade) -> DSP -> post-DSP/pre-volume
+/// loudness meter -> non-blocking visualizer tap. Zero heap allocations, zero FFT.
+fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
+    let frames = stereo.len() / STEREO;
+    if frames == 0 {
+        return 0;
+    }
+
+    let status = inner.status.load(Ordering::Acquire);
+    let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1);
+    let crossfade_secs = inner
+        .eq
+        .try_read()
+        .map_or(0.0, |g| g.crossfade_secs);
+
+    let mut pull_res = PullResult {
+        frames_written: 0,
+        promoted: false,
+        promotion_frame_offset: 0,
+        new_track_lkfs: None,
+    };
+
+    if status == STATUS_PLAYING {
+        let mut pipe = inner.pipeline.lock();
+        let PlaybackPipeline { adapter, gapless } = &mut *pipe;
+        pull_res = adapter.pull_from_gapless(gapless, stereo, output_rate, crossfade_secs);
+        if pull_res.frames_written < frames && gapless.active_ring_len() == 0 {
+            inner.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        if pull_res.promoted {
+            inner.seek_base_ms.store(0, Ordering::Relaxed);
+            inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Some(act) = gapless.active() {
+                let dur = act.decoded_duration_ms.load(Ordering::Relaxed);
+                inner
+                    .decoded_duration_ms
+                    .store(dur, Ordering::Relaxed);
+                inner
+                    .duration_hint_ms
+                    .store(act.duration_hint_ms, Ordering::Relaxed);
+            }
+        }
+
+        // Check natural EOF once active & standby rings are exhausted.
+        if gapless.active_eof()
+            && gapless.active_ring_len() == 0
+            && gapless.standby().is_none()
+            && pull_res.frames_written < frames
+        {
+            let base = inner.seek_base_ms.load(Ordering::Relaxed);
+            let pos = base + (adapter.src_frames_total * 1000.0 / output_rate as f64) as u64;
+            drop(pipe);
+            inner.finalize_at_eof(pos);
+        }
+    } else {
+        stereo.fill(0.0);
+    }
+
+    let played = pull_res.frames_written;
+    if played > 0 {
+        {
+            let mut eq_proc = inner.eq_proc.lock();
+            if inner.eq_dirty.swap(false, Ordering::AcqRel) {
+                let guard = inner.eq.read();
+                eq_proc.apply_settings(&guard);
+            }
+            if pull_res.promoted {
+                let split = (pull_res.promotion_frame_offset.min(played)) * STEREO;
+                if split > 0 {
+                    eq_proc.process(&mut stereo[..split]);
+                }
+                if let Some(lkfs) = pull_res.new_track_lkfs {
+                    eq_proc.set_track_loudness_lkfs(lkfs);
+                    inner.telemetry.set_track_lkfs(lkfs);
+                }
+                if split < played * STEREO {
+                    eq_proc.process(&mut stereo[split..played * STEREO]);
+                }
+            } else {
+                eq_proc.process(&mut stereo[..played * STEREO]);
+            }
+        }
+        inner
+            .meter
+            .lock()
+            .process_stereo_and_publish(&stereo[..played * STEREO], &inner.telemetry);
+        let _ = inner.viz_ring.try_push(&stereo[..played * STEREO]);
+    } else {
+        inner
+            .meter
+            .lock()
+            .process_stereo_and_publish(&stereo[..frames * STEREO], &inner.telemetry);
+        let _ = inner.viz_ring.try_push(&stereo[..frames * STEREO]);
+    }
+
+    played
+}
+
+/// Apply perceptual ~60 dB logarithmic volume curve and per-sample ramped
+/// sleep-timer fade-out gain in place. Returns `true` when non-silent audio
+/// should be written to the device sink.
+fn apply_output_gain_and_sleep_fade(inner: &Inner, stereo: &mut [f32], played: usize) -> bool {
+    let frames = stereo.len() / STEREO;
+    let volume = bits_f32(inner.volume_bits.load(Ordering::Relaxed));
+    let muted = inner.muted.load(Ordering::Relaxed);
+    let base_gain = if muted {
+        0.0
+    } else {
+        volume_to_linear_gain(volume)
+    };
+    let target_sleep = bits_f32(inner.sleep_fade_target_bits.load(Ordering::Relaxed));
+    let cur_sleep = bits_f32(inner.sleep_fade_current_bits.load(Ordering::Relaxed));
+
+    let active_frames = played.min(frames);
+    if active_frames == 0 || base_gain <= 0.0 || (target_sleep <= 0.0 && cur_sleep <= 0.0) {
+        inner
+            .sleep_fade_current_bits
+            .store(f32_bits(target_sleep), Ordering::Relaxed);
+        return false;
+    }
+
+    if (target_sleep - cur_sleep).abs() < 1e-6 {
+        let total_gain = base_gain * target_sleep;
+        if total_gain <= 0.0 {
+            return false;
+        }
+        if (total_gain - 1.0).abs() > 1e-6 {
+            for s in &mut stereo[..active_frames * STEREO] {
+                *s *= total_gain;
+            }
+        }
+    } else {
+        let step = (target_sleep - cur_sleep) / active_frames as f32;
+        for f in 0..active_frames {
+            let sleep_g = (cur_sleep + step * (f as f32 + 1.0)).clamp(0.0, 1.0);
+            let g = base_gain * sleep_g;
+            stereo[f * STEREO] *= g;
+            stereo[f * STEREO + 1] *= g;
+        }
+        inner
+            .sleep_fade_current_bits
+            .store(f32_bits(target_sleep), Ordering::Relaxed);
+    }
+
+    if active_frames < frames {
+        stereo[active_frames * STEREO..].fill(0.0);
+    }
+    true
+}
+
+/// The realtime cpal callback: render -> perceptual volume & sleep fade -> TPDF dither.
 fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
     let device_channels = (inner.device_channels.load(Ordering::Relaxed) as usize).max(1);
     let frames = data.len() / device_channels;
@@ -428,7 +675,7 @@ fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
     }
 
     thread_local! {
-        static CB_STEREO: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        static CB_STEREO: RefCell<Vec<f32>> = RefCell::new(Vec::with_capacity(8_192));
         static CB_DITHER: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9E37_79B9_7F4A_7C15) };
     }
 
@@ -437,85 +684,50 @@ fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
         stereo.clear();
         stereo.resize(frames * STEREO, 0.0);
 
-        let status = inner.status.load(Ordering::Acquire);
-        let mut played = 0usize;
-        if status == STATUS_PLAYING {
-            let mut adapter = inner.adapter.lock();
-            played = adapter.pull(&inner.ring, &mut stereo[..]);
-            if played < frames && inner.ring.len() == 0 {
-                inner.underruns.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        // DSP chain over the produced portion only.
-        if played > 0 {
-            let eq_settings = inner.eq.read().clone();
-            {
-                let mut eq_proc = inner.eq_proc.lock();
-                eq_proc.apply_settings(&eq_settings);
-                eq_proc.process(&mut stereo[..played * STEREO]);
-            }
-            inner.analyzer.lock().analyze(&stereo[..played * STEREO]);
-        } else {
-            // Keep the visualizer decaying while paused / stopped.
-            inner.analyzer.lock().analyze(&stereo[..frames * STEREO]);
-        }
-
-        // Volume / mute / final clamp + TPDF dither on active integer output.
-        let volume = bits_f32(inner.volume_bits.load(Ordering::Relaxed));
-        let muted = inner.muted.load(Ordering::Relaxed);
-        let gain = if muted { 0.0 } else { volume };
-
+        let played = render_stereo(inner, &mut stereo[..]);
         data.silence_all();
-        if played > 0 && gain > 0.0 {
+        if apply_output_gain_and_sleep_fade(inner, &mut stereo[..], played) {
             CB_DITHER.with(|seed| {
                 let mut rng = seed.get();
                 match device_channels {
                     1 => {
                         for i in 0..frames {
-                            let mix = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.5 * gain;
+                            let mix = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.5;
                             data.write_sample(i, mix, &mut rng);
                         }
                     }
                     2 => {
                         for i in 0..frames * STEREO {
-                            data.write_sample(i, stereo[i] * gain, &mut rng);
+                            data.write_sample(i, stereo[i], &mut rng);
                         }
                     }
                     ch => {
                         for i in 0..frames {
-                            data.write_sample(i * ch, stereo[i * 2] * gain, &mut rng);
-                            data.write_sample(i * ch + 1, stereo[i * 2 + 1] * gain, &mut rng);
+                            data.write_sample(i * ch, stereo[i * 2], &mut rng);
+                            data.write_sample(i * ch + 1, stereo[i * 2 + 1], &mut rng);
                         }
                     }
                 }
                 seed.set(rng);
             });
         }
-
-        // Natural end of stream.
-        if status == STATUS_PLAYING
-            && inner.eof.load(Ordering::Acquire)
-            && inner.ring.len() == 0
-            && played < frames
-        {
-            let pos = inner.current_position_ms();
-            inner.finalize_at_eof(pos);
-        }
     });
 }
 
-/// Silent realtime clock used when no output device is available. Advances the
-/// position exactly like the real callback would, so tests and headless runs
-/// behave identically.
+/// Silent realtime clock used when no output device is available. Gated by
+/// `clock_enabled` so switching to a live output device never double-consumes
+/// the ring buffer.
 fn headless_clock(inner: Arc<Inner>) {
     let mut last = Instant::now();
-    let mut buf: Vec<f32> = Vec::new();
+    let mut buf: Vec<f32> = Vec::with_capacity(8_192 * STEREO);
     loop {
         std::thread::sleep(Duration::from_millis(5));
         let now = Instant::now();
         let elapsed = now.duration_since(last);
         last = now;
+        if !inner.clock_enabled.load(Ordering::Acquire) {
+            continue;
+        }
         if inner.status.load(Ordering::Acquire) != STATUS_PLAYING {
             continue;
         }
@@ -525,52 +737,63 @@ fn headless_clock(inner: Arc<Inner>) {
             ((elapsed.as_secs_f64() * output_rate * rate).ceil() as usize).clamp(1, 8_192);
         buf.clear();
         buf.resize(frames * STEREO, 0.0);
-        let played = {
-            let mut adapter = inner.adapter.lock();
-            adapter.pull(&inner.ring, &mut buf)
-        };
-        if played > 0 {
-            inner.analyzer.lock().analyze(&buf[..played * STEREO]);
-        }
-        if inner.eof.load(Ordering::Acquire) && inner.ring.len() == 0 && played < frames {
-            let pos = inner.current_position_ms();
-            inner.finalize_at_eof(pos);
-        }
+        let _ = render_stereo(&inner, &mut buf[..]);
     }
 }
 
-/// Wait (with timeout) until the decoder is nudged to re-evaluate its loop.
-fn wait_pump(inner: &Inner, timeout: Duration) {
-    let mut guard = inner.pump.lock();
-    let _ = inner.pump_cv.wait_for(&mut guard, timeout);
+fn ensure_headless_clock_running(inner: &Arc<Inner>) {
+    inner.headless.store(true, Ordering::Release);
+    inner.clock_enabled.store(true, Ordering::Release);
+    if !inner.headless_thread_started.swap(true, Ordering::AcqRel) {
+        let clock_inner = Arc::clone(inner);
+        let _ = std::thread::Builder::new()
+            .name("rytm-audio-clock".into())
+            .spawn(move || headless_clock(clock_inner));
+    }
 }
 
-/// Background decoder: opens the source, prefills the ring and pumps it until
-/// the generation changes, the stream ends, or a fatal error occurs.
-fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
+/// Background decoder: opens the active source, prefills `tap.ring`, and pumps
+/// it until generation changes, stream ends, or a fatal error occurs.
+fn decoder_thread(inner: Arc<Inner>, tap: Arc<SourceTap>, my_generation: u64, source: AudioInput) {
     let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1);
-    let mut source = match match &source {
+    let mut decoded = match match &source {
         AudioInput::File(path) => DecodedSource::open_file(path, output_rate),
         AudioInput::Url(url) => DecodedSource::open_url(url, output_rate),
+        AudioInput::UrlWithRefresh { url, refresh } => {
+            DecodedSource::open_url_with_refresh(url, output_rate, Some(Arc::clone(refresh)))
+        }
     } {
         Ok(src) => src,
         Err(e) => {
             tracing::warn!(error = %e, "failed to open audio source");
-            inner.set_error(e.to_string());
-            inner.status.store(STATUS_STOPPED, Ordering::Release);
-            inner.pump_cv.notify_all();
+            if inner.generation.load(Ordering::Acquire) == my_generation {
+                inner.set_error(e.to_string());
+                inner.status.store(STATUS_STOPPED, Ordering::Release);
+            }
+            tap.eof.store(true, Ordering::Release);
+            tap.notify_pump();
             return;
         }
     };
 
-    // Surface decoder-provided metadata without clobbering caller bitrate labels.
-    let decoded_duration = source.duration_ms();
+    if inner.generation.load(Ordering::Acquire) != my_generation {
+        return;
+    }
+
+    let decoded_duration = decoded.duration_ms();
     if decoded_duration > 0 {
+        tap.decoded_duration_ms
+            .store(decoded_duration, Ordering::Relaxed);
         inner
             .decoded_duration_ms
             .store(decoded_duration, Ordering::Relaxed);
     }
-    let src_codec = source.codec_info().to_string();
+    let desc = decoded.describe();
+    *tap.decoder_desc.write() = Some(desc.clone());
+    *inner.active_decoder_desc.write() = Some(desc);
+
+    let src_codec = decoded.codec_info().to_string();
+    *tap.codec_info.write() = src_codec.clone();
     {
         let mut codec_guard = inner.codec_info.write();
         let existing = codec_guard.trim();
@@ -595,56 +818,52 @@ fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
     let chunk = (output_rate as usize * STEREO * DECODER_CHUNK_MS / 1_000).max(STEREO * 2);
     let prefill = (output_rate as usize * STEREO * PREFILL_MS / 1_000).max(chunk);
     let mut scratch = vec![0.0_f32; chunk];
-    let mut stream_done = false;
 
     loop {
         if inner.generation.load(Ordering::Acquire) != my_generation {
             break;
         }
-        // Handle a pending seek request.
-        let seek = inner.seek_req.lock().take();
-        if let Some(ms) = seek {
-            stream_done = false;
-            inner.eof.store(false, Ordering::Release);
-            if let Err(e) = source.seek_ms(ms) {
+        if let Some(ms) = tap.seek_req.lock().take() {
+            tap.eof.store(false, Ordering::Release);
+            if let Err(e) = decoded.seek_ms(ms) {
                 tracing::warn!(error = %e, "seek failed");
                 inner.set_error(format!("seek: {e}"));
             }
         }
-        if stream_done {
-            wait_pump(&inner, Duration::from_millis(50));
+        if tap.eof.load(Ordering::Acquire) {
+            tap.wait_pump(Duration::from_millis(50));
             continue;
         }
         let status = inner.status.load(Ordering::Acquire);
         if status != STATUS_PLAYING && status != STATUS_LOADING {
-            wait_pump(&inner, Duration::from_millis(25));
+            tap.wait_pump(Duration::from_millis(25));
             continue;
         }
-        if inner.ring.free() < chunk {
-            inner.ring.wait_for_free(chunk, Duration::from_millis(10));
+        if tap.ring.free() < chunk {
+            tap.ring.wait_for_free(chunk, Duration::from_millis(10));
             continue;
         }
 
-        let read = source.read(&mut scratch);
+        let read = decoded.read(&mut scratch);
         if inner.generation.load(Ordering::Acquire) != my_generation {
             break;
         }
-        if inner.seek_req.lock().is_some() {
-            // A seek arrived mid-read: drop this (stale) chunk.
+        if tap.seek_req.lock().is_some() {
             continue;
         }
-        if let Some(e) = source.take_error() {
+        if let Some(e) = decoded.take_error() {
             tracing::error!(error = %e, "decoder failed");
             inner.set_error(e.to_string());
             inner.status.store(STATUS_STOPPED, Ordering::Release);
-            inner.pump_cv.notify_all();
+            tap.eof.store(true, Ordering::Release);
+            tap.notify_pump();
             break;
         }
         if read == 0 {
-            stream_done = true;
-            inner.eof.store(true, Ordering::Release);
+            tap.eof.store(true, Ordering::Release);
+            tap.ready.store(true, Ordering::Release);
             if status == STATUS_LOADING {
-                if inner.ring.len() == 0 {
+                if tap.ring.is_empty() {
                     if inner.error.lock().is_none() {
                         inner.set_error("audio stream ended with no decodable frames".into());
                     }
@@ -653,28 +872,28 @@ fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
                     inner.status.store(STATUS_PLAYING, Ordering::Release);
                 }
             }
-            inner.pump_cv.notify_all();
+            tap.notify_pump();
             continue;
         }
-        inner.ring.push(&scratch[..read]);
-        if status == STATUS_LOADING
-            && (inner.ring.len() >= prefill || source.is_eof())
-        {
+        tap.ring.push(&scratch[..read]);
+        if status == STATUS_LOADING && (tap.ring.len() >= prefill || decoded.is_eof()) {
+            tap.ready.store(true, Ordering::Release);
             inner.status.store(STATUS_PLAYING, Ordering::Release);
-            inner.pump_cv.notify_all();
+            tap.notify_pump();
         }
     }
 }
 
 fn format_decoder_rate_suffix(codec_str: &str, output_rate: u32) -> String {
     if let Some((left, right)) = codec_str.split_once(" -> ") {
-        if let (Some(from_khz), Some(to_khz)) = (extract_khz_label(left), extract_khz_label(right)) {
+        if let (Some(from_khz), Some(to_khz)) = (extract_khz_label(left), extract_khz_label(right))
+        {
             let from_num = from_khz.trim_end_matches("kHz");
             return format!("{from_num}→{to_khz} Rubato");
         }
     }
-    let rate_label = extract_khz_label(codec_str)
-        .unwrap_or_else(|| format_rate_khz(output_rate));
+    let rate_label =
+        extract_khz_label(codec_str).unwrap_or_else(|| format_rate_khz(output_rate));
     if codec_str.contains("(1:1)") {
         format!("{rate_label} (1:1)")
     } else {
@@ -717,7 +936,7 @@ fn build_cpal_stream(
                     move |data: &mut [f32], _| audio_callback(&cb_inner, data),
                     move |err: cpal::Error| {
                         tracing::error!(error = %err, "cpal stream error");
-                        err_inner.set_error(format!("output stream: {err}"));
+                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
                     },
                     None,
                 )
@@ -732,7 +951,7 @@ fn build_cpal_stream(
                     move |data: &mut [i16], _| audio_callback(&cb_inner, data),
                     move |err: cpal::Error| {
                         tracing::error!(error = %err, "cpal stream error");
-                        err_inner.set_error(format!("output stream: {err}"));
+                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
                     },
                     None,
                 )
@@ -747,7 +966,7 @@ fn build_cpal_stream(
                     move |data: &mut [u16], _| audio_callback(&cb_inner, data),
                     move |err: cpal::Error| {
                         tracing::error!(error = %err, "cpal stream error");
-                        err_inner.set_error(format!("output stream: {err}"));
+                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
                     },
                     None,
                 )
@@ -759,16 +978,66 @@ fn build_cpal_stream(
     }
 }
 
-/// Open the cpal output stream: stereo `f32` at the device rate first, then
-/// the device's default sample format and configuration as a fallback.
-/// `inner` rate/channels/DSP state are committed before `stream.play()`.
-fn open_output_stream(
-    inner: Arc<Inner>,
-) -> Result<(u32, u16, cpal::Stream), AudioError> {
-    let host = cpal::default_host();
+fn find_cpal_output_device(
+    host: &cpal::Host,
+    device_id: Option<&str>,
+) -> Result<(cpal::Device, String, String), AudioError> {
+    if let Some(target_id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                let id = dev.id().map(|d| d.to_string()).unwrap_or_default();
+                let raw_id = id.strip_prefix("wasapi:").unwrap_or(&id);
+                let name = dev
+                    .description()
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_else(|_| id.clone());
+                if id == target_id
+                    || raw_id.eq_ignore_ascii_case(target_id)
+                    || name.eq_ignore_ascii_case(target_id)
+                {
+                    return Ok((dev, id, name));
+                }
+            }
+        }
+        return Err(AudioError::NoOutputDevice(format!(
+            "output device not found: {target_id}"
+        )));
+    }
+
     let device = host
         .default_output_device()
         .ok_or_else(|| AudioError::NoOutputDevice("no default output device".into()))?;
+    let id = device.id().map(|d| d.to_string()).unwrap_or_default();
+    let name = device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "Default Output".to_string());
+    Ok((device, id, name))
+}
+
+fn commit_output_rate_change(inner: &Inner, new_rate: u32) {
+    let old_rate = inner.output_rate.swap(new_rate, Ordering::AcqRel);
+    if old_rate != new_rate {
+        let eq = inner.eq.read().clone();
+        let lkfs = inner.telemetry.snapshot().track_lkfs;
+        let mut new_eq = EqProcessor::new(new_rate);
+        new_eq.set_track_loudness_lkfs(lkfs);
+        new_eq.apply_settings(&eq);
+        *inner.eq_proc.lock() = new_eq;
+        *inner.meter.lock() = LoudnessMeter::new(new_rate);
+        *inner.analyzer.lock() = SpectrumAnalyzer::new(new_rate);
+        inner.viz_ring.clear();
+        inner.refresh_eq_stages_snapshot();
+    }
+}
+
+/// Open a cpal shared output stream for `device_id` (or default device if `None`).
+fn open_cpal_output_stream(
+    device_id: Option<&str>,
+    inner: Arc<Inner>,
+) -> Result<(u32, u16, String, String, String, cpal::Stream), AudioError> {
+    let host = cpal::default_host();
+    let (device, resolved_id, resolved_name) = find_cpal_output_device(&host, device_id)?;
     let supported = device
         .default_output_config()
         .map_err(|e| AudioError::NoOutputDevice(format!("default output config: {e}")))?;
@@ -781,13 +1050,18 @@ fn open_output_stream(
         buffer_size: cpal::BufferSize::Default,
     };
 
-    let (stream, rate, channels) = match build_cpal_stream(
+    let (stream, rate, channels, fmt_label) = match build_cpal_stream(
         &device,
         stereo_f32_cfg,
         cpal::SampleFormat::F32,
         Arc::clone(&inner),
     ) {
-        Ok(stream) => (stream, device_rate, STEREO as u16),
+        Ok(stream) => (
+            stream,
+            device_rate,
+            STEREO as u16,
+            "32-bit Float (WASAPI Shared)".to_string(),
+        ),
         Err(first_err) => {
             tracing::warn!(error = %first_err, "stereo f32 stream failed; falling back to device default config");
             let fallback: cpal::StreamConfig = supported.into();
@@ -795,19 +1069,17 @@ fn open_output_stream(
             let rate = fallback.sample_rate;
             let stream = build_cpal_stream(&device, fallback, default_fmt, Arc::clone(&inner))
                 .map_err(|e| AudioError::OutputStream(format!("{first_err}; {e}")))?;
-            (stream, rate, channels)
+            (stream, rate, channels, format!("{default_fmt:?} (Shared)"))
         }
     };
 
-    inner.output_rate.store(rate, Ordering::Relaxed);
     inner.device_channels.store(channels as u32, Ordering::Relaxed);
-    *inner.eq_proc.lock() = EqProcessor::new(rate);
-    *inner.analyzer.lock() = SpectrumAnalyzer::new(rate);
+    commit_output_rate_change(&inner, rate);
 
     stream
         .play()
         .map_err(|e| AudioError::OutputStream(format!("stream.play: {e}")))?;
-    Ok((rate, channels, stream))
+    Ok((rate, channels, resolved_id, resolved_name, fmt_label, stream))
 }
 
 /// Thread-safe, cloneable audio playback engine.
@@ -828,6 +1100,10 @@ impl fmt::Debug for AudioEngine {
             .field("status", &status)
             .field("output_rate", &self.inner.output_rate.load(Ordering::Relaxed))
             .field("headless", &self.inner.headless.load(Ordering::Relaxed))
+            .field(
+                "wasapi_exclusive",
+                &self.inner.wasapi_exclusive_active.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -844,47 +1120,69 @@ impl AudioEngine {
     /// Create the engine, opening the default output device when available and
     /// falling back to a silent headless clock otherwise.
     pub fn new() -> Self {
+        let eq_default = EqSettings::default();
+        let initial_proc = EqProcessor::new(DEFAULT_RATE);
+        let initial_stages = initial_proc.describe();
+
         let inner = Arc::new(Inner {
             volume_bits: AtomicU32::new(f32_bits(DEFAULT_VOLUME)),
             muted: AtomicBool::new(false),
+            sleep_fade_target_bits: AtomicU32::new(f32_bits(1.0)),
+            sleep_fade_current_bits: AtomicU32::new(f32_bits(1.0)),
             rate_bits: AtomicU32::new(f32_bits(1.0)),
-            eq: RwLock::new(EqSettings::default()),
+            eq: RwLock::new(eq_default),
+            eq_dirty: AtomicBool::new(false),
+            eq_stages: RwLock::new(initial_stages),
             status: AtomicU8::new(STATUS_STOPPED),
             generation: AtomicU64::new(0),
+            standby_generation: Arc::new(AtomicU64::new(0)),
             seek_base_ms: AtomicU64::new(0),
             duration_hint_ms: AtomicU64::new(0),
             decoded_duration_ms: AtomicU64::new(0),
             codec_info: RwLock::new("Idle".to_string()),
+            active_media_id: RwLock::new(None),
+            active_decoder_desc: RwLock::new(None),
+            sync_epoch: AtomicU64::new(1),
+            sync_seq: AtomicU64::new(0),
             error: Mutex::new(None),
-            eof: AtomicBool::new(false),
+            stream_error: Mutex::new(None),
             output_rate: AtomicU32::new(DEFAULT_RATE),
             device_channels: AtomicU32::new(STEREO as u32),
             headless: AtomicBool::new(false),
+            clock_enabled: AtomicBool::new(false),
+            headless_thread_started: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
-            ring: RingBuffer::new(
-                DEFAULT_RATE as usize * STEREO * RING_CAPACITY_MS / 1_000,
-            ),
-            eq_proc: Mutex::new(EqProcessor::new(DEFAULT_RATE)),
+            active_device_id: RwLock::new(None),
+            active_device_name: RwLock::new("Default Output".to_string()),
+            output_format_label: RwLock::new("32-bit Float (Shared)".to_string()),
+            wasapi_exclusive_active: AtomicBool::new(false),
+            pipeline: Mutex::new(PlaybackPipeline {
+                adapter: RateAdapter::new(),
+                gapless: GaplessController::new(),
+            }),
+            eq_proc: Mutex::new(initial_proc),
+            meter: Mutex::new(LoudnessMeter::new(DEFAULT_RATE)),
+            telemetry: Arc::new(MeterTelemetry::new()),
+            viz_ring: RingBuffer::new(VIZ_RING_SAMPLES),
             analyzer: Mutex::new(SpectrumAnalyzer::new(DEFAULT_RATE)),
-            adapter: Mutex::new(RateAdapter::new()),
-            seek_req: Mutex::new(None),
-            pump: Mutex::new(()),
-            pump_cv: Condvar::new(),
+            viz_scratch: Mutex::new(vec![0.0; 4_096]),
             stream: Mutex::new(None),
+            exclusive_stream: Mutex::new(None),
         });
 
-        match open_output_stream(Arc::clone(&inner)) {
-            Ok((rate, channels, stream)) => {
+        match open_cpal_output_stream(None, Arc::clone(&inner)) {
+            Ok((rate, channels, id, name, fmt_label, stream)) => {
+                *inner.active_device_id.write() = Some(id);
+                *inner.active_device_name.write() = name.clone();
+                *inner.output_format_label.write() = fmt_label;
                 *inner.stream.lock() = Some(stream);
-                tracing::info!(rate, channels, "audio output opened");
+                tracing::info!(rate, channels, device = %name, "audio output opened");
             }
             Err(e) => {
                 tracing::warn!(error = %e, "no audio output device; headless clock fallback");
-                inner.headless.store(true, Ordering::Relaxed);
-                let clock_inner = Arc::clone(&inner);
-                let _ = std::thread::Builder::new()
-                    .name("rytm-audio-clock".into())
-                    .spawn(move || headless_clock(clock_inner));
+                *inner.active_device_name.write() = "Headless Clock".to_string();
+                *inner.output_format_label.write() = "Headless PCM Clock".to_string();
+                ensure_headless_clock_running(&inner);
             }
         }
 
@@ -899,48 +1197,133 @@ impl AudioEngine {
         duration_hint_ms: u64,
         codec_info: String,
     ) -> Result<(), AudioError> {
-        // Cheap synchronous validation.
-        let valid = match &source {
-            AudioInput::File(path) => path.is_file(),
-            AudioInput::Url(url) => !url.trim().is_empty(),
-        };
-        if !valid {
-            return Err(match &source {
-                AudioInput::File(path) => AudioError::InvalidInput(format!(
-                    "file not found: {}",
-                    path.display()
-                )),
-                AudioInput::Url(url) => {
-                    AudioError::InvalidInput(format!("empty URL: {url:?}"))
-                }
-            });
-        }
+        source.validate()?;
 
         let generation_id = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.inner.ring.clear();
-        self.inner.adapter.lock().reset();
-        self.inner.eq_proc.lock().reset_state();
-        self.inner.analyzer.lock().reset();
-        self.inner.eof.store(false, Ordering::Release);
-        self.inner.decoded_duration_ms.store(0, Ordering::Relaxed);
-        self.inner.duration_hint_ms.store(duration_hint_ms, Ordering::Relaxed);
-        self.inner.seek_base_ms.store(0, Ordering::Relaxed);
-        *self.inner.codec_info.write() = if codec_info.trim().is_empty() {
+        let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
+        let output_rate = self.inner.output_rate.load(Ordering::Relaxed).max(1);
+        let ring_samples = (output_rate as usize * STEREO * RING_CAPACITY_MS / 1_000).max(4_096);
+        let label = if codec_info.trim().is_empty() {
             "Loading".to_string()
         } else {
             codec_info
         };
+        let media_id = self.inner.active_media_id.read().clone();
+        let lkfs = self.inner.telemetry.snapshot().track_lkfs;
+        let tap = SourceTap::new(
+            ring_samples,
+            duration_hint_ms,
+            label.clone(),
+            lkfs,
+            media_id,
+            generation_id,
+            true,
+        );
+
+        {
+            let mut pipe = self.inner.pipeline.lock();
+            pipe.adapter.reset();
+            pipe.gapless.cancel_next();
+            pipe.gapless.set_active(Some(Arc::clone(&tap)));
+        }
+        self.inner.eq_proc.lock().reset_state();
+        self.inner.telemetry.request_reset();
+        self.inner.viz_ring.clear();
+        self.inner.analyzer.lock().reset();
+        self.inner.decoded_duration_ms.store(0, Ordering::Relaxed);
+        self.inner
+            .duration_hint_ms
+            .store(duration_hint_ms, Ordering::Relaxed);
+        self.inner.seek_base_ms.store(0, Ordering::Relaxed);
+        self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
+        *self.inner.active_decoder_desc.write() = None;
+        *self.inner.codec_info.write() = label;
         *self.inner.error.lock() = None;
-        *self.inner.seek_req.lock() = None;
+        *self.inner.stream_error.lock() = None;
         self.inner.status.store(STATUS_LOADING, Ordering::Release);
-        self.inner.pump_cv.notify_all();
+        tap.notify_pump();
 
         let inner = Arc::clone(&self.inner);
         std::thread::Builder::new()
             .name("rytm-audio-decoder".into())
-            .spawn(move || decoder_thread(inner, generation_id, source))
+            .spawn(move || decoder_thread(inner, tap, generation_id, source))
             .map_err(|e| AudioError::Decode(format!("spawn decoder thread: {e}")))?;
         Ok(())
+    }
+
+    /// Pre-decode the next track into a bounded standby `SourceTap` (~613 KiB)
+    /// for 0-ms gapless splicing or equal-power crossfading.
+    pub fn prepare_next(
+        &self,
+        source: AudioInput,
+        duration_hint_ms: u64,
+        codec_info: String,
+        track_lkfs: Option<f32>,
+    ) -> Result<(), AudioError> {
+        self.prepare_next_with_id(source, duration_hint_ms, codec_info, track_lkfs, None)
+    }
+
+    /// Pre-decode the next track with an optional `media_id` tag for continuity.
+    pub fn prepare_next_with_id(
+        &self,
+        source: AudioInput,
+        duration_hint_ms: u64,
+        codec_info: String,
+        track_lkfs: Option<f32>,
+        media_id: Option<String>,
+    ) -> Result<(), AudioError> {
+        source.validate()?;
+        let sb_gen = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let output_rate = self.inner.output_rate.load(Ordering::Relaxed).max(1);
+        let label = if codec_info.trim().is_empty() {
+            "Preloading".to_string()
+        } else {
+            codec_info
+        };
+        let tap = SourceTap::new(
+            STANDBY_RING_SAMPLES,
+            duration_hint_ms,
+            label,
+            track_lkfs,
+            media_id,
+            sb_gen,
+            false,
+        );
+        self.inner.pipeline.lock().gapless.set_standby(Some(Arc::clone(&tap)));
+        spawn_standby_predecoder(
+            tap,
+            source.to_tap_spec(),
+            output_rate,
+            Arc::clone(&self.inner.standby_generation),
+        )
+    }
+
+    /// Cancel any standby pre-decoded track safely.
+    pub fn cancel_next(&self) {
+        let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.pipeline.lock().gapless.cancel_next();
+    }
+
+    /// Drain gapless track promotions recorded on the realtime audio thread and
+    /// synchronize engine metadata (`active_media_id`, `codec_info`, `decoder_desc`).
+    pub fn drain_promotions(&self) -> Vec<GaplessPromotion> {
+        let promotions = self.inner.pipeline.lock().gapless.drain_promotions();
+        if let Some(last) = promotions.last() {
+            if let Some(ref id) = last.media_id {
+                *self.inner.active_media_id.write() = Some(id.clone());
+            }
+            if last.duration_ms > 0 {
+                self.inner
+                    .decoded_duration_ms
+                    .store(last.duration_ms, Ordering::Relaxed);
+            }
+            *self.inner.codec_info.write() = last.codec_info.clone();
+            if let Some(ref desc) = last.decoder_desc {
+                *self.inner.active_decoder_desc.write() = Some(desc.clone());
+            }
+            self.inner.refresh_eq_stages_snapshot();
+        }
+        promotions
     }
 
     /// Pause playback (position freezes, output goes silent).
@@ -955,7 +1338,9 @@ impl AudioEngine {
                 break;
             }
         }
-        self.inner.pump_cv.notify_all();
+        if let Some(act) = self.inner.pipeline.lock().gapless.active() {
+            act.notify_pump();
+        }
     }
 
     /// Resume from a pause.
@@ -966,27 +1351,39 @@ impl AudioEngine {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        self.inner.pump_cv.notify_all();
+        if let Some(act) = self.inner.pipeline.lock().gapless.active() {
+            act.notify_pump();
+        }
     }
 
-    /// Stop playback entirely and drop the current source.
+    /// Stop playback entirely and drop active + standby sources.
     pub fn stop(&self) {
-        let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.inner.ring.clear();
-        self.inner.adapter.lock().reset();
+        let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel);
+        let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut pipe = self.inner.pipeline.lock();
+            pipe.adapter.reset();
+            pipe.gapless.cancel_next();
+            pipe.gapless.set_active(None);
+        }
         {
             let mut eq = self.inner.eq_proc.lock();
             eq.set_track_loudness_lkfs(None);
             eq.reset_state();
         }
+        self.inner.telemetry.set_track_lkfs(None);
+        self.inner.telemetry.request_reset();
+        self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
-        self.inner.eof.store(false, Ordering::Release);
         self.inner.decoded_duration_ms.store(0, Ordering::Relaxed);
         self.inner.duration_hint_ms.store(0, Ordering::Relaxed);
         self.inner.seek_base_ms.store(0, Ordering::Relaxed);
+        self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
+        *self.inner.active_media_id.write() = None;
+        *self.inner.active_decoder_desc.write() = None;
         *self.inner.codec_info.write() = "Idle".to_string();
         self.inner.status.store(STATUS_STOPPED, Ordering::Release);
-        self.inner.pump_cv.notify_all();
+        self.inner.refresh_eq_stages_snapshot();
     }
 
     /// Seek into the current source. While `Stopped` this is a no-op.
@@ -994,14 +1391,22 @@ impl AudioEngine {
         if self.inner.status.load(Ordering::Acquire) == STATUS_STOPPED {
             return;
         }
-        *self.inner.seek_req.lock() = Some(pos_ms);
-        self.inner.ring.clear();
-        self.inner.adapter.lock().reset();
+        let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut pipe = self.inner.pipeline.lock();
+            pipe.adapter.reset();
+            pipe.gapless.on_seek();
+            if let Some(act) = pipe.gapless.active() {
+                *act.seek_req.lock() = Some(pos_ms);
+                act.notify_pump();
+            }
+        }
         self.inner.eq_proc.lock().reset_state();
+        self.inner.telemetry.request_reset();
+        self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
-        self.inner.eof.store(false, Ordering::Release);
         self.inner.seek_base_ms.store(pos_ms, Ordering::Relaxed);
-        self.inner.pump_cv.notify_all();
+        self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Set output volume, clamped to `0.0..=1.0`.
@@ -1016,28 +1421,385 @@ impl AudioEngine {
         self.inner.muted.store(muted, Ordering::Relaxed);
     }
 
+    /// Set the Sleep Timer fade multiplier (`0.0..=1.0`), smoothly ramped per
+    /// sample on the realtime render thread to avoid zipper noise.
+    pub fn set_sleep_fade_gain(&self, gain: f32) {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.inner
+            .sleep_fade_target_bits
+            .store(f32_bits(clamped), Ordering::Relaxed);
+    }
+
+    /// Current target Sleep Timer fade multiplier (`0.0..=1.0`).
+    pub fn sleep_fade_gain(&self) -> f32 {
+        bits_f32(self.inner.sleep_fade_target_bits.load(Ordering::Relaxed))
+    }
+
     /// Set the playback rate (`0.25..=4.0`); affects both audio tempo and the
     /// reported position advance.
     pub fn set_playback_rate(&self, rate: f32) {
         self.inner
             .rate_bits
             .store(f32_bits(rate.clamp(0.25, 4.0)), Ordering::Relaxed);
-        self.inner.adapter.lock().set_rate(rate);
+        self.inner.pipeline.lock().adapter.set_rate(rate);
     }
 
-    /// Replace the EQ settings; applied on the next output buffer.
+    /// Replace the EQ settings; applied cleanly on the next output buffer.
     pub fn set_eq(&self, eq: EqSettings) {
         *self.inner.eq.write() = eq;
+        self.inner.eq_dirty.store(true, Ordering::Release);
+        self.inner.refresh_eq_stages_snapshot();
     }
 
     /// Supply static track loudness in LKFS for the current stream (or `None`).
     pub fn set_track_loudness_lkfs(&self, lkfs: Option<f32>) {
         self.inner.eq_proc.lock().set_track_loudness_lkfs(lkfs);
+        self.inner.telemetry.set_track_lkfs(lkfs);
+        self.inner.refresh_eq_stages_snapshot();
     }
 
     /// Current EQ settings.
     pub fn eq(&self) -> EqSettings {
         self.inner.eq.read().clone()
+    }
+
+    /// Set the active `media_id` carried by this engine (for zero-gap Music <-> Cinema continuity).
+    pub fn set_active_media_id(&self, media_id: Option<String>) {
+        let mut guard = self.inner.active_media_id.write();
+        if *guard != media_id {
+            *guard = media_id;
+            self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// True if the engine is currently carrying `media_id` in Loading/Playing/Paused state.
+    pub fn is_carrying(&self, media_id: &str) -> bool {
+        let status = self.inner.status.load(Ordering::Acquire);
+        if status == STATUS_STOPPED {
+            return false;
+        }
+        self.inner
+            .active_media_id
+            .read()
+            .as_deref()
+            .is_some_and(|id| id == media_id)
+    }
+
+    /// Current clock synchronization frame for Zero-Gap Synced Cinema.
+    pub fn sync_clock(&self) -> VideoSyncFrame {
+        let status = self.inner.status.load(Ordering::Acquire);
+        let media_id = self
+            .inner
+            .active_media_id
+            .read()
+            .clone()
+            .unwrap_or_default();
+        VideoSyncFrame {
+            media_id,
+            sync_epoch: self.inner.sync_epoch.load(Ordering::Acquire),
+            seq: self.inner.sync_seq.fetch_add(1, Ordering::AcqRel) + 1,
+            media_pts_ms: self.inner.current_position_ms(),
+            rate: bits_f32(self.inner.rate_bits.load(Ordering::Relaxed)),
+            running: status == STATUS_PLAYING,
+        }
+    }
+
+    /// Lock-free post-DSP / pre-volume BS.1770-4 loudness & True-Peak snapshot.
+    pub fn loudness(&self) -> LoudnessMeterSnapshot {
+        self.inner.telemetry.snapshot()
+    }
+
+    /// Explicit tap point label for the loudness meter.
+    pub fn loudness_tap_label(&self) -> &'static str {
+        METER_TAP_LABEL
+    }
+
+    /// Full audiophile signal path telemetry for the inspector HUD.
+    pub fn signal_path(&self) -> SignalPath {
+        let output_rate = self.inner.output_rate.load(Ordering::Relaxed);
+        let dev_name = self.inner.active_device_name.read().clone();
+        let fmt_label = self.inner.output_format_label.read().clone();
+        let exclusive = self.inner.wasapi_exclusive_active.load(Ordering::Relaxed);
+        let headless = self.inner.headless.load(Ordering::Relaxed);
+        let desc_opt = self.inner.active_decoder_desc.read().clone();
+        let dsp_stages = self.inner.eq_stages.read().clone();
+
+        let mut stages = Vec::new();
+        let (source_summary, is_lossless_src, is_1to1) = if let Some(desc) = desc_opt {
+            let src_sum = format!(
+                "{} {:.1} kHz · {}ch ({})",
+                desc.codec,
+                f64::from(desc.source_rate) / 1000.0,
+                desc.source_channels,
+                desc.bit_note
+            );
+            let lossless_src = desc.bit_note.contains("Lossless") || desc.bit_note.contains("PCM");
+            stages.push(SignalStage {
+                name: format!("Source ({})", desc.codec),
+                detail: src_sum.clone(),
+                quality_tier: if lossless_src {
+                    "lossless".into()
+                } else {
+                    "source".into()
+                },
+            });
+            let passthrough = desc.resampler_mode == ResamplerKind::PassThrough1To1;
+            stages.push(SignalStage {
+                name: if passthrough {
+                    "Sample Rate (1:1)".into()
+                } else {
+                    "Rubato FFT64 Resampler".into()
+                },
+                detail: if passthrough {
+                    format!("{output_rate} Hz bit-exact pass-through")
+                } else {
+                    format!("{} Hz -> {output_rate} Hz (64-bit FFT)", desc.source_rate)
+                },
+                quality_tier: if passthrough {
+                    "lossless".into()
+                } else {
+                    "enhanced".into()
+                },
+            });
+            (src_sum, lossless_src, passthrough)
+        } else {
+            let codec = self.inner.codec_info.read().clone();
+            stages.push(SignalStage {
+                name: "Source".into(),
+                detail: codec.clone(),
+                quality_tier: "source".into(),
+            });
+            (codec, false, true)
+        };
+
+        let is_pure_direct = dsp_stages
+            .first()
+            .is_some_and(|s| s.name == "Pure Direct Bypass");
+        stages.extend(dsp_stages);
+
+        let output_stage_name = if headless {
+            "Headless Clock".to_string()
+        } else if exclusive {
+            "WASAPI Exclusive".to_string()
+        } else {
+            "WASAPI Shared".to_string()
+        };
+        let output_summary = format!(
+            "{output_stage_name} · {dev_name} · {:.1} kHz · {fmt_label}",
+            f64::from(output_rate) / 1000.0
+        );
+        stages.push(SignalStage {
+            name: output_stage_name,
+            detail: output_summary.clone(),
+            quality_tier: if exclusive {
+                "lossless".into()
+            } else {
+                "high".into()
+            },
+        });
+
+        let overall_tier = if is_lossless_src && is_1to1 && is_pure_direct && exclusive {
+            "lossless"
+        } else if !is_pure_direct {
+            "enhanced"
+        } else if exclusive || is_1to1 {
+            "high"
+        } else {
+            "source"
+        };
+
+        SignalPath {
+            overall_tier: overall_tier.to_string(),
+            source_summary,
+            output_summary,
+            stages,
+        }
+    }
+
+    /// Enumerate available output audio devices (using `cpal 0.18` `description()?.name()`
+    /// and `id()`, plus Windows WASAPI Exclusive probing).
+    pub fn list_output_devices(&self) -> Vec<AudioDeviceInfo> {
+        let host = cpal::default_host();
+        let default_id = host
+            .default_output_device()
+            .and_then(|d| d.id().ok())
+            .map(|id| id.to_string());
+
+        let mut out = Vec::new();
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                let id = dev
+                    .id()
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                let name = dev
+                    .description()
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_else(|_| id.clone());
+                let is_default = default_id.as_deref() == Some(id.as_str());
+
+                let mut rates = Vec::new();
+                if let Ok(cfgs) = dev.supported_output_configs() {
+                    for cfg in cfgs {
+                        for cand in [44_100_u32, 48_000, 88_200, 96_000, 192_000] {
+                            if cand >= cfg.min_sample_rate()
+                                && cand <= cfg.max_sample_rate()
+                                && !rates.contains(&cand)
+                            {
+                                rates.push(cand);
+                            }
+                        }
+                    }
+                }
+                if rates.is_empty() {
+                    if let Ok(def_cfg) = dev.default_output_config() {
+                        rates.push(def_cfg.sample_rate());
+                    }
+                }
+
+                let (supports_exclusive, excl_rates) =
+                    wasapi_excl::probe_exclusive_support(Some(&id));
+                for r in excl_rates {
+                    if !rates.contains(&r) {
+                        rates.push(r);
+                    }
+                }
+                rates.sort_unstable();
+
+                out.push(AudioDeviceInfo {
+                    id,
+                    name,
+                    is_default,
+                    supported_rates: rates,
+                    supports_exclusive,
+                });
+            }
+        }
+        out
+    }
+
+    /// Active output endpoint `(device_id, device_name, wasapi_exclusive_active)`.
+    pub fn active_output_info(&self) -> (Option<String>, String, bool) {
+        (
+            self.inner.active_device_id.read().clone(),
+            self.inner.active_device_name.read().clone(),
+            self.inner.wasapi_exclusive_active.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Switch the active output device and WASAPI Exclusive mode live without
+    /// crashing. Falls back safely to WASAPI Shared Mode (or default device /
+    /// headless clock) if exclusive mode is busy, unsupported, or unplugged.
+    pub fn set_output_device(
+        &self,
+        device_id: Option<String>,
+        exclusive: bool,
+    ) -> Result<(String, bool), AudioError> {
+        let pos_before = self.inner.current_position_ms();
+        let old_rate = self.inner.output_rate.load(Ordering::Relaxed);
+        let was_playing_or_paused = self.inner.status.load(Ordering::Acquire) != STATUS_STOPPED;
+
+        // Tear down active output before opening the new endpoint so exclusive
+        // mode never races with an open shared client on the same device.
+        self.inner.clock_enabled.store(false, Ordering::Release);
+        *self.inner.stream.lock() = None;
+        *self.inner.exclusive_stream.lock() = None;
+
+        let target_id = device_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        if exclusive {
+            let cb_inner = Arc::clone(&self.inner);
+            let err_inner = Arc::clone(&self.inner);
+            let render_cb: wasapi_excl::ExclusiveRenderCallback = Box::new(move |stereo| {
+                let played = render_stereo(&cb_inner, stereo);
+                if !apply_output_gain_and_sleep_fade(&cb_inner, stereo, played) {
+                    stereo.fill(0.0);
+                }
+            });
+            let error_cb: wasapi_excl::ExclusiveErrorCallback = Box::new(move |msg| {
+                tracing::warn!(error = %msg, "WASAPI Exclusive stream error");
+                *err_inner.stream_error.lock() = Some(msg);
+            });
+
+            match wasapi_excl::open_exclusive_stream(target_id, old_rate, render_cb, error_cb) {
+                Ok((new_rate, channels, fmt, handle)) => {
+                    self.inner
+                        .device_channels
+                        .store(channels as u32, Ordering::Relaxed);
+                    commit_output_rate_change(&self.inner, new_rate);
+
+                    let resolved_name = find_cpal_output_device(&cpal::default_host(), target_id)
+                        .map(|(_, _, n)| n)
+                        .unwrap_or_else(|_| {
+                            target_id.unwrap_or("Default Output").to_string()
+                        });
+                    let resolved_id = find_cpal_output_device(&cpal::default_host(), target_id)
+                        .map(|(_, id, _)| Some(id))
+                        .unwrap_or_else(|_| target_id.map(str::to_owned));
+
+                    *self.inner.active_device_id.write() = resolved_id;
+                    *self.inner.active_device_name.write() = resolved_name.clone();
+                    *self.inner.output_format_label.write() = fmt.label().to_string();
+                    self.inner
+                        .wasapi_exclusive_active
+                        .store(true, Ordering::Release);
+                    self.inner.headless.store(false, Ordering::Release);
+                    *self.inner.exclusive_stream.lock() = Some(handle);
+
+                    if was_playing_or_paused && new_rate != old_rate {
+                        self.seek_ms(pos_before);
+                    }
+                    return Ok((resolved_name, true));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        device = ?target_id,
+                        "WASAPI Exclusive failed; falling back automatically to Shared Mode"
+                    );
+                }
+            }
+        }
+
+        // Shared Mode (cpal) on requested device, falling back to default device -> headless.
+        self.inner
+            .wasapi_exclusive_active
+            .store(false, Ordering::Release);
+
+        let shared_res = open_cpal_output_stream(target_id, Arc::clone(&self.inner)).or_else(|e| {
+            if target_id.is_some() {
+                tracing::warn!(error = %e, "requested output device unavailable; falling back to default device");
+                open_cpal_output_stream(None, Arc::clone(&self.inner))
+            } else {
+                Err(e)
+            }
+        });
+
+        match shared_res {
+            Ok((new_rate, _ch, id, name, fmt_label, stream)) => {
+                *self.inner.active_device_id.write() = Some(id);
+                *self.inner.active_device_name.write() = name.clone();
+                *self.inner.output_format_label.write() = fmt_label;
+                self.inner.headless.store(false, Ordering::Release);
+                *self.inner.stream.lock() = Some(stream);
+                if was_playing_or_paused && new_rate != old_rate {
+                    self.seek_ms(pos_before);
+                }
+                Ok((name, false))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no live audio device available; engaging headless clock");
+                *self.inner.active_device_id.write() = None;
+                *self.inner.active_device_name.write() = "Headless Clock".to_string();
+                *self.inner.output_format_label.write() = "Headless PCM Clock".to_string();
+                ensure_headless_clock_running(&self.inner);
+                Ok(("Headless Clock".to_string(), false))
+            }
+        }
     }
 
     /// Consistent snapshot of playback state.
@@ -1056,7 +1818,11 @@ impl AudioEngine {
         AudioMetrics {
             status,
             position_ms: inner.current_position_ms(),
-            duration_ms: if decoded > 0 { decoded } else { inner.duration_hint_ms.load(Ordering::Relaxed) },
+            duration_ms: if decoded > 0 {
+                decoded
+            } else {
+                inner.duration_hint_ms.load(Ordering::Relaxed)
+            },
             codec_info: inner.codec_info.read().clone(),
             volume: bits_f32(inner.volume_bits.load(Ordering::Relaxed)),
             muted: inner.muted.load(Ordering::Relaxed),
@@ -1065,8 +1831,23 @@ impl AudioEngine {
     }
 
     /// Current spectrum bands and peak, both `0.0..=1.0`.
+    /// Drains the non-blocking audio tap and runs the FFT on the caller's thread,
+    /// keeping the realtime audio callback completely FFT-free.
     pub fn spectrum(&self) -> (Vec<f32>, f32) {
-        self.inner.analyzer.lock().spectrum()
+        let mut scratch = self.inner.viz_scratch.lock();
+        let cap = scratch.len().max(4_096);
+        if scratch.len() != cap {
+            scratch.resize(cap, 0.0);
+        }
+        let mut analyzer = self.inner.analyzer.lock();
+        loop {
+            let n = self.inner.viz_ring.pop(&mut scratch);
+            if n == 0 {
+                break;
+            }
+            analyzer.analyze(&scratch[..n]);
+        }
+        analyzer.spectrum()
     }
 
     /// The output sample rate the engine decodes for.
@@ -1082,12 +1863,18 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        // Invalidate decoder threads and close the ring so they exit promptly.
-        let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel);
-        self.inner.ring.close();
-        self.inner.pump_cv.notify_all();
-        // Dropping the stream stops the cpal callback.
-        *self.inner.stream.lock() = None;
+        if Arc::strong_count(&self.inner) <= 1 {
+            let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel);
+            let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
+            self.inner.clock_enabled.store(false, Ordering::Release);
+            {
+                let mut pipe = self.inner.pipeline.lock();
+                pipe.gapless.cancel_next();
+                pipe.gapless.set_active(None);
+            }
+            *self.inner.stream.lock() = None;
+            *self.inner.exclusive_stream.lock() = None;
+        }
     }
 }
 
@@ -1152,6 +1939,23 @@ mod tests {
     }
 
     #[test]
+    fn rate_adapter_at_1_0_does_not_duplicate_frame_zero() {
+        let mut gapless = GaplessController::new();
+        let tap = SourceTap::new(1_024, 100, "pcm".into(), None, None, 1, true);
+        let input: Vec<f32> = (0..16).flat_map(|i| [i as f32, -(i as f32)]).collect();
+        tap.ring.push(&input);
+        tap.eof.store(true, Ordering::Release);
+        gapless.set_active(Some(tap));
+
+        let mut adapter = RateAdapter::new();
+        adapter.set_rate(1.0);
+        let mut out = vec![0.0_f32; 32];
+        let res = adapter.pull_from_gapless(&mut gapless, &mut out, SR, 0.0);
+        assert_eq!(res.frames_written, 16);
+        assert_eq!(out, input, "frame 0 duplicated or altered at rate == 1.0");
+    }
+
+    #[test]
     fn engine_starts_cleanly() {
         let engine = AudioEngine::new();
         let m = engine.snapshot_metrics();
@@ -1161,6 +1965,7 @@ mod tests {
         assert!((0.0..=1.0).contains(&m.volume));
         assert!(!m.muted);
         assert!(engine.spectrum().0.len() == crate::fft::NUM_BANDS);
+        assert_eq!(engine.loudness_tap_label(), "post-DSP / pre-volume");
     }
 
     #[test]
@@ -1214,14 +2019,18 @@ mod tests {
     }
 
     #[test]
-    fn play_pause_resume_stop_transitions() {
+    fn play_pause_resume_stop_transitions_and_continuity_helpers() {
         let engine = AudioEngine::new();
         let path = temp_wav("engine_440_2s.wav");
         write_sine_wav(&path, 440.0, SR, 2.0).expect("write wav");
 
+        engine.set_active_media_id(Some("track-440".into()));
         engine
             .play_source(AudioInput::File(path.clone()), 2_000, "test-wav".into())
             .expect("play_source");
+        assert!(engine.is_carrying("track-440"));
+        assert!(!engine.is_carrying("other-track"));
+
         assert!(
             wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)),
             "engine never reached Playing; metrics={:?}",
@@ -1230,12 +2039,25 @@ mod tests {
 
         let metrics = engine.snapshot_metrics();
         assert_eq!(metrics.duration_ms, 2_000, "duration hint should surface");
-        assert!(metrics.codec_info.contains("pcm"), "codec info: {}", metrics.codec_info);
+        assert!(
+            metrics.codec_info.contains("pcm"),
+            "codec info: {}",
+            metrics.codec_info
+        );
+
+        let sp = engine.signal_path();
+        assert!(!sp.stages.is_empty());
+        assert!(sp.source_summary.contains("pcm"));
 
         // Position advances while playing.
         std::thread::sleep(Duration::from_millis(150));
         let p1 = position_of(&engine);
         assert!(p1 > 0, "position did not advance (headless={})", engine.is_headless());
+
+        let clock = engine.sync_clock();
+        assert_eq!(clock.media_id, "track-440");
+        assert!(clock.running);
+        assert!(clock.seq >= 1);
 
         // Pause freezes the position.
         engine.pause();
@@ -1258,7 +2080,10 @@ mod tests {
             "never resumed"
         );
         std::thread::sleep(Duration::from_millis(150));
-        assert!(position_of(&engine) > p3, "position did not advance after resume");
+        assert!(
+            position_of(&engine) > p3,
+            "position did not advance after resume"
+        );
 
         // Stop resets everything.
         engine.stop();
@@ -1266,6 +2091,7 @@ mod tests {
             wait_for_status(&engine, PlaybackStatus::Stopped, Duration::from_secs(1)),
             "never Stopped"
         );
+        assert!(!engine.is_carrying("track-440"));
         let m = engine.snapshot_metrics();
         assert_eq!(m.position_ms, 0);
         assert_eq!(m.duration_ms, 0);
@@ -1286,7 +2112,6 @@ mod tests {
             "never reached Playing"
         );
         engine.seek_ms(1_500);
-        // Allow a buffer or two of the new position to flow.
         std::thread::sleep(Duration::from_millis(120));
         let pos = position_of(&engine);
         assert!(
@@ -1340,12 +2165,11 @@ mod tests {
         let engine = AudioEngine::new();
         let clone = engine.clone();
         clone.set_volume(0.11);
-        // Clones share state.
         assert_eq!(engine.snapshot_metrics().volume, 0.11);
     }
 
     #[test]
-    fn spectrum_tap_produces_bands() {
+    fn spectrum_and_loudness_tap_produce_readings() {
         let engine = AudioEngine::new();
         let path = temp_wav("engine_spectrum_1s.wav");
         write_sine_wav(&path, 4_000.0, SR, 1.0).expect("write wav");
@@ -1358,7 +2182,6 @@ mod tests {
             let (bands, p) = engine.spectrum();
             peak = peak.max(p);
             if p > 0.2 {
-                // A 4 kHz tone should light up the upper-middle region.
                 let argmax = bands
                     .iter()
                     .enumerate()
@@ -1370,12 +2193,118 @@ mod tests {
                     argmax.abs_diff(expected) <= 2,
                     "spectrum peak at band {argmax}, expected ~{expected}"
                 );
+                let lufs = engine.loudness();
+                assert!(lufs.momentary_lufs > -40.0, "loudness meter silent: {lufs:?}");
                 engine.stop();
                 let _ = std::fs::remove_file(&path);
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("spectrum never lit up (peak {peak}, headless={})", engine.is_headless());
+        panic!(
+            "spectrum never lit up (peak {peak}, headless={})",
+            engine.is_headless()
+        );
+    }
+
+    #[test]
+    fn device_enumeration_and_safe_output_fallback_never_crash() {
+        let engine = AudioEngine::new();
+        let devices = engine.list_output_devices();
+        let (_id, name, excl) = engine.active_output_info();
+        assert!(!name.is_empty());
+        assert!(!excl);
+
+        // Unknown device ID + exclusive=true must safely fall back without panicking.
+        let res = engine
+            .set_output_device(Some("nonexistent-device-id-xyz".into()), true)
+            .expect("fallback must succeed safely");
+        assert!(!res.0.is_empty());
+        assert!(!res.1, "exclusive cannot be active for nonexistent device");
+        let _ = devices;
+    }
+
+    #[test]
+    fn engine_gapless_prepare_next_and_drain_promotions_seamlessly() {
+        let engine = AudioEngine::new();
+        let path_a = temp_wav("engine_gapless_a.wav");
+        let path_b = temp_wav("engine_gapless_b.wav");
+        write_sine_wav(&path_a, 440.0, SR, 0.35).expect("write wav a");
+        write_sine_wav(&path_b, 880.0, SR, 0.50).expect("write wav b");
+
+        engine.set_active_media_id(Some("media-a".into()));
+        engine
+            .play_source(AudioInput::File(path_a.clone()), 350, "wav-a".into())
+            .expect("play a");
+        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(2)));
+
+        engine
+            .prepare_next_with_id(
+                AudioInput::File(path_b.clone()),
+                500,
+                "wav-b".into(),
+                Some(-16.0),
+                Some("media-b".into()),
+            )
+            .expect("prepare_next");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut promoted = Vec::new();
+        while Instant::now() < deadline {
+            promoted.extend(engine.drain_promotions());
+            if !promoted.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(promoted.len(), 1, "expected gapless promotion to fire");
+        assert_eq!(promoted[0].media_id.as_deref(), Some("media-b"));
+        assert_eq!(promoted[0].track_lkfs, Some(-16.0));
+        assert!(engine.is_carrying("media-b"));
+
+        engine.stop();
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn logarithmic_volume_curve_and_sleep_fade_ramp_per_sample() {
+        assert_eq!(volume_to_linear_gain(0.0), 0.0);
+        assert_eq!(volume_to_linear_gain(-0.5), 0.0);
+        assert_eq!(volume_to_linear_gain(1.0), 1.0);
+        assert_eq!(volume_to_linear_gain(2.0), 1.0);
+        // Midpoint 0.5 -> ~ -30 dB (~0.03065), strictly less than linear 0.5.
+        let mid = volume_to_linear_gain(0.5);
+        assert!(
+            (mid - 0.030_65).abs() < 1e-3,
+            "unexpected midpoint taper: {mid}"
+        );
+
+        let engine = AudioEngine::new();
+        engine.set_volume(1.0);
+        engine.set_muted(false);
+        engine.set_sleep_fade_gain(1.0);
+        assert_eq!(engine.sleep_fade_gain(), 1.0);
+
+        // Ramp sleep fade from 1.0 -> 0.5 across a 100-frame callback buffer.
+        engine.set_sleep_fade_gain(0.5);
+        assert_eq!(engine.sleep_fade_gain(), 0.5);
+
+        let mut stereo = vec![1.0_f32; 100 * 2];
+        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut stereo, 100));
+        // Frame 0 starts near 1.0 (not abruptly 0.5), frame 99 reaches 0.5 monotonically.
+        assert!(stereo[0] > 0.99 && stereo[0] <= 1.0, "first frame {}", stereo[0]);
+        assert!((stereo[198] - 0.5).abs() < 1e-5, "last frame {}", stereo[198]);
+        for f in 1..100 {
+            assert!(
+                stereo[f * 2] <= stereo[(f - 1) * 2] + 1e-6,
+                "ramp not monotonic at frame {f}"
+            );
+        }
+
+        engine.set_sleep_fade_gain(2.0);
+        assert_eq!(engine.sleep_fade_gain(), 1.0);
+        engine.set_sleep_fade_gain(-1.0);
+        assert_eq!(engine.sleep_fade_gain(), 0.0);
     }
 }

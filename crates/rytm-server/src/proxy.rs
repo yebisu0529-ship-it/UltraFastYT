@@ -16,20 +16,80 @@ use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
 
-use crate::backend::{BackendError, RytmBackend};
+use crate::backend::{BackendError, RytmBackend, StreamResolution};
 use crate::ServerState;
 
 /// Audio streams up to this size are written through to the local cache.
 pub const MAX_CACHED_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Chunk size used when streaming local files.
-const READ_CHUNK: u64 = 64 * 1024;
+const READ_CHUNK: u64 = 256 * 1024;
+
+/// Optional query parameters for `/api/stream/video/:id`.
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamQuery {
+    pub itag: Option<u32>,
+    pub quality: Option<String>,
+}
+
+/// Parse quality tags such as `"1080p"`, `"720"`, or `"4k"` into a maximum vertical resolution.
+pub(crate) fn parse_quality_height(quality: Option<&str>) -> Option<u32> {
+    let raw = quality?.trim().to_ascii_lowercase();
+    if raw.is_empty() || raw == "auto" {
+        return None;
+    }
+    if raw == "4k" || raw == "uhd" {
+        return Some(2160);
+    }
+    let digits = raw.strip_suffix('p').unwrap_or(&raw);
+    digits.parse::<u32>().ok().filter(|&h| h > 0)
+}
+
+/// Format a `Content-Type` header including `codecs="..."` when `codec` is non-empty.
+fn format_content_type(mime_type: &str, codec: &str) -> String {
+    let base = if mime_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        mime_type.trim()
+    };
+    let codec = codec.trim();
+    if codec.is_empty() || base.to_ascii_lowercase().contains("codecs=") {
+        base.to_string()
+    } else {
+        format!("{base}; codecs=\"{codec}\"")
+    }
+}
+
+fn hls_not_implemented_response() -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        axum::Json(serde_json::json!({ "error": "hls_manifest_not_direct" })),
+    )
+        .into_response()
+}
+
+async fn send_upstream_request(
+    http: &reqwest::Client,
+    url: &str,
+    id: &str,
+    range_header: Option<&str>,
+) -> Result<reqwest::Response, BackendError> {
+    let mut request = http.get(url).header(header::ACCEPT_ENCODING, "identity");
+    if let Some(range) = range_header {
+        request = request.header(header::RANGE, range);
+    }
+    request
+        .send()
+        .await
+        .map_err(|e| BackendError::Upstream(format!("upstream fetch for `{id}` failed: {e}")))
+}
 
 /// `GET /api/stream/audio/:id`.
 pub async fn stream_audio(
@@ -37,7 +97,7 @@ pub async fn stream_audio(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    stream_media(&state, &id, &headers, false)
+    stream_media(&state, &id, &headers, false, None, None)
         .await
         .unwrap_or_else(axum::response::IntoResponse::into_response)
 }
@@ -46,9 +106,11 @@ pub async fn stream_audio(
 pub async fn stream_video(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
+    Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response {
-    stream_media(&state, &id, &headers, true)
+    let max_height = parse_quality_height(query.quality.as_deref());
+    stream_media(&state, &id, &headers, true, query.itag, max_height)
         .await
         .unwrap_or_else(axum::response::IntoResponse::into_response)
 }
@@ -58,6 +120,8 @@ async fn stream_media(
     id: &str,
     headers: &HeaderMap,
     is_video: bool,
+    itag: Option<u32>,
+    max_height: Option<u32>,
 ) -> Result<Response, BackendError> {
     let range_header = headers
         .get(header::RANGE)
@@ -74,33 +138,65 @@ async fn stream_media(
         }
     }
 
-    // 2. Resolve and proxy upstream.
-    let resolution = state
+    // 2. Resolve and proxy upstream (with one-shot 403/410 self-healing).
+    let mut resolution: StreamResolution = state
         .backend
-        .resolve_stream(id.to_string(), is_video)
+        .resolve_stream_ex(id.to_string(), is_video, itag, max_height)
         .await?;
-    let mime = if resolution.mime_type.is_empty() {
-        "application/octet-stream".to_string()
-    } else {
-        resolution.mime_type.clone()
-    };
-
-    let mut request = state.http.get(&resolution.url);
-    if let Some(range) = range_header.as_deref() {
-        request = request.header(header::RANGE, range);
+    if resolution.is_hls {
+        return Ok(hls_not_implemented_response());
     }
-    let upstream = request
-        .send()
-        .await
-        .map_err(|e| BackendError::Upstream(format!("upstream fetch for `{id}` failed: {e}")))?;
 
+    let mut upstream = send_upstream_request(
+        &state.http,
+        &resolution.url,
+        id,
+        range_header.as_deref(),
+    )
+    .await?;
+
+    if matches!(
+        upstream.status(),
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::GONE
+    ) {
+        tracing::warn!(
+            %id,
+            status = %upstream.status(),
+            "upstream rejected media stream; invalidating and re-resolving once"
+        );
+        state
+            .backend
+            .invalidate_stream(id.to_string(), is_video)
+            .await?;
+        resolution = state
+            .backend
+            .resolve_stream_ex(id.to_string(), is_video, itag, max_height)
+            .await?;
+        if resolution.is_hls {
+            return Ok(hls_not_implemented_response());
+        }
+        upstream = send_upstream_request(
+            &state.http,
+            &resolution.url,
+            id,
+            range_header.as_deref(),
+        )
+        .await?;
+    }
+
+    let mime = format_content_type(&resolution.mime_type, &resolution.codec);
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
-    let content_length = upstream
+    let upstream_content_length = upstream
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .or(resolution.content_length);
+        .and_then(|value| value.parse::<u64>().ok());
+    // Never fall back to whole-file `resolution.content_length` on partial responses.
+    let content_length = if status == StatusCode::PARTIAL_CONTENT {
+        upstream_content_length
+    } else {
+        upstream_content_length.or(resolution.content_length)
+    };
     let content_range = upstream
         .headers()
         .get(header::CONTENT_RANGE)
@@ -132,6 +228,10 @@ async fn stream_media(
     let mut response = (status, body).into_response();
     let response_headers = response.headers_mut();
     response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
     response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime)
@@ -175,6 +275,10 @@ async fn serve_file_range(
                 response
                     .headers_mut()
                     .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=3600"),
+                );
                 return Ok(response);
             }
             (StatusCode::OK, 0, len - 1)
@@ -193,6 +297,10 @@ async fn serve_file_range(
     let mut response = (status, Body::from_stream(file_stream(file, take))).into_response();
     let response_headers = response.headers_mut();
     response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
     response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(mime)

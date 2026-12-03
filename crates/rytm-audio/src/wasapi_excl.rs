@@ -1,0 +1,667 @@
+//! Opt-in Windows WASAPI Exclusive Mode output driver (`AUDCLNT_SHAREMODE_EXCLUSIVE`).
+//!
+//! Uses event-driven rendering (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) on a
+//! dedicated Pro Audio thread with `WAVEFORMATEXTENSIBLE` negotiation in order:
+//! `F32` (32-bit float) -> `I24` (24-bit left-justified in `i32`) -> `I16` (16-bit TPDF dither).
+//! Any busy/unsupported/unplugged error returns `Err` cleanly so [`crate::engine::AudioEngine`]
+//! falls back to WASAPI Shared Mode without interruption.
+
+/// Negotiated exclusive sample format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusiveFormat {
+    F32,
+    I24InI32,
+    I16,
+}
+
+impl ExclusiveFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::F32 => "32-bit Float (WASAPI Exclusive)",
+            Self::I24InI32 => "24-bit PCM (WASAPI Exclusive)",
+            Self::I16 => "16-bit PCM (WASAPI Exclusive)",
+        }
+    }
+}
+
+/// Active WASAPI Exclusive stream handle; dropping stops and joins the render thread cleanly.
+pub struct ExclusiveStreamHandle {
+    #[cfg(windows)]
+    inner: Option<win_impl::ExclusiveHandleInner>,
+}
+
+impl ExclusiveStreamHandle {
+    #[cfg(not(windows))]
+    pub fn stop(&mut self) {}
+}
+
+impl Drop for ExclusiveStreamHandle {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(mut h) = self.inner.take() {
+            h.stop();
+        }
+    }
+}
+
+/// Callback producing interleaved stereo `f32` frames into a pre-allocated buffer.
+pub type ExclusiveRenderCallback = Box<dyn FnMut(&mut [f32]) + Send>;
+/// Callback invoked if the exclusive stream invalidates (e.g. device unplugged).
+pub type ExclusiveErrorCallback = Box<dyn Fn(String) + Send>;
+
+#[cfg(windows)]
+pub fn probe_exclusive_support(device_id: Option<&str>) -> (bool, Vec<u32>) {
+    win_impl::probe_exclusive_support(device_id)
+}
+
+#[cfg(not(windows))]
+pub fn probe_exclusive_support(_device_id: Option<&str>) -> (bool, Vec<u32>) {
+    (false, Vec::new())
+}
+
+#[cfg(windows)]
+pub fn open_exclusive_stream(
+    device_id: Option<&str>,
+    preferred_rate: u32,
+    render_cb: ExclusiveRenderCallback,
+    error_cb: ExclusiveErrorCallback,
+) -> Result<(u32, u16, ExclusiveFormat, ExclusiveStreamHandle), crate::AudioError> {
+    win_impl::open_exclusive_stream(device_id, preferred_rate, render_cb, error_cb)
+}
+
+#[cfg(not(windows))]
+pub fn open_exclusive_stream(
+    _device_id: Option<&str>,
+    _preferred_rate: u32,
+    _render_cb: ExclusiveRenderCallback,
+    _error_cb: ExclusiveErrorCallback,
+) -> Result<(u32, u16, ExclusiveFormat, ExclusiveStreamHandle), crate::AudioError> {
+    Err(crate::AudioError::Unsupported(
+        "WASAPI Exclusive Mode is only supported on Windows".into(),
+    ))
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread::JoinHandle;
+
+    use windows::core::{w, HSTRING, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_OK, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
+        AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+    };
+    use windows::Win32::Media::KernelStreaming::{
+        KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
+    };
+    use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Threading::{
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
+        WaitForSingleObject,
+    };
+
+    use super::{ExclusiveErrorCallback, ExclusiveFormat, ExclusiveRenderCallback, ExclusiveStreamHandle};
+    use crate::AudioError;
+
+    const SPEAKER_FRONT_LEFT_RIGHT: u32 = 0x3;
+    const CANDIDATE_RATES: [u32; 5] = [48_000, 44_100, 96_000, 192_000, 88_200];
+
+    pub(super) struct ExclusiveHandleInner {
+        stop: Arc<AtomicBool>,
+        wake_event_raw: usize,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl ExclusiveHandleInner {
+        pub(super) fn stop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if self.wake_event_raw != 0 {
+                unsafe {
+                    let _ = SetEvent(HANDLE(self.wake_event_raw as *mut _));
+                }
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+            self.wake_event_raw = 0;
+        }
+    }
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init_mta() -> Result<Self, AudioError> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else if hr.is_ok() {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else {
+                Err(AudioError::OutputStream(format!(
+                    "COM init failed: 0x{:08X}",
+                    hr.0 as u32
+                )))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// Strip optional `"wasapi:"` host prefix emitted by `cpal::DeviceId::to_string()`.
+    fn normalize_wasapi_id(raw: &str) -> &str {
+        raw.strip_prefix("wasapi:").unwrap_or(raw).trim()
+    }
+
+    fn build_wfx_stereo(rate: u32, fmt: ExclusiveFormat) -> WAVEFORMATEXTENSIBLE {
+        let (bits_container, valid_bits, subformat) = match fmt {
+            ExclusiveFormat::F32 => (32_u16, 32_u16, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
+            ExclusiveFormat::I24InI32 => (32_u16, 24_u16, KSDATAFORMAT_SUBTYPE_PCM),
+            ExclusiveFormat::I16 => (16_u16, 16_u16, KSDATAFORMAT_SUBTYPE_PCM),
+        };
+        let channels = 2_u16;
+        let block_align = channels * (bits_container / 8);
+        let avg_bytes = rate * u32::from(block_align);
+        WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
+                nChannels: channels,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: avg_bytes,
+                nBlockAlign: block_align,
+                wBitsPerSample: bits_container,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: valid_bits,
+            },
+            dwChannelMask: SPEAKER_FRONT_LEFT_RIGHT,
+            SubFormat: subformat,
+        }
+    }
+
+    fn get_immdevice(device_id: Option<&str>) -> Result<IMMDevice, AudioError> {
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .map_err(|e| AudioError::NoOutputDevice(format!("MMDeviceEnumerator: {e}")))?;
+
+        if let Some(raw_id) = device_id.map(normalize_wasapi_id).filter(|s| !s.is_empty()) {
+            let wide = HSTRING::from(raw_id);
+            if let Ok(dev) = unsafe { enumerator.GetDevice(&wide) } {
+                return Ok(dev);
+            }
+            // Also check active endpoints if caller passed a friendly name or slightly different casing.
+            if let Ok(coll) = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+            {
+                let count = unsafe { coll.GetCount().unwrap_or(0) };
+                for idx in 0..count {
+                    if let Ok(dev) = unsafe { coll.Item(idx) } {
+                        if let Ok(pwstr) = unsafe { dev.GetId() } {
+                            let id_str = pwstr_to_string_and_free(pwstr);
+                            if id_str.eq_ignore_ascii_case(raw_id) {
+                                return Ok(dev);
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(AudioError::NoOutputDevice(format!(
+                "WASAPI output device not found: {raw_id}"
+            )));
+        }
+
+        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+            .map_err(|e| AudioError::NoOutputDevice(format!("default audio endpoint: {e}")))
+    }
+
+    fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
+        let s = unsafe { pwstr.to_string().unwrap_or_default() };
+        unsafe {
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+        }
+        s
+    }
+
+    fn negotiate_exclusive_format(
+        client: &IAudioClient,
+        preferred_rate: u32,
+    ) -> Option<(u32, ExclusiveFormat, WAVEFORMATEXTENSIBLE)> {
+        let mut rates = Vec::with_capacity(6);
+        if preferred_rate > 0 {
+            rates.push(preferred_rate);
+        }
+        for r in CANDIDATE_RATES {
+            if !rates.contains(&r) {
+                rates.push(r);
+            }
+        }
+        for rate in rates {
+            for fmt in [
+                ExclusiveFormat::F32,
+                ExclusiveFormat::I24InI32,
+                ExclusiveFormat::I16,
+            ] {
+                let wfx = build_wfx_stereo(rate, fmt);
+                let hr = unsafe {
+                    client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None)
+                };
+                if hr == S_OK {
+                    return Some((rate, fmt, wfx));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn probe_exclusive_support(device_id: Option<&str>) -> (bool, Vec<u32>) {
+        let Ok(_com) = ComGuard::init_mta() else {
+            return (false, Vec::new());
+        };
+        let Ok(dev) = get_immdevice(device_id) else {
+            return (false, Vec::new());
+        };
+        let Ok(client) = (unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+            return (false, Vec::new());
+        };
+        let mut supported_rates = Vec::new();
+        for rate in CANDIDATE_RATES {
+            for fmt in [
+                ExclusiveFormat::F32,
+                ExclusiveFormat::I24InI32,
+                ExclusiveFormat::I16,
+            ] {
+                let wfx = build_wfx_stereo(rate, fmt);
+                let hr = unsafe {
+                    client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None)
+                };
+                if hr == S_OK {
+                    supported_rates.push(rate);
+                    break;
+                }
+            }
+        }
+        (!supported_rates.is_empty(), supported_rates)
+    }
+
+    fn init_exclusive_client(
+        device: &IMMDevice,
+        rate: u32,
+        wfx: &WAVEFORMATEXTENSIBLE,
+    ) -> Result<IAudioClient, AudioError> {
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+            .map_err(|e| AudioError::OutputStream(format!("Activate IAudioClient: {e}")))?;
+
+        let mut default_period = 0_i64;
+        let mut min_period = 0_i64;
+        unsafe {
+            client
+                .GetDevicePeriod(Some(&mut default_period), Some(&mut min_period))
+                .map_err(|e| AudioError::OutputStream(format!("GetDevicePeriod: {e}")))?;
+        }
+        let min_p = min_period.max(10_000);
+        let base_p = if default_period > 0 {
+            default_period.max(min_p)
+        } else {
+            min_p.max(100_000)
+        };
+        let aligned_period = ((base_p + min_p - 1) / min_p) * min_p;
+
+        let init_res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                aligned_period,
+                aligned_period,
+                &wfx.Format,
+                None,
+            )
+        };
+
+        match init_res {
+            Ok(()) => Ok(client),
+            Err(err) if err.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+                // Retry ONCE on a fresh IAudioClient using exact buffer-aligned hns duration.
+                let buf_frames = unsafe { client.GetBufferSize() }
+                    .map_err(|e| AudioError::OutputStream(format!("GetBufferSize: {e}")))?;
+                drop(client);
+                let aligned_hns =
+                    ((10_000_000.0 * f64::from(buf_frames) / f64::from(rate)) + 0.5) as i64;
+                let fresh: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                    .map_err(|e| AudioError::OutputStream(format!("Re-activate IAudioClient: {e}")))?;
+                unsafe {
+                    fresh
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            aligned_hns,
+                            aligned_hns,
+                            &wfx.Format,
+                            None,
+                        )
+                        .map_err(|e| {
+                            AudioError::OutputStream(format!(
+                                "WASAPI Exclusive aligned retry failed: {e}"
+                            ))
+                        })?;
+                }
+                Ok(fresh)
+            }
+            Err(err) if err.code() == AUDCLNT_E_DEVICE_IN_USE => Err(AudioError::OutputStream(
+                "WASAPI Exclusive device is currently in use by another application".into(),
+            )),
+            Err(err) => Err(AudioError::OutputStream(format!(
+                "WASAPI Exclusive Initialize failed: {err}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn next_tpdf_lsb(rng: &mut u64) -> f64 {
+        let mut draw = || {
+            let mut x = *rng;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *rng = x;
+            let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((v >> 40) as f64) * (1.0 / 16_777_216.0)
+        };
+        draw() - draw()
+    }
+
+    #[inline]
+    unsafe fn write_exclusive_samples(
+        dst_ptr: *mut u8,
+        stereo_f32: &[f32],
+        fmt: ExclusiveFormat,
+        rng: &mut u64,
+    ) {
+        match fmt {
+            ExclusiveFormat::F32 => {
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(dst_ptr as *mut f32, stereo_f32.len())
+                };
+                for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
+                    *d = s.clamp(-1.0, 1.0);
+                }
+            }
+            ExclusiveFormat::I24InI32 => {
+                // cpal 0.18 / Windows WASAPI 24-in-32 container expects LEFT-JUSTIFIED i32 (`<< 8`).
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(dst_ptr as *mut i32, stereo_f32.len())
+                };
+                for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
+                    let clamped = f64::from(s.clamp(-1.0, 1.0));
+                    let s24 = (clamped * 8_388_607.0 + next_tpdf_lsb(rng))
+                        .round()
+                        .clamp(-8_388_608.0, 8_388_607.0) as i32;
+                    *d = s24 << 8;
+                }
+            }
+            ExclusiveFormat::I16 => {
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(dst_ptr as *mut i16, stereo_f32.len())
+                };
+                for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
+                    let clamped = f64::from(s.clamp(-1.0, 1.0));
+                    let s16 = (clamped * 32_767.0 + next_tpdf_lsb(rng))
+                        .round()
+                        .clamp(-32_768.0, 32_767.0) as i16;
+                    *d = s16;
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_exclusive_stream(
+        device_id: Option<&str>,
+        preferred_rate: u32,
+        mut render_cb: ExclusiveRenderCallback,
+        error_cb: ExclusiveErrorCallback,
+    ) -> Result<(u32, u16, ExclusiveFormat, ExclusiveStreamHandle), AudioError> {
+        let dev_id_owned = device_id.map(str::to_owned);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let (tx, rx) = mpsc::sync_channel::<Result<(u32, ExclusiveFormat, usize), AudioError>>(1);
+
+        let join = std::thread::Builder::new()
+            .name("rytm-wasapi-exclusive".into())
+            .spawn(move || {
+                let _com = match ComGuard::init_mta() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                let device = match get_immdevice(dev_id_owned.as_deref()) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                let probe_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(AudioError::OutputStream(format!(
+                            "Activate probe IAudioClient: {e}"
+                        ))));
+                        return;
+                    }
+                };
+                let Some((rate, fmt, wfx)) = negotiate_exclusive_format(&probe_client, preferred_rate)
+                else {
+                    let _ = tx.send(Err(AudioError::Unsupported(
+                        "device supports no F32/I24/I16 WASAPI Exclusive stereo format".into(),
+                    )));
+                    return;
+                };
+                drop(probe_client);
+
+                let client = match init_exclusive_client(&device, rate, &wfx) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                let event = match unsafe { CreateEventW(None, false, false, None) } {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        let _ = tx.send(Err(AudioError::OutputStream(format!(
+                            "CreateEventW: {e}"
+                        ))));
+                        return;
+                    }
+                };
+                if let Err(e) = unsafe { client.SetEventHandle(event) } {
+                    unsafe {
+                        let _ = CloseHandle(event);
+                    }
+                    let _ = tx.send(Err(AudioError::OutputStream(format!(
+                        "SetEventHandle: {e}"
+                    ))));
+                    return;
+                }
+
+                let render_client: IAudioRenderClient = match unsafe { client.GetService() } {
+                    Ok(rc) => rc,
+                    Err(e) => {
+                        unsafe {
+                            let _ = CloseHandle(event);
+                        }
+                        let _ = tx.send(Err(AudioError::OutputStream(format!(
+                            "GetService IAudioRenderClient: {e}"
+                        ))));
+                        return;
+                    }
+                };
+
+                let buffer_frames = match unsafe { client.GetBufferSize() } {
+                    Ok(n) if n > 0 => n,
+                    Ok(_) => {
+                        unsafe {
+                            let _ = CloseHandle(event);
+                        }
+                        let _ = tx.send(Err(AudioError::OutputStream(
+                            "WASAPI Exclusive GetBufferSize returned 0".into(),
+                        )));
+                        return;
+                    }
+                    Err(e) => {
+                        unsafe {
+                            let _ = CloseHandle(event);
+                        }
+                        let _ = tx.send(Err(AudioError::OutputStream(format!(
+                            "GetBufferSize: {e}"
+                        ))));
+                        return;
+                    }
+                };
+
+                // Pre-fill initial exclusive buffer with silence before Start().
+                unsafe {
+                    if let Ok(ptr) = render_client.GetBuffer(buffer_frames) {
+                        let _ = ptr;
+                        let _ = render_client
+                            .ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                    }
+                }
+
+                if let Err(e) = unsafe { client.Start() } {
+                    unsafe {
+                        let _ = CloseHandle(event);
+                    }
+                    let _ = tx.send(Err(AudioError::OutputStream(format!(
+                        "WASAPI Exclusive Start: {e}"
+                    ))));
+                    return;
+                }
+
+                // Pre-allocate stereo f32 scratch buffer outside the realtime loop.
+                let mut stereo_scratch = vec![0.0_f32; buffer_frames as usize * 2];
+                let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+
+                let mut task_index = 0_u32;
+                let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }.ok();
+
+                let _ = tx.send(Ok((rate, fmt, event.0 as usize)));
+
+                while !stop_worker.load(Ordering::Acquire) {
+                    let wait = unsafe { WaitForSingleObject(event, 100) };
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if wait != WAIT_OBJECT_0 {
+                        continue;
+                    }
+
+                    let padding = match unsafe { client.GetCurrentPadding() } {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let msg = if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                                "WASAPI Exclusive endpoint invalidated (unplugged)".to_string()
+                            } else {
+                                format!("WASAPI Exclusive GetCurrentPadding: {e}")
+                            };
+                            error_cb(msg);
+                            break;
+                        }
+                    };
+
+                    let avail = buffer_frames.saturating_sub(padding);
+                    if avail == 0 {
+                        continue;
+                    }
+                    let sample_count = (avail as usize * 2).min(stereo_scratch.len());
+                    let frames_to_render = sample_count / 2;
+                    if frames_to_render == 0 {
+                        continue;
+                    }
+
+                    render_cb(&mut stereo_scratch[..frames_to_render * 2]);
+
+                    match unsafe { render_client.GetBuffer(frames_to_render as u32) } {
+                        Ok(ptr) => {
+                            unsafe {
+                                write_exclusive_samples(
+                                    ptr,
+                                    &stereo_scratch[..frames_to_render * 2],
+                                    fmt,
+                                    &mut rng,
+                                );
+                            }
+                            if let Err(e) =
+                                unsafe { render_client.ReleaseBuffer(frames_to_render as u32, 0) }
+                            {
+                                error_cb(format!("WASAPI Exclusive ReleaseBuffer: {e}"));
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            error_cb(format!("WASAPI Exclusive GetBuffer: {e}"));
+                            break;
+                        }
+                    }
+                }
+
+                unsafe {
+                    let _ = client.Stop();
+                    if let Some(h) = mmcss {
+                        let _ = AvRevertMmThreadCharacteristics(h);
+                    }
+                    let _ = CloseHandle(event);
+                }
+            })
+            .map_err(|e| AudioError::OutputStream(format!("spawn exclusive render thread: {e}")))?;
+
+        match rx.recv() {
+            Ok(Ok((rate, fmt, wake_event_raw))) => Ok((
+                rate,
+                2,
+                fmt,
+                ExclusiveStreamHandle {
+                    inner: Some(ExclusiveHandleInner {
+                        stop,
+                        wake_event_raw,
+                        thread: Some(join),
+                    }),
+                },
+            )),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(AudioError::OutputStream(
+                    "WASAPI Exclusive render thread exited unexpectedly".into(),
+                ))
+            }
+        }
+    }
+}

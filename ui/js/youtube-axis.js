@@ -2,26 +2,301 @@
   const RYTM = (window.RYTM = window.RYTM || {});
 
   const RATES = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
+  const QUALITY_OPTIONS = ["auto", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
+  const SYNC_CFG = {
+    deadbandMinMs: 25,
+    softMaxMs: 150,
+    nudgeMax: 0.04,
+    nudgeIntervalMs: 100,
+    hardSeekFrames: 3,
+    hardSeekCooldownMs: 500
+  };
+
+  function tr(key, fallback, vars) {
+    const fn = RYTM.i18n && RYTM.i18n.t;
+    if (typeof fn === "function") {
+      const out = fn(key, vars);
+      if (out && out !== key) return out;
+    }
+    let text = fallback;
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        text = text.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return text;
+  }
+
+  function normalizeQuality(raw) {
+    const s = String(raw || "1080p").trim().toLowerCase();
+    return QUALITY_OPTIONS.includes(s) ? s : "1080p";
+  }
+
+  function qualityTargetHeight(q) {
+    if (q === "auto") return 1080;
+    const n = parseInt(q, 10);
+    return Number.isFinite(n) && n > 0 ? n : 1080;
+  }
+
+  function formatQualityLabel(q) {
+    if (q === "auto") return tr("yt_quality_auto", "Auto");
+    if (q === "2160p") return "2160p 4K";
+    if (q === "1440p") return "1440p QHD";
+    if (q === "1080p") return "1080p HD";
+    return q;
+  }
+
+  function codecFamily(fmt) {
+    const c = String((fmt && (fmt.codec || fmt.mime_type)) || "").toLowerCase();
+    if (c.includes("avc1") || c.includes("h264")) return "avc1";
+    if (c.includes("vp9") || c.includes("vp09")) return "vp9";
+    if (c.includes("av01") || c.includes("av1")) return "av01";
+    return "other";
+  }
+
+  async function probeMediaCapability(fmt) {
+    const fam = codecFamily(fmt);
+    const defaultMime = fam === "vp9"
+      ? 'video/webm; codecs="vp9"'
+      : fam === "av01"
+        ? 'video/mp4; codecs="av01.0.08M.08"'
+        : 'video/mp4; codecs="avc1.640028"';
+    const contentType = fmt.mime_type || defaultMime;
+
+    if (navigator.mediaCapabilities && typeof navigator.mediaCapabilities.decodingInfo === "function") {
+      try {
+        const res = await navigator.mediaCapabilities.decodingInfo({
+          type: "file",
+          video: {
+            contentType,
+            width: Math.max(16, Number(fmt.width) || 1920),
+            height: Math.max(16, Number(fmt.height) || 1080),
+            bitrate: Math.max(100000, Number(fmt.bitrate) || 2500000),
+            framerate: Math.max(1, Number(fmt.fps) || 30)
+          }
+        });
+        return {
+          supported: Boolean(res.supported),
+          smooth: Boolean(res.smooth),
+          powerEfficient: Boolean(res.powerEfficient)
+        };
+      } catch (_) {}
+    }
+
+    const probe = document.createElement("video");
+    const can = probe.canPlayType ? probe.canPlayType(contentType) : "maybe";
+    return {
+      supported: can !== "",
+      smooth: true,
+      powerEfficient: fam === "avc1"
+    };
+  }
+
+  function scoreFormatCandidate(fmt, cap, targetHeight, videoMode) {
+    const h = Number(fmt.height) || 0;
+    const fam = codecFamily(fmt);
+    const isSynced = videoMode === "synced_native";
+    let score = 0;
+
+    if (!cap.supported) score -= 10000;
+    if (cap.smooth) score += 250;
+    if (cap.powerEfficient) score += 120;
+
+    if (!isSynced) {
+      // Muxed browser playback needs an embedded audio track when available.
+      score += fmt.is_muxed ? 900 : -400;
+    } else {
+      score += fmt.is_muxed ? -50 : 120;
+    }
+
+    if (h <= targetHeight) {
+      score += 500 - (targetHeight - h) * 0.4;
+    } else {
+      score -= (h - targetHeight) * 0.8;
+    }
+
+    if (h <= 1080) {
+      if (fam === "avc1") score += 180;
+      else if (fam === "vp9") score += 90;
+      else if (fam === "av01") score += 40;
+    } else {
+      if (fam === "vp9") score += 180;
+      else if (fam === "av01") score += 160;
+      else if (fam === "avc1") score += 80;
+    }
+
+    if ((Number(fmt.fps) || 30) >= 50 && cap.smooth) score += 45;
+    return score;
+  }
+
+  async function rankStreamCandidates(formats, preferredQuality, videoMode) {
+    const list = Array.isArray(formats) ? formats.filter((f) => Number(f.height) > 0 || f.is_muxed) : [];
+    if (!list.length) return [];
+
+    const targetHeight = qualityTargetHeight(preferredQuality);
+    const probed = await Promise.all(
+      list.map(async (fmt) => ({
+        format: fmt,
+        capability: await probeMediaCapability(fmt)
+      }))
+    );
+
+    const supported = probed.filter((entry) => entry.capability.supported);
+    const pool = supported.length ? supported : probed;
+    pool.sort((a, b) => (
+      scoreFormatCandidate(b.format, b.capability, targetHeight, videoMode) -
+      scoreFormatCandidate(a.format, a.capability, targetHeight, videoMode)
+    ));
+
+    // Deduplicate by itag while ensuring muxed progressive fallback trails at the end.
+    const seen = new Set();
+    const ordered = [];
+    for (const item of pool) {
+      const key = item.format.itag ?? `${item.format.height}_${item.format.codec}_${item.format.is_muxed}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      ordered.push(item);
+    }
+    return ordered;
+  }
+
+  function parseVttTimestamp(raw) {
+    const clean = String(raw || "").trim().replace(",", ".");
+    const parts = clean.split(":").map((p) => Number(p));
+    if (parts.some((n) => !Number.isFinite(n))) return 0;
+    if (parts.length === 3) return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
+    if (parts.length === 2) return Math.round((parts[0] * 60 + parts[1]) * 1000);
+    return 0;
+  }
+
+  function parseVttCues(vttText) {
+    const lines = String(vttText || "").replace(/\r\n/g, "\n").split("\n");
+    const cues = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i].trim();
+      if (!line || line === "WEBVTT" || line.startsWith("NOTE") || line.startsWith("STYLE")) {
+        i++;
+        continue;
+      }
+      let timeLine = line;
+      if (!timeLine.includes("-->") && i + 1 < lines.length && lines[i + 1].includes("-->")) {
+        i++;
+        timeLine = lines[i].trim();
+      }
+      if (!timeLine.includes("-->")) {
+        i++;
+        continue;
+      }
+      const [startRaw, endRawPart] = timeLine.split("-->");
+      const endRaw = (endRawPart || "").trim().split(/\s+/)[0];
+      const startMs = parseVttTimestamp(startRaw);
+      const endMs = parseVttTimestamp(endRaw);
+      i++;
+      const textLines = [];
+      while (i < lines.length && lines[i].trim() !== "") {
+        textLines.push(lines[i].replace(/<[^>]+>/g, "").trim());
+        i++;
+      }
+      const text = textLines.filter(Boolean).join("\n");
+      if (text && endMs > startMs) cues.push({ startMs, endMs, text });
+    }
+    return cues;
+  }
+
+  function isPlayingState(snap) {
+    if (!snap || !snap.status) return false;
+    return snap.status === "playing" || snap.status.state === "playing";
+  }
 
   class YouTubeCinemaAxis {
     constructor() {
       this.root = null;
-      this.activeTab = "cinema";
+      this.hooks = {};
+      this.eventsBound = false;
+
+      this.activeTab = "home";
       this.drawerOpen = true;
       this.drawerMode = "related";
+      this.theater = false;
       this.hideShorts = true;
+
       this.currentVideo = null;
+      this.videoMeta = null;
       this.loadingVideoId = null;
+      this.loadSeq = 0;
+
+      this.homeSections = [];
+      this.homeLoaded = false;
+      this.homeLoading = false;
       this.related = [];
       this.searchResults = [];
+      this.lastSearchQuery = "";
       this.subscriptions = [];
       this.subFeed = [];
       this.watchLater = [];
+
       this.sponsorSegments = [];
       this.skippedUuids = new Set();
+      this.sponsorCategories = new Set(["sponsor", "selfpromo", "interaction", "intro", "outro"]);
       this.abLoop = null;
       this.pendingA = null;
       this.playbackRate = 1.0;
+
+      this.volumeState = { volume: 0.85, muted: false };
+      this.latestSnapshot = null;
+
+      this.stream = {
+        catalog: null,
+        candidates: [],
+        candidateIdx: 0,
+        activeFormat: null,
+        preferredQuality: "1080p",
+        videoMode: "muxed_browser",
+        audioOnly: false,
+        pendingSeekMs: null,
+        pendingAutoplay: true
+      };
+
+      this.sync = {
+        anchor: null,
+        syncEpoch: 0,
+        driftStreak: 0,
+        lastNudgeAt: 0,
+        lastHardSeekAt: 0,
+        rvfcId: null,
+        fallbackTimer: null,
+        endedReportedEpoch: null
+      };
+
+      this.captions = {
+        tracks: [],
+        enabled: false,
+        activeLang: null,
+        cues: [],
+        vttBlobUrl: null,
+        lastText: ""
+      };
+
+      this.audioTap = {
+        ctx: null,
+        analyser: null,
+        source: null,
+        bins: null,
+        rafId: null
+      };
+
+      this.prefetchAbort = null;
+      this.progressMap = new Map();
+      this.progressLoaded = false;
+      this.lastProgressSaveAt = 0;
+      this.commentsCache = new Map();
+      this.commentsLoadingId = null;
+      this.channelPage = { id: null, name: "", items: [], loading: false };
+      this.cornerMiniActive = false;
+      this.cornerMiniSlot = null;
+      this.videoElRef = null;
+      this.scrubbing = false;
       this.previewPosMs = 0;
       this.previewPlaying = false;
       this.previewTick = null;
@@ -30,175 +305,1084 @@
       this.sampleCanvas = document.createElement("canvas");
       this.sampleCanvas.width = 24;
       this.sampleCanvas.height = 14;
-      this.hooks = {};
     }
 
     mount(root, hooks = {}) {
       this.root = root;
-      this.hooks = hooks;
+      this.hooks = hooks || {};
+      this.bindApiEventsOnce();
       this.renderShell();
     }
 
+    bindApiEventsOnce() {
+      if (this.eventsBound) return;
+      this.eventsBound = true;
+
+      if (RYTM.api && typeof RYTM.api.on === "function") {
+        RYTM.api.on("state", (snap) => this.onBackendState(snap));
+        RYTM.api.on("video_sync", (frame) => this.onVideoSyncFrame(frame));
+      }
+
+      document.addEventListener("fullscreenchange", () => {
+        const fsBtn = this.root?.querySelector("#ytFullscreenBtn");
+        if (fsBtn) {
+          const active = Boolean(document.fullscreenElement);
+          fsBtn.classList.toggle("active", active);
+        }
+      });
+    }
+
     setConfig(cfg) {
-      if (cfg && typeof cfg.hide_shorts === "boolean") {
+      if (!cfg) return;
+      const prevHideShorts = this.hideShorts;
+      if (typeof cfg.hide_shorts === "boolean") {
         this.hideShorts = cfg.hide_shorts;
       }
+      if (cfg.video_preferred_quality) {
+        this.stream.preferredQuality = normalizeQuality(cfg.video_preferred_quality);
+      }
+      if (!this.latestSnapshot?.video_mode && typeof cfg.video_sync_native_audio === "boolean") {
+        this.stream.videoMode = cfg.video_sync_native_audio ? "synced_native" : "muxed_browser";
+      }
       this.sponsorCategories = new Set(
-        (cfg && Array.isArray(cfg.sponsorblock_video_categories))
+        Array.isArray(cfg.sponsorblock_video_categories)
           ? cfg.sponsorblock_video_categories
           : ["sponsor", "selfpromo", "interaction", "intro", "outro"]
       );
+
+      const hsBtn = this.root?.querySelector("#ytHideShortsBtn");
+      if (hsBtn) hsBtn.classList.toggle("on", this.hideShorts);
+
+      const qSel = this.root?.querySelector("#ytQualitySelect");
+      if (qSel && qSel.value !== this.stream.preferredQuality) {
+        qSel.value = this.stream.preferredQuality;
+      }
+
+      if (prevHideShorts !== this.hideShorts) {
+        this.onHideShortsUpdated();
+      }
+    }
+
+    filterShorts(items) {
+      if (!Array.isArray(items)) return [];
+      return this.hideShorts ? items.filter((item) => item && !item.is_short) : items.slice();
+    }
+
+    onHideShortsUpdated() {
+      if (this.activeTab === "cinema" && this.currentVideo) {
+        this.renderDrawerBody();
+      } else if (this.activeTab === "search" && this.lastSearchQuery) {
+        this.runSearch(this.lastSearchQuery);
+        return;
+      } else if (this.activeTab === "home") {
+        this.loadHomeFeed(true);
+        return;
+      }
+      if (this.activeTab !== "cinema") {
+        this.renderActiveTab();
+      }
     }
 
     setTab(tab) {
-      this.activeTab = tab;
-      document.querySelectorAll("#youtubeNav [data-yt-tab]").forEach((btn) => {
-        btn.classList.toggle("active", btn.dataset.ytTab === tab);
-      });
+      this.activeTab = tab || "home";
+      this.syncTabButtons();
       this.renderActiveTab();
-      if (tab === "subscriptions") this.loadSubscriptions();
-      if (tab === "watch-later") this.loadWatchLater();
+      if (this.activeTab === "home" && !this.homeLoaded) this.loadHomeFeed();
+      if (this.activeTab === "subscriptions") this.loadSubscriptions();
+      if (this.activeTab === "watch-later") this.loadWatchLater();
     }
 
-    async activate(initialVideoId, startPositionMs = null, { notifyBackend = true } = {}) {
+    syncTabButtons() {
+      document.querySelectorAll("#youtubeNav [data-yt-tab]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.ytTab === this.activeTab);
+      });
+      this.root?.querySelectorAll("[data-yt-sub]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.ytSub === this.activeTab);
+        if (btn.dataset.ytSub === "search") {
+          const hasSearch = Boolean(this.lastSearchQuery || this.searchResults.length || this.activeTab === "search");
+          btn.classList.toggle("hidden", !hasSearch);
+        } else if (btn.dataset.ytSub === "channel") {
+          const hasChannel = Boolean(this.channelPage.id || this.activeTab === "channel");
+          btn.classList.toggle("hidden", !hasChannel);
+          if (this.channelPage.name) btn.textContent = this.channelPage.name;
+        }
+      });
+    }
+
+    async activate(initialVideoId, startPositionMs = null, opts = {}) {
       if (!this.root) return;
+      this.bindApiEventsOnce();
       if (!this.root.querySelector(".yt-axis")) {
         this.renderShell();
       }
-      await Promise.all([this.loadSubscriptions(), this.loadWatchLater()]);
+
+      // Never await subs/watch-later/progress before painting Cinema & binding video.
+      this.loadSubscriptions();
+      this.loadWatchLater();
+      if (!this.progressLoaded) this.loadProgressMap();
+      if (this.cornerMiniActive) this.detachCornerMini();
+
       if (initialVideoId) {
         if (this.loadingVideoId === initialVideoId) {
+          if (typeof startPositionMs === "number") {
+            this.stream.pendingSeekMs = startPositionMs;
+          }
           this.startGlowLoop();
           return;
         }
         if (this.currentVideo && this.currentVideo.id === initialVideoId) {
-          if (this.activeTab !== "cinema") {
-            this.activeTab = "cinema";
-            this.renderActiveTab();
-            this.bindVideoStream(startPositionMs);
-          } else if (typeof startPositionMs === "number") {
-            this.seekToMs(startPositionMs);
+          this.setTab("cinema");
+          const videoEl = this.getVideoEl();
+          if (!RYTM.api.previewMode && videoEl && !videoEl.getAttribute("src")) {
+            this.resolveAndBindVideo(initialVideoId, startPositionMs, this.loadSeq);
+          } else if (typeof startPositionMs === "number" && Math.abs(this.getCurrentPositionMs() - startPositionMs) > 350) {
+            this.seekToMs(startPositionMs, { notifyBackend: false });
+          } else if (!RYTM.api.previewMode && videoEl && videoEl.paused && this.isBackendOrLocalPlaying()) {
+            videoEl.play().catch(() => {});
           }
         } else {
-          await this.loadVideoById(initialVideoId, startPositionMs, { notifyBackend });
+          this.loadVideoById(initialVideoId, startPositionMs, opts);
         }
       } else if (!this.currentVideo) {
-        const res = await RYTM.api.searchYoutube("ambient acoustic live", this.hideShorts).catch(() => ({ items: [] }));
-        this.searchResults = res.items || [];
-        if (this.searchResults.length) {
-          await this.loadVideoById(this.searchResults[0].id, startPositionMs, { notifyBackend });
+        this.setTab("home");
+      } else {
+        this.setTab("cinema");
+        if (typeof startPositionMs === "number" && Math.abs(this.getCurrentPositionMs() - startPositionMs) > 350) {
+          this.seekToMs(startPositionMs, { notifyBackend: false });
         }
-      } else if (typeof startPositionMs === "number") {
-        this.seekToMs(startPositionMs);
       }
+
       this.startGlowLoop();
     }
 
     deactivate() {
-      const videoEl = this.root?.querySelector("#ytVideoEl");
-      if (videoEl && !videoEl.paused) videoEl.pause();
+      this.saveCurrentProgress(true);
+      const videoEl = this.getVideoEl();
+      if (videoEl && !videoEl.paused && !this.cornerMiniActive) {
+        videoEl.pause();
+      }
       this.previewPlaying = false;
       clearInterval(this.previewTick);
+      if (!this.cornerMiniActive) {
+        this.stopSyncLoop();
+        this.stopAudioTap();
+      }
       cancelAnimationFrame(this.glowRaf);
       this.glowRaf = null;
     }
 
+    getVideoEl() {
+      if (this.videoElRef && this.videoElRef.isConnected) return this.videoElRef;
+      return this.root?.querySelector("#ytVideoEl") || document.getElementById("ytVideoEl") || null;
+    }
+
+    attachCornerMini(containerEl) {
+      const slot = containerEl?.querySelector?.("#cornerMiniVideoSlot") || containerEl;
+      const videoEl = this.getVideoEl();
+      if (!slot || !videoEl || !this.currentVideo) return false;
+      if (this.cornerMiniSlot === slot && videoEl.parentElement === slot) {
+        this.cornerMiniActive = true;
+        return true;
+      }
+      const shouldResume = !videoEl.paused || this.isBackendOrLocalPlaying();
+      if (typeof slot.moveBefore === "function") {
+        try { slot.moveBefore(videoEl, null); } catch (_) { slot.appendChild(videoEl); }
+      } else {
+        slot.appendChild(videoEl);
+      }
+      this.videoElRef = videoEl;
+      this.cornerMiniSlot = slot;
+      this.cornerMiniActive = true;
+      if (shouldResume && videoEl.paused && !RYTM.api.previewMode) {
+        videoEl.play().catch(() => {});
+      }
+      if (this.isSyncedNative()) this.startSyncLoop();
+      return true;
+    }
+
+    detachCornerMini() {
+      const videoEl = this.getVideoEl();
+      const frame = this.root?.querySelector("#ytPlayerFrame");
+      const poster = this.root?.querySelector("#ytPreviewPoster");
+      this.cornerMiniActive = false;
+      this.cornerMiniSlot = null;
+      if (videoEl && frame && videoEl.parentElement !== frame) {
+        const shouldResume = !videoEl.paused || this.isBackendOrLocalPlaying();
+        if (typeof frame.moveBefore === "function") {
+          try { frame.moveBefore(videoEl, poster || null); } catch (_) { frame.insertBefore(videoEl, poster || null); }
+        } else {
+          frame.insertBefore(videoEl, poster || null);
+        }
+        if (shouldResume && videoEl.paused && !RYTM.api.previewMode) {
+          videoEl.play().catch(() => {});
+        }
+      }
+      return true;
+    }
+
+    isSyncedNative() {
+      return !RYTM.api.previewMode && this.stream.videoMode === "synced_native";
+    }
+
+    isBackendOrLocalPlaying() {
+      if (RYTM.api.previewMode) return this.previewPlaying;
+      if (this.isSyncedNative()) {
+        if (this.sync.anchor && this.sync.anchor.media_id === this.currentVideo?.id) {
+          return this.sync.anchor.running;
+        }
+        return isPlayingState(this.latestSnapshot);
+      }
+      const videoEl = this.getVideoEl();
+      return Boolean(videoEl && !videoEl.paused);
+    }
+
     getCurrentPositionMs() {
-      const videoEl = this.root?.querySelector("#ytVideoEl");
-      if (videoEl && !RYTM.api.previewMode && Number.isFinite(videoEl.currentTime)) {
+      if (RYTM.api.previewMode) {
+        return Math.floor(this.previewPosMs);
+      }
+      if (this.isSyncedNative() && this.sync.anchor && this.sync.anchor.media_id === this.currentVideo?.id) {
+        const a = this.sync.anchor;
+        if (a.running) {
+          const elapsed = (performance.now() - a.receivedPerfMs) * (a.rate || this.playbackRate || 1.0);
+          const dur = this.currentVideo?.duration_ms || 0;
+          const est = a.media_pts_ms + elapsed;
+          return Math.floor(dur > 0 ? Math.min(dur, est) : est);
+        }
+        return Math.floor(a.media_pts_ms);
+      }
+      const videoEl = this.getVideoEl();
+      if (videoEl && Number.isFinite(videoEl.currentTime)) {
         return Math.floor(videoEl.currentTime * 1000);
       }
       return Math.floor(this.previewPosMs);
     }
 
-    async loadVideoById(id, startPositionMs = null, { notifyBackend = true } = {}) {
+    getDurationMs() {
+      const videoEl = this.getVideoEl();
+      if (!RYTM.api.previewMode && videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+        return Math.floor(videoEl.duration * 1000);
+      }
+      return this.currentVideo?.duration_ms || 0;
+    }
+
+    findKnownVideo(id) {
+      if (!id) return null;
+      const pools = [
+        this.related,
+        this.searchResults,
+        this.subFeed,
+        this.watchLater,
+        ...this.homeSections.map((s) => s.items || [])
+      ];
+      for (const pool of pools) {
+        const hit = (pool || []).find((v) => v && v.id === id);
+        if (hit) return hit;
+      }
+      const snapVid = this.latestSnapshot?.current_video;
+      if (snapVid && snapVid.id === id) return snapVid;
+      const snapTr = this.latestSnapshot?.current_track;
+      if (snapTr && snapTr.id === id) {
+        return {
+          id: snapTr.id,
+          title: snapTr.title,
+          channel: snapTr.artist,
+          channel_id: snapTr.artist_id || null,
+          channel_avatar: null,
+          duration_ms: snapTr.duration_ms || 0,
+          view_count_text: null,
+          published_text: null,
+          thumbnail_url: snapTr.thumbnail_url,
+          description: null,
+          is_short: false,
+          chapters: []
+        };
+      }
+      return null;
+    }
+
+    async loadVideoById(id, startPositionMs = null, { notifyBackend = true, videoHint = null } = {}) {
+      if (this.currentVideo && this.currentVideo.id !== id) {
+        this.saveCurrentProgress(true);
+      }
+      const seq = ++this.loadSeq;
       this.loadingVideoId = id;
       this.skippedUuids.clear();
       this.pendingA = null;
       this.abLoop = null;
-      try {
-        const details = await RYTM.api.getYoutubeVideo(id);
-        this.currentVideo = details.video;
-        this.related = details.related || [];
-      } catch (err) {
-        this.loadingVideoId = null;
-        this.hooks.toast && this.hooks.toast("error", err.message || "Failed to load video");
-        return;
+      this.sponsorSegments = [];
+      this.sync.driftStreak = 0;
+      this.sync.endedReportedEpoch = null;
+      this.stream.catalog = null;
+      this.stream.candidates = [];
+      this.stream.candidateIdx = 0;
+      this.stream.activeFormat = null;
+      this.stream.audioOnly = false;
+      this.stream.triedGenericFallback = false;
+      const resumedMs = (startPositionMs === null || startPositionMs === undefined)
+        ? this.getResumeMs(id)
+        : null;
+      const initialPosMs = typeof startPositionMs === "number"
+        ? Math.max(0, startPositionMs)
+        : (resumedMs || 0);
+      this.stream.pendingSeekMs = initialPosMs;
+      this.stream.pendingAutoplay = true;
+      this.captions.tracks = [];
+      this.captions.cues = [];
+      this.captions.lastText = "";
+      this.videoMeta = null;
+
+      if (resumedMs && resumedMs > 5000) {
+        this.hooks.toast && this.hooks.toast("info", tr("yt_resume_from", "Resuming from {time}", { time: fmtTime(resumedMs) }));
       }
 
-      if (notifyBackend && this.currentVideo) {
+      if (this.prefetchAbort) {
+        try { this.prefetchAbort.abort(); } catch (_) {}
+        this.prefetchAbort = null;
+      }
+
+      const seed = videoHint || this.findKnownVideo(id) || {
+        id,
+        title: tr("yt_loading_video", "Loading video..."),
+        channel: "",
+        channel_id: null,
+        channel_avatar: null,
+        duration_ms: 0,
+        view_count_text: null,
+        published_text: null,
+        thumbnail_url: RYTM.svgArt ? RYTM.svgArt("#1b2130", "#4b7be5", "CINEMA") : "",
+        description: "",
+        is_short: false,
+        chapters: []
+      };
+
+      this.currentVideo = seed;
+      this.previewPosMs = this.stream.pendingSeekMs;
+      this.activeTab = "cinema";
+      this.syncTabButtons();
+      this.ensureCinemaDom();
+      this.syncCinemaMetaDom();
+      this.renderScrubMarkers();
+      this.renderDrawerBody();
+      this.setOverlayState({ loading: true, error: null });
+      this.updateTimelineHud();
+      this.startGlowLoop();
+
+      if (notifyBackend) {
         RYTM.api.play({
-          video: this.currentVideo,
+          video: seed,
+          video_id: id,
           axis: "youtube",
-          position_ms: typeof startPositionMs === "number" ? Math.max(0, Math.round(startPositionMs)) : 0
+          position_ms: Math.round(this.stream.pendingSeekMs)
+        }).then((snap) => {
+          if (seq !== this.loadSeq || !snap) return;
+          this.onBackendState(snap);
         }).catch(() => {});
       }
 
-      try {
-        const sb = await RYTM.api.getSponsorBlock(id, "youtube");
-        this.sponsorSegments = (sb && sb.segments) || [];
-      } catch (_) {
-        this.sponsorSegments = [];
-      } finally {
-        this.loadingVideoId = null;
-      }
+      // Launch stream binding, video details, and SponsorBlock concurrently.
+      this.resolveAndBindVideo(id, initialPosMs, seq);
 
-      this.activeTab = "cinema";
-      this.renderActiveTab();
-      this.bindVideoStream(startPositionMs);
+      RYTM.api.getYoutubeVideo(id).then((details) => {
+        if (seq !== this.loadSeq || !details || !details.video) return;
+        this.currentVideo = details.video;
+        this.related = Array.isArray(details.related) ? details.related : [];
+        this.videoMeta = {
+          like_count_text: details.like_count_text || details.video.like_count_text || null,
+          subscriber_count_text: details.subscriber_count_text || details.video.subscriber_count_text || null,
+          is_live: Boolean(details.is_live || details.video.is_live)
+        };
+        if (Array.isArray(details.captions) && details.captions.length && !this.captions.tracks.length) {
+          this.captions.tracks = details.captions;
+          this.syncCaptionControls();
+        }
+        this.loadingVideoId = null;
+        this.syncCinemaMetaDom();
+        this.renderScrubMarkers();
+        this.renderDrawerBody();
+        this.updateTimelineHud();
+        this.prefetchTopRelated();
+      }).catch((err) => {
+        if (seq !== this.loadSeq) return;
+        this.loadingVideoId = null;
+        this.hooks.toast && this.hooks.toast("error", err?.message || "Failed to load video details");
+      });
+
+      RYTM.api.getSponsorBlock(id, "youtube").then((sb) => {
+        if (seq !== this.loadSeq) return;
+        this.sponsorSegments = (sb && sb.segments) || [];
+        this.renderScrubMarkers();
+      }).catch(() => {
+        if (seq !== this.loadSeq) return;
+        this.sponsorSegments = [];
+        this.renderScrubMarkers();
+      });
     }
 
-    bindVideoStream(startPositionMs) {
-      const videoEl = this.root?.querySelector("#ytVideoEl");
+    prefetchTopRelated() {
+      const next = this.filterShorts(this.related)[0];
+      if (!next || !next.id || !RYTM.api.prefetchMedia) return;
+      if (this.prefetchAbort) {
+        try { this.prefetchAbort.abort(); } catch (_) {}
+      }
+      this.prefetchAbort = new AbortController();
+      RYTM.api.prefetchMedia(next.id, true, this.prefetchAbort.signal).catch(() => {});
+    }
+
+    async resolveAndBindVideo(id, startPositionMs, seq) {
+      if (RYTM.api.previewMode) {
+        try {
+          const catalog = await RYTM.api.getYoutubeStreams(id);
+          if (seq !== this.loadSeq) return;
+          this.stream.catalog = catalog;
+          if (Array.isArray(catalog?.captions) && catalog.captions.length) {
+            this.captions.tracks = catalog.captions;
+            this.syncCaptionControls();
+          }
+          const ranked = await rankStreamCandidates(catalog?.formats, this.stream.preferredQuality, this.stream.videoMode);
+          if (seq !== this.loadSeq) return;
+          this.stream.candidates = ranked;
+          this.stream.activeFormat = ranked[0]?.format || null;
+        } catch (_) {}
+        if (seq !== this.loadSeq) return;
+        this.loadingVideoId = null;
+        this.bindPreviewStream(startPositionMs);
+        return;
+      }
+
+      let ranked = [];
+      try {
+        const catalog = await RYTM.api.getYoutubeStreams(id);
+        if (seq !== this.loadSeq) return;
+        this.stream.catalog = catalog;
+        if (Array.isArray(catalog?.captions) && catalog.captions.length) {
+          this.captions.tracks = catalog.captions;
+          this.syncCaptionControls();
+        }
+        ranked = await rankStreamCandidates(catalog?.formats, this.stream.preferredQuality, this.stream.videoMode);
+        if (seq !== this.loadSeq) return;
+      } catch (_) {
+        if (seq !== this.loadSeq) return;
+      }
+
+      this.stream.candidates = ranked;
+      this.stream.candidateIdx = 0;
+      this.loadingVideoId = null;
+      this.bindCandidateAt(0, startPositionMs, seq);
+    }
+
+    bindPreviewStream(startPositionMs) {
+      const videoEl = this.getVideoEl();
       const previewPoster = this.root?.querySelector("#ytPreviewPoster");
       if (!videoEl || !this.currentVideo) return;
 
       clearInterval(this.previewTick);
-      this.previewPosMs = typeof startPositionMs === "number" ? startPositionMs : 0;
+      this.stopSyncLoop();
+      this.stopAudioTap();
+      videoEl.removeAttribute("src");
+      if (previewPoster) previewPoster.classList.remove("hidden");
+      this.setOverlayState({ loading: false, error: null });
 
-      if (RYTM.api.previewMode) {
-        videoEl.removeAttribute("src");
-        if (previewPoster) previewPoster.classList.remove("hidden");
-        this.previewPlaying = true;
-        this.previewTick = setInterval(() => {
-          if (!this.previewPlaying || !this.currentVideo) return;
-          this.previewPosMs += Math.round(120 * this.playbackRate);
-          const dur = this.currentVideo.duration_ms || 258000;
-          if (this.abLoop && this.previewPosMs >= this.abLoop[1]) {
-            this.previewPosMs = this.abLoop[0];
-          } else if (this.previewPosMs >= dur) {
-            this.previewPosMs = 0;
-          }
-          this.checkSponsorBlock(this.previewPosMs);
-          this.updateTimelineHud();
-        }, 120);
+      this.previewPosMs = typeof startPositionMs === "number" ? Math.max(0, startPositionMs) : 0;
+      this.previewPlaying = true;
+      this.syncPlayPauseUi();
+      this.syncVolumeUi();
+      this.syncQualityUi();
+
+      if (this.captions.enabled) {
+        this.loadActiveCaptions();
+      }
+
+      this.previewTick = setInterval(() => {
+        if (!this.previewPlaying || !this.currentVideo) return;
+        this.previewPosMs += Math.round(120 * this.playbackRate);
+        const dur = this.currentVideo.duration_ms || 258000;
+        if (this.abLoop && this.previewPosMs >= this.abLoop[1]) {
+          this.previewPosMs = this.abLoop[0];
+        } else if (this.previewPosMs >= dur) {
+          this.previewPosMs = 0;
+        }
+        this.checkSponsorBlock(this.previewPosMs);
         this.updateTimelineHud();
+      }, 120);
+      this.updateTimelineHud();
+    }
+
+    bindCandidateAt(idx, startPositionMs, seq, preservePlayState = true) {
+      if (seq !== this.loadSeq || !this.currentVideo) return;
+      const videoEl = this.getVideoEl();
+      const previewPoster = this.root?.querySelector("#ytPreviewPoster");
+      if (!videoEl) return;
+      if (previewPoster) previewPoster.classList.add("hidden");
+      clearInterval(this.previewTick);
+
+      const candidate = this.stream.candidates[idx] || null;
+      this.stream.candidateIdx = idx;
+      this.stream.activeFormat = candidate?.format || null;
+      this.stream.audioOnly = false;
+      this.stream.pendingSeekMs = typeof startPositionMs === "number" ? Math.max(0, startPositionMs) : 0;
+      this.stream.pendingAutoplay = preservePlayState;
+
+      const url = candidate?.format?.itag
+        ? RYTM.api.videoStreamUrl(this.currentVideo.id, {
+            itag: candidate.format.itag,
+            quality: candidate.format.height ? `${candidate.format.height}p` : this.stream.preferredQuality
+          })
+        : RYTM.api.videoStreamUrl(this.currentVideo.id, { quality: this.stream.preferredQuality });
+
+      this.applyAudioOwnershipToElement(videoEl);
+      this.setOverlayState({ loading: true, error: null });
+      this.syncQualityUi();
+      this.syncVolumeUi();
+
+      if (this.captions.enabled) {
+        this.loadActiveCaptions();
+      }
+
+      videoEl.playbackRate = this.playbackRate;
+      videoEl.src = url;
+      videoEl.load();
+      this.startSyncLoop();
+    }
+
+    applyAudioOwnershipToElement(videoEl) {
+      if (!videoEl) return;
+      if (this.isSyncedNative()) {
+        videoEl.defaultMuted = true;
+        videoEl.muted = true;
+        this.stopAudioTap();
+      } else {
+        videoEl.defaultMuted = false;
+        videoEl.muted = Boolean(this.volumeState.muted);
+        videoEl.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
+      }
+    }
+
+    async changeQuality(nextQuality) {
+      const normalized = normalizeQuality(nextQuality);
+      this.stream.preferredQuality = normalized;
+      if (this.hooks.onQualityChange) {
+        this.hooks.onQualityChange(normalized);
+      }
+      if (!this.currentVideo) return;
+
+      const exactPosMs = this.getCurrentPositionMs();
+      const wasPlaying = this.isBackendOrLocalPlaying();
+      const seq = this.loadSeq;
+      const prevItag = this.stream.activeFormat?.itag ?? null;
+
+      if (this.stream.catalog?.formats?.length) {
+        const ranked = await rankStreamCandidates(
+          this.stream.catalog.formats,
+          normalized,
+          this.stream.videoMode
+        );
+        if (seq !== this.loadSeq) return;
+        this.stream.candidates = ranked;
+        this.stream.activeFormat = ranked[0]?.format || null;
+      }
+
+      this.syncQualityUi();
+      if (RYTM.api.previewMode) return;
+
+      const desired = this.stream.candidates[0]?.format || null;
+      if (prevItag && desired?.itag && prevItag === desired.itag) return;
+
+      this.bindCandidateAt(0, exactPosMs, seq, wasPlaying);
+    }
+
+    handleVideoLoadError() {
+      const seq = this.loadSeq;
+      const videoEl = this.getVideoEl();
+      if (!videoEl || !videoEl.getAttribute("src")) return;
+
+      const resumeMs = this.getCurrentPositionMs();
+      const nextIdx = this.stream.candidateIdx + 1;
+      if (nextIdx < this.stream.candidates.length) {
+        this.bindCandidateAt(nextIdx, resumeMs, seq, this.isBackendOrLocalPlaying());
         return;
       }
 
-      if (previewPoster) previewPoster.classList.add("hidden");
-      videoEl.onerror = () => {
-        this.hooks.toast && this.hooks.toast("error", "Video stream failed to load.");
-      };
-      videoEl.src = RYTM.api.videoStreamUrl(this.currentVideo.id);
-      videoEl.playbackRate = this.playbackRate;
-      videoEl.addEventListener("loadedmetadata", () => {
-        if (typeof startPositionMs === "number" && startPositionMs > 0) {
-          videoEl.currentTime = startPositionMs / 1000;
-        }
-        videoEl.play().catch(() => {});
-      }, { once: true });
+      // If candidates exhausted (or catalog failed), try one unpinned generic progressive fallback before audio-only.
+      if (this.stream.candidates.length > 0 && !this.stream.triedGenericFallback) {
+        this.stream.triedGenericFallback = true;
+        this.stream.candidates.push({ format: { height: 360, codec: "avc1", is_muxed: true }, capability: { supported: true } });
+        this.bindCandidateAt(this.stream.candidates.length - 1, resumeMs, seq, this.isBackendOrLocalPlaying());
+        return;
+      }
+
+      this.stream.audioOnly = true;
+      this.stopSyncLoop();
+      const msg = this.isSyncedNative()
+        ? tr("yt_audio_only_synced", "Video stream unavailable — Native Rust audio continues playing.")
+        : tr("yt_video_error", "Video stream failed to load.");
+      this.setOverlayState({ loading: false, error: msg });
     }
 
-    seekToMs(ms) {
-      const dur = this.currentVideo?.duration_ms || 1;
-      const clamped = Math.max(0, Math.min(dur, ms));
-      const videoEl = this.root?.querySelector("#ytVideoEl");
+    onBackendState(snap) {
+      if (!snap) return;
+      this.latestSnapshot = snap;
+
+      if (typeof snap.volume === "number") {
+        this.volumeState.volume = Math.max(0, Math.min(1, snap.volume));
+      }
+      if (typeof snap.muted === "boolean") {
+        this.volumeState.muted = snap.muted;
+      }
+      if (typeof snap.playback_rate === "number" && snap.playback_rate > 0) {
+        this.playbackRate = snap.playback_rate;
+      }
+      if (typeof snap.sync_epoch === "number" && snap.sync_epoch > 0) {
+        this.sync.syncEpoch = snap.sync_epoch;
+      }
+
+      const axis = RYTM.api.normalizeAxis(snap.axis);
+      if (axis === "youtube") {
+        const nextMode = snap.video_mode || this.stream.videoMode || "muxed_browser";
+        const modeChanged = nextMode !== this.stream.videoMode;
+        this.stream.videoMode = nextMode;
+
+        if (snap.current_video && this.currentVideo && snap.current_video.id === this.currentVideo.id) {
+          this.sync.anchor = {
+            media_id: snap.current_video.id,
+            sync_epoch: snap.sync_epoch || this.sync.syncEpoch,
+            seq: this.sync.anchor?.seq || 0,
+            media_pts_ms: Number(snap.position_ms) || 0,
+            rate: Number(snap.playback_rate) || this.playbackRate || 1.0,
+            running: isPlayingState(snap),
+            receivedPerfMs: performance.now()
+          };
+        }
+
+        const videoEl = this.getVideoEl();
+        if (videoEl && !RYTM.api.previewMode) {
+          this.applyAudioOwnershipToElement(videoEl);
+          if (this.isSyncedNative()) {
+            const shouldPlay = isPlayingState(snap);
+            if (shouldPlay && videoEl.paused && videoEl.readyState >= 2) {
+              videoEl.play().catch(() => {});
+            } else if (!shouldPlay && !videoEl.paused) {
+              videoEl.pause();
+            }
+          }
+          if (modeChanged && nextMode === "audio_only") {
+            this.stream.audioOnly = true;
+            this.setOverlayState({
+              loading: false,
+              error: tr("yt_audio_only_synced", "Audio-only fallback active — Native Rust audio playing.")
+            });
+          } else if (modeChanged && this.stream.catalog?.formats?.length && this.currentVideo && nextMode !== "audio_only") {
+            const seq = this.loadSeq;
+            const curItag = this.stream.activeFormat?.itag;
+            const resumeMs = this.getCurrentPositionMs();
+            const playing = isPlayingState(snap);
+            rankStreamCandidates(this.stream.catalog.formats, this.stream.preferredQuality, nextMode).then((ranked) => {
+              if (seq !== this.loadSeq || !ranked.length) return;
+              this.stream.candidates = ranked;
+              if (ranked[0]?.format?.itag && ranked[0].format.itag !== curItag) {
+                this.bindCandidateAt(0, resumeMs, seq, playing);
+              }
+            }).catch(() => {});
+          }
+        }
+      }
+
+      if (this.activeTab === "cinema") {
+        this.syncVolumeUi();
+        this.syncPlayPauseUi();
+        this.syncModeBadgeUi();
+        const rateSel = this.root?.querySelector("#ytRateSelect");
+        if (rateSel && document.activeElement !== rateSel) {
+          rateSel.value = String(this.playbackRate);
+        }
+      }
+    }
+
+    onVideoSyncFrame(frame) {
+      if (!frame || !this.currentVideo || frame.media_id !== this.currentVideo.id) return;
+      if (this.sync.syncEpoch && frame.sync_epoch && frame.sync_epoch < this.sync.syncEpoch) return;
+      if (frame.sync_epoch) this.sync.syncEpoch = frame.sync_epoch;
+
+      this.sync.anchor = {
+        media_id: frame.media_id,
+        sync_epoch: frame.sync_epoch || this.sync.syncEpoch,
+        seq: Number(frame.seq) || 0,
+        media_pts_ms: Number(frame.media_pts_ms) || 0,
+        rate: Number(frame.rate) || this.playbackRate || 1.0,
+        running: Boolean(frame.running),
+        receivedPerfMs: performance.now()
+      };
+
+      if (this.isSyncedNative()) {
+        const videoEl = this.getVideoEl();
+        if (videoEl) {
+          if (frame.running && videoEl.paused && videoEl.readyState >= 2) {
+            videoEl.play().catch(() => {});
+          } else if (!frame.running && !videoEl.paused) {
+            videoEl.pause();
+          }
+        }
+        this.syncPlayPauseUi();
+        this.updateTimelineHud();
+      }
+    }
+
+    startSyncLoop() {
+      this.stopSyncLoop();
+      const videoEl = this.getVideoEl();
+      if (!videoEl || RYTM.api.previewMode) return;
+
+      if (typeof videoEl.requestVideoFrameCallback === "function") {
+        const onFrame = () => {
+          this.sync.rvfcId = videoEl.requestVideoFrameCallback(onFrame);
+          this.runSyncStep(videoEl);
+        };
+        this.sync.rvfcId = videoEl.requestVideoFrameCallback(onFrame);
+      }
+
+      // Lightweight fallback / paused-state reconciler.
+      this.sync.fallbackTimer = setInterval(() => {
+        if (!this.isSyncedNative()) return;
+        if (typeof videoEl.requestVideoFrameCallback !== "function" || videoEl.paused) {
+          this.runSyncStep(videoEl);
+        }
+      }, 120);
+    }
+
+    stopSyncLoop() {
+      const videoEl = this.getVideoEl();
+      if (this.sync.rvfcId !== null && videoEl && typeof videoEl.cancelVideoFrameCallback === "function") {
+        try { videoEl.cancelVideoFrameCallback(this.sync.rvfcId); } catch (_) {}
+      }
+      this.sync.rvfcId = null;
+      clearInterval(this.sync.fallbackTimer);
+      this.sync.fallbackTimer = null;
+    }
+
+    runSyncStep(videoEl) {
+      if (!this.isSyncedNative() || !this.currentVideo || !this.sync.anchor) return;
+      if (this.sync.anchor.media_id !== this.currentVideo.id) return;
+      if (videoEl.readyState < 2 || this.scrubbing) return;
+
+      const now = performance.now();
+      const anchor = this.sync.anchor;
+      const targetMs = anchor.running
+        ? anchor.media_pts_ms + (now - anchor.receivedPerfMs) * (anchor.rate || this.playbackRate || 1.0)
+        : anchor.media_pts_ms;
+
+      if (this.abLoop && targetMs >= this.abLoop[1]) {
+        this.seekToMs(this.abLoop[0]);
+        return;
+      }
+
+      if (this.checkSponsorBlock(targetMs)) return;
+
+      const videoMs = (videoEl.currentTime || 0) * 1000;
+      const driftMs = targetMs - videoMs;
+      const fps = Math.max(15, Number(this.stream.activeFormat?.fps) || 30);
+      const deadbandMs = Math.max(SYNC_CFG.deadbandMinMs, 500 / fps);
+
+      if (!anchor.running) {
+        if (!videoEl.paused) videoEl.pause();
+        if (Math.abs(driftMs) > deadbandMs && now - this.sync.lastHardSeekAt >= SYNC_CFG.hardSeekCooldownMs) {
+          videoEl.currentTime = Math.max(0, targetMs / 1000);
+          this.sync.lastHardSeekAt = now;
+        }
+        if (Math.abs(videoEl.playbackRate - this.playbackRate) > 0.001) {
+          videoEl.playbackRate = this.playbackRate;
+        }
+        this.sync.driftStreak = 0;
+        return;
+      }
+
+      if (videoEl.paused) {
+        videoEl.play().catch(() => {});
+      }
+
+      if (Math.abs(driftMs) <= deadbandMs) {
+        this.sync.driftStreak = 0;
+        if (Math.abs(videoEl.playbackRate - this.playbackRate) > 0.001) {
+          videoEl.playbackRate = this.playbackRate;
+        }
+      } else if (Math.abs(driftMs) < SYNC_CFG.softMaxMs) {
+        this.sync.driftStreak = 0;
+        if (now - this.sync.lastNudgeAt >= SYNC_CFG.nudgeIntervalMs) {
+          const factor = 1 + Math.max(-SYNC_CFG.nudgeMax, Math.min(SYNC_CFG.nudgeMax, driftMs / 1200));
+          videoEl.playbackRate = Number((this.playbackRate * factor).toFixed(4));
+          this.sync.lastNudgeAt = now;
+        }
+      } else {
+        this.sync.driftStreak++;
+        if (this.sync.driftStreak >= SYNC_CFG.hardSeekFrames && now - this.sync.lastHardSeekAt >= SYNC_CFG.hardSeekCooldownMs) {
+          videoEl.currentTime = Math.max(0, targetMs / 1000);
+          videoEl.playbackRate = this.playbackRate;
+          this.sync.driftStreak = 0;
+          this.sync.lastHardSeekAt = now;
+        }
+      }
+      this.updateTimelineHud();
+    }
+
+    ensureAudioTap() {
+      if (RYTM.api.previewMode || this.isSyncedNative()) return;
+      const videoEl = this.getVideoEl();
+      if (!videoEl || videoEl.paused) return;
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+
+      try {
+        if (!this.audioTap.ctx) {
+          this.audioTap.ctx = new AudioCtx();
+          this.audioTap.analyser = this.audioTap.ctx.createAnalyser();
+          this.audioTap.analyser.fftSize = 128;
+          this.audioTap.analyser.smoothingTimeConstant = 0.72;
+          this.audioTap.bins = new Uint8Array(this.audioTap.analyser.frequencyBinCount);
+        }
+        if (!this.audioTap.source) {
+          this.audioTap.source = this.audioTap.ctx.createMediaElementSource(videoEl);
+          this.audioTap.source.connect(this.audioTap.analyser);
+          this.audioTap.analyser.connect(this.audioTap.ctx.destination);
+        }
+        if (this.audioTap.ctx.state === "suspended") {
+          this.audioTap.ctx.resume().catch(() => {});
+        }
+      } catch (_) {
+        return;
+      }
+
+      if (this.audioTap.rafId) return;
+      const pump = () => {
+        if (this.isSyncedNative() || RYTM.api.previewMode || videoEl.paused) {
+          this.audioTap.rafId = null;
+          return;
+        }
+        this.audioTap.rafId = requestAnimationFrame(pump);
+        if (document.hidden || !this.audioTap.analyser) return;
+
+        this.audioTap.analyser.getByteFrequencyData(this.audioTap.bins);
+        const len = this.audioTap.bins.length;
+        const bands = new Array(64);
+        let peak = 0;
+        for (let i = 0; i < 64; i++) {
+          const srcIdx = Math.min(len - 1, Math.floor((i / 64) * len));
+          const val = this.audioTap.bins[srcIdx] / 255;
+          bands[i] = val;
+          if (val > peak) peak = val;
+        }
+        const payload = { bands, peak, position_ms: this.getCurrentPositionMs() };
+        RYTM.visualizer && RYTM.visualizer.pushSpectrum(payload);
+        RYTM.miniPlayer && RYTM.miniPlayer.pushSpectrum(payload);
+      };
+      this.audioTap.rafId = requestAnimationFrame(pump);
+    }
+
+    stopAudioTap() {
+      if (this.audioTap.rafId) {
+        cancelAnimationFrame(this.audioTap.rafId);
+        this.audioTap.rafId = null;
+      }
+    }
+
+    togglePlayPause() {
+      if (!this.currentVideo) return;
+      if (RYTM.api.previewMode) {
+        this.previewPlaying = !this.previewPlaying;
+        this.syncPlayPauseUi();
+        return;
+      }
+      if (this.isSyncedNative()) {
+        const playing = this.isBackendOrLocalPlaying();
+        (playing ? RYTM.api.pause() : RYTM.api.resume())
+          .then((snap) => snap && this.onBackendState(snap))
+          .catch(() => {});
+        const videoEl = this.getVideoEl();
+        if (videoEl) {
+          if (playing && !videoEl.paused) videoEl.pause();
+          else if (!playing && videoEl.paused) videoEl.play().catch(() => {});
+        }
+        return;
+      }
+      const videoEl = this.getVideoEl();
+      if (!videoEl) return;
+      if (videoEl.paused) {
+        videoEl.play().catch(() => {});
+        RYTM.api.resume().catch(() => {});
+      } else {
+        videoEl.pause();
+        RYTM.api.pause().catch(() => {});
+      }
+    }
+
+    seekToMs(ms, { notifyBackend = true } = {}) {
+      const dur = this.getDurationMs() || 1;
+      const clamped = Math.max(0, Math.min(dur, Math.round(ms)));
+      const videoEl = this.getVideoEl();
+
       if (videoEl && !RYTM.api.previewMode && Number.isFinite(videoEl.duration)) {
         videoEl.currentTime = clamped / 1000;
       }
       this.previewPosMs = clamped;
+
+      if (this.isSyncedNative()) {
+        if (this.sync.anchor && this.sync.anchor.media_id === this.currentVideo?.id) {
+          this.sync.anchor.media_pts_ms = clamped;
+          this.sync.anchor.receivedPerfMs = performance.now();
+        }
+        if (notifyBackend) {
+          RYTM.api.seek(clamped).then((snap) => snap && this.onBackendState(snap)).catch(() => {});
+        }
+      } else if (notifyBackend && !RYTM.api.previewMode) {
+        RYTM.api.seek(clamped).catch(() => {});
+      }
+
       this.updateTimelineHud();
+    }
+
+    seekByMs(deltaMs) {
+      this.seekToMs(this.getCurrentPositionMs() + deltaMs);
+    }
+
+    setVolume(volume, muted = undefined) {
+      const clamped = Math.max(0, Math.min(1, Number(volume)));
+      this.volumeState.volume = clamped;
+      if (typeof muted === "boolean") this.volumeState.muted = muted;
+      else if (clamped > 0 && this.volumeState.muted) this.volumeState.muted = false;
+
+      const videoEl = this.getVideoEl();
+      if (videoEl && !RYTM.api.previewMode && !this.isSyncedNative()) {
+        videoEl.muted = Boolean(this.volumeState.muted);
+        videoEl.volume = this.volumeState.volume;
+      }
+      this.syncVolumeUi();
+      RYTM.api.setVolume({
+        volume: this.volumeState.volume,
+        muted: this.volumeState.muted
+      }).catch(() => {});
+    }
+
+    toggleMute() {
+      this.setVolume(this.volumeState.volume, !this.volumeState.muted);
+    }
+
+    setPlaybackRate(rate) {
+      const next = Math.max(0.25, Math.min(4.0, Number(rate) || 1.0));
+      this.playbackRate = next;
+      const videoEl = this.getVideoEl();
+      if (videoEl) videoEl.playbackRate = next;
+      const rateSel = this.root?.querySelector("#ytRateSelect");
+      if (rateSel) rateSel.value = String(next);
+      RYTM.api.setVolume({ playback_rate: next }).catch(() => {});
+    }
+
+    toggleTheater() {
+      this.theater = !this.theater;
+      this.root?.querySelector(".yt-cinema-grid")?.classList.toggle("theater", this.theater);
+      this.root?.querySelector(".yt-stage-card")?.classList.toggle("theater", this.theater);
+      this.root?.querySelector("#ytPlayerFrame")?.classList.toggle("theater", this.theater);
+      this.root?.querySelector("#ytTheaterBtn")?.classList.toggle("active", this.theater);
+    }
+
+    toggleFullscreen() {
+      const frame = this.root?.querySelector("#ytPlayerFrame");
+      if (!frame) return;
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      } else if (frame.requestFullscreen) {
+        frame.requestFullscreen().catch(() => {});
+      }
+    }
+
+    async togglePip() {
+      const videoEl = this.getVideoEl();
+      if (!videoEl || RYTM.api.previewMode) return;
+      try {
+        if (document.pictureInPictureElement) {
+          await document.exitPictureInPicture();
+        } else if (document.pictureInPictureEnabled && videoEl.requestPictureInPicture && videoEl.readyState >= 1) {
+          await videoEl.requestPictureInPicture();
+        }
+      } catch (_) {}
+    }
+
+    async toggleCaptions(forceLang = null) {
+      if (forceLang !== null) {
+        this.captions.activeLang = forceLang;
+        this.captions.enabled = true;
+      } else {
+        this.captions.enabled = !this.captions.enabled;
+      }
+      if (this.captions.enabled && !this.captions.activeLang && this.captions.tracks.length) {
+        const locale = (RYTM.i18n?.getLocale?.() || "en").slice(0, 2);
+        const preferred = this.captions.tracks.find((c) => c.lang_code.startsWith(locale)) || this.captions.tracks[0];
+        this.captions.activeLang = preferred.lang_code;
+      }
+      this.syncCaptionControls();
+      if (this.captions.enabled && this.captions.activeLang) {
+        await this.loadActiveCaptions();
+      } else {
+        this.renderCaptionCue(this.getCurrentPositionMs());
+      }
+    }
+
+    async loadActiveCaptions() {
+      const v = this.currentVideo;
+      const lang = this.captions.activeLang;
+      if (!v || !lang) return;
+      const seq = this.loadSeq;
+      try {
+        const vtt = await RYTM.api.request(
+          "GET",
+          `/api/youtube/captions/${encodeURIComponent(v.id)}?lang=${encodeURIComponent(lang)}`
+        );
+        if (seq !== this.loadSeq) return;
+        this.captions.cues = parseVttCues(vtt);
+        this.attachVttTrackToVideo(vtt, lang);
+        this.renderCaptionCue(this.getCurrentPositionMs());
+      } catch (_) {
+        if (seq !== this.loadSeq) return;
+        this.captions.cues = [];
+        this.renderCaptionCue(0);
+      }
+    }
+
+    attachVttTrackToVideo(vttText, lang) {
+      const videoEl = this.getVideoEl();
+      if (!videoEl || RYTM.api.previewMode) return;
+      if (this.captions.vttBlobUrl) {
+        try { URL.revokeObjectURL(this.captions.vttBlobUrl); } catch (_) {}
+        this.captions.vttBlobUrl = null;
+      }
+      videoEl.querySelectorAll("track").forEach((t) => t.remove());
+      const blob = new Blob([String(vttText || "")], { type: "text/vtt" });
+      const url = URL.createObjectURL(blob);
+      this.captions.vttBlobUrl = url;
+      const track = document.createElement("track");
+      track.kind = "captions";
+      track.srclang = lang;
+      track.label = lang;
+      track.src = url;
+      track.default = true;
+      videoEl.appendChild(track);
+      // Keep native rendering hidden so our themed #ytCaptionOverlay displays cleanly without duplication.
+      if (track.track) track.track.mode = "hidden";
+    }
+
+    renderCaptionCue(posMs) {
+      const overlay = this.root?.querySelector("#ytCaptionOverlay");
+      if (!overlay) return;
+      if (!this.captions.enabled || !this.captions.cues.length) {
+        overlay.classList.add("hidden");
+        overlay.textContent = "";
+        return;
+      }
+      const cue = this.captions.cues.find((c) => posMs >= c.startMs && posMs <= c.endMs);
+      if (!cue) {
+        overlay.classList.add("hidden");
+        overlay.textContent = "";
+        return;
+      }
+      overlay.textContent = cue.text;
+      overlay.classList.remove("hidden");
     }
 
     checkSponsorBlock(posMs) {
@@ -209,11 +1393,15 @@
           this.skippedUuids.add(seg.uuid);
           const savedSec = Math.max(1, Math.round((seg.end_ms - posMs) / 1000));
           this.seekToMs(seg.end_ms);
-          const msg = RYTM.i18n.t("sponsor_skipped", { cat: seg.category, sec: savedSec });
+          const msg = tr("sponsor_skipped", "SponsorBlock skipped {cat} (saved {sec}s)", {
+            cat: seg.category,
+            sec: savedSec
+          });
           this.hooks.toast && this.hooks.toast("sponsor", msg);
-          break;
+          return true;
         }
       }
+      return false;
     }
 
     async triggerHandoffToMusic() {
@@ -225,27 +1413,111 @@
       }
     }
 
+    handleMediaKey(e) {
+      if (!e || e.ctrlKey || e.metaKey || e.altKey) return false;
+      const activeTag = document.activeElement?.tagName;
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) return false;
+      if (this.activeTab !== "cinema" || !this.currentVideo) return false;
+
+      const key = e.key;
+      const lower = key.toLowerCase();
+
+      if (key === " " || lower === "k") {
+        e.preventDefault();
+        this.togglePlayPause();
+        return true;
+      }
+      if (lower === "j") {
+        e.preventDefault();
+        this.seekByMs(-10000);
+        return true;
+      }
+      if (lower === "l") {
+        e.preventDefault();
+        this.seekByMs(10000);
+        return true;
+      }
+      if (key === "ArrowLeft") {
+        e.preventDefault();
+        this.seekByMs(-5000);
+        return true;
+      }
+      if (key === "ArrowRight") {
+        e.preventDefault();
+        this.seekByMs(5000);
+        return true;
+      }
+      if (key === "ArrowUp") {
+        e.preventDefault();
+        this.setVolume(this.volumeState.volume + 0.05);
+        return true;
+      }
+      if (key === "ArrowDown") {
+        e.preventDefault();
+        this.setVolume(this.volumeState.volume - 0.05);
+        return true;
+      }
+      if (lower === "f") {
+        e.preventDefault();
+        this.toggleFullscreen();
+        return true;
+      }
+      if (lower === "t") {
+        e.preventDefault();
+        this.toggleTheater();
+        return true;
+      }
+      if (lower === "c") {
+        e.preventDefault();
+        this.toggleCaptions();
+        return true;
+      }
+      if (lower === "m" && !e.shiftKey) {
+        e.preventDefault();
+        this.toggleMute();
+        return true;
+      }
+      if (key >= "0" && key <= "9") {
+        e.preventDefault();
+        const dur = this.getDurationMs();
+        if (dur > 0) this.seekToMs((Number(key) / 10) * dur);
+        return true;
+      }
+      return false;
+    }
+
     renderShell() {
       if (!this.root) return;
-      const t = RYTM.i18n.t;
+      const existing = this.root.querySelector(".yt-axis");
+      if (existing) {
+        this.refreshShellI18n();
+        return;
+      }
+
       this.root.innerHTML = `
         <div class="yt-axis">
           <div class="yt-topbar">
             <form class="yt-search-form" id="ytSearchForm">
-              <input class="text-input" id="ytSearchInput" type="text" placeholder="${escapeAttr(t("yt_search_placeholder"))}">
-              <button class="btn btn-accent btn-sm" type="submit">Search</button>
+              <input class="text-input" id="ytSearchInput" type="text" value="${escapeAttr(this.lastSearchQuery)}" placeholder="${escapeAttr(tr("yt_search_placeholder", "Search YouTube videos or paste URL..."))}">
+              <button class="btn btn-accent btn-sm" id="ytSearchSubmitBtn" type="submit">${escapeHtml(tr("yt_search_btn", "Search"))}</button>
             </form>
             <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-secondary)">
-              <span>${t("yt_hide_shorts")}</span>
-              <button class="switch ${this.hideShorts ? "on" : ""}" id="ytHideShortsBtn" type="button"></button>
+              <span id="ytHideShortsLabel">${escapeHtml(tr("yt_hide_shorts", "Hide Shorts"))}</span>
+              <button class="switch ${this.hideShorts ? "on" : ""}" id="ytHideShortsBtn" type="button" aria-label="Hide Shorts"></button>
             </label>
-            <div class="chip-row">
-              <button class="chip ${this.activeTab === "cinema" ? "active" : ""}" data-yt-sub="cinema" type="button">${t("yt_cinema")}</button>
-              <button class="chip ${this.activeTab === "subscriptions" ? "active" : ""}" data-yt-sub="subscriptions" type="button">${t("yt_subs")}</button>
-              <button class="chip ${this.activeTab === "watch-later" ? "active" : ""}" data-yt-sub="watch-later" type="button">${t("yt_watch_later")}</button>
+            <div class="chip-row" id="ytTopTabRow">
+              <button class="chip ${this.activeTab === "home" ? "active" : ""}" data-yt-sub="home" type="button">${escapeHtml(tr("yt_home", "Home"))}</button>
+              <button class="chip ${this.activeTab === "cinema" ? "active" : ""}" data-yt-sub="cinema" type="button">${escapeHtml(tr("yt_cinema", "Cinema Player"))}</button>
+              <button class="chip ${this.activeTab === "subscriptions" ? "active" : ""}" data-yt-sub="subscriptions" type="button">${escapeHtml(tr("yt_subs", "Subscriptions"))}</button>
+              <button class="chip ${this.activeTab === "watch-later" ? "active" : ""}" data-yt-sub="watch-later" type="button">${escapeHtml(tr("yt_watch_later", "Watch Later"))}</button>
+              <button class="chip ${this.activeTab === "search" ? "active" : ""} ${(this.lastSearchQuery || this.searchResults.length || this.activeTab === "search") ? "" : "hidden"}" data-yt-sub="search" type="button">${escapeHtml(tr("yt_search_tab", "Search"))}</button>
+              <button class="chip ${this.activeTab === "channel" ? "active" : ""} ${(this.channelPage.id || this.activeTab === "channel") ? "" : "hidden"}" data-yt-sub="channel" type="button">${escapeHtml(this.channelPage.name || tr("yt_channel", "Channel"))}</button>
             </div>
           </div>
-          <div id="ytBodyMount"></div>
+          <div id="ytBodyMount">
+            <div id="ytCinemaContainer" class="${this.activeTab === "cinema" ? "" : "hidden"}"></div>
+            <div id="ytTabContainer" class="${this.activeTab === "cinema" ? "hidden" : ""}"></div>
+          </div>
         </div>
       `;
 
@@ -253,117 +1525,163 @@
         e.preventDefault();
         const q = this.root.querySelector("#ytSearchInput").value.trim();
         if (!q) return;
-        const res = await RYTM.api.searchYoutube(q, this.hideShorts).catch(() => ({ items: [] }));
-        this.searchResults = res.items || [];
-        this.activeTab = "search";
-        this.renderActiveTab();
+        await this.runSearch(q);
       });
 
       this.root.querySelector("#ytHideShortsBtn").addEventListener("click", (e) => {
         this.hideShorts = !this.hideShorts;
         e.currentTarget.classList.toggle("on", this.hideShorts);
         if (this.hooks.onHideShortsChange) this.hooks.onHideShortsChange(this.hideShorts);
+        this.onHideShortsUpdated();
       });
 
       this.root.querySelectorAll("[data-yt-sub]").forEach((btn) => {
         btn.addEventListener("click", () => this.setTab(btn.dataset.ytSub));
       });
 
+      if (this.currentVideo) {
+        this.ensureCinemaDom();
+        this.syncCinemaMetaDom();
+      }
       this.renderActiveTab();
     }
 
-    renderActiveTab() {
-      const mount = this.root?.querySelector("#ytBodyMount");
-      if (!mount) return;
-      this.root.querySelectorAll("[data-yt-sub]").forEach((b) => {
-        b.classList.toggle("active", b.dataset.ytSub === this.activeTab);
+    refreshShellI18n() {
+      const searchInput = this.root.querySelector("#ytSearchInput");
+      if (searchInput) searchInput.placeholder = tr("yt_search_placeholder", "Search YouTube videos or paste URL...");
+      const submitBtn = this.root.querySelector("#ytSearchSubmitBtn");
+      if (submitBtn) submitBtn.textContent = tr("yt_search_btn", "Search");
+      const hsLabel = this.root.querySelector("#ytHideShortsLabel");
+      if (hsLabel) hsLabel.textContent = tr("yt_hide_shorts", "Hide Shorts");
+
+      const tabLabels = {
+        home: tr("yt_home", "Home"),
+        cinema: tr("yt_cinema", "Cinema Player"),
+        subscriptions: tr("yt_subs", "Subscriptions"),
+        "watch-later": tr("yt_watch_later", "Watch Later"),
+        search: tr("yt_search_tab", "Search")
+      };
+      this.root.querySelectorAll("[data-yt-sub]").forEach((btn) => {
+        const lbl = tabLabels[btn.dataset.ytSub];
+        if (lbl) btn.textContent = lbl;
       });
 
-      if (this.activeTab === "subscriptions") {
-        this.renderSubscriptionsTab(mount);
-        return;
+      if (this.currentVideo) {
+        this.syncCinemaMetaDom();
       }
-      if (this.activeTab === "watch-later") {
-        this.renderWatchLaterTab(mount);
-        return;
+      if (this.activeTab !== "cinema") {
+        this.renderActiveTab();
       }
-      if (this.activeTab === "search") {
-        this.renderSearchTab(mount);
-        return;
-      }
-      this.renderCinemaTab(mount);
     }
 
-    renderCinemaTab(mount) {
-      const t = RYTM.i18n.t;
-      const v = this.currentVideo;
-      if (!v) {
-        mount.innerHTML = `<div class="section-sub" style="padding:30px">Search any YouTube video above to launch RustYoutube Cinema.</div>`;
+    renderActiveTab() {
+      const cinemaWrap = this.root?.querySelector("#ytCinemaContainer");
+      const tabWrap = this.root?.querySelector("#ytTabContainer");
+      if (!cinemaWrap || !tabWrap) return;
+
+      this.syncTabButtons();
+      const isCinema = this.activeTab === "cinema";
+      cinemaWrap.classList.toggle("hidden", !isCinema);
+      tabWrap.classList.toggle("hidden", isCinema);
+
+      if (isCinema) {
+        if (this.currentVideo) {
+          this.ensureCinemaDom();
+        } else {
+          cinemaWrap.innerHTML = `<div class="section-sub" style="padding:30px">${escapeHtml(tr("yt_empty_cinema", "Choose any video from Home or Search to launch Cinema."))}</div>`;
+        }
         return;
       }
-      const isSub = this.subscriptions.some((s) => s.channel_id === v.channel_id);
-      const isSaved = this.watchLater.some((w) => w.id === v.id);
-      const chapters = Array.isArray(v.chapters) ? v.chapters : [];
 
-      mount.innerHTML = `
-        <div class="yt-cinema-grid ${this.drawerOpen ? "" : "drawer-collapsed"}">
-          <div class="yt-stage-card">
+      if (this.activeTab === "subscriptions") {
+        this.renderSubscriptionsTab(tabWrap);
+      } else if (this.activeTab === "watch-later") {
+        this.renderWatchLaterTab(tabWrap);
+      } else if (this.activeTab === "search") {
+        this.renderSearchTab(tabWrap);
+      } else if (this.activeTab === "channel") {
+        this.renderChannelTab(tabWrap);
+      } else {
+        this.renderHomeTab(tabWrap);
+      }
+    }
+
+    ensureCinemaDom() {
+      const container = this.root?.querySelector("#ytCinemaContainer");
+      if (!container || !this.currentVideo) return;
+      if (container.querySelector("#ytVideoEl")) return;
+
+      container.innerHTML = `
+        <div class="yt-cinema-grid ${this.drawerOpen ? "" : "drawer-collapsed"} ${this.theater ? "theater" : ""}">
+          <div class="yt-stage-card ${this.theater ? "theater" : ""}">
             <canvas class="yt-glow-canvas" id="ytGlowCanvas" width="320" height="180"></canvas>
-            <div class="yt-player-frame">
+            <div class="yt-player-frame ${this.theater ? "theater" : ""}" id="ytPlayerFrame">
               <video class="yt-video" id="ytVideoEl" playsinline preload="metadata"></video>
               <div class="yt-preview-poster hidden" id="ytPreviewPoster">
-                <img src="${escapeAttr(v.thumbnail_url)}" alt="" style="width:160px;border-radius:12px;border:1px solid var(--border-strong)">
-                <div style="font-weight:650;font-size:15px">${escapeHtml(v.title)}</div>
-                <div class="mono" style="font-size:11px;color:var(--accent-secondary)">STANDALONE CINEMA PREVIEW · LIVE STREAM WIRED TO /api/stream/video/${escapeHtml(v.id)}</div>
+                <img id="ytPosterImg" src="" alt="" style="width:160px;border-radius:12px;border:1px solid var(--border-strong)">
+                <div id="ytPosterTitle" style="font-weight:650;font-size:15px"></div>
+                <div id="ytPosterSub" class="mono" style="font-size:11px;color:var(--accent-secondary)"></div>
+              </div>
+              <div class="yt-caption-overlay hidden" id="ytCaptionOverlay" aria-live="polite"></div>
+              <div class="yt-loading-overlay hidden" id="ytLoadingOverlay">
+                <div class="yt-spinner" aria-hidden="true"></div>
+                <span class="mono" id="ytLoadingLabel" style="font-size:11.5px">${escapeHtml(tr("yt_buffering", "Buffering stream..."))}</span>
+              </div>
+              <div class="yt-error-overlay hidden" id="ytErrorOverlay">
+                <div id="ytErrorMsg" style="font-size:13px;font-weight:600"></div>
+                <button class="btn btn-accent btn-sm" id="ytRetryBtn" type="button">${escapeHtml(tr("yt_retry", "Retry Video"))}</button>
               </div>
             </div>
 
             <div class="yt-hud">
               <div class="yt-scrubber" id="ytScrubber">
-                <div class="yt-scrub-buf" id="ytScrubBuf" style="width:100%"></div>
+                <div class="yt-scrub-buf" id="ytScrubBuf" style="width:0%"></div>
                 <div class="yt-scrub-fill" id="ytScrubFill" style="width:0%"></div>
                 <div id="ytScrubMarkers"></div>
+                <div class="yt-hover-preview hidden" id="ytHoverPreview">0:00</div>
               </div>
 
               <div class="yt-controls-bar">
                 <div class="yt-controls-group">
                   <button class="btn btn-sm btn-accent" id="ytPlayPauseBtn" type="button">❚❚</button>
-                  <span class="mono" id="ytTimeDisplay" style="font-size:11.5px;color:var(--text-secondary)">0:00 / ${fmtTime(v.duration_ms)}</span>
-                  <select class="tb-pill-btn" id="ytRateSelect" aria-label="Playback Rate" style="cursor:pointer">
-                    ${RATES.map((r) => `<option value="${r}" ${r === this.playbackRate ? "selected" : ""}>${r.toFixed(2).replace(/\.00$/, "")}×</option>`).join("")}
-                  </select>
-                  <button class="btn btn-sm" id="ytAbBtn" type="button">${this.abLoop ? t("yt_ab_clear") : (this.pendingA !== null ? t("yt_ab_set_b") : t("yt_ab_set_a"))}</button>
+                  <span class="mono" id="ytTimeDisplay" style="font-size:11.5px;color:var(--text-secondary)">0:00 / 0:00</span>
+                  <button class="tb-icon-btn" id="ytMuteBtn" type="button" title="Mute (M)">🔊</button>
+                  <input class="vol-slider" id="ytVolumeSlider" type="range" min="0" max="100" value="85" aria-label="Video Volume" style="width:76px">
+                  <span class="tag-pill hidden" id="ytSyncBadge"></span>
                 </div>
 
                 <div class="yt-controls-group">
+                  <select class="tb-pill-btn" id="ytQualitySelect" aria-label="Video Quality" style="cursor:pointer">
+                    ${QUALITY_OPTIONS.map((q) => `<option value="${q}">${escapeHtml(formatQualityLabel(q))}</option>`).join("")}
+                  </select>
+                  <select class="tb-pill-btn" id="ytRateSelect" aria-label="Playback Rate" style="cursor:pointer">
+                    ${RATES.map((r) => `<option value="${r}">${r.toFixed(2).replace(/\.00$/, "")}×</option>`).join("")}
+                  </select>
+                  <button class="btn btn-sm" id="ytAbBtn" type="button"></button>
+                  <button class="btn btn-sm" id="ytCcBtn" type="button" title="Captions (C)">CC</button>
+                  <select class="tb-pill-btn hidden" id="ytCcLangSelect" aria-label="Caption Language" style="cursor:pointer"></select>
+                  <button class="btn btn-sm" id="ytPipBtn" type="button" title="Picture-in-Picture">PiP</button>
+                  <button class="btn btn-sm" id="ytTheaterBtn" type="button" title="Theater Mode (T)">${escapeHtml(tr("yt_theater", "Theater"))}</button>
+                  <button class="btn btn-sm" id="ytFullscreenBtn" type="button" title="Fullscreen (F)">⛶</button>
                   <button class="handoff-cta" id="ytHandoffBtn" type="button" title="Seamless Audio Handoff (M)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-                    <span>${t("yt_handoff_music")}</span>
+                    <span id="ytHandoffLabel">${escapeHtml(tr("yt_handoff_music", "Switch to Music (M)"))}</span>
                     <span class="mono" id="ytHandoffStamp" style="opacity:0.85">0:00</span>
                   </button>
-                  <button class="btn btn-sm" id="ytDrawerToggleBtn" type="button">${t("yt_toggle_drawer")}</button>
+                  <button class="btn btn-sm" id="ytDrawerToggleBtn" type="button">${escapeHtml(tr("yt_toggle_drawer", "Drawer"))}</button>
                 </div>
               </div>
 
-              ${chapters.length ? `
-                <div class="chapter-rail" id="ytChapterRail">
-                  ${chapters.map((ch, idx) => `
-                    <button class="chapter-pill" data-ch-idx="${idx}" data-ch-ms="${ch.start_ms}" type="button">
-                      <span class="mono" style="color:var(--accent-luminous)">${fmtTime(ch.start_ms)}</span>
-                      <span>${escapeHtml(ch.title)}</span>
-                    </button>
-                  `).join("")}
-                </div>
-              ` : ""}
+              <div class="chapter-rail hidden" id="ytChapterRail"></div>
 
               <div class="section-bar" style="padding-top:6px;border-top:1px solid var(--border-hairline)">
                 <div style="min-width:0">
-                  <div style="font-size:16px;font-weight:650">${escapeHtml(v.title)}</div>
-                  <div class="section-sub">${escapeHtml(v.channel)} ${v.view_count_text ? `· ${escapeHtml(v.view_count_text)}` : ""} ${v.published_text ? `· ${escapeHtml(v.published_text)}` : ""}</div>
+                  <div id="ytTitleText" style="font-size:16px;font-weight:650"></div>
+                  <div class="section-sub" id="ytMetaSubText"></div>
                 </div>
                 <div class="yt-controls-group">
-                  <button class="btn btn-sm ${isSub ? "btn-accent" : ""}" id="ytSubBtn" type="button">${isSub ? t("yt_subscribed") : t("yt_subscribe")}</button>
-                  <button class="btn btn-sm ${isSaved ? "btn-accent" : ""}" id="ytWatchLaterBtn" type="button">${isSaved ? t("yt_saved") : t("yt_save_later")}</button>
+                  <button class="btn btn-sm" id="ytSubBtn" type="button"></button>
+                  <button class="btn btn-sm" id="ytWatchLaterBtn" type="button"></button>
                 </div>
               </div>
             </div>
@@ -371,66 +1689,342 @@
 
           <aside class="yt-drawer ${this.drawerOpen ? "" : "hidden"}" id="ytDrawerAside">
             <div class="chip-row">
-              <button class="chip ${this.drawerMode === "related" ? "active" : ""}" data-drawer="related" type="button">${t("yt_related")}</button>
-              <button class="chip ${this.drawerMode === "info" ? "active" : ""}" data-drawer="info" type="button">${t("yt_transcript")}</button>
+              <button class="chip ${this.drawerMode === "related" ? "active" : ""}" data-drawer="related" type="button">${escapeHtml(tr("yt_related", "Related Videos"))}</button>
+              <button class="chip ${this.drawerMode === "comments" ? "active" : ""}" data-drawer="comments" type="button">${escapeHtml(tr("yt_comments", "Comments"))}</button>
+              <button class="chip ${this.drawerMode === "info" ? "active" : ""}" data-drawer="info" type="button">${escapeHtml(tr("yt_transcript", "Description & Chapters"))}</button>
             </div>
             <div id="ytDrawerBody"></div>
           </aside>
         </div>
       `;
 
+      this.videoElRef = container.querySelector("#ytVideoEl");
       this.bindCinemaEvents();
-      this.renderScrubMarkers();
-      this.renderDrawerBody();
-      this.updateTimelineHud();
+    }
+
+    syncCinemaMetaDom() {
+      const v = this.currentVideo;
+      if (!v || !this.root) return;
+
+      const posterImg = this.root.querySelector("#ytPosterImg");
+      const posterTitle = this.root.querySelector("#ytPosterTitle");
+      const posterSub = this.root.querySelector("#ytPosterSub");
+      if (posterImg && v.thumbnail_url) posterImg.src = v.thumbnail_url;
+      if (posterTitle) posterTitle.textContent = v.title || "";
+      if (posterSub) posterSub.textContent = `ULTRAFASTYT CINEMA PREVIEW · /api/stream/video/${v.id}`;
+
+      const titleEl = this.root.querySelector("#ytTitleText");
+      const subEl = this.root.querySelector("#ytMetaSubText");
+      if (titleEl) titleEl.textContent = v.title || "";
+      if (subEl) {
+        const metaParts = [];
+        if (v.view_count_text) metaParts.push(escapeHtml(v.view_count_text));
+        if (v.published_text) metaParts.push(escapeHtml(v.published_text));
+        if (this.videoMeta?.like_count_text) metaParts.push(`♥ ${escapeHtml(this.videoMeta.like_count_text)}`);
+        if (this.videoMeta?.is_live) metaParts.push("LIVE");
+        const chanId = v.channel_id || v.channel;
+        const chanHtml = v.channel
+          ? `<button class="yt-channel-link" id="ytOpenChannelBtn" type="button" style="color:var(--text-primary);font-weight:600;padding:0;background:none;border:none;cursor:pointer;text-decoration:underline;text-underline-offset:2px">${escapeHtml(v.channel)}</button>`
+          : "";
+        subEl.innerHTML = [chanHtml, ...metaParts].filter(Boolean).join(" · ");
+        subEl.querySelector("#ytOpenChannelBtn")?.addEventListener("click", () => {
+          if (chanId) this.openChannel(chanId, v.channel);
+        });
+      }
+
+      const subBtn = this.root.querySelector("#ytSubBtn");
+      const wlBtn = this.root.querySelector("#ytWatchLaterBtn");
+      const isSub = this.subscriptions.some((s) => s.channel_id === (v.channel_id || v.channel));
+      const isSaved = this.watchLater.some((w) => w.id === v.id);
+      if (subBtn) {
+        subBtn.classList.toggle("btn-accent", isSub);
+        subBtn.textContent = isSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
+      }
+      if (wlBtn) {
+        wlBtn.classList.toggle("btn-accent", isSaved);
+        wlBtn.textContent = isSaved ? tr("yt_saved", "Saved") : tr("yt_save_later", "Watch Later");
+      }
+
+      const abBtn = this.root.querySelector("#ytAbBtn");
+      if (abBtn) {
+        abBtn.textContent = this.abLoop
+          ? tr("yt_ab_clear", "Clear A-B")
+          : (this.pendingA !== null ? tr("yt_ab_set_b", "Set B") : tr("yt_ab_set_a", "Set A"));
+      }
+
+      const handoffLbl = this.root.querySelector("#ytHandoffLabel");
+      if (handoffLbl) handoffLbl.textContent = tr("yt_handoff_music", "Switch to Music (M)");
+      const drawerBtn = this.root.querySelector("#ytDrawerToggleBtn");
+      if (drawerBtn) drawerBtn.textContent = tr("yt_toggle_drawer", "Drawer");
+      const theaterBtn = this.root.querySelector("#ytTheaterBtn");
+      if (theaterBtn) theaterBtn.textContent = tr("yt_theater", "Theater");
+      const pipBtn = this.root.querySelector("#ytPipBtn");
+      if (pipBtn) {
+        pipBtn.title = tr("yt_pip", "PiP");
+      }
+      const fsBtn = this.root.querySelector("#ytFullscreenBtn");
+      if (fsBtn) fsBtn.title = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
+      const ccBtn = this.root.querySelector("#ytCcBtn");
+      if (ccBtn) ccBtn.title = `${tr("yt_captions", "Captions")} (C)`;
+      const qSel = this.root.querySelector("#ytQualitySelect");
+      if (qSel) qSel.setAttribute("aria-label", tr("yt_quality", "Quality"));
+      const retryBtn = this.root.querySelector("#ytRetryBtn");
+      if (retryBtn) retryBtn.textContent = tr("yt_retry", "Retry Video");
+      const loadLbl = this.root.querySelector("#ytLoadingLabel");
+      if (loadLbl) loadLbl.textContent = tr("yt_buffering", "Buffering stream...");
+
+      const drawerRel = this.root.querySelector('[data-drawer="related"]');
+      const drawerCmt = this.root.querySelector('[data-drawer="comments"]');
+      const drawerInfo = this.root.querySelector('[data-drawer="info"]');
+      if (drawerRel) drawerRel.textContent = tr("yt_related", "Related Videos");
+      if (drawerCmt) drawerCmt.textContent = tr("yt_comments", "Comments");
+      if (drawerInfo) drawerInfo.textContent = tr("yt_transcript", "Description & Chapters");
+
+      const rail = this.root.querySelector("#ytChapterRail");
+      const chapters = Array.isArray(v.chapters) ? v.chapters : [];
+      if (rail) {
+        if (!chapters.length) {
+          rail.classList.add("hidden");
+          rail.innerHTML = "";
+        } else {
+          rail.classList.remove("hidden");
+          rail.innerHTML = chapters.map((ch, idx) => `
+            <button class="chapter-pill" data-ch-idx="${idx}" data-ch-ms="${ch.start_ms}" type="button">
+              <span class="mono" style="color:var(--accent-luminous)">${fmtTime(ch.start_ms)}</span>
+              <span>${escapeHtml(ch.title)}</span>
+            </button>
+          `).join("");
+          rail.querySelectorAll("[data-ch-ms]").forEach((pill) => {
+            pill.addEventListener("click", () => this.seekToMs(Number(pill.dataset.chMs) || 0));
+          });
+        }
+      }
+
+      this.syncQualityUi();
+      this.syncVolumeUi();
+      this.syncPlayPauseUi();
+      this.syncModeBadgeUi();
+      this.syncCaptionControls();
+    }
+
+    setOverlayState({ loading = false, error = null } = {}) {
+      const loadEl = this.root?.querySelector("#ytLoadingOverlay");
+      const errEl = this.root?.querySelector("#ytErrorOverlay");
+      const errMsg = this.root?.querySelector("#ytErrorMsg");
+      if (loadEl) loadEl.classList.toggle("hidden", !loading);
+      if (errEl) errEl.classList.toggle("hidden", !error);
+      if (errMsg && error) errMsg.textContent = error;
+    }
+
+    syncPlayPauseUi() {
+      const btn = this.root?.querySelector("#ytPlayPauseBtn");
+      if (!btn) return;
+      btn.textContent = this.isBackendOrLocalPlaying() ? "❚❚" : "▶";
+    }
+
+    syncVolumeUi() {
+      const slider = this.root?.querySelector("#ytVolumeSlider");
+      const muteBtn = this.root?.querySelector("#ytMuteBtn");
+      const effVol = this.volumeState.muted ? 0 : Math.round((this.volumeState.volume ?? 0.85) * 100);
+      if (slider && document.activeElement !== slider) {
+        slider.value = String(effVol);
+      }
+      if (muteBtn) {
+        muteBtn.classList.toggle("active", Boolean(this.volumeState.muted || effVol === 0));
+        muteBtn.textContent = (this.volumeState.muted || effVol === 0) ? "🔇" : "🔊";
+      }
+    }
+
+    syncQualityUi() {
+      const sel = this.root?.querySelector("#ytQualitySelect");
+      if (!sel) return;
+      if (document.activeElement !== sel) {
+        sel.value = this.stream.preferredQuality;
+      }
+      const activeFmt = this.stream.activeFormat;
+      const autoOpt = sel.querySelector('option[value="auto"]');
+      if (autoOpt) {
+        const suffix = activeFmt && activeFmt.height ? ` (${activeFmt.height}p)` : "";
+        autoOpt.textContent = `${tr("yt_quality_auto", "Auto")}${suffix}`;
+      }
+    }
+
+    syncModeBadgeUi() {
+      const badge = this.root?.querySelector("#ytSyncBadge");
+      if (!badge) return;
+      if (this.stream.videoMode === "synced_native") {
+        badge.textContent = tr("yt_synced_native", "Synced Native Audio");
+        badge.classList.remove("hidden");
+      } else if (this.stream.activeFormat && this.stream.activeFormat.height) {
+        badge.textContent = `${this.stream.activeFormat.height}p`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+
+    syncCaptionControls() {
+      const ccBtn = this.root?.querySelector("#ytCcBtn");
+      const langSel = this.root?.querySelector("#ytCcLangSelect");
+      if (ccBtn) ccBtn.classList.toggle("btn-accent", Boolean(this.captions.enabled));
+      if (!langSel) return;
+
+      if (!this.captions.tracks.length) {
+        langSel.classList.add("hidden");
+        langSel.innerHTML = "";
+        return;
+      }
+      langSel.classList.remove("hidden");
+      langSel.innerHTML = this.captions.tracks.map((c) => `
+        <option value="${escapeAttr(c.lang_code)}" ${c.lang_code === this.captions.activeLang ? "selected" : ""}>
+          ${escapeHtml(c.name || c.lang_code)}${c.is_asr ? " (Auto)" : ""}
+        </option>
+      `).join("");
     }
 
     bindCinemaEvents() {
-      const v = this.currentVideo;
-      const videoEl = this.root.querySelector("#ytVideoEl");
-      const playBtn = this.root.querySelector("#ytPlayPauseBtn");
+      const videoEl = this.getVideoEl();
+      const frame = this.root.querySelector("#ytPlayerFrame");
+      const scrubber = this.root.querySelector("#ytScrubber");
 
       if (videoEl) {
+        videoEl.addEventListener("loadedmetadata", () => {
+          const seekMs = this.stream.pendingSeekMs;
+          this.stream.pendingSeekMs = null;
+          if (typeof seekMs === "number" && seekMs > 0 && Number.isFinite(videoEl.duration)) {
+            videoEl.currentTime = Math.min(videoEl.duration, seekMs / 1000);
+          }
+          if (this.stream.pendingAutoplay && (!this.isSyncedNative() || this.isBackendOrLocalPlaying())) {
+            videoEl.play().catch(() => {});
+          }
+          this.updateBufferedHud();
+          this.updateTimelineHud();
+        });
+
+        videoEl.addEventListener("canplay", () => {
+          this.setOverlayState({ loading: false, error: null });
+        });
+        videoEl.addEventListener("playing", () => {
+          this.setOverlayState({ loading: false, error: null });
+          this.syncPlayPauseUi();
+          this.ensureAudioTap();
+        });
+        videoEl.addEventListener("waiting", () => {
+          if (!this.stream.audioOnly) this.setOverlayState({ loading: true, error: null });
+        });
+        videoEl.addEventListener("stalled", () => {
+          if (!this.stream.audioOnly && videoEl.readyState < 3) {
+            this.setOverlayState({ loading: true, error: null });
+          }
+        });
+        videoEl.addEventListener("progress", () => this.updateBufferedHud());
         videoEl.addEventListener("timeupdate", () => {
-          const posMs = Math.floor(videoEl.currentTime * 1000);
+          if (this.isSyncedNative()) return;
+          const posMs = Math.floor((videoEl.currentTime || 0) * 1000);
           if (this.abLoop && posMs >= this.abLoop[1]) {
             videoEl.currentTime = this.abLoop[0] / 1000;
           }
           this.checkSponsorBlock(posMs);
           this.updateTimelineHud();
         });
-        videoEl.addEventListener("play", () => { if (playBtn) playBtn.textContent = "❚❚"; });
-        videoEl.addEventListener("pause", () => { if (playBtn) playBtn.textContent = "▶"; });
+        videoEl.addEventListener("play", () => {
+          this.syncPlayPauseUi();
+          this.ensureAudioTap();
+        });
+        videoEl.addEventListener("pause", () => {
+          this.syncPlayPauseUi();
+          this.stopAudioTap();
+          this.saveCurrentProgress(true);
+        });
+        videoEl.addEventListener("ended", () => {
+          this.saveCurrentProgress(true);
+          if (this.abLoop) {
+            this.seekToMs(this.abLoop[0]);
+            return;
+          }
+          if (this.currentVideo && this.sync.endedReportedEpoch !== this.sync.syncEpoch) {
+            this.sync.endedReportedEpoch = this.sync.syncEpoch;
+            RYTM.api.videoEnded(this.currentVideo.id, this.sync.syncEpoch).catch(() => {});
+          }
+        });
+        videoEl.addEventListener("error", () => this.handleVideoLoadError());
       }
 
-      playBtn?.addEventListener("click", () => {
-        if (RYTM.api.previewMode) {
-          this.previewPlaying = !this.previewPlaying;
-          playBtn.textContent = this.previewPlaying ? "❚❚" : "▶";
-        } else if (videoEl) {
-          if (videoEl.paused) videoEl.play().catch(() => {});
-          else videoEl.pause();
-        }
+      frame?.addEventListener("dblclick", (e) => {
+        if (e.target.closest("button, select, input")) return;
+        this.toggleFullscreen();
       });
 
-      this.root.querySelector("#ytScrubber")?.addEventListener("click", (e) => {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        const dur = (!RYTM.api.previewMode && videoEl && Number.isFinite(videoEl.duration))
-          ? videoEl.duration * 1000
-          : (v.duration_ms || 1);
-        this.seekToMs(ratio * dur);
+      this.root.querySelector("#ytRetryBtn")?.addEventListener("click", () => {
+        if (!this.currentVideo) return;
+        const pos = this.getCurrentPositionMs();
+        this.stream.triedGenericFallback = false;
+        this.loadVideoById(this.currentVideo.id, pos, { notifyBackend: true, videoHint: this.currentVideo });
+      });
+
+      this.root.querySelector("#ytPlayPauseBtn")?.addEventListener("click", () => this.togglePlayPause());
+      this.root.querySelector("#ytMuteBtn")?.addEventListener("click", () => this.toggleMute());
+      this.root.querySelector("#ytVolumeSlider")?.addEventListener("input", (e) => {
+        this.setVolume(Number(e.target.value) / 100);
+      });
+
+      if (scrubber) {
+        const hoverTip = this.root.querySelector("#ytHoverPreview");
+        const computeRatio = (clientX) => {
+          const rect = scrubber.getBoundingClientRect();
+          if (!rect.width) return 0;
+          return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        };
+        const updateHover = (clientX) => {
+          const rect = scrubber.getBoundingClientRect();
+          const ratio = computeRatio(clientX);
+          const dur = this.getDurationMs();
+          const targetMs = ratio * dur;
+          if (hoverTip && dur > 0) {
+            const ch = (this.currentVideo?.chapters || []).reduce((acc, item) => (
+              targetMs >= item.start_ms ? item : acc
+            ), null);
+            hoverTip.textContent = ch ? `${fmtTime(targetMs)} · ${ch.title}` : fmtTime(targetMs);
+            const tipX = Math.max(28, Math.min(rect.width - 28, Math.round(ratio * rect.width)));
+            hoverTip.style.left = `${tipX}px`;
+            hoverTip.classList.remove("hidden");
+          }
+          if (this.scrubbing && dur > 0) {
+            const fill = this.root.querySelector("#ytScrubFill");
+            const timeEl = this.root.querySelector("#ytTimeDisplay");
+            if (fill) fill.style.width = `${ratio * 100}%`;
+            if (timeEl) timeEl.textContent = `${fmtTime(targetMs)} / ${fmtTime(dur)}`;
+          }
+        };
+
+        scrubber.addEventListener("pointerdown", (e) => {
+          this.scrubbing = true;
+          try { scrubber.setPointerCapture(e.pointerId); } catch (_) {}
+          updateHover(e.clientX);
+        });
+        scrubber.addEventListener("pointermove", (e) => updateHover(e.clientX));
+        const commitScrub = (e) => {
+          if (!this.scrubbing) return;
+          this.scrubbing = false;
+          try { scrubber.releasePointerCapture(e.pointerId); } catch (_) {}
+          const dur = this.getDurationMs();
+          if (dur > 0) this.seekToMs(computeRatio(e.clientX) * dur);
+        };
+        scrubber.addEventListener("pointerup", commitScrub);
+        scrubber.addEventListener("pointercancel", commitScrub);
+        scrubber.addEventListener("pointerleave", () => hoverTip && hoverTip.classList.add("hidden"));
+      }
+
+      this.root.querySelector("#ytQualitySelect")?.addEventListener("change", (e) => {
+        this.changeQuality(e.target.value);
       });
 
       this.root.querySelector("#ytRateSelect")?.addEventListener("change", (e) => {
-        this.playbackRate = Number(e.target.value) || 1.0;
-        if (videoEl) videoEl.playbackRate = this.playbackRate;
-        RYTM.api.setVolume({ playback_rate: this.playbackRate }).catch(() => {});
+        this.setPlaybackRate(Number(e.target.value) || 1.0);
       });
 
       this.root.querySelector("#ytAbBtn")?.addEventListener("click", async (e) => {
         const btn = e.currentTarget;
-        const t = RYTM.i18n.t;
         const nowMs = this.getCurrentPositionMs();
         if (this.abLoop) {
           this.abLoop = null;
@@ -445,19 +2039,24 @@
           this.pendingA = null;
           await RYTM.api.setAbLoop({ a_ms: a, b_ms: b }).catch(() => {});
         }
-        btn.textContent = this.abLoop ? t("yt_ab_clear") : (this.pendingA !== null ? t("yt_ab_set_b") : t("yt_ab_set_a"));
+        btn.textContent = this.abLoop
+          ? tr("yt_ab_clear", "Clear A-B")
+          : (this.pendingA !== null ? tr("yt_ab_set_b", "Set B") : tr("yt_ab_set_a", "Set A"));
         this.renderScrubMarkers();
       });
 
+      this.root.querySelector("#ytCcBtn")?.addEventListener("click", () => this.toggleCaptions());
+      this.root.querySelector("#ytCcLangSelect")?.addEventListener("change", (e) => {
+        this.toggleCaptions(e.target.value);
+      });
+      this.root.querySelector("#ytPipBtn")?.addEventListener("click", () => this.togglePip());
+      this.root.querySelector("#ytTheaterBtn")?.addEventListener("click", () => this.toggleTheater());
+      this.root.querySelector("#ytFullscreenBtn")?.addEventListener("click", () => this.toggleFullscreen());
       this.root.querySelector("#ytHandoffBtn")?.addEventListener("click", () => this.triggerHandoffToMusic());
       this.root.querySelector("#ytDrawerToggleBtn")?.addEventListener("click", () => {
         this.drawerOpen = !this.drawerOpen;
         this.root.querySelector(".yt-cinema-grid")?.classList.toggle("drawer-collapsed", !this.drawerOpen);
         this.root.querySelector("#ytDrawerAside")?.classList.toggle("hidden", !this.drawerOpen);
-      });
-
-      this.root.querySelectorAll("[data-ch-ms]").forEach((pill) => {
-        pill.addEventListener("click", () => this.seekToMs(Number(pill.dataset.chMs) || 0));
       });
 
       this.root.querySelectorAll("[data-drawer]").forEach((btn) => {
@@ -469,39 +2068,41 @@
       });
 
       this.root.querySelector("#ytSubBtn")?.addEventListener("click", async (e) => {
+        const v = this.currentVideo;
+        if (!v) return;
         const btn = e.currentTarget;
-        const t = RYTM.i18n.t;
         const cid = v.channel_id || v.channel;
         const exists = this.subscriptions.some((s) => s.channel_id === cid);
-        if (exists) {
-          await RYTM.api.unsubscribeChannel(cid).catch(() => {});
-        } else {
-          await RYTM.api.subscribeChannel({ channel_id: cid, name: v.channel, avatar_url: v.channel_avatar || null }).catch(() => {});
-        }
+        if (exists) await RYTM.api.unsubscribeChannel(cid).catch(() => {});
+        else await RYTM.api.subscribeChannel({ channel_id: cid, name: v.channel, avatar_url: v.channel_avatar || null }).catch(() => {});
         await this.loadSubscriptions();
         const nowSub = this.subscriptions.some((s) => s.channel_id === cid);
         btn.classList.toggle("btn-accent", nowSub);
-        btn.textContent = nowSub ? t("yt_subscribed") : t("yt_subscribe");
+        btn.textContent = nowSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
       });
 
       this.root.querySelector("#ytWatchLaterBtn")?.addEventListener("click", async (e) => {
+        const v = this.currentVideo;
+        if (!v) return;
         const btn = e.currentTarget;
-        const t = RYTM.i18n.t;
         const exists = this.watchLater.some((w) => w.id === v.id);
         if (exists) await RYTM.api.removeWatchLater(v.id).catch(() => {});
         else await RYTM.api.addWatchLater(v).catch(() => {});
         await this.loadWatchLater();
         const nowSaved = this.watchLater.some((w) => w.id === v.id);
         btn.classList.toggle("btn-accent", nowSaved);
-        btn.textContent = nowSaved ? t("yt_saved") : t("yt_save_later");
+        btn.textContent = nowSaved ? tr("yt_saved", "Saved") : tr("yt_save_later", "Watch Later");
       });
     }
 
     renderScrubMarkers() {
       const container = this.root?.querySelector("#ytScrubMarkers");
       const v = this.currentVideo;
-      if (!container || !v || !v.duration_ms) return;
-      const dur = v.duration_ms;
+      const dur = this.getDurationMs() || v?.duration_ms || 0;
+      if (!container || !v || !dur) {
+        if (container) container.innerHTML = "";
+        return;
+      }
       let html = "";
       this.sponsorSegments.forEach((seg) => {
         const left = (seg.start_ms / dur) * 100;
@@ -546,62 +2147,319 @@
         return;
       }
 
-      body.innerHTML = this.related.map((item) => `
+      if (this.drawerMode === "comments") {
+        this.renderCommentsDrawer(body, v);
+        return;
+      }
+
+      const visibleRelated = this.filterShorts(this.related);
+      body.innerHTML = visibleRelated.map((item) => {
+        const prog = this.progressMap.get(item.id);
+        const progPct = progressPercent(prog);
+        return `
         <div class="yt-related-item" data-rel-id="${escapeAttr(item.id)}">
-          <img class="yt-related-thumb" src="${escapeAttr(item.thumbnail_url)}" alt="">
+          <div style="position:relative;overflow:hidden;border-radius:7px">
+            <img class="yt-related-thumb" src="${escapeAttr(item.thumbnail_url)}" alt="">
+            ${progPct > 0 ? `<div class="video-progress-bar"><span style="width:${progPct}%"></span></div>` : ""}
+          </div>
           <div style="min-width:0">
             <div style="font-size:12.5px;font-weight:600;line-height:1.3">${escapeHtml(item.title)}</div>
             <div class="section-sub truncate" style="margin-top:3px">${escapeHtml(item.channel)}</div>
             <div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">${fmtTime(item.duration_ms)}</div>
           </div>
         </div>
-      `).join("");
+      `;
+      }).join("");
 
+      const relMap = new Map(visibleRelated.map((r) => [r.id, r]));
       body.querySelectorAll("[data-rel-id]").forEach((el) => {
-        el.addEventListener("click", () => this.loadVideoById(el.dataset.relId));
+        const id = el.dataset.relId;
+        RYTM.app?.attachPrefetchHandlers?.(el, () => id, true);
+        el.addEventListener("click", () => {
+          this.loadVideoById(id, null, { videoHint: relMap.get(id) || null });
+        });
       });
+    }
+
+    nextVideoHint() {
+      return this.filterShorts(this.related)[0] || null;
+    }
+
+    bindVideoCardEvents(mount, itemMap) {
+      mount.querySelectorAll("[data-vid-id]").forEach((el) => {
+        const id = el.dataset.vidId;
+        RYTM.app?.attachPrefetchHandlers?.(el, () => id, true);
+        el.addEventListener("click", () => {
+          this.loadVideoById(id, null, { videoHint: itemMap.get(id) || null });
+        });
+      });
+    }
+
+    renderCommentsDrawer(body, v) {
+      if (this.commentsCache.has(v.id)) {
+        const list = this.commentsCache.get(v.id) || [];
+        if (!list.length) {
+          body.innerHTML = `<div class="section-sub" style="padding:12px 4px">${escapeHtml(tr("yt_comments_empty", "No comments available."))}</div>`;
+          return;
+        }
+        body.innerHTML = `<div class="yt-comments-list">${list.map((c) => {
+          const initial = escapeHtml((c.author || "?").trim().charAt(0).toUpperCase() || "?");
+          return `
+            <div class="yt-comment-item">
+              <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+                ${c.avatar_url
+                  ? `<img src="${escapeAttr(c.avatar_url)}" alt="" style="width:24px;height:24px;border-radius:50%;object-fit:cover">`
+                  : `<span style="width:24px;height:24px;border-radius:50%;background:var(--bg-well);display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700">${initial}</span>`}
+                <span style="font-size:12px;font-weight:600;min-width:0" class="truncate" ${c.author_channel_id ? `data-cmt-chan="${escapeAttr(c.author_channel_id)}" data-cmt-name="${escapeAttr(c.author)}"` : ""}>
+                  ${escapeHtml(c.author)}
+                  ${c.is_creator ? `<span class="tag-pill accent" style="margin-left:4px">Creator</span>` : (c.is_verified ? ` ✓` : "")}
+                </span>
+                <span class="section-sub" style="margin-left:auto;font-size:10.5px">${escapeHtml(c.published_text || "")}</span>
+              </div>
+              <div class="selectable" style="font-size:12px;color:var(--text-secondary);line-height:1.5;white-space:pre-wrap">${escapeHtml(c.text)}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--text-muted);margin-top:4px;display:flex;gap:12px">
+                <span>👍 ${escapeHtml(c.like_count_text || "0")}</span>
+                ${c.reply_count_text ? `<span>💬 ${escapeHtml(c.reply_count_text)}</span>` : ""}
+              </div>
+            </div>
+          `;
+        }).join("")}</div>`;
+        body.querySelectorAll("[data-cmt-chan]").forEach((el) => {
+          el.style.cursor = "pointer";
+          el.addEventListener("click", () => this.openChannel(el.dataset.cmtChan, el.dataset.cmtName || ""));
+        });
+        return;
+      }
+
+      body.innerHTML = `<div class="section-sub" style="padding:12px 4px">${escapeHtml(tr("yt_comments_loading", "Loading comments..."))}</div>`;
+      if (this.commentsLoadingId === v.id || !RYTM.api.getYoutubeComments) return;
+      this.commentsLoadingId = v.id;
+      const vid = v.id;
+      RYTM.api.getYoutubeComments(vid, 20).then((res) => {
+        if (this.commentsLoadingId === vid) this.commentsLoadingId = null;
+        const comments = Array.isArray(res) ? res : (res?.comments || []);
+        this.commentsCache.set(vid, comments);
+        if (this.currentVideo?.id === vid && this.drawerMode === "comments") {
+          this.renderDrawerBody();
+        }
+      }).catch(() => {
+        if (this.commentsLoadingId === vid) this.commentsLoadingId = null;
+        this.commentsCache.set(vid, []);
+        if (this.currentVideo?.id === vid && this.drawerMode === "comments") {
+          this.renderDrawerBody();
+        }
+      });
+    }
+
+    renderHomeTab(mount) {
+      if (this.homeLoading && !this.homeSections.length) {
+        mount.innerHTML = `<div class="section-sub" style="padding:24px">${escapeHtml(tr("yt_loading_home", "Loading YouTube feed..."))}</div>`;
+        return;
+      }
+      const sections = this.homeSections
+        .map((sec) => ({ title: sec.title, items: this.filterShorts(sec.items || []) }))
+        .filter((sec) => sec.items.length > 0);
+
+      if (!sections.length) {
+        mount.innerHTML = `<div class="section-sub" style="padding:24px">${escapeHtml(tr("yt_empty_home", "Search YouTube above or subscribe to channels to populate your Home Feed."))}</div>`;
+        return;
+      }
+
+      const allItems = new Map();
+      sections.forEach((s) => s.items.forEach((v) => allItems.set(v.id, v)));
+
+      mount.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:20px">
+          ${sections.map((sec) => `
+            <div>
+              <div class="section-bar" style="margin-bottom:10px">
+                <h2 class="section-title">${escapeHtml(sec.title)}</h2>
+              </div>
+              <div class="card-grid">${sec.items.map((v) => videoCardHtml(v, this.progressMap.get(v.id))).join("")}</div>
+            </div>
+          `).join("")}
+        </div>
+      `;
+      this.bindVideoCardEvents(mount, allItems);
     }
 
     renderSearchTab(mount) {
-      mount.innerHTML = `
-        <div class="card-grid">
-          ${this.searchResults.map((v) => videoCardHtml(v)).join("")}
-        </div>
-      `;
-      mount.querySelectorAll("[data-vid-id]").forEach((el) => {
-        el.addEventListener("click", () => this.loadVideoById(el.dataset.vidId));
-      });
+      const visible = this.filterShorts(this.searchResults);
+      if (!visible.length) {
+        mount.innerHTML = `<div class="section-sub" style="padding:24px">${escapeHtml(tr("yt_empty_search", "No videos found for this query."))}</div>`;
+        return;
+      }
+      const map = new Map(visible.map((v) => [v.id, v]));
+      mount.innerHTML = `<div class="card-grid">${visible.map((v) => videoCardHtml(v, this.progressMap.get(v.id))).join("")}</div>`;
+      this.bindVideoCardEvents(mount, map);
     }
 
     renderSubscriptionsTab(mount) {
-      const t = RYTM.i18n.t;
+      const visibleFeed = this.filterShorts(this.subFeed);
+      const map = new Map(visibleFeed.map((v) => [v.id, v]));
       mount.innerHTML = `
         <div style="display:flex;flex-direction:column;gap:14px">
           <div class="chip-row">
             ${this.subscriptions.length
-              ? this.subscriptions.map((s) => `<span class="chip active">${escapeHtml(s.name)}</span>`).join("")
-              : `<span class="section-sub">${t("yt_empty_subs")}</span>`}
+              ? this.subscriptions.map((s) => `<button class="chip active" data-sub-chan="${escapeAttr(s.channel_id)}" data-sub-name="${escapeAttr(s.name)}" type="button">${escapeHtml(s.name)}</button>`).join("")
+              : `<span class="section-sub">${escapeHtml(tr("yt_empty_subs", "No channel subscriptions yet. Subscribe from any video."))}</span>`}
           </div>
           <div class="card-grid">
-            ${this.subFeed.map((v) => videoCardHtml(v)).join("")}
+            ${visibleFeed.map((v) => videoCardHtml(v, this.progressMap.get(v.id))).join("")}
           </div>
         </div>
       `;
-      mount.querySelectorAll("[data-vid-id]").forEach((el) => {
-        el.addEventListener("click", () => this.loadVideoById(el.dataset.vidId));
+      mount.querySelectorAll("[data-sub-chan]").forEach((btn) => {
+        btn.addEventListener("click", () => this.openChannel(btn.dataset.subChan, btn.dataset.subName || ""));
       });
+      this.bindVideoCardEvents(mount, map);
     }
 
     renderWatchLaterTab(mount) {
-      const t = RYTM.i18n.t;
-      if (!this.watchLater.length) {
-        mount.innerHTML = `<div class="section-sub" style="padding:24px">${t("yt_empty_later")}</div>`;
+      const visible = this.filterShorts(this.watchLater);
+      if (!visible.length) {
+        mount.innerHTML = `<div class="section-sub" style="padding:24px">${escapeHtml(tr("yt_empty_later", "Watch Later queue is empty."))}</div>`;
         return;
       }
-      mount.innerHTML = `<div class="card-grid">${this.watchLater.map((v) => videoCardHtml(v)).join("")}</div>`;
-      mount.querySelectorAll("[data-vid-id]").forEach((el) => {
-        el.addEventListener("click", () => this.loadVideoById(el.dataset.vidId));
+      const map = new Map(visible.map((v) => [v.id, v]));
+      mount.innerHTML = `<div class="card-grid">${visible.map((v) => videoCardHtml(v, this.progressMap.get(v.id))).join("")}</div>`;
+      this.bindVideoCardEvents(mount, map);
+    }
+
+    async openChannel(channelId, channelName = "") {
+      if (!channelId) return;
+      this.channelPage = {
+        id: channelId,
+        name: channelName || channelId,
+        items: [],
+        loading: true
+      };
+      this.activeTab = "channel";
+      this.syncTabButtons();
+      this.renderActiveTab();
+
+      try {
+        const res = await RYTM.api.getYoutubeChannelVideos(channelId);
+        if (this.channelPage.id !== channelId) return;
+        this.channelPage.name = res?.channel_name || channelName || channelId;
+        this.channelPage.items = Array.isArray(res?.items) ? res.items : [];
+      } catch (_) {
+        if (this.channelPage.id !== channelId) return;
+        this.channelPage.items = [];
+      } finally {
+        if (this.channelPage.id === channelId) {
+          this.channelPage.loading = false;
+          this.syncTabButtons();
+          if (this.activeTab === "channel") this.renderActiveTab();
+        }
+      }
+    }
+
+    renderChannelTab(mount) {
+      const ch = this.channelPage;
+      const visible = this.filterShorts(ch.items);
+      const isSub = this.subscriptions.some((s) => s.channel_id === ch.id);
+      const map = new Map(visible.map((v) => [v.id, v]));
+
+      mount.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:16px">
+          <div class="yt-channel-banner">
+            <div style="min-width:0">
+              <div class="hero-kicker">${escapeHtml(tr("yt_channel", "Channel"))}</div>
+              <h2 class="section-title truncate">${escapeHtml(ch.name || ch.id || "Channel")}</h2>
+              <div class="section-sub">${ch.loading ? escapeHtml(tr("yt_loading_home", "Loading...")) : `${visible.length} videos`}</div>
+            </div>
+            <div class="yt-controls-group">
+              ${this.currentVideo ? `<button class="btn btn-sm" id="ytBackCinemaBtn" type="button">${escapeHtml(tr("yt_cinema", "Cinema Player"))}</button>` : ""}
+              <button class="btn btn-sm ${isSub ? "btn-accent" : ""}" id="ytChannelSubBtn" type="button">${escapeHtml(isSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe"))}</button>
+            </div>
+          </div>
+          ${ch.loading
+            ? `<div class="section-sub" style="padding:16px">${escapeHtml(tr("yt_loading_home", "Loading channel videos..."))}</div>`
+            : `<div class="card-grid">${visible.map((v) => videoCardHtml(v, this.progressMap.get(v.id))).join("")}</div>`}
+        </div>
+      `;
+
+      mount.querySelector("#ytBackCinemaBtn")?.addEventListener("click", () => this.setTab("cinema"));
+      mount.querySelector("#ytChannelSubBtn")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const exists = this.subscriptions.some((s) => s.channel_id === ch.id);
+        if (exists) await RYTM.api.unsubscribeChannel(ch.id).catch(() => {});
+        else await RYTM.api.subscribeChannel({ channel_id: ch.id, name: ch.name || ch.id, avatar_url: null }).catch(() => {});
+        await this.loadSubscriptions();
+        const nowSub = this.subscriptions.some((s) => s.channel_id === ch.id);
+        btn.classList.toggle("btn-accent", nowSub);
+        btn.textContent = nowSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
       });
+      this.bindVideoCardEvents(mount, map);
+    }
+
+    async loadProgressMap() {
+      if (!RYTM.api.getYoutubeProgress) return;
+      try {
+        const res = await RYTM.api.getYoutubeProgress();
+        const items = Array.isArray(res) ? res : (res?.items || []);
+        this.progressMap.clear();
+        for (const item of items) {
+          if (item && item.video_id) this.progressMap.set(item.video_id, item);
+        }
+        this.progressLoaded = true;
+        if (this.activeTab === "cinema" && this.currentVideo) {
+          this.renderDrawerBody();
+        } else if (this.activeTab !== "cinema") {
+          this.renderActiveTab();
+        }
+      } catch (_) {}
+    }
+
+    getResumeMs(videoId) {
+      const entry = this.progressMap.get(videoId);
+      if (!entry || typeof entry.position_ms !== "number") return null;
+      if (entry.position_ms <= 5000) return null;
+      if (entry.duration_ms > 0 && entry.position_ms >= entry.duration_ms - 10000) return null;
+      return entry.position_ms;
+    }
+
+    saveCurrentProgress(force = false) {
+      const v = this.currentVideo;
+      if (!v || !v.id || !RYTM.api.saveYoutubeProgress) return;
+      const now = Date.now();
+      if (!force && now - this.lastProgressSaveAt < 5000) return;
+      const posMs = this.getCurrentPositionMs();
+      const durMs = this.getDurationMs() || v.duration_ms || 0;
+      if (!force && posMs <= 0) return;
+      this.lastProgressSaveAt = now;
+      this.progressMap.set(v.id, {
+        video_id: v.id,
+        position_ms: posMs,
+        duration_ms: durMs,
+        updated_at: new Date().toISOString()
+      });
+      RYTM.api.saveYoutubeProgress(v.id, posMs, durMs).catch(() => {});
+    }
+
+    async runSearch(q) {
+      this.lastSearchQuery = q;
+      const res = await RYTM.api.searchYoutube(q, this.hideShorts).catch(() => ({ items: [] }));
+      this.searchResults = res.items || [];
+      this.activeTab = "search";
+      this.renderActiveTab();
+    }
+
+    async loadHomeFeed(force = false) {
+      if (this.homeLoading && !force) return;
+      this.homeLoading = true;
+      if (this.activeTab === "home") this.renderActiveTab();
+      try {
+        const res = await RYTM.api.getYoutubeHome();
+        this.homeSections = (res && Array.isArray(res.sections)) ? res.sections : [];
+        this.homeLoaded = true;
+      } catch (_) {
+        this.homeSections = [];
+      } finally {
+        this.homeLoading = false;
+        if (this.activeTab === "home") this.renderActiveTab();
+      }
     }
 
     async loadSubscriptions() {
@@ -612,26 +2470,57 @@
       this.subscriptions = subsRes.subscriptions || [];
       this.subFeed = feedRes.items || [];
       if (this.activeTab === "subscriptions") this.renderActiveTab();
+      if (this.activeTab === "cinema" && this.currentVideo) this.syncCinemaMetaDom();
     }
 
     async loadWatchLater() {
       const res = await RYTM.api.getWatchLater().catch(() => ({ items: [] }));
       this.watchLater = res.items || [];
       if (this.activeTab === "watch-later") this.renderActiveTab();
+      if (this.activeTab === "cinema" && this.currentVideo) this.syncCinemaMetaDom();
+    }
+
+    updateBufferedHud() {
+      const bufEl = this.root?.querySelector("#ytScrubBuf");
+      const videoEl = this.getVideoEl();
+      if (!bufEl) return;
+      if (RYTM.api.previewMode || !videoEl || !videoEl.buffered || !videoEl.buffered.length) {
+        bufEl.style.width = RYTM.api.previewMode ? "100%" : "0%";
+        return;
+      }
+      const durSec = Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : ((this.currentVideo?.duration_ms || 0) / 1000);
+      if (!durSec) return;
+      const cur = videoEl.currentTime || 0;
+      let bufEnd = 0;
+      for (let i = 0; i < videoEl.buffered.length; i++) {
+        const s = videoEl.buffered.start(i);
+        const e = videoEl.buffered.end(i);
+        if (cur >= s - 0.5 && cur <= e + 0.5) {
+          bufEnd = e;
+          break;
+        }
+        if (e > bufEnd) bufEnd = e;
+      }
+      bufEl.style.width = `${Math.max(0, Math.min(100, (bufEnd / durSec) * 100))}%`;
     }
 
     updateTimelineHud() {
       const v = this.currentVideo;
       if (!v) return;
       const posMs = this.getCurrentPositionMs();
-      const dur = v.duration_ms || 1;
+      const dur = this.getDurationMs() || 1;
       const pct = Math.max(0, Math.min(100, (posMs / dur) * 100));
 
-      const fill = this.root?.querySelector("#ytScrubFill");
-      const timeEl = this.root?.querySelector("#ytTimeDisplay");
+      if (!this.scrubbing) {
+        const fill = this.root?.querySelector("#ytScrubFill");
+        const timeEl = this.root?.querySelector("#ytTimeDisplay");
+        if (fill) fill.style.width = `${pct}%`;
+        if (timeEl) timeEl.textContent = `${fmtTime(posMs)} / ${fmtTime(dur)}`;
+      }
+
       const stampEl = this.root?.querySelector("#ytHandoffStamp");
-      if (fill) fill.style.width = `${pct}%`;
-      if (timeEl) timeEl.textContent = `${fmtTime(posMs)} / ${fmtTime(dur)}`;
       if (stampEl) stampEl.textContent = fmtTime(posMs);
 
       const chapters = v.chapters || [];
@@ -642,6 +2531,9 @@
       this.root?.querySelectorAll("#ytChapterRail .chapter-pill").forEach((pill, i) => {
         pill.classList.toggle("active", i === activeIdx);
       });
+
+      this.renderCaptionCue(posMs);
+      this.saveCurrentProgress(false);
     }
 
     startGlowLoop() {
@@ -652,8 +2544,8 @@
         this.lastGlowAt = ts;
 
         const glowCanvas = this.root?.querySelector("#ytGlowCanvas");
-        const videoEl = this.root?.querySelector("#ytVideoEl");
-        if (!glowCanvas) return;
+        const videoEl = this.getVideoEl();
+        if (!glowCanvas || getComputedStyle(glowCanvas).display === "none") return;
         const gctx = glowCanvas.getContext("2d");
         if (!gctx) return;
 
@@ -668,7 +2560,6 @@
           } catch (_) {}
         }
 
-        // Smooth ambient cinema breathing fallback when video is paused or in preview mode
         const t = ts * 0.0005;
         const grad = gctx.createRadialGradient(
           glowCanvas.width * (0.35 + Math.sin(t) * 0.15),
@@ -678,8 +2569,8 @@
           glowCanvas.height * 0.5,
           glowCanvas.width * 0.7
         );
-        grad.addColorStop(0, "rgba(130, 96, 255, 0.55)");
-        grad.addColorStop(0.6, "rgba(232, 160, 86, 0.35)");
+        grad.addColorStop(0, "rgba(130, 96, 255, 0.45)");
+        grad.addColorStop(0.6, "rgba(232, 160, 86, 0.25)");
         grad.addColorStop(1, "rgba(10, 12, 18, 0)");
         gctx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
         gctx.fillStyle = grad;
@@ -689,12 +2580,19 @@
     }
   }
 
-  function videoCardHtml(v) {
+  function progressPercent(prog) {
+    if (!prog || !prog.duration_ms || !prog.position_ms || prog.position_ms <= 1000) return 0;
+    return Math.max(0, Math.min(100, Math.round((prog.position_ms / prog.duration_ms) * 100)));
+  }
+
+  function videoCardHtml(v, progress = null) {
+    const progPct = progressPercent(progress);
     return `
       <div class="media-card" data-vid-id="${escapeAttr(v.id)}">
         <div class="media-thumb-wrap wide">
           <img class="media-thumb" src="${escapeAttr(v.thumbnail_url)}" alt="">
           <span class="thumb-badge">${fmtTime(v.duration_ms)}</span>
+          ${progPct > 0 ? `<div class="video-progress-bar"><span style="width:${progPct}%"></span></div>` : ""}
         </div>
         <div class="media-title truncate">${escapeHtml(v.title)}</div>
         <div class="media-sub truncate">${escapeHtml(v.channel)}${v.view_count_text ? ` · ${escapeHtml(v.view_count_text)}` : ""}</div>

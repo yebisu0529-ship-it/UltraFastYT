@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use crate::error::Result;
 
 /// Schema generation recorded in `PRAGMA user_version` after a successful migration.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Every table and index, created only when missing so re-opening is a no-op.
 const MIGRATION_SQL: &str = "
@@ -93,6 +93,15 @@ CREATE INDEX IF NOT EXISTS idx_liked_tracks_liked_at ON liked_tracks (liked_at);
 CREATE INDEX IF NOT EXISTS idx_play_history_played_at ON play_history (played_at);
 CREATE INDEX IF NOT EXISTS idx_play_history_track_id ON play_history (track_id);
 CREATE INDEX IF NOT EXISTS idx_audio_cache_index_last_accessed ON audio_cache_index (last_accessed_at);
+
+CREATE TABLE IF NOT EXISTS video_progress (
+    video_id    TEXT PRIMARY KEY,
+    position_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_video_progress_updated ON video_progress (updated_at DESC);
 ";
 
 /// Prepares a fresh or existing connection: WAL journaling, normal sync,
@@ -148,6 +157,7 @@ mod tests {
             "yt_subscriptions",
             "yt_watch_later",
             "queue_snapshot",
+            "video_progress",
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -155,6 +165,15 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert!(exists, "missing table {table}");
+        }
+
+        for index in ["idx_video_progress_updated"] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                params![index],
+                |row| row.get(0),
+            )?;
+            assert!(exists, "missing index {index}");
         }
         Ok(())
     }

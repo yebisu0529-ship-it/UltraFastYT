@@ -8,17 +8,20 @@ use std::path::{Path, PathBuf};
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription,
-    DailyListenCount, ArtistCount, ListeningStats, LyricLine, LyricsBundle, MediaSource,
-    MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist,
-    PlaybackSnapshot, PlaybackStatus, Playlist, QueueState, RepeatMode, SponsorSegment, Track,
-    TrackCount, VideoDetails, VideoItem, WsEvent,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ArtistCount, AudioDeviceInfo,
+    CacheSummary, CaptionTrack, ChannelSubscription, ChannelVideosPage, CinemaVideoMode,
+    DailyListenCount, DiscoveryFeed, DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle,
+    MediaSource, MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults,
+    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PopularMix, QueueState,
+    RepeatMode, SleepTimerStatus, SponsorSegment, Track, TrackCount, VideoDetails,
+    VideoFormatInfo, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment,
+    YouTubeHomeData, YouTubeSection,
 };
 use tokio::sync::broadcast;
 
 use crate::backend::{
-    BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat, PlayRequest, RytmBackend,
-    SignInResponse, SpectrumFrame, StreamResolution,
+    AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
+    PlayRequest, RytmBackend, SignInResponse, SpectrumFrame, StreamResolution,
 };
 
 /// One locally cached audio file tracked by the mock.
@@ -41,6 +44,31 @@ struct Inner {
     watch_later: Vec<VideoItem>,
     subscriptions: Vec<ChannelSubscription>,
     cache_index: HashMap<String, CachedEntry>,
+    devices: Vec<AudioDeviceInfo>,
+    active_device: String,
+    exclusive_active: bool,
+    invalidated_streams: Vec<(String, bool)>,
+    video_progress: HashMap<String, VideoProgressItem>,
+    sleep_timer: SleepTimerStatus,
+}
+
+fn default_mock_devices() -> Vec<AudioDeviceInfo> {
+    vec![
+        AudioDeviceInfo {
+            id: "default".to_string(),
+            name: "System Default Output".to_string(),
+            is_default: true,
+            supported_rates: vec![44_100, 48_000, 96_000],
+            supports_exclusive: false,
+        },
+        AudioDeviceInfo {
+            id: "wasapi-dac".to_string(),
+            name: "Reference USB DAC (WASAPI)".to_string(),
+            is_default: false,
+            supported_rates: vec![44_100, 48_000, 96_000, 192_000],
+            supports_exclusive: true,
+        },
+    ]
 }
 
 /// Rich in-memory [`RytmBackend`] — deterministic, network-free, fully inspectable.
@@ -73,6 +101,17 @@ impl MockBackend {
                 watch_later: Vec::new(),
                 subscriptions: Vec::new(),
                 cache_index: HashMap::new(),
+                devices: default_mock_devices(),
+                active_device: "default".to_string(),
+                exclusive_active: false,
+                invalidated_streams: Vec::new(),
+                video_progress: HashMap::new(),
+                sleep_timer: SleepTimerStatus {
+                    active: false,
+                    mode: "off".to_string(),
+                    remaining_ms: 0,
+                    fading: false,
+                },
             }),
             cache_dir: cache_dir.into(),
             events: None,
@@ -251,6 +290,18 @@ fn apply_play(inner: &mut Inner, request: PlayRequest) {
     } else {
         "aac (mp4)".to_string()
     };
+    if axis == AppAxis::YouTube {
+        inner.snapshot.sync_epoch = inner.snapshot.sync_epoch.saturating_add(1);
+        inner.snapshot.video_mode = Some(if inner.config.video_sync_native_audio {
+            CinemaVideoMode::SyncedNative
+        } else {
+            CinemaVideoMode::MuxedBrowser
+        });
+        inner.snapshot.audio_media_id = inner.snapshot.current_video.as_ref().map(|v| v.id.clone());
+    } else {
+        inner.snapshot.video_mode = None;
+        inner.snapshot.audio_media_id = inner.snapshot.current_track.as_ref().map(|t| t.id.clone());
+    }
     inner.snapshot.cache_hit = false;
 }
 
@@ -479,6 +530,16 @@ fn ext_for_mime(mime_type: &str) -> &'static str {
     }
 }
 
+fn migrate_legacy_theme(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "obsidian-vinyl" => "studio-noir".to_string(),
+        "kyoto-paper" => "kyoto-washi".to_string(),
+        "oled-pure" => "oled-ink".to_string(),
+        "phosphor-studio" => "amber-tape".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
 impl RytmBackend for MockBackend {
     fn ram_mb(&self) -> BoxedFut<'_, BackendResult<f32>> {
         Box::pin(async move { Ok(self.ram_mb) })
@@ -492,8 +553,9 @@ impl RytmBackend for MockBackend {
         Box::pin(async move { Ok(self.with_inner(|inner| inner.config.clone())) })
     }
 
-    fn update_config(&self, config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>> {
+    fn update_config(&self, mut config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>> {
         Box::pin(async move {
+            config.theme = migrate_legacy_theme(&config.theme);
             Ok(self.with_inner(|inner| {
                 inner.config = config.clone();
                 config.clone()
@@ -703,6 +765,138 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn music_discover(
+        &self,
+        mode: String,
+        mood: Option<String>,
+        new_artists_only: bool,
+        reroll: u64,
+    ) -> BoxedFut<'_, BackendResult<DiscoveryFeed>> {
+        Box::pin(async move {
+            let seeds = Self::seed_tracks();
+            let (excluded_known_count, known_ids) = self.with_inner(|inner| {
+                let known: std::collections::HashSet<String> = inner
+                    .history
+                    .iter()
+                    .map(|t| t.id.clone())
+                    .chain(inner.liked.iter().map(|t| t.id.clone()))
+                    .collect();
+                (known.len(), known)
+            });
+
+            let mut catalog = vec![
+                DiscoveryTrack {
+                    track: Track {
+                        id: "disc-1".to_string(),
+                        title: "Midnight Harbour".to_string(),
+                        artist: "Kuroshio Echo".to_string(),
+                        artist_id: Some("ar-kuroshio".to_string()),
+                        album: Some("Harbour Lights".to_string()),
+                        album_id: None,
+                        duration_ms: 214_000,
+                        thumbnail_url: "https://i.ytimg.com/vi/disc-1/hqdefault.jpg".to_string(),
+                        is_explicit: false,
+                        is_liked: false,
+                        is_cached: false,
+                        source: MediaSource::YouTubeMusic,
+                    },
+                    reason: "Unheard pick matching your nocturnal synth affinity".to_string(),
+                    is_new_artist: true,
+                    seed_label: Some("Neon Rainfall".to_string()),
+                },
+                DiscoveryTrack {
+                    track: Track {
+                        id: "disc-2".to_string(),
+                        title: "Amber Crosswalk".to_string(),
+                        artist: "Nora Lin".to_string(),
+                        artist_id: Some("ar-nora".to_string()),
+                        album: Some("After Rain".to_string()),
+                        album_id: None,
+                        duration_ms: 196_000,
+                        thumbnail_url: "https://i.ytimg.com/vi/disc-2/hqdefault.jpg".to_string(),
+                        is_explicit: false,
+                        is_liked: false,
+                        is_cached: false,
+                        source: MediaSource::YouTubeMusic,
+                    },
+                    reason: "Fresh artist in City Pop & Late Night mixes".to_string(),
+                    is_new_artist: true,
+                    seed_label: Some("city-pop".to_string()),
+                },
+                DiscoveryTrack {
+                    track: seeds[1].clone(),
+                    reason: "Taste bridge from Signal Bloom".to_string(),
+                    is_new_artist: false,
+                    seed_label: Some("Glass Corridor".to_string()),
+                },
+            ];
+            catalog.retain(|entry| !known_ids.contains(&entry.track.id));
+            if new_artists_only {
+                catalog.retain(|entry| entry.is_new_artist);
+            }
+            if !catalog.is_empty() && reroll > 0 {
+                let shift = (reroll as usize) % catalog.len();
+                catalog.rotate_left(shift);
+            }
+
+            let mixes = self.music_mixes(mood.clone(), "US".to_string()).await?;
+            Ok(DiscoveryFeed {
+                mode,
+                mood,
+                excluded_known_count,
+                tracks: catalog,
+                mixes,
+            })
+        })
+    }
+
+    fn music_mixes(
+        &self,
+        mood: Option<String>,
+        country: String,
+    ) -> BoxedFut<'_, BackendResult<Vec<PopularMix>>> {
+        Box::pin(async move {
+            let seeds = Self::seed_tracks();
+            let mut mixes = vec![
+                PopularMix {
+                    id: "VLRDCLAK5uy_night_drive".to_string(),
+                    title: "Night Drive Mix".to_string(),
+                    subtitle: format!("Curated synth & nocturnal picks ({country})"),
+                    thumbnail_url: "https://i.ytimg.com/vi/t1/hqdefault.jpg".to_string(),
+                    mood: "night-drive".to_string(),
+                    track_count_hint: Some(25),
+                    unheard_ratio: Some(0.88),
+                    tracks: seeds.iter().take(2).cloned().collect(),
+                },
+                PopularMix {
+                    id: "VLRDCLAK5uy_city_pop".to_string(),
+                    title: "City Pop Mix".to_string(),
+                    subtitle: format!("Tokyo 80s & modern neo-city pop ({country})"),
+                    thumbnail_url: "https://i.ytimg.com/vi/t2/hqdefault.jpg".to_string(),
+                    mood: "city-pop".to_string(),
+                    track_count_hint: Some(30),
+                    unheard_ratio: Some(0.92),
+                    tracks: seeds.iter().skip(1).take(2).cloned().collect(),
+                },
+                PopularMix {
+                    id: "VLRDCLAK5uy_deep_focus".to_string(),
+                    title: "Deep Focus Mix".to_string(),
+                    subtitle: format!("Instrumental & ambient soundscapes ({country})"),
+                    thumbnail_url: "https://i.ytimg.com/vi/t3/hqdefault.jpg".to_string(),
+                    mood: "deep-focus".to_string(),
+                    track_count_hint: Some(20),
+                    unheard_ratio: Some(0.75),
+                    tracks: seeds,
+                },
+            ];
+            if let Some(m) = mood.as_deref().map(str::trim).filter(|m| !m.is_empty() && *m != "all") {
+                let m_lower = m.to_ascii_lowercase();
+                mixes.retain(|mix| mix.mood.to_ascii_lowercase() == m_lower);
+            }
+            Ok(mixes)
+        })
+    }
+
     fn youtube_search(
         &self,
         query: String,
@@ -738,10 +932,33 @@ impl RytmBackend for MockBackend {
             if id.is_empty() {
                 return Err(BackendError::not_found("empty video id"));
             }
+            let mut short_rel = stub_video(&format!("{id}-rel-short"));
+            short_rel.is_short = true;
             Ok(VideoDetails {
                 video: stub_video(&id),
-                related: vec![stub_video(&format!("{id}-rel-1")), stub_video(&format!("{id}-rel-2"))],
+                related: vec![
+                    stub_video(&format!("{id}-rel-1")),
+                    short_rel,
+                    stub_video(&format!("{id}-rel-2")),
+                ],
                 has_music_counterpart: id.starts_with('m'),
+                captions: vec![
+                    CaptionTrack {
+                        lang_code: "en".to_string(),
+                        name: "English".to_string(),
+                        is_asr: false,
+                        base_url: format!("/api/youtube/captions/{id}?lang=en"),
+                    },
+                    CaptionTrack {
+                        lang_code: "ja".to_string(),
+                        name: "日本語".to_string(),
+                        is_asr: false,
+                        base_url: format!("/api/youtube/captions/{id}?lang=ja"),
+                    },
+                ],
+                like_count_text: Some("42K".to_string()),
+                subscriber_count_text: Some("180K".to_string()),
+                is_live: false,
             })
         })
     }
@@ -821,6 +1038,272 @@ impl RytmBackend for MockBackend {
         Box::pin(async move {
             self.with_inner(|inner| inner.watch_later.retain(|item| item.id != id));
             Ok(())
+        })
+    }
+
+    fn youtube_home(&self, hide_shorts: bool) -> BoxedFut<'_, BackendResult<YouTubeHomeData>> {
+        Box::pin(async move {
+            let mut short_item = stub_video("yt-home-short-1");
+            short_item.title = "Quick Synth Jam #Shorts".to_string();
+            short_item.is_short = true;
+            let live_item = stub_video("yt-home-1");
+            let mastering_item = stub_video("yt-home-2");
+            let sections = vec![
+                YouTubeSection {
+                    title: "Studio Sessions & 4K Live".to_string(),
+                    items: rytm_core::filter_shorts(vec![live_item, short_item], hide_shorts),
+                },
+                YouTubeSection {
+                    title: "Systems & Mastering".to_string(),
+                    items: vec![mastering_item],
+                },
+            ]
+            .into_iter()
+            .filter(|section| !section.items.is_empty())
+            .collect();
+            Ok(YouTubeHomeData { sections })
+        })
+    }
+
+    fn youtube_streams(&self, id: String) -> BoxedFut<'_, BackendResult<VideoStreamCatalog>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(BackendError::not_found("empty video id"));
+            }
+            Ok(VideoStreamCatalog {
+                video_id: id.clone(),
+                formats: vec![
+                    VideoFormatInfo {
+                        itag: 313,
+                        height: 2160,
+                        width: 3840,
+                        fps: 60,
+                        bitrate: 18_500_000,
+                        mime_type: "video/webm".to_string(),
+                        codec: "vp9".to_string(),
+                        is_muxed: false,
+                        content_length: Some(420_000_000),
+                    },
+                    VideoFormatInfo {
+                        itag: 137,
+                        height: 1080,
+                        width: 1920,
+                        fps: 30,
+                        bitrate: 3_400_000,
+                        mime_type: "video/mp4".to_string(),
+                        codec: "avc1.640028".to_string(),
+                        is_muxed: false,
+                        content_length: Some(78_000_000),
+                    },
+                    VideoFormatInfo {
+                        itag: 18,
+                        height: 360,
+                        width: 640,
+                        fps: 30,
+                        bitrate: 520_000,
+                        mime_type: "video/mp4".to_string(),
+                        codec: "avc1.42001E, mp4a.40.2".to_string(),
+                        is_muxed: true,
+                        content_length: Some(14_000_000),
+                    },
+                ],
+                best_audio_itag: Some(251),
+                captions: vec![
+                    CaptionTrack {
+                        lang_code: "en".to_string(),
+                        name: "English".to_string(),
+                        is_asr: false,
+                        base_url: format!("/api/youtube/captions/{id}?lang=en"),
+                    },
+                    CaptionTrack {
+                        lang_code: "ja".to_string(),
+                        name: "日本語".to_string(),
+                        is_asr: false,
+                        base_url: format!("/api/youtube/captions/{id}?lang=ja"),
+                    },
+                ],
+                expires_in_secs: 21_600,
+            })
+        })
+    }
+
+    fn youtube_captions(
+        &self,
+        id: String,
+        lang: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<String>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(BackendError::not_found("empty video id"));
+            }
+            let lang = lang.unwrap_or_else(|| "en".to_string());
+            if lang.starts_with("ja") {
+                Ok(format!(
+                    "WEBVTT\n\n00:00.000 --> 00:15.000\nUltraFastYT キャプション ({id})\n"
+                ))
+            } else {
+                Ok(format!(
+                    "WEBVTT\n\n00:00.000 --> 00:15.000\nUltraFastYT Captions ({id})\n"
+                ))
+            }
+        })
+    }
+
+    fn youtube_comments(
+        &self,
+        id: String,
+        limit: usize,
+    ) -> BoxedFut<'_, BackendResult<Vec<YouTubeComment>>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(BackendError::not_found("empty video id"));
+            }
+            let sample = vec![
+                YouTubeComment {
+                    id: format!("c-{id}-1"),
+                    author: "@UltraFastStudio".to_string(),
+                    author_channel_id: Some("ch-studio".to_string()),
+                    avatar_url: Some("https://i.ytimg.com/mock/studio.jpg".to_string()),
+                    text: "Mastered at 48 kHz Opus — let us know how the Cinema sync feels!".to_string(),
+                    like_count_text: "420".to_string(),
+                    published_text: "1 day ago".to_string(),
+                    reply_count_text: Some("12".to_string()),
+                    is_creator: true,
+                    is_verified: true,
+                },
+                YouTubeComment {
+                    id: format!("c-{id}-2"),
+                    author: "@AudioListener".to_string(),
+                    author_channel_id: Some("ch-listener".to_string()),
+                    avatar_url: None,
+                    text: "The zero-gap handoff from Music to Cinema is seamless.".to_string(),
+                    like_count_text: "87".to_string(),
+                    published_text: "5 hours ago".to_string(),
+                    reply_count_text: None,
+                    is_creator: false,
+                    is_verified: false,
+                },
+            ];
+            Ok(sample.into_iter().take(limit).collect())
+        })
+    }
+
+    fn youtube_channel_videos(
+        &self,
+        channel_id: String,
+        hide_shorts: bool,
+    ) -> BoxedFut<'_, BackendResult<ChannelVideosPage>> {
+        Box::pin(async move {
+            if channel_id.is_empty() {
+                return Err(BackendError::not_found("empty channel id"));
+            }
+            let mut v1 = stub_video(&format!("{channel_id}-v1"));
+            v1.channel_id = Some(channel_id.clone());
+            v1.channel = format!("Channel {channel_id}");
+            let mut v2 = stub_video(&format!("{channel_id}-v2"));
+            v2.channel_id = Some(channel_id.clone());
+            v2.channel = format!("Channel {channel_id}");
+            let mut short = stub_video(&format!("{channel_id}-short"));
+            short.channel_id = Some(channel_id.clone());
+            short.channel = format!("Channel {channel_id}");
+            short.is_short = true;
+
+            Ok(ChannelVideosPage {
+                channel_name: format!("Channel {channel_id}"),
+                channel_id,
+                items: rytm_core::filter_shorts(vec![v1, short, v2], hide_shorts),
+            })
+        })
+    }
+
+    fn youtube_list_progress(&self) -> BoxedFut<'_, BackendResult<Vec<VideoProgressItem>>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                let mut items: Vec<VideoProgressItem> =
+                    inner.video_progress.values().cloned().collect();
+                items.sort_by(|a, b| a.video_id.cmp(&b.video_id));
+                items
+            }))
+        })
+    }
+
+    fn youtube_save_progress(
+        &self,
+        video_id: String,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> BoxedFut<'_, BackendResult<Option<VideoProgressItem>>> {
+        Box::pin(async move {
+            if video_id.trim().is_empty() {
+                return Err(BackendError::bad_request("empty video_id"));
+            }
+            Ok(self.with_inner(|inner| {
+                let completed = duration_ms > 0 && position_ms.saturating_mul(100) >= duration_ms.saturating_mul(95);
+                if position_ms == 0 || completed {
+                    inner.video_progress.remove(&video_id);
+                    None
+                } else {
+                    let item = VideoProgressItem {
+                        video_id: video_id.clone(),
+                        position_ms,
+                        duration_ms,
+                        updated_at: now_iso(),
+                    };
+                    inner.video_progress.insert(video_id, item.clone());
+                    Some(item)
+                }
+            }))
+        })
+    }
+
+    fn audio_devices(&self) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| AudioOutputState {
+                active_device: inner.active_device.clone(),
+                exclusive_active: inner.exclusive_active,
+                devices: inner.devices.clone(),
+            }))
+        })
+    }
+
+    fn set_audio_output(
+        &self,
+        device_id: Option<String>,
+        exclusive: bool,
+    ) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        Box::pin(async move {
+            let (output_state, snapshot) = self.with_inner(|inner| {
+                let target_id = device_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or("default")
+                    .to_string();
+                let chosen = inner
+                    .devices
+                    .iter()
+                    .find(|d| d.id == target_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        BackendError::not_found(format!("audio device {target_id}"))
+                    })?;
+                let exclusive_active = exclusive && chosen.supports_exclusive;
+                inner.active_device = chosen.id.clone();
+                inner.exclusive_active = exclusive_active;
+                inner.config.audio_output_device = device_id;
+                inner.config.wasapi_exclusive = exclusive;
+                inner.snapshot.output_device = Some(chosen.id.clone());
+                inner.snapshot.wasapi_exclusive_active = exclusive_active;
+                Ok::<_, BackendError>((
+                    AudioOutputState {
+                        active_device: chosen.id,
+                        exclusive_active,
+                        devices: inner.devices.clone(),
+                    },
+                    inner.snapshot.clone(),
+                ))
+            })?;
+            self.emit_state(&snapshot);
+            Ok(output_state)
         })
     }
 
@@ -1033,6 +1516,146 @@ impl RytmBackend for MockBackend {
                 peak: 0.9,
                 position_ms,
             })
+        })
+    }
+
+    fn prefetch_media(&self, id: String, _is_video: bool) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(BackendError::bad_request("empty media id"));
+            }
+            Ok(())
+        })
+    }
+
+    fn video_ended(
+        &self,
+        media_id: String,
+        sync_epoch: u64,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let (changed, snapshot) = self.with_inner(|inner| {
+                let id_matches = media_id.is_empty()
+                    || inner
+                        .snapshot
+                        .current_video
+                        .as_ref()
+                        .map(|v| v.id == media_id)
+                        .unwrap_or(false);
+                let epoch_matches = sync_epoch == 0 || sync_epoch == inner.snapshot.sync_epoch;
+                if inner.snapshot.axis == AppAxis::YouTube && id_matches && epoch_matches {
+                    inner.snapshot.status = PlaybackStatus::Paused;
+                    (true, inner.snapshot.clone())
+                } else {
+                    (false, inner.snapshot.clone())
+                }
+            });
+            if changed {
+                self.emit_state(&snapshot);
+            }
+            Ok(snapshot)
+        })
+    }
+
+    fn sleep_timer_status(&self) -> BoxedFut<'_, BackendResult<SleepTimerStatus>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.sleep_timer.clone())) })
+    }
+
+    fn set_sleep_timer(
+        &self,
+        mode: String,
+        minutes: Option<u32>,
+    ) -> BoxedFut<'_, BackendResult<SleepTimerStatus>> {
+        Box::pin(async move {
+            let normalized = mode.trim().to_ascii_lowercase();
+            self.with_inner(|inner| match normalized.as_str() {
+                "off" => {
+                    inner.sleep_timer = SleepTimerStatus {
+                        active: false,
+                        mode: "off".to_string(),
+                        remaining_ms: 0,
+                        fading: false,
+                    };
+                    Ok(inner.sleep_timer.clone())
+                }
+                "end_of_track" => {
+                    let remaining_ms = inner
+                        .snapshot
+                        .duration_ms
+                        .saturating_sub(inner.snapshot.position_ms);
+                    inner.sleep_timer = SleepTimerStatus {
+                        active: true,
+                        mode: "end_of_track".to_string(),
+                        remaining_ms,
+                        fading: false,
+                    };
+                    Ok(inner.sleep_timer.clone())
+                }
+                "minutes" | "duration" | "countdown" => {
+                    let mins = minutes.unwrap_or(30);
+                    if mins == 0 {
+                        inner.sleep_timer = SleepTimerStatus {
+                            active: false,
+                            mode: "off".to_string(),
+                            remaining_ms: 0,
+                            fading: false,
+                        };
+                    } else {
+                        inner.sleep_timer = SleepTimerStatus {
+                            active: true,
+                            mode: normalized,
+                            remaining_ms: (mins.min(480) as u64) * 60_000,
+                            fading: false,
+                        };
+                    }
+                    Ok(inner.sleep_timer.clone())
+                }
+                _ => Err(BackendError::bad_request(format!(
+                    "unknown sleep timer mode: {mode}"
+                ))),
+            })
+        })
+    }
+
+    fn play_local_file(&self, path: String) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(BackendError::bad_request("empty file path"));
+            }
+            let title = Path::new(trimmed)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Local Track")
+                .to_string();
+            let track = Track {
+                id: format!("local:{}", sanitize_cache_id(trimmed)),
+                title,
+                artist: "Local File".to_string(),
+                artist_id: None,
+                album: None,
+                album_id: None,
+                duration_ms: 180_000,
+                thumbnail_url: String::new(),
+                is_explicit: false,
+                is_liked: false,
+                is_cached: false,
+                source: MediaSource::Local,
+            };
+            let snapshot = self.with_inner(|inner| {
+                apply_play(
+                    inner,
+                    PlayRequest {
+                        track: Some(track),
+                        axis: Some(AppAxis::Music),
+                        ..Default::default()
+                    },
+                );
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
         })
     }
 
@@ -1297,6 +1920,16 @@ impl RytmBackend for MockBackend {
         id: String,
         is_video: bool,
     ) -> BoxedFut<'_, BackendResult<StreamResolution>> {
+        self.resolve_stream_ex(id, is_video, None, None)
+    }
+
+    fn resolve_stream_ex(
+        &self,
+        id: String,
+        is_video: bool,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+    ) -> BoxedFut<'_, BackendResult<StreamResolution>> {
         Box::pin(async move {
             if id.is_empty() {
                 return Err(BackendError::not_found("empty media id"));
@@ -1307,19 +1940,44 @@ impl RytmBackend for MockBackend {
             } else {
                 self.upstream_base.clone()
             };
+            let mut query_parts = Vec::new();
+            if let Some(itag_val) = itag {
+                query_parts.push(format!("itag={itag_val}"));
+            }
+            if let Some(height_val) = max_height {
+                query_parts.push(format!("max_height={height_val}"));
+            }
+            let url = if query_parts.is_empty() {
+                format!("{base}/stream/{kind}/{id}")
+            } else {
+                format!("{base}/stream/{kind}/{id}?{}", query_parts.join("&"))
+            };
+            let (mime_type, codec, bitrate) = match (is_video, itag) {
+                (true, Some(313)) => ("video/webm".to_string(), "vp9".to_string(), 18_500_000),
+                (true, Some(137)) => ("video/mp4".to_string(), "avc1.640028".to_string(), 3_400_000),
+                (true, _) => ("video/mp4".to_string(), "h264".to_string(), 2_500_000),
+                (false, _) => ("audio/mp4".to_string(), "aac".to_string(), 128_000),
+            };
             Ok(StreamResolution {
-                url: format!("{base}/stream/{kind}/{id}"),
-                mime_type: if is_video {
-                    "video/mp4".to_string()
-                } else {
-                    "audio/mp4".to_string()
-                },
+                url,
+                mime_type,
                 content_length: (self.stream_content_length > 0)
                     .then_some(self.stream_content_length),
-                bitrate: if is_video { 2_500_000 } else { 128_000 },
-                codec: if is_video { "h264".to_string() } else { "aac".to_string() },
+                bitrate,
+                codec,
                 is_video,
+                itag,
+                is_hls: false,
             })
+        })
+    }
+
+    fn invalidate_stream(&self, id: String, is_video: bool) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                inner.invalidated_streams.push((id, is_video));
+            });
+            Ok(())
         })
     }
 

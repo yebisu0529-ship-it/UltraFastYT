@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+use crate::signal::{
+    CaptionTrack, CinemaVideoMode, LoudnessMeterSnapshot, SignalPath, VideoSyncFrame,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AppAxis {
@@ -133,6 +137,58 @@ fn default_crossfeed() -> String {
     "off".to_string()
 }
 
+fn default_video_quality() -> String {
+    "1080p".to_string()
+}
+
+fn default_ui_density() -> String {
+    "standard".to_string()
+}
+
+pub const CANONICAL_THEMES: &[&str] = &[
+    "studio-noir",
+    "kyoto-washi",
+    "oled-ink",
+    "braun-atelier",
+    "mcintosh-blue",
+    "nord-frost",
+    "tokyo-rain",
+    "sakura-dusk",
+    "matcha-zen",
+    "amber-tape",
+    "swiss-gallery",
+    "catppuccin-mocha",
+];
+
+/// Map legacy or canonical theme IDs to one of [`CANONICAL_THEMES`].
+/// Unknown values fall back to `"studio-noir"`.
+pub fn normalize_theme_id(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "obsidian-vinyl" | "studio-noir" => "studio-noir",
+        "kyoto-paper" | "kyoto-washi" => "kyoto-washi",
+        "oled-pure" | "oled-ink" => "oled-ink",
+        "phosphor-studio" | "amber-tape" => "amber-tape",
+        "braun-atelier" => "braun-atelier",
+        "mcintosh-blue" => "mcintosh-blue",
+        "nord-frost" => "nord-frost",
+        "tokyo-rain" => "tokyo-rain",
+        "sakura-dusk" => "sakura-dusk",
+        "matcha-zen" => "matcha-zen",
+        "swiss-gallery" => "swiss-gallery",
+        "catppuccin-mocha" => "catppuccin-mocha",
+        _ => "studio-noir",
+    }
+}
+
+/// Filter YouTube Shorts out of a video list when `hide_shorts` is enabled.
+pub fn filter_shorts(items: Vec<VideoItem>, hide_shorts: bool) -> Vec<VideoItem> {
+    if hide_shorts {
+        items.into_iter().filter(|item| !item.is_short).collect()
+    } else {
+        items
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EqSettings {
     pub enabled: bool,
@@ -188,6 +244,20 @@ pub struct PlaybackSnapshot {
     pub palette: AdaptivePalette,
     pub eq: EqSettings,
     pub queue: QueueState,
+    #[serde(default)]
+    pub signal_path: Option<SignalPath>,
+    #[serde(default)]
+    pub loudness: Option<LoudnessMeterSnapshot>,
+    #[serde(default)]
+    pub video_mode: Option<CinemaVideoMode>,
+    #[serde(default)]
+    pub sync_epoch: u64,
+    #[serde(default)]
+    pub audio_media_id: Option<String>,
+    #[serde(default)]
+    pub output_device: Option<String>,
+    #[serde(default)]
+    pub wasapi_exclusive_active: bool,
 }
 
 impl Default for PlaybackSnapshot {
@@ -211,6 +281,13 @@ impl Default for PlaybackSnapshot {
             palette: AdaptivePalette::default(),
             eq: EqSettings::default(),
             queue: QueueState::default(),
+            signal_path: None,
+            loudness: None,
+            video_mode: None,
+            sync_epoch: 0,
+            audio_media_id: None,
+            output_device: None,
+            wasapi_exclusive_active: false,
         }
     }
 }
@@ -303,14 +380,27 @@ pub struct AppConfig {
     pub tray_hibernate_webview: bool,
     pub cache_max_mb: u64,
     pub eq: EqSettings,
+    #[serde(default = "default_true")]
     pub hide_shorts: bool,
+    #[serde(default)]
+    pub album_art_adaptive_tint: bool,
+    #[serde(default)]
+    pub audio_output_device: Option<String>,
+    #[serde(default)]
+    pub wasapi_exclusive: bool,
+    #[serde(default = "default_video_quality")]
+    pub video_preferred_quality: String,
+    #[serde(default = "default_true")]
+    pub video_sync_native_audio: bool,
+    #[serde(default = "default_ui_density")]
+    pub ui_density: String,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             locale: "auto".to_string(),
-            theme: "obsidian-vinyl".to_string(),
+            theme: "studio-noir".to_string(),
             youtube_axis_enabled: cfg!(feature = "rustyoutube") || true,
             audio_engine: "native".to_string(),
             audio_quality: "high".to_string(),
@@ -330,6 +420,12 @@ impl Default for AppConfig {
             cache_max_mb: 2048,
             eq: EqSettings::default(),
             hide_shorts: true,
+            album_art_adaptive_tint: false,
+            audio_output_device: None,
+            wasapi_exclusive: false,
+            video_preferred_quality: default_video_quality(),
+            video_sync_native_audio: true,
+            ui_density: default_ui_density(),
         }
     }
 }
@@ -353,6 +449,9 @@ pub enum WsEvent {
         saved_ms: u64,
     },
     Auth(AccountStatus),
+    Loudness(LoudnessMeterSnapshot),
+    SignalPath(SignalPath),
+    VideoSync(VideoSyncFrame),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -421,6 +520,14 @@ pub struct VideoDetails {
     pub video: VideoItem,
     pub related: Vec<VideoItem>,
     pub has_music_counterpart: bool,
+    #[serde(default)]
+    pub captions: Vec<CaptionTrack>,
+    #[serde(default)]
+    pub like_count_text: Option<String>,
+    #[serde(default)]
+    pub subscriber_count_text: Option<String>,
+    #[serde(default)]
+    pub is_live: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -429,4 +536,195 @@ pub struct CacheSummary {
     pub total_bytes: u64,
     pub max_bytes: u64,
     pub cache_dir: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::{
+        CinemaVideoMode, LoudnessMeterSnapshot, SignalPath, SignalStage, VideoSyncFrame,
+    };
+
+    fn sample_video(id: &str, is_short: bool) -> VideoItem {
+        VideoItem {
+            id: id.to_string(),
+            title: format!("Video {id}"),
+            channel: "Channel".to_string(),
+            channel_id: None,
+            channel_avatar: None,
+            duration_ms: 60_000,
+            view_count_text: None,
+            published_text: None,
+            thumbnail_url: String::new(),
+            description: None,
+            is_short,
+            chapters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn filter_shorts_respects_flag() {
+        let items = vec![sample_video("v1", false), sample_video("s1", true)];
+        let filtered = filter_shorts(items.clone(), true);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "v1");
+
+        let kept = filter_shorts(items, false);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn cinema_video_mode_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&CinemaVideoMode::SyncedNative).unwrap(),
+            "\"synced_native\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CinemaVideoMode::MuxedBrowser).unwrap(),
+            "\"muxed_browser\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CinemaVideoMode::AudioOnly).unwrap(),
+            "\"audio_only\""
+        );
+    }
+
+    #[test]
+    fn ws_event_new_variants_roundtrip() {
+        let events = [
+            WsEvent::Loudness(LoudnessMeterSnapshot {
+                momentary_lufs: -14.2,
+                short_term_lufs: -15.0,
+                true_peak_dbtp: -1.1,
+                headroom_db: 1.1,
+                track_lkfs: Some(-14.0),
+            }),
+            WsEvent::SignalPath(SignalPath {
+                overall_tier: "enhanced".to_string(),
+                source_summary: "Opus 251".to_string(),
+                output_summary: "WASAPI Shared 48 kHz".to_string(),
+                stages: vec![SignalStage {
+                    name: "Decoder".to_string(),
+                    detail: "Symphonia Opus".to_string(),
+                    quality_tier: "source".to_string(),
+                }],
+            }),
+            WsEvent::VideoSync(VideoSyncFrame {
+                media_id: "vid1".to_string(),
+                sync_epoch: 3,
+                seq: 42,
+                media_pts_ms: 12_500,
+                rate: 1.0,
+                running: true,
+            }),
+        ];
+        for event in events {
+            let json = serde_json::to_string(&event).unwrap();
+            let decoded: WsEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, event);
+        }
+    }
+
+    #[test]
+    fn video_details_and_snapshot_deserialize_without_new_fields() {
+        let legacy_details = serde_json::json!({
+            "video": sample_video("v1", false),
+            "related": [],
+            "has_music_counterpart": true
+        });
+        let details: VideoDetails = serde_json::from_value(legacy_details).unwrap();
+        assert!(details.captions.is_empty());
+        assert_eq!(details.like_count_text, None);
+        assert_eq!(details.subscriber_count_text, None);
+        assert!(!details.is_live);
+
+        let snap = PlaybackSnapshot::default();
+        let mut snap_val = serde_json::to_value(&snap).unwrap();
+        let obj = snap_val.as_object_mut().unwrap();
+        for key in [
+            "signal_path",
+            "loudness",
+            "video_mode",
+            "sync_epoch",
+            "audio_media_id",
+            "output_device",
+            "wasapi_exclusive_active",
+        ] {
+            obj.remove(key);
+        }
+        let decoded_snap: PlaybackSnapshot = serde_json::from_value(snap_val).unwrap();
+        assert_eq!(decoded_snap, snap);
+    }
+
+    #[test]
+    fn wave_b_signal_types_deserialize_with_optional_defaults() {
+        use crate::signal::{
+            ChannelVideosPage, DiscoveryFeed, DiscoveryTrack, PopularMix, SleepTimerStatus,
+            VideoProgressItem, YouTubeComment,
+        };
+
+        let dt: DiscoveryTrack = serde_json::from_value(serde_json::json!({
+            "track": Track::default(),
+            "reason": "New artist",
+            "is_new_artist": true
+        }))
+        .unwrap();
+        assert_eq!(dt.seed_label, None);
+
+        let mix: PopularMix = serde_json::from_value(serde_json::json!({
+            "id": "VLRDCLAK5uy_123",
+            "title": "Night Drive",
+            "subtitle": "Synth",
+            "thumbnail_url": "https://img",
+            "mood": "chill"
+        }))
+        .unwrap();
+        assert_eq!(mix.track_count_hint, None);
+        assert_eq!(mix.unheard_ratio, None);
+        assert!(mix.tracks.is_empty());
+
+        let feed: DiscoveryFeed = serde_json::from_value(serde_json::json!({
+            "mode": "unheard"
+        }))
+        .unwrap();
+        assert_eq!(feed.mood, None);
+        assert_eq!(feed.excluded_known_count, 0);
+        assert!(feed.tracks.is_empty());
+        assert!(feed.mixes.is_empty());
+
+        let comment: YouTubeComment = serde_json::from_value(serde_json::json!({
+            "id": "c1",
+            "author": "Listener",
+            "text": "Great mix"
+        }))
+        .unwrap();
+        assert!(!comment.is_creator);
+        assert!(!comment.is_verified);
+
+        let page: ChannelVideosPage = serde_json::from_value(serde_json::json!({
+            "channel_id": "UC1",
+            "channel_name": "Creator"
+        }))
+        .unwrap();
+        assert!(page.items.is_empty());
+
+        let prog = VideoProgressItem {
+            video_id: "vid1".to_string(),
+            position_ms: 42_000,
+            duration_ms: 180_000,
+            updated_at: "2026-12-04T00:00:00Z".to_string(),
+        };
+        let sleep = SleepTimerStatus {
+            active: true,
+            mode: "countdown".to_string(),
+            remaining_ms: 60_000,
+            fading: false,
+        };
+        let prog_dec: VideoProgressItem =
+            serde_json::from_str(&serde_json::to_string(&prog).unwrap()).unwrap();
+        let sleep_dec: SleepTimerStatus =
+            serde_json::from_str(&serde_json::to_string(&sleep).unwrap()).unwrap();
+        assert_eq!(prog_dec, prog);
+        assert_eq!(sleep_dec, sleep);
+    }
 }

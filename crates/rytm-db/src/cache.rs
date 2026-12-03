@@ -1,15 +1,21 @@
 //! LRU-bounded on-disk audio cache backed by the `audio_cache_index` table.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use rytm_core::CacheSummary;
 
-use crate::error::Result;
+use crate::error::{DbError, Result};
 use crate::library::LibraryDb;
 
 /// One megabyte in bytes, the unit of the `max_mb` budget.
 const BYTES_PER_MB: u64 = 1_048_576;
+
+/// Age after which a leftover `.part` file is swept on startup, so partial
+/// writes from a crashed run cannot accumulate forever.
+const STALE_PART_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Serves cached audio files from `<data_dir>/cache/audio` under an LRU byte
 /// budget. Cheap to clone; every clone shares the caller's [`LibraryDb`].
@@ -26,6 +32,7 @@ impl AudioCacheManager {
     pub fn new(data_dir: &Path, max_mb: u64, db: LibraryDb) -> Result<Self> {
         let cache_dir = data_dir.join("cache").join("audio");
         fs::create_dir_all(&cache_dir)?;
+        sweep_stale_part_files(&cache_dir, STALE_PART_MAX_AGE);
         Ok(Self {
             cache_dir,
             max_bytes: max_mb.saturating_mul(BYTES_PER_MB),
@@ -61,7 +68,7 @@ impl AudioCacheManager {
         fs::write(&part_path, bytes)?;
         // The rename replaces an existing destination and never leaves a
         // half-written final file behind.
-        fs::rename(&part_path, &final_path)?;
+        rename_with_av_retry(&part_path, &final_path)?;
 
         // A changed extension orphans the previous file name: drop it.
         if let Ok(Some(previous)) = self.db.cache_entry(id) {
@@ -73,8 +80,55 @@ impl AudioCacheManager {
 
         self.db
             .cache_record(id, &file_name, bytes.len() as u64, mime)?;
-        self.enforce_lru()?;
+        // The entry is already on disk and in the index: a transient LRU
+        // failure (e.g. a cached file still held by a player) must not abort
+        // an already-committed entry.
+        if let Err(err) = self.enforce_lru() {
+            tracing::warn!(
+                id = %id,
+                error = %err,
+                "audio cache LRU enforcement failed after commit; keeping committed entry"
+            );
+        }
         Ok(final_path)
+    }
+
+    /// Opens an incremental cache write for `track_id`: chunks land in
+    /// `<id>.<ext>.part` (the extension is derived from `mime_type`), and
+    /// [`StreamingCachePart::finish`] commits them with an atomic rename
+    /// plus an index upsert — the same commit path as
+    /// [`Self::write_cached_bytes`]. Dropping the part uncommitted deletes
+    /// the `.part` file and leaves the index untouched.
+    ///
+    /// An existing `.part` file for the id (left by a crashed run or a
+    /// restarted stream) is truncated; the caller must serialize parts per
+    /// id, since two open parts would append to the same `.part` file.
+    pub fn begin_streaming_part(
+        &self,
+        track_id: &str,
+        mime_type: &str,
+    ) -> Result<StreamingCachePart> {
+        let file_name = format!(
+            "{}.{}",
+            sanitize_component(track_id),
+            sanitize_ext(ext_from_mime(mime_type))
+        );
+        let final_path = self.cache_dir.join(&file_name);
+        let part_path = self.cache_dir.join(format!("{file_name}.part"));
+        let file = fs::File::create(&part_path)?;
+        Ok(StreamingCachePart {
+            db: self.db.clone(),
+            cache_dir: self.cache_dir.clone(),
+            max_bytes: self.max_bytes,
+            track_id: track_id.to_string(),
+            mime_type: mime_type.to_string(),
+            file_name,
+            final_path,
+            part_path,
+            file: Some(file),
+            written: 0,
+            committed: false,
+        })
     }
 
     /// Returns the cached file path and its MIME type, refreshing the LRU
@@ -132,35 +186,233 @@ impl AudioCacheManager {
     /// Evicts entries in least-recently-accessed order until the total fits
     /// the budget. A budget of 0 keeps everything.
     fn enforce_lru(&self) -> Result<()> {
-        if self.max_bytes == 0 {
-            return Ok(());
-        }
-        let entries = self.db.cache_entries_lru()?;
-        let mut total: u64 = entries.iter().map(|entry| entry.size_bytes).sum();
-        for entry in &entries {
-            if total <= self.max_bytes {
-                break;
-            }
-            if !is_safe_cache_filename(&entry.file_name) {
-                tracing::warn!(id = %entry.id, file_name = %entry.file_name, "skipping unsafe cache filename during eviction");
-                self.db.cache_remove(&entry.id)?;
-                continue;
-            }
-            let path = self.cache_dir.join(&entry.file_name);
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-            total = total.saturating_sub(entry.size_bytes);
-            tracing::debug!(
-                id = %entry.id,
-                freed_bytes = entry.size_bytes,
-                "evicted audio cache entry"
-            );
-            self.db.cache_remove(&entry.id)?;
-        }
+        enforce_lru_db(&self.db, &self.cache_dir, self.max_bytes)
+    }
+}
+
+/// An in-progress incremental cache write created by
+/// [`AudioCacheManager::begin_streaming_part`].
+///
+/// Chunks are appended to `<id>.<ext>.part`; [`StreamingCachePart::finish`]
+/// commits them with an atomic rename plus an index upsert, exactly like a
+/// whole-buffer [`AudioCacheManager::write_cached_bytes`]. Dropping the part
+/// before it was committed — explicitly via [`StreamingCachePart::abort`] or
+/// implicitly — deletes the `.part` file and leaves the cache index
+/// untouched, so a cancelled stream never leaves a half-written entry behind.
+pub struct StreamingCachePart {
+    db: LibraryDb,
+    cache_dir: PathBuf,
+    max_bytes: u64,
+    track_id: String,
+    mime_type: String,
+    file_name: String,
+    final_path: PathBuf,
+    part_path: PathBuf,
+    file: Option<fs::File>,
+    written: u64,
+    committed: bool,
+}
+
+impl StreamingCachePart {
+    /// Appends one chunk to the `.part` file.
+    pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| {
+            DbError::Io(std::io::Error::other("streaming cache part already closed"))
+        })?;
+        file.write_all(bytes)?;
+        self.written += bytes.len() as u64;
         Ok(())
+    }
+
+    /// Flushes and commits the streamed bytes: atomic rename onto the final
+    /// file name, index upsert, then LRU enforcement. If `finish` fails, the
+    /// `.part` file is removed by the subsequent drop and the index stays
+    /// untouched.
+    pub fn finish(mut self) -> Result<PathBuf> {
+        let mut file = self.file.take().ok_or_else(|| {
+            DbError::Io(std::io::Error::other("streaming cache part already finished"))
+        })?;
+        file.flush()?;
+        drop(file); // release the write handle before the rename
+
+        rename_with_av_retry(&self.part_path, &self.final_path)?;
+
+        // A changed extension orphans the previous file name: drop it.
+        if let Ok(Some(previous)) = self.db.cache_entry(&self.track_id) {
+            if previous.file_name != self.file_name {
+                let previous_path = self.cache_dir.join(&previous.file_name);
+                let _ = fs::remove_file(&previous_path);
+            }
+        }
+
+        self.db.cache_record(
+            &self.track_id,
+            &self.file_name,
+            self.written,
+            &self.mime_type,
+        )?;
+        self.committed = true;
+
+        // The entry is already on disk and in the index: a transient LRU
+        // failure (e.g. a cached file still held by a player) must not abort
+        // an already-committed entry.
+        if let Err(err) = enforce_lru_db(&self.db, &self.cache_dir, self.max_bytes) {
+            tracing::warn!(
+                id = %self.track_id,
+                error = %err,
+                "audio cache LRU enforcement failed after streaming commit; keeping committed entry"
+            );
+        }
+        // `StreamingCachePart` implements `Drop`, so no field may be moved
+        // out; the path is cloned instead.
+        Ok(self.final_path.clone())
+    }
+
+    /// Discards the streamed bytes: the `.part` file is deleted and the
+    /// index stays untouched. (Dropping without calling this has the same
+    /// effect.)
+    pub fn abort(self) {
+        // The `Drop` impl performs the cleanup.
+    }
+}
+
+impl Drop for StreamingCachePart {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Close the write handle first so the removal cannot race with it.
+        self.file = None;
+        if let Err(err) = fs::remove_file(&self.part_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!(
+                    path = %self.part_path.display(),
+                    error = %err,
+                    "failed to remove uncommitted audio cache .part file"
+                );
+            }
+        }
+    }
+}
+
+/// Evicts entries in least-recently-accessed order until the total fits
+/// `max_bytes`. A budget of 0 keeps everything. Shared by whole-buffer
+/// writes and streaming commits.
+fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()> {
+    if max_bytes == 0 {
+        return Ok(());
+    }
+    let entries = db.cache_entries_lru()?;
+    let mut total: u64 = entries.iter().map(|entry| entry.size_bytes).sum();
+    for entry in &entries {
+        if total <= max_bytes {
+            break;
+        }
+        if !is_safe_cache_filename(&entry.file_name) {
+            tracing::warn!(
+                id = %entry.id,
+                file_name = %entry.file_name,
+                "skipping unsafe cache filename during eviction"
+            );
+            db.cache_remove(&entry.id)?;
+            continue;
+        }
+        let path = cache_dir.join(&entry.file_name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        total = total.saturating_sub(entry.size_bytes);
+        tracing::debug!(
+            id = %entry.id,
+            freed_bytes = entry.size_bytes,
+            "evicted audio cache entry"
+        );
+        db.cache_remove(&entry.id)?;
+    }
+    Ok(())
+}
+
+/// Best-effort removal of leftover `.part` files older than `max_age`, so a
+/// crashed partial write cannot accumulate forever. Individual failures
+/// (locked file, unreadable metadata) are logged and skipped.
+fn sweep_stale_part_files(dir: &Path, max_age: Duration) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::debug!(dir = %dir.display(), error = %err, "audio cache .part sweep skipped");
+            return;
+        }
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_part = entry
+            .path()
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
+        if !is_part {
+            continue;
+        }
+        // A file whose mtime cannot be read (or lies in the future, e.g.
+        // clock skew) is treated as fresh and kept.
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .unwrap_or_default();
+        if age < max_age {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(err) = fs::remove_file(&path) {
+            tracing::debug!(
+                path = %path.display(),
+                error = %err,
+                "could not remove stale audio cache .part file"
+            );
+        }
+    }
+}
+
+/// Renames `from` onto `to`, retrying once after a short pause when the
+/// rename hits `PermissionDenied`. On Windows, antivirus scanners and media
+/// players transiently hold freshly written files, which can fail the first
+/// rename attempt.
+fn rename_with_av_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fs::rename(from, to)
+        }
+        result => result,
+    }
+}
+
+/// Derives the cache file extension from a MIME type, mirroring the mapping
+/// the streaming backend uses for whole-buffer writes, so the same id and
+/// MIME produce the same file name on both paths.
+fn ext_from_mime(mime: &str) -> &'static str {
+    let lower = mime.to_ascii_lowercase();
+    if lower.contains("mp4") || lower.contains("m4a") {
+        "m4a"
+    } else if lower.contains("webm") {
+        "webm"
+    } else if lower.contains("ogg") || lower.contains("opus") {
+        "ogg"
+    } else if lower.contains("mpeg") || lower.contains("mp3") {
+        "mp3"
+    } else if lower.contains("flac") {
+        "flac"
+    } else if lower.contains("wav") {
+        "wav"
+    } else {
+        "bin"
     }
 }
 
@@ -438,6 +690,113 @@ mod tests {
         let reserved = cache.write_cached_bytes("NUL", "m4a", "audio/mp4", b"ok")?;
         assert_eq!(reserved.parent(), Some(cache.dir()));
         assert_eq!(fs::read(&reserved)?, b"ok");
+        Ok(())
+    }
+
+    #[test]
+    fn startup_sweep_removes_stale_part_files() -> Result<()> {
+        let dir = tempdir()?;
+        let audio_dir = dir.path().join("cache").join("audio");
+        fs::create_dir_all(&audio_dir)?;
+
+        let stale = audio_dir.join("old.m4a.part");
+        {
+            let mut file = fs::File::create(&stale)?;
+            file.write_all(b"half-written")?;
+            file.set_modified(SystemTime::now() - Duration::from_secs(25 * 60 * 60))?;
+        }
+        let fresh = audio_dir.join("new.webm.part");
+        fs::write(&fresh, b"in-flight")?;
+
+        let cache = manager(dir.path(), 1);
+
+        assert!(!stale.exists(), "a stale .part must be swept on startup");
+        assert!(fresh.exists(), "a fresh .part must survive the startup sweep");
+        assert_eq!(cache.summary()?.entry_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_sweep_tolerates_missing_directory() {
+        // `read_dir` fails for a path that does not exist: the sweep must be
+        // best-effort and neither panic nor abort construction.
+        sweep_stale_part_files(
+            Path::new("definitely-not-a-cache-dir-sweep-test"),
+            STALE_PART_MAX_AGE,
+        );
+    }
+
+    #[test]
+    fn streaming_part_commit_round_trip() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 4);
+
+        let part_path = dir.path().join("cache").join("audio").join("s1.m4a.part");
+        let mut part = cache.begin_streaming_part("s1", "audio/mp4")?;
+        part.write_chunk(b"AAAA")?;
+        part.write_chunk(b"BBBB")?;
+        assert!(part_path.exists());
+        let path = part.finish()?;
+
+        assert_eq!(path, dir.path().join("cache").join("audio").join("s1.m4a"));
+        assert_eq!(fs::read(&path)?, b"AAAABBBB");
+        assert!(!part_path.exists(), "the .part must be gone after commit");
+        assert_eq!(fs::read_dir(cache.dir())?.count(), 1);
+
+        let (hit_path, mime) = cache.get_cached_file("s1").expect("streamed entry indexed");
+        assert_eq!(hit_path, path);
+        assert_eq!(mime, "audio/mp4");
+        let summary = cache.summary()?;
+        assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.total_bytes, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_part_drop_without_finish_removes_part_file() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 4);
+
+        let part_path = dir.path().join("cache").join("audio").join("s2.webm.part");
+        {
+            let mut part = cache.begin_streaming_part("s2", "audio/webm")?;
+            part.write_chunk(b"partial")?;
+            assert!(part_path.exists());
+        } // dropped uncommitted
+
+        assert!(!part_path.exists(), "an uncommitted .part must be deleted on drop");
+        assert!(cache.get_cached_file("s2").is_none(), "no index row may exist");
+        assert_eq!(cache.summary()?.entry_count, 0);
+        assert_eq!(fs::read_dir(cache.dir())?.count(), 0);
+
+        // An explicit abort behaves the same as an implicit drop.
+        let part_path = dir.path().join("cache").join("audio").join("s3.mp3.part");
+        let part = cache.begin_streaming_part("s3", "audio/mpeg")?;
+        assert!(part_path.exists());
+        part.abort();
+        assert!(!part_path.exists(), "abort must delete the .part file");
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_commit_replaces_previous_entry() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 4);
+
+        let whole = cache.write_cached_bytes("s3", "m4a", "audio/mp4", b"old-whole")?;
+        let mut part = cache.begin_streaming_part("s3", "audio/webm")?;
+        part.write_chunk(b"streamed")?;
+        let streamed = part.finish()?;
+
+        assert_ne!(whole, streamed);
+        assert!(!whole.exists(), "a changed extension orphans the old file");
+        assert_eq!(fs::read(&streamed)?, b"streamed");
+        let (path, mime) = cache.get_cached_file("s3").expect("reindexed");
+        assert_eq!(path, streamed);
+        assert_eq!(mime, "audio/webm");
+        let summary = cache.summary()?;
+        assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.total_bytes, 8);
         Ok(())
     }
 }

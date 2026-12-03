@@ -18,10 +18,51 @@
       this.secondaryColor = "#5fe6b4";
       this.inkColor = "#f3f5f9";
       this.grooveColor = "rgba(255,255,255,0.16)";
+      this.themeRefreshQueued = false;
       this.tick = this.tick.bind(this);
+
+      // Theme changes and Theme Studio hover previews both land as attribute
+      // mutations on <html> (data-theme / inline style for adaptive tint), so
+      // observing them recolors the canvas with zero polling-timeout lag.
+      if (typeof MutationObserver !== "undefined" && document.documentElement) {
+        this.themeObserver = new MutationObserver(() => this.queueThemeRefresh());
+        this.themeObserver.observe(document.documentElement, {
+          attributeFilter: ["data-theme", "style"],
+          childList: false,
+          subtree: false
+        });
+      }
+      if (typeof document !== "undefined" && document.addEventListener) {
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) this.stopLoop();
+          else this.ensureLoop();
+        });
+      }
+    }
+
+    queueThemeRefresh() {
+      if (this.themeRefreshQueued) return;
+      this.themeRefreshQueued = true;
+      requestAnimationFrame(() => {
+        this.themeRefreshQueued = false;
+        this.refreshThemeColors();
+      });
     }
 
     refreshThemeColors() {
+      const themesApi = RYTM.themes;
+      if (themesApi && typeof themesApi.getComputedColors === "function") {
+        try {
+          const c = themesApi.getComputedColors();
+          this.accentColor = c.accentLuminous || c.accent || this.accentColor;
+          this.secondaryColor = c.accentSecondary || c.secondary || this.secondaryColor;
+          this.inkColor = c.textPrimary || c.text || this.inkColor;
+          this.grooveColor = c.borderStrong || c.border || this.grooveColor;
+          return;
+        } catch (_) {
+          // fall through to the computed-style probe below
+        }
+      }
       const probe = document.createElement("span");
       probe.style.display = "none";
       probe.style.color = "var(--accent-luminous)";
@@ -44,12 +85,25 @@
           const ctx = entry.canvas.getContext("2d");
           if (ctx) ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
         });
+        if (!this.hasActiveVisualMode()) {
+          this.stopLoop();
+          return;
+        }
       }
       this.ensureLoop();
     }
 
     getMode() {
       return this.mode;
+    }
+
+    hasActiveVisualMode() {
+      if (this.canvases.size === 0) return false;
+      if (this.mode !== "off") return true;
+      for (const entry of this.canvases.values()) {
+        if (entry.modeOverride && entry.modeOverride !== "off") return true;
+      }
+      return false;
     }
 
     register(id, canvas, options = {}) {
@@ -61,6 +115,9 @@
 
     unregister(id) {
       this.canvases.delete(id);
+      if (!this.hasActiveVisualMode()) {
+        this.stopLoop();
+      }
     }
 
     pushSpectrum(payload) {
@@ -74,15 +131,26 @@
     }
 
     ensureLoop() {
-      if (this.running) return;
+      if (this.running || (typeof document !== "undefined" && document.hidden) || !this.hasActiveVisualMode()) return;
       this.running = true;
       this.rafId = requestAnimationFrame(this.tick);
     }
 
+    stopLoop() {
+      this.running = false;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    }
+
     tick() {
       if (!this.running) return;
+      if ((typeof document !== "undefined" && document.hidden) || !this.hasActiveVisualMode()) {
+        this.stopLoop();
+        return;
+      }
       this.rafId = requestAnimationFrame(this.tick);
-      if (document.hidden || this.canvases.size === 0) return;
 
       this.phase += 0.032 + this.peakLevel * 0.04;
       for (let i = 0; i < 64; i++) {

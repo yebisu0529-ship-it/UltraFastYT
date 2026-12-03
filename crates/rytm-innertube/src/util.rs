@@ -64,7 +64,7 @@ pub(crate) fn collect_by_keys<'a>(root: &'a Value, keys: &[&str], out: &mut Vec<
     }
 }
 
-/// Join `runs` / `simpleText` / `text` text content into one plain string.
+/// Join `runs` / `simpleText` / `text` / `content` text content into one plain string.
 pub(crate) fn runs_text(v: &Value) -> String {
     if let Some(s) = v.as_str() {
         return s.to_string();
@@ -73,6 +73,9 @@ pub(crate) fn runs_text(v: &Value) -> String {
         return s.to_string();
     }
     if let Some(s) = v.get("text").and_then(Value::as_str) {
+        return s.to_string();
+    }
+    if let Some(s) = v.get("content").and_then(Value::as_str) {
         return s.to_string();
     }
     if let Some(runs) = v.get("runs").and_then(Value::as_array) {

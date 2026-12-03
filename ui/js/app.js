@@ -1,20 +1,28 @@
 (() => {
   const RYTM = (window.RYTM = window.RYTM || {});
 
-  const THEME_LABELS = {
-    "obsidian-vinyl": "Obsidian",
-    "kyoto-paper": "Kyoto",
-    "oled-pure": "OLED",
-    "phosphor-studio": "Studio"
-  };
-
-  const THEME_ORDER = ["obsidian-vinyl", "kyoto-paper", "oled-pure", "phosphor-studio"];
   const SB_VIDEO_CATS = ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
+  const FALLBACK_THEMES = [
+    { id: "studio-noir", label: "Studio Noir", allowsAdaptiveTint: true },
+    { id: "kyoto-washi", label: "Kyoto Washi", allowsAdaptiveTint: false },
+    { id: "oled-ink", label: "OLED Ink", allowsAdaptiveTint: true },
+    { id: "braun-atelier", label: "Braun Atelier", allowsAdaptiveTint: false },
+    { id: "mcintosh-blue", label: "McIntosh Blue", allowsAdaptiveTint: false },
+    { id: "nord-frost", label: "Nord Frost", allowsAdaptiveTint: false },
+    { id: "tokyo-rain", label: "Tokyo Rain", allowsAdaptiveTint: true },
+    { id: "sakura-dusk", label: "Sakura Dusk", allowsAdaptiveTint: true },
+    { id: "matcha-zen", label: "Matcha Zen", allowsAdaptiveTint: false },
+    { id: "amber-tape", label: "Amber Tape", allowsAdaptiveTint: false },
+    { id: "swiss-gallery", label: "Swiss Gallery", allowsAdaptiveTint: false },
+    { id: "catppuccin-mocha", label: "Catppuccin Mocha", allowsAdaptiveTint: true }
+  ];
 
   const state = {
-    health: { ram_mb: 34.2, rustyoutube_compiled: true, youtube_axis_enabled: true, axis: "music" },
+    health: { ram_mb: null, rustyoutube_compiled: true, youtube_axis_enabled: true, axis: "music" },
     config: null,
     snapshot: null,
+    signalPath: null,
+    loudness: null,
     axis: "music",
     view: "home",
     chartsCountry: "JP",
@@ -35,7 +43,19 @@
       auth_source: "none"
     },
     accountMenuOpen: false,
+    themeStudioOpen: false,
+    sleepPopoverOpen: false,
+    committedTheme: "studio-noir",
+    previewTheme: null,
+    homePlaybackOpen: false,
+    homeHeroMenuOpen: false,
+    pendingHandoffId: null,
     pendingPreviewSignIn: false,
+    nextPrefetchedKey: null,
+    lastVideoIdForPrefetch: null,
+    sleepTimer: { active: false, mode: "off", remaining_ms: 0, fading: false },
+    lastSleepSyncAt: Date.now(),
+    lastSleepPollAt: 0,
     cloudLiked: [],
     cloudPlaylists: [],
     cloudHistory: [],
@@ -50,6 +70,211 @@
     lastSyncedPosMs: 0,
     abPendingA: null
   };
+
+  let popoverStudioCtrl = null;
+  let settingsStudioCtrl = null;
+  let settingsWriteChain = Promise.resolve();
+
+  const prefetchState = {
+    timer: null,
+    controller: null,
+    inFlightKey: null,
+    completedKeys: new Set()
+  };
+
+  function getThemeCatalog() {
+    const list = RYTM.themes?.THEMES || RYTM.themes?.LIST;
+    return Array.isArray(list) && list.length ? list : FALLBACK_THEMES;
+  }
+
+  function normalizeDensityId(density) {
+    if (RYTM.themes && typeof RYTM.themes.normalizeDensity === "function") {
+      return RYTM.themes.normalizeDensity(density);
+    }
+    const raw = String(density || "").trim().toLowerCase();
+    return ["compact", "standard", "comfortable"].includes(raw) ? raw : "standard";
+  }
+
+  function applyDensitySetting(density, { persist = false } = {}) {
+    const norm = normalizeDensityId(density);
+    if (state.config) state.config.ui_density = norm;
+    if (RYTM.themes && typeof RYTM.themes.applyDensity === "function") {
+      RYTM.themes.applyDensity(norm);
+    } else {
+      document.documentElement.setAttribute("data-density", norm);
+    }
+    if (persist && state.config) {
+      queueSettingsWrite({ ui_density: norm });
+    }
+    return norm;
+  }
+
+  function normalizeThemeId(id) {
+    if (RYTM.themes && typeof RYTM.themes.normalize === "function") {
+      return RYTM.themes.normalize(id);
+    }
+    const raw = String(id || "").trim().toLowerCase();
+    const legacy = {
+      "obsidian-vinyl": "studio-noir",
+      "kyoto-paper": "kyoto-washi",
+      "oled-pure": "oled-ink",
+      "phosphor-studio": "amber-tape"
+    };
+    if (legacy[raw]) return legacy[raw];
+    const catalog = getThemeCatalog();
+    return catalog.some((th) => th.id === raw) ? raw : "studio-noir";
+  }
+
+  function getThemeLabel(id) {
+    const canonical = normalizeThemeId(id);
+    if (RYTM.themes && typeof RYTM.themes.getTitle === "function") {
+      return RYTM.themes.getTitle(canonical);
+    }
+    const item = getThemeCatalog().find((th) => th.id === canonical);
+    return item ? item.label : canonical;
+  }
+
+  function themeAllowsAdaptiveTint(id) {
+    const canonical = normalizeThemeId(id);
+    if (RYTM.themes && typeof RYTM.themes.getMeta === "function") {
+      return Boolean(RYTM.themes.getMeta(canonical)?.allowsAdaptiveTint);
+    }
+    const item = getThemeCatalog().find((th) => th.id === canonical);
+    return Boolean(item?.allowsAdaptiveTint);
+  }
+
+  function getCommittedTheme() {
+    return normalizeThemeId(state.config?.theme || state.committedTheme || "studio-noir");
+  }
+
+  function previewThemeVisual(themeId) {
+    const canonical = normalizeThemeId(themeId);
+    state.previewTheme = canonical;
+    if (RYTM.themes && typeof RYTM.themes.applyThemeVisual === "function") {
+      RYTM.themes.applyThemeVisual(canonical);
+    } else {
+      document.documentElement.setAttribute("data-theme", canonical);
+      const lbl = document.getElementById("themeQuickBtnLabel");
+      if (lbl) lbl.textContent = getThemeLabel(canonical);
+    }
+    applyPalette(state.snapshot?.palette);
+    return canonical;
+  }
+
+  function restoreCommittedThemeVisual() {
+    const committed = getCommittedTheme();
+    state.previewTheme = null;
+    if (RYTM.themes && typeof RYTM.themes.applyThemeVisual === "function") {
+      RYTM.themes.applyThemeVisual(committed);
+    } else {
+      document.documentElement.setAttribute("data-theme", committed);
+      const lbl = document.getElementById("themeQuickBtnLabel");
+      if (lbl) lbl.textContent = getThemeLabel(committed);
+    }
+    applyPalette(state.snapshot?.palette);
+    return committed;
+  }
+
+  function queueSettingsWrite(buildPatch) {
+    settingsWriteChain = settingsWriteChain
+      .catch(() => {})
+      .then(async () => {
+        if (!state.config) return null;
+        const patch = typeof buildPatch === "function" ? buildPatch(state.config) : buildPatch;
+        const nextCfg = { ...state.config, ...patch };
+        state.config = nextCfg;
+        const saved = await RYTM.api.putSettings(nextCfg).catch(() => nextCfg);
+        state.config = { ...nextCfg, ...saved };
+        return state.config;
+      });
+    return settingsWriteChain;
+  }
+
+  function commitTheme(themeId, { persist = true } = {}) {
+    const canonical = normalizeThemeId(themeId);
+    state.committedTheme = canonical;
+    state.previewTheme = null;
+    if (state.config) state.config.theme = canonical;
+    if (RYTM.themes && typeof RYTM.themes.applyThemeVisual === "function") {
+      RYTM.themes.applyThemeVisual(canonical);
+    } else {
+      document.documentElement.setAttribute("data-theme", canonical);
+      const lbl = document.getElementById("themeQuickBtnLabel");
+      if (lbl) lbl.textContent = getThemeLabel(canonical);
+    }
+    popoverStudioCtrl?.setCommitted?.(canonical);
+    settingsStudioCtrl?.setCommitted?.(canonical);
+    applyPalette(state.snapshot?.palette);
+    if (persist && state.config) {
+      queueSettingsWrite({ theme: canonical });
+    }
+    return canonical;
+  }
+
+  function setAdaptiveTintEnabled(enabled, { persist = true } = {}) {
+    const on = Boolean(enabled);
+    if (state.config) state.config.album_art_adaptive_tint = on;
+    RYTM.themes?.setAdaptiveTint?.(on);
+    popoverStudioCtrl?.setAdaptiveTint?.(on);
+    settingsStudioCtrl?.setAdaptiveTint?.(on);
+    applyPalette(state.snapshot?.palette);
+    if (persist && state.config) {
+      queueSettingsWrite({ album_art_adaptive_tint: on });
+    }
+    return on;
+  }
+
+  function isThemeStudioOpen() {
+    return Boolean(state.themeStudioOpen);
+  }
+
+  function closeThemeStudio({ restoreCommitted = true } = {}) {
+    const pop = document.getElementById("themeStudio");
+    const btn = document.getElementById("themeQuickBtn");
+    state.themeStudioOpen = false;
+    pop?.classList.remove("open");
+    btn?.setAttribute("aria-expanded", "false");
+    if (restoreCommitted && state.previewTheme) {
+      restoreCommittedThemeVisual();
+    }
+  }
+
+  function openThemeStudio() {
+    const pop = document.getElementById("themeStudio");
+    const btn = document.getElementById("themeQuickBtn");
+    if (!pop || !btn) return;
+    setAccountMenuOpen(false);
+    setHomeHeroMenuOpen(false);
+
+    if (RYTM.themes && typeof RYTM.themes.renderThemeStudioGrid === "function") {
+      popoverStudioCtrl = RYTM.themes.renderThemeStudioGrid(pop, {
+        committedId: getCommittedTheme(),
+        adaptiveTint: Boolean(state.config?.album_art_adaptive_tint),
+        onPreview: (id) => previewThemeVisual(id),
+        onCommit: (id) => commitTheme(id, { persist: true }),
+        onToggleTint: (on) => setAdaptiveTintEnabled(on, { persist: true }),
+        onEscape: () => {
+          closeThemeStudio({ restoreCommitted: true });
+          btn.focus();
+        }
+      });
+    } else {
+      openSettingsModal();
+      return;
+    }
+
+    state.themeStudioOpen = true;
+    pop.classList.add("open");
+    btn.setAttribute("aria-expanded", "true");
+  }
+
+  function toggleThemeStudio() {
+    if (state.themeStudioOpen) {
+      closeThemeStudio({ restoreCommitted: true });
+    } else {
+      openThemeStudio();
+    }
+  }
 
   function isYoutubeEnabled() {
     const compiled = state.health ? state.health.rustyoutube_compiled !== false : RYTM.api.bootstrap.rustyoutube_compiled;
@@ -92,27 +317,39 @@
   }
 
   function applyTheme(themeId) {
-    const valid = THEME_ORDER.includes(themeId) ? themeId : "obsidian-vinyl";
-    document.documentElement.setAttribute("data-theme", valid);
-    const btn = document.getElementById("themeQuickBtn");
-    if (btn) btn.textContent = THEME_LABELS[valid] || valid;
-    if (state.config) state.config.theme = valid;
-    setTimeout(() => RYTM.visualizer.refreshThemeColors(), 20);
+    return commitTheme(themeId, { persist: false });
+  }
+
+  function clearAmbientPaletteVars() {
+    const root = document.documentElement.style;
+    root.removeProperty("--ambient-primary");
+    root.removeProperty("--ambient-secondary");
+    root.removeProperty("--surface-tint");
+    root.removeProperty("--accent-luminous");
   }
 
   function applyPalette(palette) {
-    if (!palette) return;
+    const tintEnabled = Boolean(state.config?.album_art_adaptive_tint);
+    const activeTheme = normalizeThemeId(document.documentElement.getAttribute("data-theme"));
+    const allowed = tintEnabled && themeAllowsAdaptiveTint(activeTheme);
+    RYTM.themes?.setAdaptiveTint?.(tintEnabled);
+
     const root = document.documentElement.style;
-    if (palette.ambient_primary) root.setProperty("--ambient-primary", palette.ambient_primary);
-    if (palette.ambient_secondary) root.setProperty("--ambient-secondary", palette.ambient_secondary);
-    if (palette.surface_tint) root.setProperty("--surface-tint", palette.surface_tint);
-    const theme = document.documentElement.getAttribute("data-theme");
-    if (palette.accent_luminous && theme !== "phosphor-studio" && theme !== "kyoto-paper") {
-      root.setProperty("--accent-luminous", palette.accent_luminous);
-    } else {
-      root.removeProperty("--accent-luminous");
+    // Never override theme surface, canvas, or text/accent tokens.
+    root.removeProperty("--surface-tint");
+    root.removeProperty("--accent-luminous");
+
+    if (!allowed || !palette) {
+      clearAmbientPaletteVars();
+      setTimeout(() => RYTM.visualizer?.refreshThemeColors?.(), 20);
+      return;
     }
-    setTimeout(() => RYTM.visualizer.refreshThemeColors(), 20);
+
+    if (palette.ambient_primary) root.setProperty("--ambient-primary", palette.ambient_primary);
+    else root.removeProperty("--ambient-primary");
+    if (palette.ambient_secondary) root.setProperty("--ambient-secondary", palette.ambient_secondary);
+    else root.removeProperty("--ambient-secondary");
+    setTimeout(() => RYTM.visualizer?.refreshThemeColors?.(), 20);
   }
 
   function syncAxisVisibility() {
@@ -141,7 +378,62 @@
     }
   }
 
-  async function switchAxis(targetAxis, { mediaId = null, positionMs = null } = {}) {
+  function buildSeedVideoFromSnapshot(id) {
+    const snap = state.snapshot;
+    if (!id || !snap) return null;
+    if (snap.current_video && snap.current_video.id === id) return snap.current_video;
+    const tr = snap.current_track;
+    if (tr && tr.id === id) {
+      return {
+        id: tr.id,
+        title: tr.title,
+        channel: tr.artist,
+        channel_id: tr.artist_id || null,
+        channel_avatar: null,
+        duration_ms: tr.duration_ms || 0,
+        view_count_text: null,
+        published_text: null,
+        thumbnail_url: tr.thumbnail_url,
+        description: null,
+        is_short: false,
+        chapters: []
+      };
+    }
+    return null;
+  }
+
+  function maybeAttachCornerMini() {
+    const yt = RYTM.youtubeAxis;
+    const mini = document.getElementById("cornerMiniCinema");
+    const slot = document.getElementById("cornerMiniVideoSlot");
+    const titleEl = document.getElementById("cornerMiniTitle");
+    if (!yt || !mini || !slot || !yt.currentVideo || !yt.isBackendOrLocalPlaying?.()) return false;
+    if (!yt.attachCornerMini?.(slot)) return false;
+    if (titleEl) titleEl.textContent = yt.currentVideo.title || "YouTube Cinema";
+    mini.classList.remove("hidden");
+    return true;
+  }
+
+  function hideAndDetachCornerMini({ pauseIfPlaying = false } = {}) {
+    const mini = document.getElementById("cornerMiniCinema");
+    const yt = RYTM.youtubeAxis;
+    const wasSynced = Boolean(yt?.cornerMiniActive && yt?.isSyncedNative?.());
+    if (pauseIfPlaying && yt?.cornerMiniActive) {
+      const v = yt.getVideoEl?.();
+      if (v && !v.paused) v.pause();
+      yt.previewPlaying = false;
+      clearInterval(yt.previewTick);
+      yt.stopSyncLoop?.();
+      yt.stopAudioTap?.();
+    }
+    yt?.detachCornerMini?.();
+    mini?.classList.add("hidden");
+    if (pauseIfPlaying && wasSynced) {
+      RYTM.api.pause().catch(() => {});
+    }
+  }
+
+  async function switchAxis(targetAxis, { mediaId = null, positionMs = null, allowCornerMini = false } = {}) {
     const norm = RYTM.api.normalizeAxis(targetAxis);
     if (norm === "youtube" && !isYoutubeEnabled()) {
       showToast("warn", RYTM.i18n.t("yt_disabled_msg"));
@@ -149,33 +441,77 @@
     }
     if (norm === state.axis && !mediaId) return;
 
-    const currentPos = state.axis === "youtube"
-      ? RYTM.youtubeAxis.getCurrentPositionMs()
-      : getInterpolatedPosMs();
-    const pos = typeof positionMs === "number" ? positionMs : Math.floor(currentPos);
-    const id = mediaId
-      || (state.axis === "youtube" ? RYTM.youtubeAxis.currentVideo?.id : state.snapshot?.current_track?.id)
-      || null;
+    if (norm === "youtube" && RYTM.youtubeAxis?.cornerMiniActive && !mediaId) {
+      hideAndDetachCornerMini({ pauseIfPlaying: false });
+      setAxisUI("youtube");
+      RYTM.youtubeAxis.setTab("cinema");
+      return;
+    }
 
-    let handoffSent = false;
-    if (id) {
-      try {
-        const snap = await RYTM.api.handoff(norm, id, pos);
-        handoffSent = true;
-        applySnapshot(snap);
-      } catch (err) {
-        showToast("error", err.message || "Handoff failed");
+    if (norm === "music" && state.axis === "youtube" && allowCornerMini && !mediaId) {
+      if (maybeAttachCornerMini()) {
+        setAxisUI("music");
+        return;
       }
     }
 
+    if (norm === "music") {
+      hideAndDetachCornerMini({ pauseIfPlaying: false });
+    }
+
+    const snapBefore = state.snapshot;
+    const currentPos = state.axis === "youtube"
+      ? RYTM.youtubeAxis.getCurrentPositionMs()
+      : getInterpolatedPosMs();
+    const id = mediaId
+      || (state.axis === "youtube"
+        ? (RYTM.youtubeAxis.currentVideo?.id || snapBefore?.current_video?.id)
+        : snapBefore?.current_track?.id)
+      || null;
+
+    const activeAudioId = snapBefore?.audio_media_id
+      || (state.axis === "music" ? snapBefore?.current_track?.id : snapBefore?.current_video?.id)
+      || null;
+    const isSameId = Boolean(id && activeAudioId && id === activeAudioId);
+    const backendOwnsAudio = !isBrowserAudioMode(snapBefore) && (
+      state.axis === "music" || snapBefore?.video_mode === "synced_native"
+    );
+    const omitPosition = typeof positionMs !== "number" && isSameId && backendOwnsAudio;
+    const handoffPos = omitPosition
+      ? null
+      : (typeof positionMs === "number" ? Math.max(0, Math.round(positionMs)) : Math.floor(currentPos));
+
+    const videoHint = norm === "youtube" ? buildSeedVideoFromSnapshot(id) : null;
     setAxisUI(norm);
+
+    let handoffSent = false;
+    let nextSnap = snapBefore;
+    if (id) {
+      state.pendingHandoffId = id;
+      try {
+        const resSnap = await RYTM.api.handoff(norm, id, handoffPos);
+        handoffSent = true;
+        if (resSnap) {
+          nextSnap = resSnap;
+          applySnapshot(resSnap);
+        }
+      } catch (err) {
+        showToast("error", err.message || "Handoff failed");
+      } finally {
+        if (state.pendingHandoffId === id) state.pendingHandoffId = null;
+      }
+    }
+
     if (norm === "youtube") {
-      await RYTM.youtubeAxis.activate(id, pos, { notifyBackend: !handoffSent });
+      const activatePos = typeof handoffPos === "number" ? handoffPos : (nextSnap?.position_ms ?? Math.floor(currentPos));
+      await RYTM.youtubeAxis.activate(id, activatePos, {
+        notifyBackend: !handoffSent,
+        videoHint
+      });
     }
   }
 
   function navigateView(view) {
-    if (state.axis === "youtube") setAxisUI("music");
     state.view = view;
     document.querySelectorAll("#musicNav [data-view]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
@@ -185,6 +521,7 @@
     });
 
     if (view === "home") renderHomeView();
+    else if (view === "discover") renderDiscoverView();
     else if (view === "explore") loadAndRenderExplore();
     else if (view === "stage") renderStageView();
     else if (view === "eq") renderEqView();
@@ -196,6 +533,43 @@
     else if (view === "cloud-liked") loadAndRenderCloudView("cloud-liked");
     else if (view === "cloud-playlists") loadAndRenderCloudView("cloud-playlists");
     else if (view === "cloud-history") loadAndRenderCloudView("cloud-history");
+  }
+
+  function renderDiscoverView() {
+    const el = document.getElementById("view-discover");
+    if (!el || !RYTM.discoverView) return;
+    RYTM.discoverView.mount(el, {
+      playTrack: (tr) => playTrack(tr),
+      queueTrack: async (tr) => {
+        if (!tr) return;
+        const nextQueue = await RYTM.api.updateQueue({ tracks: [tr] }).catch(() => null);
+        if (nextQueue && state.snapshot) {
+          state.snapshot.queue = nextQueue;
+          syncQueueUI();
+        }
+        showToast("info", `Queued "${tr.title}"`);
+      },
+      startRadio: (tr) => tr && startSmartRadio(tr),
+      playTracks: async (tracks) => {
+        if (!Array.isArray(tracks) || !tracks.length) return;
+        hideAndDetachCornerMini({ pauseIfPlaying: true });
+        setAxisUI("music");
+        await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true }).catch(() => {});
+        const snap = await RYTM.api.getPlayerState().catch(() => null);
+        if (snap) applySnapshot(snap);
+      },
+      onSnapshot: (snap) => {
+        if (snap) applySnapshot(snap);
+      },
+      onQueue: (nextQueue) => {
+        if (state.snapshot && nextQueue) {
+          state.snapshot.queue = nextQueue;
+          syncQueueUI();
+        }
+      },
+      toast: showToast
+    });
+    RYTM.discoverView.setPlayingTrackId(state.snapshot?.current_track?.id || null);
   }
 
   function isCloudView(view) {
@@ -435,36 +809,172 @@
     }
   }
 
+  function syncMiniPlayerFromSnapshot(snap) {
+    if (!snap || !RYTM.miniPlayer) return;
+    const axis = RYTM.api.normalizeAxis(snap.axis);
+    const vid = snap.current_video;
+    if (axis === "youtube" && vid) {
+      RYTM.miniPlayer.sync({
+        ...snap,
+        current_track: {
+          id: vid.id,
+          title: vid.title,
+          artist: vid.channel || "YouTube",
+          duration_ms: vid.duration_ms || snap.duration_ms || 0,
+          thumbnail_url: vid.thumbnail_url,
+          is_liked: Boolean(snap.current_track?.id === vid.id && snap.current_track?.is_liked)
+        }
+      });
+      return;
+    }
+    RYTM.miniPlayer.sync(snap);
+  }
+
+  function updateRamTelemetryUi(ramMb) {
+    const ramEl = document.getElementById("ramValue");
+    if (ramEl) {
+      ramEl.textContent = (typeof ramMb === "number" && ramMb > 0) ? `${ramMb.toFixed(1)} MB` : "—";
+    }
+    const homeRam = document.getElementById("homeTelemetryRam");
+    if (homeRam) {
+      homeRam.textContent = (typeof ramMb === "number" && ramMb > 0) ? `${ramMb.toFixed(1)} MB` : "—";
+    }
+  }
+
+  function renderSignalPathHtml(sp) {
+    const t = RYTM.i18n.t;
+    if (!sp || !Array.isArray(sp.stages) || !sp.stages.length) {
+      return `<div class="section-sub">${escapeHtml(t("signal_path_title"))}: —</div>`;
+    }
+    return `
+      <div class="signal-chain" aria-label="${escapeAttr(t("signal_path_title"))}">
+        ${sp.stages.map((st, idx) => `
+          ${idx > 0 ? `<span class="signal-arrow" aria-hidden="true">→</span>` : ""}
+          <div class="signal-stage">
+            <span class="signal-stage-name">${escapeHtml(st.name)}</span>
+            <span class="signal-stage-detail">${escapeHtml(st.detail)}</span>
+            ${st.quality_tier ? `<span class="signal-tier" data-tier="${escapeAttr(st.quality_tier)}">${escapeHtml(st.quality_tier)}</span>` : ""}
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  function lufsMeterPct(val, minDb = -48, maxDb = 0) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return 0;
+    return Math.max(0, Math.min(100, ((val - minDb) / (maxDb - minDb)) * 100));
+  }
+
+  function renderLoudnessGridHtml(lm) {
+    const t = RYTM.i18n.t;
+    const fmtDb = (v, unit) => (typeof v === "number" && Number.isFinite(v)) ? `${v.toFixed(1)} ${unit}` : "—";
+    return `
+      <div class="lufs-meter-grid">
+        <div class="lufs-card">
+          <span class="lufs-label">${escapeHtml(t("lufs_momentary"))}</span>
+          <span class="lufs-val">${fmtDb(lm?.momentary_lufs, "LUFS")}</span>
+          <div class="lufs-bar"><div class="lufs-bar-fill" style="width:${lufsMeterPct(lm?.momentary_lufs)}%"></div></div>
+        </div>
+        <div class="lufs-card">
+          <span class="lufs-label">${escapeHtml(t("lufs_short_term"))}</span>
+          <span class="lufs-val">${fmtDb(lm?.short_term_lufs, "LUFS")}</span>
+          <div class="lufs-bar"><div class="lufs-bar-fill" style="width:${lufsMeterPct(lm?.short_term_lufs)}%"></div></div>
+        </div>
+        <div class="lufs-card">
+          <span class="lufs-label">${escapeHtml(t("true_peak_meter"))}</span>
+          <span class="lufs-val">${fmtDb(lm?.true_peak_dbtp, "dBTP")}</span>
+          <div class="lufs-bar"><div class="lufs-bar-fill" style="width:${lufsMeterPct(lm?.true_peak_dbtp, -36, 0)}%"></div></div>
+        </div>
+        <div class="lufs-card">
+          <span class="lufs-label">Headroom</span>
+          <span class="lufs-val">${fmtDb(lm?.headroom_db, "dB")}</span>
+          <div class="lufs-bar"><div class="lufs-bar-fill" style="width:${Math.max(0, Math.min(100, ((lm?.headroom_db ?? 0) / 12) * 100))}%"></div></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function updatePlaybackInfoPanel() {
+    const sp = state.signalPath || state.snapshot?.signal_path || null;
+    const lm = state.loudness || state.snapshot?.loudness || null;
+    const snap = state.snapshot;
+
+    const homeSignal = document.getElementById("homeSignalMount");
+    if (homeSignal) homeSignal.innerHTML = renderSignalPathHtml(sp);
+    const homeLufs = document.getElementById("homeLufsMount");
+    if (homeLufs) homeLufs.innerHTML = renderLoudnessGridHtml(lm);
+
+    const codecEl = document.getElementById("homeVizCodec");
+    const srcEl = document.getElementById("homeVizSource");
+    if (codecEl) codecEl.textContent = snap?.codec_info || "Idle";
+    if (srcEl) srcEl.textContent = snap?.cache_hit ? "LRU CACHE HIT" : (snap?.current_track ? "STREAMING" : "IDLE");
+
+    const homeDev = document.getElementById("homeTelemetryDevice");
+    if (homeDev) {
+      const devLabel = snap?.output_device || state.config?.audio_output_device || "Default";
+      homeDev.textContent = snap?.wasapi_exclusive_active ? `${devLabel} · WASAPI Exclusive` : devLabel;
+    }
+
+    const settingsSignal = document.getElementById("settingsSignalMount");
+    if (settingsSignal && document.getElementById("settingsModal")?.classList.contains("open")) {
+      settingsSignal.innerHTML = `${renderSignalPathHtml(sp)}<div style="margin-top:8px">${renderLoudnessGridHtml(lm)}</div>`;
+    }
+  }
+
+  function dispatchTelemetry() {
+    const sp = state.signalPath || state.snapshot?.signal_path || null;
+    const lm = state.loudness || state.snapshot?.loudness || null;
+    RYTM.eqStudio?.setTelemetry?.({
+      signal_path: sp,
+      loudness: lm,
+      snapshot: state.snapshot
+    });
+    updatePlaybackInfoPanel();
+  }
+
   function applySnapshot(snap) {
     if (!snap) return;
     state.snapshot = snap;
     state.lastSyncedPosMs = snap.position_ms || 0;
     state.lastPosSyncAt = Date.now();
+    if (snap.signal_path) state.signalPath = snap.signal_path;
+    if (snap.loudness) state.loudness = snap.loudness;
 
     const playing = isPlayingSnapshot(snap);
     document.body.classList.toggle("is-playing", playing);
 
     const snapAxis = RYTM.api.normalizeAxis(snap.axis);
+    const cornerMiniActive = Boolean(RYTM.youtubeAxis?.cornerMiniActive);
     if (snapAxis === "youtube" && isYoutubeEnabled()) {
-      if (state.axis !== "youtube") setAxisUI("youtube");
+      if (state.axis !== "youtube" && !cornerMiniActive) setAxisUI("youtube");
       const vid = snap.current_video?.id || null;
       if (vid && RYTM.youtubeAxis.currentVideo?.id !== vid && RYTM.youtubeAxis.loadingVideoId !== vid) {
-        RYTM.youtubeAxis.activate(vid, snap.position_ms || 0, { notifyBackend: false });
+        RYTM.youtubeAxis.activate(vid, snap.position_ms || 0, {
+          notifyBackend: false,
+          videoHint: snap.current_video || buildSeedVideoFromSnapshot(vid)
+        });
+      }
+      if (cornerMiniActive && snap.current_video?.title) {
+        const cmTitle = document.getElementById("cornerMiniTitle");
+        if (cmTitle) cmTitle.textContent = snap.current_video.title;
       }
     } else if (snapAxis === "music" && state.axis === "youtube") {
       setAxisUI("music");
     }
 
-    if (snap.ram_mb > 0) {
-      const ramEl = document.getElementById("ramValue");
-      if (ramEl) ramEl.textContent = `${snap.ram_mb.toFixed(1)} MB`;
-    }
+    RYTM.youtubeAxis?.onBackendState?.(snap);
+
+    const ramMb = typeof snap.ram_mb === "number" && snap.ram_mb > 0
+      ? snap.ram_mb
+      : (typeof state.health?.ram_mb === "number" && state.health.ram_mb > 0 ? state.health.ram_mb : null);
+    updateRamTelemetryUi(ramMb);
+
     const engEl = document.getElementById("sidebarEngine");
     const codecEl = document.getElementById("sidebarCodec");
     if (engEl && snap.audio_engine) engEl.textContent = snap.audio_engine.replace("rust-", "");
     if (codecEl && snap.codec_info) codecEl.textContent = snap.codec_info;
 
-    if (snap.palette) applyPalette(snap.palette);
+    applyPalette(snap.palette);
     if (snap.eq) RYTM.eqStudio.setEq(snap.eq, state.view === "eq");
 
     const track = snap.current_track;
@@ -473,21 +983,27 @@
       onTrackChanged(track);
     }
 
+    dispatchTelemetry();
     syncDockUI();
     syncQueueUI();
-    RYTM.miniPlayer.sync(snap);
+    syncMiniPlayerFromSnapshot(snap);
     syncFallbackAudio(snap);
 
+    RYTM.discoverView?.setPlayingTrackId?.(track?.id || null);
     if (state.view === "home") updateHomeHero();
     if (state.view === "stage") updateStageMeta();
   }
 
   async function onTrackChanged(track) {
+    state.nextPrefetchedKey = null;
     RYTM.lyrics.loadForTrack(track);
     buildDockWaveform(track.id);
     try {
       const pal = await RYTM.api.getPalette(track.id, track.thumbnail_url);
-      if (state.lastTrackId === track.id && pal) applyPalette(pal);
+      if (state.lastTrackId === track.id && pal) {
+        if (state.snapshot) state.snapshot.palette = pal;
+        applyPalette(pal);
+      }
     } catch (_) {}
     try {
       const sb = await RYTM.api.getSponsorBlock(track.id, "music");
@@ -537,30 +1053,38 @@
   }
 
   // =========================================================================
-  // Floating Acoustic Dock & Waveform Scrubber
+  // Floating Acoustic Dock & 72px Horizontal Scrub Bar
   // =========================================================================
-  function buildDockWaveform(seedStr = "rytm") {
+  function buildDockWaveform(_seedStr = "ultrafast") {
     const wf = document.getElementById("dockWaveform");
     if (!wf) return;
-    let seed = 0;
-    for (let i = 0; i < seedStr.length; i++) seed = (seed * 31 + seedStr.charCodeAt(i)) >>> 0;
-    const overlay = document.getElementById("dockSbOverlay");
-    wf.innerHTML = "";
-    const count = 56;
-    for (let i = 0; i < count; i++) {
-      const bar = document.createElement("i");
-      const n = Math.abs(Math.sin((i + 1) * 0.41 + (seed % 17)) * Math.cos((i + 3) * 0.19 + (seed % 7)));
-      bar.style.height = `${Math.round(24 + n * 76)}%`;
-      wf.appendChild(bar);
+    let fill = document.getElementById("dockScrubFill");
+    if (!fill) {
+      let track = wf.querySelector(".dock-scrub-track");
+      if (!track) {
+        track = document.createElement("div");
+        track.className = "dock-scrub-track";
+        wf.prepend(track);
+      }
+      fill = document.createElement("div");
+      fill.className = "dock-scrub-fill";
+      fill.id = "dockScrubFill";
+      track.appendChild(fill);
     }
-    if (overlay) wf.appendChild(overlay);
+    if (!wf.hasAttribute("tabindex")) wf.setAttribute("tabindex", "0");
+    wf.setAttribute("role", "slider");
+    wf.setAttribute("aria-valuemin", "0");
     renderDockSponsorMarkers();
   }
 
   function renderDockSponsorMarkers() {
     const overlay = document.getElementById("dockSbOverlay");
     const dur = state.snapshot?.duration_ms || state.snapshot?.current_track?.duration_ms || 0;
-    if (!overlay || !dur) return;
+    if (!overlay) return;
+    if (!dur) {
+      overlay.innerHTML = "";
+      return;
+    }
     let html = "";
     state.sponsorSegments.forEach((seg) => {
       const left = (seg.start_ms / dur) * 100;
@@ -583,11 +1107,11 @@
     const playing = isPlayingSnapshot(snap);
 
     const art = document.getElementById("dockArt");
-    if (art) art.src = (tr && tr.thumbnail_url) || RYTM.svgArt("#36267d", "#d48d48", "RYTM");
+    if (art) art.src = (tr && tr.thumbnail_url) || RYTM.svgArt("#36267d", "#d48d48", "UF");
     const title = document.getElementById("dockTitle");
     const artist = document.getElementById("dockArtist");
     if (title) title.textContent = tr ? tr.title : "Select a track";
-    if (artist) artist.textContent = tr ? `${tr.artist}${tr.is_cached ? " · CACHE" : ""}` : "RYTM Audiophile Engine";
+    if (artist) artist.textContent = tr ? `${tr.artist}${tr.is_cached ? " · CACHE" : ""}` : "Ready";
 
     const playIcon = document.getElementById("dockPlayIcon");
     if (playIcon) {
@@ -620,23 +1144,217 @@
     updateProgressTick();
   }
 
+  function getEffectiveSleepRemainingMs() {
+    const st = state.sleepTimer;
+    if (!st || !st.active) return 0;
+    if (st.mode === "end_of_track") {
+      const pos = state.axis === "youtube" ? RYTM.youtubeAxis.getCurrentPositionMs() : getInterpolatedPosMs();
+      const dur = state.axis === "youtube"
+        ? (RYTM.youtubeAxis.getDurationMs?.() || state.snapshot?.duration_ms || 0)
+        : (state.snapshot?.duration_ms || state.snapshot?.current_track?.duration_ms || 0);
+      return dur > 0 ? Math.max(0, dur - pos) : (st.remaining_ms || 0);
+    }
+    const elapsed = Math.max(0, Date.now() - state.lastSleepSyncAt);
+    return Math.max(0, (st.remaining_ms || 0) - elapsed);
+  }
+
+  function applySleepTimerState(status) {
+    if (!status) return;
+    state.sleepTimer = {
+      active: Boolean(status.active),
+      mode: status.mode || "off",
+      remaining_ms: Math.max(0, Number(status.remaining_ms) || 0),
+      fading: Boolean(status.fading)
+    };
+    state.lastSleepSyncAt = Date.now();
+    updateSleepTimerUi();
+    if (state.sleepPopoverOpen) renderSleepTimerPopover();
+  }
+
+  async function refreshSleepTimer() {
+    if (typeof RYTM.api?.getSleepTimer !== "function") return;
+    const status = await RYTM.api.getSleepTimer().catch(() => null);
+    if (status) applySleepTimerState(status);
+  }
+
+  function updateSleepTimerUi() {
+    const btn = document.getElementById("dockSleepBtn");
+    const badge = document.getElementById("dockSleepBadge");
+    const statusEl = document.getElementById("sleepTimerStatusText");
+    const st = state.sleepTimer;
+    const active = Boolean(st && st.active);
+    const remMs = getEffectiveSleepRemainingMs();
+
+    if (btn) {
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-expanded", String(Boolean(state.sleepPopoverOpen)));
+    }
+    if (badge) {
+      badge.classList.toggle("hidden", !active);
+      if (active) {
+        badge.textContent = st.fading ? "FADE" : (st.mode === "end_of_track" && remMs <= 0 ? "EOT" : fmtTime(remMs));
+      } else {
+        badge.textContent = "";
+      }
+    }
+    if (statusEl) {
+      if (!active) {
+        statusEl.textContent = RYTM.i18n.t("sleep_off");
+      } else if (st.fading) {
+        statusEl.textContent = RYTM.i18n.t("sleep_fading");
+      } else {
+        statusEl.textContent = RYTM.i18n.t("sleep_remaining", { time: fmtTime(remMs) });
+      }
+    }
+  }
+
+  function setSleepPopoverOpen(open) {
+    state.sleepPopoverOpen = Boolean(open);
+    const pop = document.getElementById("sleepTimerPopover");
+    const btn = document.getElementById("dockSleepBtn");
+    if (state.sleepPopoverOpen) {
+      renderSleepTimerPopover();
+      refreshSleepTimer();
+    }
+    if (pop) pop.classList.toggle("open", state.sleepPopoverOpen);
+    if (btn) btn.setAttribute("aria-expanded", String(state.sleepPopoverOpen));
+  }
+
+  function toggleSleepPopover() {
+    setSleepPopoverOpen(!state.sleepPopoverOpen);
+  }
+
+  function renderSleepTimerPopover() {
+    const pop = document.getElementById("sleepTimerPopover");
+    if (!pop) return;
+    const t = RYTM.i18n.t;
+    const st = state.sleepTimer;
+    const presets = [
+      { id: "off", label: t("sleep_off"), payload: { mode: "off" } },
+      { id: "15", label: t("sleep_15m"), payload: { mode: "countdown", minutes: 15 } },
+      { id: "30", label: t("sleep_30m"), payload: { mode: "countdown", minutes: 30 } },
+      { id: "45", label: t("sleep_45m"), payload: { mode: "countdown", minutes: 45 } },
+      { id: "60", label: t("sleep_60m"), payload: { mode: "countdown", minutes: 60 } },
+      { id: "end_of_track", label: t("sleep_end_of_track"), payload: { mode: "end_of_track" } }
+    ];
+
+    const remMs = getEffectiveSleepRemainingMs();
+    const approxMins = st.active && st.mode !== "end_of_track" && st.mode !== "off"
+      ? String(Math.max(15, Math.round((st.remaining_ms || 0) / 60000)))
+      : null;
+
+    pop.innerHTML = `
+      <div class="sleep-timer-head">
+        <span>${escapeHtml(t("sleep_title"))}</span>
+        <span class="sleep-timer-status" id="sleepTimerStatusText">${escapeHtml(
+          !st.active ? t("sleep_off") : (st.fading ? t("sleep_fading") : t("sleep_remaining", { time: fmtTime(remMs) }))
+        )}</span>
+      </div>
+      <div class="sleep-timer-presets">
+        ${presets.map((p) => {
+          const isCur = (!st.active && p.id === "off")
+            || (st.active && st.mode === "end_of_track" && p.id === "end_of_track")
+            || (st.active && st.mode !== "end_of_track" && st.mode !== "off" && (approxMins === p.id || st.mode === p.id));
+          return `<button class="btn btn-sm ${isCur ? "btn-accent" : ""}" data-sleep-preset="${escapeAttr(p.id)}" type="button">${escapeHtml(p.label)}</button>`;
+        }).join("")}
+      </div>
+    `;
+
+    pop.querySelectorAll("[data-sleep-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const chosen = presets.find((p) => p.id === btn.dataset.sleepPreset);
+        if (!chosen || typeof RYTM.api?.setSleepTimer !== "function") return;
+        const next = await RYTM.api.setSleepTimer(chosen.payload).catch(() => null);
+        if (next) applySleepTimerState(next);
+      });
+    });
+  }
+
+  function maybePrefetchNext(pos, dur) {
+    if (!dur || dur <= 0 || !pos || pos <= 0) return;
+    if (pos / dur < 0.75 && (dur - pos) > 15000) return;
+    if (typeof RYTM.api?.prefetchMedia !== "function") return;
+
+    if (state.axis === "youtube") {
+      const curVid = RYTM.youtubeAxis?.currentVideo?.id || null;
+      if (curVid !== state.lastVideoIdForPrefetch) {
+        state.lastVideoIdForPrefetch = curVid;
+        state.nextPrefetchedKey = null;
+      }
+      const nextVid = RYTM.youtubeAxis?.nextVideoHint?.();
+      if (nextVid?.id && nextVid.id !== curVid) {
+        const key = `v:${nextVid.id}`;
+        if (state.nextPrefetchedKey !== key && !prefetchState.completedKeys.has(key)) {
+          state.nextPrefetchedKey = key;
+          prefetchState.completedKeys.add(key);
+          RYTM.api.prefetchMedia(nextVid.id, true).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (state.axis === "music") {
+      const q = state.snapshot?.queue;
+      const items = q?.items || [];
+      const idx = typeof q?.current_index === "number" ? q.current_index : -1;
+      let nextTrack = null;
+      if (items.length > 1 && idx >= 0 && q?.repeat !== "one") {
+        if (idx + 1 < items.length) nextTrack = items[idx + 1];
+        else if (q?.repeat === "all") nextTrack = items[0];
+      }
+      if (nextTrack?.id && nextTrack.id !== state.snapshot?.current_track?.id) {
+        const key = `m:${nextTrack.id}`;
+        if (state.nextPrefetchedKey !== key && !prefetchState.completedKeys.has(key)) {
+          state.nextPrefetchedKey = key;
+          prefetchState.completedKeys.add(key);
+          RYTM.api.prefetchMedia(nextTrack.id, false).catch(() => {});
+        }
+      }
+    }
+  }
+
   function updateProgressTick() {
-    if (!state.snapshot || state.axis !== "music") return;
-    const pos = getInterpolatedPosMs();
-    const dur = state.snapshot.duration_ms || state.snapshot.current_track?.duration_ms || 0;
+    if (state.sleepTimer.active) {
+      updateSleepTimerUi();
+      const now = Date.now();
+      if (now - state.lastSleepPollAt > 5000) {
+        state.lastSleepPollAt = now;
+        refreshSleepTimer();
+      }
+    }
 
-    const curEl = document.getElementById("dockCurTime");
-    const durEl = document.getElementById("dockDurTime");
-    if (curEl) curEl.textContent = fmtTime(pos);
-    if (durEl) durEl.textContent = fmtTime(dur);
-
+    if (!state.snapshot) return;
+    const pos = state.axis === "youtube"
+      ? RYTM.youtubeAxis.getCurrentPositionMs()
+      : getInterpolatedPosMs();
+    const dur = state.axis === "youtube"
+      ? (RYTM.youtubeAxis.getDurationMs?.() || state.snapshot.duration_ms || 0)
+      : (state.snapshot.duration_ms || state.snapshot.current_track?.duration_ms || 0);
     const ratio = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0;
-    const bars = document.querySelectorAll("#dockWaveform > i");
-    const playedCount = Math.round(ratio * bars.length);
-    bars.forEach((b, i) => b.classList.toggle("played", i < playedCount));
 
-    if (state.view === "stage") RYTM.lyrics.updateTime(pos);
+    if (state.axis === "music") {
+      const curEl = document.getElementById("dockCurTime");
+      const durEl = document.getElementById("dockDurTime");
+      if (curEl) curEl.textContent = fmtTime(pos);
+      if (durEl) durEl.textContent = fmtTime(dur);
+
+      const fill = document.getElementById("dockScrubFill");
+      if (fill) fill.style.width = `${(ratio * 100).toFixed(2)}%`;
+
+      const wf = document.getElementById("dockWaveform");
+      if (wf) {
+        wf.setAttribute("aria-valuemax", String(Math.max(0, Math.round(dur / 1000))));
+        wf.setAttribute("aria-valuenow", String(Math.max(0, Math.round(pos / 1000))));
+        wf.setAttribute("aria-valuetext", `${fmtTime(pos)} / ${fmtTime(dur)}`);
+      }
+
+      if (state.view === "stage") RYTM.lyrics.updateTime(pos);
+    }
+
+    maybePrefetchNext(pos, dur);
+
     if (RYTM.miniPlayer.enabled) {
+      RYTM.miniPlayer.durationMs = dur;
       RYTM.miniPlayer.progress = ratio;
       const mt = document.getElementById("miniTime");
       if (mt) mt.textContent = fmtTime(pos);
@@ -731,6 +1449,54 @@
 
   const loadHome = loadHomeData;
 
+  function setHomeHeroMenuOpen(open) {
+    state.homeHeroMenuOpen = Boolean(open);
+    const menu = document.getElementById("homeHeroMenu");
+    const btn = document.getElementById("homeHeroMoreBtn");
+    if (menu) menu.classList.toggle("open", state.homeHeroMenuOpen);
+    if (btn) btn.setAttribute("aria-expanded", String(state.homeHeroMenuOpen));
+  }
+
+  function heroPlayCtaLabel(lead) {
+    const t = RYTM.i18n.t;
+    const isPlayingCur = Boolean(
+      lead
+      && state.snapshot?.current_track?.id === lead.id
+      && isPlayingSnapshot(state.snapshot)
+    );
+    if (isPlayingCur) {
+      return RYTM.i18n.getLocale() === "ja" ? "一時停止" : "Pause";
+    }
+    return t("play_now");
+  }
+
+  function quickRowHtml(tr) {
+    const isNow = state.snapshot?.current_track?.id === tr.id;
+    return `
+      <div class="quick-row ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}" tabindex="0" role="button">
+        <img class="quick-row-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
+        <div style="min-width:0">
+          <div class="truncate" style="font-size:13px;font-weight:600">${escapeHtml(tr.title)}</div>
+          <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.is_cached ? " · CACHE" : ""}</div>
+        </div>
+        <span class="mono" style="font-size:11px;color:var(--text-muted)">${fmtTime(tr.duration_ms)}</span>
+      </div>
+    `;
+  }
+
+  function featuredPlaylistCardHtml(pl) {
+    return `
+      <div class="media-card" data-pl-open="${escapeAttr(pl.id)}" tabindex="0" role="button">
+        <div class="media-thumb-wrap">
+          <img class="media-thumb" src="${escapeAttr(pl.thumbnail_url)}" alt="">
+          <span class="thumb-play-fab" aria-hidden="true">▶</span>
+        </div>
+        <div class="media-title truncate" style="text-align:left">${escapeHtml(pl.title)}</div>
+        <div class="media-sub truncate" style="text-align:left">${escapeHtml(pl.subtitle || "")}</div>
+      </div>
+    `;
+  }
+
   function renderHomeView() {
     const el = document.getElementById("view-home");
     if (!el) return;
@@ -738,36 +1504,31 @@
     const home = state.homeData || { quick_picks: [], sections: [], featured_playlists: [] };
     const lead = state.snapshot?.current_track || home.quick_picks[0];
     const mode = RYTM.visualizer.getMode();
+    const ramMb = typeof state.snapshot?.ram_mb === "number" && state.snapshot.ram_mb > 0
+      ? state.snapshot.ram_mb
+      : (typeof state.health?.ram_mb === "number" && state.health.ram_mb > 0 ? state.health.ram_mb : null);
+    const ramText = ramMb !== null ? `${ramMb.toFixed(1)} MB` : "—";
+    const sp = state.signalPath || state.snapshot?.signal_path || null;
+    const lm = state.loudness || state.snapshot?.loudness || null;
+    const devLabel = state.snapshot?.output_device || state.config?.audio_output_device || "Default";
+    const devText = state.snapshot?.wasapi_exclusive_active ? `${devLabel} · WASAPI Exclusive` : devLabel;
 
     el.innerHTML = `
-      <div class="hero-bento">
-        <div class="hero-card" id="homeHeroCard">
-          <img class="hero-art" id="homeHeroArt" src="${escapeAttr((lead && lead.thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "RYTM"))}" alt="">
-          <div class="hero-info">
-            <span class="hero-kicker">KODAMA ACOUSTIC ENGINE · OKLCH LIVE</span>
-            <h1 class="hero-title truncate" id="homeHeroTitle">${escapeHtml(lead ? lead.title : "RustYouTubeMusic")}</h1>
-            <div class="hero-artist truncate" id="homeHeroArtist">${escapeHtml(lead ? `${lead.artist}${lead.album ? ` · ${lead.album}` : ""}` : "Audiophile desktop streaming")}</div>
-            <div class="hero-actions">
-              <button class="btn btn-accent" id="homePlayLeadBtn" type="button">${t("play_now")}</button>
-              <button class="btn" id="homeRadioBtn" type="button">${t("start_radio")} ∞</button>
-              ${isYoutubeEnabled() ? `<button class="btn" id="homeWatchVidBtn" type="button">${t("play_video_axis")}</button>` : ""}
+      <div class="hero-card" id="homeHeroCard">
+        <img class="hero-art" id="homeHeroArt" src="${escapeAttr((lead && lead.thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "UF"))}" alt="" style="width:112px;height:112px">
+        <div class="hero-info">
+          <span class="hero-kicker">ULTRAFAST ACOUSTIC ENGINE</span>
+          <h1 class="hero-title" id="homeHeroTitle" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(lead ? lead.title : "UltraFastYT")}</h1>
+          <div class="hero-artist truncate" id="homeHeroArtist">${escapeHtml(lead ? `${lead.artist}${lead.album ? ` · ${lead.album}` : ""}` : "UltraFastYT Audiophile Engine")}</div>
+          <div class="hero-actions">
+            <button class="btn btn-accent" id="homePlayLeadBtn" type="button">${escapeHtml(heroPlayCtaLabel(lead))}</button>
+            <div style="position:relative;display:inline-flex">
+              <button class="btn" id="homeHeroMoreBtn" type="button" aria-haspopup="menu" aria-expanded="${state.homeHeroMenuOpen ? "true" : "false"}" aria-label="More actions">…</button>
+              <div class="account-popover ${state.homeHeroMenuOpen ? "open" : ""}" id="homeHeroMenu" role="menu" style="left:0;right:auto;min-width:190px">
+                <button class="account-menu-item" id="homeRadioBtn" type="button" role="menuitem">${escapeHtml(t("start_radio"))} ∞</button>
+                ${isYoutubeEnabled() ? `<button class="account-menu-item" id="homeWatchVidBtn" type="button" role="menuitem">${escapeHtml(t("play_video_axis"))}</button>` : ""}
+              </div>
             </div>
-          </div>
-        </div>
-
-        <div class="viz-mini-card">
-          <div class="viz-meta-row">
-            <span>64-BAND SPECTRUM FFT</span>
-            <div class="chip-row">
-              ${["silk", "bars", "vinyl", "off"].map((m) => `
-                <button class="chip ${mode === m ? "active" : ""}" data-viz-mode="${m}" style="padding:2px 8px;font-size:10.5px" type="button">${t(`viz_${m}`)}</button>
-              `).join("")}
-            </div>
-          </div>
-          <div class="viz-canvas-wrap"><canvas id="homeVizCanvas"></canvas></div>
-          <div class="viz-meta-row">
-            <span id="homeVizCodec">${escapeHtml(state.snapshot?.codec_info || "AAC 44.1kHz")}</span>
-            <span id="homeVizSource" style="color:var(--accent-secondary)">${state.snapshot?.cache_hit ? "LRU CACHE HIT" : "STREAMING"}</span>
           </div>
         </div>
       </div>
@@ -777,8 +1538,8 @@
           <h2 class="section-title">${t("quick_picks")}</h2>
           <span class="section-sub">${home.quick_picks.length} tracks</span>
         </div>
-        <div class="card-grid" id="homeQuickGrid">
-          ${home.quick_picks.map((tr) => trackCardHtml(tr)).join("")}
+        <div class="quick-list" id="homeQuickGrid">
+          ${home.quick_picks.map((tr) => quickRowHtml(tr)).join("")}
         </div>
       </div>
 
@@ -788,13 +1549,7 @@
             <h2 class="section-title">${t("featured_playlists")}</h2>
           </div>
           <div class="card-grid">
-            ${home.featured_playlists.map((pl) => `
-              <div class="media-card" data-pl-open="${escapeAttr(pl.id)}">
-                <div class="media-thumb-wrap"><img class="media-thumb" src="${escapeAttr(pl.thumbnail_url)}" alt=""></div>
-                <div class="media-title truncate">${escapeHtml(pl.title)}</div>
-                <div class="media-sub truncate">${escapeHtml(pl.subtitle || "")}</div>
-              </div>
-            `).join("")}
+            ${home.featured_playlists.map((pl) => featuredPlaylistCardHtml(pl)).join("")}
           </div>
         </div>
       ` : ""}
@@ -807,16 +1562,68 @@
           <div class="card-grid">${sec.items.map((tr) => trackCardHtml(tr)).join("")}</div>
         </div>
       `).join("")}
+
+      <details class="control-card" id="homePlaybackDisclosure" ${state.homePlaybackOpen ? "open" : ""}>
+        <summary class="playback-diag-summary" style="padding:2px 0;font-size:12px">
+          <span>${escapeHtml(t("playback_info_title"))} · ${escapeHtml(t("signal_path_title"))}</span>
+          <span class="mono" id="homeTelemetryRam" style="color:var(--text-secondary)">${escapeHtml(ramText)}</span>
+        </summary>
+        <div style="display:flex;flex-direction:column;gap:12px;padding-top:10px;border-top:1px solid var(--border-hairline);margin-top:8px">
+          <div class="viz-meta-row">
+            <span>64-BAND SPECTRUM FFT</span>
+            <div class="chip-row">
+              ${["silk", "bars", "vinyl", "off"].map((m) => `
+                <button class="chip ${mode === m ? "active" : ""}" data-viz-mode="${m}" style="padding:2px 8px;font-size:10.5px" type="button">${t(`viz_${m}`)}</button>
+              `).join("")}
+            </div>
+          </div>
+          <div class="viz-canvas-wrap"><canvas id="homeVizCanvas"></canvas></div>
+          <div class="viz-meta-row">
+            <span id="homeVizCodec">${escapeHtml(state.snapshot?.codec_info || "Idle")}</span>
+            <span id="homeTelemetryDevice">${escapeHtml(devText)}</span>
+            <span id="homeVizSource" style="color:var(--accent-secondary)">${state.snapshot?.cache_hit ? "LRU CACHE HIT" : (state.snapshot?.current_track ? "STREAMING" : "IDLE")}</span>
+          </div>
+          <div id="homeSignalMount">${renderSignalPathHtml(sp)}</div>
+          <div id="homeLufsMount">${renderLoudnessGridHtml(lm)}</div>
+        </div>
+      </details>
     `;
 
-    RYTM.visualizer.register("home", document.getElementById("homeVizCanvas"));
+    const disclosure = el.querySelector("#homePlaybackDisclosure");
+    const homeCanvas = el.querySelector("#homeVizCanvas");
+    const syncHomeVizRegistration = () => {
+      if (disclosure?.open && homeCanvas) {
+        requestAnimationFrame(() => {
+          RYTM.visualizer.register("home", homeCanvas);
+        });
+      } else {
+        RYTM.visualizer.unregister("home");
+      }
+    };
+    if (disclosure) {
+      disclosure.addEventListener("toggle", () => {
+        state.homePlaybackOpen = Boolean(disclosure.open);
+        syncHomeVizRegistration();
+      });
+      syncHomeVizRegistration();
+    }
 
     el.querySelector("#homePlayLeadBtn")?.addEventListener("click", () => {
       if (state.snapshot?.current_track) togglePlayPause();
       else if (lead) playTrack(lead);
     });
-    el.querySelector("#homeRadioBtn")?.addEventListener("click", () => lead && startSmartRadio(lead));
-    el.querySelector("#homeWatchVidBtn")?.addEventListener("click", () => switchAxis("youtube"));
+    el.querySelector("#homeHeroMoreBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setHomeHeroMenuOpen(!state.homeHeroMenuOpen);
+    });
+    el.querySelector("#homeRadioBtn")?.addEventListener("click", () => {
+      setHomeHeroMenuOpen(false);
+      if (lead) startSmartRadio(lead);
+    });
+    el.querySelector("#homeWatchVidBtn")?.addEventListener("click", () => {
+      setHomeHeroMenuOpen(false);
+      switchAxis("youtube");
+    });
 
     el.querySelectorAll("[data-viz-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -831,7 +1638,7 @@
     ]);
 
     el.querySelectorAll("[data-pl-open]").forEach((card) => {
-      card.addEventListener("click", async () => {
+      const openPl = async () => {
         const pl = await RYTM.api.getMusicPlaylist(card.dataset.plOpen).catch(() => null);
         if (pl && pl.tracks && pl.tracks.length) {
           setAxisUI("music");
@@ -841,16 +1648,29 @@
         } else {
           navigateView("playlists");
         }
+      };
+      card.addEventListener("click", openPl);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openPl();
+        }
       });
     });
   }
 
   function updateHomeHero() {
     const tr = state.snapshot?.current_track;
-    const codecEl = document.getElementById("homeVizCodec");
-    const srcEl = document.getElementById("homeVizSource");
-    if (codecEl) codecEl.textContent = state.snapshot?.codec_info || "AAC 44.1kHz";
-    if (srcEl) srcEl.textContent = state.snapshot?.cache_hit ? "LRU CACHE HIT" : "STREAMING";
+    const lead = tr || state.homeData?.quick_picks?.[0] || null;
+    updatePlaybackInfoPanel();
+
+    const playBtn = document.getElementById("homePlayLeadBtn");
+    if (playBtn) playBtn.textContent = heroPlayCtaLabel(lead);
+
+    document.querySelectorAll("#view-home [data-track-id]").forEach((el) => {
+      el.classList.toggle("playing", Boolean(tr && el.dataset.trackId === tr.id));
+    });
+
     if (!tr) return;
     const art = document.getElementById("homeHeroArt");
     const title = document.getElementById("homeHeroTitle");
@@ -1579,31 +2399,47 @@
     mount.querySelector("#cfgSignOutBtn")?.addEventListener("click", () => handleSignOut());
   }
 
+  function closeSettingsModal() {
+    const modal = document.getElementById("settingsModal");
+    if (!modal) return;
+    modal.classList.remove("open");
+    settingsStudioCtrl = null;
+    if (state.previewTheme) {
+      restoreCommittedThemeVisual();
+    }
+    if (state.config?.ui_density) {
+      applyDensitySetting(state.config.ui_density, { persist: false });
+    }
+  }
+
   function openSettingsModal() {
     const modal = document.getElementById("settingsModal");
     const body = document.getElementById("settingsBody");
     if (!modal || !body || !state.config) return;
     const c = state.config;
     const t = RYTM.i18n.t;
+    const hideShortsVal = c.hide_shorts !== false;
+    const syncNativeVal = c.video_sync_native_audio !== false;
+    const videoQualityVal = c.video_preferred_quality || "1080p";
+    const densityVal = normalizeDensityId(c.ui_density);
+    const sp = state.signalPath || state.snapshot?.signal_path || null;
+    const lm = state.loudness || state.snapshot?.loudness || null;
 
     body.innerHTML = `
       <div id="settingsAccountMount"></div>
 
-      <div>
-        <div style="font-size:12.5px;font-weight:600;margin-bottom:8px">${t("setting_theme")}</div>
-        <div class="theme-swatches">
-          ${[
-            ["obsidian-vinyl", "Obsidian", "linear-gradient(135deg,#121420,#6742d6,#e59c52)"],
-            ["kyoto-paper", "Kyoto Paper", "linear-gradient(135deg,#f4f1ea,#e2d8c5,#a84a2d)"],
-            ["oled-pure", "OLED Pure", "linear-gradient(135deg,#000,#111,#fff)"],
-            ["phosphor-studio", "Studio", "linear-gradient(135deg,#18191d,#ff5b22,#34e69c)"]
-          ].map(([id, name, bg]) => `
-            <button class="theme-card ${c.theme === id ? "active" : ""}" data-set-theme="${id}" type="button">
-              <div class="swatch-bar" style="background:${bg}"></div>
-              <strong>${name}</strong>
-            </button>
-          `).join("")}
-        </div>
+      <div class="control-card">
+        <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">${escapeHtml(t("setting_theme"))}</div>
+        <div id="settingsThemeStudio"></div>
+      </div>
+
+      <div class="settings-row">
+        <span>${escapeHtml(t("density_label"))}</span>
+        <select class="tb-pill-btn" id="cfgUiDensity">
+          <option value="compact" ${densityVal === "compact" ? "selected" : ""}>${escapeHtml(t("density_compact"))}</option>
+          <option value="standard" ${densityVal === "standard" ? "selected" : ""}>${escapeHtml(t("density_standard"))}</option>
+          <option value="comfortable" ${densityVal === "comfortable" ? "selected" : ""}>${escapeHtml(t("density_comfortable"))}</option>
+        </select>
       </div>
 
       <div class="settings-row">
@@ -1617,7 +2453,7 @@
 
       <div class="settings-row">
         <span>${t("setting_youtube_axis")}</span>
-        <button class="switch ${c.youtube_axis_enabled ? "on" : ""}" id="cfgYtAxis" type="button"></button>
+        <button class="switch ${c.youtube_axis_enabled !== false ? "on" : ""}" id="cfgYtAxis" data-cfg-switch type="button" role="switch" aria-checked="${c.youtube_axis_enabled !== false}"></button>
       </div>
 
       <div class="settings-row">
@@ -1626,6 +2462,21 @@
           <option value="native" ${c.audio_engine === "native" ? "selected" : ""}>Native Rust (cpal + symphonia)</option>
           <option value="webview" ${c.audio_engine === "webview" ? "selected" : ""}>WebView Audio Fallback</option>
         </select>
+      </div>
+
+      <div class="settings-row audio-device-row">
+        <span>${escapeHtml(t("audio_device"))}</span>
+        <select class="tb-pill-btn" id="cfgAudioDevice" style="max-width:260px">
+          <option value="">${escapeHtml(c.audio_output_device || "System Default (WASAPI)")}</option>
+        </select>
+      </div>
+
+      <div class="settings-row">
+        <div style="min-width:0">
+          <div style="font-size:13px">${escapeHtml(t("wasapi_exclusive"))}</div>
+          <div style="font-size:11px;color:var(--warn);margin-top:2px">${escapeHtml(t("wasapi_exclusive_desc"))}</div>
+        </div>
+        <button class="switch ${c.wasapi_exclusive ? "on" : ""}" id="cfgWasapiExclusive" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.wasapi_exclusive)}"></button>
       </div>
 
       <div class="settings-row">
@@ -1638,8 +2489,24 @@
       </div>
 
       <div class="settings-row">
+        <span>${escapeHtml(t("yt_quality"))}</span>
+        <select class="tb-pill-btn" id="cfgVideoQuality">
+          <option value="auto" ${videoQualityVal === "auto" ? "selected" : ""}>Auto</option>
+          <option value="2160p" ${videoQualityVal === "2160p" ? "selected" : ""}>2160p (4K)</option>
+          <option value="1440p" ${videoQualityVal === "1440p" ? "selected" : ""}>1440p (QHD)</option>
+          <option value="1080p" ${videoQualityVal === "1080p" ? "selected" : ""}>1080p (FHD)</option>
+          <option value="720p" ${videoQualityVal === "720p" ? "selected" : ""}>720p (HD)</option>
+        </select>
+      </div>
+
+      <div class="settings-row">
+        <span>${escapeHtml(t("yt_synced_native"))}</span>
+        <button class="switch ${syncNativeVal ? "on" : ""}" id="cfgVideoSyncNativeAudio" data-cfg-switch type="button" role="switch" aria-checked="${syncNativeVal}"></button>
+      </div>
+
+      <div class="settings-row">
         <span>${t("setting_sb_music")}</span>
-        <button class="switch ${c.sponsorblock_music_skip ? "on" : ""}" id="cfgSbMusic" type="button"></button>
+        <button class="switch ${c.sponsorblock_music_skip ? "on" : ""}" id="cfgSbMusic" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.sponsorblock_music_skip)}"></button>
       </div>
 
       <div class="control-card">
@@ -1653,17 +2520,17 @@
 
       <div class="settings-row">
         <span>${t("setting_discord")}</span>
-        <button class="switch ${c.discord_rpc_enabled ? "on" : ""}" id="cfgDiscord" type="button"></button>
+        <button class="switch ${c.discord_rpc_enabled ? "on" : ""}" id="cfgDiscord" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.discord_rpc_enabled)}"></button>
       </div>
 
       <div class="settings-row">
         <span>${t("setting_tray")}</span>
-        <button class="switch ${c.tray_hibernate_webview ? "on" : ""}" id="cfgTray" type="button"></button>
+        <button class="switch ${c.tray_hibernate_webview ? "on" : ""}" id="cfgTray" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.tray_hibernate_webview)}"></button>
       </div>
 
       <div class="settings-row">
         <span>${t("setting_hide_shorts")}</span>
-        <button class="switch ${c.hide_shorts ? "on" : ""}" id="cfgShorts" type="button"></button>
+        <button class="switch ${hideShortsVal ? "on" : ""}" id="cfgShorts" data-cfg-switch type="button" role="switch" aria-checked="${hideShortsVal}"></button>
       </div>
 
       <div class="settings-row">
@@ -1686,34 +2553,93 @@
         <input class="text-input mono" id="cfgCookies" type="text" value="${escapeAttr(c.cookies_path || "")}" placeholder="cookies.txt" style="max-width:260px">
       </div>
 
+      <details class="control-card" id="settingsSignalDisclosure">
+        <summary class="playback-diag-summary" style="padding:2px 0;font-size:12px">
+          <span>${escapeHtml(t("playback_info_title"))} · ${escapeHtml(t("signal_path_title"))}</span>
+        </summary>
+        <div id="settingsSignalMount" style="padding-top:8px">
+          ${renderSignalPathHtml(sp)}
+          <div style="margin-top:8px">${renderLoudnessGridHtml(lm)}</div>
+        </div>
+      </details>
+
       <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:6px">
         <button class="btn btn-accent" id="cfgSaveBtn" type="button">${t("save_settings")}</button>
       </div>
     `;
 
-    body.querySelectorAll("[data-set-theme]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        applyTheme(btn.dataset.setTheme);
-        body.querySelectorAll("[data-set-theme]").forEach((b) => b.classList.toggle("active", b === btn));
+    const themeMount = body.querySelector("#settingsThemeStudio");
+    if (themeMount && RYTM.themes && typeof RYTM.themes.renderThemeStudioGrid === "function") {
+      settingsStudioCtrl = RYTM.themes.renderThemeStudioGrid(themeMount, {
+        committedId: getCommittedTheme(),
+        adaptiveTint: Boolean(c.album_art_adaptive_tint),
+        onPreview: (id) => previewThemeVisual(id),
+        onCommit: (id) => commitTheme(id, { persist: true }),
+        onToggleTint: (on) => setAdaptiveTintEnabled(on, { persist: true }),
+        onEscape: () => restoreCommittedThemeVisual()
       });
-    });
+    } else if (themeMount) {
+      themeMount.innerHTML = `<div class="theme-swatches">${getThemeCatalog().map((th) => `
+        <button class="theme-card ${getCommittedTheme() === th.id ? "active" : ""}" data-set-theme="${escapeAttr(th.id)}" type="button">
+          <strong>${escapeHtml(getThemeLabel(th.id))}</strong>
+        </button>
+      `).join("")}</div>`;
+      themeMount.querySelectorAll("[data-set-theme]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          commitTheme(btn.dataset.setTheme, { persist: true });
+          themeMount.querySelectorAll("[data-set-theme]").forEach((b) => b.classList.toggle("active", b === btn));
+        });
+      });
+    }
 
-    body.querySelectorAll(".switch").forEach((sw) => {
-      sw.addEventListener("click", () => sw.classList.toggle("on"));
+    // Scope explicitly to Settings switches so #themeStudioTintSwitch never double-toggles.
+    body.querySelectorAll(".switch[data-cfg-switch]").forEach((sw) => {
+      sw.addEventListener("click", () => {
+        const nextOn = !sw.classList.contains("on");
+        sw.classList.toggle("on", nextOn);
+        sw.setAttribute("aria-checked", String(nextOn));
+      });
     });
 
     body.querySelectorAll("[data-sb-cat]").forEach((chip) => {
       chip.addEventListener("click", () => chip.classList.toggle("active"));
     });
 
+    body.querySelector("#cfgUiDensity")?.addEventListener("change", (e) => {
+      const chosen = normalizeDensityId(e.target.value);
+      if (RYTM.themes?.applyDensity) RYTM.themes.applyDensity(chosen);
+      else document.documentElement.setAttribute("data-density", chosen);
+    });
+
+    RYTM.api.getAudioDevices().then((res) => {
+      const sel = body.querySelector("#cfgAudioDevice");
+      if (!sel || !sel.isConnected || !res || !Array.isArray(res.devices)) return;
+      const desired = c.audio_output_device || res.active_device || "default";
+      sel.innerHTML = res.devices.map((d) => {
+        const suffix = d.supports_exclusive ? " · Exclusive" : "";
+        return `<option value="${escapeAttr(d.id)}" ${d.id === desired ? "selected" : ""}>${escapeHtml(d.name)}${suffix}</option>`;
+      }).join("");
+      if (!sel.value && res.devices.length) {
+        sel.value = res.devices[0].id;
+      }
+    }).catch(() => {});
+
     body.querySelector("#cfgSaveBtn").addEventListener("click", async () => {
-      const nextCfg = {
-        ...state.config,
-        theme: document.documentElement.getAttribute("data-theme") || "obsidian-vinyl",
+      const devRaw = body.querySelector("#cfgAudioDevice")?.value || "";
+      const selectedDevice = (!devRaw || devRaw === "default") ? null : devRaw;
+      const wasapiExcl = Boolean(body.querySelector("#cfgWasapiExclusive")?.classList.contains("on"));
+      const patch = {
+        theme: getCommittedTheme(),
+        ui_density: normalizeDensityId(body.querySelector("#cfgUiDensity")?.value || state.config?.ui_density),
+        album_art_adaptive_tint: Boolean(state.config?.album_art_adaptive_tint),
         locale: body.querySelector("#cfgLocale").value,
         youtube_axis_enabled: body.querySelector("#cfgYtAxis").classList.contains("on"),
         audio_engine: body.querySelector("#cfgEngine").value,
+        audio_output_device: selectedDevice,
+        wasapi_exclusive: wasapiExcl,
         audio_quality: body.querySelector("#cfgQuality").value,
+        video_preferred_quality: body.querySelector("#cfgVideoQuality").value || "1080p",
+        video_sync_native_audio: body.querySelector("#cfgVideoSyncNativeAudio").classList.contains("on"),
         sponsorblock_music_skip: body.querySelector("#cfgSbMusic").classList.contains("on"),
         sponsorblock_video_categories: Array.from(body.querySelectorAll("[data-sb-cat].active")).map((b) => b.dataset.sbCat),
         discord_rpc_enabled: body.querySelector("#cfgDiscord").classList.contains("on"),
@@ -1724,14 +2650,21 @@
         yt_dlp_path: body.querySelector("#cfgYtdlp").value.trim() || null,
         cookies_path: body.querySelector("#cfgCookies").value.trim() || null
       };
-      const saved = await RYTM.api.putSettings(nextCfg).catch(() => nextCfg);
-      state.config = saved;
-      RYTM.i18n.setLocale(saved.locale);
-      RYTM.youtubeAxis.setConfig(saved);
+
+      const saved = await queueSettingsWrite(patch);
+      await RYTM.api.setAudioOutput({ device_id: selectedDevice, exclusive: wasapiExcl }).catch(() => null);
+
+      const effective = saved || { ...state.config, ...patch };
+      state.config = effective;
+      commitTheme(effective.theme, { persist: false });
+      applyDensitySetting(effective.ui_density, { persist: false });
+      setAdaptiveTintEnabled(effective.album_art_adaptive_tint, { persist: false });
+      RYTM.i18n.setLocale(effective.locale);
+      RYTM.youtubeAxis.setConfig(effective);
       syncAxisVisibility();
       updateLangButton();
       showToast("info", RYTM.i18n.t("settings_saved"));
-      modal.classList.remove("open");
+      closeSettingsModal();
     });
 
     renderSettingsAccountSection();
@@ -1746,8 +2679,10 @@
       ["Command Palette", "Ctrl+K / /"],
       ["Play / Pause", "Space"],
       ["Seek -10s / +10s", "← / →"],
-      ["Handoff to Music Axis", "M"],
-      ["Handoff to RustYoutube", "V"],
+      ["Handoff to Music", "M"],
+      ["Handoff to YouTube", "V"],
+      ["Cinema Seek / Rate / Mute", "J / L / K / Shift+M"],
+      ["Cinema Fullscreen / CC / Jump", "F / C / 0-9"],
       ["Immersive Stage & Lyrics", "L"],
       ["10-Band EQ Studio", "E"],
       ["Toggle Queue Drawer", "Q"],
@@ -1766,6 +2701,7 @@
   // =========================================================================
   async function playTrack(track) {
     if (!track) return;
+    hideAndDetachCornerMini({ pauseIfPlaying: true });
     setAxisUI("music");
     const snap = await RYTM.api.play({ track, axis: "music" }).catch((err) => {
       showToast("error", err.message || "Playback error");
@@ -1789,6 +2725,7 @@
   async function startSmartRadio(track) {
     const res = await RYTM.api.getMusicRadio(track.id).catch(() => ({ tracks: [] }));
     const tracks = [track, ...(res.tracks || []).filter((t) => t.id !== track.id)];
+    hideAndDetachCornerMini({ pauseIfPlaying: true });
     setAxisUI("music");
     await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true }).catch(() => {});
     const snap = await RYTM.api.getPlayerState().catch(() => null);
@@ -1805,7 +2742,7 @@
         state.snapshot.current_track.is_liked = res.liked;
       }
       syncDockUI();
-      RYTM.miniPlayer.sync(state.snapshot);
+      syncMiniPlayerFromSnapshot(state.snapshot);
       loadAndRenderLiked();
     }
   }
@@ -1853,12 +2790,173 @@
     `;
   }
 
+  function cancelPrefetch() {
+    clearTimeout(prefetchState.timer);
+    prefetchState.timer = null;
+    if (prefetchState.controller) {
+      try { prefetchState.controller.abort(); } catch (_) {}
+      prefetchState.controller = null;
+      prefetchState.inFlightKey = null;
+    }
+  }
+
+  function schedulePrefetch(id, isVideo = false) {
+    if (!id || typeof RYTM.api?.prefetchMedia !== "function") return;
+    if (state.snapshot?.current_track?.id === id && !isVideo) return;
+    const key = `${isVideo ? "v" : "m"}:${id}`;
+    if (prefetchState.completedKeys.has(key) || prefetchState.inFlightKey === key) return;
+
+    cancelPrefetch();
+    prefetchState.timer = setTimeout(() => {
+      prefetchState.timer = null;
+      if (prefetchState.completedKeys.has(key)) return;
+      const ac = new AbortController();
+      prefetchState.controller = ac;
+      prefetchState.inFlightKey = key;
+      RYTM.api.prefetchMedia(id, isVideo, ac.signal)
+        .then(() => {
+          if (prefetchState.completedKeys.size > 64) prefetchState.completedKeys.clear();
+          prefetchState.completedKeys.add(key);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (prefetchState.controller === ac) {
+            prefetchState.controller = null;
+            prefetchState.inFlightKey = null;
+          }
+        });
+    }, 150);
+  }
+
+  function markClickedPrefetch(id, isVideo = false) {
+    if (!id) return;
+    const key = `${isVideo ? "v" : "m"}:${id}`;
+    clearTimeout(prefetchState.timer);
+    prefetchState.timer = null;
+    if (prefetchState.inFlightKey && prefetchState.inFlightKey !== key && prefetchState.controller) {
+      try { prefetchState.controller.abort(); } catch (_) {}
+      prefetchState.controller = null;
+      prefetchState.inFlightKey = null;
+    }
+    prefetchState.completedKeys.add(key);
+  }
+
+  function parseTimestampToMs(raw) {
+    if (raw === null || raw === undefined) return 0;
+    const v = String(raw).trim().toLowerCase();
+    if (!v) return 0;
+    const compound = /^(\d+(?:\.\d+)?h)?(\d+(?:\.\d+)?m)?(\d+(?:\.\d+)?s?)?$/.exec(v);
+    let seconds;
+    if (compound && (compound[1] || compound[2] || compound[3])) {
+      seconds = (compound[1] ? parseFloat(compound[1]) : 0) * 3600
+        + (compound[2] ? parseFloat(compound[2]) : 0) * 60
+        + (compound[3] ? parseFloat(compound[3]) : 0);
+    } else {
+      const plain = Number(v);
+      seconds = Number.isFinite(plain) ? plain : NaN;
+    }
+    if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+    return Math.round(seconds * 1000);
+  }
+
+  function extractStartPositionMs(u) {
+    let raw = u.searchParams.get("t") || u.searchParams.get("start") || null;
+    if (!raw && u.hash) {
+      const m = /(?:^|[?&#])t=([^&]+)/.exec(u.hash.replace(/^#/, ""));
+      if (m) raw = m[1];
+    }
+    return raw ? parseTimestampToMs(raw) : 0;
+  }
+
+  function extractMediaUrl(raw) {
+    const text = String(raw || "").trim();
+    if (!/^https?:\/\//i.test(text)) return null;
+    try {
+      const u = new URL(text);
+      const host = u.hostname.replace(/^www\./, "").toLowerCase();
+      let id = null;
+      if (host === "youtu.be") {
+        id = u.pathname.split("/").filter(Boolean)[0] || null;
+      } else if (host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com") {
+        if (u.pathname === "/watch") id = u.searchParams.get("v");
+        else if (u.pathname.startsWith("/shorts/")) id = u.pathname.split("/")[2];
+        else if (u.pathname.startsWith("/live/")) id = u.pathname.split("/")[2];
+      }
+      if (!id) return null;
+      return { id, isMusicUrl: host.startsWith("music."), raw: text, startMs: extractStartPositionMs(u) };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function playUrlById(id, axis, startPositionMs = 0) {
+    if (!id) return false;
+    const startMs = typeof startPositionMs === "number" && startPositionMs > 0 ? Math.round(startPositionMs) : 0;
+    if (axis === "youtube" && isYoutubeEnabled()) {
+      hideAndDetachCornerMini({ pauseIfPlaying: false });
+      const playPayload = { video_id: id, axis: "youtube" };
+      if (startMs > 0) playPayload.position_ms = startMs;
+      const snap = await RYTM.api.play(playPayload).catch(() => null);
+      if (snap) applySnapshot(snap);
+      setAxisUI("youtube");
+      await RYTM.youtubeAxis.activate(
+        id,
+        startMs > 0 ? startMs : null,
+        { notifyBackend: false, videoHint: snap?.current_video || null }
+      );
+    } else {
+      hideAndDetachCornerMini({ pauseIfPlaying: true });
+      setAxisUI("music");
+      const snap = await RYTM.api.play({ video_id: id, axis: "music" }).catch(() => null);
+      if (snap) applySnapshot(snap);
+      if (startMs > 0) {
+        await seekTo(startMs);
+      }
+    }
+    return true;
+  }
+
+  async function playUrlTarget(parsed) {
+    if (!parsed || !parsed.id) return false;
+    const axis = !parsed.isMusicUrl && isYoutubeEnabled() ? "youtube" : "music";
+    return playUrlById(parsed.id, axis, parsed.startMs || 0);
+  }
+
+  const AUDIO_FILE_EXT_RE = /\.(flac|wav|mp3|opus|m4a|ogg|aac|aiff)$/i;
+
+  function attachPrefetchHandlers(el, getId, isVideo = false) {
+    if (!el || typeof getId !== "function") return;
+    const start = () => schedulePrefetch(getId(), isVideo);
+    const stop = () => cancelPrefetch();
+    el.addEventListener("pointerenter", start);
+    el.addEventListener("focusin", start);
+    el.addEventListener("pointerleave", stop);
+    el.addEventListener("focusout", stop);
+  }
+
+  RYTM.app = {
+    ...(RYTM.app || {}),
+    attachPrefetchHandlers,
+    schedulePrefetch,
+    cancelPrefetch
+  };
+
   function bindTrackCards(container, tracks) {
     const map = new Map(tracks.map((tr) => [tr.id, tr]));
     container.querySelectorAll("[data-track-id]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const tr = map.get(el.dataset.trackId);
+      const id = el.dataset.trackId;
+      attachPrefetchHandlers(el, () => id, false);
+      const triggerPlay = () => {
+        markClickedPrefetch(id, false);
+        const tr = map.get(id);
         if (tr) playTrack(tr);
+      };
+      el.addEventListener("click", triggerPlay);
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          triggerPlay();
+        }
       });
     });
   }
@@ -1866,8 +2964,11 @@
   function bindTrackRows(container, tracks) {
     const map = new Map(tracks.map((tr) => [tr.id, tr]));
     container.querySelectorAll("[data-row-track]").forEach((row) => {
+      const id = row.dataset.rowTrack;
+      attachPrefetchHandlers(row, () => id, false);
       row.addEventListener("click", () => {
-        const tr = map.get(row.dataset.rowTrack);
+        markClickedPrefetch(id, false);
+        const tr = map.get(id);
         if (tr) playTrack(tr);
       });
     });
@@ -1900,15 +3001,17 @@
     // Native frameless drag region
     document.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest("button, input, select, a, canvas, .mini-wave-canvas, .axis-switcher, .cmd-trigger, .account-control, .account-popover")) return;
+      if (e.target.closest("button, input, select, a, canvas, .mini-wave-canvas, .axis-switcher, .cmd-trigger, .account-control, .account-popover, .theme-studio-anchor, .theme-studio-popover")) return;
       if (e.target.closest("[data-drag-region]")) {
         RYTM.api.ipc("drag");
       }
     });
 
-    // Titlebar Account Pill & outside-click close for Account Menu popover
+    // Titlebar Account Pill & outside-click close for Popovers
     document.getElementById("accountPillBtn")?.addEventListener("click", (e) => {
       e.stopPropagation();
+      closeThemeStudio({ restoreCommitted: true });
+      setHomeHeroMenuOpen(false);
       if (!state.auth.signed_in) {
         handleSignIn();
       } else {
@@ -1919,6 +3022,98 @@
     document.addEventListener("click", (e) => {
       if (state.accountMenuOpen && !e.target.closest("#accountControl")) {
         setAccountMenuOpen(false);
+      }
+      if (state.themeStudioOpen && !e.target.closest("#themeStudioAnchor")) {
+        closeThemeStudio({ restoreCommitted: true });
+      }
+      if (state.sleepPopoverOpen && !e.target.closest("#dockSleepAnchor")) {
+        setSleepPopoverOpen(false);
+      }
+      if (state.homeHeroMenuOpen && !e.target.closest("#homeHeroMoreBtn") && !e.target.closest("#homeHeroMenu")) {
+        setHomeHeroMenuOpen(false);
+      }
+    });
+
+    document.getElementById("dockSleepBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeThemeStudio({ restoreCommitted: true });
+      setAccountMenuOpen(false);
+      toggleSleepPopover();
+    });
+
+    document.getElementById("cornerMiniExpandBtn")?.addEventListener("click", () => {
+      hideAndDetachCornerMini({ pauseIfPlaying: false });
+      setAxisUI("youtube");
+      RYTM.youtubeAxis.setTab("cinema");
+    });
+
+    document.getElementById("cornerMiniCloseBtn")?.addEventListener("click", () => {
+      hideAndDetachCornerMini({ pauseIfPlaying: true });
+    });
+
+    // Global Ctrl+V URL paste (outside editable controls)
+    window.addEventListener("paste", (e) => {
+      const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
+        || Boolean(document.activeElement?.isContentEditable);
+      if (typing || RYTM.commandPalette.isOpen()) return;
+      const text = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+      const parsed = extractMediaUrl(text);
+      if (!parsed) return;
+      e.preventDefault();
+      playUrlTarget(parsed);
+    });
+
+    // Window drag-and-drop for URLs & local audio files
+    let dragDepth = 0;
+    const isExternalDrag = (dt) => {
+      if (!dt || !dt.types) return false;
+      const types = Array.from(dt.types);
+      return types.includes("Files") || types.includes("text/uri-list") || types.includes("text/plain");
+    };
+    window.addEventListener("dragenter", (e) => {
+      if (!isExternalDrag(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
+      document.body.classList.add("drag-file-active");
+    });
+    window.addEventListener("dragover", (e) => {
+      if (!isExternalDrag(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    });
+    window.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) document.body.classList.remove("drag-file-active");
+    });
+    window.addEventListener("drop", async (e) => {
+      if (!isExternalDrag(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepth = 0;
+      document.body.classList.remove("drag-file-active");
+
+      const dt = e.dataTransfer;
+      const uriText = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
+      const parsedUrl = extractMediaUrl(uriText);
+      if (parsedUrl) {
+        await playUrlTarget(parsedUrl);
+        return;
+      }
+
+      const files = Array.from(dt.files || []);
+      const audioFile = files.find((f) => AUDIO_FILE_EXT_RE.test(f.name || ""));
+      if (!audioFile) return;
+
+      if (typeof audioFile.path === "string" && audioFile.path.trim()) {
+        hideAndDetachCornerMini({ pauseIfPlaying: true });
+        setAxisUI("music");
+        const snap = await RYTM.api.playLocalFile(audioFile.path.trim()).catch((err) => {
+          showToast("error", err?.message || "Failed to play local audio file");
+          return null;
+        });
+        if (snap) applySnapshot(snap);
+      } else {
+        showToast("info", `${audioFile.name}: ${RYTM.i18n.t("drop_hint")}`);
       }
     });
 
@@ -1952,28 +3147,37 @@
 
     document.getElementById("miniToggleBtn")?.addEventListener("click", () => RYTM.miniPlayer.toggle());
     document.getElementById("cmdOpenBtn")?.addEventListener("click", () => RYTM.commandPalette.open());
-    document.getElementById("settingsBtn")?.addEventListener("click", openSettingsModal);
+    document.getElementById("settingsBtn")?.addEventListener("click", () => {
+      closeThemeStudio({ restoreCommitted: true });
+      openSettingsModal();
+    });
     document.getElementById("shortcutsOpenBtn")?.addEventListener("click", openShortcutsModal);
 
-    document.getElementById("themeQuickBtn")?.addEventListener("click", () => {
-      const cur = document.documentElement.getAttribute("data-theme") || "obsidian-vinyl";
-      const next = THEME_ORDER[(THEME_ORDER.indexOf(cur) + 1) % THEME_ORDER.length];
-      applyTheme(next);
-      if (state.config) RYTM.api.putSettings({ ...state.config, theme: next }).catch(() => {});
+    document.getElementById("themeQuickBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleThemeStudio();
+    });
+
+    document.getElementById("themeStudio")?.addEventListener("mouseleave", () => {
+      if (state.themeStudioOpen && state.previewTheme) {
+        restoreCommittedThemeVisual();
+      }
     });
 
     document.getElementById("langQuickBtn")?.addEventListener("click", () => {
       const next = RYTM.i18n.toggleLocale();
       updateLangButton();
       if (state.config) {
-        state.config.locale = next;
-        RYTM.api.putSettings(state.config).catch(() => {});
+        queueSettingsWrite({ locale: next });
       }
-      navigateView(state.view);
-      if (state.axis === "youtube") RYTM.youtubeAxis.renderShell();
+      if (state.axis === "youtube") {
+        RYTM.youtubeAxis.refreshShellI18n?.();
+      } else {
+        navigateView(state.view);
+      }
     });
 
-    document.getElementById("axisMusicBtn")?.addEventListener("click", () => switchAxis("music"));
+    document.getElementById("axisMusicBtn")?.addEventListener("click", () => switchAxis("music", { allowCornerMini: true }));
     document.getElementById("axisYoutubeBtn")?.addEventListener("click", () => switchAxis("youtube"));
 
     document.querySelectorAll("#musicNav [data-view]").forEach((btn) => {
@@ -2025,13 +3229,46 @@
       if (next && state.snapshot) { state.snapshot.queue = next; syncQueueUI(); }
     });
 
-    document.getElementById("dockWaveform")?.addEventListener("click", (e) => {
-      const dur = state.snapshot?.duration_ms || state.snapshot?.current_track?.duration_ms || 0;
-      if (!dur) return;
-      const rect = e.currentTarget.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      seekTo(ratio * dur);
-    });
+    const dockWf = document.getElementById("dockWaveform");
+    if (dockWf) {
+      const scrubFromPointer = (clientX) => {
+        const dur = state.snapshot?.duration_ms || state.snapshot?.current_track?.duration_ms || 0;
+        if (!dur) return;
+        const rect = dockWf.getBoundingClientRect();
+        if (!rect.width) return;
+        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        seekTo(ratio * dur);
+      };
+      dockWf.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        scrubFromPointer(e.clientX);
+        const onMove = (ev) => scrubFromPointer(ev.clientX);
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+      dockWf.addEventListener("keydown", (e) => {
+        const dur = state.snapshot?.duration_ms || state.snapshot?.current_track?.duration_ms || 0;
+        if (!dur) return;
+        const pos = getInterpolatedPosMs();
+        if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+          e.preventDefault();
+          seekTo(Math.min(dur, pos + 5000));
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+          e.preventDefault();
+          seekTo(Math.max(0, pos - 5000));
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          seekTo(0);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          seekTo(dur);
+        }
+      });
+    }
 
     document.getElementById("dockVolume")?.addEventListener("input", (e) => {
       const vol = Number(e.target.value) / 100;
@@ -2044,44 +3281,115 @@
     });
 
     // Modals close buttons & backdrop click
-    ["settingsModal", "shortcutsModal"].forEach((id) => {
-      const modal = document.getElementById(id);
-      modal?.addEventListener("click", (e) => {
-        if (e.target === modal) modal.classList.remove("open");
-      });
+    document.getElementById("settingsModal")?.addEventListener("click", (e) => {
+      if (e.target.id === "settingsModal") closeSettingsModal();
     });
-    document.getElementById("settingsCloseBtn")?.addEventListener("click", () => document.getElementById("settingsModal")?.classList.remove("open"));
+    document.getElementById("shortcutsModal")?.addEventListener("click", (e) => {
+      if (e.target.id === "shortcutsModal") e.target.classList.remove("open");
+    });
+    document.getElementById("settingsCloseBtn")?.addEventListener("click", closeSettingsModal);
     document.getElementById("shortcutsCloseBtn")?.addEventListener("click", () => document.getElementById("shortcutsModal")?.classList.remove("open"));
 
-    // Keyboard shortcuts
+    // Axis-scoped Keyboard shortcuts (Theme Studio Escape/Arrow prioritized when open)
     window.addEventListener("keydown", (e) => {
-      const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
+      const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
+        || Boolean(document.activeElement?.isContentEditable);
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        closeThemeStudio({ restoreCommitted: true });
         RYTM.commandPalette.toggle();
         return;
       }
+
+      if (isThemeStudioOpen()) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeThemeStudio({ restoreCommitted: true });
+          document.getElementById("themeQuickBtn")?.focus();
+          return;
+        }
+        if (e.target.closest("#themeStudio") && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Enter", " "].includes(e.key)) {
+          return;
+        }
+      }
+
       if (e.key === "Escape") {
+        closeThemeStudio({ restoreCommitted: true });
+        setSleepPopoverOpen(false);
         setAccountMenuOpen(false);
+        setHomeHeroMenuOpen(false);
         RYTM.commandPalette.close();
-        document.getElementById("settingsModal")?.classList.remove("open");
+        closeSettingsModal();
         document.getElementById("shortcutsModal")?.classList.remove("open");
         setQueueDrawer(false);
         return;
       }
-      if (typing || RYTM.commandPalette.isOpen()) return;
 
-      if (e.key === "/") { e.preventDefault(); RYTM.commandPalette.open(); }
-      else if (e.key === "?") { e.preventDefault(); openShortcutsModal(); }
-      else if (e.key === " ") { e.preventDefault(); togglePlayPause(); }
+      if (typing || RYTM.commandPalette.isOpen()) return;
+      if (document.getElementById("settingsModal")?.classList.contains("open")) return;
+      if (document.getElementById("shortcutsModal")?.classList.contains("open")) return;
+
+      const lower = e.key.toLowerCase();
+
+      if (e.key === "/") {
+        e.preventDefault();
+        RYTM.commandPalette.open();
+        return;
+      }
+      if (e.key === "?") {
+        e.preventDefault();
+        openShortcutsModal();
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (lower === "m" && !e.shiftKey) {
+          e.preventDefault();
+          if (state.axis === "youtube") {
+            if (RYTM.youtubeAxis.currentVideo) RYTM.youtubeAxis.triggerHandoffToMusic();
+            else switchAxis("music");
+          } else {
+            switchAxis("music");
+          }
+          return;
+        }
+        if (lower === "m" && e.shiftKey) {
+          e.preventDefault();
+          if (state.axis === "youtube") {
+            RYTM.youtubeAxis.toggleMute?.();
+          } else {
+            const muted = !(state.snapshot && state.snapshot.muted);
+            RYTM.api.setVolume({ muted }).then((s) => s && applySnapshot(s)).catch(() => {});
+          }
+          return;
+        }
+        if (lower === "v" && !e.shiftKey) {
+          e.preventDefault();
+          switchAxis("youtube");
+          return;
+        }
+      }
+
+      if (state.axis === "youtube") {
+        if (RYTM.youtubeAxis && typeof RYTM.youtubeAxis.handleMediaKey === "function") {
+          const handled = RYTM.youtubeAxis.handleMediaKey(e);
+          if (handled) return;
+        }
+        if (lower === "q") {
+          e.preventDefault();
+          toggleQueueDrawer();
+        }
+        return;
+      }
+
+      if (e.key === " ") { e.preventDefault(); togglePlayPause(); }
       else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(getInterpolatedPosMs() + 10000); }
       else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(Math.max(0, getInterpolatedPosMs() - 10000)); }
-      else if (e.key.toLowerCase() === "m") { e.preventDefault(); if (state.axis === "youtube") RYTM.youtubeAxis.triggerHandoffToMusic(); else switchAxis("music"); }
-      else if (e.key.toLowerCase() === "v") { e.preventDefault(); switchAxis("youtube"); }
-      else if (e.key.toLowerCase() === "l") { e.preventDefault(); navigateView("stage"); }
-      else if (e.key.toLowerCase() === "e") { e.preventDefault(); navigateView("eq"); }
-      else if (e.key.toLowerCase() === "q") { e.preventDefault(); toggleQueueDrawer(); }
-      else if (e.key.toLowerCase() === "f") { e.preventDefault(); RYTM.miniPlayer.toggle(); }
+      else if (lower === "l") { e.preventDefault(); navigateView("stage"); }
+      else if (lower === "e") { e.preventDefault(); navigateView("eq"); }
+      else if (lower === "q") { e.preventDefault(); toggleQueueDrawer(); }
+      else if (lower === "f") { e.preventDefault(); RYTM.miniPlayer.toggle(); }
     });
   }
 
@@ -2097,7 +3405,7 @@
 
   async function boot() {
     wireGlobalEvents();
-    buildDockWaveform("kodama");
+    buildDockWaveform("ultrafast");
 
     RYTM.api.on("connection", ({ mode }) => {
       const dot = document.getElementById("connDot");
@@ -2107,6 +3415,16 @@
     });
 
     RYTM.api.on("state", (snap) => applySnapshot(snap));
+    RYTM.api.on("signal_path", (sp) => {
+      state.signalPath = sp;
+      if (state.snapshot) state.snapshot.signal_path = sp;
+      dispatchTelemetry();
+    });
+    RYTM.api.on("loudness", (lm) => {
+      state.loudness = lm;
+      if (state.snapshot) state.snapshot.loudness = lm;
+      dispatchTelemetry();
+    });
     RYTM.api.on("spectrum", (spec) => {
       RYTM.visualizer.pushSpectrum(spec);
       RYTM.miniPlayer.pushSpectrum(spec);
@@ -2122,78 +3440,116 @@
     });
     RYTM.api.on("handoff", (h) => {
       const to = RYTM.api.normalizeAxis(h.to_axis);
-      showToast("info", RYTM.i18n.t("handoff_done", { axis: to === "youtube" ? "RustYoutube" : "Music", time: fmtTime(h.position_ms) }));
+      showToast("info", RYTM.i18n.t("handoff_done", { axis: to === "youtube" ? "YouTube" : "Music", time: fmtTime(h.position_ms) }));
       setAxisUI(to);
-      if (to === "youtube") RYTM.youtubeAxis.activate(h.media_id, h.position_ms, { notifyBackend: false });
+      if (to === "youtube") {
+        const alreadyActive = state.pendingHandoffId === h.media_id
+          || RYTM.youtubeAxis.loadingVideoId === h.media_id
+          || (RYTM.youtubeAxis.currentVideo?.id === h.media_id && RYTM.youtubeAxis.activeTab === "cinema");
+        if (!alreadyActive) {
+          RYTM.youtubeAxis.activate(h.media_id, h.position_ms, {
+            notifyBackend: false,
+            videoHint: buildSeedVideoFromSnapshot(h.media_id)
+          });
+        }
+      }
     });
     RYTM.api.on("auth", (accountStatus) => {
       handleAuthUpdate(accountStatus, { fromWs: true });
     });
+    RYTM.api.on("sleep_timer", (status) => {
+      applySleepTimerState(status);
+    });
 
     RYTM.i18n.onChange(() => {
+      document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
       renderAccountPill();
+      updateSleepTimerUi();
+      if (state.sleepPopoverOpen) renderSleepTimerPopover();
+      RYTM.themes?.applyThemeVisual?.(state.previewTheme || getCommittedTheme());
+      if (state.themeStudioOpen) popoverStudioCtrl?.rerender?.();
       if (document.getElementById("settingsModal")?.classList.contains("open")) {
         renderSettingsAccountSection();
+        settingsStudioCtrl?.rerender?.();
       }
     });
 
     RYTM.commandPalette.init({
       isYoutubeEnabled,
-      getHideShorts: () => Boolean(state.config?.hide_shorts),
+      getHideShorts: () => state.config?.hide_shorts !== false,
       getLocalLibrary: () => [...state.likedTracks, ...state.historyTracks, ...(state.homeData?.quick_picks || [])],
       playTrack,
       playVideo: async (v) => {
+        hideAndDetachCornerMini({ pauseIfPlaying: false });
         const snap = await RYTM.api.play({ video: v, axis: "youtube" }).catch(() => null);
         if (snap) applySnapshot(snap);
         setAxisUI("youtube");
-        await RYTM.youtubeAxis.activate(v.id, 0, { notifyBackend: false });
+        await RYTM.youtubeAxis.activate(v.id, 0, { notifyBackend: false, videoHint: v });
       },
-      playUrlId: async (id, axis) => {
-        if (axis === "youtube" && isYoutubeEnabled()) {
-          const snap = await RYTM.api.play({ video_id: id, axis: "youtube" }).catch(() => null);
-          if (snap) applySnapshot(snap);
-          setAxisUI("youtube");
-          await RYTM.youtubeAxis.activate(id, 0, { notifyBackend: false });
+      playUrlId: (id, axis, startPositionMs = 0) => playUrlById(id, axis, startPositionMs),
+      togglePlay: () => {
+        if (state.axis === "youtube") RYTM.youtubeAxis.togglePlayPause?.();
+        else togglePlayPause();
+      },
+      next: () => RYTM.api.next().then((s) => s && applySnapshot(s)).catch(() => {}),
+      navigate: (view) => {
+        if (state.axis === "youtube") {
+          switchAxis("music", { allowCornerMini: true }).then(() => navigateView(view));
         } else {
-          setAxisUI("music");
-          const snap = await RYTM.api.play({ video_id: id, axis: "music" }).catch(() => null);
-          if (snap) applySnapshot(snap);
+          navigateView(view);
         }
       },
-      togglePlay: togglePlayPause,
-      next: () => RYTM.api.next().then((s) => s && applySnapshot(s)).catch(() => {}),
-      navigate: navigateView,
       toggleMini: () => RYTM.miniPlayer.toggle(),
       toggleAxis: () => switchAxis(state.axis === "music" ? "youtube" : "music"),
-      toggleLang: () => { RYTM.i18n.toggleLocale(); updateLangButton(); navigateView(state.view); },
+      toggleLang: () => {
+        const next = RYTM.i18n.toggleLocale();
+        updateLangButton();
+        if (state.config) queueSettingsWrite({ locale: next });
+        if (state.axis === "youtube") RYTM.youtubeAxis.refreshShellI18n?.();
+        else navigateView(state.view);
+      },
       openSettings: openSettingsModal,
+      openThemeStudio: () => openThemeStudio(),
       authSignIn: handleSignIn,
-      setTheme: (id) => {
-        applyTheme(id);
-        if (state.config) RYTM.api.putSettings({ ...state.config, theme: id }).catch(() => {});
-      }
+      setTheme: (id) => commitTheme(id, { persist: true })
     });
 
     RYTM.youtubeAxis.mount(document.getElementById("youtubeAxisRoot"), {
       toast: showToast,
       onHideShortsChange: (val) => {
         if (state.config) {
-          state.config.hide_shorts = val;
-          RYTM.api.putSettings(state.config).catch(() => {});
+          queueSettingsWrite({ hide_shorts: Boolean(val) });
+        }
+      },
+      onQualityChange: (quality) => {
+        if (state.config && quality) {
+          queueSettingsWrite({ video_preferred_quality: quality });
         }
       },
       onHandoffToMusic: async (videoId, posMs) => {
-        await switchAxis("music", { mediaId: videoId, positionMs: posMs });
+        const sameBackendAudio = !isBrowserAudioMode(state.snapshot)
+          && state.snapshot?.video_mode === "synced_native"
+          && state.snapshot?.audio_media_id === videoId;
+        await switchAxis("music", {
+          mediaId: videoId,
+          positionMs: sameBackendAudio ? null : posMs
+        });
       }
     });
 
     RYTM.miniPlayer.init({
       prev: () => RYTM.api.prev().then((s) => s && applySnapshot(s)).catch(() => {}),
-      togglePlay: togglePlayPause,
+      togglePlay: () => {
+        if (state.axis === "youtube") RYTM.youtubeAxis.togglePlayPause?.();
+        else togglePlayPause();
+      },
       next: () => RYTM.api.next().then((s) => s && applySnapshot(s)).catch(() => {}),
       toggleLike: () => state.snapshot?.current_track && toggleLikeTrack(state.snapshot.current_track),
       handoff: () => switchAxis(state.axis === "music" ? "youtube" : "music"),
-      seek: seekTo
+      seek: (ms) => {
+        if (state.axis === "youtube") RYTM.youtubeAxis.seekToMs(ms);
+        else seekTo(ms);
+      }
     });
 
     let initInfo;
@@ -2204,12 +3560,37 @@
     }
 
     state.health = initInfo.health || state.health;
-    state.config = await RYTM.api.getSettings().catch(() => ({
-      locale: "auto", theme: "obsidian-vinyl", youtube_axis_enabled: true, hide_shorts: true
-    }));
+    updateRamTelemetryUi(state.health?.ram_mb ?? null);
 
-    applyTheme(state.config.theme || "obsidian-vinyl");
+    const loadedCfg = await RYTM.api.getSettings().catch(() => ({}));
+    state.config = {
+      locale: "auto",
+      theme: "studio-noir",
+      ui_density: "standard",
+      album_art_adaptive_tint: false,
+      youtube_axis_enabled: true,
+      audio_engine: "native",
+      audio_quality: "high",
+      audio_output_device: null,
+      wasapi_exclusive: false,
+      video_preferred_quality: "1080p",
+      video_sync_native_audio: true,
+      hide_shorts: true,
+      ...loadedCfg,
+      theme: normalizeThemeId(loadedCfg?.theme || "studio-noir"),
+      ui_density: normalizeDensityId(loadedCfg?.ui_density || "standard"),
+      album_art_adaptive_tint: Boolean(loadedCfg?.album_art_adaptive_tint),
+      hide_shorts: loadedCfg?.hide_shorts !== false,
+      video_preferred_quality: loadedCfg?.video_preferred_quality || "1080p",
+      video_sync_native_audio: loadedCfg?.video_sync_native_audio !== false,
+      wasapi_exclusive: Boolean(loadedCfg?.wasapi_exclusive)
+    };
+
+    commitTheme(state.config.theme, { persist: false });
+    applyDensitySetting(state.config.ui_density, { persist: false });
+    setAdaptiveTintEnabled(state.config.album_art_adaptive_tint, { persist: false });
     RYTM.i18n.setLocale(state.config.locale || "auto");
+    document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
     updateLangButton();
     RYTM.youtubeAxis.setConfig(state.config);
     syncAxisVisibility();
@@ -2220,7 +3601,8 @@
     const [authRes] = await Promise.all([
       RYTM.api.authStatus().catch(() => null),
       loadHomeData(),
-      loadAndRenderLiked()
+      loadAndRenderLiked(),
+      refreshSleepTimer()
     ]);
     if (authRes) {
       handleAuthUpdate(authRes, { fromWs: false, silent: true });

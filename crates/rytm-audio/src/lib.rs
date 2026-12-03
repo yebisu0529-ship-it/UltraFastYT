@@ -1,26 +1,36 @@
-//! `rytm-audio` — the pure-Rust audiophile audio engine for RustYouTubeMusic.
+//! `rytm-audio` — the pure-Rust audiophile audio engine for UltraFastYT / RustYouTubeMusic.
 //!
 //! Components:
 //! * [`dsp`] — 10-band stereo peaking EQ (RBJ biquads), bass-boost shelf,
-//!   −14 LUFS loudness approximation and a `tanh` soft-clipping limiter.
+//!   Auto-Headroom, BS2B crossfeed, −14 LUFS loudness normalization, and
+//!   4x oversampled True-Peak limiter.
+//! * [`meter`] — real-time post-DSP / pre-volume ITU-R BS.1770-4 Momentary &
+//!   Short-Term LUFS + 4x Catmull-Rom True-Peak dBTP metering.
+//! * [`gapless`] — standby `SourceTap` (~613 KiB ring), 0-ms bit-exact seam
+//!   splicing, and equal-power crossfading.
 //! * [`fft`] — 2048-point Hann-windowed spectrum analyzer with 64 log-spaced
 //!   bands for the visualizer.
-//! * [`decoder`] — Symphonia-based decoding of files/bytes to interleaved
-//!   stereo `f32` PCM with resampling, plus an `ffmpeg` child-process fallback
-//!   for WebM/Opus and streaming URLs.
-//! * [`engine`] — thread-safe `cpal` output engine with a bounded ring buffer,
-//!   seeking, volume/mute/EQ/playback-rate control, metrics snapshots and a
-//!   headless clock fallback.
+//! * [`decoder`] — Symphonia + `rusty-opus` SIMD + Rubato FFT64 decoding with
+//!   2 MiB HTTP Range lookahead prefetch and seamless 403/410 URL refresh.
+//! * [`wasapi_excl`] — opt-in Windows WASAPI Exclusive Mode output driver with
+//!   automatic Shared Mode fallback.
+//! * [`engine`] — thread-safe output engine with live device switching,
+//!   seeking, volume/mute/EQ/playback-rate control, SignalPath & sync clock.
 
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
 pub mod fft;
+pub mod gapless;
+pub mod meter;
+pub mod wasapi_excl;
 
-pub use decoder::DecodedSource;
+pub use decoder::{DecodedSource, DecoderDescription, ResamplerKind, UrlRefreshFn};
 pub use dsp::{BiquadFilter, EqProcessor};
-pub use engine::{AudioEngine, AudioInput, AudioMetrics};
+pub use engine::{volume_to_linear_gain, AudioEngine, AudioInput, AudioMetrics};
 pub use fft::SpectrumAnalyzer;
+pub use gapless::{GaplessPromotion, SourceTap};
+pub use meter::{LoudnessMeter, METER_TAP_LABEL};
 
 /// Errors surfaced by the audio engine and decoders.
 #[derive(Debug, thiserror::Error)]

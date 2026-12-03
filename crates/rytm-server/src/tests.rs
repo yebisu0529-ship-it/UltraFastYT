@@ -328,7 +328,9 @@ async fn settings_roundtrip_and_youtube_axis_gate() {
     // Defaults visible through GET.
     let (status, bytes) = call(&app, get_auth("/api/settings")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_body(&bytes)["theme"], "obsidian-vinyl");
+    let defaults = json_body(&bytes);
+    assert_eq!(defaults["theme"], "studio-noir");
+    assert_eq!(defaults["hide_shorts"], true);
 
     // Disable the YouTube axis through PUT.
     let mut config = rytm_core::AppConfig::default();
@@ -352,6 +354,13 @@ async fn settings_roundtrip_and_youtube_axis_gate() {
     let (status, bytes) = call(&app, get_auth("/api/youtube/search?q=lofi&hide_shorts=true")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&bytes)["items"].as_array().unwrap().len() > 0);
+
+    // Legacy theme IDs normalize cleanly on PUT.
+    let mut legacy = rytm_core::AppConfig::default();
+    legacy.theme = "obsidian-vinyl".to_string();
+    let (status, bytes) = call(&app, put_json("/api/settings", &serde_json::to_value(legacy).unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["theme"], "studio-noir");
 }
 
 #[tokio::test]
@@ -369,17 +378,22 @@ async fn youtube_compiled_out_returns_403() {
 async fn youtube_search_hides_shorts() {
     let app = app();
 
+    // Default config has hide_shorts = true, so Shorts are hidden by default.
     let (status, bytes) = call(&app, get_auth("/api/youtube/search?q=ambient")).await;
     assert_eq!(status, StatusCode::OK);
     let body = json_body(&bytes);
     assert_eq!(body["query"], "ambient");
-    let all = body["items"].as_array().unwrap().len();
+    let default_items = body["items"].as_array().unwrap();
+    assert!(!default_items.is_empty());
+    assert!(default_items.iter().all(|item| item["is_short"] == false));
 
-    let (_, bytes) = call(&app, get_auth("/api/youtube/search?q=ambient&hide_shorts=true")).await;
-    let filtered = json_body(&bytes);
-    let items = filtered["items"].as_array().unwrap();
-    assert!(items.len() < all);
-    assert!(items.iter().all(|item| item["is_short"] == false));
+    // Explicit ?hide_shorts=false shows all items including Shorts.
+    let (status, bytes) = call(&app, get_auth("/api/youtube/search?q=ambient&hide_shorts=false")).await;
+    assert_eq!(status, StatusCode::OK);
+    let all_body = json_body(&bytes);
+    let all_items = all_body["items"].as_array().unwrap();
+    assert!(all_items.len() > default_items.len());
+    assert!(all_items.iter().any(|item| item["is_short"] == true));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -867,7 +881,11 @@ async fn stream_audio_caches_then_serves_local_ranges() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),
-        "audio/mp4"
+        "audio/mp4; codecs=\"aac\""
+    );
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
     );
     assert_eq!(
         response.headers().get(header::ACCEPT_RANGES).unwrap(),
@@ -893,6 +911,10 @@ async fn stream_audio_caches_then_serves_local_ranges() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=3600"
+    );
     assert_eq!(
         response.headers().get(header::CONTENT_RANGE).unwrap(),
         "bytes 0-9/32"
@@ -950,7 +972,11 @@ async fn stream_video_passthrough_never_caches() {
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE).unwrap(),
-        "video/mp4"
+        "video/mp4; codecs=\"h264\""
+    );
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
     );
     assert_eq!(
         response.headers().get(header::CONTENT_RANGE).unwrap(),
@@ -996,5 +1022,717 @@ async fn start_server_binds_and_serves() {
     assert_eq!(response.status(), 401);
 
     handle.abort();
+    cleanup_dir(&cache_dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// Trace token scrubbing, new endpoints, Shorts default-off & proxy healing
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn scrub_token_from_uri_redacts_bearer_token() {
+    let uri: axum::http::Uri = "/api/health?token=super-secret-123&foo=bar".parse().unwrap();
+    assert_eq!(
+        crate::scrub_token_from_uri(&uri),
+        "/api/health?token=[redacted]&foo=bar"
+    );
+
+    let ws_uri: axum::http::Uri = "/ws?token=tok".parse().unwrap();
+    assert_eq!(crate::scrub_token_from_uri(&ws_uri), "/ws?token=[redacted]");
+
+    let plain: axum::http::Uri = "/api/music/home".parse().unwrap();
+    assert_eq!(crate::scrub_token_from_uri(&plain), "/api/music/home");
+}
+
+#[tokio::test]
+async fn youtube_home_streams_captions_and_shorts_filtering() {
+    let cache_dir = test_cache_dir("yt-new-endpoints");
+    let app = app_with(Arc::new(MockBackend::new(&cache_dir)));
+
+    // Home hides Shorts by default; ?hide_shorts=false includes them.
+    let (status, bytes) = call(&app, get_auth("/api/youtube/home")).await;
+    assert_eq!(status, StatusCode::OK);
+    let home = json_body(&bytes);
+    let sections = home["sections"].as_array().unwrap();
+    assert!(!sections.is_empty());
+    assert!(sections.iter().all(|s| {
+        s["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["is_short"] == false)
+    }));
+
+    let (status, bytes) = call(&app, get_auth("/api/youtube/home?hide_shorts=false")).await;
+    assert_eq!(status, StatusCode::OK);
+    let home_all = json_body(&bytes);
+    let has_short = home_all["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| {
+            s["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["is_short"] == true)
+        });
+    assert!(has_short);
+
+    // Video details filters Shorts out of `related` when config.hide_shorts == true.
+    let (status, bytes) = call(&app, get_auth("/api/youtube/video/demo1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let details = json_body(&bytes);
+    assert!(details["related"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["is_short"] == false));
+
+    // Subscription feed filters Shorts out when config.hide_shorts == true.
+    let short_item = json!({
+        "id": "short-wl-1",
+        "title": "Short in Watch Later",
+        "channel": "Chan",
+        "channel_id": null,
+        "channel_avatar": null,
+        "duration_ms": 15000,
+        "view_count_text": null,
+        "published_text": null,
+        "thumbnail_url": "",
+        "description": null,
+        "is_short": true,
+        "chapters": []
+    });
+    let (status, _) = call(&app, post_json("/api/youtube/watch-later", &short_item)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, bytes) = call(&app, get_auth("/api/youtube/subscriptions/feed")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_body(&bytes)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["is_short"] == false));
+
+    // Streams catalog.
+    let (status, bytes) = call(&app, get_auth("/api/youtube/streams/demo1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let streams = json_body(&bytes);
+    assert_eq!(streams["video_id"], "demo1");
+    assert!(streams["formats"].as_array().unwrap().len() >= 3);
+    assert_eq!(streams["best_audio_itag"], 251);
+
+    // Captions WebVTT.
+    let resp = call_full(&app, get_auth("/api/youtube/captions/demo1?lang=ja")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/vtt; charset=utf-8"
+    );
+    let vtt_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let vtt = String::from_utf8(vtt_bytes.to_vec()).unwrap();
+    assert!(vtt.starts_with("WEBVTT"));
+    assert!(vtt.contains("キャプション"));
+
+    cleanup_dir(&cache_dir);
+}
+
+#[tokio::test]
+async fn audio_devices_and_output_switching() {
+    let cache_dir = test_cache_dir("audio-devices");
+    let app = app_with(Arc::new(MockBackend::new(&cache_dir)));
+
+    let (status, bytes) = call(&app, get_auth("/api/audio/devices")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["active_device"], "default");
+    assert_eq!(body["exclusive_active"], false);
+    assert!(body["devices"].as_array().unwrap().len() >= 2);
+
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/audio/output",
+            &json!({ "device_id": "wasapi-dac", "exclusive": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = json_body(&bytes);
+    assert_eq!(updated["active_device"], "wasapi-dac");
+    assert_eq!(updated["exclusive_active"], true);
+
+    let (status, _) = call(
+        &app,
+        post_json(
+            "/api/audio/output",
+            &json!({ "device_id": "nonexistent-device", "exclusive": false }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    cleanup_dir(&cache_dir);
+}
+
+#[tokio::test]
+async fn player_prefetch_and_video_ended() {
+    let cache_dir = test_cache_dir("prefetch-ended");
+    let app = app_with(Arc::new(MockBackend::new(&cache_dir)));
+
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/player/prefetch",
+            &json!({ "id": "vid-1", "is_video": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let pf = json_body(&bytes);
+    assert_eq!(pf["ok"], true);
+    assert_eq!(pf["id"], "vid-1");
+    assert_eq!(pf["is_video"], true);
+
+    // Start video playback on YouTube axis -> sync_epoch becomes 1.
+    let (status, bytes) = call(
+        &app,
+        post_json("/api/player/play", &json!({ "video_id": "vid-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = json_body(&bytes);
+    assert_eq!(snap["axis"], "youtube");
+    assert_eq!(snap["status"]["state"], "playing");
+    let epoch = snap["sync_epoch"].as_u64().unwrap();
+    assert!(epoch >= 1);
+
+    // Stale sync_epoch is ignored.
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/player/video-ended",
+            &json!({ "media_id": "vid-1", "sync_epoch": epoch + 99 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["status"]["state"], "playing");
+
+    // Matching sync_epoch transitions video playback to paused.
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/player/video-ended",
+            &json!({ "media_id": "vid-1", "sync_epoch": epoch }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["status"]["state"], "paused");
+
+    cleanup_dir(&cache_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct HealingBackend {
+        inner: MockBackend,
+        base_url: String,
+        fail_first_403: AtomicBool,
+        omit_upstream_206_cl: AtomicBool,
+        is_hls: AtomicBool,
+        resolved_calls: parking_lot::Mutex<Vec<(Option<u32>, Option<u32>)>>,
+        invalidations: AtomicUsize,
+    }
+
+    impl RytmBackend for HealingBackend {
+        fn ram_mb(&self) -> crate::BoxedFut<'_, crate::BackendResult<f32>> {
+            self.inner.ram_mb()
+        }
+        fn rustyoutube_compiled(&self) -> crate::BoxedFut<'_, crate::BackendResult<bool>> {
+            self.inner.rustyoutube_compiled()
+        }
+        fn get_config(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::AppConfig>> {
+            self.inner.get_config()
+        }
+        fn update_config(&self, c: rytm_core::AppConfig) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::AppConfig>> {
+            self.inner.update_config(c)
+        }
+        fn auth_status(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::AccountStatus>> {
+            self.inner.auth_status()
+        }
+        fn auth_sign_in(&self) -> crate::BoxedFut<'_, crate::BackendResult<crate::SignInResponse>> {
+            self.inner.auth_sign_in()
+        }
+        fn auth_sign_out(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::AccountStatus>> {
+            self.inner.auth_sign_out()
+        }
+        fn music_cloud_liked(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<Track>>> {
+            self.inner.music_cloud_liked()
+        }
+        fn music_cloud_playlists(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::MusicShelfPlaylist>>> {
+            self.inner.music_cloud_playlists()
+        }
+        fn music_cloud_history(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<Track>>> {
+            self.inner.music_cloud_history()
+        }
+        fn music_home(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::MusicHomeData>> {
+            self.inner.music_home()
+        }
+        fn music_charts(&self, c: String) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::MusicChartsData>> {
+            self.inner.music_charts(c)
+        }
+        fn music_search(&self, q: String, f: String) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::MusicSearchResults>> {
+            self.inner.music_search(q, f)
+        }
+        fn music_radio(&self, id: String) -> crate::BoxedFut<'_, crate::BackendResult<Vec<Track>>> {
+            self.inner.music_radio(id)
+        }
+        fn music_playlist(&self, id: String) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::Playlist>> {
+            self.inner.music_playlist(id)
+        }
+        fn palette_for_url(&self, id: String, u: Option<String>) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::AdaptivePalette>> {
+            self.inner.palette_for_url(id, u)
+        }
+        fn youtube_search(&self, q: String, hs: bool) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::VideoItem>>> {
+            self.inner.youtube_search(q, hs)
+        }
+        fn youtube_video(&self, id: String) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::VideoDetails>> {
+            self.inner.youtube_video(id)
+        }
+        fn youtube_subscriptions(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::ChannelSubscription>>> {
+            self.inner.youtube_subscriptions()
+        }
+        fn youtube_subscribe(&self, c: String, n: String, a: Option<String>) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::ChannelSubscription>> {
+            self.inner.youtube_subscribe(c, n, a)
+        }
+        fn youtube_unsubscribe(&self, c: String) -> crate::BoxedFut<'_, crate::BackendResult<()>> {
+            self.inner.youtube_unsubscribe(c)
+        }
+        fn youtube_feed(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::VideoItem>>> {
+            self.inner.youtube_feed()
+        }
+        fn youtube_watch_later(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::VideoItem>>> {
+            self.inner.youtube_watch_later()
+        }
+        fn youtube_add_watch_later(&self, i: rytm_core::VideoItem) -> crate::BoxedFut<'_, crate::BackendResult<()>> {
+            self.inner.youtube_add_watch_later(i)
+        }
+        fn youtube_remove_watch_later(&self, id: String) -> crate::BoxedFut<'_, crate::BackendResult<()>> {
+            self.inner.youtube_remove_watch_later(id)
+        }
+        fn snapshot(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.snapshot()
+        }
+        fn play(&self, r: crate::PlayRequest) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.play(r)
+        }
+        fn pause(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.pause()
+        }
+        fn resume(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.resume()
+        }
+        fn next(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.next()
+        }
+        fn prev(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.prev()
+        }
+        fn seek(&self, p: u64) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.seek(p)
+        }
+        fn set_volume(&self, v: Option<f32>, m: Option<bool>, r: Option<f32>) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.set_volume(v, m, r)
+        }
+        fn set_eq(&self, eq: rytm_core::EqSettings) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.set_eq(eq)
+        }
+        fn set_ab_loop(&self, a: Option<u64>, b: Option<u64>, c: bool) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.set_ab_loop(a, b, c)
+        }
+        fn get_queue(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::QueueState>> {
+            self.inner.get_queue()
+        }
+        fn enqueue(&self, r: crate::EnqueueRequest) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::QueueState>> {
+            self.inner.enqueue(r)
+        }
+        fn reorder_queue(&self, f: usize, t: usize) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::QueueState>> {
+            self.inner.reorder_queue(f, t)
+        }
+        fn remove_queue_item(&self, i: usize) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::QueueState>> {
+            self.inner.remove_queue_item(i)
+        }
+        fn handoff(&self, a: rytm_core::AppAxis, m: Option<String>, p: Option<u64>) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::PlaybackSnapshot>> {
+            self.inner.handoff(a, m, p)
+        }
+        fn spectrum(&self) -> crate::BoxedFut<'_, crate::BackendResult<crate::SpectrumFrame>> {
+            self.inner.spectrum()
+        }
+        fn list_liked(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<Track>>> {
+            self.inner.list_liked()
+        }
+        fn toggle_like(&self, t: Track) -> crate::BoxedFut<'_, crate::BackendResult<bool>> {
+            self.inner.toggle_like(t)
+        }
+        fn list_playlists(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::Playlist>>> {
+            self.inner.list_playlists()
+        }
+        fn create_playlist(&self, n: String, d: Option<String>, t: Vec<Track>) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::Playlist>> {
+            self.inner.create_playlist(n, d, t)
+        }
+        fn add_playlist_track(&self, p: String, t: Track) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::Playlist>> {
+            self.inner.add_playlist_track(p, t)
+        }
+        fn delete_playlist(&self, p: String) -> crate::BoxedFut<'_, crate::BackendResult<()>> {
+            self.inner.delete_playlist(p)
+        }
+        fn export_playlist(&self, p: String, f: crate::ExportFormat) -> crate::BoxedFut<'_, crate::BackendResult<String>> {
+            self.inner.export_playlist(p, f)
+        }
+        fn history(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<Track>>> {
+            self.inner.history()
+        }
+        fn stats(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::ListeningStats>> {
+            self.inner.stats()
+        }
+        fn cache_summary(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::CacheSummary>> {
+            self.inner.cache_summary()
+        }
+        fn clear_cache(&self) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::CacheSummary>> {
+            self.inner.clear_cache()
+        }
+        fn lyrics(&self, id: String, t: Option<String>, a: Option<String>, d: Option<u64>) -> crate::BoxedFut<'_, crate::BackendResult<rytm_core::LyricsBundle>> {
+            self.inner.lyrics(id, t, a, d)
+        }
+        fn sponsorblock(&self, id: String, a: Option<rytm_core::AppAxis>) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::SponsorSegment>>> {
+            self.inner.sponsorblock(id, a)
+        }
+        fn resolve_stream(&self, id: String, is_video: bool) -> crate::BoxedFut<'_, crate::BackendResult<crate::StreamResolution>> {
+            self.resolve_stream_ex(id, is_video, None, None)
+        }
+        fn resolve_stream_ex(
+            &self,
+            id: String,
+            is_video: bool,
+            itag: Option<u32>,
+            max_height: Option<u32>,
+        ) -> crate::BoxedFut<'_, crate::BackendResult<crate::StreamResolution>> {
+            self.resolved_calls.lock().push((itag, max_height));
+            let stale = self.fail_first_403.swap(false, Ordering::SeqCst);
+            let omit_cl = self.omit_upstream_206_cl.load(Ordering::SeqCst);
+            let is_hls = self.is_hls.load(Ordering::SeqCst);
+            let url = format!("{}/media/{id}?stale={}&omit_cl={}", self.base_url, stale as u8, omit_cl as u8);
+            Box::pin(async move {
+                Ok(crate::StreamResolution {
+                    url,
+                    mime_type: "video/mp4".to_string(),
+                    content_length: Some(32),
+                    bitrate: 3_400_000,
+                    codec: "avc1.640028".to_string(),
+                    is_video,
+                    itag,
+                    is_hls,
+                })
+            })
+        }
+        fn invalidate_stream(&self, _id: String, _is_video: bool) -> crate::BoxedFut<'_, crate::BackendResult<()>> {
+            self.invalidations.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn get_cached_audio_path(&self, id: String) -> crate::BoxedFut<'_, Option<std::path::PathBuf>> {
+            self.inner.get_cached_audio_path(id)
+        }
+        fn store_cached_audio(&self, id: String, m: String, b: Vec<u8>) -> crate::BoxedFut<'_, crate::BackendResult<std::path::PathBuf>> {
+            self.inner.store_cached_audio(id, m, b)
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UpstreamQuery {
+        stale: u8,
+        omit_cl: u8,
+    }
+
+    async fn stub_upstream(
+        axum::extract::Query(q): axum::extract::Query<UpstreamQuery>,
+        headers: HeaderMap,
+    ) -> Response {
+        // Proxy must always forward Accept-Encoding: identity.
+        assert_eq!(
+            headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("identity")
+        );
+        if q.stale == 1 {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let data = payload();
+        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        match parse_range(range, data.len() as u64) {
+            RangeParse::Partial(start, end) => {
+                let take = (end - start + 1) as usize;
+                let slice = data[start as usize..start as usize + take].to_vec();
+                let mut resp = if q.omit_cl == 1 {
+                    let stream = futures_util::stream::once(async move {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from(slice))
+                    });
+                    (StatusCode::PARTIAL_CONTENT, Body::from_stream(stream)).into_response()
+                } else {
+                    let mut resp = (StatusCode::PARTIAL_CONTENT, Body::from(slice)).into_response();
+                    resp.headers_mut()
+                        .insert(header::CONTENT_LENGTH, header::HeaderValue::from(take as u64));
+                    resp
+                };
+                resp.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    header::HeaderValue::from_str(&format!("bytes {start}-{end}/{}", data.len())).unwrap(),
+                );
+                resp
+            }
+            RangeParse::Full => (StatusCode::OK, Body::from(data)).into_response(),
+            RangeParse::Unsatisfiable => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_app = axum::Router::new().route("/media/{id}", axum::routing::get(stub_upstream));
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let cache_dir = test_cache_dir("proxy-healing");
+    let backend = Arc::new(HealingBackend {
+        inner: MockBackend::new(&cache_dir),
+        base_url: format!("http://127.0.0.1:{port}"),
+        fail_first_403: AtomicBool::new(true),
+        omit_upstream_206_cl: AtomicBool::new(false),
+        is_hls: AtomicBool::new(false),
+        resolved_calls: parking_lot::Mutex::new(Vec::new()),
+        invalidations: AtomicUsize::new(0),
+    });
+    let app = build_router(Arc::new(ServerState::new(backend.clone(), TOKEN)));
+
+    // 1. ?itag=137&quality=1080p + 403 self-healing preserving Range header.
+    let resp = call_full(
+        &app,
+        get_auth_range("/api/stream/video/v1?itag=137&quality=1080p", Some("bytes=2-11")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "video/mp4; codecs=\"avc1.640028\""
+    );
+    assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(resp.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 2-11/32");
+    assert_eq!(backend.invalidations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *backend.resolved_calls.lock(),
+        vec![(Some(137), Some(1080)), (Some(137), Some(1080))]
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(body.as_ref(), &payload()[2..12]);
+
+    // 2. 206 Partial Content without upstream Content-Length must NOT fall back to resolution.content_length (32).
+    backend.omit_upstream_206_cl.store(true, Ordering::SeqCst);
+    let resp = call_full(
+        &app,
+        get_auth_range("/api/stream/video/v1?itag=137", Some("bytes=0-4")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+
+    // 3. HLS manifest returns 501 JSON {"error": "hls_manifest_not_direct"}.
+    backend.is_hls.store(true, Ordering::SeqCst);
+    let resp = call_full(&app, get_auth("/api/stream/video/v1")).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(json_body(&bytes), json!({ "error": "hls_manifest_not_direct" }));
+
+    cleanup_dir(&cache_dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// Wave B contracts: discovery, mixes, comments, channel videos, progress, sleep timer, local file
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn music_discover_and_mixes_contract() {
+    let cache_dir = test_cache_dir("discover-mixes");
+    let app = app_with(Arc::new(MockBackend::new(&cache_dir)));
+
+    // Play a track so excluded_known_count > 0.
+    let (status, _) = call(
+        &app,
+        post_json("/api/player/play", &json!({ "track": mk_track("t1", 180_000) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, bytes) = call(
+        &app,
+        get_auth("/api/music/discover?mode=radar&new_artists_only=true&reroll=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let feed = json_body(&bytes);
+    assert_eq!(feed["mode"], "radar");
+    assert_eq!(feed["excluded_known_count"], 1);
+    let tracks = feed["tracks"].as_array().unwrap();
+    assert!(!tracks.is_empty());
+    assert!(tracks.iter().all(|entry| entry["is_new_artist"] == true));
+    assert!(!feed["mixes"].as_array().unwrap().is_empty());
+
+    let (status, bytes) = call(&app, get_auth("/api/music/mixes?mood=city-pop&country=JP")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mixes_body = json_body(&bytes);
+    let mixes = mixes_body["mixes"].as_array().unwrap();
+    assert_eq!(mixes.len(), 1);
+    assert_eq!(mixes[0]["mood"], "city-pop");
+    assert!(mixes[0]["subtitle"].as_str().unwrap().contains("JP"));
+
+    cleanup_dir(&cache_dir);
+}
+
+#[tokio::test]
+async fn youtube_comments_channel_and_progress_contract() {
+    let cache_dir = test_cache_dir("yt-wave-b");
+    let app = app_with(Arc::new(MockBackend::new(&cache_dir)));
+
+    // Comments endpoint respects ?limit=.
+    let (status, bytes) = call(&app, get_auth("/api/youtube/comments/demo1?limit=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let comments_body = json_body(&bytes);
+    let comments = comments_body["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0]["is_creator"], true);
+    assert_eq!(comments[0]["is_verified"], true);
+
+    // Channel videos honor config.hide_shorts by default and allow ?hide_shorts=false.
+    let (status, bytes) = call(&app, get_auth("/api/youtube/channel/ch-vaundy/videos")).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = json_body(&bytes);
+    assert_eq!(page["channel_id"], "ch-vaundy");
+    let default_items = page["items"].as_array().unwrap();
+    assert_eq!(default_items.len(), 2);
+    assert!(default_items.iter().all(|v| v["is_short"] == false));
+
+    let (status, bytes) = call(
+        &app,
+        get_auth("/api/youtube/channel/ch-vaundy/videos?hide_shorts=false"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let all_items = json_body(&bytes)["items"].as_array().unwrap().clone();
+    assert_eq!(all_items.len(), 3);
+    assert!(all_items.iter().any(|v| v["is_short"] == true));
+
+    // Progress save -> list -> clear.
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/youtube/progress",
+            &json!({ "video_id": "v-prog-1", "position_ms": 45_000, "duration_ms": 300_000 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let saved = json_body(&bytes);
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["item"]["video_id"], "v-prog-1");
+    assert_eq!(saved["item"]["position_ms"], 45_000);
+
+    let (status, bytes) = call(&app, get_auth("/api/youtube/progress")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["items"].as_array().unwrap().len(), 1);
+
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/youtube/progress",
+            &json!({ "video_id": "v-prog-1", "position_ms": 0, "duration_ms": 300_000 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_body(&bytes)["item"].is_null());
+
+    let (status, bytes) = call(&app, get_auth("/api/youtube/progress")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_body(&bytes)["items"].as_array().unwrap().is_empty());
+
+    cleanup_dir(&cache_dir);
+}
+
+#[tokio::test]
+async fn sleep_timer_and_play_local_file_contract() {
+    let cache_dir = test_cache_dir("sleep-local");
+    let app = app_with(Arc::new(MockBackend::new(&cache_dir)));
+
+    let (status, bytes) = call(&app, get_auth("/api/player/sleep-timer")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["active"], false);
+    assert_eq!(json_body(&bytes)["mode"], "off");
+
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/player/sleep-timer",
+            &json!({ "mode": "minutes", "minutes": 15 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let st = json_body(&bytes);
+    assert_eq!(st["active"], true);
+    assert_eq!(st["mode"], "minutes");
+    assert_eq!(st["remaining_ms"], 900_000);
+
+    let (status, bytes) = call(
+        &app,
+        post_json("/api/player/sleep-timer", &json!({ "mode": "off" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["active"], false);
+
+    let (status, _) = call(
+        &app,
+        post_json("/api/player/sleep-timer", &json!({ "mode": "bogus" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Local file play.
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/player/play-file",
+            &json!({ "path": "C:/Music/test_song.flac" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = json_body(&bytes);
+    assert_eq!(snap["status"]["state"], "playing");
+    assert_eq!(snap["current_track"]["title"], "test_song");
+    assert_eq!(snap["current_track"]["source"], "local");
+
+    let (status, _) = call(
+        &app,
+        post_json("/api/player/play-file", &json!({ "path": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     cleanup_dir(&cache_dir);
 }

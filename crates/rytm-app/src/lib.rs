@@ -1,6 +1,6 @@
 //! `rytm-app` — application shell wiring `rytm-core`, `rytm-innertube`, `rytm-audio`,
-//! `rytm-db`, `rytm-services`, `rytm-win`, and `rytm-server` into both the `rytm`
-//! (RustYouTubeMusic) and `ryt` (RustYoutube) executables.
+//! `rytm-db`, `rytm-services`, `rytm-win`, and `rytm-server` into the `rytm`,
+//! `UltraFastYT`, and `ryt` executables.
 
 pub mod assets;
 pub mod backend;

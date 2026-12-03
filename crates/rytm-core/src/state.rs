@@ -90,6 +90,36 @@ impl PlayerEngineState {
         }
     }
 
+    /// Switch axes while preserving session state (`current_track`, `ab_loop`,
+    /// `position_ms`, and `queue`) and optionally attaching the opposite media
+    /// metadata for same-ID Music <-> YouTube handoffs.
+    pub fn switch_axis_preserve_session(
+        &mut self,
+        to_axis: AppAxis,
+        video: Option<VideoItem>,
+        track: Option<Track>,
+        preserve_media: bool,
+    ) {
+        self.snapshot.axis = to_axis;
+        if let Some(track) = track {
+            if self.snapshot.duration_ms == 0 {
+                self.snapshot.duration_ms = track.duration_ms;
+            }
+            self.snapshot.current_track = Some(track);
+        } else if !preserve_media && to_axis == AppAxis::YouTube {
+            self.snapshot.current_track = None;
+        }
+
+        if let Some(video) = video {
+            if self.snapshot.duration_ms == 0 {
+                self.snapshot.duration_ms = video.duration_ms;
+            }
+            self.snapshot.current_video = Some(video);
+        } else if !preserve_media && to_axis == AppAxis::Music {
+            self.snapshot.current_video = None;
+        }
+    }
+
     // --------------------------------------------------------------- media
 
     /// Start playing a track.
@@ -155,6 +185,54 @@ impl PlayerEngineState {
     }
 
     // ----------------------------------------------------------- transport
+
+    /// Non-mutating lookahead returning the next track that [`Self::next`]
+    /// would select, honouring `repeat`, `shuffle`, and the queue cursor.
+    pub fn peek_next(&self) -> Option<Track> {
+        let queue_len = self.snapshot.queue.items.len();
+        if queue_len == 0 {
+            return None;
+        }
+        let focused = self.snapshot.queue.current_index;
+        if self.snapshot.current_track.is_none() {
+            if focused.is_none() && self.snapshot.current_video.is_none() {
+                return self.snapshot.queue.items.first().cloned();
+            }
+            return None;
+        }
+        let current = focused?;
+        if self.snapshot.queue.repeat == RepeatMode::One {
+            return self.snapshot.queue.items.get(current).cloned();
+        }
+        let target = if self.snapshot.queue.shuffle {
+            let position = self
+                .shuffle_order
+                .iter()
+                .position(|&index| index == current)
+                .unwrap_or(0);
+            self.shuffle_order.get(position + 1).copied()
+        } else {
+            current.checked_add(1).filter(|&index| index < queue_len)
+        };
+        let next_index = match target {
+            Some(index) => Some(index),
+            None => match self.snapshot.queue.repeat {
+                RepeatMode::All => {
+                    if self.snapshot.queue.shuffle && queue_len > 1 {
+                        let mut rest: Vec<usize> =
+                            (0..queue_len).filter(|&index| index != current).collect();
+                        let mut rng = self.rng;
+                        Self::shuffle_slice_with_rng(&mut rng, &mut rest);
+                        rest.first().copied()
+                    } else {
+                        Some(0)
+                    }
+                }
+                _ => None,
+            },
+        }?;
+        self.snapshot.queue.items.get(next_index).cloned()
+    }
 
     /// Advance to the next queue item.
     ///
@@ -528,21 +606,26 @@ impl PlayerEngineState {
     }
 
     /// Next xorshift64* value; never zero for a non-zero state.
-    fn next_rand(&mut self) -> u64 {
-        let mut x = self.rng;
+    fn next_rand_from(rng: &mut u64) -> u64 {
+        let mut x = *rng;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        self.rng = x;
+        *rng = x;
         x
+    }
+
+    /// In-place Fisher-Yates shuffle driven by a PRNG state.
+    fn shuffle_slice_with_rng(rng: &mut u64, slice: &mut [usize]) {
+        for i in (1..slice.len()).rev() {
+            let j = (Self::next_rand_from(rng) % (i as u64 + 1)) as usize;
+            slice.swap(i, j);
+        }
     }
 
     /// In-place Fisher-Yates shuffle driven by [`Self::next_rand`].
     fn shuffle_slice(&mut self, slice: &mut [usize]) {
-        for i in (1..slice.len()).rev() {
-            let j = (self.next_rand() % (i as u64 + 1)) as usize;
-            slice.swap(i, j);
-        }
+        Self::shuffle_slice_with_rng(&mut self.rng, slice);
     }
 }
 
@@ -984,5 +1067,81 @@ mod tests {
         assert_eq!(state.next(), Advance::Advanced);
         assert_eq!(state.current_index(), Some(0));
         assert_eq!(state.snapshot.status, PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn peek_next_honors_repeat_and_shuffle_without_mutating() {
+        let empty = PlayerEngineState::new(35);
+        assert_eq!(empty.peek_next(), None);
+
+        let mut unstarted = PlayerEngineState::new(36);
+        unstarted.enqueue(track("a", 10_000));
+        unstarted.enqueue(track("b", 20_000));
+        assert_eq!(unstarted.peek_next().as_ref().map(|t| t.id.as_str()), Some("a"));
+        assert_eq!(unstarted.current_index(), None);
+
+        let mut seq = playing_queue(37);
+        assert_eq!(seq.peek_next().as_ref().map(|t| t.id.as_str()), Some("b"));
+        assert_eq!(seq.current_index(), Some(0));
+        assert_eq!(seq.next(), Advance::Advanced);
+        assert_eq!(seq.peek_next().as_ref().map(|t| t.id.as_str()), Some("c"));
+        assert_eq!(seq.next(), Advance::Advanced);
+        assert_eq!(seq.peek_next(), None);
+
+        seq.set_repeat(RepeatMode::All);
+        assert_eq!(seq.peek_next().as_ref().map(|t| t.id.as_str()), Some("a"));
+
+        seq.set_repeat(RepeatMode::One);
+        assert_eq!(seq.peek_next().as_ref().map(|t| t.id.as_str()), Some("c"));
+
+        let mut shuffled = playing_queue(38);
+        shuffled.set_shuffle(true);
+        shuffled.set_repeat(RepeatMode::All);
+        for _ in 0..8 {
+            let peeked = shuffled.peek_next().expect("peeked track under repeat all");
+            assert_eq!(shuffled.next(), Advance::Advanced);
+            assert_eq!(
+                shuffled.snapshot.current_track.as_ref().map(|t| &t.id),
+                Some(&peeked.id)
+            );
+        }
+
+        let mut on_video = playing_queue(39);
+        on_video.play_video(video("v1", 30_000));
+        assert_eq!(on_video.peek_next(), None);
+    }
+
+    #[test]
+    fn switch_axis_preserve_session_keeps_media_queue_position_and_ab_loop() {
+        let mut state = playing_queue(40);
+        state.set_status(PlaybackStatus::Playing);
+        state.set_position(42_000);
+        state.set_ab_loop(Some((10_000, 60_000)));
+        let queue_before = state.snapshot.queue.clone();
+
+        state.switch_axis_preserve_session(AppAxis::YouTube, Some(video("a", 100_000)), None, true);
+        assert_eq!(state.snapshot.axis, AppAxis::YouTube);
+        assert_eq!(
+            state.snapshot.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            state.snapshot.current_video.as_ref().map(|v| v.id.as_str()),
+            Some("a")
+        );
+        assert_eq!(state.snapshot.position_ms, 42_000);
+        assert_eq!(state.snapshot.ab_loop, Some((10_000, 60_000)));
+        assert_eq!(state.snapshot.queue, queue_before);
+
+        state.switch_axis_preserve_session(AppAxis::Music, None, None, false);
+        assert_eq!(state.snapshot.axis, AppAxis::Music);
+        assert!(state.snapshot.current_video.is_none());
+        assert_eq!(
+            state.snapshot.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("a")
+        );
+        assert_eq!(state.snapshot.position_ms, 42_000);
+        assert_eq!(state.snapshot.ab_loop, Some((10_000, 60_000)));
+        assert_eq!(state.snapshot.queue, queue_before);
     }
 }

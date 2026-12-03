@@ -9,12 +9,15 @@ use crate::error::Result;
 use crate::music::{MusicClient, RemotePlaylist};
 use crate::resolver::{ResolvedStream, ResolverConfig, StreamResolver};
 use crate::url_parser::{parse_url, ParsedUrl};
-use rytm_core::{MusicChartsData, MusicHomeData, MusicSearchResults, Track};
+use rytm_core::{
+    MusicChartsData, MusicHomeData, MusicSearchResults, MusicShelfPlaylist, Track,
+    VideoStreamCatalog,
+};
 
 #[cfg(feature = "rustyoutube")]
 use crate::youtube::YouTubeClient;
 #[cfg(feature = "rustyoutube")]
-use rytm_core::{VideoDetails, VideoItem};
+use rytm_core::{ChannelVideosPage, VideoDetails, VideoItem, YouTubeComment, YouTubeHomeData};
 
 /// The single entry point other crates should depend on.
 pub struct InnerTubeClient {
@@ -110,7 +113,18 @@ impl InnerTubeClient {
         self.music.playlist(playlist_id).await
     }
 
+    /// Explore mixes & mood-based playlists (`FEmusic_explore` + mood categories + curated mixes).
+    pub async fn music_explore_mixes(&self, mood: Option<&str>) -> Result<Vec<MusicShelfPlaylist>> {
+        self.music.explore_mixes(mood).await
+    }
+
     // ----- youtube axis (feature `rustyoutube`) ----------------------------
+
+    /// YouTube home feed (`FEwhat_to_watch` with trending/search fallbacks).
+    #[cfg(feature = "rustyoutube")]
+    pub async fn youtube_home(&self, hide_shorts: bool) -> Result<YouTubeHomeData> {
+        self.youtube.home_feed(hide_shorts).await
+    }
 
     /// YouTube search; `hide_shorts` filters shorts out of the results.
     #[cfg(feature = "rustyoutube")]
@@ -134,6 +148,26 @@ impl InnerTubeClient {
         self.youtube.channel_rss_feed(channel_id).await
     }
 
+    /// Channel Videos tab via InnerTube `browse` (RSS fallback), respecting `hide_shorts`.
+    #[cfg(feature = "rustyoutube")]
+    pub async fn youtube_channel_videos(
+        &self,
+        channel_id: &str,
+        hide_shorts: bool,
+    ) -> Result<ChannelVideosPage> {
+        self.youtube.channel_videos(channel_id, hide_shorts).await
+    }
+
+    /// Top-level comments for a YouTube video (`/next` comments continuation).
+    #[cfg(feature = "rustyoutube")]
+    pub async fn youtube_video_comments(
+        &self,
+        video_id: &str,
+        limit: usize,
+    ) -> Result<Vec<YouTubeComment>> {
+        self.youtube.video_comments(video_id, limit).await
+    }
+
     // ----- streams ----------------------------------------------------------
 
     /// Resolve the best audio stream (3-tier fallback, TTL-cached).
@@ -144,6 +178,37 @@ impl InnerTubeClient {
     /// Resolve the best video stream (3-tier fallback, TTL-cached).
     pub async fn resolve_video(&self, video_id: &str) -> Result<ResolvedStream> {
         self.resolver.resolve_video(video_id).await
+    }
+
+    /// Resolve the full video stream catalog (direct formats, best audio itag, captions).
+    pub async fn resolve_video_catalog(&self, video_id: &str) -> Result<VideoStreamCatalog> {
+        self.resolver.resolve_video_catalog(video_id).await
+    }
+
+    /// Resolve a video stream by explicit `itag` or `max_height` cap.
+    pub async fn resolve_video_by_itag(
+        &self,
+        video_id: &str,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+    ) -> Result<ResolvedStream> {
+        self.resolver
+            .resolve_video_by_itag(video_id, itag, max_height)
+            .await
+    }
+
+    /// Invalidate cached audio, video, and catalog entries for `video_id`.
+    pub fn invalidate_stream(&self, video_id: &str) {
+        self.resolver.invalidate(video_id);
+    }
+
+    /// Fetch closed-caption subtitles for `video_id` as `WEBVTT` text.
+    pub async fn fetch_captions_vtt(
+        &self,
+        video_id: &str,
+        lang: Option<&str>,
+    ) -> Result<String> {
+        self.resolver.fetch_captions_vtt(video_id, lang).await
     }
 }
 
