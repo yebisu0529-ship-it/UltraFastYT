@@ -4,11 +4,18 @@
   const FREQ_LABELS = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
   const PRESETS = {
     "Flat": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "Harman Target": [3.5, 2.5, 1.0, -0.5, -0.5, 0.0, 1.0, 2.2, 2.5, 1.0],
     "Audiophile Warm": [2.2, 2.8, 1.6, 0.4, -0.4, 0.2, 1.2, 1.8, 1.4, 0.8],
     "Vocal Presence": [-1.0, -0.5, 0.2, 1.4, 2.8, 3.4, 2.6, 1.2, 0.4, 0.0],
     "Club Sub": [5.8, 4.6, 2.4, 0.4, -1.2, -0.6, 0.8, 1.8, 2.6, 2.0],
     "Studio Monitor": [0.6, 0.4, 0.0, -0.2, 0.0, 0.2, 0.6, 0.8, 0.5, 0.3]
   };
+  const CROSSFEED_MODES = [
+    { id: "off", label: "Off" },
+    { id: "default", label: "BS2B Default" },
+    { id: "cmoy", label: "Chu Moy" },
+    { id: "jmeier", label: "Jan Meier" }
+  ];
 
   class EqStudio {
     constructor() {
@@ -21,7 +28,11 @@
         bands_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         loudness_norm: true,
         crossfade_secs: 0.0,
-        bass_boost: 0.0
+        bass_boost: 0.0,
+        pure_direct: false,
+        true_peak_limiter: true,
+        auto_headroom: true,
+        crossfeed: "off"
       };
     }
 
@@ -34,6 +45,7 @@
 
     setEq(eq, rerender = true) {
       if (!eq) return;
+      const cf = String(eq.crossfeed || "off").toLowerCase();
       this.eq = {
         enabled: Boolean(eq.enabled),
         preset: eq.preset || "Custom",
@@ -42,7 +54,11 @@
           : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         loudness_norm: Boolean(eq.loudness_norm),
         crossfade_secs: Math.max(0, Math.min(12, Number(eq.crossfade_secs) || 0)),
-        bass_boost: Math.max(0, Math.min(12, Number(eq.bass_boost) || 0))
+        bass_boost: Math.max(0, Math.min(12, Number(eq.bass_boost) || 0)),
+        pure_direct: Boolean(eq.pure_direct),
+        true_peak_limiter: eq.true_peak_limiter !== undefined ? Boolean(eq.true_peak_limiter) : true,
+        auto_headroom: eq.auto_headroom !== undefined ? Boolean(eq.auto_headroom) : true,
+        crossfeed: CROSSFEED_MODES.some((m) => m.id === cf) ? cf : "off"
       };
       if (rerender && this.container) this.render();
     }
@@ -68,10 +84,14 @@
           <div class="section-bar">
             <div>
               <h2 class="section-title">${t("eq_title")}</h2>
-              <div class="section-sub mono">32Hz — 16kHz · ±12 dB · Biquad Cascade DSP</div>
+              <div class="section-sub mono">${t("eq_subtitle")}</div>
             </div>
-            <div style="display:flex;align-items:center;gap:10px">
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
               <button class="btn btn-sm" id="eqResetBtn" type="button">${t("eq_reset")}</button>
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600" title="${t("eq_pure_direct_desc")}">
+                <span>${t("eq_pure_direct")}</span>
+                <button class="switch ${eq.pure_direct ? "on" : ""}" id="eqPureDirectSwitch" type="button" role="switch" aria-checked="${eq.pure_direct}"></button>
+              </label>
               <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600">
                 <span>${t("eq_enable")}</span>
                 <button class="switch ${eq.enabled ? "on" : ""}" id="eqEnableSwitch" type="button" role="switch" aria-checked="${eq.enabled}"></button>
@@ -85,7 +105,7 @@
             `).join("")}
           </div>
 
-          <div class="eq-canvas-card" style="opacity:${eq.enabled ? 1 : 0.45}">
+          <div class="eq-canvas-card" style="opacity:${eq.enabled && !eq.pure_direct ? 1 : 0.45}">
             <div class="eq-svg-wrap" id="eqSvgWrap">
               <svg id="eqSvg" viewBox="0 0 800 240" preserveAspectRatio="none"></svg>
             </div>
@@ -98,7 +118,36 @@
                 <span>${t("eq_loudness")}</span>
                 <button class="switch ${eq.loudness_norm ? "on" : ""}" id="eqLoudnessSwitch" type="button" role="switch" aria-checked="${eq.loudness_norm}"></button>
               </div>
-              <div class="section-sub">EBU R128 transparent loudness leveling across tracks.</div>
+              <div class="section-sub">${t("eq_loudness_desc")}</div>
+            </div>
+
+            <div class="control-card">
+              <div class="control-card-head">
+                <span>${t("eq_auto_headroom")}</span>
+                <button class="switch ${eq.auto_headroom ? "on" : ""}" id="eqHeadroomSwitch" type="button" role="switch" aria-checked="${eq.auto_headroom}"></button>
+              </div>
+              <div class="section-sub">${t("eq_auto_headroom_desc")}</div>
+            </div>
+
+            <div class="control-card">
+              <div class="control-card-head">
+                <span>${t("eq_true_peak")}</span>
+                <button class="switch ${eq.true_peak_limiter ? "on" : ""}" id="eqTruePeakSwitch" type="button" role="switch" aria-checked="${eq.true_peak_limiter}"></button>
+              </div>
+              <div class="section-sub">${t("eq_true_peak_desc")}</div>
+            </div>
+
+            <div class="control-card">
+              <div class="control-card-head">
+                <span>${t("eq_crossfeed")}</span>
+                <span class="mono">${eq.crossfeed}</span>
+              </div>
+              <div class="chip-row" style="margin:6px 0 4px">
+                ${CROSSFEED_MODES.map((m) => `
+                  <button class="chip ${eq.crossfeed === m.id ? "active" : ""}" data-crossfeed="${m.id}" type="button">${m.label}</button>
+                `).join("")}
+              </div>
+              <div class="section-sub">${t("eq_crossfeed_desc")}</div>
             </div>
 
             <div class="control-card">
@@ -132,10 +181,18 @@
         this.emitUpdate(true);
       });
 
+      root.querySelector("#eqPureDirectSwitch").addEventListener("click", () => {
+        this.eq.pure_direct = !this.eq.pure_direct;
+        this.render();
+        this.emitUpdate(true);
+      });
+
       root.querySelector("#eqResetBtn").addEventListener("click", () => {
         this.eq.preset = "Flat";
         this.eq.bands_db = PRESETS["Flat"].slice();
         this.eq.bass_boost = 0;
+        this.eq.pure_direct = false;
+        this.eq.crossfeed = "off";
         this.render();
         this.emitUpdate(true);
       });
@@ -146,6 +203,7 @@
           this.eq.preset = name;
           this.eq.bands_db = PRESETS[name].slice();
           this.eq.enabled = true;
+          this.eq.pure_direct = false;
           this.render();
           this.emitUpdate(true);
         });
@@ -155,6 +213,26 @@
         this.eq.loudness_norm = !this.eq.loudness_norm;
         this.render();
         this.emitUpdate(true);
+      });
+
+      root.querySelector("#eqHeadroomSwitch").addEventListener("click", () => {
+        this.eq.auto_headroom = !this.eq.auto_headroom;
+        this.render();
+        this.emitUpdate(true);
+      });
+
+      root.querySelector("#eqTruePeakSwitch").addEventListener("click", () => {
+        this.eq.true_peak_limiter = !this.eq.true_peak_limiter;
+        this.render();
+        this.emitUpdate(true);
+      });
+
+      root.querySelectorAll("[data-crossfeed]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.eq.crossfeed = btn.dataset.crossfeed;
+          this.render();
+          this.emitUpdate(true);
+        });
       });
 
       const cf = root.querySelector("#eqCrossfadeSlider");

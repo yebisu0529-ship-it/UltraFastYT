@@ -13,12 +13,19 @@
 //!   and for remote/streaming URLs.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{
+    Async, Fft, FixedAsync, FixedSync, Indexing, Resampler, SincInterpolationParameters,
+    SincInterpolationType, WindowFunction,
+};
+use rusty_opus::OpusDecoder as RustyOpusDecoder;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
     CodecType, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL,
@@ -452,136 +459,376 @@ fn ext_hint_from_url(url: &str) -> Option<&'static str> {
     None
 }
 
-/// Streaming stereo linear-interpolation resampler (`from` Hz -> `to` Hz).
+/// Streaming stereo audiophile resampler (`from` Hz -> `to` Hz) powered by
+/// `rubato` 64-bit FFT / Windowed-Sinc resampling.
 ///
-/// Consumes interleaved stereo frames via [`LinearResampler::push`] and emits
-/// resampled interleaved stereo via [`LinearResampler::pull`]. When both rates
-/// match it becomes a straight copy.
-#[derive(Debug)]
-pub(crate) struct LinearResampler {
-    step: f64,
-    frac: f64,
-    prev: [f32; 2],
-    cur: [f32; 2],
-    started: bool,
-    queue: Vec<f32>,
-    q_head: usize,
+/// When `from == to`, operates in bit-exact pass-through mode with zero
+/// latency and zero sample modification. When sample rates differ (e.g.
+/// `44.1 kHz` -> `48 kHz`), uses 64-bit `BlackmanHarris2` FFT resampling
+/// (`rubato::Fft<f64>`) with startup-delay trimming and proper EOF flushing.
+pub(crate) struct HiFiResampler {
+    mode: ResamplerMode,
+    in_queue: VecDeque<f32>,
+    out_queue: VecDeque<f32>,
 }
 
-impl LinearResampler {
+enum ResamplerMode {
+    PassThrough,
+    Rubato {
+        resampler: Box<dyn Resampler<f64>>,
+        chunk_in: usize,
+        in_f64: Vec<f64>,
+        out_f64: Vec<f64>,
+        delay_remaining: usize,
+        ratio: f64,
+        input_frames_total: u64,
+        emitted_frames_total: u64,
+        finished: bool,
+    },
+}
+
+impl fmt::Debug for HiFiResampler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HiFiResampler")
+            .field("passthrough", &self.is_passthrough())
+            .field("in_frames", &(self.in_queue.len() / 2))
+            .field("out_frames", &(self.out_queue.len() / 2))
+            .finish()
+    }
+}
+
+impl HiFiResampler {
     pub(crate) fn new(from: u32, to: u32) -> Self {
         let (from, to) = (from.max(1), to.max(1));
-        LinearResampler {
-            step: f64::from(from) / f64::from(to),
-            frac: 0.0,
-            prev: [0.0; 2],
-            cur: [0.0; 2],
-            started: false,
-            queue: Vec::with_capacity(4_096),
-            q_head: 0,
+        if from == to {
+            return Self {
+                mode: ResamplerMode::PassThrough,
+                in_queue: VecDeque::new(),
+                out_queue: VecDeque::with_capacity(8_192),
+            };
+        }
+
+        let ratio = f64::from(to) / f64::from(from);
+        let resampler: Box<dyn Resampler<f64>> =
+            match Fft::<f64>::new(from as usize, to as usize, 1024, 2, FixedSync::Input) {
+                Ok(fft) => Box::new(fft),
+                Err(_) => {
+                    let params = SincInterpolationParameters {
+                        sinc_len: 256,
+                        f_cutoff: Some(0.95),
+                        interpolation: SincInterpolationType::Cubic,
+                        oversampling_factor: 256,
+                        window: WindowFunction::BlackmanHarris2,
+                    };
+                    let sinc = Async::<f64>::new_sinc(ratio, 1.0, &params, 1024, 2, FixedAsync::Input)
+                        .expect("valid Sinc resampler parameters");
+                    Box::new(sinc)
+                }
+            };
+
+        let chunk_in = resampler.input_frames_next().max(1);
+        let max_out = resampler.output_frames_max().max(chunk_in);
+        let delay_remaining = resampler.output_delay();
+
+        Self {
+            mode: ResamplerMode::Rubato {
+                resampler,
+                chunk_in,
+                in_f64: vec![0.0_f64; chunk_in * 2],
+                out_f64: vec![0.0_f64; max_out * 2],
+                delay_remaining,
+                ratio,
+                input_frames_total: 0,
+                emitted_frames_total: 0,
+                finished: false,
+            },
+            in_queue: VecDeque::with_capacity(chunk_in * 4),
+            out_queue: VecDeque::with_capacity(max_out * 4),
         }
     }
 
-    /// Queue raw interleaved stereo frames at the input rate.
-    pub(crate) fn push(&mut self, stereo: &[f32]) {
-        self.queue.extend_from_slice(stereo);
+    pub(crate) fn is_passthrough(&self) -> bool {
+        matches!(self.mode, ResamplerMode::PassThrough)
     }
 
-    /// Number of source frames still queued.
+    /// Queue interleaved stereo frames at the input rate.
+    pub(crate) fn push(&mut self, stereo: &[f32]) {
+        if stereo.is_empty() {
+            return;
+        }
+        let even_samples = stereo.len() & !1;
+        if even_samples == 0 {
+            return;
+        }
+        match &mut self.mode {
+            ResamplerMode::PassThrough => {
+                self.out_queue.extend(stereo[..even_samples].iter().copied());
+            }
+            ResamplerMode::Rubato {
+                input_frames_total, ..
+            } => {
+                self.in_queue.extend(stereo[..even_samples].iter().copied());
+                *input_frames_total += (even_samples / 2) as u64;
+                self.drain_full_chunks();
+            }
+        }
+    }
+
+    fn drain_full_chunks(&mut self) {
+        self.process_chunks_inner(false);
+    }
+
+    fn push_out_frames(
+        out_queue: &mut VecDeque<f32>,
+        delay_remaining: &mut usize,
+        emitted_frames_total: &mut u64,
+        buf_out: &[f64],
+        out_frames: usize,
+        cap_limit: Option<u64>,
+    ) {
+        let skip = out_frames.min(*delay_remaining);
+        *delay_remaining -= skip;
+        let mut take = out_frames.saturating_sub(skip);
+        if let Some(limit) = cap_limit {
+            take = take.min(limit.saturating_sub(*emitted_frames_total) as usize);
+        }
+        for f in skip..(skip + take) {
+            out_queue.push_back(buf_out[f * 2] as f32);
+            out_queue.push_back(buf_out[f * 2 + 1] as f32);
+        }
+        *emitted_frames_total += take as u64;
+    }
+
+    fn process_chunks_inner(&mut self, flush: bool) {
+        let ResamplerMode::Rubato {
+            resampler,
+            chunk_in,
+            in_f64,
+            out_f64,
+            delay_remaining,
+            ratio,
+            input_frames_total,
+            emitted_frames_total,
+            finished,
+        } = &mut self.mode
+        else {
+            return;
+        };
+
+        loop {
+            *chunk_in = resampler.input_frames_next().max(1);
+            let need_samples = *chunk_in * 2;
+            if self.in_queue.len() < need_samples {
+                break;
+            }
+            if in_f64.len() < need_samples {
+                in_f64.resize(need_samples, 0.0);
+            }
+            for dst in in_f64[..need_samples].iter_mut() {
+                *dst = f64::from(self.in_queue.pop_front().unwrap_or(0.0));
+            }
+            let max_out = resampler.output_frames_max().max(1);
+            if out_f64.len() < max_out * 2 {
+                out_f64.resize(max_out * 2, 0.0);
+            }
+            let Ok(in_ad) = InterleavedSlice::new(&in_f64[..need_samples], 2, *chunk_in) else {
+                break;
+            };
+            let Ok(mut out_ad) = InterleavedSlice::new_mut(&mut out_f64[..max_out * 2], 2, max_out) else {
+                break;
+            };
+            if let Ok((_used, produced)) = resampler.process_into_buffer(&in_ad, &mut out_ad, None) {
+                Self::push_out_frames(
+                    &mut self.out_queue,
+                    delay_remaining,
+                    emitted_frames_total,
+                    &out_f64[..],
+                    produced,
+                    None,
+                );
+            } else {
+                break;
+            }
+        }
+
+        if !flush || *finished {
+            return;
+        }
+        *finished = true;
+
+        let expected_total = (*input_frames_total as f64 * *ratio).round() as u64;
+        let rem_frames = self.in_queue.len() / 2;
+        if rem_frames > 0 {
+            *chunk_in = resampler.input_frames_next().max(rem_frames);
+            let need_samples = *chunk_in * 2;
+            in_f64.resize(need_samples, 0.0);
+            in_f64.fill(0.0);
+            for dst in in_f64[..rem_frames * 2].iter_mut() {
+                *dst = f64::from(self.in_queue.pop_front().unwrap_or(0.0));
+            }
+            let max_out = resampler.output_frames_max().max(1);
+            if out_f64.len() < max_out * 2 {
+                out_f64.resize(max_out * 2, 0.0);
+            }
+            let indexing = Indexing {
+                partial_len: Some(rem_frames),
+                ..Default::default()
+            };
+            if let (Ok(in_ad), Ok(mut out_ad)) = (
+                InterleavedSlice::new(&in_f64[..need_samples], 2, *chunk_in),
+                InterleavedSlice::new_mut(&mut out_f64[..max_out * 2], 2, max_out),
+            ) {
+                if let Ok((_, produced)) =
+                    resampler.process_into_buffer(&in_ad, &mut out_ad, Some(&indexing))
+                {
+                    Self::push_out_frames(
+                        &mut self.out_queue,
+                        delay_remaining,
+                        emitted_frames_total,
+                        &out_f64[..],
+                        produced,
+                        Some(expected_total),
+                    );
+                }
+            }
+        }
+
+        for _ in 0..8 {
+            if *emitted_frames_total >= expected_total {
+                break;
+            }
+            *chunk_in = resampler.input_frames_next().max(1);
+            let need_samples = *chunk_in * 2;
+            in_f64.resize(need_samples, 0.0);
+            in_f64.fill(0.0);
+            let max_out = resampler.output_frames_max().max(1);
+            if out_f64.len() < max_out * 2 {
+                out_f64.resize(max_out * 2, 0.0);
+            }
+            let indexing = Indexing {
+                partial_len: Some(0),
+                ..Default::default()
+            };
+            if let (Ok(in_ad), Ok(mut out_ad)) = (
+                InterleavedSlice::new(&in_f64[..need_samples], 2, *chunk_in),
+                InterleavedSlice::new_mut(&mut out_f64[..max_out * 2], 2, max_out),
+            ) {
+                if let Ok((_, produced)) =
+                    resampler.process_into_buffer(&in_ad, &mut out_ad, Some(&indexing))
+                {
+                    if produced == 0 {
+                        break;
+                    }
+                    Self::push_out_frames(
+                        &mut self.out_queue,
+                        delay_remaining,
+                        emitted_frames_total,
+                        &out_f64[..],
+                        produced,
+                        Some(expected_total),
+                    );
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Flush remaining buffered input and filter tail at end of stream.
+    pub(crate) fn finish(&mut self) {
+        self.process_chunks_inner(true);
+    }
+
+    pub(crate) fn has_ready_output(&self) -> bool {
+        self.out_queue.len() >= 2
+    }
+
+    /// Number of source + output frames still queued.
     pub(crate) fn queued_frames(&self) -> usize {
-        (self.queue.len() - self.q_head) / 2
+        self.in_queue.len() / 2 + self.out_queue.len() / 2
     }
 
     /// Clear all state (seek / restart).
     pub(crate) fn reset(&mut self) {
-        self.queue.clear();
-        self.q_head = 0;
-        self.started = false;
-        self.frac = 0.0;
-        self.prev = [0.0; 2];
-        self.cur = [0.0; 2];
-    }
-
-    fn next_frame(&mut self) -> Option<[f32; 2]> {
-        if self.q_head + 2 > self.queue.len() {
-            return None;
-        }
-        let frame = [self.queue[self.q_head], self.queue[self.q_head + 1]];
-        self.q_head += 2;
-        Some(frame)
-    }
-
-    fn compact(&mut self) {
-        if self.q_head >= self.queue.len() {
-            self.queue.clear();
-            self.q_head = 0;
-        } else if self.q_head > 4_096 {
-            self.queue.drain(0..self.q_head);
-            self.q_head = 0;
+        self.in_queue.clear();
+        self.out_queue.clear();
+        if let ResamplerMode::Rubato {
+            resampler,
+            chunk_in,
+            delay_remaining,
+            input_frames_total,
+            emitted_frames_total,
+            finished,
+            ..
+        } = &mut self.mode
+        {
+            resampler.reset();
+            *chunk_in = resampler.input_frames_next().max(1);
+            *delay_remaining = resampler.output_delay();
+            *input_frames_total = 0;
+            *emitted_frames_total = 0;
+            *finished = false;
         }
     }
 
     /// Write up to `out.len()` interleaved stereo samples at the output rate.
-    /// Returns the number of samples written (a multiple of 2); `0` means the
-    /// queue is exhausted for now.
     pub(crate) fn pull(&mut self, out: &mut [f32]) -> usize {
         let pairs = out.len() / 2;
         if pairs == 0 {
             return 0;
         }
-        self.compact();
-
-        if (self.step - 1.0).abs() < 1e-12 {
-            // Straight copy path.
-            let available = self.queue.len() - self.q_head;
-            let n = available.min(pairs * 2);
-            out[..n].copy_from_slice(&self.queue[self.q_head..self.q_head + n]);
-            self.q_head += n;
-            return n;
+        let avail_pairs = self.out_queue.len() / 2;
+        let take_samples = pairs.min(avail_pairs) * 2;
+        for dst in out[..take_samples].iter_mut() {
+            *dst = self.out_queue.pop_front().unwrap_or(0.0);
         }
-
-        let mut w = 0;
-        while w + 2 <= out.len() {
-            if !self.started {
-                let Some(first) = self.next_frame() else { break };
-                self.prev = first;
-                self.cur = first;
-                self.started = true;
-            }
-            // Advance the virtual read head across source frames.
-            while self.frac >= 1.0 {
-                match self.next_frame() {
-                    Some(frame) => {
-                        self.prev = self.cur;
-                        self.cur = frame;
-                        self.frac -= 1.0;
-                    }
-                    None => {
-                        self.compact();
-                        return w;
-                    }
-                }
-            }
-            let t = self.frac as f32;
-            out[w] = self.prev[0] + (self.cur[0] - self.prev[0]) * t;
-            out[w + 1] = self.prev[1] + (self.cur[1] - self.prev[1]) * t;
-            w += 2;
-            self.frac += self.step;
-        }
-        self.compact();
-        w
+        take_samples
     }
 }
 
-/// A decoded symphonia stream.
+/// Parse an RFC 7845 `OpusHead` extradata header returning
+/// `(channels, pre_skip_samples, output_gain_linear)`.
+pub(crate) fn parse_opus_head(extra: &[u8]) -> Option<(usize, usize, f32)> {
+    if extra.len() < 19 || &extra[0..8] != b"OpusHead" {
+        return None;
+    }
+    let channels = usize::from(extra[9]).clamp(1, 2);
+    let pre_skip = usize::from(u16::from_le_bytes([extra[10], extra[11]]));
+    let gain_q78 = i16::from_le_bytes([extra[16], extra[17]]);
+    let gain_linear = if gain_q78 == 0 {
+        1.0
+    } else {
+        10f32.powf(f32::from(gain_q78) / 5_120.0)
+    };
+    Some((channels, pre_skip, gain_linear))
+}
+
+enum PacketDecoder {
+    Symphonia {
+        decoder: Box<dyn symphonia::core::codecs::Decoder>,
+        sbuf: Option<SampleBuffer<f32>>,
+        sbuf_channels: usize,
+        sbuf_rate: u32,
+    },
+    Opus {
+        decoder: RustyOpusDecoder,
+        pcm: Vec<f32>,
+        channels: usize,
+        pre_skip_initial: usize,
+        pre_skip_remaining: usize,
+        output_gain_linear: f32,
+    },
+}
+
+/// A decoded symphonia container stream (with native pure-Rust SIMD Opus via
+/// `rusty-opus` whenever a WebM/Ogg track carries `CODEC_TYPE_OPUS`).
 struct SymphoniaSource {
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn symphonia::core::codecs::Decoder>,
+    decoder: PacketDecoder,
     track_id: u32,
     source_rate: u32,
-    sbuf: Option<SampleBuffer<f32>>,
-    sbuf_channels: usize,
-    sbuf_rate: u32,
     codec_name: String,
     duration_ms: u64,
     eof: bool,
@@ -626,18 +873,54 @@ impl SymphoniaSource {
 
         let cp = &track.codec_params;
         let codec_name = codec_display_name(cp.codec);
-        let source_rate = cp.sample_rate.ok_or_else(|| {
-            AudioError::Unsupported(format!("codec {codec_name} reports no sample rate"))
-        })?;
-        if cp.channels.is_none() {
-            return Err(AudioError::Unsupported(format!(
-                "codec {codec_name} reports no channel count"
-            )));
-        }
 
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(map_symphonia("codec init"))?;
+        let (source_rate, decoder) = if cp.codec == CODEC_TYPE_OPUS {
+            let head = cp.extra_data.as_deref().and_then(parse_opus_head);
+            let channels = head
+                .map(|(ch, _, _)| ch)
+                .or_else(|| cp.channels.map(|c| c.count()))
+                .unwrap_or(2)
+                .clamp(1, 2);
+            let pre_skip = head
+                .map(|(_, ps, _)| ps)
+                .or_else(|| cp.delay.map(|d| d as usize))
+                .unwrap_or(0);
+            let gain_linear = head.map(|(_, _, g)| g).unwrap_or(1.0);
+            let opus = RustyOpusDecoder::new(48_000, channels)
+                .map_err(|e| AudioError::Decode(format!("opus init: {e}")))?;
+            (
+                48_000,
+                PacketDecoder::Opus {
+                    decoder: opus,
+                    pcm: vec![0.0_f32; 5_760 * channels],
+                    channels,
+                    pre_skip_initial: pre_skip,
+                    pre_skip_remaining: pre_skip,
+                    output_gain_linear: gain_linear,
+                },
+            )
+        } else {
+            let source_rate = cp.sample_rate.ok_or_else(|| {
+                AudioError::Unsupported(format!("codec {codec_name} reports no sample rate"))
+            })?;
+            if cp.channels.is_none() {
+                return Err(AudioError::Unsupported(format!(
+                    "codec {codec_name} reports no channel count"
+                )));
+            }
+            let dec = symphonia::default::get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())
+                .map_err(map_symphonia("codec init"))?;
+            (
+                source_rate,
+                PacketDecoder::Symphonia {
+                    decoder: dec,
+                    sbuf: None,
+                    sbuf_channels: 0,
+                    sbuf_rate: 0,
+                },
+            )
+        };
 
         // Estimate the duration from frame count + time base when the container
         // provides both.
@@ -653,9 +936,6 @@ impl SymphoniaSource {
             decoder,
             track_id: track.id,
             source_rate,
-            sbuf: None,
-            sbuf_channels: 0,
-            sbuf_rate: 0,
             codec_name,
             duration_ms,
             eof: false,
@@ -682,65 +962,118 @@ impl SymphoniaSource {
             if packet.track_id() != self.track_id {
                 continue; // skip other tracks (e.g. album art)
             }
-            let decoded = match self.decoder.decode(&packet) {
-                Ok(d) => d,
-                Err(SymphoniaError::ResetRequired) => {
-                    self.decoder.reset();
-                    continue;
-                }
-                Err(e) => return Err(map_symphonia("decode")(e)),
-            };
 
-            let spec = *decoded.spec();
-            let channels = spec.channels.count();
-            let frames = decoded.frames() as usize;
-            if frames == 0 || channels == 0 {
-                continue;
-            }
-            let need_samples = frames.saturating_mul(channels);
-            let realloc = match &self.sbuf {
-                None => true,
-                Some(sb) => {
-                    sb.capacity() < need_samples
-                        || self.sbuf_channels != channels
-                        || self.sbuf_rate != spec.rate
+            match &mut self.decoder {
+                PacketDecoder::Opus {
+                    decoder,
+                    pcm,
+                    channels,
+                    pre_skip_remaining,
+                    output_gain_linear,
+                    ..
+                } => {
+                    if packet.data.is_empty() {
+                        continue;
+                    }
+                    let need = 5_760 * *channels;
+                    if pcm.len() < need {
+                        pcm.resize(need, 0.0);
+                    }
+                    let frames = decoder
+                        .decode(&packet.data, 5_760, pcm)
+                        .map_err(|e| AudioError::Decode(format!("opus decode: {e}")))?;
+                    let skip = frames.min(*pre_skip_remaining);
+                    *pre_skip_remaining -= skip;
+                    if skip >= frames {
+                        continue;
+                    }
+                    let gain = *output_gain_linear;
+                    let apply_gain = (gain - 1.0).abs() > 1e-6;
+                    let ch = *channels;
+                    out.reserve((frames - skip) * 2);
+                    if ch == 1 {
+                        for f in skip..frames {
+                            let v = if apply_gain { pcm[f] * gain } else { pcm[f] };
+                            out.push(v);
+                            out.push(v);
+                        }
+                    } else if apply_gain {
+                        for &s in &pcm[skip * 2..frames * 2] {
+                            out.push(s * gain);
+                        }
+                    } else {
+                        out.extend_from_slice(&pcm[skip * 2..frames * 2]);
+                    }
+                    return Ok(false);
                 }
-            };
-            if realloc {
-                self.sbuf = Some(SampleBuffer::<f32>::new(
-                    (need_samples as u64).max(16_384),
-                    spec,
-                ));
-                self.sbuf_channels = channels;
-                self.sbuf_rate = spec.rate;
-            }
-            let sbuf = self.sbuf.as_mut().expect("allocated SampleBuffer");
-            sbuf.copy_interleaved_ref(decoded);
-            let samples = &sbuf.samples()[..frames * channels];
+                PacketDecoder::Symphonia {
+                    decoder,
+                    sbuf,
+                    sbuf_channels,
+                    sbuf_rate,
+                } => {
+                    let decoded = match decoder.decode(&packet) {
+                        Ok(d) => d,
+                        Err(SymphoniaError::ResetRequired) => {
+                            decoder.reset();
+                            continue;
+                        }
+                        Err(e) => return Err(map_symphonia("decode")(e)),
+                    };
 
-            // Downmix / expand to interleaved stereo.
-            out.reserve(frames * 2);
-            match channels {
-                1 => {
-                    for f in 0..frames {
-                        let v = samples[f];
-                        out.push(v);
-                        out.push(v);
+                    let spec = *decoded.spec();
+                    let channels = spec.channels.count();
+                    let frames = decoded.frames() as usize;
+                    if frames == 0 || channels == 0 {
+                        continue;
                     }
-                }
-                2 => out.extend_from_slice(samples),
-                n => {
-                    let half = n / 2;
-                    for f in 0..frames {
-                        let base = f * n;
-                        let l = samples[base..base + half].iter().sum::<f32>() / half as f32;
-                        let r = samples[base + half..base + n].iter().sum::<f32>() / (n - half) as f32;
-                        out.push(l);
-                        out.push(r);
+                    let need_samples = frames.saturating_mul(channels);
+                    let realloc = match sbuf {
+                        None => true,
+                        Some(sb) => {
+                            sb.capacity() < need_samples
+                                || *sbuf_channels != channels
+                                || *sbuf_rate != spec.rate
+                        }
+                    };
+                    if realloc {
+                        *sbuf = Some(SampleBuffer::<f32>::new(
+                            (need_samples as u64).max(16_384),
+                            spec,
+                        ));
+                        *sbuf_channels = channels;
+                        *sbuf_rate = spec.rate;
                     }
+                    let buf = sbuf.as_mut().expect("allocated SampleBuffer");
+                    buf.copy_interleaved_ref(decoded);
+                    let samples = &buf.samples()[..frames * channels];
+
+                    // Downmix / expand to interleaved stereo.
+                    out.reserve(frames * 2);
+                    match channels {
+                        1 => {
+                            for f in 0..frames {
+                                let v = samples[f];
+                                out.push(v);
+                                out.push(v);
+                            }
+                        }
+                        2 => out.extend_from_slice(samples),
+                        n => {
+                            let half = n / 2;
+                            for f in 0..frames {
+                                let base = f * n;
+                                let l = samples[base..base + half].iter().sum::<f32>() / half as f32;
+                                let r =
+                                    samples[base + half..base + n].iter().sum::<f32>() / (n - half) as f32;
+                                out.push(l);
+                                out.push(r);
+                            }
+                        }
+                    }
+                    return Ok(false);
                 }
             }
-            return Ok(false);
         }
     }
 
@@ -749,7 +1082,20 @@ impl SymphoniaSource {
         self.format
             .seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(self.track_id) })
             .map_err(map_symphonia("seek"))?;
-        self.decoder.reset();
+        match &mut self.decoder {
+            PacketDecoder::Symphonia { decoder, .. } => decoder.reset(),
+            PacketDecoder::Opus {
+                decoder,
+                channels,
+                pre_skip_initial,
+                pre_skip_remaining,
+                ..
+            } => {
+                *decoder = RustyOpusDecoder::new(48_000, *channels)
+                    .map_err(|e| AudioError::Decode(format!("opus reinit on seek: {e}")))?;
+                *pre_skip_remaining = if ms == 0 { *pre_skip_initial } else { 0 };
+            }
+        }
         self.eof = false;
         Ok(())
     }
@@ -1065,7 +1411,7 @@ impl Drop for FfmpegPcmSource {
 /// target sample rate, from any supported input.
 pub struct DecodedSource {
     kind: SourceKind,
-    resampler: LinearResampler,
+    resampler: HiFiResampler,
     target_rate: u32,
     codec_info: String,
     duration_ms: u64,
@@ -1078,20 +1424,23 @@ enum SourceKind {
     Ffmpeg(FfmpegPcmSource),
 }
 
+fn format_decoded_codec(codec_name: &str, rate: u32, target_rate: u32) -> String {
+    if rate == target_rate {
+        format!("{codec_name} {rate}Hz 2ch (1:1)")
+    } else {
+        format!("{codec_name} {rate}Hz 2ch -> {target_rate}Hz (Rubato FFT64)")
+    }
+}
+
 impl DecodedSource {
-    /// Open a local file. Symphonia is tried first; when the file exists but
-    /// the codec/container is unsupported, the ffmpeg fallback takes over.
+    /// Open a local file. Symphonia (with pure-Rust SIMD `rusty-opus` for Opus)
+    /// is tried first; when unsupported, the ffmpeg fallback takes over.
     /// Missing files are reported as errors directly.
     pub fn open_file(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
         match SymphoniaSource::try_open(path, target_rate) {
             Ok(s) => {
                 let rate = s.source_rate;
-                let codec = format!(
-                    "{} {}Hz 2ch{}",
-                    s.codec_name,
-                    rate,
-                    if rate != target_rate { format!(" -> {target_rate}Hz") } else { String::new() }
-                );
+                let codec = format_decoded_codec(&s.codec_name, rate, target_rate);
                 let duration = s.duration_ms;
                 Ok(Self::wrap(
                     SourceKind::Symphonia(s),
@@ -1116,12 +1465,7 @@ impl DecodedSource {
         match SymphoniaSource::try_open_bytes(bytes, target_rate) {
             Ok(s) => {
                 let rate = s.source_rate;
-                let codec = format!(
-                    "{} {}Hz 2ch{}",
-                    s.codec_name,
-                    rate,
-                    if rate != target_rate { format!(" -> {target_rate}Hz") } else { String::new() }
-                );
+                let codec = format_decoded_codec(&s.codec_name, rate, target_rate);
                 let duration = s.duration_ms;
                 Ok(Self::wrap(
                     SourceKind::Symphonia(s),
@@ -1140,8 +1484,8 @@ impl DecodedSource {
 
     /// Open a URL. Local paths (plain or `file://`) route through
     /// [`DecodedSource::open_file`]; `http://` and `https://` streams decode
-    /// in pure Rust via HTTP Range + Symphonia first, falling back to piped
-    /// `ffmpeg` only when Symphonia reports an unsupported codec/container.
+    /// in pure Rust via HTTP Range + Symphonia (including SIMD `rusty-opus`
+    /// for 48 kHz WebM/Opus), falling back to piped `ffmpeg` only if unsupported.
     pub fn open_url(url: &str, target_rate: u32) -> Result<Self, AudioError> {
         if let Some(path) = local_path_from_url(url) {
             return Self::open_file(&path, target_rate);
@@ -1158,16 +1502,7 @@ impl DecodedSource {
         match SymphoniaSource::open_mss(Box::new(http_src), ext_hint, target_rate) {
             Ok(s) => {
                 let rate = s.source_rate;
-                let codec = format!(
-                    "{} {}Hz 2ch{}",
-                    s.codec_name,
-                    rate,
-                    if rate != target_rate {
-                        format!(" -> {target_rate}Hz")
-                    } else {
-                        String::new()
-                    }
-                );
+                let codec = format_decoded_codec(&s.codec_name, rate, target_rate);
                 let duration = s.duration_ms;
                 Ok(Self::wrap(
                     SourceKind::Symphonia(s),
@@ -1196,7 +1531,7 @@ impl DecodedSource {
     ) -> Self {
         DecodedSource {
             kind,
-            resampler: LinearResampler::new(source_rate, target_rate),
+            resampler: HiFiResampler::new(source_rate, target_rate),
             target_rate,
             codec_info,
             duration_ms,
@@ -1237,25 +1572,24 @@ impl DecodedSource {
     /// [`DecodedSource::take_error`]).
     pub fn read(&mut self, out: &mut [f32]) -> usize {
         let mut written = 0;
-        while written < out.len() {
+        while written + 2 <= out.len() {
             let n = self.resampler.pull(&mut out[written..]);
             written += n;
-            if written >= out.len() {
+            if written + 2 > out.len() {
                 break;
             }
-            if n == 0 && self.resampler.queued_frames() > 0 {
-                // Pull made no progress despite buffered frames: nothing more
-                // can be produced without new input.
-                break;
-            }
-            if n == 0 && self.resampler.queued_frames() == 0 {
+            if !self.resampler.has_ready_output() {
                 if self.eof {
                     break;
                 }
                 match self.decode_chunk() {
                     Ok(eof) => {
-                        if eof && self.resampler.queued_frames() == 0 {
-                            break;
+                        if eof {
+                            self.eof = true;
+                            self.resampler.finish();
+                            if !self.resampler.has_ready_output() {
+                                break;
+                            }
                         }
                     }
                     Err(e) => {
@@ -1530,9 +1864,9 @@ mod tests {
     }
 
     #[test]
-    fn linear_resampler_matches_expected_length_and_pitch() {
-        // Upsample 44_100 -> 48_000: output length must scale by the ratio and
-        // preserve the sine's RMS.
+    fn hifi_resampler_matches_expected_length_and_pitch() {
+        // Upsample 44_100 -> 48_000 via 64-bit rubato FFT: preserve length,
+        // fundamental RMS, and 1:1 pass-through identity.
         let frames = 44_100;
         let mut input = Vec::with_capacity(frames * 2);
         for i in 0..frames {
@@ -1540,10 +1874,12 @@ mod tests {
             input.push(v);
             input.push(v);
         }
-        let mut rs = LinearResampler::new(44_100, 48_000);
+        let mut rs = HiFiResampler::new(44_100, 48_000);
+        assert!(!rs.is_passthrough());
         rs.push(&input);
-        // 44 100 frames at 44.1 kHz -> ~48 000 frames at 48 kHz (~96 000 samples).
-        let mut out = vec![0.0_f32; 96_200];
+        rs.finish();
+
+        let mut out = vec![0.0_f32; 98_000];
         let mut w = 0;
         while w < out.len() {
             let n = rs.pull(&mut out[w..]);
@@ -1552,9 +1888,9 @@ mod tests {
             }
             w += n;
         }
-        let expected = (frames as f64 * 48_000.0 / 44_100.0) as usize * 2;
+        let expected = (frames as f64 * 48_000.0 / 44_100.0).round() as usize * 2;
         assert!(
-            (w as i64 - expected as i64).abs() <= 8,
+            (w as i64 - expected as i64).abs() <= 4,
             "resampled length {w} != ~{expected}"
         );
         let rms = (out[..w].iter().map(|s| s * s).sum::<f32>() / w as f32).sqrt();
@@ -1562,6 +1898,67 @@ mod tests {
             (rms - 0.5_f32 / 2_f32.sqrt()).abs() < 0.02,
             "resampled RMS {rms}"
         );
+
+        let mut pt = HiFiResampler::new(48_000, 48_000);
+        assert!(pt.is_passthrough());
+        let src = vec![0.125_f32, -0.25, 0.5, -0.75];
+        pt.push(&src);
+        let mut pt_out = vec![0.0_f32; 4];
+        assert_eq!(pt.pull(&mut pt_out), 4);
+        assert_eq!(pt_out, src);
+    }
+
+    #[test]
+    fn rusty_opus_roundtrip_decodes_48khz_stereo_float() {
+        let mut enc =
+            rusty_opus::OpusEncoder::new(48_000, 2, rusty_opus::Application::Audio)
+                .expect("opus encoder");
+        enc.bitrate_bps = 192_000;
+        let mut dec = RustyOpusDecoder::new(48_000, 2).expect("opus decoder");
+
+        let frame_size = 960; // 20 ms @ 48 kHz
+        let mut pcm_in = vec![0.0_f32; frame_size * 2];
+        let mut packet = vec![0_u8; 4_000];
+        let mut decoded_tail = Vec::new();
+        let mut sample_idx = 0_usize;
+
+        for block in 0..25 {
+            for f in 0..frame_size {
+                let s = (std::f32::consts::TAU * 440.0 * (sample_idx as f32) / 48_000.0).sin() * 0.5;
+                pcm_in[f * 2] = s;
+                pcm_in[f * 2 + 1] = s;
+                sample_idx += 1;
+            }
+            let enc_len = enc.encode(&pcm_in, frame_size, &mut packet).expect("opus encode");
+            let mut pcm_out = vec![0.0_f32; 5_760 * 2];
+            let dec_frames = dec
+                .decode(&packet[..enc_len], 5_760, &mut pcm_out)
+                .expect("opus decode");
+            assert_eq!(dec_frames, frame_size);
+            if block >= 10 {
+                decoded_tail.extend_from_slice(&pcm_out[..dec_frames * 2]);
+            }
+        }
+        let rms = (decoded_tail.iter().map(|s| s * s).sum::<f32>() / decoded_tail.len() as f32).sqrt();
+        assert!(
+            (rms - 0.5_f32 / 2_f32.sqrt()).abs() < 0.06,
+            "opus decoded RMS {rms}"
+        );
+    }
+
+    #[test]
+    fn parse_opus_head_extracts_channels_preskip_and_gain() {
+        let mut head = [0_u8; 19];
+        head[0..8].copy_from_slice(b"OpusHead");
+        head[8] = 1; // version
+        head[9] = 2; // stereo channels
+        head[10..12].copy_from_slice(&312_u16.to_le_bytes());
+        head[16..18].copy_from_slice(&(-512_i16).to_le_bytes()); // -2.0 dB Q7.8
+        let (ch, pre_skip, gain) = parse_opus_head(&head).expect("valid OpusHead");
+        assert_eq!(ch, 2);
+        assert_eq!(pre_skip, 312);
+        assert!((gain - 10f32.powf(-2.0 / 20.0)).abs() < 1e-4);
+        assert!(parse_opus_head(b"NotOpus").is_none());
     }
 
     #[test]

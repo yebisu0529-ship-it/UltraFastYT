@@ -125,6 +125,14 @@ pub const EQ_FREQUENCIES_HZ: [f32; 10] = [
     32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_crossfeed() -> String {
+    "off".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EqSettings {
     pub enabled: bool,
@@ -133,6 +141,14 @@ pub struct EqSettings {
     pub loudness_norm: bool,
     pub crossfade_secs: f32,
     pub bass_boost: f32,
+    #[serde(default)]
+    pub pure_direct: bool,
+    #[serde(default = "default_true")]
+    pub true_peak_limiter: bool,
+    #[serde(default = "default_true")]
+    pub auto_headroom: bool,
+    #[serde(default = "default_crossfeed")]
+    pub crossfeed: String,
 }
 
 impl Default for EqSettings {
@@ -144,6 +160,10 @@ impl Default for EqSettings {
             loudness_norm: true,
             crossfade_secs: 0.0,
             bass_boost: 0.0,
+            pure_direct: false,
+            true_peak_limiter: true,
+            auto_headroom: true,
+            crossfeed: "off".to_string(),
         }
     }
 }

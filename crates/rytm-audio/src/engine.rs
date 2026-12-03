@@ -359,9 +359,23 @@ impl Inner {
     }
 }
 
+#[inline]
+fn next_tpdf_lsb(rng: &mut u64) -> f64 {
+    let mut draw = || {
+        let mut x = *rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *rng = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((v >> 40) as f64) * (1.0 / 16_777_216.0)
+    };
+    draw() - draw()
+}
+
 trait SampleSink {
     fn len(&self) -> usize;
-    fn write_sample(&mut self, idx: usize, sample_f32: f32);
+    fn write_sample(&mut self, idx: usize, sample_f32: f32, rng: &mut u64);
     fn silence_all(&mut self);
 }
 
@@ -369,7 +383,7 @@ impl SampleSink for &mut [f32] {
     fn len(&self) -> usize {
         <[f32]>::len(self)
     }
-    fn write_sample(&mut self, idx: usize, sample_f32: f32) {
+    fn write_sample(&mut self, idx: usize, sample_f32: f32, _rng: &mut u64) {
         self[idx] = sample_f32.clamp(-1.0, 1.0);
     }
     fn silence_all(&mut self) {
@@ -381,8 +395,10 @@ impl SampleSink for &mut [i16] {
     fn len(&self) -> usize {
         <[i16]>::len(self)
     }
-    fn write_sample(&mut self, idx: usize, sample_f32: f32) {
-        self[idx] = (sample_f32.clamp(-1.0, 1.0) * 32_767.0) as i16;
+    fn write_sample(&mut self, idx: usize, sample_f32: f32, rng: &mut u64) {
+        let clamped = f64::from(sample_f32.clamp(-1.0, 1.0));
+        let dithered = (clamped * 32_767.0 + next_tpdf_lsb(rng)).round();
+        self[idx] = dithered.clamp(-32_768.0, 32_767.0) as i16;
     }
     fn silence_all(&mut self) {
         self.fill(0);
@@ -393,15 +409,17 @@ impl SampleSink for &mut [u16] {
     fn len(&self) -> usize {
         <[u16]>::len(self)
     }
-    fn write_sample(&mut self, idx: usize, sample_f32: f32) {
-        self[idx] = ((sample_f32.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16;
+    fn write_sample(&mut self, idx: usize, sample_f32: f32, rng: &mut u64) {
+        let clamped = f64::from(sample_f32.clamp(-1.0, 1.0));
+        let dithered = ((clamped * 0.5 + 0.5) * 65_535.0 + next_tpdf_lsb(rng)).round();
+        self[idx] = dithered.clamp(0.0, 65_535.0) as u16;
     }
     fn silence_all(&mut self) {
         self.fill(32_768);
     }
 }
 
-/// The realtime audio callback: pull -> EQ/limiter -> spectrum tap -> volume.
+/// The realtime audio callback: pull -> EQ/limiter -> spectrum tap -> volume -> TPDF dither.
 fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
     let device_channels = (inner.device_channels.load(Ordering::Relaxed) as usize).max(1);
     let frames = data.len() / device_channels;
@@ -411,6 +429,7 @@ fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
 
     thread_local! {
         static CB_STEREO: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        static CB_DITHER: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9E37_79B9_7F4A_7C15) };
     }
 
     CB_STEREO.with(|cell| {
@@ -442,30 +461,36 @@ fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
             inner.analyzer.lock().analyze(&stereo[..frames * STEREO]);
         }
 
-        // Volume / mute / final clamp.
+        // Volume / mute / final clamp + TPDF dither on active integer output.
         let volume = bits_f32(inner.volume_bits.load(Ordering::Relaxed));
         let muted = inner.muted.load(Ordering::Relaxed);
         let gain = if muted { 0.0 } else { volume };
 
         data.silence_all();
-        match device_channels {
-            1 => {
-                for i in 0..frames {
-                    let mix = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.5 * gain;
-                    data.write_sample(i, mix);
+        if played > 0 && gain > 0.0 {
+            CB_DITHER.with(|seed| {
+                let mut rng = seed.get();
+                match device_channels {
+                    1 => {
+                        for i in 0..frames {
+                            let mix = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.5 * gain;
+                            data.write_sample(i, mix, &mut rng);
+                        }
+                    }
+                    2 => {
+                        for i in 0..frames * STEREO {
+                            data.write_sample(i, stereo[i] * gain, &mut rng);
+                        }
+                    }
+                    ch => {
+                        for i in 0..frames {
+                            data.write_sample(i * ch, stereo[i * 2] * gain, &mut rng);
+                            data.write_sample(i * ch + 1, stereo[i * 2 + 1] * gain, &mut rng);
+                        }
+                    }
                 }
-            }
-            2 => {
-                for i in 0..frames * STEREO {
-                    data.write_sample(i, stereo[i] * gain);
-                }
-            }
-            ch => {
-                for i in 0..frames {
-                    data.write_sample(i * ch, stereo[i * 2] * gain);
-                    data.write_sample(i * ch + 1, stereo[i * 2 + 1] * gain);
-                }
-            }
+                seed.set(rng);
+            });
         }
 
         // Natural end of stream.
@@ -559,8 +584,7 @@ fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
                 || existing.starts_with("Cached"));
         if keep_caller {
             if !existing.contains("kHz") && !existing.contains("Hz") {
-                let rate_label = extract_khz_label(&src_codec)
-                    .unwrap_or_else(|| format_rate_khz(output_rate));
+                let rate_label = format_decoder_rate_suffix(&src_codec, output_rate);
                 *codec_guard = format!("{existing} · {rate_label}");
             }
         } else {
@@ -639,6 +663,22 @@ fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
             inner.status.store(STATUS_PLAYING, Ordering::Release);
             inner.pump_cv.notify_all();
         }
+    }
+}
+
+fn format_decoder_rate_suffix(codec_str: &str, output_rate: u32) -> String {
+    if let Some((left, right)) = codec_str.split_once(" -> ") {
+        if let (Some(from_khz), Some(to_khz)) = (extract_khz_label(left), extract_khz_label(right)) {
+            let from_num = from_khz.trim_end_matches("kHz");
+            return format!("{from_num}→{to_khz} Rubato");
+        }
+    }
+    let rate_label = extract_khz_label(codec_str)
+        .unwrap_or_else(|| format_rate_khz(output_rate));
+    if codec_str.contains("(1:1)") {
+        format!("{rate_label} (1:1)")
+    } else {
+        rate_label
     }
 }
 
@@ -934,7 +974,11 @@ impl AudioEngine {
         let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.ring.clear();
         self.inner.adapter.lock().reset();
-        self.inner.eq_proc.lock().reset_state();
+        {
+            let mut eq = self.inner.eq_proc.lock();
+            eq.set_track_loudness_lkfs(None);
+            eq.reset_state();
+        }
         self.inner.analyzer.lock().reset();
         self.inner.eof.store(false, Ordering::Release);
         self.inner.decoded_duration_ms.store(0, Ordering::Relaxed);
@@ -984,6 +1028,11 @@ impl AudioEngine {
     /// Replace the EQ settings; applied on the next output buffer.
     pub fn set_eq(&self, eq: EqSettings) {
         *self.inner.eq.write() = eq;
+    }
+
+    /// Supply static track loudness in LKFS for the current stream (or `None`).
+    pub fn set_track_loudness_lkfs(&self, lkfs: Option<f32>) {
+        self.inner.eq_proc.lock().set_track_loudness_lkfs(lkfs);
     }
 
     /// Current EQ settings.

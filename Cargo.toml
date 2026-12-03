@@ -42,6 +42,8 @@ clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 symphonia = { version = "0.5", features = ["isomp4", "aac", "mkv", "ogg", "vorbis", "mp3", "flac", "pcm", "wav"] }
 cpal = "0.18"
+rubato = "5.1"
+rusty-opus = "1.2"
 rustfft = "6"
 wry = "0.58"
 tao = "0.38"

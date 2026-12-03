@@ -160,6 +160,7 @@ mod tests {
             loudness_norm: false,
             crossfade_secs: 4.5,
             bass_boost: 3.5,
+            ..EqSettings::default()
         };
         config
     }
@@ -186,6 +187,23 @@ mod tests {
         assert_eq!(loaded, config);
         assert_eq!(loaded.invidious_url, None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn eq_settings_deserialize_without_new_audiophile_fields() {
+        let legacy_toml = r#"
+enabled = true
+preset = "Flat"
+bands_db = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+loudness_norm = true
+crossfade_secs = 0.0
+bass_boost = 0.0
+"#;
+        let eq: EqSettings = toml::from_str(legacy_toml).expect("legacy eq toml");
+        assert!(!eq.pure_direct);
+        assert!(eq.true_peak_limiter);
+        assert!(eq.auto_headroom);
+        assert_eq!(eq.crossfeed, "off");
     }
 
     #[test]

@@ -923,6 +923,7 @@ impl LiveBackend {
         let cached = self.inner.cache.read().get_cached_file(&track.id);
         if let Some((path, mime)) = cached {
             let codec = format!("Cached · {mime}");
+            self.inner.audio.set_track_loudness_lkfs(None);
             match self
                 .inner
                 .audio
@@ -980,6 +981,7 @@ impl LiveBackend {
                         return;
                     }
                     let codec_info = format_codec_info(&stream);
+                    bg.inner.audio.set_track_loudness_lkfs(stream.loudness_lkfs);
                     match bg.inner.audio.play_source(
                         AudioInput::Url(stream.url),
                         duration_ms,

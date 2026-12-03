@@ -40,7 +40,7 @@ const CACHE_MAX_ENTRIES: usize = 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A resolved, directly playable stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedStream {
     pub url: String,
     pub mime_type: String,
@@ -48,6 +48,10 @@ pub struct ResolvedStream {
     pub bitrate: u64,
     pub codec: String,
     pub is_video: bool,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub loudness_lkfs: Option<f32>,
 }
 
 /// Optional configuration for the resolver.
@@ -724,7 +728,7 @@ async fn probe_ytdlp(exe: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// One playable-format candidate extracted from any tier's metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StreamCandidate {
     pub url: String,
     pub mime_type: String,
@@ -735,6 +739,25 @@ pub(crate) struct StreamCandidate {
     pub has_video: bool,
     pub height: Option<u64>,
     pub is_hls: bool,
+    pub sample_rate: Option<u32>,
+    pub loudness_lkfs: Option<f32>,
+}
+
+fn value_f32(v: &Value) -> Option<f32> {
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .map(|f| f as f32)
+        .or_else(|| v.as_str()?.trim().parse::<f32>().ok().filter(|f| f.is_finite()))
+}
+
+fn extract_player_loudness_lkfs(root: &Value) -> Option<f32> {
+    let audio_cfg = walk(root, &["playerConfig", "audioConfig"])?;
+    for key in ["trackAbsoluteLoudnessLkfs", "perceptualLoudnessDb", "loudnessDb"] {
+        if let Some(val) = audio_cfg.get(key).and_then(value_f32) {
+            return Some(val);
+        }
+    }
+    None
 }
 
 /// Extract direct-URL candidates from an InnerTube `/player` response.
@@ -742,6 +765,7 @@ pub(crate) struct StreamCandidate {
 /// Ciphered formats (`signatureCipher` / `cipher` / `s`) are skipped: tier 1
 /// only returns URLs that play without client-side deobfuscation.
 pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
+    let loudness_lkfs = extract_player_loudness_lkfs(root);
     let mut out = Vec::new();
     for key in ["formats", "adaptiveFormats"] {
         let Some(arr) = walk(root, &["streamingData", key]).and_then(Value::as_array) else {
@@ -772,6 +796,11 @@ pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
                 has_video: is_video_mime,
                 height: f.get("height").and_then(value_u64),
                 is_hls: false,
+                sample_rate: f
+                    .get("audioSampleRate")
+                    .and_then(value_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                loudness_lkfs,
             });
         }
     }
@@ -842,6 +871,11 @@ fn ytdlp_format_candidate(f: &Value) -> Option<StreamCandidate> {
         has_video,
         height: f.get("height").and_then(value_u64),
         is_hls: protocol.contains("m3u8") || protocol.contains("dash"),
+        sample_rate: f
+            .get("asr")
+            .and_then(value_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        loudness_lkfs: None,
     })
 }
 
@@ -907,6 +941,11 @@ pub(crate) fn candidates_from_invidious(root: &Value) -> Vec<StreamCandidate> {
                     .and_then(Value::as_str)
                     .and_then(resolution_height),
                 is_hls: false,
+                sample_rate: f
+                    .get("audioSampleRate")
+                    .and_then(value_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                loudness_lkfs: None,
             });
         }
     }
@@ -918,32 +957,46 @@ fn resolution_height(s: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn audio_compat_tier(c: &StreamCandidate) -> u8 {
+fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u64) {
     let mime = c.mime_type.to_ascii_lowercase();
     let codec = c.codec.to_ascii_lowercase();
-    if (mime.contains("mp4")
-        && (codec.contains("mp4a.40.2") || codec.is_empty() || codec == "aac"))
-        || mime.contains("flac")
-        || mime.contains("wav")
-        || mime.contains("mpeg")
-        || mime.contains("mp3")
-        || (mime.contains("ogg") && !codec.contains("opus"))
-    {
-        3
-    } else if mime.contains("mp4") || mime.contains("aac") {
-        2
+    // Normalise kbps-reported yt-dlp `tbr`/`abr` (< 10_000) into bps so ranking
+    // thresholds behave identically across InnerTube and yt-dlp candidates.
+    let eff_bps = if c.bitrate > 0 && c.bitrate < 10_000 {
+        c.bitrate.saturating_mul(1_000)
     } else {
-        1
+        c.bitrate
+    };
+    let is_lossless = mime.contains("flac") || mime.contains("wav");
+    let is_opus = codec.contains("opus");
+    let is_aac_lc = (mime.contains("mp4") || mime.contains("aac"))
+        && (codec.contains("mp4a.40.2") || codec.is_empty() || codec == "aac");
+    let is_standard_compat =
+        is_aac_lc || (mime.contains("ogg") && !is_opus) || mime.contains("mpeg") || mime.contains("mp3");
+
+    if is_lossless {
+        (5, eff_bps)
+    } else if is_opus && eff_bps >= 200_000 {
+        (4, eff_bps.saturating_add(10_000))
+    } else if is_aac_lc && eff_bps >= 200_000 {
+        (4, eff_bps)
+    } else if is_opus && eff_bps >= 100_000 {
+        (3, eff_bps)
+    } else if is_standard_compat {
+        (2, eff_bps)
+    } else {
+        (1, eff_bps)
     }
 }
 
 /// Apply the selection policy shared by all three tiers.
 ///
 /// Direct HTTP streams (`!is_hls`) are preferred over HLS manifests; HLS is
-/// only used if no direct stream is available. Audio prefers codecs decoded in
-/// pure Rust by Symphonia (AAC-LC in MP4, FLAC, WAV, MP3, Vorbis) over Opus/WebM,
-/// breaking ties by highest bitrate. Video prefers highest-bitrate muxed
-/// formats, falling back to the tallest video-only stream.
+/// only used if no direct stream is available. Audio ranks by audiophile
+/// fidelity: Lossless (FLAC/WAV) > Premium 256k Opus (itag 774) > Premium 256k
+/// AAC-LC (itag 141) > High-Fidelity 48 kHz Opus (>=100 kbps, itag 251) >
+/// AAC-LC (itag 140) / Vorbis / MP3 > HE-AAC / low-bitrate Opus. Video prefers
+/// highest-bitrate muxed formats, falling back to the tallest video-only stream.
 pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) -> Option<ResolvedStream> {
     let mut pool: Vec<&StreamCandidate> = candidates
         .iter()
@@ -964,12 +1017,12 @@ pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) ->
     } else {
         let mut audio_only: Vec<&StreamCandidate> =
             pool.iter().copied().filter(|c| c.has_audio && !c.has_video).collect();
-        audio_only.sort_by_key(|c| std::cmp::Reverse((audio_compat_tier(c), c.bitrate)));
+        audio_only.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
         if let Some(best) = audio_only.first() {
             return Some(to_resolved(best, false));
         }
         let mut any_audio: Vec<&StreamCandidate> = pool.iter().copied().filter(|c| c.has_audio).collect();
-        any_audio.sort_by_key(|c| std::cmp::Reverse((audio_compat_tier(c), c.bitrate)));
+        any_audio.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
         any_audio.first().map(|c| to_resolved(c, false))
     }
 }
@@ -982,6 +1035,8 @@ fn to_resolved(c: &StreamCandidate, is_video: bool) -> ResolvedStream {
         bitrate: c.bitrate,
         codec: c.codec.clone(),
         is_video,
+        sample_rate: c.sample_rate,
+        loudness_lkfs: c.loudness_lkfs,
     }
 }
 
@@ -1003,12 +1058,20 @@ mod tests {
             bitrate: 130_000,
             codec: "mp4a.40.2".into(),
             is_video: false,
+            sample_rate: Some(44_100),
+            loudness_lkfs: None,
         }
     }
 
     fn player_fixture() -> Value {
         json!({
             "playabilityStatus": { "status": "OK" },
+            "playerConfig": {
+                "audioConfig": {
+                    "trackAbsoluteLoudnessLkfs": -9.18,
+                    "perceptualLoudnessDb": -9.18
+                }
+            },
             "streamingData": {
                 "formats": [
                     { "itag": 18, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
@@ -1016,9 +1079,9 @@ mod tests {
                 ],
                 "adaptiveFormats": [
                     { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
-                      "bitrate": 130_000, "url": "https://audio-medium", "contentLength": "3400000" },
+                      "bitrate": 130_000, "audioSampleRate": "44100", "url": "https://audio-medium", "contentLength": "3400000" },
                     { "itag": 251, "mimeType": "audio/webm; codecs=\"opus\"",
-                      "bitrate": 160_000, "url": "https://audio-high" },
+                      "bitrate": 160_000, "audioSampleRate": "48000", "url": "https://audio-high" },
                     { "itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"",
                       "bitrate": 3_000_000, "url": "https://video-high" },
                     { "itag": 22, "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"",
@@ -1031,14 +1094,15 @@ mod tests {
     }
 
     #[test]
-    fn player_audio_prefers_symphonia_native_aac_over_opus() {
+    fn player_audio_prefers_native_hifi_opus_48khz_and_extracts_loudness() {
         let cands = candidates_from_player(&player_fixture());
         let audio = select_stream(&cands, false).expect("audio candidate");
-        assert_eq!(audio.url, "https://audio-medium");
-        assert_eq!(audio.mime_type, "audio/mp4");
-        assert_eq!(audio.codec, "mp4a.40.2");
-        assert_eq!(audio.bitrate, 130_000);
-        assert_eq!(audio.content_length, Some(3_400_000));
+        assert_eq!(audio.url, "https://audio-high");
+        assert_eq!(audio.mime_type, "audio/webm");
+        assert_eq!(audio.codec, "opus");
+        assert_eq!(audio.bitrate, 160_000);
+        assert_eq!(audio.sample_rate, Some(48_000));
+        assert!((audio.loudness_lkfs.expect("loudness") - (-9.18)).abs() < 0.01);
         assert!(!audio.is_video);
 
         let video = select_stream(&cands, true).expect("video candidate");
@@ -1049,58 +1113,58 @@ mod tests {
     }
 
     #[test]
-    fn audio_selection_ranks_aac_lc_he_aac_opus_and_hls_fallback() {
-        let he_vs_lc = vec![
-            StreamCandidate {
-                url: "https://opus".into(),
-                mime_type: "audio/webm".into(),
-                codec: "opus".into(),
-                bitrate: 200_000,
-                content_length: None,
-                has_audio: true,
-                has_video: false,
-                height: None,
-                is_hls: false,
-            },
-            StreamCandidate {
-                url: "https://he-aac".into(),
-                mime_type: "audio/mp4".into(),
-                codec: "mp4a.40.5".into(),
-                bitrate: 192_000,
-                content_length: None,
-                has_audio: true,
-                has_video: false,
-                height: None,
-                is_hls: false,
-            },
-            StreamCandidate {
-                url: "https://aac-lc".into(),
-                mime_type: "audio/mp4".into(),
-                codec: "mp4a.40.2".into(),
-                bitrate: 128_000,
-                content_length: None,
-                has_audio: true,
-                has_video: false,
-                height: None,
-                is_hls: false,
-            },
-        ];
-        assert_eq!(select_stream(&he_vs_lc, false).unwrap().url, "https://aac-lc");
-
-        let only_opus = vec![he_vs_lc[0].clone()];
-        assert_eq!(select_stream(&only_opus, false).unwrap().url, "https://opus");
-
-        let only_hls = vec![StreamCandidate {
-            url: "https://hls-only".into(),
-            mime_type: "audio/mp4".into(),
-            codec: "mp4a.40.2".into(),
-            bitrate: 128_000,
+    fn audio_selection_ranks_audiophile_tiers_and_hls_fallback() {
+        let cand = |url: &str, mime: &str, codec: &str, bitrate: u64, is_hls: bool| StreamCandidate {
+            url: url.into(),
+            mime_type: mime.into(),
+            codec: codec.into(),
+            bitrate,
             content_length: None,
             has_audio: true,
             has_video: false,
             height: None,
-            is_hls: true,
-        }];
+            is_hls,
+            sample_rate: Some(48_000),
+            loudness_lkfs: None,
+        };
+
+        let opus_774 = cand("https://opus-774", "audio/webm", "opus", 256_000, false);
+        let aac_141 = cand("https://aac-141", "audio/mp4", "mp4a.40.2", 256_000, false);
+        let opus_251 = cand("https://opus-251", "audio/webm", "opus", 160_000, false);
+        let aac_140 = cand("https://aac-140", "audio/mp4", "mp4a.40.2", 130_000, false);
+        let opus_249 = cand("https://opus-249", "audio/webm", "opus", 55_000, false);
+        let he_aac = cand("https://he-aac", "audio/mp4", "mp4a.40.5", 192_000, false);
+        let flac = cand("https://flac", "audio/flac", "flac", 900_000, false);
+
+        // Lossless FLAC beats all lossy formats.
+        assert_eq!(
+            select_stream(&[opus_774.clone(), flac], false).unwrap().url,
+            "https://flac"
+        );
+        // Premium 256k Opus (itag 774) beats Premium 256k AAC (itag 141) beats itag 251.
+        assert_eq!(
+            select_stream(&[aac_141.clone(), opus_774, opus_251.clone()], false)
+                .unwrap()
+                .url,
+            "https://opus-774"
+        );
+        // Premium 256k AAC (itag 141) beats standard 160k Opus (itag 251).
+        assert_eq!(
+            select_stream(&[opus_251.clone(), aac_141], false).unwrap().url,
+            "https://aac-141"
+        );
+        // Standard 160k Opus (itag 251) beats 130k AAC-LC (itag 140).
+        assert_eq!(
+            select_stream(&[aac_140.clone(), opus_251], false).unwrap().url,
+            "https://opus-251"
+        );
+        // 130k AAC-LC (itag 140) beats low-bitrate 55k Opus (itag 249) and HE-AAC.
+        assert_eq!(
+            select_stream(&[opus_249, he_aac, aac_140], false).unwrap().url,
+            "https://aac-140"
+        );
+
+        let only_hls = vec![cand("https://hls-only", "audio/mp4", "mp4a.40.2", 128_000, true)];
         assert_eq!(select_stream(&only_hls, false).unwrap().url, "https://hls-only");
     }
 
@@ -1210,6 +1274,8 @@ mod tests {
             has_video: true,
             height: Some(720),
             is_hls: false,
+            sample_rate: None,
+            loudness_lkfs: None,
         }];
         assert!(select_stream(&cands, false).is_none());
         assert!(select_stream(&cands, true).is_some());
