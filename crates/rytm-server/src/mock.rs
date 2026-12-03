@@ -1,0 +1,1287 @@
+//! In-memory [`RytmBackend`] used by router tests and as a zero-dependency development
+//! backend. State lives behind a `parking_lot::Mutex`; every mutating player operation
+//! optionally broadcasts a `WsEvent::State` when [`MockBackend::events`] is wired up.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use chrono::{SecondsFormat, Utc};
+use parking_lot::Mutex;
+use rytm_core::{
+    AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription, DailyListenCount,
+    ArtistCount, ListeningStats, LyricLine, LyricsBundle, MediaSource, MusicChartsData,
+    MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot,
+    PlaybackStatus, Playlist, QueueState, RepeatMode, SponsorSegment, Track, TrackCount,
+    VideoDetails, VideoItem, WsEvent,
+};
+use tokio::sync::broadcast;
+
+use crate::backend::{
+    BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat, PlayRequest, RytmBackend,
+    SpectrumFrame, StreamResolution,
+};
+
+/// One locally cached audio file tracked by the mock.
+#[derive(Debug, Clone)]
+struct CachedEntry {
+    path: PathBuf,
+    #[allow(dead_code)]
+    mime: String,
+    size: u64,
+}
+
+/// Mutable mock state.
+struct Inner {
+    config: AppConfig,
+    snapshot: PlaybackSnapshot,
+    liked: Vec<Track>,
+    playlists: Vec<Playlist>,
+    history: Vec<Track>,
+    watch_later: Vec<VideoItem>,
+    subscriptions: Vec<ChannelSubscription>,
+    cache_index: HashMap<String, CachedEntry>,
+}
+
+/// Rich in-memory [`RytmBackend`] — deterministic, network-free, fully inspectable.
+pub struct MockBackend {
+    inner: Mutex<Inner>,
+    cache_dir: PathBuf,
+    /// When set, mutating player operations broadcast `WsEvent`s through this channel.
+    pub events: Option<broadcast::Sender<WsEvent>>,
+    /// Value returned by [`RytmBackend::ram_mb`].
+    pub ram_mb: f32,
+    /// Value returned by [`RytmBackend::rustyoutube_compiled`].
+    pub rustyoutube_compiled: bool,
+    /// Base URL the streaming proxy is pointed at (tests point this at a stub upstream).
+    pub upstream_base: String,
+    /// Advertised `content_length` for resolved streams (`0` = unknown).
+    pub stream_content_length: u64,
+}
+
+impl MockBackend {
+    /// Create a mock whose cache writes land in `cache_dir`.
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                config: AppConfig::default(),
+                snapshot: PlaybackSnapshot::default(),
+                liked: Vec::new(),
+                playlists: Vec::new(),
+                history: Vec::new(),
+                watch_later: Vec::new(),
+                subscriptions: Vec::new(),
+                cache_index: HashMap::new(),
+            }),
+            cache_dir: cache_dir.into(),
+            events: None,
+            ram_mb: 42.5,
+            rustyoutube_compiled: true,
+            upstream_base: String::new(),
+            stream_content_length: 0,
+        }
+    }
+
+    /// Canonical demo tracks used across the mock's music endpoints.
+    pub fn seed_tracks() -> Vec<Track> {
+        vec![
+            Track {
+                id: "t1".to_string(),
+                title: "Neon Rainfall".to_string(),
+                artist: "Luna Waves".to_string(),
+                artist_id: Some("ar-luna".to_string()),
+                album: Some("Midnight Drive".to_string()),
+                album_id: Some("al-midnight".to_string()),
+                duration_ms: 184_000,
+                thumbnail_url: "https://i.ytimg.com/vi/t1/hqdefault.jpg".to_string(),
+                is_explicit: false,
+                is_liked: false,
+                is_cached: false,
+                source: MediaSource::YouTubeMusic,
+            },
+            Track {
+                id: "t2".to_string(),
+                title: "Glass Corridor".to_string(),
+                artist: "Ivory Static".to_string(),
+                artist_id: Some("ar-ivory".to_string()),
+                album: Some("Signal Bloom".to_string()),
+                album_id: Some("al-signal".to_string()),
+                duration_ms: 201_000,
+                thumbnail_url: "https://i.ytimg.com/vi/t2/hqdefault.jpg".to_string(),
+                is_explicit: true,
+                is_liked: false,
+                is_cached: false,
+                source: MediaSource::YouTubeMusic,
+            },
+            Track {
+                id: "t3".to_string(),
+                title: "Velvet Machine".to_string(),
+                artist: "Nova Club".to_string(),
+                artist_id: Some("ar-nova".to_string()),
+                album: None,
+                album_id: None,
+                duration_ms: 172_500,
+                thumbnail_url: "https://i.ytimg.com/vi/t3/hqdefault.jpg".to_string(),
+                is_explicit: false,
+                is_liked: false,
+                is_cached: false,
+                source: MediaSource::YouTubeMusic,
+            },
+            Track {
+                id: "t4".to_string(),
+                title: "Live at Sumida Triphony".to_string(),
+                artist: "Nova Club".to_string(),
+                artist_id: Some("ar-nova".to_string()),
+                album: None,
+                album_id: None,
+                duration_ms: 1_240_000,
+                thumbnail_url: "https://i.ytimg.com/vi/t4/hqdefault.jpg".to_string(),
+                is_explicit: false,
+                is_liked: false,
+                is_cached: false,
+                source: MediaSource::YouTube,
+            },
+        ]
+    }
+
+    fn with_inner<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+        f(&mut self.inner.lock())
+    }
+
+    fn emit(&self, event: WsEvent) {
+        if let Some(sender) = &self.events {
+            let _ = sender.send(event);
+        }
+    }
+
+    fn emit_state(&self, snapshot: &PlaybackSnapshot) {
+        self.emit(WsEvent::State(snapshot.clone()));
+    }
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn stub_track(id: &str) -> Track {
+    Track {
+        id: id.to_string(),
+        title: format!("Track {id}"),
+        artist: "Unknown Artist".to_string(),
+        artist_id: None,
+        album: None,
+        album_id: None,
+        duration_ms: 180_000,
+        thumbnail_url: String::new(),
+        is_explicit: false,
+        is_liked: false,
+        is_cached: false,
+        source: MediaSource::YouTubeMusic,
+    }
+}
+
+fn stub_video(id: &str) -> VideoItem {
+    VideoItem {
+        id: id.to_string(),
+        title: format!("Video {id}"),
+        channel: "Unknown Channel".to_string(),
+        channel_id: None,
+        channel_avatar: None,
+        duration_ms: 300_000,
+        view_count_text: None,
+        published_text: None,
+        thumbnail_url: String::new(),
+        description: None,
+        is_short: false,
+        chapters: Vec::new(),
+    }
+}
+
+fn apply_play(inner: &mut Inner, request: PlayRequest) {
+    let wants_video = request.video.is_some() || request.video_id.is_some();
+    let axis = request
+        .axis
+        .unwrap_or(if wants_video { AppAxis::YouTube } else { AppAxis::Music });
+    inner.snapshot.axis = axis;
+
+    let track = request.track;
+    let mut video = request.video;
+    if track.is_none() && video.is_none() {
+        if let Some(video_id) = request.video_id.as_deref() {
+            video = Some(stub_video(video_id));
+        }
+    }
+
+    let append = request.append_queue.unwrap_or(false);
+    if let Some(t) = track.as_ref() {
+        if append {
+            let existing = inner
+                .snapshot
+                .queue
+                .items
+                .iter()
+                .position(|item| item.id == t.id);
+            let index = match existing {
+                Some(pos) => Some(pos),
+                None => {
+                    inner.snapshot.queue.items.push(t.clone());
+                    Some(inner.snapshot.queue.items.len() - 1)
+                }
+            };
+            inner.snapshot.queue.current_index = index;
+        } else {
+            inner.snapshot.queue.items = vec![t.clone()];
+            inner.snapshot.queue.current_index = Some(0);
+        }
+        inner.snapshot.duration_ms = t.duration_ms;
+        inner.history.push(t.clone());
+    } else if let Some(v) = video.as_ref() {
+        inner.snapshot.queue.items.clear();
+        inner.snapshot.queue.current_index = None;
+        inner.snapshot.duration_ms = v.duration_ms;
+    }
+
+    inner.snapshot.current_track = track;
+    inner.snapshot.current_video = video;
+    inner.snapshot.position_ms = request.position_ms.unwrap_or(0);
+    inner.snapshot.status = PlaybackStatus::Playing;
+    inner.snapshot.codec_info = if axis == AppAxis::YouTube {
+        "h264 (mp4)".to_string()
+    } else {
+        "aac (mp4)".to_string()
+    };
+    inner.snapshot.cache_hit = false;
+}
+
+fn apply_pause(inner: &mut Inner) {
+    inner.snapshot.status = PlaybackStatus::Paused;
+}
+
+fn apply_resume(inner: &mut Inner) {
+    inner.snapshot.status = PlaybackStatus::Playing;
+}
+
+fn apply_next(inner: &mut Inner) {
+    let queue = inner.snapshot.queue.clone();
+    let len = queue.items.len();
+    if len == 0 {
+        inner.snapshot.status = PlaybackStatus::Stopped;
+        inner.snapshot.position_ms = 0;
+        inner.snapshot.current_track = None;
+        return;
+    }
+
+    let current = queue.current_index.unwrap_or(0);
+    let at_end = current + 1 >= len;
+    if queue.repeat == RepeatMode::Off && at_end {
+        inner.snapshot.status = PlaybackStatus::Stopped;
+        inner.snapshot.position_ms = inner.snapshot.duration_ms;
+        return;
+    }
+
+    let next_index = match queue.repeat {
+        RepeatMode::One => current,
+        RepeatMode::All => (current + 1) % len,
+        RepeatMode::Off => current + 1,
+    };
+
+    inner.snapshot.queue.current_index = Some(next_index);
+    if let Some(track) = queue.items.get(next_index).cloned() {
+        inner.snapshot.current_track = Some(track.clone());
+        inner.snapshot.current_video = None;
+        inner.snapshot.duration_ms = track.duration_ms;
+        inner.history.push(track);
+    }
+    inner.snapshot.position_ms = 0;
+    inner.snapshot.status = PlaybackStatus::Playing;
+}
+
+fn apply_prev(inner: &mut Inner) {
+    let queue = inner.snapshot.queue.clone();
+    if queue.items.is_empty() {
+        inner.snapshot.status = PlaybackStatus::Stopped;
+        inner.snapshot.position_ms = 0;
+        return;
+    }
+
+    let current = queue.current_index.unwrap_or(0);
+    let prev_index = if current == 0 { 0 } else { current - 1 };
+
+    inner.snapshot.queue.current_index = Some(prev_index);
+    if let Some(track) = queue.items.get(prev_index).cloned() {
+        inner.snapshot.current_track = Some(track.clone());
+        inner.snapshot.current_video = None;
+        inner.snapshot.duration_ms = track.duration_ms;
+        inner.history.push(track);
+    }
+    inner.snapshot.position_ms = 0;
+    inner.snapshot.status = PlaybackStatus::Playing;
+}
+
+fn apply_enqueue(inner: &mut Inner, request: EnqueueRequest) {
+    let start = inner.snapshot.queue.items.len();
+    inner.snapshot.queue.items.extend(request.tracks.iter().cloned());
+    if let Some(shuffle) = request.shuffle {
+        inner.snapshot.queue.shuffle = shuffle;
+    }
+    if let Some(repeat) = request.repeat {
+        inner.snapshot.queue.repeat = repeat;
+    }
+    inner.snapshot.queue.autoplay_radio = request
+        .autoplay_radio
+        .unwrap_or(inner.snapshot.queue.autoplay_radio);
+
+    if request.play_now.unwrap_or(false) {
+        if let Some(first) = request.tracks.first() {
+            let track = first.clone();
+            inner.snapshot.queue.current_index = Some(start);
+            inner.snapshot.current_track = Some(track.clone());
+            inner.snapshot.current_video = None;
+            inner.snapshot.duration_ms = track.duration_ms;
+            inner.history.push(track);
+            inner.snapshot.position_ms = 0;
+            inner.snapshot.status = PlaybackStatus::Playing;
+        }
+    }
+}
+
+fn apply_reorder(inner: &mut Inner, from: usize, to: usize) -> Result<(), BackendError> {
+    let queue = &mut inner.snapshot.queue;
+    let len = queue.items.len();
+    if from >= len || to >= len {
+        return Err(BackendError::bad_request(format!(
+            "queue index out of range (len {len})"
+        )));
+    }
+    let item = queue.items.remove(from);
+    queue.items.insert(to, item);
+    queue.current_index = match queue.current_index {
+        Some(current) if current == from => Some(to),
+        Some(current) if from < current && to >= current => Some(current - 1),
+        Some(current) if from > current && to <= current => Some(current + 1),
+        other => other,
+    };
+    Ok(())
+}
+
+fn apply_remove(inner: &mut Inner, index: usize) -> Result<(), BackendError> {
+    let queue = &mut inner.snapshot.queue;
+    let len = queue.items.len();
+    if index >= len {
+        return Err(BackendError::bad_request(format!(
+            "queue index out of range (len {len})"
+        )));
+    }
+    queue.items.remove(index);
+    queue.current_index = match queue.current_index {
+        Some(current) if index < current => Some(current - 1),
+        Some(current) if index == current => {
+            if queue.items.is_empty() {
+                None
+            } else {
+                Some(current.min(queue.items.len() - 1))
+            }
+        }
+        other => other,
+    };
+    Ok(())
+}
+
+fn apply_handoff(
+    inner: &mut Inner,
+    to_axis: AppAxis,
+    media_id: Option<String>,
+    position_ms: Option<u64>,
+) -> rytm_core::HandoffPayload {
+    let from_axis = inner.snapshot.axis;
+    let was_playing = matches!(inner.snapshot.status, PlaybackStatus::Playing);
+
+    inner.snapshot.axis = to_axis;
+    match media_id.as_deref() {
+        Some(id) if to_axis == AppAxis::YouTube => {
+            let video = stub_video(id);
+            inner.snapshot.duration_ms = video.duration_ms;
+            inner.snapshot.current_video = Some(video);
+            inner.snapshot.current_track = None;
+            inner.snapshot.queue.items.clear();
+            inner.snapshot.queue.current_index = None;
+        }
+        Some(id) => {
+            let track = stub_track(id);
+            inner.snapshot.duration_ms = track.duration_ms;
+            inner.snapshot.current_track = Some(track);
+            inner.snapshot.current_video = None;
+        }
+        None => {}
+    }
+
+    let position = position_ms.unwrap_or(0);
+    inner.snapshot.position_ms = position;
+    inner.snapshot.status = if was_playing {
+        PlaybackStatus::Playing
+    } else {
+        PlaybackStatus::Paused
+    };
+
+    rytm_core::HandoffPayload {
+        from_axis,
+        to_axis,
+        media_id: media_id.unwrap_or_default(),
+        position_ms: position,
+        was_playing,
+    }
+}
+
+fn render_m3u8(playlist: &Playlist) -> String {
+    let mut out = String::from("#EXTM3U\n");
+    out.push_str("#PLAYLIST:");
+    out.push_str(&playlist.name);
+    out.push('\n');
+    for track in &playlist.tracks {
+        out.push_str(&format!(
+            "#EXTINF:{},{} - {}\n",
+            track.duration_ms, track.artist, track.title
+        ));
+        out.push_str(&format!(
+            "https://music.youtube.com/watch?v={}\n",
+            track.id
+        ));
+    }
+    out
+}
+
+fn sanitize_cache_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// File extension used by the mock cache for a given MIME type.
+fn ext_for_mime(mime_type: &str) -> &'static str {
+    let base = mime_type.split(';').next().unwrap_or("").trim();
+    match base {
+        "audio/mp4" | "audio/x-m4a" | "audio/mp4a-latm" => "m4a",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/webm" => "weba",
+        "video/webm" => "webm",
+        "audio/ogg" | "application/ogg" => "ogg",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "video/mp4" => "mp4",
+        _ => "bin",
+    }
+}
+
+impl RytmBackend for MockBackend {
+    fn ram_mb(&self) -> BoxedFut<'_, BackendResult<f32>> {
+        Box::pin(async move { Ok(self.ram_mb) })
+    }
+
+    fn rustyoutube_compiled(&self) -> BoxedFut<'_, BackendResult<bool>> {
+        Box::pin(async move { Ok(self.rustyoutube_compiled) })
+    }
+
+    fn get_config(&self) -> BoxedFut<'_, BackendResult<AppConfig>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.config.clone())) })
+    }
+
+    fn update_config(&self, config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                inner.config = config.clone();
+                config.clone()
+            }))
+        })
+    }
+
+    fn music_home(&self) -> BoxedFut<'_, BackendResult<MusicHomeData>> {
+        Box::pin(async move {
+            let seeds = Self::seed_tracks();
+            Ok(MusicHomeData {
+                quick_picks: seeds.iter().take(3).cloned().collect(),
+                sections: vec![MusicHomeSection {
+                    title: "Made for you".to_string(),
+                    items: seeds.iter().skip(1).cloned().collect(),
+                }],
+                featured_playlists: vec![MusicShelfPlaylist {
+                    id: "pl-focus".to_string(),
+                    title: "Focus Flow".to_string(),
+                    subtitle: Some("Instrumental beats".to_string()),
+                    thumbnail_url: "https://i.ytimg.com/vi/pl-focus/hqdefault.jpg".to_string(),
+                }],
+            })
+        })
+    }
+
+    fn music_charts(&self, country: String) -> BoxedFut<'_, BackendResult<MusicChartsData>> {
+        Box::pin(async move {
+            let seeds = Self::seed_tracks();
+            Ok(MusicChartsData {
+                country,
+                top_tracks: seeds.clone(),
+                trending_videos: seeds,
+                genres: vec![
+                    "pop".to_string(),
+                    "rock".to_string(),
+                    "electronic".to_string(),
+                ],
+            })
+        })
+    }
+
+    fn music_search(
+        &self,
+        query: String,
+        filter: String,
+    ) -> BoxedFut<'_, BackendResult<MusicSearchResults>> {
+        Box::pin(async move {
+            let q = query.to_lowercase();
+            let mut tracks: Vec<Track> = Self::seed_tracks()
+                .into_iter()
+                .filter(|track| {
+                    q.is_empty()
+                        || track.title.to_lowercase().contains(&q)
+                        || track.artist.to_lowercase().contains(&q)
+                })
+                .collect();
+            match filter.as_str() {
+                "songs" | "songs_videos" => {}
+                "videos" => tracks.retain(|track| track.source == MediaSource::YouTube),
+                _ => {}
+            }
+            let playlists = if matches!(filter.as_str(), "all" | "playlists") {
+                vec![MusicShelfPlaylist {
+                    id: "pl-focus".to_string(),
+                    title: "Focus Flow".to_string(),
+                    subtitle: None,
+                    thumbnail_url: "https://i.ytimg.com/vi/pl-focus/hqdefault.jpg".to_string(),
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(MusicSearchResults {
+                query,
+                tracks,
+                playlists,
+            })
+        })
+    }
+
+    fn music_radio(&self, id: String) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
+        Box::pin(async move {
+            Ok((0..5)
+                .map(|i| {
+                    let mut track = stub_track(&format!("radio-{id}-{i}"));
+                    track.title = format!("Radio pick {i} for {id}");
+                    track
+                })
+                .collect())
+        })
+    }
+
+    fn music_playlist(&self, id: String) -> BoxedFut<'_, BackendResult<Playlist>> {
+        Box::pin(async move {
+            let local = self
+                .with_inner(|inner| {
+                    inner
+                        .playlists
+                        .iter()
+                        .find(|playlist| playlist.id == id)
+                        .cloned()
+                });
+            if let Some(playlist) = local {
+                return Ok(playlist);
+            }
+            Ok(Playlist {
+                id: id.clone(),
+                name: format!("Playlist {id}"),
+                description: None,
+                cover_url: None,
+                tracks: Self::seed_tracks(),
+                created_at: now_iso(),
+                updated_at: now_iso(),
+            })
+        })
+    }
+
+    fn palette_for_url(
+        &self,
+        id: String,
+        _url: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<AdaptivePalette>> {
+        Box::pin(async move {
+            let hue = id.bytes().map(|b| b as u32).sum::<u32>() % 360;
+            Ok(AdaptivePalette {
+                ambient_primary: format!("oklch(0.28 0.09 {hue})"),
+                ambient_secondary: format!("oklch(0.22 0.07 {})", (hue + 300) % 360),
+                accent_luminous: format!("oklch(0.76 0.16 {})", (hue + 40) % 360),
+                surface_tint: format!("oklch(0.16 0.03 {})", (hue + 280) % 360),
+                is_light_art: hue % 2 == 0,
+            })
+        })
+    }
+
+    fn youtube_search(
+        &self,
+        query: String,
+        hide_shorts: bool,
+    ) -> BoxedFut<'_, BackendResult<Vec<VideoItem>>> {
+        Box::pin(async move {
+            let mut items = Vec::new();
+            for i in 0..6u32 {
+                items.push(VideoItem {
+                    id: format!("yt-{i}"),
+                    title: format!("{query} — result {i}"),
+                    channel: format!("Channel {i}"),
+                    channel_id: Some(format!("ch-{i}")),
+                    channel_avatar: None,
+                    duration_ms: 60_000 * (i as u64 + 1),
+                    view_count_text: Some(format!("{} views", 1_000 * (i + 1))),
+                    published_text: Some("2 days ago".to_string()),
+                    thumbnail_url: format!("https://i.ytimg.com/vi/yt-{i}/hqdefault.jpg"),
+                    description: None,
+                    is_short: i % 3 == 0,
+                    chapters: Vec::new(),
+                });
+            }
+            if hide_shorts {
+                items.retain(|item| !item.is_short);
+            }
+            Ok(items)
+        })
+    }
+
+    fn youtube_video(&self, id: String) -> BoxedFut<'_, BackendResult<VideoDetails>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(BackendError::not_found("empty video id"));
+            }
+            Ok(VideoDetails {
+                video: stub_video(&id),
+                related: vec![stub_video(&format!("{id}-rel-1")), stub_video(&format!("{id}-rel-2"))],
+                has_music_counterpart: id.starts_with('m'),
+            })
+        })
+    }
+
+    fn youtube_subscriptions(&self) -> BoxedFut<'_, BackendResult<Vec<ChannelSubscription>>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| inner.subscriptions.clone()))
+        })
+    }
+
+    fn youtube_subscribe(
+        &self,
+        channel_id: String,
+        name: String,
+        avatar_url: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<ChannelSubscription>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                let subscription = ChannelSubscription {
+                    channel_id: channel_id.clone(),
+                    name: name.clone(),
+                    avatar_url: avatar_url.clone(),
+                    subscribed_at: now_iso(),
+                };
+                if let Some(existing) = inner
+                    .subscriptions
+                    .iter_mut()
+                    .find(|sub| sub.channel_id == channel_id)
+                {
+                    *existing = subscription.clone();
+                } else {
+                    inner.subscriptions.push(subscription.clone());
+                }
+                subscription
+            }))
+        })
+    }
+
+    fn youtube_unsubscribe(&self, channel_id: String) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                inner
+                    .subscriptions
+                    .retain(|sub| sub.channel_id != channel_id);
+            });
+            Ok(())
+        })
+    }
+
+    fn youtube_feed(&self) -> BoxedFut<'_, BackendResult<Vec<VideoItem>>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                let mut items = inner.watch_later.clone();
+                for subscription in &inner.subscriptions {
+                    items.push(stub_video(&format!("feed-{}", subscription.channel_id)));
+                }
+                items
+            }))
+        })
+    }
+
+    fn youtube_watch_later(&self) -> BoxedFut<'_, BackendResult<Vec<VideoItem>>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.watch_later.clone())) })
+    }
+
+    fn youtube_add_watch_later(&self, item: VideoItem) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                inner.watch_later.retain(|existing| existing.id != item.id);
+                inner.watch_later.push(item);
+            });
+            Ok(())
+        })
+    }
+
+    fn youtube_remove_watch_later(&self, id: String) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| inner.watch_later.retain(|item| item.id != id));
+            Ok(())
+        })
+    }
+
+    fn snapshot(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.snapshot.clone())) })
+    }
+
+    fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                apply_play(inner, request);
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn pause(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                apply_pause(inner);
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn resume(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                apply_resume(inner);
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn next(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                apply_next(inner);
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn prev(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                apply_prev(inner);
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                let duration = inner.snapshot.duration_ms;
+                inner.snapshot.position_ms = if duration > 0 {
+                    position_ms.min(duration)
+                } else {
+                    position_ms
+                };
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn set_volume(
+        &self,
+        volume: Option<f32>,
+        muted: Option<bool>,
+        playback_rate: Option<f32>,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                if let Some(v) = volume {
+                    inner.snapshot.volume = v.clamp(0.0, 1.0);
+                }
+                if let Some(m) = muted {
+                    inner.snapshot.muted = m;
+                }
+                if let Some(rate) = playback_rate {
+                    inner.snapshot.playback_rate = rate.clamp(0.25, 2.0);
+                }
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn set_eq(&self, eq: rytm_core::EqSettings) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                inner.snapshot.eq = eq.clone();
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn set_ab_loop(
+        &self,
+        a_ms: Option<u64>,
+        b_ms: Option<u64>,
+        clear: bool,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                let loop_range = if clear {
+                    None
+                } else {
+                    let duration = inner.snapshot.duration_ms;
+                    Some((a_ms.unwrap_or(0), b_ms.unwrap_or(duration)))
+                };
+                inner.snapshot.ab_loop = loop_range;
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn get_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.snapshot.queue.clone())) })
+    }
+
+    fn enqueue(&self, request: EnqueueRequest) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            let queue = self.with_inner(|inner| {
+                apply_enqueue(inner, request);
+                inner.snapshot.queue.clone()
+            });
+            self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
+            Ok(queue)
+        })
+    }
+
+    fn reorder_queue(
+        &self,
+        from_index: usize,
+        to_index: usize,
+    ) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            let result = self.with_inner(|inner| {
+                apply_reorder(inner, from_index, to_index)?;
+                Ok(inner.snapshot.queue.clone())
+            });
+            if result.is_ok() {
+                self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
+            }
+            result
+        })
+    }
+
+    fn remove_queue_item(&self, index: usize) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            let result = self.with_inner(|inner| {
+                apply_remove(inner, index)?;
+                Ok(inner.snapshot.queue.clone())
+            });
+            if result.is_ok() {
+                self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
+            }
+            result
+        })
+    }
+
+    fn handoff(
+        &self,
+        to_axis: AppAxis,
+        media_id: Option<String>,
+        position_ms: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let (snapshot, payload) = self.with_inner(|inner| {
+                let payload = apply_handoff(inner, to_axis, media_id, position_ms);
+                (inner.snapshot.clone(), payload)
+            });
+            self.emit(WsEvent::Handoff(payload));
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn spectrum(&self) -> BoxedFut<'_, BackendResult<SpectrumFrame>> {
+        Box::pin(async move {
+            let position_ms = self.with_inner(|inner| inner.snapshot.position_ms);
+            let bands: Vec<f32> = (0..64)
+                .map(|band| {
+                    let t = position_ms as f32 / 1000.0 + band as f32 * 0.37;
+                    let value = (t.sin() * 0.5 + 0.5) * 0.85 + 0.05;
+                    value.min(1.0)
+                })
+                .collect();
+            Ok(SpectrumFrame {
+                bands,
+                peak: 0.9,
+                position_ms,
+            })
+        })
+    }
+
+    fn list_liked(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.liked.clone())) })
+    }
+
+    fn toggle_like(&self, track: Track) -> BoxedFut<'_, BackendResult<bool>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                if let Some(pos) = inner.liked.iter().position(|liked| liked.id == track.id) {
+                    inner.liked.remove(pos);
+                    false
+                } else {
+                    let mut liked = track.clone();
+                    liked.is_liked = true;
+                    inner.liked.push(liked);
+                    true
+                }
+            }))
+        })
+    }
+
+    fn list_playlists(&self) -> BoxedFut<'_, BackendResult<Vec<Playlist>>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.playlists.clone())) })
+    }
+
+    fn create_playlist(
+        &self,
+        name: String,
+        description: Option<String>,
+        tracks: Vec<Track>,
+    ) -> BoxedFut<'_, BackendResult<Playlist>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                let playlist = Playlist {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: name.clone(),
+                    description: description.clone(),
+                    cover_url: None,
+                    tracks: tracks.clone(),
+                    created_at: now_iso(),
+                    updated_at: now_iso(),
+                };
+                inner.playlists.push(playlist.clone());
+                playlist
+            }))
+        })
+    }
+
+    fn add_playlist_track(
+        &self,
+        playlist_id: String,
+        track: Track,
+    ) -> BoxedFut<'_, BackendResult<Playlist>> {
+        Box::pin(async move {
+            self.with_inner(|inner| match inner.playlists.iter_mut().find(|p| p.id == playlist_id)
+            {
+                Some(playlist) => {
+                    playlist.tracks.push(track.clone());
+                    playlist.updated_at = now_iso();
+                    Ok(playlist.clone())
+                }
+                None => Err(BackendError::not_found(format!("playlist {playlist_id}"))),
+            })
+        })
+    }
+
+    fn delete_playlist(&self, playlist_id: String) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            let removed = self.with_inner(|inner| {
+                let pos = inner
+                    .playlists
+                    .iter()
+                    .position(|playlist| playlist.id == playlist_id);
+                if let Some(pos) = pos {
+                    inner.playlists.remove(pos);
+                }
+                pos
+            });
+            if removed.is_some() {
+                Ok(())
+            } else {
+                Err(BackendError::not_found(format!("playlist {playlist_id}")))
+            }
+        })
+    }
+
+    fn export_playlist(
+        &self,
+        playlist_id: String,
+        format: ExportFormat,
+    ) -> BoxedFut<'_, BackendResult<String>> {
+        Box::pin(async move {
+            let playlist = self
+                .with_inner(|inner| {
+                    inner
+                        .playlists
+                        .iter()
+                        .find(|playlist| playlist.id == playlist_id)
+                        .cloned()
+                })
+                .ok_or_else(|| BackendError::not_found(format!("playlist {playlist_id}")))?;
+            Ok(match format {
+                ExportFormat::M3u8 => render_m3u8(&playlist),
+                ExportFormat::Json => serde_json::to_string_pretty(&playlist)
+                    .unwrap_or_else(|_| "{}".to_string()),
+            })
+        })
+    }
+
+    fn history(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.history.clone())) })
+    }
+
+    fn stats(&self) -> BoxedFut<'_, BackendResult<ListeningStats>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                let mut artists: BTreeMap<String, ArtistCount> = BTreeMap::new();
+                let mut tracks: BTreeMap<String, TrackCount> = BTreeMap::new();
+                let mut total_listen_ms = 0u64;
+                for track in &inner.history {
+                    total_listen_ms += track.duration_ms;
+                    let artist = artists
+                        .entry(track.artist.clone())
+                        .or_insert_with(|| ArtistCount {
+                            artist: track.artist.clone(),
+                            play_count: 0,
+                            total_ms: 0,
+                        });
+                    artist.play_count += 1;
+                    artist.total_ms += track.duration_ms;
+
+                    let entry = tracks
+                        .entry(track.id.clone())
+                        .or_insert_with(|| TrackCount {
+                            track: track.clone(),
+                            play_count: 0,
+                        });
+                    entry.play_count += 1;
+                }
+
+                let mut top_artists: Vec<ArtistCount> = artists.into_values().collect();
+                top_artists.sort_by(|a, b| {
+                    b.play_count
+                        .cmp(&a.play_count)
+                        .then_with(|| a.artist.cmp(&b.artist))
+                });
+                top_artists.truncate(10);
+
+                let mut top_tracks: Vec<TrackCount> = tracks.into_values().collect();
+                top_tracks.sort_by(|a, b| b.play_count.cmp(&a.play_count));
+                top_tracks.truncate(10);
+
+                let total_plays = inner.history.len() as u64;
+                let daily_counts = if total_plays > 0 {
+                    vec![DailyListenCount {
+                        date: Utc::now().date_naive().to_string(),
+                        play_count: total_plays,
+                        total_ms: total_listen_ms,
+                    }]
+                } else {
+                    Vec::new()
+                };
+
+                ListeningStats {
+                    total_plays,
+                    total_listen_ms,
+                    top_artists,
+                    top_tracks,
+                    daily_counts,
+                }
+            }))
+        })
+    }
+
+    fn cache_summary(&self) -> BoxedFut<'_, BackendResult<CacheSummary>> {
+        Box::pin(async move {
+            let cache_dir = self.cache_dir.clone();
+            Ok(self.with_inner(|inner| CacheSummary {
+                entry_count: inner.cache_index.len(),
+                total_bytes: inner.cache_index.values().map(|entry| entry.size).sum(),
+                max_bytes: inner.config.cache_max_mb * 1024 * 1024,
+                cache_dir: cache_dir.display().to_string(),
+            }))
+        })
+    }
+
+    fn clear_cache(&self) -> BoxedFut<'_, BackendResult<CacheSummary>> {
+        Box::pin(async move {
+            let removed: Vec<PathBuf> = self.with_inner(|inner| {
+                let paths: Vec<PathBuf> = inner
+                    .cache_index
+                    .values()
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                inner.cache_index.clear();
+                paths
+            });
+            for path in removed {
+                let _ = std::fs::remove_file(path);
+            }
+            self.cache_summary().await
+        })
+    }
+
+    fn lyrics(
+        &self,
+        id: String,
+        title: Option<String>,
+        artist: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(BackendError::not_found("empty track id"));
+            }
+            let title = title.unwrap_or_else(|| "Unknown Title".to_string());
+            let artist = artist.unwrap_or_else(|| "Unknown Artist".to_string());
+            let total = duration_ms.unwrap_or(180_000).max(30_000);
+            let step = total / 3;
+            let texts = [
+                format!("{artist} — {title}"),
+                "Verse line one".to_string(),
+                "Chorus, lift me higher".to_string(),
+                "Outro fades to static".to_string(),
+            ];
+            let lines: Vec<LyricLine> = texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| LyricLine {
+                    time_ms: step * i as u64,
+                    end_ms: if i + 1 < texts.len() {
+                        Some(step * (i as u64 + 1))
+                    } else {
+                        Some(total)
+                    },
+                    text: text.clone(),
+                    translation: None,
+                })
+                .collect();
+            Ok(LyricsBundle {
+                track_id: id,
+                synced: true,
+                source: "rytm-mock".to_string(),
+                lines,
+                plain: Some(texts.join("\n")),
+            })
+        })
+    }
+
+    fn sponsorblock(
+        &self,
+        _id: String,
+        _axis: Option<AppAxis>,
+    ) -> BoxedFut<'_, BackendResult<Vec<SponsorSegment>>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn resolve_stream(
+        &self,
+        id: String,
+        is_video: bool,
+    ) -> BoxedFut<'_, BackendResult<StreamResolution>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(BackendError::not_found("empty media id"));
+            }
+            let kind = if is_video { "video" } else { "audio" };
+            let base = if self.upstream_base.is_empty() {
+                "https://upstream.invalid".to_string()
+            } else {
+                self.upstream_base.clone()
+            };
+            Ok(StreamResolution {
+                url: format!("{base}/stream/{kind}/{id}"),
+                mime_type: if is_video {
+                    "video/mp4".to_string()
+                } else {
+                    "audio/mp4".to_string()
+                },
+                content_length: (self.stream_content_length > 0)
+                    .then_some(self.stream_content_length),
+                bitrate: if is_video { 2_500_000 } else { 128_000 },
+                codec: if is_video { "h264".to_string() } else { "aac".to_string() },
+                is_video,
+            })
+        })
+    }
+
+    fn get_cached_audio_path(&self, id: String) -> BoxedFut<'_, Option<PathBuf>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                inner
+                    .cache_index
+                    .get(&id)
+                    .map(|entry| entry.path.clone())
+                    .filter(|path| Path::new(path).exists())
+            })
+        })
+    }
+
+    fn store_cached_audio(
+        &self,
+        id: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> BoxedFut<'_, BackendResult<PathBuf>> {
+        Box::pin(async move {
+            let dir = self.cache_dir.clone();
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| BackendError::Internal(format!("cache mkdir failed: {e}")))?;
+            let path = dir.join(format!("{}.{}", sanitize_cache_id(&id), ext_for_mime(&mime_type)));
+            std::fs::write(&path, &bytes)
+                .map_err(|e| BackendError::Internal(format!("cache write failed: {e}")))?;
+            self.with_inner(|inner| {
+                inner.cache_index.insert(
+                    id.clone(),
+                    CachedEntry {
+                        path: path.clone(),
+                        mime: mime_type.clone(),
+                        size: bytes.len() as u64,
+                    },
+                );
+            });
+            Ok(path)
+        })
+    }
+}

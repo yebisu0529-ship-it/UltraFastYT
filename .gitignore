@@ -1,0 +1,8 @@
+/target
+**/*.db
+**/*.db-wal
+**/*.db-shm
+/dist
+Cargo.lock
+.DS_Store
+Thumbs.db

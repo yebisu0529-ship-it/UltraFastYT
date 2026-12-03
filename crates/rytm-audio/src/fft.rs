@@ -1,0 +1,288 @@
+//! Real-time spectrum analysis for the visualizer.
+//!
+//! A 2048-point Hann-windowed FFT over the mixed-down mono signal, folded into
+//! 64 logarithmically spaced frequency bands between 20 Hz and 20 kHz, each
+//! normalized to `0.0..=1.0`, smoothed with a fast attack / graceful decay and
+//! reduced to a scalar peak.
+
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// FFT frame length.
+pub const FFT_SIZE: usize = 2048;
+/// Number of logarithmically spaced output bands.
+pub const NUM_BANDS: usize = 64;
+/// Lower edge of the displayed spectrum (Hz).
+pub const F_MIN_HZ: f64 = 20.0;
+/// Upper edge of the displayed spectrum (Hz).
+pub const F_MAX_HZ: f64 = 20_000.0;
+/// Multiplier applied on every band edge step (`F_MAX / F_MIN`, split in 64 bands).
+const BAND_RATIO: f64 = F_MAX_HZ / F_MIN_HZ;
+/// How fast a band jumps toward a new value (attack blend factor per frame).
+const ATTACK_BLEND: f32 = 0.55;
+/// How fast a band falls back when the signal leaves (decay multiplier per frame).
+const DECAY_FACTOR: f32 = 0.80;
+
+/// Log-spaced band index for a frequency, the inverse of the analyzer's bin
+/// mapping. Useful for tests and for highlighting UI regions.
+pub fn band_index_for(freq_hz: f32, sample_rate: u32) -> usize {
+    let freq = f64::from(freq_hz).clamp(F_MIN_HZ, F_MAX_HZ.min(f64::from(sample_rate) / 2.0));
+    let t = freq / F_MIN_HZ;
+    let raw = (NUM_BANDS as f64) * t.ln() / BAND_RATIO.ln();
+    raw.clamp(0.0, (NUM_BANDS - 1) as f64) as usize
+}
+
+/// Real-time FFT spectrum analyzer.
+pub struct SpectrumAnalyzer {
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    /// Mixed-down mono history (bounded ring in a deque).
+    mono: VecDeque<f32>,
+    scratch: Vec<Complex<f32>>,
+    channel_count: usize,
+    sample_rate: u32,
+    band_magnitudes: Vec<f32>,
+    smoothed: Vec<f32>,
+    peak: f32,
+}
+
+impl SpectrumAnalyzer {
+    /// Analyzer for interleaved stereo input at `sample_rate` Hz.
+    pub fn new(sample_rate: u32) -> Self {
+        Self::new_with_channels(sample_rate, 2)
+    }
+
+    /// Analyzer for arbitrary interleaved input, mixed down to mono before the FFT.
+    pub fn new_with_channels(sample_rate: u32, channel_count: usize) -> Self {
+        let channel_count = channel_count.max(1);
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let window: Vec<f32> = (0..FFT_SIZE)
+            .map(|n| {
+                let t = std::f64::consts::TAU * (n as f64) / ((FFT_SIZE - 1) as f64);
+                (0.5 - 0.5 * t.cos()) as f32
+            })
+            .collect();
+        SpectrumAnalyzer {
+            fft,
+            window,
+            mono: VecDeque::with_capacity(FFT_SIZE * 2),
+            scratch: vec![Complex::new(0.0, 0.0); FFT_SIZE],
+            channel_count,
+            sample_rate,
+            band_magnitudes: vec![0.0; NUM_BANDS],
+            smoothed: vec![0.0; NUM_BANDS],
+            peak: 0.0,
+        }
+    }
+
+    /// Feed interleaved samples (any length); runs the FFT on every complete
+    /// window with 50% overlap.
+    pub fn analyze(&mut self, interleaved: &[f32]) {
+        let ch = self.channel_count;
+        for frame in interleaved.chunks_exact(ch) {
+            let mut sum = 0.0_f32;
+            for s in frame {
+                sum += *s;
+            }
+            self.mono.push_back(sum / ch as f32);
+        }
+        while self.mono.len() > FFT_SIZE * 2 {
+            self.mono.pop_front();
+        }
+        while self.mono.len() >= FFT_SIZE {
+            self.run_window();
+            for _ in 0..FFT_SIZE / 2 {
+                self.mono.pop_front();
+            }
+        }
+    }
+
+    /// Current smoothed bands and the scalar peak, both in `0.0..=1.0`.
+    pub fn spectrum(&self) -> (Vec<f32>, f32) {
+        (self.smoothed.clone(), self.peak)
+    }
+
+    /// Current smoothed bands without the peak.
+    pub fn bands(&self) -> &[f32] {
+        &self.smoothed
+    }
+
+    /// Drop accumulated history (on seek / restart).
+    pub fn reset(&mut self) {
+        self.mono.clear();
+        self.band_magnitudes.iter_mut().for_each(|b| *b = 0.0);
+        self.smoothed.iter_mut().for_each(|b| *b = 0.0);
+        self.peak = 0.0;
+    }
+
+    /// FFT over the last `FFT_SIZE` mono samples.
+    fn run_window(&mut self) {
+        // Copy tail, remove DC, apply the Hann window.
+        let start = self.mono.len() - FFT_SIZE;
+        let mut mean = 0.0_f64;
+        for (i, v) in self.mono.iter().skip(start).enumerate() {
+            mean += f64::from(*v);
+            self.scratch[i] = Complex::new(*v, 0.0);
+        }
+        mean /= FFT_SIZE as f64;
+        for i in 0..FFT_SIZE {
+            let w = self.window[i];
+            let v = self.scratch[i].re - mean as f32;
+            self.scratch[i] = Complex::new(v * w, 0.0);
+        }
+
+        self.fft.process(&mut self.scratch);
+
+        // Fold bins into log-spaced bands; keep the strongest bin per band.
+        self.band_magnitudes.iter_mut().for_each(|b| *b = 0.0);
+        let nyquist = f64::from(self.sample_rate) / 2.0;
+        let f_max = F_MAX_HZ.min(nyquist * 0.95);
+        let bin_hz = nyquist / (FFT_SIZE / 2) as f64;
+        for (bin, c) in self.scratch.iter().enumerate().skip(1).take(FFT_SIZE / 2 - 1) {
+            let freq = bin as f64 * bin_hz;
+            if freq < F_MIN_HZ || freq > f_max {
+                continue;
+            }
+            let t = freq / F_MIN_HZ;
+            let band = ((NUM_BANDS as f64) * t.ln() / BAND_RATIO.ln()) as usize;
+            let band = band.min(NUM_BANDS - 1);
+            let mag = (c.re * c.re + c.im * c.im).sqrt();
+            if mag > self.band_magnitudes[band] {
+                self.band_magnitudes[band] = mag;
+            }
+        }
+
+        // Normalize (Hann coherent gain: full-scale centered sine -> ~1.0),
+        // then smooth with fast attack / graceful decay.
+        let norm = (FFT_SIZE / 4) as f32;
+        let mut peak = 0.0_f32;
+        for i in 0..NUM_BANDS {
+            let v = (self.band_magnitudes[i] / norm).clamp(0.0, 1.0);
+            let s = &mut self.smoothed[i];
+            *s = if v > *s {
+                *s + (v - *s) * ATTACK_BLEND
+            } else {
+                *s * DECAY_FACTOR
+            };
+            if *s > peak {
+                peak = *s;
+            }
+        }
+        self.peak = peak;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: u32 = 48_000;
+
+    fn stereo_sine(freq: f32, amp: f32, secs: f32, sr: u32) -> Vec<f32> {
+        let frames = (sr as f32 * secs) as usize;
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (std::f32::consts::TAU * freq * (i as f32) / sr as f32).sin() * amp;
+            out.push(v);
+            out.push(v);
+        }
+        out
+    }
+
+    #[test]
+    fn detects_440hz_peak_in_expected_log_band() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        an.analyze(&stereo_sine(440.0, 0.8, 0.30, SR));
+        let (bands, peak) = an.spectrum();
+        let expected = band_index_for(440.0, SR);
+        let argmax = bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        assert!(
+            argmax.abs_diff(expected) <= 1,
+            "440 Hz landed in band {argmax}, expected {expected}"
+        );
+        assert!(peak > 0.3, "peak {peak} too small for a strong sine");
+        assert!((*bands.get(argmax).unwrap()) > 0.3, "band value too small");
+    }
+
+    #[test]
+    fn detects_4khz_peak_in_expected_log_band() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        an.analyze(&stereo_sine(4000.0, 0.8, 0.30, SR));
+        let (bands, peak) = an.spectrum();
+        let expected = band_index_for(4000.0, SR);
+        let argmax = bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        assert!(
+            argmax.abs_diff(expected) <= 1,
+            "4 kHz landed in band {argmax}, expected {expected}"
+        );
+        assert!(peak > 0.3, "peak {peak} too small");
+        // The two tones must land in clearly different bands (log spacing works).
+        assert!(expected.abs_diff(band_index_for(440.0, SR)) > 8);
+    }
+
+    #[test]
+    fn silence_stays_quiet() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        an.analyze(&vec![0.0_f32; FFT_SIZE * 4]);
+        let (bands, peak) = an.spectrum();
+        assert!(peak < 0.02, "silence produced peak {peak}");
+        assert!(bands.iter().all(|b| *b < 0.02));
+    }
+
+    #[test]
+    fn decay_falls_gracefully_after_signal_stops() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        an.analyze(&stereo_sine(1000.0, 0.8, 0.20, SR));
+        let (bands, _) = an.spectrum();
+        let hot_idx = band_index_for(1000.0, SR);
+        let hot = bands[hot_idx];
+        assert!(hot > 0.3, "signal band not lit: {hot}");
+        // Feed silence and let the decay run.
+        for _ in 0..8 {
+            an.analyze(&vec![0.0_f32; FFT_SIZE]);
+        }
+        let (bands2, _) = an.spectrum();
+        assert!(
+            bands2[hot_idx] < hot * 0.5,
+            "band did not decay: {} -> {}",
+            hot,
+            bands2[hot_idx]
+        );
+    }
+
+    #[test]
+    fn band_mapping_is_monotonic_and_bounded() {
+        let mut last = 0;
+        for f in [20.0_f32, 50.0, 200.0, 1000.0, 5000.0, 12000.0, 20000.0] {
+            let b = band_index_for(f, SR);
+            assert!(b >= last, "band mapping not monotonic at {f}");
+            assert!(b < NUM_BANDS);
+            last = b;
+        }
+        assert_eq!(band_index_for(10.0, SR), 0);
+        assert_eq!(band_index_for(40000.0, SR), NUM_BANDS - 1);
+    }
+
+    #[test]
+    fn partial_feed_does_not_panic() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        an.analyze(&stereo_sine(440.0, 0.8, 0.02, SR)); // less than one window
+        let (bands, peak) = an.spectrum();
+        assert_eq!(bands.len(), NUM_BANDS);
+        // No full window yet: nothing should have been analyzed.
+        assert!(peak < 0.02);
+        assert!(an.bands().iter().all(|b| *b < 0.02));
+    }
+}

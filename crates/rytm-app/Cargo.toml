@@ -1,0 +1,42 @@
+[package]
+name = "rytm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["rustyoutube"]
+rustyoutube = ["rytm-core/rustyoutube", "rytm-innertube/rustyoutube", "rytm-server/rustyoutube"]
+
+[[bin]]
+name = "rytm"
+path = "src/main.rs"
+
+[[bin]]
+name = "ryt"
+path = "src/bin/ryt.rs"
+required-features = ["rustyoutube"]
+
+[dependencies]
+rytm-core.workspace = true
+rytm-innertube.workspace = true
+rytm-audio.workspace = true
+rytm-db.workspace = true
+rytm-services.workspace = true
+rytm-win.workspace = true
+rytm-server.workspace = true
+tokio.workspace = true
+clap.workspace = true
+wry.workspace = true
+tao.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+mime_guess.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+axum.workspace = true
+chrono.workspace = true

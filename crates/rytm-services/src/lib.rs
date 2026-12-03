@@ -1,0 +1,24 @@
+//! Pure-Rust clients for the external services used by RustYouTubeMusic /
+//! RustYouTube: LRCLIB lyrics, SponsorBlock segment skipping and Discord
+//! Rich Presence over the local IPC pipe.
+//!
+//! Everything here is dependency-light and failure-tolerant: service misses
+//! degrade to empty results or silent no-ops, never to a crash or a hung
+//! playback thread.
+
+pub mod discord;
+pub mod error;
+pub mod lyrics;
+pub mod sponsorblock;
+
+#[cfg(test)]
+pub(crate) mod testutil;
+
+pub use rytm_core;
+
+pub use discord::{
+    Activity, DiscordRpc, build_activity_payload, build_handshake_payload, encode_frame,
+};
+pub use error::{Result, ServiceError};
+pub use lyrics::{LyricsClient, active_line_index, parse_lrc};
+pub use sponsorblock::{SponsorBlockClient, build_skip_segments_url, find_active_segment};

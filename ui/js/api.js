@@ -1,0 +1,870 @@
+(() => {
+  const RYTM = (window.RYTM = window.RYTM || {});
+
+  function svgArt(c1, c2, label) {
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='320' height='320' viewBox='0 0 320 320'>
+      <defs>
+        <linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>
+          <stop offset='0%' stop-color='${c1}'/>
+          <stop offset='100%' stop-color='${c2}'/>
+        </linearGradient>
+        <radialGradient id='r' cx='30%' cy='25%' r='65%'>
+          <stop offset='0%' stop-color='rgba(255,255,255,0.28)'/>
+          <stop offset='100%' stop-color='rgba(0,0,0,0)'/>
+        </radialGradient>
+      </defs>
+      <rect width='320' height='320' fill='url(#g)'/>
+      <rect width='320' height='320' fill='url(#r)'/>
+      <circle cx='160' cy='160' r='96' fill='none' stroke='rgba(255,255,255,0.16)' stroke-width='1.5'/>
+      <circle cx='160' cy='160' r='34' fill='rgba(0,0,0,0.28)' stroke='rgba(255,255,255,0.24)'/>
+      <text x='22' y='294' fill='rgba(255,255,255,0.78)' font-family='monospace' font-size='14' letter-spacing='2'>${label}</text>
+    </svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+
+  function makePreviewState() {
+    const tracks = [
+      {
+        id: "rytm_01_shibuya",
+        title: "Midnight Shibuya (Modal Tape)",
+        artist: "Nujabes & Uyama Hiroto",
+        artist_id: "ar_nujabes",
+        album: "Modal Soul Sessions",
+        album_id: "al_modal",
+        duration_ms: 258000,
+        thumbnail_url: svgArt("#4b32b8", "#e59a50", "MODAL SOUL"),
+        is_explicit: false,
+        is_liked: true,
+        is_cached: true,
+        source: "youtube_music"
+      },
+      {
+        id: "rytm_02_kyoto",
+        title: "Kyoto Rain on Cedar",
+        artist: "Haruka Nakamura",
+        artist_id: "ar_haruka",
+        album: "Still Life",
+        album_id: "al_still",
+        duration_ms: 234000,
+        thumbnail_url: svgArt("#14697c", "#47d4a5", "STILL LIFE"),
+        is_explicit: false,
+        is_liked: true,
+        is_cached: true,
+        source: "youtube_music"
+      },
+      {
+        id: "rytm_03_crimson",
+        title: "Yume Utsutsu (Acoustic Cut)",
+        artist: "Lamp",
+        artist_id: "ar_lamp",
+        album: "For Lovers",
+        album_id: "al_lovers",
+        duration_ms: 291000,
+        thumbnail_url: svgArt("#b8352c", "#f19357", "FOR LOVERS"),
+        is_explicit: false,
+        is_liked: false,
+        is_cached: false,
+        source: "youtube_music"
+      },
+      {
+        id: "rytm_04_nocturne",
+        title: "Aqua — Piano Solo 2026",
+        artist: "Ryuichi Sakamoto",
+        artist_id: "ar_sakamoto",
+        album: "Playing the Piano",
+        album_id: "al_aqua",
+        duration_ms: 267000,
+        thumbnail_url: svgArt("#23478f", "#7eb7eb", "NOCTURNE"),
+        is_explicit: false,
+        is_liked: true,
+        is_cached: true,
+        source: "youtube_music"
+      },
+      {
+        id: "rytm_05_tokyo",
+        title: "Plastic Love (Studio Remaster)",
+        artist: "Mariya Takeuchi",
+        artist_id: "ar_mariya",
+        album: "Variety",
+        album_id: "al_variety",
+        duration_ms: 294000,
+        thumbnail_url: svgArt("#7a277d", "#e36488", "CITY POP"),
+        is_explicit: false,
+        is_liked: false,
+        is_cached: false,
+        source: "youtube_music"
+      },
+      {
+        id: "rytm_06_drift",
+        title: "Aruarian Dance",
+        artist: "Nujabes",
+        artist_id: "ar_nujabes",
+        album: "Samurai Champloo Music Record",
+        album_id: "al_champloo",
+        duration_ms: 250000,
+        thumbnail_url: svgArt("#314a3e", "#c9a857", "CHAMPLOO"),
+        is_explicit: false,
+        is_liked: true,
+        is_cached: true,
+        source: "youtube_music"
+      }
+    ];
+
+    const videos = [
+      {
+        id: "rytm_01_shibuya",
+        title: "Midnight Shibuya — Live Analog Vinyl Set (4K 60fps)",
+        channel: "KODAMA Acoustic Lab",
+        channel_id: "ch_kodama",
+        channel_avatar: svgArt("#4b32b8", "#e59a50", "KL"),
+        duration_ms: 258000,
+        view_count_text: "1.4M views",
+        published_text: "2 weeks ago",
+        thumbnail_url: svgArt("#37228a", "#d9843b", "4K CINEMA"),
+        description: "Live studio session recorded direct to two-track tape in Shibuya. Switch to Music Axis (M) anytime to keep listening seamlessly with native Rust DSP.",
+        is_short: false,
+        chapters: [
+          { title: "00:00 Warmup & Tape Hiss", start_ms: 0, end_ms: 38000, thumbnail_url: null },
+          { title: "00:38 Rhodes Intro", start_ms: 38000, end_ms: 96000, thumbnail_url: null },
+          { title: "01:36 Saxophone Solo", start_ms: 96000, end_ms: 174000, thumbnail_url: null },
+          { title: "02:54 Late Night Outro", start_ms: 174000, end_ms: 258000, thumbnail_url: null }
+        ]
+      },
+      {
+        id: "yt_rust_dsp_02",
+        title: "Building a 34 MB Native Rust Audio Client (cpal + symphonia)",
+        channel: "Systems Audio Tokyo",
+        channel_id: "ch_sysaudio",
+        channel_avatar: svgArt("#14697c", "#47d4a5", "SA"),
+        duration_ms: 742000,
+        view_count_text: "328K views",
+        published_text: "5 days ago",
+        thumbnail_url: svgArt("#114b59", "#37c797", "RUST DSP"),
+        description: "Deep dive into zero-Electron desktop audio architecture, lock-free FFT ring buffers, and WebView2 hibernation.",
+        is_short: false,
+        chapters: [
+          { title: "Intro & RAM Benchmarks", start_ms: 0, end_ms: 120000, thumbnail_url: null },
+          { title: "Symphonia Decoding", start_ms: 120000, end_ms: 360000, thumbnail_url: null },
+          { title: "10-Band Biquad EQ", start_ms: 360000, end_ms: 560000, thumbnail_url: null },
+          { title: "Live Demo", start_ms: 560000, end_ms: 742000, thumbnail_url: null }
+        ]
+      },
+      {
+        id: "yt_short_03",
+        title: "Quick 30s Vinyl Drop #shorts",
+        channel: "Beat Snippets",
+        channel_id: "ch_snippets",
+        channel_avatar: svgArt("#b8352c", "#f19357", "BS"),
+        duration_ms: 34000,
+        view_count_text: "89K views",
+        published_text: "1 day ago",
+        thumbnail_url: svgArt("#8f2424", "#e07a3d", "SHORT"),
+        description: "Short vertical beat clip.",
+        is_short: true,
+        chapters: []
+      }
+    ];
+
+    const palettes = {
+      rytm_01_shibuya: { ambient_primary: "oklch(0.34 0.13 285)", ambient_secondary: "oklch(0.28 0.11 38)", accent_luminous: "oklch(0.78 0.15 68)", surface_tint: "oklch(0.16 0.03 280)", is_light_art: false },
+      rytm_02_kyoto: { ambient_primary: "oklch(0.34 0.12 198)", ambient_secondary: "oklch(0.24 0.08 152)", accent_luminous: "oklch(0.80 0.14 176)", surface_tint: "oklch(0.15 0.03 195)", is_light_art: false },
+      rytm_03_crimson: { ambient_primary: "oklch(0.35 0.14 22)", ambient_secondary: "oklch(0.24 0.10 340)", accent_luminous: "oklch(0.76 0.17 28)", surface_tint: "oklch(0.16 0.03 22)", is_light_art: false },
+      rytm_04_nocturne: { ambient_primary: "oklch(0.32 0.11 255)", ambient_secondary: "oklch(0.25 0.09 215)", accent_luminous: "oklch(0.80 0.11 230)", surface_tint: "oklch(0.15 0.03 245)", is_light_art: false }
+    };
+
+    const dailyCounts = [];
+    const now = new Date();
+    for (let i = 83; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 86400000);
+      const iso = d.toISOString().slice(0, 10);
+      const count = (i * 7 + d.getDay() * 3) % 14;
+      dailyCounts.push({ date: iso, play_count: count, total_ms: count * 240000 });
+    }
+
+    return {
+      tracks,
+      videos,
+      palettes,
+      config: {
+        locale: "auto",
+        theme: "obsidian-vinyl",
+        youtube_axis_enabled: true,
+        audio_engine: "native",
+        audio_quality: "high",
+        invidious_url: null,
+        yt_dlp_path: null,
+        cookies_path: null,
+        sponsorblock_music_skip: true,
+        sponsorblock_video_categories: ["sponsor", "selfpromo", "interaction", "intro", "outro"],
+        discord_rpc_enabled: true,
+        tray_hibernate_webview: true,
+        cache_max_mb: 2048,
+        eq: {
+          enabled: true,
+          preset: "Audiophile Warm",
+          bands_db: [2.2, 2.8, 1.6, 0.4, -0.4, 0.2, 1.2, 1.8, 1.4, 0.8],
+          loudness_norm: true,
+          crossfade_secs: 3.0,
+          bass_boost: 1.5
+        },
+        hide_shorts: true
+      },
+      snapshot: {
+        axis: "music",
+        status: { state: "playing" },
+        current_track: tracks[0],
+        current_video: videos[0],
+        position_ms: 48000,
+        duration_ms: tracks[0].duration_ms,
+        buffered_ms: tracks[0].duration_ms,
+        volume: 0.85,
+        muted: false,
+        playback_rate: 1.0,
+        ab_loop: null,
+        audio_engine: "rust-cpal-symphonia",
+        codec_info: "OPUS 256k · 48kHz",
+        cache_hit: true,
+        ram_mb: 34.2,
+        palette: palettes.rytm_01_shibuya,
+        eq: {
+          enabled: true,
+          preset: "Audiophile Warm",
+          bands_db: [2.2, 2.8, 1.6, 0.4, -0.4, 0.2, 1.2, 1.8, 1.4, 0.8],
+          loudness_norm: true,
+          crossfade_secs: 3.0,
+          bass_boost: 1.5
+        },
+        queue: {
+          items: tracks.slice(),
+          current_index: 0,
+          shuffle: false,
+          repeat: "off",
+          autoplay_radio: true
+        }
+      },
+      playlists: [
+        {
+          id: "pl_midnight",
+          name: "Midnight Tokyo Vinyl",
+          description: "Warm acoustic jazz-hop & ambient piano cuts",
+          cover_url: tracks[0].thumbnail_url,
+          tracks: [tracks[0], tracks[1], tracks[3], tracks[5]],
+          created_at: "2026-11-28T10:00:00Z",
+          updated_at: "2026-12-03T18:00:00Z"
+        },
+        {
+          id: "pl_focus",
+          name: "Deep Rust Coding Flow",
+          description: "Zero-distraction nocturnal instrumentals",
+          cover_url: tracks[1].thumbnail_url,
+          tracks: [tracks[1], tracks[3], tracks[2]],
+          created_at: "2026-12-01T09:00:00Z",
+          updated_at: "2026-12-03T14:00:00Z"
+        }
+      ],
+      subscriptions: [
+        { channel_id: "ch_kodama", name: "KODAMA Acoustic Lab", avatar_url: videos[0].channel_avatar, subscribed_at: "2026-11-20T00:00:00Z" },
+        { channel_id: "ch_sysaudio", name: "Systems Audio Tokyo", avatar_url: videos[1].channel_avatar, subscribed_at: "2026-12-01T00:00:00Z" }
+      ],
+      watchLater: [videos[1]],
+      dailyCounts
+    };
+  }
+
+  class RytmClient {
+    constructor() {
+      const boot = window.__RYTM_BOOTSTRAP__ || {};
+      const params = new URLSearchParams(window.location.search);
+      this.token = boot.token || params.get("token") || sessionStorage.getItem("rytm_token") || "";
+      if (this.token) {
+        try { sessionStorage.setItem("rytm_token", this.token); } catch (_) {}
+      }
+      this.bootstrap = {
+        token: this.token,
+        port: boot.port || null,
+        axis: this.normalizeAxis(boot.axis || params.get("axis") || "music"),
+        rustyoutube_compiled: boot.rustyoutube_compiled !== false,
+        mini: Boolean(boot.mini || params.get("mini") === "1")
+      };
+
+      if (window.location.protocol === "file:") {
+        this.baseUrl = this.bootstrap.port ? `http://127.0.0.1:${this.bootstrap.port}` : "";
+      } else {
+        this.baseUrl = "";
+      }
+
+      // Canonical wire format for AppAxis::YouTube is "youtube" (with serde alias "you_tube").
+      this.youtubeWireAxis = boot.axis === "you_tube" ? "you_tube" : "youtube";
+      this.previewMode = false;
+      this.preview = null;
+      this.ws = null;
+      this.wsBackoffMs = 600;
+      this.wsTimer = null;
+      this.previewTimer = null;
+      this.listeners = new Map();
+    }
+
+    normalizeAxis(raw) {
+      if (raw === "youtube" || raw === "you_tube") return "youtube";
+      return "music";
+    }
+
+    toWireAxis(axis) {
+      return this.normalizeAxis(axis) === "youtube" ? this.youtubeWireAxis : "music";
+    }
+
+    on(event, fn) {
+      if (!this.listeners.has(event)) this.listeners.set(event, new Set());
+      this.listeners.get(event).add(fn);
+      return () => this.listeners.get(event)?.delete(fn);
+    }
+
+    emit(event, payload) {
+      this.listeners.get(event)?.forEach((fn) => {
+        try { fn(payload); } catch (err) { console.error("RYTM event listener error", event, err); }
+      });
+    }
+
+    withTokenQuery(path) {
+      const sep = path.includes("?") ? "&" : "?";
+      const q = this.token ? `${sep}token=${encodeURIComponent(this.token)}` : "";
+      return `${this.baseUrl}${path}${q}`;
+    }
+
+    audioStreamUrl(id) {
+      return this.withTokenQuery(`/api/stream/audio/${encodeURIComponent(id)}`);
+    }
+
+    videoStreamUrl(id) {
+      return this.withTokenQuery(`/api/stream/video/${encodeURIComponent(id)}`);
+    }
+
+    playlistExportUrl(id, format) {
+      return this.withTokenQuery(`/api/library/playlists/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`);
+    }
+
+    ipc(cmd, extra = {}) {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify({ cmd, ...extra }));
+        return true;
+      }
+      return false;
+    }
+
+    async init() {
+      const canTryBackend = window.location.protocol !== "file:" || Boolean(this.bootstrap.port);
+      if (canTryBackend) {
+        try {
+          const health = await this.rawRequest("GET", "/api/health");
+          if (health && health.axis === "youtube") this.youtubeWireAxis = "youtube";
+          if (health && health.axis === "you_tube") this.youtubeWireAxis = "you_tube";
+          this.previewMode = false;
+          this.emit("connection", { mode: "live", health });
+          this.connectWs();
+          return { mode: "live", health };
+        } catch (err) {
+          if (err && err.status === 401) {
+            this.emit("connection", { mode: "unauthorized", error: err });
+            this.emit("toast", { level: "error", message: "401 Unauthorized — missing or invalid session token." });
+            throw err;
+          }
+        }
+      }
+      this.enablePreviewMode();
+      const health = await this.getHealth();
+      return { mode: "preview", health };
+    }
+
+    enablePreviewMode() {
+      if (this.previewMode) return;
+      this.previewMode = true;
+      this.preview = makePreviewState();
+      this.emit("connection", { mode: "preview" });
+      let phase = 0;
+      this.previewTimer = setInterval(() => {
+        const snap = this.preview.snapshot;
+        const playing = snap.status && snap.status.state === "playing";
+        if (playing && snap.axis === "music") {
+          snap.position_ms += 50;
+          if (snap.duration_ms > 0 && snap.position_ms >= snap.duration_ms) {
+            snap.position_ms = 0;
+          }
+        }
+        phase += playing ? 0.14 : 0.03;
+        const bands = new Array(64);
+        let peak = 0;
+        for (let i = 0; i < 64; i++) {
+          const base = playing ? 0.14 : 0.02;
+          const amp = playing ? 0.72 * Math.exp(-i * 0.025) : 0.03;
+          const v = Math.min(1, Math.max(0, base + amp * Math.abs(Math.sin(phase + i * 0.22) * Math.cos(phase * 0.55 - i * 0.09))));
+          bands[i] = v;
+          if (v > peak) peak = v;
+        }
+        this.emit("spectrum", { bands, peak, position_ms: snap.position_ms });
+      }, 50);
+    }
+
+    connectWs() {
+      if (this.previewMode) return;
+      if (this.ws) {
+        try { this.ws.close(); } catch (_) {}
+      }
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const host = this.baseUrl ? this.baseUrl.replace(/^https?:\/\//, "") : window.location.host;
+      const url = `${proto}//${host}/ws${this.token ? `?token=${encodeURIComponent(this.token)}` : ""}`;
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this.wsBackoffMs = 600;
+        this.emit("connection", { mode: "live" });
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (!msg || !msg.type) return;
+          if (msg.type === "state" && msg.payload) {
+            if (msg.payload.axis === "youtube" || msg.payload.axis === "you_tube") {
+              this.youtubeWireAxis = msg.payload.axis;
+            }
+            this.emit("state", msg.payload);
+          } else {
+            this.emit(msg.type, msg.payload);
+          }
+        } catch (err) {
+          console.warn("Invalid WS message", err);
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.previewMode) return;
+        this.emit("connection", { mode: "reconnecting" });
+        clearTimeout(this.wsTimer);
+        this.wsTimer = setTimeout(() => this.connectWs(), this.wsBackoffMs);
+        this.wsBackoffMs = Math.min(8000, Math.round(this.wsBackoffMs * 1.6));
+      };
+    }
+
+    async rawRequest(method, path, body) {
+      const headers = {};
+      if (this.token) headers["X-Rytm-Token"] = this.token;
+      if (body !== undefined) headers["Content-Type"] = "application/json";
+      const res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined
+      });
+      if (!res.ok) {
+        let data = null;
+        try { data = await res.json(); } catch (_) {}
+        const err = new Error((data && data.error) || `HTTP ${res.status}`);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+      }
+      const ct = res.headers.get("content-type") || "";
+      if (ct.includes("application/json")) return res.json();
+      return res.text();
+    }
+
+    async request(method, path, body) {
+      if (this.previewMode) return this.mockRequest(method, path, body);
+      try {
+        return await this.rawRequest(method, path, body);
+      } catch (err) {
+        if ((err.status === 400 || err.status === 422) && body && (body.to_axis || body.axis)) {
+          const alt = this.youtubeWireAxis === "you_tube" ? "youtube" : "you_tube";
+          const patched = { ...body };
+          if (patched.to_axis && patched.to_axis !== "music") patched.to_axis = alt;
+          if (patched.axis && patched.axis !== "music") patched.axis = alt;
+          const retryRes = await this.rawRequest(method, path, patched);
+          this.youtubeWireAxis = alt;
+          return retryRes;
+        }
+        throw err;
+      }
+    }
+
+    // ---- Health & Settings ----
+    getHealth() { return this.request("GET", "/api/health"); }
+    getSettings() { return this.request("GET", "/api/settings"); }
+    putSettings(cfg) { return this.request("PUT", "/api/settings", cfg); }
+
+    // ---- Music Axis ----
+    getMusicHome() { return this.request("GET", "/api/music/home"); }
+    getMusicCharts(country = "JP") { return this.request("GET", `/api/music/charts?country=${encodeURIComponent(country)}`); }
+    searchMusic(q, filter = "all") { return this.request("GET", `/api/music/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(filter)}`); }
+    getMusicRadio(id) { return this.request("GET", `/api/music/radio/${encodeURIComponent(id)}`); }
+    getMusicPlaylist(id) { return this.request("GET", `/api/music/playlist/${encodeURIComponent(id)}`); }
+    getPalette(id, thumbUrl) {
+      const q = thumbUrl ? `?url=${encodeURIComponent(thumbUrl)}` : "";
+      return this.request("GET", `/api/music/palette/${encodeURIComponent(id)}${q}`);
+    }
+
+    // ---- RustYoutube Axis ----
+    searchYoutube(q, hideShorts = true) {
+      return this.request("GET", `/api/youtube/search?q=${encodeURIComponent(q)}&hide_shorts=${hideShorts ? "true" : "false"}`);
+    }
+    getYoutubeVideo(id) { return this.request("GET", `/api/youtube/video/${encodeURIComponent(id)}`); }
+    getSubscriptions() { return this.request("GET", "/api/youtube/subscriptions"); }
+    subscribeChannel(payload) { return this.request("POST", "/api/youtube/subscriptions", payload); }
+    unsubscribeChannel(channelId) { return this.request("DELETE", `/api/youtube/subscriptions/${encodeURIComponent(channelId)}`); }
+    getSubscriptionFeed() { return this.request("GET", "/api/youtube/subscriptions/feed"); }
+    getWatchLater() { return this.request("GET", "/api/youtube/watch-later"); }
+    addWatchLater(videoItem) { return this.request("POST", "/api/youtube/watch-later", videoItem); }
+    removeWatchLater(id) { return this.request("DELETE", `/api/youtube/watch-later/${encodeURIComponent(id)}`); }
+
+    // ---- Player, Queue & Handoff ----
+    getPlayerState() { return this.request("GET", "/api/player/state"); }
+    play(payload) {
+      const body = { ...payload };
+      if (body.axis) body.axis = this.toWireAxis(body.axis);
+      return this.request("POST", "/api/player/play", body);
+    }
+    pause() { return this.request("POST", "/api/player/pause"); }
+    resume() { return this.request("POST", "/api/player/resume"); }
+    next() { return this.request("POST", "/api/player/next"); }
+    prev() { return this.request("POST", "/api/player/prev"); }
+    seek(position_ms) { return this.request("POST", "/api/player/seek", { position_ms: Math.max(0, Math.round(position_ms)) }); }
+    setVolume(payload) { return this.request("POST", "/api/player/volume", payload); }
+    setEq(eqSettings) { return this.request("POST", "/api/player/eq", eqSettings); }
+    setAbLoop(payload) { return this.request("POST", "/api/player/ab-loop", payload); }
+    getQueue() { return this.request("GET", "/api/player/queue"); }
+    updateQueue(payload) { return this.request("POST", "/api/player/queue", payload); }
+    reorderQueue(from_index, to_index) { return this.request("PUT", "/api/player/queue", { from_index, to_index }); }
+    removeQueueIndex(index) { return this.request("DELETE", `/api/player/queue/${index}`); }
+    handoff(toAxis, media_id, position_ms) {
+      return this.request("POST", "/api/handoff", {
+        to_axis: this.toWireAxis(toAxis),
+        media_id: media_id || null,
+        position_ms: typeof position_ms === "number" ? Math.max(0, Math.round(position_ms)) : null
+      });
+    }
+
+    // ---- Library & External Services ----
+    getLiked() { return this.request("GET", "/api/library/liked"); }
+    toggleLike(track) { return this.request("POST", "/api/library/liked", { track }); }
+    getPlaylists() { return this.request("GET", "/api/library/playlists"); }
+    createPlaylist(name, description = null, tracks = null) {
+      return this.request("POST", "/api/library/playlists", { name, description, tracks });
+    }
+    addPlaylistTrack(playlistId, track) {
+      return this.request("POST", `/api/library/playlists/${encodeURIComponent(playlistId)}/tracks`, { track });
+    }
+    deletePlaylist(playlistId) {
+      return this.request("DELETE", `/api/library/playlists/${encodeURIComponent(playlistId)}`);
+    }
+    getHistory() { return this.request("GET", "/api/library/history"); }
+    getStats() { return this.request("GET", "/api/library/stats"); }
+    getCache() { return this.request("GET", "/api/library/cache"); }
+    clearCache() { return this.request("DELETE", "/api/library/cache"); }
+    getLyrics(id, title, artist, durationMs) {
+      const qs = new URLSearchParams();
+      if (title) qs.set("title", title);
+      if (artist) qs.set("artist", artist);
+      if (durationMs) qs.set("duration_ms", String(durationMs));
+      return this.request("GET", `/api/lyrics/${encodeURIComponent(id)}?${qs.toString()}`);
+    }
+    getSponsorBlock(id, axis = "music") {
+      return this.request("GET", `/api/sponsorblock/${encodeURIComponent(id)}?axis=${encodeURIComponent(this.normalizeAxis(axis))}`);
+    }
+
+    // ---- Standalone Preview Mock Router ----
+    async mockRequest(method, path, body) {
+      const p = this.preview;
+      const snap = p.snapshot;
+      const url = new URL(`http://local${path}`);
+      const pn = url.pathname;
+
+      if (pn === "/api/health") {
+        return {
+          ok: true,
+          version: "0.1.0",
+          ram_mb: 34.2,
+          rustyoutube_compiled: true,
+          youtube_axis_enabled: p.config.youtube_axis_enabled,
+          axis: snap.axis,
+          audio_engine: "rust-cpal-symphonia"
+        };
+      }
+      if (pn === "/api/settings") {
+        if (method === "PUT" && body) p.config = { ...p.config, ...body };
+        return p.config;
+      }
+      if (pn === "/api/music/home") {
+        return {
+          quick_picks: p.tracks,
+          sections: [
+            { title: "Late Night Tokyo Vinyl", items: [p.tracks[0], p.tracks[1], p.tracks[3], p.tracks[5]] },
+            { title: "City Pop & Acoustic Gems", items: [p.tracks[2], p.tracks[4], p.tracks[0], p.tracks[1]] }
+          ],
+          featured_playlists: p.playlists.map((pl) => ({
+            id: pl.id,
+            title: pl.name,
+            subtitle: pl.description,
+            thumbnail_url: pl.cover_url || p.tracks[0].thumbnail_url
+          }))
+        };
+      }
+      if (pn === "/api/music/charts") {
+        return {
+          country: url.searchParams.get("country") || "JP",
+          top_tracks: p.tracks,
+          trending_videos: [p.tracks[4], p.tracks[2], p.tracks[0]],
+          genres: ["Jazz Hop", "Ambient Piano", "City Pop", "Acoustic", "Lo-Fi", "Electronic"]
+        };
+      }
+      if (pn === "/api/music/search") {
+        const q = (url.searchParams.get("q") || "").toLowerCase();
+        return {
+          query: q,
+          tracks: p.tracks.filter((t) => !q || `${t.title} ${t.artist} ${t.album || ""}`.toLowerCase().includes(q)),
+          playlists: p.playlists.map((pl) => ({ id: pl.id, title: pl.name, subtitle: pl.description, thumbnail_url: pl.cover_url }))
+        };
+      }
+      if (pn.startsWith("/api/music/radio/")) {
+        return { tracks: p.tracks.slice().reverse() };
+      }
+      if (pn.startsWith("/api/music/palette/")) {
+        const id = decodeURIComponent(pn.split("/").pop());
+        return p.palettes[id] || p.palettes.rytm_01_shibuya;
+      }
+      if (pn === "/api/youtube/search") {
+        const q = (url.searchParams.get("q") || "").toLowerCase();
+        const hideShorts = url.searchParams.get("hide_shorts") === "true";
+        const items = p.videos.filter((v) => (!hideShorts || !v.is_short) && (!q || `${v.title} ${v.channel}`.toLowerCase().includes(q)));
+        return { query: q, items };
+      }
+      if (pn.startsWith("/api/youtube/video/")) {
+        const id = decodeURIComponent(pn.split("/").pop());
+        const video = p.videos.find((v) => v.id === id) || p.videos[0];
+        return { video, related: p.videos.filter((v) => v.id !== video.id), has_music_counterpart: true };
+      }
+      if (pn === "/api/youtube/subscriptions") {
+        if (method === "POST" && body) {
+          const sub = { channel_id: body.channel_id, name: body.name, avatar_url: body.avatar_url || null, subscribed_at: new Date().toISOString() };
+          if (!p.subscriptions.some((s) => s.channel_id === sub.channel_id)) p.subscriptions.push(sub);
+          return sub;
+        }
+        return { subscriptions: p.subscriptions };
+      }
+      if (pn.startsWith("/api/youtube/subscriptions/") && method === "DELETE") {
+        const cid = decodeURIComponent(pn.split("/").pop());
+        p.subscriptions = p.subscriptions.filter((s) => s.channel_id !== cid);
+        return { ok: true };
+      }
+      if (pn === "/api/youtube/subscriptions/feed") {
+        return { items: p.videos.filter((v) => !v.is_short) };
+      }
+      if (pn === "/api/youtube/watch-later") {
+        if (method === "POST" && body) {
+          if (!p.watchLater.some((v) => v.id === body.id)) p.watchLater.unshift(body);
+          return { ok: true };
+        }
+        return { items: p.watchLater };
+      }
+      if (pn.startsWith("/api/youtube/watch-later/") && method === "DELETE") {
+        const vid = decodeURIComponent(pn.split("/").pop());
+        p.watchLater = p.watchLater.filter((v) => v.id !== vid);
+        return { ok: true };
+      }
+      if (pn === "/api/player/state") return snap;
+      if (pn === "/api/player/play") {
+        if (body && body.track) {
+          snap.current_track = body.track;
+          snap.duration_ms = body.track.duration_ms || 240000;
+          snap.palette = p.palettes[body.track.id] || snap.palette;
+          const idx = snap.queue.items.findIndex((t) => t.id === body.track.id);
+          if (idx >= 0) snap.queue.current_index = idx;
+          else { snap.queue.items.unshift(body.track); snap.queue.current_index = 0; }
+        }
+        if (body && body.video) {
+          snap.current_video = body.video;
+          snap.duration_ms = body.video.duration_ms || 258000;
+        }
+        if (body && body.axis) snap.axis = body.axis;
+        snap.position_ms = (body && typeof body.position_ms === "number") ? body.position_ms : 0;
+        snap.status = { state: "playing" };
+        this.emit("state", snap);
+        return snap;
+      }
+      if (pn === "/api/player/pause") { snap.status = { state: "paused" }; this.emit("state", snap); return snap; }
+      if (pn === "/api/player/resume") { snap.status = { state: "playing" }; this.emit("state", snap); return snap; }
+      if (pn === "/api/player/next" || pn === "/api/player/prev") {
+        const len = snap.queue.items.length || 1;
+        const cur = snap.queue.current_index ?? 0;
+        const nextIdx = pn.endsWith("next") ? (cur + 1) % len : (cur - 1 + len) % len;
+        snap.queue.current_index = nextIdx;
+        snap.current_track = snap.queue.items[nextIdx];
+        snap.duration_ms = snap.current_track.duration_ms;
+        snap.position_ms = 0;
+        snap.palette = p.palettes[snap.current_track.id] || snap.palette;
+        snap.status = { state: "playing" };
+        this.emit("state", snap);
+        return snap;
+      }
+      if (pn === "/api/player/seek") {
+        snap.position_ms = body.position_ms || 0;
+        this.emit("state", snap);
+        return snap;
+      }
+      if (pn === "/api/player/volume") {
+        if (typeof body.volume === "number") snap.volume = body.volume;
+        if (typeof body.muted === "boolean") snap.muted = body.muted;
+        if (typeof body.playback_rate === "number") snap.playback_rate = body.playback_rate;
+        this.emit("state", snap);
+        return snap;
+      }
+      if (pn === "/api/player/eq") {
+        snap.eq = { ...snap.eq, ...body };
+        p.config.eq = snap.eq;
+        this.emit("state", snap);
+        return snap;
+      }
+      if (pn === "/api/player/ab-loop") {
+        if (body.clear) snap.ab_loop = null;
+        else if (typeof body.a_ms === "number" && typeof body.b_ms === "number") snap.ab_loop = [body.a_ms, body.b_ms];
+        this.emit("state", snap);
+        return snap;
+      }
+      if (pn === "/api/player/queue") {
+        if (method === "POST" && body) {
+          if (typeof body.shuffle === "boolean") snap.queue.shuffle = body.shuffle;
+          if (body.repeat) snap.queue.repeat = body.repeat;
+          if (typeof body.autoplay_radio === "boolean") snap.queue.autoplay_radio = body.autoplay_radio;
+          if (Array.isArray(body.tracks) && body.tracks.length > 0) {
+            if (body.play_now) {
+              const first = body.tracks[0];
+              snap.current_track = first;
+              snap.duration_ms = first.duration_ms || 240000;
+              snap.position_ms = 0;
+              snap.status = { state: "playing" };
+              snap.palette = p.palettes[first.id] || snap.palette;
+              snap.queue.items = body.tracks.slice();
+              snap.queue.current_index = 0;
+            } else {
+              snap.queue.items.push(...body.tracks);
+            }
+          }
+        } else if (method === "PUT" && body) {
+          const [moved] = snap.queue.items.splice(body.from_index, 1);
+          if (moved) snap.queue.items.splice(body.to_index, 0, moved);
+        }
+        this.emit("state", snap);
+        return snap.queue;
+      }
+      if (pn.startsWith("/api/player/queue/") && method === "DELETE") {
+        const idx = Number(pn.split("/").pop());
+        snap.queue.items.splice(idx, 1);
+        this.emit("state", snap);
+        return snap.queue;
+      }
+      if (pn === "/api/handoff") {
+        const fromAxis = snap.axis;
+        snap.axis = body.to_axis;
+        if (typeof body.position_ms === "number") snap.position_ms = body.position_ms;
+        if (this.normalizeAxis(body.to_axis) === "youtube") {
+          const vid = p.videos.find((v) => v.id === body.media_id) || p.videos[0];
+          snap.current_video = vid;
+          snap.duration_ms = vid.duration_ms;
+        } else {
+          const tr = p.tracks.find((t) => t.id === body.media_id) || snap.current_track || p.tracks[0];
+          snap.current_track = tr;
+          snap.duration_ms = tr.duration_ms;
+          snap.status = { state: "playing" };
+        }
+        this.emit("handoff", { from_axis: fromAxis, to_axis: snap.axis, media_id: body.media_id || "", position_ms: snap.position_ms, was_playing: true });
+        this.emit("state", snap);
+        return snap;
+      }
+      if (pn === "/api/library/liked") {
+        if (method === "POST" && body && body.track) {
+          const tr = p.tracks.find((t) => t.id === body.track.id);
+          const liked = tr ? (tr.is_liked = !tr.is_liked) : true;
+          if (snap.current_track && snap.current_track.id === body.track.id) snap.current_track.is_liked = liked;
+          return { liked };
+        }
+        return { tracks: p.tracks.filter((t) => t.is_liked) };
+      }
+      if (pn === "/api/library/playlists") {
+        if (method === "POST" && body) {
+          const pl = {
+            id: `pl_${Date.now()}`,
+            name: body.name,
+            description: body.description || null,
+            cover_url: p.tracks[0].thumbnail_url,
+            tracks: body.tracks || [],
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          };
+          p.playlists.unshift(pl);
+          return pl;
+        }
+        return { playlists: p.playlists };
+      }
+      if (pn.startsWith("/api/library/playlists/") && pn.endsWith("/tracks") && method === "POST") {
+        const pid = pn.split("/")[4];
+        const pl = p.playlists.find((x) => x.id === pid);
+        if (pl && body && body.track) pl.tracks.push(body.track);
+        return pl || p.playlists[0];
+      }
+      if (pn.startsWith("/api/library/playlists/") && method === "DELETE") {
+        const pid = pn.split("/")[4];
+        p.playlists = p.playlists.filter((x) => x.id !== pid);
+        return { ok: true };
+      }
+      if (pn === "/api/library/history") return { tracks: p.tracks };
+      if (pn === "/api/library/stats") {
+        return {
+          total_plays: 428,
+          total_listen_ms: 428 * 246000,
+          top_artists: [
+            { artist: "Nujabes", play_count: 142, total_ms: 142 * 252000 },
+            { artist: "Haruka Nakamura", play_count: 96, total_ms: 96 * 234000 },
+            { artist: "Ryuichi Sakamoto", play_count: 74, total_ms: 74 * 267000 },
+            { artist: "Lamp", play_count: 58, total_ms: 58 * 291000 }
+          ],
+          top_tracks: p.tracks.slice(0, 4).map((track, idx) => ({ track, play_count: 68 - idx * 14 })),
+          daily_counts: p.dailyCounts
+        };
+      }
+      if (pn === "/api/library/cache") {
+        if (method === "DELETE") {
+          return { entry_count: 0, total_bytes: 0, max_bytes: p.config.cache_max_mb * 1024 * 1024, cache_dir: "%LOCALAPPDATA%\\rytm\\cache" };
+        }
+        return { entry_count: 42, total_bytes: 348 * 1024 * 1024, max_bytes: p.config.cache_max_mb * 1024 * 1024, cache_dir: "%LOCALAPPDATA%\\rytm\\cache" };
+      }
+      if (pn.startsWith("/api/lyrics/")) {
+        const id = decodeURIComponent(pn.split("/").pop());
+        return {
+          track_id: id,
+          synced: true,
+          source: "LRCLIB",
+          lines: [
+            { time_ms: 0, end_ms: 14000, text: "Neon reflections soften on midnight rain", translation: "真夜中の雨にネオンの残光が滲む" },
+            { time_ms: 14000, end_ms: 28000, text: "Needle drops gently onto smoked obsidian", translation: "黒曜石の盤面に静かに針が落ちる" },
+            { time_ms: 28000, end_ms: 44000, text: "Forty-eight kilohertz of quiet Tokyo air", translation: "48kHzの澄み渡る東京の夜の空気" },
+            { time_ms: 44000, end_ms: 62000, text: "Warm vinyl chords drifting through glass", translation: "温かなレコードの和音がガラス越しに漂う" },
+            { time_ms: 62000, end_ms: 82000, text: "No heavy engines, only pure acoustic light", translation: "重さのないエンジン、ただ純粋な音の響きだけ" },
+            { time_ms: 82000, end_ms: 108000, text: "Every harmonic rings clear till dawn arrives", translation: "夜明けまで、すべての倍音が澄んで響く" }
+          ],
+          plain: null
+        };
+      }
+      if (pn.startsWith("/api/sponsorblock/")) {
+        return {
+          segments: [
+            { uuid: "sb_intro", category: "intro", start_ms: 0, end_ms: 12000, action_type: "skip" },
+            { uuid: "sb_sponsor", category: "sponsor", start_ms: 128000, end_ms: 152000, action_type: "skip" },
+            { uuid: "sb_outro", category: "outro", start_ms: 236000, end_ms: 258000, action_type: "skip" }
+          ]
+        };
+      }
+      return {};
+    }
+  }
+
+  RYTM.api = new RytmClient();
+  RYTM.svgArt = svgArt;
+})();

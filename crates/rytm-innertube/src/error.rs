@@ -1,0 +1,52 @@
+//! Errors for the InnerTube client and the stream resolver.
+
+use thiserror::Error;
+
+/// Convenient alias used across the crate.
+pub type Result<T> = std::result::Result<T, InnerTubeError>;
+
+#[derive(Debug, Error)]
+pub enum InnerTubeError {
+    /// HTTP transport failure (DNS, connection, timeout, decode).
+    #[error("network error: {0}")]
+    Network(#[from] reqwest::Error),
+
+    /// Upstream answered with a non-success HTTP status.
+    #[error("upstream responded with HTTP {0}")]
+    HttpStatus(u16),
+
+    /// The URL or identifier is empty or structurally invalid.
+    #[error("invalid or unsupported URL: {0}")]
+    InvalidUrl(String),
+
+    /// JSON decoding failure.
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Local I/O failure (usually spawning yt-dlp).
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// No usable yt-dlp executable was discovered.
+    #[error("yt-dlp executable not found ({0})")]
+    YtDlpNotFound(String),
+
+    /// yt-dlp ran but exited with a failure.
+    #[error("yt-dlp exited with {code:?}: {stderr}")]
+    YtDlpFailed {
+        code: Option<i32>,
+        stderr: String,
+    },
+
+    /// A background operation exceeded its deadline.
+    #[error("operation timed out: {0}")]
+    TimedOut(String),
+
+    /// A required optional integration was not configured.
+    #[error("{0} is not configured")]
+    NotConfigured(String),
+
+    /// Every tier failed to produce a playable stream.
+    #[error("no playable stream found for {0}")]
+    NoStream(String),
+}

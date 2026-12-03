@@ -1,0 +1,22 @@
+[package]
+name = "rytm-innertube"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["rustyoutube"]
+rustyoutube = []
+
+[dependencies]
+rytm-core.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true

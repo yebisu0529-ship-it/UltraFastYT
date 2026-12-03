@@ -1,0 +1,1332 @@
+//! SQLite-backed library persistence: likes, playlists, play history and
+//! stats, lyrics and SponsorBlock caches, YouTube subscriptions, watch later,
+//! queue snapshots and the audio cache index.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use chrono::Utc;
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use rytm_core::{
+    ArtistCount, ChannelSubscription, DailyListenCount, ListeningStats, LyricsBundle, MediaSource,
+    Playlist, QueueState, SponsorSegment, Track, TrackCount, VideoItem,
+};
+
+use crate::error::{DbError, Result};
+use crate::schema;
+
+/// How many entries `listening_stats` keeps in its ranked lists.
+const TOP_LIST_LIMIT: usize = 10;
+
+/// One row of `audio_cache_index`, describing a cached audio file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioCacheEntry {
+    pub id: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub last_accessed_at: String,
+    pub created_at: String,
+}
+
+/// Library persistence. Clones share one mutex-guarded SQLite connection, so
+/// every handle is cheap and all writes stay serialized.
+#[derive(Clone)]
+pub struct LibraryDb {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl LibraryDb {
+    /// Opens (creating if needed) the database file at `db_path` and migrates it.
+    pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(db_path)?;
+        schema::migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Opens a throwaway in-memory library (mainly for tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        schema::migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    // ------------------------------------------------------------- likes
+
+    /// Likes the track, or removes the like when it is already stored.
+    /// Returns whether the track is liked after the call.
+    pub fn toggle_like(&self, track: &Track) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let already_liked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)",
+            params![track.id],
+            |row| row.get(0),
+        )?;
+        if already_liked {
+            tx.execute("DELETE FROM liked_tracks WHERE id = ?1", params![track.id])?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let duration_ms = i64::try_from(track.duration_ms).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO liked_tracks
+                (id, title, artist, artist_id, album, album_id, duration_ms,
+                 thumbnail_url, is_explicit, source, liked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                track.id,
+                track.title,
+                track.artist,
+                track.artist_id,
+                track.album,
+                track.album_id,
+                duration_ms,
+                track.thumbnail_url,
+                track.is_explicit,
+                source_to_str(track.source),
+                now_iso()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Returns whether the track id currently carries a like.
+    pub fn is_liked(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let liked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(liked)
+    }
+
+    /// Lists every liked track, most recently liked first.
+    pub fn list_liked(&self) -> Result<Vec<Track>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, artist, artist_id, album, album_id, duration_ms,
+                    thumbnail_url, is_explicit, source
+             FROM liked_tracks
+             ORDER BY liked_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![], liked_row_tuple)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut tracks = Vec::with_capacity(rows.len());
+        for (mut track, source_raw) in rows {
+            track.source = source_from_str(&source_raw)?;
+            tracks.push(track);
+        }
+        hydrate_flags(&conn, &mut tracks)?;
+        Ok(tracks)
+    }
+
+    // --------------------------------------------------------- playlists
+
+    /// Lists every playlist, most recently updated first, tracks included.
+    pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, cover_url, created_at, updated_at
+             FROM playlists
+             ORDER BY updated_at DESC, rowid DESC",
+        )?;
+        let mut playlists = stmt
+            .query_map(params![], playlist_row_mapper)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for playlist in &mut playlists {
+            playlist.tracks = playlist_tracks(&conn, &playlist.id)?;
+            hydrate_flags(&conn, &mut playlist.tracks)?;
+        }
+        Ok(playlists)
+    }
+
+    /// Reads one playlist with its tracks, or `None` when the id is unknown.
+    pub fn get_playlist(&self, id: &str) -> Result<Option<Playlist>> {
+        let conn = self.conn.lock();
+        let mut playlist = match playlist_row(&conn, id)? {
+            Some(playlist) => playlist,
+            None => return Ok(None),
+        };
+        playlist.tracks = playlist_tracks(&conn, id)?;
+        hydrate_flags(&conn, &mut playlist.tracks)?;
+        Ok(Some(playlist))
+    }
+
+    /// Creates a playlist, optionally seeded with tracks in order.
+    pub fn create_playlist(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        tracks: Vec<Track>,
+    ) -> Result<Playlist> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO playlists (id, name, description, cover_url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?4)",
+            params![id, name, description, now],
+        )?;
+        for (position, track) in tracks.iter().enumerate() {
+            let track_json = serde_json::to_string(track)?;
+            tx.execute(
+                "INSERT INTO playlist_tracks (playlist_id, position, track_json)
+                 VALUES (?1, ?2, ?3)",
+                params![id, position as i64, track_json],
+            )?;
+        }
+        tx.commit()?;
+
+        let mut playlist = Playlist {
+            id,
+            name: name.to_string(),
+            description: description.map(str::to_string),
+            cover_url: None,
+            tracks,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        hydrate_flags(&conn, &mut playlist.tracks)?;
+        Ok(playlist)
+    }
+
+    /// Appends a track at the end of the playlist and returns the updated
+    /// playlist with its `updated_at` bumped.
+    pub fn add_track_to_playlist(&self, playlist_id: &str, track: &Track) -> Result<Playlist> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlists WHERE id = ?1)",
+            params![playlist_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(DbError::PlaylistNotFound(playlist_id.to_string()));
+        }
+
+        let next_position: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |row| row.get(0),
+        )?;
+        let track_json = serde_json::to_string(track)?;
+        tx.execute(
+            "INSERT INTO playlist_tracks (playlist_id, position, track_json)
+             VALUES (?1, ?2, ?3)",
+            params![playlist_id, next_position, track_json],
+        )?;
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
+            params![playlist_id, now_iso()],
+        )?;
+        tx.commit()?;
+
+        let mut playlist = playlist_row(&conn, playlist_id)?
+            .ok_or_else(|| DbError::PlaylistNotFound(playlist_id.to_string()))?;
+        playlist.tracks = playlist_tracks(&conn, playlist_id)?;
+        hydrate_flags(&conn, &mut playlist.tracks)?;
+        Ok(playlist)
+    }
+
+    /// Deletes a playlist together with its track rows. Returns whether the
+    /// playlist existed.
+    pub fn delete_playlist(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![id])?;
+        let removed = tx.execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// Exports a playlist as an extended M3U8 document. YouTube-backed tracks
+    /// point at their watch URLs; local tracks keep their id (path) as-is.
+    pub fn export_playlist_m3u8(&self, id: &str) -> Result<String> {
+        let playlist = self
+            .get_playlist(id)?
+            .ok_or_else(|| DbError::PlaylistNotFound(id.to_string()))?;
+
+        let mut out = String::new();
+        out.push_str("#EXTM3U\n");
+        out.push_str(&format!("#PLAYLIST:{}\n", playlist.name));
+        for track in &playlist.tracks {
+            let seconds = track.duration_ms.div_ceil(1_000);
+            out.push_str(&format!(
+                "#EXTINF:{seconds},{} - {}\n",
+                track.artist, track.title
+            ));
+            out.push_str(&track_uri(track));
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    /// Exports a playlist as pretty-printed JSON.
+    pub fn export_playlist_json(&self, id: &str) -> Result<String> {
+        let playlist = self
+            .get_playlist(id)?
+            .ok_or_else(|| DbError::PlaylistNotFound(id.to_string()))?;
+        Ok(serde_json::to_string_pretty(&playlist)?)
+    }
+
+    // ----------------------------------------------------------- history
+
+    /// Records one play event for the track.
+    pub fn record_play(&self, track: &Track, listen_ms: u64) -> Result<()> {
+        let conn = self.conn.lock();
+        let track_json = serde_json::to_string(track)?;
+        conn.execute(
+            "INSERT INTO play_history (track_id, track_json, played_at, listen_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                track.id,
+                track_json,
+                now_iso(),
+                i64::try_from(listen_ms).unwrap_or(i64::MAX)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists the most recent plays, newest first.
+    pub fn list_history(&self, limit: usize) -> Result<Vec<Track>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut tracks = Vec::with_capacity(rows.len());
+        for json in rows {
+            tracks.push(serde_json::from_str(&json)?);
+        }
+        hydrate_flags(&conn, &mut tracks)?;
+        Ok(tracks)
+    }
+
+    /// Aggregates the play history into totals, top artists, top tracks and
+    /// per-day counts.
+    pub fn listening_stats(&self) -> Result<ListeningStats> {
+        let conn = self.conn.lock();
+
+        let (total_plays, total_listen_ms): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(listen_ms), 0) FROM play_history",
+            params![],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        // Grouping by `track_id` collapses every play of the same media; the
+        // stored JSON carries the same track on each of its rows.
+        let mut stmt = conn.prepare(
+            "SELECT track_json, COUNT(*) AS play_count, SUM(listen_ms) AS total_ms
+             FROM play_history
+             GROUP BY track_id",
+        )?;
+        let grouped = stmt
+            .query_map(params![], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut artist_totals: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut top_tracks: Vec<TrackCount> = Vec::new();
+        for (json, play_count, listen_ms) in grouped {
+            let track: Track = serde_json::from_str(&json)?;
+            let play_count = play_count.max(0) as u64;
+            let listen_ms = listen_ms.max(0) as u64;
+            let entry = artist_totals.entry(track.artist.clone()).or_default();
+            entry.0 += play_count;
+            entry.1 += listen_ms;
+            top_tracks.push(TrackCount { track, play_count });
+        }
+
+        let mut top_artists: Vec<ArtistCount> = artist_totals
+            .into_iter()
+            .map(|(artist, (play_count, total_ms))| ArtistCount {
+                artist,
+                play_count,
+                total_ms,
+            })
+            .collect();
+        top_artists.sort_by(|a, b| {
+            b.play_count
+                .cmp(&a.play_count)
+                .then(b.total_ms.cmp(&a.total_ms))
+                .then(a.artist.cmp(&b.artist))
+        });
+        top_artists.truncate(TOP_LIST_LIMIT);
+        top_tracks.sort_by(|a, b| {
+            b.play_count
+                .cmp(&a.play_count)
+                .then(a.track.id.cmp(&b.track.id))
+        });
+        top_tracks.truncate(TOP_LIST_LIMIT);
+
+        // All timestamps are RFC 3339 UTC, so the first ten characters are the
+        // calendar date.
+        let mut daily_stmt = conn.prepare(
+            "SELECT substr(played_at, 1, 10) AS day, COUNT(*) AS play_count,
+                    COALESCE(SUM(listen_ms), 0) AS total_ms
+             FROM play_history
+             GROUP BY day
+             ORDER BY day ASC",
+        )?;
+        let daily_counts = daily_stmt
+            .query_map(params![], |row| {
+                Ok(DailyListenCount {
+                    date: row.get(0)?,
+                    play_count: row.get::<_, i64>(1)?.max(0) as u64,
+                    total_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(ListeningStats {
+            total_plays: total_plays.max(0) as u64,
+            total_listen_ms: total_listen_ms.max(0) as u64,
+            top_artists,
+            top_tracks,
+            daily_counts,
+        })
+    }
+
+    // ------------------------------------------------- lyrics / sponsorblock
+
+    /// Reads the cached lyrics bundle for one track, if any.
+    pub fn get_cached_lyrics(&self, track_id: &str) -> Result<Option<LyricsBundle>> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT bundle_json FROM lyrics_cache WHERE track_id = ?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Stores (or replaces) the lyrics bundle of one track.
+    pub fn put_cached_lyrics(&self, bundle: &LyricsBundle) -> Result<()> {
+        let conn = self.conn.lock();
+        let json = serde_json::to_string(bundle)?;
+        conn.execute(
+            "INSERT INTO lyrics_cache (track_id, bundle_json, cached_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (track_id) DO UPDATE SET
+                bundle_json = excluded.bundle_json,
+                cached_at = excluded.cached_at",
+            params![bundle.track_id, json, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the cached SponsorBlock segments for one cache key, if any.
+    pub fn get_cached_sponsorblock(&self, cache_key: &str) -> Result<Option<Vec<SponsorSegment>>> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT segments_json FROM sponsorblock_cache WHERE cache_key = ?1",
+                params![cache_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Stores (or replaces) the SponsorBlock segments for one cache key.
+    pub fn put_cached_sponsorblock(
+        &self,
+        cache_key: &str,
+        segments: &[SponsorSegment],
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let json = serde_json::to_string(segments)?;
+        conn.execute(
+            "INSERT INTO sponsorblock_cache (cache_key, segments_json, cached_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (cache_key) DO UPDATE SET
+                segments_json = excluded.segments_json,
+                cached_at = excluded.cached_at",
+            params![cache_key, json, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------- YouTube axis data
+
+    /// Lists subscriptions ordered by channel name.
+    pub fn list_subscriptions(&self) -> Result<Vec<ChannelSubscription>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, name, avatar_url, subscribed_at
+             FROM yt_subscriptions
+             ORDER BY name COLLATE NOCASE ASC, channel_id ASC",
+        )?;
+        let subs = stmt
+            .query_map(params![], |row| {
+                Ok(ChannelSubscription {
+                    channel_id: row.get(0)?,
+                    name: row.get(1)?,
+                    avatar_url: row.get(2)?,
+                    subscribed_at: row.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(subs)
+    }
+
+    /// Inserts or replaces one subscription.
+    pub fn upsert_subscription(&self, subscription: &ChannelSubscription) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO yt_subscriptions (channel_id, name, avatar_url, subscribed_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (channel_id) DO UPDATE SET
+                name = excluded.name,
+                avatar_url = excluded.avatar_url,
+                subscribed_at = excluded.subscribed_at",
+            params![
+                subscription.channel_id,
+                subscription.name,
+                subscription.avatar_url,
+                subscription.subscribed_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes one subscription; returns whether it existed.
+    pub fn remove_subscription(&self, channel_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let removed = conn.execute(
+            "DELETE FROM yt_subscriptions WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Lists the watch-later videos, most recently added first.
+    pub fn list_watch_later(&self) -> Result<Vec<VideoItem>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT video_json FROM yt_watch_later
+             ORDER BY added_at DESC, rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut videos = Vec::with_capacity(rows.len());
+        for json in rows {
+            videos.push(serde_json::from_str(&json)?);
+        }
+        Ok(videos)
+    }
+
+    /// Adds (or re-adds) one video; a fresh insert moves it to the top.
+    pub fn add_watch_later(&self, video: &VideoItem) -> Result<()> {
+        let conn = self.conn.lock();
+        let json = serde_json::to_string(video)?;
+        conn.execute(
+            "INSERT INTO yt_watch_later (id, video_json, added_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET
+                video_json = excluded.video_json,
+                added_at = excluded.added_at",
+            params![video.id, json, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Removes one video from watch later; returns whether it existed.
+    pub fn remove_watch_later(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let removed = conn.execute("DELETE FROM yt_watch_later WHERE id = ?1", params![id])?;
+        Ok(removed > 0)
+    }
+
+    // ------------------------------------------------------------- queue
+
+    /// Persists the current queue snapshot, overwriting the previous one.
+    pub fn save_queue(&self, queue: &QueueState) -> Result<()> {
+        let conn = self.conn.lock();
+        let json = serde_json::to_string(queue)?;
+        conn.execute(
+            "INSERT INTO queue_snapshot (id, queue_json, updated_at) VALUES ('active', ?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET
+                queue_json = excluded.queue_json,
+                updated_at = excluded.updated_at",
+            params![json, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the persisted queue snapshot, if one was ever saved.
+    pub fn load_queue(&self) -> Result<Option<QueueState>> {
+        let conn = self.conn.lock();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT queue_json FROM queue_snapshot WHERE id = 'active'",
+                params![],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    // -------------------------------------------- audio cache index (LRU)
+
+    /// Inserts or replaces the index row for one cached file. `created_at`
+    /// keeps the value from the first write.
+    pub(crate) fn cache_record(
+        &self,
+        id: &str,
+        file_name: &str,
+        size_bytes: u64,
+        mime_type: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO audio_cache_index
+                (id, file_name, size_bytes, mime_type, last_accessed_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT (id) DO UPDATE SET
+                file_name = excluded.file_name,
+                size_bytes = excluded.size_bytes,
+                mime_type = excluded.mime_type,
+                last_accessed_at = excluded.last_accessed_at",
+            params![
+                id,
+                file_name,
+                i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                mime_type,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads one index row.
+    pub(crate) fn cache_entry(&self, id: &str) -> Result<Option<AudioCacheEntry>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
+                 FROM audio_cache_index
+                 WHERE id = ?1",
+                params![id],
+                Self::cache_entry_row,
+            )
+            .optional()?)
+    }
+
+    /// Refreshes `last_accessed_at` for one entry; returns whether it existed.
+    pub(crate) fn cache_touch(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let touched = conn.execute(
+            "UPDATE audio_cache_index SET last_accessed_at = ?2 WHERE id = ?1",
+            params![id, now_iso()],
+        )?;
+        Ok(touched > 0)
+    }
+
+    /// Removes one index row; returns whether it existed.
+    pub(crate) fn cache_remove(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let removed = conn.execute("DELETE FROM audio_cache_index WHERE id = ?1", params![id])?;
+        Ok(removed > 0)
+    }
+
+    /// Drops every index row.
+    pub(crate) fn cache_clear(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM audio_cache_index", params![])?;
+        Ok(())
+    }
+
+    /// Lists all entries, least-recently-accessed first.
+    pub(crate) fn cache_entries_lru(&self) -> Result<Vec<AudioCacheEntry>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
+             FROM audio_cache_index
+             ORDER BY last_accessed_at ASC, created_at ASC, id ASC",
+        )?;
+        let entries = stmt
+            .query_map(params![], Self::cache_entry_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(entries)
+    }
+
+    fn cache_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AudioCacheEntry> {
+        Ok(AudioCacheEntry {
+            id: row.get(0)?,
+            file_name: row.get(1)?,
+            size_bytes: row.get::<_, i64>(2)?.max(0) as u64,
+            mime_type: row.get(3)?,
+            last_accessed_at: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    }
+}
+
+/// Reads one `playlists` row (without its tracks).
+fn playlist_row(conn: &Connection, id: &str) -> Result<Option<Playlist>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name, description, cover_url, created_at, updated_at
+             FROM playlists
+             WHERE id = ?1",
+            params![id],
+            playlist_row_mapper,
+        )
+        .optional()?)
+}
+
+/// Row mapper shared by `playlist_row` and `list_playlists`.
+fn playlist_row_mapper(row: &rusqlite::Row<'_>) -> rusqlite::Result<Playlist> {
+    Ok(Playlist {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        cover_url: row.get(3)?,
+        tracks: Vec::new(),
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+/// Loads the ordered track payloads of one playlist.
+fn playlist_tracks(conn: &Connection, playlist_id: &str) -> Result<Vec<Track>> {
+    let mut stmt = conn.prepare(
+        "SELECT track_json FROM playlist_tracks
+         WHERE playlist_id = ?1
+         ORDER BY position ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![playlist_id], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut tracks = Vec::with_capacity(rows.len());
+    for json in rows {
+        tracks.push(serde_json::from_str(&json)?);
+    }
+    Ok(tracks)
+}
+
+/// Recomputes `is_liked` / `is_cached` for tracks read back from the database,
+/// so every returned track carries truthful flags.
+fn hydrate_flags(conn: &Connection, tracks: &mut [Track]) -> Result<()> {
+    let mut liked_stmt = conn.prepare("SELECT id FROM liked_tracks")?;
+    let liked: HashSet<String> = liked_stmt
+        .query_map(params![], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<HashSet<_>, _>>()?;
+    let mut cached_stmt = conn.prepare("SELECT id FROM audio_cache_index")?;
+    let cached: HashSet<String> = cached_stmt
+        .query_map(params![], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<HashSet<_>, _>>()?;
+    for track in tracks.iter_mut() {
+        track.is_liked = liked.contains(&track.id);
+        track.is_cached = cached.contains(&track.id);
+    }
+    Ok(())
+}
+
+/// Maps one `liked_tracks` row to a track with a placeholder source, paired
+/// with the raw source string for a fallible conversion outside the mapper.
+fn liked_row_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Track, String)> {
+    Ok((
+        Track {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            artist: row.get(2)?,
+            artist_id: row.get(3)?,
+            album: row.get(4)?,
+            album_id: row.get(5)?,
+            duration_ms: row.get::<_, i64>(6)?.max(0) as u64,
+            thumbnail_url: row.get(7)?,
+            is_explicit: row.get(8)?,
+            is_liked: true,
+            is_cached: false,
+            source: MediaSource::default(),
+        },
+        row.get(9)?,
+    ))
+}
+
+/// The URI an M3U8 export points at for one track.
+fn track_uri(track: &Track) -> String {
+    match track.source {
+        MediaSource::YouTubeMusic => format!("https://music.youtube.com/watch?v={}", track.id),
+        MediaSource::YouTube => format!("https://www.youtube.com/watch?v={}", track.id),
+        MediaSource::Local => track.id.clone(), // local ids are already paths or file URIs
+    }
+}
+
+/// The current instant as an RFC 3339 UTC string.
+fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn source_to_str(source: MediaSource) -> &'static str {
+    match source {
+        MediaSource::YouTubeMusic => "youtube_music",
+        MediaSource::YouTube => "youtube",
+        MediaSource::Local => "local",
+    }
+}
+
+fn source_from_str(raw: &str) -> Result<MediaSource> {
+    match raw {
+        "youtube_music" => Ok(MediaSource::YouTubeMusic),
+        "youtube" => Ok(MediaSource::YouTube),
+        "local" => Ok(MediaSource::Local),
+        other => Err(DbError::UnknownSource(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rytm_core::{LyricLine, RepeatMode};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    /// A fully populated track with stable fields for assertions.
+    fn track(id: &str, title: &str, artist: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            artist_id: Some(format!("UC_{artist}")),
+            album: Some("Album".to_string()),
+            album_id: Some(format!("AL_{artist}")),
+            duration_ms: 180_000,
+            thumbnail_url: format!("https://i.ytimg.com/vi/{id}/hq.jpg"),
+            is_explicit: false,
+            is_liked: false,
+            is_cached: false,
+            source: MediaSource::YouTubeMusic,
+        }
+    }
+
+    #[test]
+    fn like_and_unlike_round_trip() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let t = track("abc", "Neon Skyline", "The Aurora");
+
+        assert!(db.toggle_like(&t)?);
+        assert!(db.is_liked("abc")?);
+
+        let liked = db.list_liked()?;
+        assert_eq!(liked.len(), 1);
+        let stored = &liked[0];
+        assert_eq!(stored.id, "abc");
+        assert_eq!(stored.title, "Neon Skyline");
+        assert_eq!(stored.artist, "The Aurora");
+        assert_eq!(stored.artist_id.as_deref(), Some("UC_The Aurora"));
+        assert_eq!(stored.album.as_deref(), Some("Album"));
+        assert_eq!(stored.album_id.as_deref(), Some("AL_The Aurora"));
+        assert_eq!(stored.duration_ms, 180_000);
+        assert_eq!(stored.thumbnail_url, "https://i.ytimg.com/vi/abc/hq.jpg");
+        assert!(stored.is_liked);
+        assert_eq!(stored.source, MediaSource::YouTubeMusic);
+
+        assert!(!db.toggle_like(&t)?);
+        assert!(!db.is_liked("abc")?);
+        assert!(db.list_liked()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn relike_replaces_stale_metadata() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let mut t = track("abc", "Old Title", "The Aurora");
+
+        assert!(db.toggle_like(&t)?);
+        assert!(!db.toggle_like(&t)?); // un-likes
+        t.title = "Remastered".to_string();
+        t.duration_ms = 240_000;
+        t.is_explicit = true;
+        assert!(db.toggle_like(&t)?); // re-likes with fresh metadata
+
+        let liked = db.list_liked()?;
+        assert_eq!(liked.len(), 1);
+        assert_eq!(liked[0].title, "Remastered");
+        assert_eq!(liked[0].duration_ms, 240_000);
+        assert!(liked[0].is_explicit);
+        Ok(())
+    }
+
+    #[test]
+    fn is_liked_unknown_track_is_false() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        assert!(!db.is_liked("missing")?);
+        Ok(())
+    }
+
+    #[test]
+    fn liked_order_newest_first() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        db.toggle_like(&track("a", "One", "A"))?;
+        db.toggle_like(&track("b", "Two", "B"))?;
+        db.toggle_like(&track("c", "Three", "C"))?;
+
+        let ids: Vec<String> = db.list_liked()?.into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["c", "b", "a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn create_and_read_playlist() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let tracks = vec![track("t1", "One", "A"), track("t2", "Two", "B")];
+
+        let created = db.create_playlist("Evening Drive", Some("Calm"), tracks)?;
+        assert!(!created.id.is_empty());
+        assert_eq!(created.name, "Evening Drive");
+        assert_eq!(created.description.as_deref(), Some("Calm"));
+        assert_eq!(created.cover_url, None);
+        assert_eq!(created.created_at, created.updated_at);
+        assert_eq!(
+            created.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t1", "t2"]
+        );
+
+        let loaded = db.get_playlist(&created.id)?.expect("playlist exists");
+        assert_eq!(loaded, created);
+
+        let listed = db.list_playlists()?;
+        assert_eq!(listed, vec![created]);
+
+        assert!(db.get_playlist("missing")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn add_track_appends_and_bumps_updated_at() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let created = db.create_playlist("Mix", None, vec![track("t1", "One", "A")])?;
+
+        let updated = db.add_track_to_playlist(&created.id, &track("t2", "Two", "B"))?;
+        assert_eq!(
+            updated
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t1", "t2"]
+        );
+        assert!(updated.updated_at >= updated.created_at);
+
+        let loaded = db.get_playlist(&created.id)?.expect("playlist exists");
+        assert_eq!(loaded.tracks.len(), 2);
+        assert_eq!(loaded.tracks[1].id, "t2");
+        Ok(())
+    }
+
+    #[test]
+    fn add_track_to_missing_playlist_errors() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let err = db
+            .add_track_to_playlist("ghost", &track("t1", "One", "A"))
+            .unwrap_err();
+        assert!(matches!(err, DbError::PlaylistNotFound(_)));
+        assert!(err.to_string().contains("ghost"));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_playlist_reports_existence() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let created = db.create_playlist("Mix", None, vec![track("t1", "One", "A")])?;
+
+        assert!(db.delete_playlist(&created.id)?);
+        assert!(!db.delete_playlist(&created.id)?);
+        assert!(db.get_playlist(&created.id)?.is_none());
+        assert!(db.list_playlists()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn m3u8_export_uses_watch_urls() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+
+        let mut music = track("m1", "Song One", "Artist One");
+        music.duration_ms = 95_400;
+        let mut video = track("v1", "Video One", "Channel One");
+        video.source = MediaSource::YouTube;
+        let mut local = track(r"C:\Music\song.flac", "Local Song", "Local Artist");
+        local.source = MediaSource::Local;
+
+        let created = db.create_playlist("Mix", None, vec![music, video, local])?;
+        let m3u8 = db.export_playlist_m3u8(&created.id)?;
+
+        let expected = [
+            "#EXTM3U",
+            "#PLAYLIST:Mix",
+            "#EXTINF:96,Artist One - Song One",
+            "https://music.youtube.com/watch?v=m1",
+            "#EXTINF:180,Channel One - Video One",
+            "https://www.youtube.com/watch?v=v1",
+            "#EXTINF:180,Local Artist - Local Song",
+            r"C:\Music\song.flac",
+        ]
+        .join("\n")
+            + "\n";
+        assert_eq!(m3u8, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn m3u8_export_missing_playlist_errors() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let err = db.export_playlist_m3u8("ghost").unwrap_err();
+        assert!(matches!(err, DbError::PlaylistNotFound(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn json_export_round_trips() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let created = db.create_playlist("Mix", Some("note"), vec![track("t1", "One", "A")])?;
+
+        let json = db.export_playlist_json(&created.id)?;
+        let parsed: Playlist = serde_json::from_str(&json)?;
+        assert_eq!(parsed, created);
+        Ok(())
+    }
+
+    #[test]
+    fn record_play_and_list_history() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let a = track("a", "Alpha", "Artist A");
+        let b = track("b", "Beta", "Artist B");
+
+        db.record_play(&a, 1_000)?;
+        db.record_play(&a, 2_000)?;
+        db.record_play(&b, 3_000)?;
+
+        let history = db.list_history(10)?;
+        assert_eq!(
+            history.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a", "a"]
+        );
+        assert_eq!(history[0], b); // full payload survives the JSON round trip
+
+        let limited = db.list_history(2)?;
+        assert_eq!(
+            limited.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a"]
+        );
+
+        assert!(db.list_history(0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn listening_stats_aggregates_everything() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let a = track("a", "Alpha", "Artist A");
+        let b = track("b", "Beta", "Artist B");
+
+        db.record_play(&a, 180_000)?;
+        db.record_play(&a, 60_000)?;
+        db.record_play(&b, 120_000)?;
+
+        let stats = db.listening_stats()?;
+        assert_eq!(stats.total_plays, 3);
+        assert_eq!(stats.total_listen_ms, 360_000);
+
+        assert_eq!(stats.top_artists.len(), 2);
+        assert_eq!(stats.top_artists[0].artist, "Artist A");
+        assert_eq!(stats.top_artists[0].play_count, 2);
+        assert_eq!(stats.top_artists[0].total_ms, 240_000);
+        assert_eq!(stats.top_artists[1].artist, "Artist B");
+
+        assert_eq!(stats.top_tracks.len(), 2);
+        assert_eq!(stats.top_tracks[0].track.id, "a");
+        assert_eq!(stats.top_tracks[0].play_count, 2);
+        assert_eq!(stats.top_tracks[1].play_count, 1);
+
+        assert!(!stats.daily_counts.is_empty());
+        assert_eq!(
+            stats.daily_counts.iter().map(|d| d.play_count).sum::<u64>(),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn listening_stats_empty_history_is_zeroed() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let stats = db.listening_stats()?;
+        assert_eq!(stats.total_plays, 0);
+        assert_eq!(stats.total_listen_ms, 0);
+        assert!(stats.top_artists.is_empty());
+        assert!(stats.top_tracks.is_empty());
+        assert!(stats.daily_counts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn lyrics_cache_round_trip() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let bundle = LyricsBundle {
+            track_id: "t1".to_string(),
+            synced: true,
+            source: "lrclib".to_string(),
+            lines: vec![LyricLine {
+                time_ms: 0,
+                end_ms: Some(4_000),
+                text: "First line".to_string(),
+                translation: None,
+            }],
+            plain: Some("First line".to_string()),
+        };
+
+        assert_eq!(db.get_cached_lyrics("t1")?, None);
+        db.put_cached_lyrics(&bundle)?;
+        assert_eq!(db.get_cached_lyrics("t1")?, Some(bundle.clone()));
+        assert_eq!(db.get_cached_lyrics("other")?, None);
+
+        let mut updated = bundle.clone();
+        updated.synced = false;
+        updated.plain = None;
+        db.put_cached_lyrics(&updated)?;
+        assert_eq!(db.get_cached_lyrics("t1")?, Some(updated));
+        Ok(())
+    }
+
+    #[test]
+    fn sponsorblock_cache_round_trip() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let segments = vec![SponsorSegment {
+            uuid: "u1".to_string(),
+            category: "sponsor".to_string(),
+            start_ms: 1_000,
+            end_ms: 30_000,
+            action_type: "skip".to_string(),
+        }];
+
+        assert_eq!(db.get_cached_sponsorblock("k")?, None);
+        db.put_cached_sponsorblock("k", &segments)?;
+        assert_eq!(db.get_cached_sponsorblock("k")?, Some(segments));
+
+        db.put_cached_sponsorblock("k", &[])?;
+        assert_eq!(db.get_cached_sponsorblock("k")?, Some(Vec::new()));
+        assert_eq!(db.get_cached_sponsorblock("missing")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn subscriptions_upsert_and_remove() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        db.upsert_subscription(&ChannelSubscription {
+            channel_id: "UC1".to_string(),
+            name: "Ambient Works".to_string(),
+            avatar_url: Some("https://example.com/1.png".to_string()),
+            subscribed_at: "2026-01-01T00:00:00+00:00".to_string(),
+        })?;
+        db.upsert_subscription(&ChannelSubscription {
+            channel_id: "UC2".to_string(),
+            name: "Bass Theory".to_string(),
+            avatar_url: None,
+            subscribed_at: "2026-01-02T00:00:00+00:00".to_string(),
+        })?;
+
+        let subs = db.list_subscriptions()?;
+        assert_eq!(
+            subs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["Ambient Works", "Bass Theory"]
+        );
+
+        db.upsert_subscription(&ChannelSubscription {
+            channel_id: "UC1".to_string(),
+            name: "Ambient Works HQ".to_string(),
+            avatar_url: None,
+            subscribed_at: "2026-01-03T00:00:00+00:00".to_string(),
+        })?;
+        let subs = db.list_subscriptions()?;
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].name, "Ambient Works HQ");
+
+        assert!(db.remove_subscription("UC2")?);
+        assert!(!db.remove_subscription("UC2")?);
+        assert_eq!(db.list_subscriptions()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn watch_later_orders_newest_first() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let video = |id: &str| VideoItem {
+            id: id.to_string(),
+            title: format!("Video {id}"),
+            channel: "Channel".to_string(),
+            channel_id: Some("UC1".to_string()),
+            channel_avatar: None,
+            duration_ms: 1_000,
+            view_count_text: Some("1 view".to_string()),
+            published_text: None,
+            thumbnail_url: format!("https://i.ytimg.com/vi/{id}/hq.jpg"),
+            description: None,
+            is_short: false,
+            chapters: Vec::new(),
+        };
+
+        db.add_watch_later(&video("v1"))?;
+        db.add_watch_later(&video("v2"))?;
+        db.add_watch_later(&video("v3"))?;
+
+        let items = db.list_watch_later()?;
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["v3", "v2", "v1"]
+        );
+        assert_eq!(items[0].title, "Video v3");
+
+        assert!(db.remove_watch_later("v2")?);
+        assert!(!db.remove_watch_later("v2")?);
+        let remaining: Vec<String> = db.list_watch_later()?.into_iter().map(|i| i.id).collect();
+        assert_eq!(remaining, vec!["v3", "v1"]);
+
+        // re-adding an existing id moves it back to the top
+        db.add_watch_later(&video("v1"))?;
+        assert_eq!(
+            db.list_watch_later()?.first().map(|i| i.id.as_str()),
+            Some("v1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queue_snapshot_round_trip() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        assert_eq!(db.load_queue()?, None);
+
+        let queue = QueueState {
+            items: vec![
+                track("a", "Alpha", "Artist A"),
+                track("b", "Beta", "Artist B"),
+            ],
+            current_index: Some(1),
+            shuffle: true,
+            repeat: RepeatMode::One,
+            autoplay_radio: true,
+        };
+        db.save_queue(&queue)?;
+        assert_eq!(db.load_queue()?, Some(queue));
+
+        let emptied = QueueState::default();
+        db.save_queue(&emptied)?;
+        assert_eq!(db.load_queue()?, Some(emptied));
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_read_back_carry_like_and_cache_flags() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let t = track("t1", "One", "A");
+        db.toggle_like(&t)?;
+        db.cache_record("t1", "t1.m4a", 5, "audio/mp4")?;
+
+        let liked = db.list_liked()?;
+        assert!(liked[0].is_liked);
+        assert!(liked[0].is_cached);
+
+        let created = db.create_playlist("Mix", None, vec![t])?;
+        let loaded = db.get_playlist(&created.id)?.expect("playlist exists");
+        assert!(loaded.tracks[0].is_liked);
+        assert!(loaded.tracks[0].is_cached);
+        Ok(())
+    }
+
+    #[test]
+    fn library_persists_across_reopen() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("library.db");
+
+        {
+            let db = LibraryDb::open(&db_path)?;
+            db.toggle_like(&track("t1", "One", "A"))?;
+            db.create_playlist("Mix", None, vec![track("t2", "Two", "B")])?;
+            db.record_play(&track("t2", "Two", "B"), 5_000)?;
+            db.put_cached_lyrics(&LyricsBundle {
+                track_id: "t1".to_string(),
+                synced: false,
+                source: "plain".to_string(),
+                lines: Vec::new(),
+                plain: Some("text".to_string()),
+            })?;
+            db.save_queue(&QueueState {
+                items: vec![track("t1", "One", "A")],
+                ..QueueState::default()
+            })?;
+        }
+
+        let db = LibraryDb::open(&db_path)?;
+        assert!(db.is_liked("t1")?);
+        assert_eq!(db.list_playlists()?.len(), 1);
+        assert_eq!(db.list_history(5)?.len(), 1);
+        assert!(db.get_cached_lyrics("t1")?.is_some());
+        assert!(db.load_queue()?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_clones_share_one_connection() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let db = db.clone();
+                std::thread::spawn(move || -> Result<()> {
+                    for n in 0..25 {
+                        let t = track(&format!("t{i}-{n}"), "Title", "Artist");
+                        db.toggle_like(&t)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker thread panicked")?;
+        }
+        assert_eq!(db.list_liked()?.len(), 200);
+        Ok(())
+    }
+}

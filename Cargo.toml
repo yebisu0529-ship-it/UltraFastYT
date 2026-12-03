@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rytm-core",
+    "crates/rytm-innertube",
+    "crates/rytm-audio",
+    "crates/rytm-db",
+    "crates/rytm-services",
+    "crates/rytm-win",
+    "crates/rytm-server",
+    "crates/rytm-app",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+rytm-core = { path = "crates/rytm-core" }
+rytm-innertube = { path = "crates/rytm-innertube" }
+rytm-audio = { path = "crates/rytm-audio" }
+rytm-db = { path = "crates/rytm-db" }
+rytm-services = { path = "crates/rytm-services" }
+rytm-win = { path = "crates/rytm-win" }
+rytm-server = { path = "crates/rytm-server" }
+
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+parking_lot = "0.12"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+symphonia = { version = "0.5", features = ["isomp4", "aac", "mkv", "ogg", "vorbis", "mp3", "flac", "pcm", "wav"] }
+cpal = "0.18"
+rustfft = "6"
+wry = "0.58"
+tao = "0.38"
+tray-icon = "0.28"
+global-hotkey = "0.7"
+souvlaki = "0.9"
+rust-embed = "8"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_Media_Audio"] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+urlencoding = "2"
+bytes = "1"
+http-range-header = "0.4"
+dirs = "7"
+mime_guess = "2"
+url = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true

@@ -1,0 +1,305 @@
+//! Shared defensive helpers for InnerTube JSON walking and text normalisation.
+//!
+//! Everything here is deliberately panic-free: every accessor returns `Option`
+//! and callers treat missing data as "skip this item".
+
+use reqwest::header::HeaderMap;
+use serde_json::Value;
+
+use crate::error::{InnerTubeError, Result};
+
+/// Browser-ish user agent used for the WEB / WEB_REMIX JSON clients.
+pub(crate) const DESKTOP_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+/// Split a BCP-47-ish locale (`en-US`, `de`) into InnerTube `hl` / `gl` parts.
+pub(crate) fn split_locale(locale: &str) -> (String, String) {
+    let locale = locale.trim();
+    if locale.is_empty() {
+        return ("en".to_string(), "US".to_string());
+    }
+    match locale.split_once('-') {
+        Some((lang, region)) if !region.trim().is_empty() => {
+            (lang.to_string(), region.trim().to_uppercase())
+        }
+        _ => (locale.to_string(), "US".to_string()),
+    }
+}
+
+/// Walk a path of keys (and numeric array indices) into `root`.
+/// `"0"` indexes arrays; a missing key or index yields `None`, never a panic.
+pub(crate) fn walk<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path {
+        if let Some(arr) = cur.as_array() {
+            let idx: usize = seg.parse().ok()?;
+            cur = arr.get(idx)?;
+        } else {
+            cur = cur.get(*seg)?;
+        }
+    }
+    Some(cur)
+}
+
+/// Recursively collect every object stored under one of `keys`, in document
+/// order. This is intentionally shape-agnostic: InnerTube relocates renderers
+/// between A/B tests, so hard-coded root paths break easily.
+pub(crate) fn collect_by_keys<'a>(root: &'a Value, keys: &[&str], out: &mut Vec<&'a Value>) {
+    match root {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if keys.contains(&k.as_str()) && v.is_object() {
+                    out.push(v);
+                }
+                collect_by_keys(v, keys, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_by_keys(item, keys, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Join `runs` / `simpleText` / `text` text content into one plain string.
+pub(crate) fn runs_text(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
+        return s.to_string();
+    }
+    if let Some(s) = v.get("text").and_then(Value::as_str) {
+        return s.to_string();
+    }
+    if let Some(runs) = v.get("runs").and_then(Value::as_array) {
+        let mut out = String::new();
+        for run in runs {
+            if let Some(t) = run.get("text").and_then(Value::as_str) {
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+/// Coerce a JSON number-or-string into `u64` (InnerTube mixes both freely).
+pub(crate) fn value_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        })
+        .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
+}
+
+/// Pick the highest-resolution thumbnail URL out of any common wrapper shape.
+pub(crate) fn best_thumbnail_url(v: &Value) -> Option<String> {
+    let arr = thumbnail_array(v)?;
+    let best = arr
+        .iter()
+        .filter(|t| t.get("url").and_then(Value::as_str).is_some())
+        .max_by_key(|t| t.get("width").and_then(value_u64).unwrap_or(0))?;
+    best.get("url").and_then(Value::as_str).map(String::from)
+}
+
+fn thumbnail_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
+    if let Some(a) = v.as_array() {
+        return Some(a);
+    }
+    const PATHS: &[&[&str]] = &[
+        &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"],
+        &["thumbnail", "thumbnails"],
+        &[
+            "thumbnailRenderer",
+            "musicThumbnailRenderer",
+            "thumbnail",
+            "thumbnails",
+        ],
+        &["thumbnails"],
+    ];
+    PATHS.iter().find_map(|p| walk(v, p).and_then(Value::as_array))
+}
+
+/// Split `mime/type; codecs="a, b"` into `(mime, codec)`.
+pub(crate) fn split_mime(raw: &str) -> (String, String) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return (String::new(), String::new());
+    }
+    let Some((base, rest)) = raw.split_once(';') else {
+        return (raw.to_string(), String::new());
+    };
+    let base = base.trim().to_string();
+    let codec = rest
+        .split("codecs=")
+        .nth(1)
+        .map(|c| {
+            c.trim()
+                .trim_matches(|ch| ch == '"' || ch == ' ')
+                .to_string()
+        })
+        .unwrap_or_default();
+    (base, codec)
+}
+
+/// Parse `h:mm:ss` / `m:ss` clock text into milliseconds.
+pub(crate) fn parse_hms_to_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut secs: u64 = 0;
+    for p in parts {
+        secs = secs
+            .checked_mul(60)?
+            .checked_add(p.parse::<u64>().ok()?)?;
+    }
+    secs.checked_mul(1000)
+}
+
+/// True for strings that are exactly a `m:ss` / `h:mm:ss` duration.
+pub(crate) fn is_time_like(text: &str) -> bool {
+    let text = text.trim();
+    let parts = text.split(':').count();
+    (2..=3).contains(&parts) && parse_hms_to_ms(text).is_some()
+}
+
+/// Split a `Artist • Album` byline into `(artist, album)` parts.
+pub(crate) fn split_bullet(s: &str) -> (String, String) {
+    let mut parts = s
+        .split(['•', '·'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let first = parts.next().unwrap_or("").to_string();
+    let second = parts.next().unwrap_or("").to_string();
+    (strip_auto_topic(first), second)
+}
+
+/// `"Artist - Topic"` (auto-generated channel names) become `"Artist"`.
+fn strip_auto_topic(mut s: String) -> String {
+    if let Some(stripped) = s.strip_suffix(" - Topic") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+/// One shared InnerTube POST helper used by the music and youtube clients.
+pub(crate) async fn innertube_post(
+    http: &reqwest::Client,
+    api_base: &str,
+    api_key: &str,
+    headers: &HeaderMap,
+    endpoint: &str,
+    mut body: Value,
+    context: Value,
+) -> Result<Value> {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("context".to_string(), context);
+    }
+    let url = format!("{api_base}/{endpoint}?key={api_key}&prettyPrint=false");
+    let resp = http
+        .post(url)
+        .headers(headers.clone())
+        .json(&body)
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(InnerTubeError::HttpStatus(status.as_u16()));
+    }
+    Ok(resp.json().await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_locale() {
+        assert_eq!(split_locale("en-US"), ("en".to_string(), "US".to_string()));
+        assert_eq!(split_locale("de-at"), ("de".to_string(), "AT".to_string()));
+        assert_eq!(split_locale("en"), ("en".to_string(), "US".to_string()));
+        assert_eq!(split_locale("  "), ("en".to_string(), "US".to_string()));
+        assert_eq!(split_locale("ja-JP-x"), ("ja".to_string(), "JP-X".to_string()));
+    }
+
+    #[test]
+    fn walks_paths_without_panicking() {
+        let v = serde_json::json!({ "a": [ { "b": "x" } ], "n": 7 });
+        assert_eq!(
+            walk(&v, &["a", "0", "b"]).and_then(Value::as_str),
+            Some("x")
+        );
+        assert_eq!(walk(&v, &["n"]).and_then(value_u64), Some(7));
+        assert_eq!(walk(&v, &["a", "9"]), None);
+        assert_eq!(walk(&v, &["missing"]), None);
+        assert_eq!(walk(&v, &[]).is_some(), true);
+    }
+
+    #[test]
+    fn joins_run_text() {
+        let v = serde_json::json!({ "runs": [ { "text": "Hello " }, { "text": "world" } ] });
+        assert_eq!(runs_text(&v), "Hello world");
+        assert_eq!(runs_text(&serde_json::json!({ "simpleText": "3:45" })), "3:45");
+        assert_eq!(runs_text(&serde_json::json!("plain")), "plain");
+        assert_eq!(runs_text(&serde_json::json!(null)), "");
+    }
+
+    #[test]
+    fn coerces_numbers() {
+        assert_eq!(value_u64(&serde_json::json!(129.0)), Some(129));
+        assert_eq!(value_u64(&serde_json::json!("3400000")), Some(3_400_000));
+        assert_eq!(value_u64(&serde_json::json!(-3)), None);
+        assert_eq!(value_u64(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn parses_hms_durations() {
+        assert_eq!(parse_hms_to_ms("3:45"), Some(225_000));
+        assert_eq!(parse_hms_to_ms("1:02:03"), Some(3_723_000));
+        assert_eq!(parse_hms_to_ms("0:30"), Some(30_000));
+        assert_eq!(parse_hms_to_ms("LIVE"), None);
+        assert_eq!(parse_hms_to_ms(""), None);
+        assert_eq!(parse_hms_to_ms("1:2:3:4"), None);
+        assert_eq!(parse_hms_to_ms("12:34.5"), None);
+        assert!(is_time_like("3:45"));
+        assert!(!is_time_like("1,234 views"));
+        assert!(!is_time_like("11"));
+    }
+
+    #[test]
+    fn splits_mime_and_bullets() {
+        assert_eq!(
+            split_mime("audio/mp4; codecs=\"mp4a.40.2\""),
+            ("audio/mp4".to_string(), "mp4a.40.2".to_string())
+        );
+        assert_eq!(
+            split_mime("video/webm"),
+            ("video/webm".to_string(), String::new())
+        );
+        assert_eq!(split_mime(""), (String::new(), String::new()));
+
+        let (a, b) = split_bullet("Rick Astley • Whenever You Need Somebody");
+        assert_eq!(a, "Rick Astley");
+        assert_eq!(b, "Whenever You Need Somebody");
+        let (a, b) = split_bullet("Rick Astley - Topic");
+        assert_eq!(a, "Rick Astley");
+        assert_eq!(b, "");
+    }
+}
