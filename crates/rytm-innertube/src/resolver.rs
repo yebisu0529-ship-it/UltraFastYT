@@ -21,9 +21,10 @@ use serde_json::{json, Value};
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
-use crate::util::{split_mime, value_u64, walk};
+use crate::util::{split_mime, value_u64, walk, DESKTOP_UA};
 
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YT_SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 /// Auth origin for the InnerTube player tier (`WEB` axis).
 const YT_WEB_ORIGIN: &str = "https://www.youtube.com";
 /// yt-dlp metadata fetch deadline.
@@ -74,6 +75,7 @@ pub struct StreamResolver {
     config: ResolverConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
     ytdlp_exe: RwLock<Option<PathBuf>>,
+    visitor_data: RwLock<Option<(String, Instant)>>,
     /// Live sign-in slot; shared with the other rytm clients when wired
     /// through [`crate::client::InnerTubeClient`].
     auth: SharedAuth,
@@ -96,6 +98,7 @@ impl StreamResolver {
             config,
             cache: RwLock::new(HashMap::new()),
             ytdlp_exe: RwLock::new(None),
+            visitor_data: RwLock::new(None),
             auth,
         }
     }
@@ -208,15 +211,16 @@ impl StreamResolver {
                 e
             }
         };
-        match self.resolve_ytdlp(id, want_video).await {
+        let ytdlp_err = match self.resolve_ytdlp(id, want_video).await {
             Ok(stream) => {
                 self.cache_store(key, stream.clone());
                 return Ok(stream);
             }
             Err(e) => {
                 tracing::warn!(tier = 2, video_id = id, error = %e, "yt-dlp tier failed");
+                e
             }
-        }
+        };
         match self.resolve_invidious(id, want_video).await {
             Ok(stream) => {
                 self.cache_store(key, stream.clone());
@@ -226,74 +230,152 @@ impl StreamResolver {
                 tracing::warn!(tier = 3, video_id = id, error = %e, "invidious tier failed");
             }
         }
-        Err(first_err)
+        match ytdlp_err {
+            InnerTubeError::YtDlpNotFound(_) => Err(first_err),
+            other => Err(InnerTubeError::NoStream(format!(
+                "{first_err}; yt-dlp: {other}"
+            ))),
+        }
     }
 
     // -----------------------------------------------------------------------
     // Tier 1 — InnerTube player
     // -----------------------------------------------------------------------
 
-    async fn resolve_innertube(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
-        let auth = self.auth_snapshot();
-        let mut last_err: Option<InnerTubeError> = None;
-        for spec in PLAYER_CLIENTS {
-            let body = json!({
-                "videoId": video_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true,
-                "context": { "client": player_client_context(spec) },
-            });
-            let mut headers = HeaderMap::new();
-            let _ = headers.insert(reqwest::header::USER_AGENT, HeaderValue::from_static(spec.ua));
-            let _ = headers.insert(
-                "X-YouTube-Client-Name",
-                HeaderValue::from_static(spec.client_name),
-            );
-            let _ = headers.insert(
-                "X-YouTube-Client-Version",
-                HeaderValue::from_static(spec.version),
-            );
-            // Signed-in: stamp Cookie / SAPISIDHASH auth for www.youtube.com.
-            if let Some(session) = &auth {
-                session.apply_auth_headers(&mut headers, YT_WEB_ORIGIN);
+    async fn get_visitor_data(&self, video_id: &str) -> Option<String> {
+        if let Some((vd, expires_at)) = self.visitor_data.read().as_ref() {
+            if *expires_at > Instant::now() {
+                return Some(vd.clone());
             }
-            let resp = self
+        }
+
+        let mut fetched: Option<String> = None;
+        if let Ok(resp) = self
+            .http
+            .get(YT_SW_JS_DATA_URL)
+            .header(reqwest::header::USER_AGENT, DESKTOP_UA)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(raw) = resp.text().await {
+                    fetched = extract_visitor_data_from_sw_js(&raw);
+                }
+            }
+        }
+
+        if fetched.is_none() {
+            let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+            if let Ok(resp) = self
                 .http
-                .post(YT_PLAYER_URL)
-                .headers(headers)
-                .json(&body)
+                .get(&watch_url)
+                .header(reqwest::header::USER_AGENT, DESKTOP_UA)
                 .send()
-                .await;
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = Some(InnerTubeError::Network(e));
-                    continue;
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(html) = resp.text().await {
+                        fetched = extract_visitor_data_from_html(&html);
+                    }
                 }
-            };
-            if !resp.status().is_success() {
-                last_err = Some(InnerTubeError::HttpStatus(resp.status().as_u16()));
-                continue;
             }
-            let root: Value = match resp.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = Some(InnerTubeError::Network(e));
-                    continue;
-                }
-            };
-            let status = walk(&root, &["playabilityStatus", "status"])
+        }
+
+        if let Some(ref vd) = fetched {
+            *self.visitor_data.write() = Some((vd.clone(), Instant::now() + self.ttl()));
+        }
+        fetched
+    }
+
+    async fn try_innertube_client(
+        &self,
+        video_id: &str,
+        want_video: bool,
+        spec: &PlayerClientSpec,
+        session: Option<&YouTubeAuthSession>,
+        visitor_data: Option<&str>,
+    ) -> Result<ResolvedStream> {
+        let body = json!({
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": { "client": player_client_context(spec, visitor_data) },
+        });
+        let mut headers = HeaderMap::new();
+        let _ = headers.insert(reqwest::header::USER_AGENT, HeaderValue::from_static(spec.ua));
+        let _ = headers.insert(
+            "X-YouTube-Client-Name",
+            HeaderValue::from_static(spec.client_name),
+        );
+        let _ = headers.insert(
+            "X-YouTube-Client-Version",
+            HeaderValue::from_static(spec.version),
+        );
+        if let Some(vd) = visitor_data {
+            if let Ok(hv) = HeaderValue::from_str(vd) {
+                headers.insert("X-Goog-Visitor-Id", hv);
+            }
+        }
+        if let Some(session) = session {
+            session.apply_auth_headers(&mut headers, YT_WEB_ORIGIN);
+        }
+        let resp = self
+            .http
+            .post(YT_PLAYER_URL)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(InnerTubeError::Network)?;
+        if !resp.status().is_success() {
+            return Err(InnerTubeError::HttpStatus(resp.status().as_u16()));
+        }
+        let root: Value = resp.json().await.map_err(InnerTubeError::Network)?;
+        let status = walk(&root, &["playabilityStatus", "status"])
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if status != "OK" {
+            let reason = walk(&root, &["playabilityStatus", "reason"])
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if status != "OK" {
-                tracing::debug!(client = spec.client, status, video_id, "player not playable");
-                continue;
+            tracing::debug!(client = spec.client, status, reason, video_id, "player not playable");
+            let detail = if reason.is_empty() {
+                format!("{video_id} ({status})")
+            } else {
+                format!("{video_id} ({status}: {reason})")
+            };
+            return Err(InnerTubeError::NoStream(detail));
+        }
+        let candidates = candidates_from_player(&root);
+        select_stream(&candidates, want_video)
+            .ok_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
+    }
+
+    async fn resolve_innertube(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+        let auth = self.auth_snapshot();
+        let visitor_data = self.get_visitor_data(video_id).await;
+        let mut last_err: Option<InnerTubeError> = None;
+        for spec in PLAYER_CLIENTS {
+            let attempts: [Option<&YouTubeAuthSession>; 2] = match auth.as_ref() {
+                Some(s) => [Some(s), None],
+                None => [None, None],
+            };
+            let count = if auth.is_some() { 2 } else { 1 };
+            for session in attempts.into_iter().take(count) {
+                match self
+                    .try_innertube_client(
+                        video_id,
+                        want_video,
+                        spec,
+                        session,
+                        visitor_data.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last_err = Some(e),
+                }
             }
-            let candidates = candidates_from_player(&root);
-            if let Some(stream) = select_stream(&candidates, want_video) {
-                return Ok(stream);
-            }
-            last_err = Some(InnerTubeError::NoStream(video_id.to_string()));
         }
         Err(last_err.unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string())))
     }
@@ -302,41 +384,21 @@ impl StreamResolver {
     // Tier 2 — yt-dlp
     // -----------------------------------------------------------------------
 
-    async fn resolve_ytdlp(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
-        let exe = self.discover_ytdlp().await?;
-        let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-        let fmt_spec = if want_video {
-            "best/bestvideo+bestaudio/best"
-        } else {
-            "bestaudio/best"
-        };
-
-        // Signed-in without an explicit cookie jar: serialise the live
-        // session into a unique temp Netscape file for this one invocation,
-        // deleted again when this function returns (RAII drop).
-        let auth = self.auth_snapshot();
-        let explicit_cookies = self
-            .config
-            .cookies_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty());
-        let temp_jar = explicit_cookies
-            .is_none()
-            .then(|| auth.as_ref())
-            .flatten()
-            .and_then(TempCookieJar::write);
-
-        let mut raw = std::process::Command::new(&exe);
+    async fn run_ytdlp_once(
+        &self,
+        exe: &Path,
+        watch_url: &str,
+        fmt_spec: &str,
+        cookie_arg: Option<&str>,
+        want_video: bool,
+        video_id: &str,
+    ) -> Result<ResolvedStream> {
+        let mut raw = std::process::Command::new(exe);
         raw.arg("-J")
             .arg("--no-warnings")
             .arg("-f")
             .arg(fmt_spec)
-            .arg(&watch_url);
-        let cookie_arg = temp_jar
-            .as_ref()
-            .map(|jar| jar.path.to_string_lossy().into_owned())
-            .or_else(|| explicit_cookies.map(String::from));
+            .arg(watch_url);
         if let Some(cookies) = cookie_arg {
             raw.arg("--cookies").arg(cookies);
         }
@@ -368,9 +430,66 @@ impl StreamResolver {
             });
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let root: Value = serde_json::from_str(stdout.trim())?;
+        let trimmed = stdout.trim();
+        let root: Value = serde_json::from_str(trimmed)
+            .or_else(|orig_err| {
+                trimmed
+                    .lines()
+                    .rev()
+                    .find(|l| l.trim_start().starts_with('{'))
+                    .ok_or(orig_err)
+                    .and_then(serde_json::from_str)
+            })?;
         parse_ytdlp_output(&root, want_video)
             .ok_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
+    }
+
+    async fn resolve_ytdlp(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+        let exe = self.discover_ytdlp().await?;
+        let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+        let fmt_spec = if want_video {
+            "best/bestvideo+bestaudio/best"
+        } else {
+            "bestaudio/best"
+        };
+
+        // Signed-in without an explicit cookie jar: serialise the live
+        // session into a unique temp Netscape file for this one invocation,
+        // deleted again when this function returns (RAII drop).
+        let auth = self.auth_snapshot();
+        let explicit_cookies = self
+            .config
+            .cookies_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let temp_jar = explicit_cookies
+            .is_none()
+            .then(|| auth.as_ref())
+            .flatten()
+            .and_then(TempCookieJar::write);
+
+        let cookie_arg = temp_jar
+            .as_ref()
+            .map(|jar| jar.path.to_string_lossy().into_owned())
+            .or_else(|| explicit_cookies.map(String::from));
+
+        let first = self
+            .run_ytdlp_once(
+                &exe,
+                &watch_url,
+                fmt_spec,
+                cookie_arg.as_deref(),
+                want_video,
+                video_id,
+            )
+            .await;
+        if first.is_ok() || cookie_arg.is_none() {
+            return first;
+        }
+        tracing::debug!(video_id, "yt-dlp with cookies failed; retrying without cookies");
+        self.run_ytdlp_once(&exe, &watch_url, fmt_spec, None, want_video, video_id)
+            .await
     }
 
     /// Discover yt-dlp: configured path → `PATH` → agent-reach venv.
@@ -492,63 +611,30 @@ struct PlayerClientSpec {
     extra: fn() -> Value,
 }
 
-const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)";
+const VISIONOS_UA: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 fn visionos_extra() -> Value {
     json!({
         "deviceMake": "Apple",
-        "deviceModel": "VisionPro",
+        "deviceModel": "RealityDevice17,1",
         "osName": "visionOS",
-        "osVersion": "1.2.0",
-        "platform": "VISIONOS",
+        "osVersion": "26.5.23O471",
+        "userAgent": VISIONOS_UA,
+        "hl": "ja",
+        "gl": "JP",
     })
 }
 
-fn ios_extra() -> Value {
-    json!({
-        "deviceMake": "Apple",
-        "deviceModel": "iPhone16,2",
-        "osName": "iOS",
-        "osVersion": "18.3.2.22D82",
-        "platform": "IOS",
-    })
-}
+const PLAYER_CLIENTS: &[PlayerClientSpec] = &[PlayerClientSpec {
+    client_name: "101",
+    client: "VISIONOS",
+    version: "1.02",
+    ua: VISIONOS_UA,
+    extra: visionos_extra,
+}];
 
-fn android_vr_extra() -> Value {
-    json!({
-        "deviceMake": "Oculus",
-        "deviceModel": "Quest 3",
-        "osName": "Android",
-        "osVersion": "12L",
-        "androidSdkVersion": 32,
-    })
-}
-
-const PLAYER_CLIENTS: &[PlayerClientSpec] = &[
-    PlayerClientSpec {
-        client_name: "27",
-        client: "VISIONOS",
-        version: "1.2",
-        ua: IOS_UA,
-        extra: visionos_extra,
-    },
-    PlayerClientSpec {
-        client_name: "5",
-        client: "IOS",
-        version: "20.10.4",
-        ua: IOS_UA,
-        extra: ios_extra,
-    },
-    PlayerClientSpec {
-        client_name: "28",
-        client: "ANDROID_VR",
-        version: "1.61.48",
-        ua: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Quest 3)",
-        extra: android_vr_extra,
-    },
-];
-
-fn player_client_context(spec: &PlayerClientSpec) -> Value {
+fn player_client_context(spec: &PlayerClientSpec, visitor_data: Option<&str>) -> Value {
     let mut client = json!({
         "clientName": spec.client,
         "clientVersion": spec.version,
@@ -560,7 +646,51 @@ fn player_client_context(spec: &PlayerClientSpec) -> Value {
             }
         }
     }
+    if let Some(vd) = visitor_data.filter(|s| !s.trim().is_empty()) {
+        if let Some(map) = client.as_object_mut() {
+            map.insert("visitorData".to_string(), json!(vd));
+        }
+    }
     client
+}
+
+pub(crate) fn extract_visitor_data_from_sw_js(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let json_text = trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start();
+    let val: Value = serde_json::from_str(json_text).ok()?;
+    if let Some(s) = walk(&val, &["0", "2", "0", "0", "13"]).and_then(Value::as_str) {
+        if !s.trim().is_empty() && s.len() >= 16 {
+            return Some(s.to_string());
+        }
+    }
+    find_cg_visitor_token(&val)
+}
+
+fn find_cg_visitor_token(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s)
+            if s.starts_with("Cg") && s.len() >= 16 && !s.chars().any(char::is_whitespace) =>
+        {
+            Some(s.clone())
+        }
+        Value::Array(arr) => arr.iter().find_map(find_cg_visitor_token),
+        Value::Object(map) => map.values().find_map(find_cg_visitor_token),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_visitor_data_from_html(html: &str) -> Option<String> {
+    for needle in ["\"visitorData\":\"", "\"VISITOR_DATA\":\""] {
+        if let Some((_, rest)) = html.split_once(needle) {
+            if let Some((vd, _)) = rest.split_once('"') {
+                let vd = vd.trim();
+                if !vd.is_empty() {
+                    return Some(vd.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn probe_ytdlp(exe: &Path) -> Result<()> {
@@ -788,16 +918,40 @@ fn resolution_height(s: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+fn audio_compat_tier(c: &StreamCandidate) -> u8 {
+    let mime = c.mime_type.to_ascii_lowercase();
+    let codec = c.codec.to_ascii_lowercase();
+    if (mime.contains("mp4")
+        && (codec.contains("mp4a.40.2") || codec.is_empty() || codec == "aac"))
+        || mime.contains("flac")
+        || mime.contains("wav")
+        || mime.contains("mpeg")
+        || mime.contains("mp3")
+        || (mime.contains("ogg") && !codec.contains("opus"))
+    {
+        3
+    } else if mime.contains("mp4") || mime.contains("aac") {
+        2
+    } else {
+        1
+    }
+}
+
 /// Apply the selection policy shared by all three tiers.
 ///
-/// Audio: highest-bitrate audio-only, falling back to any audio-bearing
-/// format. Video: highest-bitrate muxed (video+audio) format, falling back to
-/// the tallest video-only stream.
+/// Direct HTTP streams (`!is_hls`) are preferred over HLS manifests; HLS is
+/// only used if no direct stream is available. Audio prefers codecs decoded in
+/// pure Rust by Symphonia (AAC-LC in MP4, FLAC, WAV, MP3, Vorbis) over Opus/WebM,
+/// breaking ties by highest bitrate. Video prefers highest-bitrate muxed
+/// formats, falling back to the tallest video-only stream.
 pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) -> Option<ResolvedStream> {
     let mut pool: Vec<&StreamCandidate> = candidates
         .iter()
         .filter(|c| !c.url.is_empty() && !c.is_hls)
         .collect();
+    if pool.is_empty() {
+        pool = candidates.iter().filter(|c| !c.url.is_empty()).collect();
+    }
     if want_video {
         pool.retain(|c| c.has_video);
         let mut combined: Vec<&StreamCandidate> = pool.iter().copied().filter(|c| c.has_audio).collect();
@@ -810,12 +964,12 @@ pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) ->
     } else {
         let mut audio_only: Vec<&StreamCandidate> =
             pool.iter().copied().filter(|c| c.has_audio && !c.has_video).collect();
-        audio_only.sort_by_key(|c| std::cmp::Reverse(c.bitrate));
+        audio_only.sort_by_key(|c| std::cmp::Reverse((audio_compat_tier(c), c.bitrate)));
         if let Some(best) = audio_only.first() {
             return Some(to_resolved(best, false));
         }
         let mut any_audio: Vec<&StreamCandidate> = pool.iter().copied().filter(|c| c.has_audio).collect();
-        any_audio.sort_by_key(|c| std::cmp::Reverse(c.bitrate));
+        any_audio.sort_by_key(|c| std::cmp::Reverse((audio_compat_tier(c), c.bitrate)));
         any_audio.first().map(|c| to_resolved(c, false))
     }
 }
@@ -877,14 +1031,14 @@ mod tests {
     }
 
     #[test]
-    fn player_audio_prefers_highest_bitrate_audio_only() {
+    fn player_audio_prefers_symphonia_native_aac_over_opus() {
         let cands = candidates_from_player(&player_fixture());
         let audio = select_stream(&cands, false).expect("audio candidate");
-        assert_eq!(audio.url, "https://audio-high");
-        assert_eq!(audio.mime_type, "audio/webm");
-        assert_eq!(audio.codec, "opus");
-        assert_eq!(audio.bitrate, 160_000);
-        assert_eq!(audio.content_length, None);
+        assert_eq!(audio.url, "https://audio-medium");
+        assert_eq!(audio.mime_type, "audio/mp4");
+        assert_eq!(audio.codec, "mp4a.40.2");
+        assert_eq!(audio.bitrate, 130_000);
+        assert_eq!(audio.content_length, Some(3_400_000));
         assert!(!audio.is_video);
 
         let video = select_stream(&cands, true).expect("video candidate");
@@ -892,6 +1046,62 @@ mod tests {
         assert!(video.is_video);
         assert!(video.codec.contains("mp4a"));
         assert!(!video.url.contains("signature"));
+    }
+
+    #[test]
+    fn audio_selection_ranks_aac_lc_he_aac_opus_and_hls_fallback() {
+        let he_vs_lc = vec![
+            StreamCandidate {
+                url: "https://opus".into(),
+                mime_type: "audio/webm".into(),
+                codec: "opus".into(),
+                bitrate: 200_000,
+                content_length: None,
+                has_audio: true,
+                has_video: false,
+                height: None,
+                is_hls: false,
+            },
+            StreamCandidate {
+                url: "https://he-aac".into(),
+                mime_type: "audio/mp4".into(),
+                codec: "mp4a.40.5".into(),
+                bitrate: 192_000,
+                content_length: None,
+                has_audio: true,
+                has_video: false,
+                height: None,
+                is_hls: false,
+            },
+            StreamCandidate {
+                url: "https://aac-lc".into(),
+                mime_type: "audio/mp4".into(),
+                codec: "mp4a.40.2".into(),
+                bitrate: 128_000,
+                content_length: None,
+                has_audio: true,
+                has_video: false,
+                height: None,
+                is_hls: false,
+            },
+        ];
+        assert_eq!(select_stream(&he_vs_lc, false).unwrap().url, "https://aac-lc");
+
+        let only_opus = vec![he_vs_lc[0].clone()];
+        assert_eq!(select_stream(&only_opus, false).unwrap().url, "https://opus");
+
+        let only_hls = vec![StreamCandidate {
+            url: "https://hls-only".into(),
+            mime_type: "audio/mp4".into(),
+            codec: "mp4a.40.2".into(),
+            bitrate: 128_000,
+            content_length: None,
+            has_audio: true,
+            has_video: false,
+            height: None,
+            is_hls: true,
+        }];
+        assert_eq!(select_stream(&only_hls, false).unwrap().url, "https://hls-only");
     }
 
     #[test]
@@ -1089,5 +1299,27 @@ mod tests {
         assert_ne!(a.path, b.path);
         assert!(a.path.exists());
         assert!(b.path.exists());
+    }
+
+    #[test]
+    fn extract_visitor_data_parses_sw_js_and_watch_html() {
+        let sw_raw = ")]}'\n[[\"sw\",1,[[\"ctx\",0,0,0,0,0,0,0,0,0,0,0,0,\"CgtkY0tFdGZfSHBvcyo=\"]]]]";
+        assert_eq!(
+            extract_visitor_data_from_sw_js(sw_raw).as_deref(),
+            Some("CgtkY0tFdGZfSHBvcyo=")
+        );
+
+        let sw_nested = ")]}'\n[[[[{\"v\":\"CgtkY0tFdGZfSHBvcy12Mw==\"}]]]]";
+        assert_eq!(
+            extract_visitor_data_from_sw_js(sw_nested).as_deref(),
+            Some("CgtkY0tFdGZfSHBvcy12Mw==")
+        );
+
+        let html = r#"<script>var ytcfg={"INNERTUBE_API_KEY":"k","visitorData":"Cgtsb2NhbC12aXNpdG9yLWRhdGE="};</script>"#;
+        assert_eq!(
+            extract_visitor_data_from_html(html).as_deref(),
+            Some("Cgtsb2NhbC12aXNpdG9yLWRhdGE=")
+        );
+        assert_eq!(extract_visitor_data_from_html("<html>empty</html>"), None);
     }
 }

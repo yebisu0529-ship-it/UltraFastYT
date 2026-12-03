@@ -77,13 +77,18 @@
     const el = document.createElement("div");
     el.className = `toast ${level || "info"}`;
     el.textContent = message;
-    stack.appendChild(el);
-    setTimeout(() => {
+    let dismissed = false;
+    const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
       el.style.opacity = "0";
-      el.style.transform = "translateY(-6px)";
+      el.style.transform = "translateY(6px)";
       el.style.transition = "all 0.25s ease";
       setTimeout(() => el.remove(), 260);
-    }, 3600);
+    };
+    el.addEventListener("click", dismiss, { once: true });
+    stack.appendChild(el);
+    setTimeout(dismiss, 3600);
   }
 
   function applyTheme(themeId) {
@@ -761,8 +766,8 @@
           </div>
           <div class="viz-canvas-wrap"><canvas id="homeVizCanvas"></canvas></div>
           <div class="viz-meta-row">
-            <span>${escapeHtml(state.snapshot?.codec_info || "OPUS 48kHz")}</span>
-            <span style="color:var(--accent-secondary)">${state.snapshot?.cache_hit ? "LRU CACHE HIT" : "STREAMING"}</span>
+            <span id="homeVizCodec">${escapeHtml(state.snapshot?.codec_info || "AAC 44.1kHz")}</span>
+            <span id="homeVizSource" style="color:var(--accent-secondary)">${state.snapshot?.cache_hit ? "LRU CACHE HIT" : "STREAMING"}</span>
           </div>
         </div>
       </div>
@@ -842,6 +847,10 @@
 
   function updateHomeHero() {
     const tr = state.snapshot?.current_track;
+    const codecEl = document.getElementById("homeVizCodec");
+    const srcEl = document.getElementById("homeVizSource");
+    if (codecEl) codecEl.textContent = state.snapshot?.codec_info || "AAC 44.1kHz";
+    if (srcEl) srcEl.textContent = state.snapshot?.cache_hit ? "LRU CACHE HIT" : "STREAMING";
     if (!tr) return;
     const art = document.getElementById("homeHeroArt");
     const title = document.getElementById("homeHeroTitle");

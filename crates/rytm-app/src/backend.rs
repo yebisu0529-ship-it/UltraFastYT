@@ -474,6 +474,7 @@ impl LiveBackend {
             let mut eof_detected = false;
             let mut ab_wrap_to: Option<u64> = None;
             let mut state_changed = false;
+            let mut error_toast: Option<String> = None;
             let current_media_id: Option<String>;
 
             {
@@ -508,6 +509,9 @@ impl LiveBackend {
                     }
                 } else if matches!(metrics.status, PlaybackStatus::Error(_)) {
                     if player.snapshot.status != metrics.status {
+                        if let PlaybackStatus::Error(ref msg) = metrics.status {
+                            error_toast = Some(msg.clone());
+                        }
                         player.snapshot.status = metrics.status.clone();
                         state_changed = true;
                     }
@@ -516,11 +520,27 @@ impl LiveBackend {
                     && player.snapshot.status == PlaybackStatus::Playing
                 {
                     eof_detected = true;
+                } else if metrics.status == PlaybackStatus::Stopped
+                    && prev_audio_status == PlaybackStatus::Loading
+                    && !matches!(
+                        player.snapshot.status,
+                        PlaybackStatus::Error(_) | PlaybackStatus::Stopped
+                    )
+                {
+                    player.snapshot.status = PlaybackStatus::Stopped;
+                    state_changed = true;
                 }
             }
 
             if let Some(target_ms) = ab_wrap_to {
                 self.inner.audio.seek_ms(target_ms);
+            }
+
+            if let Some(msg) = error_toast {
+                self.emit_ws(WsEvent::Toast {
+                    level: "error".to_string(),
+                    message: msg,
+                });
             }
 
             // SponsorBlock auto-skip on Music axis.
@@ -895,6 +915,10 @@ impl LiveBackend {
             return;
         }
 
+        // Stop any previous native audio stream immediately so track switches never overlap.
+        self.inner.audio.stop();
+        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+
         // Check local LRU audio cache first for instant playback.
         let cached = self.inner.cache.read().get_cached_file(&track.id);
         if let Some((path, mime)) = cached {
@@ -932,6 +956,17 @@ impl LiveBackend {
             self.emit_ws(WsEvent::State(snap));
             return;
         }
+
+        {
+            let mut player = self.inner.player.write();
+            player.snapshot.cache_hit = false;
+            player.snapshot.position_ms = initial_pos;
+            player.snapshot.codec_info = "Resolving...".to_string();
+            player.set_status(PlaybackStatus::Loading);
+        }
+        let resolving_snap = self.current_snapshot();
+        self.refresh_smtc_state(&resolving_snap);
+        self.emit_ws(WsEvent::State(resolving_snap));
 
         // Resolve upstream audio stream asynchronously without blocking the HTTP response.
         let bg = self.clone();
@@ -1185,10 +1220,28 @@ fn build_innertube(config: &AppConfig) -> InnerTubeClient {
 
 fn format_codec_info(stream: &ResolvedStream) -> String {
     let kbps = stream.bitrate / 1000;
-    let codec = if stream.codec.is_empty() {
+    let raw = if stream.codec.is_empty() {
         stream.mime_type.as_str()
     } else {
         stream.codec.as_str()
+    };
+    let lower = raw.to_ascii_lowercase();
+    let codec = if lower.contains("mp4a.40.2") || lower == "aac" {
+        "AAC"
+    } else if lower.contains("mp4a.40.5") {
+        "HE-AAC"
+    } else if lower.contains("mp4a") {
+        "AAC"
+    } else if lower.contains("opus") {
+        "Opus"
+    } else if lower.contains("vorbis") {
+        "Vorbis"
+    } else if lower.contains("flac") {
+        "FLAC"
+    } else if lower.contains("mp3") || lower.contains("mpeg") {
+        "MP3"
+    } else {
+        raw
     };
     if kbps > 0 {
         format!("{codec} · {kbps} kbps")

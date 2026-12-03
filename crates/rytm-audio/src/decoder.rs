@@ -12,10 +12,12 @@
 //!   used for codecs/container combinations Symphonia cannot decode (WebM/Opus)
 //!   and for remote/streaming URLs.
 
-use std::io::{BufReader, Read};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
@@ -57,6 +59,398 @@ fn codec_display_name(codec: CodecType) -> String {
 const FFMPEG_BLOCK_FRAMES: usize = 2_048;
 /// Cap for the collected ffmpeg stderr tail used in error messages.
 const FFMPEG_STDERR_CAP: usize = 4_096;
+/// HTTP Range fetch chunk size (1 MiB).
+const HTTP_CHUNK_SIZE: usize = 1024 * 1024;
+/// Maximum cached HTTP Range chunks (32 * 1 MiB = 32 MiB).
+const HTTP_MAX_CACHED_CHUNKS: usize = 32;
+/// Maximum full response size buffered when an HTTP origin ignores `Range`.
+const HTTP_MAX_FULL_BYTES: usize = 64 * 1024 * 1024;
+/// User-Agent used for pure-Rust HTTP audio streaming.
+const HTTP_AUDIO_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+/// Seekable, bounded-cache HTTP Range `MediaSource` for Symphonia streaming.
+///
+/// Fetches 256 KiB byte ranges on demand so remote audio streams (fMP4/AAC, MP3,
+/// FLAC, Ogg, WAV) decode and seek in pure Rust without downloading the entire
+/// track upfront or requiring external `ffmpeg`.
+struct HttpRangeMediaSource {
+    client: reqwest::blocking::Client,
+    url: String,
+    pos: u64,
+    total_len: Option<u64>,
+    content_type: String,
+    chunks: HashMap<u64, Vec<u8>>,
+    chunk_order: VecDeque<u64>,
+    full_body: Option<Vec<u8>>,
+}
+
+impl HttpRangeMediaSource {
+    fn open(url: &str) -> Result<Self, AudioError> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(HTTP_AUDIO_UA)
+            .build()
+            .map_err(|e| AudioError::Io(format!("http client init: {e}")))?;
+
+        let end = HTTP_CHUNK_SIZE as u64 - 1;
+        let range_val = format!("bytes=0-{end}");
+
+        let mut last_err = None;
+        let mut resp_opt = None;
+        for attempt in 0..3 {
+            match client
+                .get(url)
+                .header(reqwest::header::RANGE, &range_val)
+                .send()
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+                    }
+                }
+            }
+        }
+        let mut resp = resp_opt.ok_or_else(|| {
+            AudioError::Io(format!(
+                "HTTP connect failed: {}",
+                last_err.map(|e| e.to_string()).unwrap_or_default()
+            ))
+        })?;
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        if !status.is_success() {
+            return Err(AudioError::Io(format!(
+                "HTTP {} opening audio stream",
+                status.as_u16()
+            )));
+        }
+
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let content_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let mut total_len = content_range.as_deref().and_then(parse_content_range_total);
+
+            let mut first_chunk = Vec::with_capacity(HTTP_CHUNK_SIZE);
+            resp.read_to_end(&mut first_chunk)
+                .map_err(|e| AudioError::Io(format!("read initial HTTP chunk: {e}")))?;
+
+            if total_len.is_none() && first_chunk.len() < HTTP_CHUNK_SIZE {
+                total_len = Some(first_chunk.len() as u64);
+            }
+
+            let mut chunks = HashMap::new();
+            let mut chunk_order = VecDeque::new();
+            chunks.insert(0, first_chunk);
+            chunk_order.push_back(0);
+
+            Ok(Self {
+                client,
+                url: url.to_string(),
+                pos: 0,
+                total_len,
+                content_type,
+                chunks,
+                chunk_order,
+                full_body: None,
+            })
+        } else {
+            // Origin returned 200 OK instead of 206 Partial Content: buffer bounded response.
+            let mut body = Vec::new();
+            let mut limited = resp.take((HTTP_MAX_FULL_BYTES + 1) as u64);
+            limited
+                .read_to_end(&mut body)
+                .map_err(|e| AudioError::Io(format!("read full HTTP audio response: {e}")))?;
+            if body.len() > HTTP_MAX_FULL_BYTES {
+                return Err(AudioError::Io(
+                    "HTTP audio stream without Range support exceeds 64 MiB limit".into(),
+                ));
+            }
+            let len = body.len() as u64;
+            Ok(Self {
+                client,
+                url: url.to_string(),
+                pos: 0,
+                total_len: Some(len),
+                content_type,
+                chunks: HashMap::new(),
+                chunk_order: VecDeque::new(),
+                full_body: Some(body),
+            })
+        }
+    }
+
+    fn extension_hint(&self) -> Option<&'static str> {
+        ext_hint_from_mime(&self.content_type).or_else(|| ext_hint_from_url(&self.url))
+    }
+
+    fn fetch_chunk(&mut self, chunk_idx: u64) -> std::io::Result<()> {
+        if self.chunks.contains_key(&chunk_idx) {
+            return Ok(());
+        }
+        let start = chunk_idx * HTTP_CHUNK_SIZE as u64;
+        if let Some(total) = self.total_len {
+            if start >= total {
+                return Ok(());
+            }
+        }
+        let end = match self.total_len {
+            Some(total) => (start + HTTP_CHUNK_SIZE as u64 - 1).min(total - 1),
+            None => start + HTTP_CHUNK_SIZE as u64 - 1,
+        };
+        let range_header = format!("bytes={start}-{end}");
+
+        let mut last_err: Option<std::io::Error> = None;
+        for attempt in 0..3 {
+            let mut resp = match self
+                .client
+                .get(&self.url)
+                .header(reqwest::header::RANGE, &range_header)
+                .send()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(std::io::Error::new(ErrorKind::Other, e.to_string()));
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+                    }
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                if let Some(total) = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                {
+                    self.total_len = Some(total);
+                }
+                return Ok(());
+            }
+            if !status.is_success() {
+                return Err(std::io::Error::new(
+                    ErrorKind::Other,
+                    format!("HTTP {} reading range {range_header}", status.as_u16()),
+                ));
+            }
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                if self.total_len.is_none() {
+                    if let Some(total) = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_total)
+                    {
+                        self.total_len = Some(total);
+                    }
+                }
+                let mut data = Vec::with_capacity(HTTP_CHUNK_SIZE);
+                match resp.read_to_end(&mut data) {
+                    Ok(_) => {
+                        if self.total_len.is_none() && data.len() < HTTP_CHUNK_SIZE {
+                            self.total_len = Some(start + data.len() as u64);
+                        }
+                        self.insert_chunk(chunk_idx, data);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+                        }
+                    }
+                }
+            } else {
+                // Unexpected 200 OK during range read: take full body if small enough.
+                let mut body = Vec::new();
+                resp.take((HTTP_MAX_FULL_BYTES + 1) as u64)
+                    .read_to_end(&mut body)?;
+                if body.len() > HTTP_MAX_FULL_BYTES {
+                    return Err(std::io::Error::new(
+                        ErrorKind::Other,
+                        "HTTP stream exceeded 64 MiB fallback limit",
+                    ));
+                }
+                self.total_len = Some(body.len() as u64);
+                self.full_body = Some(body);
+                return Ok(());
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::new(ErrorKind::Other, "range read failed")))
+    }
+
+    fn insert_chunk(&mut self, idx: u64, data: Vec<u8>) {
+        if self.chunks.contains_key(&idx) {
+            return;
+        }
+        if self.chunks.len() >= HTTP_MAX_CACHED_CHUNKS {
+            if let Some(evicted) = self.chunk_order.pop_front() {
+                self.chunks.remove(&evicted);
+            }
+        }
+        self.chunks.insert(idx, data);
+        self.chunk_order.push_back(idx);
+    }
+}
+
+impl Read for HttpRangeMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(full) = &self.full_body {
+            let total = full.len() as u64;
+            if self.pos >= total {
+                return Ok(0);
+            }
+            let start = self.pos as usize;
+            let n = buf.len().min(full.len() - start);
+            buf[..n].copy_from_slice(&full[start..start + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        if let Some(total) = self.total_len {
+            if self.pos >= total {
+                return Ok(0);
+            }
+        }
+
+        let chunk_idx = self.pos / HTTP_CHUNK_SIZE as u64;
+        let offset = (self.pos % HTTP_CHUNK_SIZE as u64) as usize;
+        self.fetch_chunk(chunk_idx)?;
+
+        if let Some(full) = &self.full_body {
+            let start = self.pos as usize;
+            if start >= full.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(full.len() - start);
+            buf[..n].copy_from_slice(&full[start..start + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+
+        let Some(chunk) = self.chunks.get(&chunk_idx) else {
+            return Ok(0);
+        };
+        if offset >= chunk.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(chunk.len() - offset);
+        buf[..n].copy_from_slice(&chunk[offset..offset + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for HttpRangeMediaSource {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let new_pos: Option<u64> = match style {
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::Current(off) => {
+                if off >= 0 {
+                    self.pos.checked_add(off as u64)
+                } else {
+                    self.pos.checked_sub(off.unsigned_abs())
+                }
+            }
+            SeekFrom::End(off) => {
+                let total = self.total_len.ok_or_else(|| {
+                    std::io::Error::new(
+                        ErrorKind::Unsupported,
+                        "cannot SeekFrom::End on stream with unknown length",
+                    )
+                })?;
+                if off >= 0 {
+                    total.checked_add(off as u64)
+                } else {
+                    total.checked_sub(off.unsigned_abs())
+                }
+            }
+        };
+        let target = new_pos.ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "seek position overflow or negative")
+        })?;
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+impl MediaSource for HttpRangeMediaSource {
+    fn is_seekable(&self) -> bool {
+        self.total_len.is_some()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.total_len
+    }
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total_part) = header.trim().split_once('/')?;
+    let total_part = total_part.trim();
+    if total_part == "*" {
+        return None;
+    }
+    total_part.parse::<u64>().ok()
+}
+
+fn ext_hint_from_mime(mime: &str) -> Option<&'static str> {
+    let lower = mime.to_ascii_lowercase();
+    if lower.contains("mp4") || lower.contains("m4a") || lower.contains("aac") {
+        Some("m4a")
+    } else if lower.contains("mpeg") || lower.contains("mp3") {
+        Some("mp3")
+    } else if lower.contains("ogg") || lower.contains("vorbis") {
+        Some("ogg")
+    } else if lower.contains("flac") {
+        Some("flac")
+    } else if lower.contains("wav") || lower.contains("wave") {
+        Some("wav")
+    } else if lower.contains("webm") || lower.contains("matroska") {
+        Some("webm")
+    } else {
+        None
+    }
+}
+
+fn ext_hint_from_url(url: &str) -> Option<&'static str> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "mime" {
+                let decoded = v.replace("%2F", "/").replace("%2f", "/");
+                if let Some(ext) = ext_hint_from_mime(&decoded) {
+                    return Some(ext);
+                }
+            }
+        }
+    }
+    None
+}
 
 /// Streaming stereo linear-interpolation resampler (`from` Hz -> `to` Hz).
 ///
@@ -65,7 +459,6 @@ const FFMPEG_STDERR_CAP: usize = 4_096;
 /// match it becomes a straight copy.
 #[derive(Debug)]
 pub(crate) struct LinearResampler {
-    from: u32,
     step: f64,
     frac: f64,
     prev: [f32; 2],
@@ -79,7 +472,6 @@ impl LinearResampler {
     pub(crate) fn new(from: u32, to: u32) -> Self {
         let (from, to) = (from.max(1), to.max(1));
         LinearResampler {
-            from,
             step: f64::from(from) / f64::from(to),
             frac: 0.0,
             prev: [0.0; 2],
@@ -187,7 +579,9 @@ struct SymphoniaSource {
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track_id: u32,
     source_rate: u32,
-    sbuf: SampleBuffer<f32>,
+    sbuf: Option<SampleBuffer<f32>>,
+    sbuf_channels: usize,
+    sbuf_rate: u32,
     codec_name: String,
     duration_ms: u64,
     eof: bool,
@@ -197,11 +591,8 @@ impl SymphoniaSource {
     /// Probe and open `path` with symphonia.
     fn try_open(path: &Path, target_rate: u32) -> Result<Self, AudioError> {
         let file = std::fs::File::open(path).map_err(|e| AudioError::Io(format!("open {}: {e}", path.display())))?;
-        Self::open_mss(
-            Box::new(file),
-            Some(path.to_path_buf()),
-            target_rate,
-        )
+        let ext = path.extension().and_then(|e| e.to_str());
+        Self::open_mss(Box::new(file), ext, target_rate)
     }
 
     /// Probe and open in-memory bytes with symphonia.
@@ -211,12 +602,12 @@ impl SymphoniaSource {
 
     fn open_mss(
         source: Box<dyn MediaSource>,
-        path: Option<PathBuf>,
+        ext_hint: Option<&str>,
         _target_rate: u32,
     ) -> Result<Self, AudioError> {
         let mut hint = Hint::new();
-        if let Some(p) = &path {
-            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+        if let Some(ext) = ext_hint {
+            if !ext.trim().is_empty() {
                 hint.with_extension(ext);
             }
         }
@@ -262,10 +653,9 @@ impl SymphoniaSource {
             decoder,
             track_id: track.id,
             source_rate,
-            sbuf: SampleBuffer::<f32>::new(16_384, symphonia::core::audio::SignalSpec::new(
-                source_rate,
-                symphonia::core::audio::Channels::FRONT_LEFT | symphonia::core::audio::Channels::FRONT_RIGHT,
-            )),
+            sbuf: None,
+            sbuf_channels: 0,
+            sbuf_rate: 0,
             codec_name,
             duration_ms,
             eof: false,
@@ -301,20 +691,32 @@ impl SymphoniaSource {
                 Err(e) => return Err(map_symphonia("decode")(e)),
             };
 
-            let spec = decoded.spec();
+            let spec = *decoded.spec();
             let channels = spec.channels.count();
             let frames = decoded.frames() as usize;
             if frames == 0 || channels == 0 {
                 continue;
             }
-            let need_samples = u64::try_from(frames)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(channels as u64);
-            if self.sbuf.capacity() < need_samples as usize {
-                self.sbuf = SampleBuffer::<f32>::new(need_samples.max(16_384), *spec);
+            let need_samples = frames.saturating_mul(channels);
+            let realloc = match &self.sbuf {
+                None => true,
+                Some(sb) => {
+                    sb.capacity() < need_samples
+                        || self.sbuf_channels != channels
+                        || self.sbuf_rate != spec.rate
+                }
+            };
+            if realloc {
+                self.sbuf = Some(SampleBuffer::<f32>::new(
+                    (need_samples as u64).max(16_384),
+                    spec,
+                ));
+                self.sbuf_channels = channels;
+                self.sbuf_rate = spec.rate;
             }
-            self.sbuf.copy_interleaved_ref(decoded);
-            let samples = &self.sbuf.samples()[..frames * channels];
+            let sbuf = self.sbuf.as_mut().expect("allocated SampleBuffer");
+            sbuf.copy_interleaved_ref(decoded);
+            let samples = &sbuf.samples()[..frames * channels];
 
             // Downmix / expand to interleaved stereo.
             out.reserve(frames * 2);
@@ -357,11 +759,14 @@ impl SymphoniaSource {
 struct FfmpegPcmSource {
     child: Option<Child>,
     stdout: Option<BufReader<ChildStdout>>,
+    pump_stop: Arc<std::sync::atomic::AtomicBool>,
     byte_scratch: Vec<u8>,
     sample_scratch: Vec<f32>,
     target_rate: u32,
     input_desc: String,
+    piped_url: bool,
     stderr_tail: Arc<Mutex<String>>,
+    total_bytes_read: u64,
     eof: bool,
 }
 
@@ -370,14 +775,18 @@ struct SpawnedFfmpeg {
     child: Child,
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
+    pump_stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Spawn ffmpeg for `input` (a path or URL) producing `f32le` stereo at
-/// `target_rate` on stdout.
+/// `target_rate` on stdout. When `piped_url` is true, Rust fetches the URL via
+/// `reqwest::blocking` and streams it into `ffmpeg -i pipe:0` so `ffmpeg` builds
+/// without `http`/`https` protocol support still decode supported containers.
 fn spawn_ffmpeg(
     input: &str,
     target_rate: u32,
     ss_ms: Option<u64>,
+    piped_url: bool,
 ) -> Result<SpawnedFfmpeg, AudioError> {
     let exe = FfmpegPcmSource::find_ffmpeg().ok_or(AudioError::FfmpegUnavailable)?;
     let mut cmd = Command::new(&exe);
@@ -385,12 +794,18 @@ fn spawn_ffmpeg(
         .arg("-loglevel")
         .arg("error")
         .arg("-nostdin");
-    if let Some(ms) = ss_ms {
-        cmd.arg("-ss").arg(format!("{:.3}", ms as f64 / 1000.0));
+    if !piped_url {
+        if let Some(ms) = ss_ms {
+            cmd.arg("-ss").arg(format!("{:.3}", ms as f64 / 1000.0));
+        }
+        cmd.arg("-i").arg(input);
+    } else {
+        cmd.arg("-i").arg("pipe:0");
+        if let Some(ms) = ss_ms {
+            cmd.arg("-ss").arg(format!("{:.3}", ms as f64 / 1000.0));
+        }
     }
-    cmd.arg("-i")
-        .arg(input)
-        .arg("-vn")
+    cmd.arg("-vn")
         .arg("-sn")
         .arg("-dn")
         .arg("-f")
@@ -400,7 +815,7 @@ fn spawn_ffmpeg(
         .arg("-ar")
         .arg(target_rate.to_string())
         .arg("pipe:1")
-        .stdin(Stdio::null())
+        .stdin(if piped_url { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -416,6 +831,7 @@ fn spawn_ffmpeg(
         .map_err(|e| AudioError::Ffmpeg(format!("spawn ffmpeg: {e}")))?;
     let stdout = child.stdout.take().expect("ffmpeg stdout is piped");
     let stderr = child.stderr.take().expect("ffmpeg stderr is piped");
+    let stdin = child.stdin.take();
 
     // Drain stderr on a side thread so the pipe never blocks the decoder,
     // keeping a small tail for error messages.
@@ -443,10 +859,62 @@ fn spawn_ffmpeg(
         })
         .map_err(|e| AudioError::Ffmpeg(format!("stderr thread: {e}")))?;
 
+    let pump_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if piped_url {
+        if let Some(mut stdin_pipe) = stdin {
+            let url_copy = input.to_string();
+            let stop_flag = Arc::clone(&pump_stop);
+            let tail_for_http = Arc::clone(&stderr_tail);
+            std::thread::Builder::new()
+                .name("ffmpeg-http-pump".into())
+                .spawn(move || {
+                    let client = reqwest::blocking::Client::builder()
+                        .timeout(Duration::from_secs(30))
+                        .user_agent(HTTP_AUDIO_UA)
+                        .build();
+                    let resp = client.and_then(|c| c.get(&url_copy).send());
+                    match resp {
+                        Ok(mut r) if r.status().is_success() => {
+                            let mut buf = [0_u8; 64 * 1024];
+                            loop {
+                                if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                                match r.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if stdin_pipe.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let mut t = tail_for_http.lock().unwrap_or_else(|p| p.into_inner());
+                                        t.push_str(&format!("\nhttp pump read: {e}\n"));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(r) => {
+                            let mut t = tail_for_http.lock().unwrap_or_else(|p| p.into_inner());
+                            t.push_str(&format!("\nhttp status {}\n", r.status().as_u16()));
+                        }
+                        Err(e) => {
+                            let mut t = tail_for_http.lock().unwrap_or_else(|p| p.into_inner());
+                            t.push_str(&format!("\nhttp connect: {e}\n"));
+                        }
+                    }
+                    drop(stdin_pipe);
+                })
+                .map_err(|e| AudioError::Ffmpeg(format!("http pump thread: {e}")))?;
+        }
+    }
+
     Ok(SpawnedFfmpeg {
         child,
         stdout: BufReader::with_capacity(FFMPEG_BLOCK_FRAMES * 2 * 4, stdout),
         stderr_tail,
+        pump_stop,
     })
 }
 
@@ -481,17 +949,20 @@ impl FfmpegPcmSource {
         None
     }
 
-    /// Spawn ffmpeg for `input` (a path or URL).
-    fn open(input: &str, target_rate: u32, ss_ms: Option<u64>) -> Result<Self, AudioError> {
-        let spawned = spawn_ffmpeg(input, target_rate, ss_ms)?;
+    /// Spawn ffmpeg for a local file or piped HTTP URL.
+    fn open(input: &str, target_rate: u32, ss_ms: Option<u64>, piped_url: bool) -> Result<Self, AudioError> {
+        let spawned = spawn_ffmpeg(input, target_rate, ss_ms, piped_url)?;
         Ok(FfmpegPcmSource {
             child: Some(spawned.child),
             stdout: Some(spawned.stdout),
+            pump_stop: spawned.pump_stop,
             byte_scratch: vec![0; FFMPEG_BLOCK_FRAMES * 2 * 4],
             sample_scratch: Vec::with_capacity(FFMPEG_BLOCK_FRAMES * 2),
             target_rate,
             input_desc: input.to_string(),
+            piped_url,
             stderr_tail: spawned.stderr_tail,
+            total_bytes_read: 0,
             eof: false,
         })
     }
@@ -499,21 +970,23 @@ impl FfmpegPcmSource {
     /// Replace the current child with a fresh spawn (used for seeking).
     fn respawn(&mut self, ss_ms: Option<u64>) -> Result<(), AudioError> {
         self.kill();
-        let spawned = spawn_ffmpeg(&self.input_desc, self.target_rate, ss_ms)?;
+        let spawned = spawn_ffmpeg(&self.input_desc, self.target_rate, ss_ms, self.piped_url)?;
         self.child = Some(spawned.child);
         self.stdout = Some(spawned.stdout);
+        self.pump_stop = spawned.pump_stop;
         self.stderr_tail = spawned.stderr_tail;
+        self.total_bytes_read = 0;
         self.eof = false;
         Ok(())
     }
 
     fn stderr_message(&self) -> String {
-        self.stderr_tail
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .lines()
-            .last()
+        let tail = self.stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
+        tail.lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
             .unwrap_or("ffmpeg exited abnormally")
+            .trim()
             .to_string()
     }
 
@@ -526,26 +999,52 @@ impl FfmpegPcmSource {
             self.eof = true;
             return Ok(true);
         };
-        let scratch = &mut self.byte_scratch;
-        match reader.read_exact(scratch) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                self.eof = true;
-                return Ok(true);
-            }
-            Err(e) => {
-                self.eof = true;
-                return Err(AudioError::Ffmpeg(format!("read pcm: {e} ({})", self.stderr_message())));
+
+        let mut filled = 0usize;
+        while filled < self.byte_scratch.len() {
+            match reader.read(&mut self.byte_scratch[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.eof = true;
+                    return Err(AudioError::Ffmpeg(format!(
+                        "read pcm: {e} ({})",
+                        self.stderr_message()
+                    )));
+                }
             }
         }
-        self.sample_scratch.clear();
-        self.sample_scratch
-            .extend(scratch.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
-        out.extend_from_slice(&self.sample_scratch);
-        Ok(false)
+
+        if filled > 0 {
+            self.total_bytes_read += filled as u64;
+            // Only convert complete stereo f32 frames (8 bytes each).
+            let aligned = filled - (filled % 8);
+            self.sample_scratch.clear();
+            self.sample_scratch.extend(
+                self.byte_scratch[..aligned]
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            );
+            out.extend_from_slice(&self.sample_scratch);
+            return Ok(false);
+        }
+
+        // EOF on stdout (0 bytes read this round): inspect child exit status.
+        self.eof = true;
+        self.pump_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        let status = self.child.as_mut().and_then(|c| c.wait().ok());
+        let ok_exit = status.map(|s| s.success()).unwrap_or(false);
+        if !ok_exit || self.total_bytes_read == 0 {
+            return Err(AudioError::Ffmpeg(self.stderr_message()));
+        }
+        Ok(true)
     }
 
     fn kill(&mut self) {
+        self.pump_stop
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
             let _ = child.wait();
@@ -605,7 +1104,7 @@ impl DecodedSource {
             Err(err @ AudioError::Io(_)) => Err(err),
             Err(err) => {
                 tracing::debug!(path = %path.display(), error = %err, "symphonia failed; falling back to ffmpeg");
-                let ff = FfmpegPcmSource::open(&path.to_string_lossy(), target_rate, None)?;
+                let ff = FfmpegPcmSource::open(&path.to_string_lossy(), target_rate, None, false)?;
                 let codec = format!("ffmpeg f32le {target_rate}Hz 2ch");
                 Ok(Self::wrap(SourceKind::Ffmpeg(ff), target_rate, target_rate, codec, 0))
             }
@@ -640,14 +1139,52 @@ impl DecodedSource {
     }
 
     /// Open a URL. Local paths (plain or `file://`) route through
-    /// [`DecodedSource::open_file`]; remote URLs stream via ffmpeg.
+    /// [`DecodedSource::open_file`]; `http://` and `https://` streams decode
+    /// in pure Rust via HTTP Range + Symphonia first, falling back to piped
+    /// `ffmpeg` only when Symphonia reports an unsupported codec/container.
     pub fn open_url(url: &str, target_rate: u32) -> Result<Self, AudioError> {
         if let Some(path) = local_path_from_url(url) {
             return Self::open_file(&path, target_rate);
         }
-        let ff = FfmpegPcmSource::open(url, target_rate, None)?;
-        let codec = format!("ffmpeg stream f32le {target_rate}Hz 2ch");
-        Ok(Self::wrap(SourceKind::Ffmpeg(ff), target_rate, target_rate, codec, 0))
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(AudioError::InvalidInput(format!(
+                "unsupported audio URL scheme: {trimmed}"
+            )));
+        }
+        let http_src = HttpRangeMediaSource::open(trimmed)?;
+        let ext_hint = http_src.extension_hint();
+        match SymphoniaSource::open_mss(Box::new(http_src), ext_hint, target_rate) {
+            Ok(s) => {
+                let rate = s.source_rate;
+                let codec = format!(
+                    "{} {}Hz 2ch{}",
+                    s.codec_name,
+                    rate,
+                    if rate != target_rate {
+                        format!(" -> {target_rate}Hz")
+                    } else {
+                        String::new()
+                    }
+                );
+                let duration = s.duration_ms;
+                Ok(Self::wrap(
+                    SourceKind::Symphonia(s),
+                    rate,
+                    target_rate,
+                    codec,
+                    duration,
+                ))
+            }
+            Err(AudioError::Unsupported(reason)) => {
+                tracing::debug!(error = %reason, "symphonia does not support stream codec; falling back to piped ffmpeg");
+                let ff = FfmpegPcmSource::open(trimmed, target_rate, None, true)?;
+                let codec = format!("ffmpeg stream f32le {target_rate}Hz 2ch");
+                Ok(Self::wrap(SourceKind::Ffmpeg(ff), target_rate, target_rate, codec, 0))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn wrap(
@@ -969,7 +1506,7 @@ mod tests {
         }
         let path = temp_wav("sine440_ffmpeg.wav");
         write_sine_wav(&path, 440.0, 44_100, 0.5, 0.5).expect("write wav");
-        let ff = FfmpegPcmSource::open(&path.to_string_lossy(), SR, None).expect("spawn ffmpeg");
+        let ff = FfmpegPcmSource::open(&path.to_string_lossy(), SR, None, false).expect("spawn ffmpeg");
         let mut src = DecodedSource::wrap(SourceKind::Ffmpeg(ff), SR, SR, "ffmpeg test".into(), 0);
         let mut buf = vec![0.0_f32; SR as usize / 2];
         let mut total = 0;
@@ -1033,5 +1570,121 @@ mod tests {
             .err()
             .expect("missing file must fail");
         assert!(matches!(err, AudioError::Io(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn open_url_streams_and_seeks_http_range_via_symphonia() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let path = temp_wav("http_range_48k.wav");
+        write_sine_wav(&path, 440.0, 48_000, 1.5, 0.5).expect("write wav");
+        let wav_bytes = std::fs::read(&path).expect("read wav");
+        let _ = std::fs::remove_file(&path);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind http test server");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone tcp"));
+                        let mut req_line = String::new();
+                        let _ = reader.read_line(&mut req_line);
+                        let mut range_hdr: Option<String> = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("range") {
+                                    range_hdr = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+                        if req_line.contains("/missing") {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        let total = wav_bytes.len();
+                        if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
+                            let (s, e) = rh.split_once('-').unwrap();
+                            let start: usize = s.parse().unwrap_or(0);
+                            let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
+                            let slice = &wav_bytes[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                                slice.len(),
+                                start,
+                                end,
+                                total
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                total
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&wav_bytes);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ok_url = format!("http://127.0.0.1:{port}/audio.wav");
+        let mut src = DecodedSource::open_url(&ok_url, SR).expect("open http wav via symphonia");
+        assert!(
+            src.codec_info().contains("pcm"),
+            "expected Symphonia pcm codec (not ffmpeg), got: {}",
+            src.codec_info()
+        );
+
+        let mut buf1 = vec![0.0_f32; SR as usize / 2];
+        let mut total = 0;
+        while total < buf1.len() {
+            let n = src.read(&mut buf1[total..]);
+            if n == 0 {
+                panic!("premature HTTP EOF at {total}: {:?}", src.take_error());
+            }
+            total += n;
+        }
+
+        // Seek to 1.0 s and read remaining 0.5 s until clean EOF.
+        src.seek_ms(1_000).expect("seek HTTP Range source");
+        let mut buf2 = Vec::new();
+        let mut scratch = vec![0.0_f32; 8_192];
+        loop {
+            let n = src.read(&mut scratch);
+            if n == 0 {
+                assert!(src.take_error().is_none(), "unexpected HTTP decode error");
+                break;
+            }
+            buf2.extend_from_slice(&scratch[..n]);
+        }
+        assert!(buf2.len() >= SR as usize / 2, "expected tail samples after seek, got {}", buf2.len());
+
+        // 404 URL must fail immediately without treating empty response as EOF.
+        let miss_url = format!("http://127.0.0.1:{port}/missing");
+        let err = DecodedSource::open_url(&miss_url, SR)
+            .err()
+            .expect("HTTP 404 must error");
+        assert!(err.to_string().contains("404"), "unexpected error: {err}");
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server.join();
     }
 }

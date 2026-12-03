@@ -359,8 +359,50 @@ impl Inner {
     }
 }
 
+trait SampleSink {
+    fn len(&self) -> usize;
+    fn write_sample(&mut self, idx: usize, sample_f32: f32);
+    fn silence_all(&mut self);
+}
+
+impl SampleSink for &mut [f32] {
+    fn len(&self) -> usize {
+        <[f32]>::len(self)
+    }
+    fn write_sample(&mut self, idx: usize, sample_f32: f32) {
+        self[idx] = sample_f32.clamp(-1.0, 1.0);
+    }
+    fn silence_all(&mut self) {
+        self.fill(0.0);
+    }
+}
+
+impl SampleSink for &mut [i16] {
+    fn len(&self) -> usize {
+        <[i16]>::len(self)
+    }
+    fn write_sample(&mut self, idx: usize, sample_f32: f32) {
+        self[idx] = (sample_f32.clamp(-1.0, 1.0) * 32_767.0) as i16;
+    }
+    fn silence_all(&mut self) {
+        self.fill(0);
+    }
+}
+
+impl SampleSink for &mut [u16] {
+    fn len(&self) -> usize {
+        <[u16]>::len(self)
+    }
+    fn write_sample(&mut self, idx: usize, sample_f32: f32) {
+        self[idx] = ((sample_f32.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16;
+    }
+    fn silence_all(&mut self) {
+        self.fill(32_768);
+    }
+}
+
 /// The realtime audio callback: pull -> EQ/limiter -> spectrum tap -> volume.
-fn audio_callback(inner: &Inner, data: &mut [f32]) {
+fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
     let device_channels = (inner.device_channels.load(Ordering::Relaxed) as usize).max(1);
     let frames = data.len() / device_channels;
     if frames == 0 {
@@ -405,23 +447,23 @@ fn audio_callback(inner: &Inner, data: &mut [f32]) {
         let muted = inner.muted.load(Ordering::Relaxed);
         let gain = if muted { 0.0 } else { volume };
 
-        data.iter_mut().for_each(|s| *s = 0.0);
+        data.silence_all();
         match device_channels {
             1 => {
                 for i in 0..frames {
                     let mix = (stereo[i * 2] + stereo[i * 2 + 1]) * 0.5 * gain;
-                    data[i] = mix.clamp(-1.0, 1.0);
+                    data.write_sample(i, mix);
                 }
             }
             2 => {
                 for i in 0..frames * STEREO {
-                    data[i] = (stereo[i] * gain).clamp(-1.0, 1.0);
+                    data.write_sample(i, stereo[i] * gain);
                 }
             }
             ch => {
                 for i in 0..frames {
-                    data[i * ch] = (stereo[i * 2] * gain).clamp(-1.0, 1.0);
-                    data[i * ch + 1] = (stereo[i * 2 + 1] * gain).clamp(-1.0, 1.0);
+                    data.write_sample(i * ch, stereo[i * 2] * gain);
+                    data.write_sample(i * ch + 1, stereo[i * 2 + 1] * gain);
                 }
             }
         }
@@ -496,14 +538,35 @@ fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
         }
     };
 
-    // Surface decoder-provided metadata.
+    // Surface decoder-provided metadata without clobbering caller bitrate labels.
     let decoded_duration = source.duration_ms();
     if decoded_duration > 0 {
         inner
             .decoded_duration_ms
             .store(decoded_duration, Ordering::Relaxed);
     }
-    *inner.codec_info.write() = source.codec_info().to_string();
+    let src_codec = source.codec_info().to_string();
+    {
+        let mut codec_guard = inner.codec_info.write();
+        let existing = codec_guard.trim();
+        let has_caller_label = !existing.is_empty()
+            && existing != "Idle"
+            && existing != "Loading"
+            && existing != "Resolving...";
+        let keep_caller = has_caller_label
+            && (src_codec.starts_with("ffmpeg")
+                || existing.contains("kbps")
+                || existing.starts_with("Cached"));
+        if keep_caller {
+            if !existing.contains("kHz") && !existing.contains("Hz") {
+                let rate_label = extract_khz_label(&src_codec)
+                    .unwrap_or_else(|| format_rate_khz(output_rate));
+                *codec_guard = format!("{existing} · {rate_label}");
+            }
+        } else {
+            *codec_guard = src_codec;
+        }
+    }
 
     let chunk = (output_rate as usize * STEREO * DECODER_CHUNK_MS / 1_000).max(STEREO * 2);
     let prefill = (output_rate as usize * STEREO * PREFILL_MS / 1_000).max(chunk);
@@ -557,7 +620,14 @@ fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
             stream_done = true;
             inner.eof.store(true, Ordering::Release);
             if status == STATUS_LOADING {
-                inner.status.store(STATUS_STOPPED, Ordering::Release);
+                if inner.ring.len() == 0 {
+                    if inner.error.lock().is_none() {
+                        inner.set_error("audio stream ended with no decodable frames".into());
+                    }
+                    inner.status.store(STATUS_STOPPED, Ordering::Release);
+                } else {
+                    inner.status.store(STATUS_PLAYING, Ordering::Release);
+                }
             }
             inner.pump_cv.notify_all();
             continue;
@@ -572,9 +642,86 @@ fn decoder_thread(inner: Arc<Inner>, my_generation: u64, source: AudioInput) {
     }
 }
 
+fn format_rate_khz(rate_hz: u32) -> String {
+    if rate_hz % 1000 == 0 {
+        format!("{}kHz", rate_hz / 1000)
+    } else {
+        format!("{:.1}kHz", rate_hz as f64 / 1000.0)
+    }
+}
+
+fn extract_khz_label(codec_str: &str) -> Option<String> {
+    for tok in codec_str.split_whitespace() {
+        if let Some(num) = tok.strip_suffix("Hz") {
+            if let Ok(hz) = num.parse::<u32>() {
+                return Some(format_rate_khz(hz));
+            }
+        }
+    }
+    None
+}
+
+fn build_cpal_stream(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    fmt: cpal::SampleFormat,
+    inner: Arc<Inner>,
+) -> Result<cpal::Stream, AudioError> {
+    match fmt {
+        cpal::SampleFormat::F32 => {
+            let cb_inner = Arc::clone(&inner);
+            let err_inner = Arc::clone(&inner);
+            device
+                .build_output_stream::<f32, _, _>(
+                    config,
+                    move |data: &mut [f32], _| audio_callback(&cb_inner, data),
+                    move |err: cpal::Error| {
+                        tracing::error!(error = %err, "cpal stream error");
+                        err_inner.set_error(format!("output stream: {err}"));
+                    },
+                    None,
+                )
+                .map_err(|e| AudioError::OutputStream(format!("{e}")))
+        }
+        cpal::SampleFormat::I16 => {
+            let cb_inner = Arc::clone(&inner);
+            let err_inner = Arc::clone(&inner);
+            device
+                .build_output_stream::<i16, _, _>(
+                    config,
+                    move |data: &mut [i16], _| audio_callback(&cb_inner, data),
+                    move |err: cpal::Error| {
+                        tracing::error!(error = %err, "cpal stream error");
+                        err_inner.set_error(format!("output stream: {err}"));
+                    },
+                    None,
+                )
+                .map_err(|e| AudioError::OutputStream(format!("{e}")))
+        }
+        cpal::SampleFormat::U16 => {
+            let cb_inner = Arc::clone(&inner);
+            let err_inner = Arc::clone(&inner);
+            device
+                .build_output_stream::<u16, _, _>(
+                    config,
+                    move |data: &mut [u16], _| audio_callback(&cb_inner, data),
+                    move |err: cpal::Error| {
+                        tracing::error!(error = %err, "cpal stream error");
+                        err_inner.set_error(format!("output stream: {err}"));
+                    },
+                    None,
+                )
+                .map_err(|e| AudioError::OutputStream(format!("{e}")))
+        }
+        other => Err(AudioError::OutputStream(format!(
+            "unsupported output sample format: {other:?}"
+        ))),
+    }
+}
+
 /// Open the cpal output stream: stereo `f32` at the device rate first, then
-/// the device's default configuration as a fallback. The stream is started
-/// (`.play()`) before being returned.
+/// the device's default sample format and configuration as a fallback.
+/// `inner` rate/channels/DSP state are committed before `stream.play()`.
 fn open_output_stream(
     inner: Arc<Inner>,
 ) -> Result<(u32, u16, cpal::Stream), AudioError> {
@@ -586,40 +733,36 @@ fn open_output_stream(
         .default_output_config()
         .map_err(|e| AudioError::NoOutputDevice(format!("default output config: {e}")))?;
     let device_rate: u32 = supported.sample_rate();
+    let default_fmt = supported.sample_format();
 
-    let build_stream = |config: cpal::StreamConfig| -> Result<cpal::Stream, AudioError> {
-        let cb_inner = Arc::clone(&inner);
-        let err_inner = Arc::clone(&inner);
-        let data_callback =
-            move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
-                audio_callback(&cb_inner, data);
-            };
-        let error_callback = move |err: cpal::Error| {
-            tracing::error!(error = %err, "cpal stream error");
-            err_inner.set_error(format!("output stream: {err}"));
-        };
-        device
-            .build_output_stream::<f32, _, _>(config, data_callback, error_callback, None)
-            .map_err(|e| AudioError::OutputStream(format!("{e}")))
-    };
-
-    let (stream, rate, channels) = match build_stream(cpal::StreamConfig {
+    let stereo_f32_cfg = cpal::StreamConfig {
         channels: STEREO as u16,
         sample_rate: device_rate,
         buffer_size: cpal::BufferSize::Default,
-    }) {
+    };
+
+    let (stream, rate, channels) = match build_cpal_stream(
+        &device,
+        stereo_f32_cfg,
+        cpal::SampleFormat::F32,
+        Arc::clone(&inner),
+    ) {
         Ok(stream) => (stream, device_rate, STEREO as u16),
         Err(first_err) => {
             tracing::warn!(error = %first_err, "stereo f32 stream failed; falling back to device default config");
             let fallback: cpal::StreamConfig = supported.into();
             let channels = fallback.channels;
             let rate = fallback.sample_rate;
-            let stream = build_stream(fallback).map_err(|e| {
-                AudioError::OutputStream(format!("{first_err}; {e}"))
-            })?;
+            let stream = build_cpal_stream(&device, fallback, default_fmt, Arc::clone(&inner))
+                .map_err(|e| AudioError::OutputStream(format!("{first_err}; {e}")))?;
             (stream, rate, channels)
         }
     };
+
+    inner.output_rate.store(rate, Ordering::Relaxed);
+    inner.device_channels.store(channels as u32, Ordering::Relaxed);
+    *inner.eq_proc.lock() = EqProcessor::new(rate);
+    *inner.analyzer.lock() = SpectrumAnalyzer::new(rate);
 
     stream
         .play()
@@ -692,10 +835,6 @@ impl AudioEngine {
 
         match open_output_stream(Arc::clone(&inner)) {
             Ok((rate, channels, stream)) => {
-                inner.output_rate.store(rate, Ordering::Relaxed);
-                inner.device_channels.store(channels as u32, Ordering::Relaxed);
-                *inner.eq_proc.lock() = EqProcessor::new(rate);
-                *inner.analyzer.lock() = SpectrumAnalyzer::new(rate);
                 *inner.stream.lock() = Some(stream);
                 tracing::info!(rate, channels, "audio output opened");
             }
