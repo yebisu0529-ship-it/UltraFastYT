@@ -164,6 +164,124 @@ async fn health_200_with_query_token() {
     assert_eq!(json_body(&bytes)["ok"], true);
 }
 
+// ---------------------------------------------------------------------------------------
+// Official YouTube Music login & cloud library
+// ---------------------------------------------------------------------------------------
+
+fn post_json_without_token(uri: &str, value: &Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(value.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn auth_and_cloud_routes_require_token() {
+    let app = app();
+
+    for uri in [
+        "/api/auth/status",
+        "/api/music/cloud/liked",
+        "/api/music/cloud/playlists",
+        "/api/music/cloud/history",
+    ] {
+        let (status, bytes) = call(&app, get(uri)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "GET {uri} without token");
+        assert_eq!(&bytes[..], br#"{"error":"unauthorized"}"#);
+    }
+
+    for uri in ["/api/auth/sign-in", "/api/auth/sign-out"] {
+        let (status, bytes) = call(&app, post_json_without_token(uri, &json!({}))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "POST {uri} without token");
+        assert_eq!(&bytes[..], br#"{"error":"unauthorized"}"#);
+    }
+}
+
+#[tokio::test]
+async fn auth_flow_and_cloud_library_contract() {
+    let app = app();
+
+    // Signed out by default: exact AccountStatus contract.
+    let (status, bytes) = call(&app, get_auth("/api/auth/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["signed_in"], false);
+    assert_eq!(body["is_premium"], false);
+    assert_eq!(body["auth_source"], "none");
+    assert!(body["name"].is_null());
+
+    // POST /api/auth/sign-in -> SignInResponse contract.
+    let (status, bytes) = call(&app, post_json("/api/auth/sign-in", &json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["ok"], true);
+    assert!(["webview", "web_hint"].contains(&body["mode"].as_str().unwrap()));
+    assert!(!body["message"].as_str().unwrap().is_empty());
+
+    // Status now reports a signed-in account.
+    let (status, bytes) = call(&app, get_auth("/api/auth/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["signed_in"], true);
+    assert_eq!(body["auth_source"], "mock");
+    assert!(body["name"].is_string());
+
+    // Cloud library endpoints answer the contract envelopes.
+    let (status, bytes) = call(&app, get_auth("/api/music/cloud/liked")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!json_body(&bytes)["tracks"].as_array().unwrap().is_empty());
+
+    let (status, bytes) = call(&app, get_auth("/api/music/cloud/playlists")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    let playlists = body["playlists"].as_array().unwrap();
+    assert!(!playlists.is_empty());
+    assert!(playlists[0]["id"].is_string());
+    assert!(playlists[0]["title"].is_string());
+
+    let (status, bytes) = call(&app, get_auth("/api/music/cloud/history")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!json_body(&bytes)["tracks"].as_array().unwrap().is_empty());
+
+    // POST /api/auth/sign-out -> back to the signed-out AccountStatus.
+    let (status, bytes) = call(&app, post_json("/api/auth/sign-out", &json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["signed_in"], false);
+    assert_eq!(body["auth_source"], "none");
+
+    let (status, bytes) = call(&app, get_auth("/api/auth/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["signed_in"], false);
+}
+
+#[tokio::test]
+async fn mock_backend_emits_auth_events() {
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    let mut mock = MockBackend::new(test_cache_dir("auth-events"));
+    mock.events = Some(tx);
+    let mock = Arc::new(mock);
+
+    let response = mock.auth_sign_in().await.expect("mock sign-in works");
+    assert!(response.ok);
+    match rx.try_recv().expect("sign-in broadcasts") {
+        WsEvent::Auth(status) => {
+            assert!(status.signed_in);
+            assert_eq!(status.auth_source, "mock");
+        }
+        other => panic!("expected WsEvent::Auth after sign-in, got {other:?}"),
+    }
+
+    let signed_out = mock.auth_sign_out().await.expect("mock sign-out works");
+    assert!(!signed_out.signed_in);
+    match rx.try_recv().expect("sign-out broadcasts") {
+        WsEvent::Auth(status) => assert!(!status.signed_in),
+        other => panic!("expected WsEvent::Auth after sign-out, got {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_upgrades_with_token_only() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -6,6 +6,7 @@
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
+use crate::auth::YouTubeAuthSession;
 use crate::error::{InnerTubeError, Result};
 
 /// Browser-ish user agent used for the WEB / WEB_REMIX JSON clients.
@@ -200,6 +201,11 @@ fn strip_auto_topic(mut s: String) -> String {
 }
 
 /// One shared InnerTube POST helper used by the music and youtube clients.
+///
+/// When `auth` holds a signed-in [`YouTubeAuthSession`] snapshot, the
+/// `Cookie` / `Authorization` / `X-Goog-AuthUser` /
+/// `X-Youtube-Bootstrap-Logged-In` headers are stamped onto the request for
+/// the given `origin` before it is sent.
 pub(crate) async fn innertube_post(
     http: &reqwest::Client,
     api_base: &str,
@@ -208,14 +214,20 @@ pub(crate) async fn innertube_post(
     endpoint: &str,
     mut body: Value,
     context: Value,
+    auth: Option<&YouTubeAuthSession>,
+    origin: &str,
 ) -> Result<Value> {
     if let Some(obj) = body.as_object_mut() {
         obj.insert("context".to_string(), context);
     }
+    let mut headers = headers.clone();
+    if let Some(session) = auth {
+        session.apply_auth_headers(&mut headers, origin);
+    }
     let url = format!("{api_base}/{endpoint}?key={api_key}&prettyPrint=false");
     let resp = http
         .post(url)
-        .headers(headers.clone())
+        .headers(headers)
         .json(&body)
         .send()
         .await?;

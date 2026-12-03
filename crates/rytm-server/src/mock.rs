@@ -8,17 +8,17 @@ use std::path::{Path, PathBuf};
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use rytm_core::{
-    AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription, DailyListenCount,
-    ArtistCount, ListeningStats, LyricLine, LyricsBundle, MediaSource, MusicChartsData,
-    MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot,
-    PlaybackStatus, Playlist, QueueState, RepeatMode, SponsorSegment, Track, TrackCount,
-    VideoDetails, VideoItem, WsEvent,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription,
+    DailyListenCount, ArtistCount, ListeningStats, LyricLine, LyricsBundle, MediaSource,
+    MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist,
+    PlaybackSnapshot, PlaybackStatus, Playlist, QueueState, RepeatMode, SponsorSegment, Track,
+    TrackCount, VideoDetails, VideoItem, WsEvent,
 };
 use tokio::sync::broadcast;
 
 use crate::backend::{
     BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat, PlayRequest, RytmBackend,
-    SpectrumFrame, StreamResolution,
+    SignInResponse, SpectrumFrame, StreamResolution,
 };
 
 /// One locally cached audio file tracked by the mock.
@@ -33,6 +33,7 @@ struct CachedEntry {
 /// Mutable mock state.
 struct Inner {
     config: AppConfig,
+    account: AccountStatus,
     snapshot: PlaybackSnapshot,
     liked: Vec<Track>,
     playlists: Vec<Playlist>,
@@ -64,6 +65,7 @@ impl MockBackend {
         Self {
             inner: Mutex::new(Inner {
                 config: AppConfig::default(),
+                account: AccountStatus::default(),
                 snapshot: PlaybackSnapshot::default(),
                 liked: Vec::new(),
                 playlists: Vec::new(),
@@ -496,6 +498,81 @@ impl RytmBackend for MockBackend {
                 inner.config = config.clone();
                 config.clone()
             }))
+        })
+    }
+
+    // ------------------------------------------- official YouTube Music account & cloud library
+
+    fn auth_status(&self) -> BoxedFut<'_, BackendResult<AccountStatus>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.account.clone())) })
+    }
+
+    fn auth_sign_in(&self) -> BoxedFut<'_, BackendResult<SignInResponse>> {
+        Box::pin(async move {
+            let status = self.with_inner(|inner| {
+                inner.account = AccountStatus {
+                    signed_in: true,
+                    name: Some("Mock Listener".to_string()),
+                    handle: Some("@mock_listener".to_string()),
+                    email: Some("mock.listener@users.noreply.youtube.com".to_string()),
+                    avatar_url: Some("https://i.ytimg.com/mock/avatar.jpg".to_string()),
+                    is_premium: false,
+                    auth_source: "mock".to_string(),
+                };
+                inner.account.clone()
+            });
+            self.emit(WsEvent::Auth(status.clone()));
+            Ok(SignInResponse {
+                ok: true,
+                mode: "webview".to_string(),
+                message: "Mock official YouTube Music sign-in completed".to_string(),
+            })
+        })
+    }
+
+    fn auth_sign_out(&self) -> BoxedFut<'_, BackendResult<AccountStatus>> {
+        Box::pin(async move {
+            let status = self.with_inner(|inner| {
+                inner.account = AccountStatus::default();
+                inner.account.clone()
+            });
+            self.emit(WsEvent::Auth(status.clone()));
+            Ok(status)
+        })
+    }
+
+    fn music_cloud_liked(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
+        Box::pin(async move { Ok(Self::seed_tracks()) })
+    }
+
+    fn music_cloud_playlists(&self) -> BoxedFut<'_, BackendResult<Vec<MusicShelfPlaylist>>> {
+        Box::pin(async move {
+            Ok(vec![
+                MusicShelfPlaylist {
+                    id: "pl-cloud-focus".to_string(),
+                    title: "Focus Flow".to_string(),
+                    subtitle: Some("Cloud · Instrumental beats".to_string()),
+                    thumbnail_url: "https://i.ytimg.com/vi/pl-cloud-focus/hqdefault.jpg".to_string(),
+                },
+                MusicShelfPlaylist {
+                    id: "pl-cloud-late".to_string(),
+                    title: "Late Night Mix".to_string(),
+                    subtitle: None,
+                    thumbnail_url: "https://i.ytimg.com/vi/pl-cloud-late/hqdefault.jpg".to_string(),
+                },
+            ])
+        })
+    }
+
+    fn music_cloud_history(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
+        Box::pin(async move {
+            Ok((0..3)
+                .map(|i| {
+                    let mut track = stub_track(&format!("cloud-history-{i}"));
+                    track.title = format!("Cloud history pick {i}");
+                    track
+                })
+                .collect())
         })
     }
 

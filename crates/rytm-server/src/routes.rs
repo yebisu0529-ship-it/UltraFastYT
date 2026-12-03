@@ -14,7 +14,7 @@ use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, QueueState, WsEvent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::backend::{BackendError, EnqueueRequest, ExportFormat, PlayRequest};
+use crate::backend::{BackendError, EnqueueRequest, ExportFormat, PlayRequest, SignInResponse};
 use crate::{proxy, ServerState};
 
 /// Engine label reported by `/api/health`.
@@ -31,6 +31,13 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         // Health & settings
         .route("/api/health", get(health))
         .route("/api/settings", get(get_settings).put(put_settings))
+        // Official YouTube Music login & cloud library
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/sign-in", post(auth_sign_in))
+        .route("/api/auth/sign-out", post(auth_sign_out))
+        .route("/api/music/cloud/liked", get(music_cloud_liked))
+        .route("/api/music/cloud/playlists", get(music_cloud_playlists))
+        .route("/api/music/cloud/history", get(music_cloud_history))
         // Music axis
         .route("/api/music/home", get(music_home))
         .route("/api/music/charts", get(music_charts))
@@ -151,6 +158,49 @@ async fn put_settings(
     Json(config): Json<AppConfig>,
 ) -> Result<Json<AppConfig>, BackendError> {
     Ok(Json(state.backend.update_config(config).await?))
+}
+
+// ---------------------------------------------------------------------------------------
+// Official YouTube Music login & cloud library
+// ---------------------------------------------------------------------------------------
+
+async fn auth_status(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<rytm_core::AccountStatus>, BackendError> {
+    Ok(Json(state.backend.auth_status().await?))
+}
+
+async fn auth_sign_in(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<SignInResponse>, BackendError> {
+    Ok(Json(state.backend.auth_sign_in().await?))
+}
+
+async fn auth_sign_out(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<rytm_core::AccountStatus>, BackendError> {
+    Ok(Json(state.backend.auth_sign_out().await?))
+}
+
+async fn music_cloud_liked(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    let tracks = state.backend.music_cloud_liked().await?;
+    Ok(Json(json!({ "tracks": tracks })))
+}
+
+async fn music_cloud_playlists(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    let playlists = state.backend.music_cloud_playlists().await?;
+    Ok(Json(json!({ "playlists": playlists })))
+}
+
+async fn music_cloud_history(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    let tracks = state.backend.music_cloud_history().await?;
+    Ok(Json(json!({ "tracks": tracks })))
 }
 
 // ---------------------------------------------------------------------------------------

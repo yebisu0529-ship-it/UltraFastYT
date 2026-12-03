@@ -44,6 +44,13 @@
         </span>
         <button class="tb-pill-btn" id="themeQuickBtn" type="button" title="Cycle Theme">Obsidian</button>
         <button class="tb-pill-btn" id="langQuickBtn" type="button" title="Switch Language">EN</button>
+        <div class="account-control" id="accountControl">
+          <button class="account-pill signed-out" id="accountPillBtn" type="button" aria-haspopup="menu" aria-expanded="false">
+            <svg class="account-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-3.6 4.5-5.5 8-5.5s6.5 1.9 8 5.5"/></svg>
+            <span data-i18n="auth.sign_in">Sign in</span>
+          </button>
+          <div class="account-popover" id="accountPopover" role="menu" aria-label="Account Menu"></div>
+        </div>
         <button class="tb-icon-btn" id="miniToggleBtn" type="button" title="Mini-Player (360×112)">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="11" y="12" width="8" height="6" rx="1" fill="currentColor"/></svg>
         </button>
@@ -110,6 +117,24 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
             <span data-i18n="nav_cache">LRU Cache</span>
           </button>
+
+          <div class="nav-section nav-section-cloud">
+            <span data-i18n="cloud.nav_section">YT Music Cloud</span>
+            <span class="cloud-status-dot" id="cloudNavDot" title="Not Signed In"></span>
+          </div>
+          <button class="nav-item" data-view="cloud-liked" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+            <span data-i18n="cloud.liked">Cloud Liked</span>
+            <span class="nav-badge hidden" id="cloudLikedCountBadge">0</span>
+          </button>
+          <button class="nav-item" data-view="cloud-playlists" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="M9 14h6"/></svg>
+            <span data-i18n="cloud.playlists">Cloud Playlists</span>
+          </button>
+          <button class="nav-item" data-view="cloud-history" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <span data-i18n="cloud.history">Cloud History</span>
+          </button>
         </div>
 
         <div class="nav-scroll hidden" id="youtubeNav">
@@ -153,6 +178,9 @@
           <section class="view-panel" id="view-history"></section>
           <section class="view-panel" id="view-stats"></section>
           <section class="view-panel" id="view-cache"></section>
+          <section class="view-panel" id="view-cloud-liked"></section>
+          <section class="view-panel" id="view-cloud-playlists"></section>
+          <section class="view-panel" id="view-cloud-history"></section>
         </div>
 
         <!-- RustYoutube Separate Cinema Axis -->

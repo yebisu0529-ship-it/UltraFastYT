@@ -25,6 +25,24 @@
     historyTracks: [],
     stats: null,
     cache: null,
+    auth: {
+      signed_in: false,
+      name: null,
+      handle: null,
+      email: null,
+      avatar_url: null,
+      is_premium: false,
+      auth_source: "none"
+    },
+    accountMenuOpen: false,
+    pendingPreviewSignIn: false,
+    cloudLiked: [],
+    cloudPlaylists: [],
+    cloudHistory: [],
+    cloudLoaded: false,
+    cloudLoading: false,
+    cloudError: null,
+    activeCloudPlaylist: null,
     sponsorSegments: [],
     queueOpen: false,
     lastTrackId: null,
@@ -170,6 +188,246 @@
     else if (view === "history") loadAndRenderHistory();
     else if (view === "stats") loadAndRenderStats();
     else if (view === "cache") loadAndRenderCache();
+    else if (view === "cloud-liked") loadAndRenderCloudView("cloud-liked");
+    else if (view === "cloud-playlists") loadAndRenderCloudView("cloud-playlists");
+    else if (view === "cloud-history") loadAndRenderCloudView("cloud-history");
+  }
+
+  function isCloudView(view) {
+    return view === "cloud-liked" || view === "cloud-playlists" || view === "cloud-history";
+  }
+
+  // =========================================================================
+  // Official YouTube Music Auth & Titlebar Account Pill
+  // =========================================================================
+  function normalizeAuth(raw) {
+    return {
+      signed_in: Boolean(raw && raw.signed_in),
+      name: (raw && raw.name) || null,
+      handle: (raw && raw.handle) || null,
+      email: (raw && raw.email) || null,
+      avatar_url: (raw && raw.avatar_url) || null,
+      is_premium: Boolean(raw && raw.is_premium),
+      auth_source: (raw && raw.auth_source) || "none"
+    };
+  }
+
+  function authDisplayName(auth) {
+    return (auth && (auth.name || auth.handle || auth.email)) || "YouTube Music";
+  }
+
+  function authInitial(auth) {
+    const raw = (auth && (auth.name || (auth.handle ? auth.handle.replace(/^@/, "") : "") || auth.email)) || "Y";
+    return String(raw).trim().charAt(0).toUpperCase() || "Y";
+  }
+
+  function authSubline(auth) {
+    if (!auth) return "";
+    const parts = [];
+    if (auth.handle) parts.push(auth.handle);
+    if (auth.email && auth.email !== auth.handle) parts.push(auth.email);
+    return parts.join(" · ");
+  }
+
+  function formatAuthSource(source) {
+    const t = RYTM.i18n.t;
+    const s = String(source || "none").toLowerCase();
+    if (s === "none" || !s) return t("auth.source_none");
+    if (s.includes("webview") || s.includes("dpapi")) return t("auth.source_webview");
+    if (s.includes("cookie")) return t("auth.source_cookies");
+    if (s === "preview") return t("auth.source_preview");
+    return source;
+  }
+
+  function avatarHtml(auth, sizeClass = "") {
+    const initial = escapeHtml(authInitial(auth));
+    const cls = sizeClass ? `account-avatar ${sizeClass}` : "account-avatar";
+    if (auth && auth.avatar_url) {
+      return `<span class="${cls}"><img src="${escapeAttr(auth.avatar_url)}" alt="" referrerpolicy="no-referrer"><span class="account-avatar-fallback hidden">${initial}</span></span>`;
+    }
+    return `<span class="${cls}"><span>${initial}</span></span>`;
+  }
+
+  function attachAvatarFallbacks(root) {
+    if (!root) return;
+    root.querySelectorAll(".account-avatar img").forEach((img) => {
+      img.addEventListener("error", () => {
+        img.classList.add("hidden");
+        img.parentElement?.querySelector(".account-avatar-fallback")?.classList.remove("hidden");
+      }, { once: true });
+    });
+  }
+
+  function setAccountMenuOpen(open) {
+    const canOpen = Boolean(open && state.auth.signed_in);
+    state.accountMenuOpen = canOpen;
+    const pop = document.getElementById("accountPopover");
+    const btn = document.getElementById("accountPillBtn");
+    if (pop) pop.classList.toggle("open", canOpen);
+    if (btn) btn.setAttribute("aria-expanded", String(canOpen));
+  }
+
+  function renderAccountPill() {
+    const btn = document.getElementById("accountPillBtn");
+    const pop = document.getElementById("accountPopover");
+    const navDot = document.getElementById("cloudNavDot");
+    const t = RYTM.i18n.t;
+    const auth = state.auth;
+
+    if (navDot) {
+      navDot.classList.toggle("online", Boolean(auth.signed_in));
+      navDot.title = auth.signed_in ? `${t("auth.signed_in")}: ${authDisplayName(auth)}` : t("auth.signed_out");
+    }
+
+    if (!btn || !pop) return;
+
+    if (!auth.signed_in) {
+      state.accountMenuOpen = false;
+      btn.className = "account-pill signed-out";
+      btn.setAttribute("aria-expanded", "false");
+      btn.title = t("auth.sign_in_cta");
+      btn.innerHTML = `
+        <svg class="account-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-3.6 4.5-5.5 8-5.5s6.5 1.9 8 5.5"/></svg>
+        <span data-i18n="auth.sign_in">${escapeHtml(t("auth.sign_in"))}</span>
+      `;
+      pop.classList.remove("open");
+      pop.innerHTML = "";
+      return;
+    }
+
+    const displayName = authDisplayName(auth);
+    const subline = authSubline(auth);
+    btn.className = "account-pill signed-in";
+    btn.title = subline ? `${displayName} (${subline})` : displayName;
+    btn.innerHTML = `
+      ${avatarHtml(auth)}
+      <span class="account-name truncate">${escapeHtml(displayName)}</span>
+      ${auth.is_premium ? `<span class="premium-badge">${escapeHtml(t("auth.premium"))}</span>` : ""}
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="opacity:0.7"><polyline points="6 9 12 15 18 9"/></svg>
+    `;
+    attachAvatarFallbacks(btn);
+
+    pop.innerHTML = `
+      <div class="account-popover-head">
+        ${avatarHtml(auth, "lg")}
+        <div class="account-popover-meta">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+            <strong class="truncate" style="font-size:13px">${escapeHtml(displayName)}</strong>
+            ${auth.is_premium ? `<span class="premium-badge">${escapeHtml(t("auth.premium"))}</span>` : ""}
+          </div>
+          ${subline ? `<div class="truncate" style="font-size:11px;color:var(--text-secondary)">${escapeHtml(subline)}</div>` : ""}
+          <div class="mono truncate" style="font-size:10px;color:var(--text-muted)">${escapeHtml(formatAuthSource(auth.auth_source))}</div>
+        </div>
+      </div>
+      <div class="account-popover-divider"></div>
+      <button class="account-menu-item" data-auth-action="sync" type="button" role="menuitem">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+        <span>${escapeHtml(t("auth.sync_cloud"))}</span>
+      </button>
+      <button class="account-menu-item" data-auth-action="switch" type="button" role="menuitem">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 11h-6"/><path d="m19 8 3 3-3 3"/></svg>
+        <span>${escapeHtml(t("auth.switch_account"))}</span>
+      </button>
+      <button class="account-menu-item danger" data-auth-action="signout" type="button" role="menuitem">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        <span>${escapeHtml(t("auth.sign_out"))}</span>
+      </button>
+    `;
+    attachAvatarFallbacks(pop);
+
+    pop.querySelector('[data-auth-action="sync"]')?.addEventListener("click", () => handleSyncCloud());
+    pop.querySelector('[data-auth-action="switch"]')?.addEventListener("click", () => handleSignIn());
+    pop.querySelector('[data-auth-action="signout"]')?.addEventListener("click", () => handleSignOut());
+    setAccountMenuOpen(state.accountMenuOpen);
+  }
+
+  async function handleSignIn() {
+    setAccountMenuOpen(false);
+    const t = RYTM.i18n.t;
+    try {
+      if (RYTM.api.previewMode) state.pendingPreviewSignIn = true;
+      const res = await RYTM.api.signIn();
+      state.pendingPreviewSignIn = false;
+      if (res && res.mode === "preview") {
+        showToast("info", t("auth.preview_sign_in_toast"));
+      } else if (res && res.message) {
+        const level = res.ok ? (res.mode === "web_hint" ? "warn" : "info") : "error";
+        showToast(level, res.message);
+      } else if (res && res.ok) {
+        showToast("info", t("auth.opening_login"));
+      }
+    } catch (err) {
+      state.pendingPreviewSignIn = false;
+      showToast("error", t("auth.toast_sign_in_failed", { msg: err.message || "error" }));
+    }
+  }
+
+  async function handleSignOut() {
+    setAccountMenuOpen(false);
+    try {
+      const status = await RYTM.api.signOut();
+      handleAuthUpdate(status, { fromWs: false });
+    } catch (err) {
+      showToast("error", err.message || "Sign out failed");
+    }
+  }
+
+  async function handleSyncCloud() {
+    setAccountMenuOpen(false);
+    const status = await RYTM.api.authStatus().catch(() => null);
+    if (status) handleAuthUpdate(status, { fromWs: false, silent: true });
+    await Promise.all([loadHome(), refreshCloudLibrary({ force: true })]);
+    showToast("info", RYTM.i18n.t("auth.toast_synced"));
+  }
+
+  function handleAuthUpdate(rawStatus, { fromWs = false, silent = false } = {}) {
+    const prev = state.auth;
+    const next = normalizeAuth(rawStatus);
+    const wasSignedIn = prev.signed_in;
+    const nowSignedIn = next.signed_in;
+    const changed = wasSignedIn !== nowSignedIn
+      || prev.name !== next.name
+      || prev.handle !== next.handle
+      || prev.email !== next.email
+      || prev.is_premium !== next.is_premium
+      || prev.avatar_url !== next.avatar_url
+      || prev.auth_source !== next.auth_source;
+
+    state.auth = next;
+    renderAccountPill();
+
+    if (document.getElementById("settingsModal")?.classList.contains("open")) {
+      renderSettingsAccountSection();
+    }
+
+    if (nowSignedIn) {
+      if (!wasSignedIn || changed || fromWs) {
+        if (!silent || fromWs) loadHome();
+        refreshCloudLibrary({ force: true });
+      }
+      if (!silent && !state.pendingPreviewSignIn && (!wasSignedIn || changed)) {
+        const name = authDisplayName(next);
+        const key = next.is_premium ? "auth.toast_signed_in_premium" : "auth.toast_signed_in";
+        showToast("info", RYTM.i18n.t(key, { name }));
+      }
+    } else {
+      state.cloudLiked = [];
+      state.cloudPlaylists = [];
+      state.cloudHistory = [];
+      state.cloudLoaded = false;
+      state.cloudError = null;
+      state.activeCloudPlaylist = null;
+      const cBadge = document.getElementById("cloudLikedCountBadge");
+      if (cBadge) {
+        cBadge.textContent = "0";
+        cBadge.classList.add("hidden");
+      }
+      if (wasSignedIn) {
+        loadHome();
+        if (isCloudView(state.view)) renderCloudView(state.view);
+        if (!silent) showToast("info", RYTM.i18n.t("auth.toast_signed_out"));
+      }
+    }
   }
 
   function applySnapshot(snap) {
@@ -466,6 +724,8 @@
     if (state.view === "home") renderHomeView();
   }
 
+  const loadHome = loadHomeData;
+
   function renderHomeView() {
     const el = document.getElementById("view-home");
     if (!el) return;
@@ -741,10 +1001,14 @@
     el.innerHTML = `
       <div class="section-bar">
         <h2 class="section-title">${RYTM.i18n.t("liked_title")} (${state.likedTracks.length})</h2>
-        ${state.likedTracks.length ? `<button class="btn btn-accent btn-sm" id="playAllLikedBtn" type="button">${RYTM.i18n.t("play_now")}</button>` : ""}
+        <div class="chip-row" style="align-items:center">
+          ${libraryScopeSwitchHtml("local", "cloud-liked")}
+          ${state.likedTracks.length ? `<button class="btn btn-accent btn-sm" id="playAllLikedBtn" type="button">${RYTM.i18n.t("play_now")}</button>` : ""}
+        </div>
       </div>
       <div class="track-list">${state.likedTracks.map((tr, i) => trackRowHtml(tr, i)).join("")}</div>
     `;
+    bindLibraryScopeSwitch(el);
     el.querySelector("#playAllLikedBtn")?.addEventListener("click", async () => {
       setAxisUI("music");
       await RYTM.api.updateQueue({ tracks: state.likedTracks, play_now: true }).catch(() => {});
@@ -763,7 +1027,10 @@
     const el = document.getElementById("view-playlists");
     el.innerHTML = `
       <div class="section-bar">
-        <h2 class="section-title">${t("playlists_title")}</h2>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <h2 class="section-title">${t("playlists_title")}</h2>
+          ${libraryScopeSwitchHtml("local", "cloud-playlists")}
+        </div>
         <form id="createPlForm" style="display:flex;gap:8px">
           <input class="text-input" id="newPlName" type="text" placeholder="${escapeAttr(t("playlist_name_placeholder"))}" style="min-width:210px">
           <button class="btn btn-accent btn-sm" type="submit">${t("create_playlist")}</button>
@@ -791,6 +1058,7 @@
       </div>
     `;
 
+    bindLibraryScopeSwitch(el);
     el.querySelector("#createPlForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = el.querySelector("#newPlName").value.trim();
@@ -858,10 +1126,292 @@
 
     const el = document.getElementById("view-history");
     el.innerHTML = `
-      <div class="section-bar"><h2 class="section-title">${RYTM.i18n.t("history_title")}</h2></div>
+      <div class="section-bar">
+        <h2 class="section-title">${RYTM.i18n.t("history_title")}</h2>
+        ${libraryScopeSwitchHtml("local", "cloud-history")}
+      </div>
       <div class="track-list">${state.historyTracks.map((tr, i) => trackRowHtml(tr, i)).join("")}</div>
     `;
+    bindLibraryScopeSwitch(el);
     bindTrackRows(el, state.historyTracks);
+  }
+
+  // =========================================================================
+  // YouTube Music Cloud Library (Cloud Liked, Cloud Playlists, Cloud History)
+  // =========================================================================
+  function libraryScopeSwitchHtml(activeScope, targetView) {
+    const t = RYTM.i18n.t;
+    const localView = targetView.replace(/^cloud-/, "");
+    const cloudView = targetView.startsWith("cloud-") ? targetView : `cloud-${targetView}`;
+    return `
+      <div class="library-source-switch" role="tablist">
+        <button class="library-source-btn ${activeScope === "local" ? "active" : ""}" data-nav-target="${escapeAttr(localView)}" type="button">${escapeHtml(t("cloud.local_tab"))}</button>
+        <button class="library-source-btn ${activeScope === "cloud" ? "active" : ""}" data-nav-target="${escapeAttr(cloudView)}" type="button">
+          <span class="cloud-status-dot ${state.auth.signed_in ? "online" : ""}"></span>
+          <span>${escapeHtml(t("cloud.cloud_tab"))}</span>
+        </button>
+      </div>
+    `;
+  }
+
+  function bindLibraryScopeSwitch(container) {
+    container.querySelectorAll("[data-nav-target]").forEach((btn) => {
+      btn.addEventListener("click", () => navigateView(btn.dataset.navTarget));
+    });
+  }
+
+  async function refreshCloudLibrary({ force = false } = {}) {
+    if (!state.auth.signed_in) return;
+    if (state.cloudLoading && !force) return;
+    state.cloudLoading = true;
+    state.cloudError = null;
+    if (isCloudView(state.view) && !state.cloudLoaded) renderCloudView(state.view);
+
+    try {
+      const [likedRes, plRes, histRes] = await Promise.all([
+        RYTM.api.cloudLiked(),
+        RYTM.api.cloudPlaylists(),
+        RYTM.api.cloudHistory()
+      ]);
+      state.cloudLiked = (likedRes && likedRes.tracks) || [];
+      state.cloudPlaylists = (plRes && plRes.playlists) || [];
+      state.cloudHistory = (histRes && histRes.tracks) || [];
+      state.cloudLoaded = true;
+      state.cloudError = null;
+      const badge = document.getElementById("cloudLikedCountBadge");
+      if (badge) {
+        badge.textContent = String(state.cloudLiked.length);
+        badge.classList.remove("hidden");
+      }
+    } catch (err) {
+      state.cloudError = err.message || "Cloud sync failed";
+    } finally {
+      state.cloudLoading = false;
+      if (isCloudView(state.view)) renderCloudView(state.view);
+    }
+  }
+
+  async function loadAndRenderCloudView(view) {
+    renderCloudView(view);
+    if (state.auth.signed_in && (!state.cloudLoaded || state.cloudError)) {
+      await refreshCloudLibrary({ force: false });
+    }
+  }
+
+  function renderCloudSignedOutCard() {
+    const t = RYTM.i18n.t;
+    return `
+      <div class="cloud-auth-card">
+        <div class="cloud-auth-emblem" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="M9 12.5 11 14.5 15.5 10"/></svg>
+        </div>
+        <div class="hero-kicker">${escapeHtml(t("cloud.gate_kicker"))}</div>
+        <h3 class="cloud-auth-title">${escapeHtml(t("cloud.gate_title"))}</h3>
+        <p class="cloud-auth-desc">${escapeHtml(t("cloud.gate_desc"))}</p>
+        <div class="cloud-auth-pills">
+          <span class="cloud-security-pill">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+            <span>${escapeHtml(t("cloud.pill_webview"))}</span>
+          </span>
+          <span class="cloud-security-pill">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>${escapeHtml(t("cloud.pill_dpapi"))}</span>
+          </span>
+          <span class="cloud-security-pill">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+            <span>${escapeHtml(t("cloud.pill_zero_browser"))}</span>
+          </span>
+        </div>
+        <div class="hero-actions">
+          <button class="btn btn-accent" data-cloud-signin type="button">${escapeHtml(t("auth.sign_in_cta"))}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCloudView(view) {
+    const el = document.getElementById(`view-${view}`);
+    if (!el) return;
+    const t = RYTM.i18n.t;
+    const auth = state.auth;
+    const tabItems = [
+      ["cloud-liked", t("cloud.liked"), state.auth.signed_in ? state.cloudLiked.length : null],
+      ["cloud-playlists", t("cloud.playlists"), state.auth.signed_in ? state.cloudPlaylists.length : null],
+      ["cloud-history", t("cloud.history"), state.auth.signed_in ? state.cloudHistory.length : null]
+    ];
+
+    let bodyHtml = "";
+    if (!auth.signed_in) {
+      bodyHtml = renderCloudSignedOutCard();
+    } else if (state.cloudLoading && !state.cloudLoaded) {
+      bodyHtml = `<div class="control-card"><span class="section-sub">${escapeHtml(t("cloud.loading"))}</span></div>`;
+    } else if (state.cloudError) {
+      bodyHtml = `
+        <div class="control-card">
+          <div style="font-size:13px;font-weight:600">${escapeHtml(t("cloud.error_load"))}</div>
+          <div class="mono section-sub">${escapeHtml(state.cloudError)}</div>
+          <div class="chip-row">
+            <button class="btn btn-accent btn-sm" data-cloud-sync type="button">${escapeHtml(t("cloud.retry"))}</button>
+            <button class="btn btn-sm" data-cloud-signin type="button">${escapeHtml(t("auth.switch_account"))}</button>
+          </div>
+        </div>
+      `;
+    } else if (view === "cloud-liked") {
+      bodyHtml = state.cloudLiked.length
+        ? `
+          <div class="section-bar">
+            <span class="section-sub">${state.cloudLiked.length} tracks</span>
+            <button class="btn btn-accent btn-sm" data-cloud-playall="liked" type="button">${escapeHtml(t("play_now"))}</button>
+          </div>
+          <div class="track-list">${state.cloudLiked.map((tr, i) => trackRowHtml(tr, i)).join("")}</div>
+        `
+        : `<div class="control-card"><span class="section-sub">${escapeHtml(t("cloud.empty_liked"))}</span></div>`;
+    } else if (view === "cloud-playlists") {
+      if (state.activeCloudPlaylist) {
+        const pl = state.activeCloudPlaylist;
+        const tracks = pl.tracks || [];
+        bodyHtml = `
+          <div>
+            <button class="btn btn-sm" data-cloud-pl-back type="button">← ${escapeHtml(t("cloud.back_playlists"))}</button>
+          </div>
+          <div class="cloud-playlist-hero">
+            <img src="${escapeAttr(pl.cover_url || (tracks[0] && tracks[0].thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "CLOUD"))}" alt="">
+            <div style="min-width:0;flex:1">
+              <div class="hero-kicker">${escapeHtml(t("cloud.playlists"))}</div>
+              <h3 class="truncate" style="font-size:19px;font-weight:700;margin:2px 0">${escapeHtml(pl.name || pl.title || "Playlist")}</h3>
+              <div class="section-sub truncate">${tracks.length} tracks${pl.description ? ` · ${escapeHtml(pl.description)}` : ""}</div>
+              ${tracks.length ? `<div style="margin-top:10px"><button class="btn btn-accent btn-sm" data-cloud-playall="active-playlist" type="button">${escapeHtml(t("play_now"))}</button></div>` : ""}
+            </div>
+          </div>
+          <div class="track-list">${tracks.map((tr, i) => trackRowHtml(tr, i)).join("")}</div>
+        `;
+      } else {
+        bodyHtml = state.cloudPlaylists.length
+          ? `
+            <div class="card-grid">
+              ${state.cloudPlaylists.map((pl) => `
+                <div class="media-card" data-cloud-pl-open="${escapeAttr(pl.id)}">
+                  <div class="media-thumb-wrap">
+                    <img class="media-thumb" src="${escapeAttr(pl.thumbnail_url || RYTM.svgArt("#4b32b8", "#e59a50", "CLOUD"))}" alt="">
+                    <button class="thumb-play-fab" data-cloud-pl-play="${escapeAttr(pl.id)}" type="button" title="${escapeAttr(t("play_now"))}">▶</button>
+                  </div>
+                  <div class="media-title truncate">${escapeHtml(pl.title)}</div>
+                  <div class="media-sub truncate">${escapeHtml(pl.subtitle || "")}</div>
+                </div>
+              `).join("")}
+            </div>
+          `
+          : `<div class="control-card"><span class="section-sub">${escapeHtml(t("cloud.empty_playlists"))}</span></div>`;
+      }
+    } else if (view === "cloud-history") {
+      bodyHtml = state.cloudHistory.length
+        ? `
+          <div class="section-bar">
+            <span class="section-sub">${state.cloudHistory.length} tracks</span>
+            <button class="btn btn-accent btn-sm" data-cloud-playall="history" type="button">${escapeHtml(t("play_now"))}</button>
+          </div>
+          <div class="track-list">${state.cloudHistory.map((tr, i) => trackRowHtml(tr, i)).join("")}</div>
+        `
+        : `<div class="control-card"><span class="section-sub">${escapeHtml(t("cloud.empty_history"))}</span></div>`;
+    }
+
+    el.innerHTML = `
+      <div class="section-bar">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <h2 class="section-title">${escapeHtml(t("cloud.nav_section"))}</h2>
+          ${auth.signed_in ? `
+            <span class="tag-pill accent" style="display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px">
+              <span>${escapeHtml(authDisplayName(auth))}</span>
+              ${auth.is_premium ? `<span class="premium-badge">${escapeHtml(t("auth.premium"))}</span>` : ""}
+            </span>
+          ` : ""}
+        </div>
+        <div class="chip-row" style="align-items:center">
+          ${libraryScopeSwitchHtml("cloud", view)}
+          ${auth.signed_in ? `<button class="btn btn-sm" data-cloud-sync type="button">${escapeHtml(t("cloud.sync_btn"))}</button>` : ""}
+        </div>
+      </div>
+
+      <div class="chip-row">
+        ${tabItems.map(([id, label, count]) => `
+          <button class="chip ${view === id ? "active" : ""}" data-cloud-tab="${id}" type="button">
+            ${escapeHtml(label)}${typeof count === "number" ? ` (${count})` : ""}
+          </button>
+        `).join("")}
+      </div>
+
+      ${bodyHtml}
+    `;
+
+    bindLibraryScopeSwitch(el);
+    el.querySelectorAll("[data-cloud-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.dataset.cloudTab === "cloud-playlists") state.activeCloudPlaylist = null;
+        navigateView(btn.dataset.cloudTab);
+      });
+    });
+    el.querySelectorAll("[data-cloud-signin]").forEach((btn) => {
+      btn.addEventListener("click", () => handleSignIn());
+    });
+    el.querySelectorAll("[data-cloud-sync]").forEach((btn) => {
+      btn.addEventListener("click", () => handleSyncCloud());
+    });
+
+    el.querySelector("[data-cloud-pl-back]")?.addEventListener("click", () => {
+      state.activeCloudPlaylist = null;
+      renderCloudView("cloud-playlists");
+    });
+
+    el.querySelectorAll("[data-cloud-playall]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const src = btn.dataset.cloudPlayall;
+        const tracks = src === "liked"
+          ? state.cloudLiked
+          : src === "history"
+            ? state.cloudHistory
+            : (state.activeCloudPlaylist?.tracks || []);
+        if (!tracks.length) return;
+        setAxisUI("music");
+        await RYTM.api.updateQueue({ tracks, play_now: true }).catch(() => {});
+        const snap = await RYTM.api.getPlayerState().catch(() => null);
+        if (snap) applySnapshot(snap);
+      });
+    });
+
+    el.querySelectorAll("[data-cloud-pl-play]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const pl = await RYTM.api.getMusicPlaylist(btn.dataset.cloudPlPlay).catch(() => null);
+        if (pl && pl.tracks && pl.tracks.length) {
+          setAxisUI("music");
+          await RYTM.api.updateQueue({ tracks: pl.tracks, play_now: true }).catch(() => {});
+          const snap = await RYTM.api.getPlayerState().catch(() => null);
+          if (snap) applySnapshot(snap);
+        }
+      });
+    });
+
+    el.querySelectorAll("[data-cloud-pl-open]").forEach((card) => {
+      card.addEventListener("click", async () => {
+        const pid = card.dataset.cloudPlOpen;
+        const meta = state.cloudPlaylists.find((p) => p.id === pid);
+        const full = await RYTM.api.getMusicPlaylist(pid).catch(() => null);
+        if (full) {
+          state.activeCloudPlaylist = {
+            ...full,
+            name: full.name || (meta && meta.title) || "Playlist",
+            cover_url: full.cover_url || (meta && meta.thumbnail_url) || null
+          };
+          renderCloudView("cloud-playlists");
+        }
+      });
+    });
+
+    if (view === "cloud-liked") bindTrackRows(el, state.cloudLiked);
+    else if (view === "cloud-history") bindTrackRows(el, state.cloudHistory);
+    else if (view === "cloud-playlists" && state.activeCloudPlaylist) {
+      bindTrackRows(el, state.activeCloudPlaylist.tracks || []);
+    }
   }
 
   async function loadAndRenderStats() {
@@ -961,6 +1511,65 @@
   // =========================================================================
   // Modals: Settings & Keyboard Shortcuts
   // =========================================================================
+  function renderSettingsAccountSection() {
+    const mount = document.getElementById("settingsAccountMount");
+    if (!mount) return;
+    const t = RYTM.i18n.t;
+    const auth = state.auth;
+    const displayName = authDisplayName(auth);
+    const subline = authSubline(auth);
+
+    mount.innerHTML = `
+      <div class="settings-account-card">
+        <div class="settings-account-top">
+          <div class="settings-account-identity">
+            ${auth.signed_in
+              ? avatarHtml(auth, "xl")
+              : `<span class="account-avatar xl" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-3.6 4.5-5.5 8-5.5s6.5 1.9 8 5.5"/></svg></span>`}
+            <div style="min-width:0;flex:1">
+              <div class="hero-kicker">${escapeHtml(t("auth.section_title"))}</div>
+              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:2px">
+                <strong class="truncate" style="font-size:15px">${escapeHtml(auth.signed_in ? displayName : t("auth.signed_out"))}</strong>
+                ${auth.signed_in && auth.is_premium ? `<span class="premium-badge">${escapeHtml(t("auth.premium"))}</span>` : ""}
+              </div>
+              ${auth.signed_in && subline ? `<div class="truncate" style="font-size:12px;color:var(--text-secondary)">${escapeHtml(subline)}</div>` : ""}
+            </div>
+          </div>
+          <span class="tag-pill ${auth.signed_in ? "accent" : ""}">${escapeHtml(auth.signed_in ? t("auth.signed_in") : t("auth.signed_out"))}</span>
+        </div>
+
+        <div class="settings-account-meta">
+          <span class="tag-pill">${escapeHtml(t("auth.account_source"))}: ${escapeHtml(formatAuthSource(auth.auth_source))}</span>
+          <span class="tag-pill mono">${escapeHtml(auth.auth_source || "none")}</span>
+          ${auth.signed_in ? `<span class="tag-pill ${auth.is_premium ? "accent" : ""}">${escapeHtml(auth.is_premium ? t("auth.premium") : t("auth.standard"))}</span>` : ""}
+        </div>
+
+        <div class="settings-dpapi-note">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>${escapeHtml(t("auth.dpapi_note"))}</span>
+        </div>
+
+        <div class="settings-account-actions">
+          ${auth.signed_in
+            ? `
+              <button class="btn btn-accent btn-sm" id="cfgSwitchAccountBtn" type="button">${escapeHtml(t("auth.switch_account"))}</button>
+              <button class="btn btn-sm" id="cfgSyncCloudBtn" type="button">${escapeHtml(t("auth.sync_cloud"))}</button>
+              <button class="btn btn-sm" id="cfgSignOutBtn" type="button" style="color:var(--danger)">${escapeHtml(t("auth.sign_out"))}</button>
+            `
+            : `
+              <button class="btn btn-accent btn-sm" id="cfgSignInBtn" type="button">${escapeHtml(t("auth.sign_in_cta"))}</button>
+            `}
+        </div>
+      </div>
+    `;
+    attachAvatarFallbacks(mount);
+
+    mount.querySelector("#cfgSignInBtn")?.addEventListener("click", () => handleSignIn());
+    mount.querySelector("#cfgSwitchAccountBtn")?.addEventListener("click", () => handleSignIn());
+    mount.querySelector("#cfgSyncCloudBtn")?.addEventListener("click", () => handleSyncCloud());
+    mount.querySelector("#cfgSignOutBtn")?.addEventListener("click", () => handleSignOut());
+  }
+
   function openSettingsModal() {
     const modal = document.getElementById("settingsModal");
     const body = document.getElementById("settingsBody");
@@ -969,6 +1578,8 @@
     const t = RYTM.i18n.t;
 
     body.innerHTML = `
+      <div id="settingsAccountMount"></div>
+
       <div>
         <div style="font-size:12.5px;font-weight:600;margin-bottom:8px">${t("setting_theme")}</div>
         <div class="theme-swatches">
@@ -1114,6 +1725,7 @@
       modal.classList.remove("open");
     });
 
+    renderSettingsAccountSection();
     modal.classList.add("open");
   }
 
@@ -1279,9 +1891,25 @@
     // Native frameless drag region
     document.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest("button, input, select, a, canvas, .mini-wave-canvas, .axis-switcher, .cmd-trigger")) return;
+      if (e.target.closest("button, input, select, a, canvas, .mini-wave-canvas, .axis-switcher, .cmd-trigger, .account-control, .account-popover")) return;
       if (e.target.closest("[data-drag-region]")) {
         RYTM.api.ipc("drag");
+      }
+    });
+
+    // Titlebar Account Pill & outside-click close for Account Menu popover
+    document.getElementById("accountPillBtn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!state.auth.signed_in) {
+        handleSignIn();
+      } else {
+        setAccountMenuOpen(!state.accountMenuOpen);
+      }
+    });
+
+    document.addEventListener("click", (e) => {
+      if (state.accountMenuOpen && !e.target.closest("#accountControl")) {
+        setAccountMenuOpen(false);
       }
     });
 
@@ -1425,6 +2053,7 @@
         return;
       }
       if (e.key === "Escape") {
+        setAccountMenuOpen(false);
         RYTM.commandPalette.close();
         document.getElementById("settingsModal")?.classList.remove("open");
         document.getElementById("shortcutsModal")?.classList.remove("open");
@@ -1488,6 +2117,16 @@
       setAxisUI(to);
       if (to === "youtube") RYTM.youtubeAxis.activate(h.media_id, h.position_ms, { notifyBackend: false });
     });
+    RYTM.api.on("auth", (accountStatus) => {
+      handleAuthUpdate(accountStatus, { fromWs: true });
+    });
+
+    RYTM.i18n.onChange(() => {
+      renderAccountPill();
+      if (document.getElementById("settingsModal")?.classList.contains("open")) {
+        renderSettingsAccountSection();
+      }
+    });
 
     RYTM.commandPalette.init({
       isYoutubeEnabled,
@@ -1519,6 +2158,7 @@
       toggleAxis: () => switchAxis(state.axis === "music" ? "youtube" : "music"),
       toggleLang: () => { RYTM.i18n.toggleLocale(); updateLangButton(); navigateView(state.view); },
       openSettings: openSettingsModal,
+      authSignIn: handleSignIn,
       setTheme: (id) => {
         applyTheme(id);
         if (state.config) RYTM.api.putSettings({ ...state.config, theme: id }).catch(() => {});
@@ -1568,7 +2208,16 @@
     const snap = await RYTM.api.getPlayerState().catch(() => null);
     if (snap) applySnapshot(snap);
 
-    await Promise.all([loadHomeData(), loadAndRenderLiked()]);
+    const [authRes] = await Promise.all([
+      RYTM.api.authStatus().catch(() => null),
+      loadHomeData(),
+      loadAndRenderLiked()
+    ]);
+    if (authRes) {
+      handleAuthUpdate(authRes, { fromWs: false, silent: true });
+    } else {
+      renderAccountPill();
+    }
 
     if (RYTM.api.bootstrap.mini) {
       RYTM.miniPlayer.setEnabled(true);

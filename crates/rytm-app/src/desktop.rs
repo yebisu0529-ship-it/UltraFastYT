@@ -2,6 +2,7 @@
 //! global hotkeys, DWM backdrop, WebView2 hibernation, and the `POST /cli`
 //! single-instance IPC router.
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use rytm_core::{AppAxis, PlaybackStatus};
+use rytm_innertube::{AuthCookie, YouTubeAuthSession};
 use rytm_server::{RytmBackend, ServerState};
 use rytm_win::ipc::{
     clear_instance_info, write_instance_info, InstanceCommand, InstanceInfo, InstanceReply,
@@ -23,11 +25,11 @@ use rytm_win::{
 use serde::Deserialize;
 use tao::dpi::{LogicalSize, PhysicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Icon, Window, WindowBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Icon, Window, WindowBuilder, WindowId};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
-use wry::{WebView, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 
 use crate::backend::{LiveBackend, SmtcSyncState};
 
@@ -35,6 +37,9 @@ const NORMAL_WIDTH: f64 = 1280.0;
 const NORMAL_HEIGHT: f64 = 820.0;
 const MINI_WIDTH: f64 = 360.0;
 const MINI_HEIGHT: f64 = 112.0;
+const LOGIN_WIDTH: f64 = 520.0;
+const LOGIN_HEIGHT: f64 = 720.0;
+const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(600);
 
 /// Signals sent from the HTTP `/cli` handler or background tasks to the host shell.
 #[derive(Debug, Clone)]
@@ -42,6 +47,8 @@ pub enum DesktopSignal {
     Show,
     Hide,
     Quit,
+    OpenLogin,
+    ClearAuthWebView,
 }
 
 /// Callback sink delivering [`DesktopSignal`]s to either the `tao` event loop or `--web` shutdown.
@@ -68,6 +75,8 @@ enum WebIpcCommand {
         enabled: bool,
     },
     Hibernate,
+    OpenLogin,
+    SignOut,
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,6 +372,7 @@ pub fn run_desktop(
     let signal_sender: DesktopSignalSender = Arc::new(move |sig| {
         let _ = signal_proxy.send_event(DesktopEvent::Signal(sig));
     });
+    backend.attach_desktop_signal(signal_sender.clone());
 
     // Bind the local HTTP/WS + `/cli` server on the Tokio runtime before building WebView2.
     let router = build_app_router(server_state.clone(), backend.clone(), Some(signal_sender));
@@ -485,25 +495,42 @@ pub fn run_desktop(
 
     let data_dir = cfg.data_dir;
     let no_tray = cfg.no_tray;
+    let auth_data_dir = data_dir.join("webview-auth");
+    let mut auth_web_context = WebContext::new(Some(auth_data_dir.clone()));
+    let mut login_window: Option<(Window, WebView, WindowId)> = None;
+    let mut last_login_poll = Instant::now();
 
-    event_loop.run(move |event, _, control_flow| {
-        let poll_ms = if webview.is_some() { 50 } else { 200 };
+    event_loop.run(move |event, target, control_flow| {
+        let poll_ms = if webview.is_some() || login_window.is_some() {
+            50
+        } else {
+            200
+        };
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(poll_ms));
 
         match event {
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                handle_close_request(
-                    &window,
-                    &mut webview,
-                    &mut is_visible,
-                    &backend,
-                    no_tray,
-                    false,
-                    control_flow,
-                );
+                if login_window
+                    .as_ref()
+                    .is_some_and(|(_, _, login_id)| *login_id == window_id)
+                {
+                    login_window = None;
+                    tracing::info!("closed official YouTube Music login window");
+                } else if window_id == window.id() {
+                    handle_close_request(
+                        &window,
+                        &mut webview,
+                        &mut is_visible,
+                        &backend,
+                        no_tray,
+                        false,
+                        control_flow,
+                    );
+                }
             }
             Event::UserEvent(DesktopEvent::Signal(signal)) => match signal {
                 DesktopSignal::Show => {
@@ -524,6 +551,23 @@ pub fn run_desktop(
                 }
                 DesktopSignal::Quit => {
                     *control_flow = ControlFlow::Exit;
+                }
+                DesktopSignal::OpenLogin => {
+                    let locale_code = backend.resolved_locale().code();
+                    open_or_focus_login_window(
+                        target,
+                        &mut auth_web_context,
+                        &mut login_window,
+                        &mut last_login_poll,
+                        locale_code,
+                    );
+                }
+                DesktopSignal::ClearAuthWebView => {
+                    if let Some((_, wv, _)) = login_window.take() {
+                        let _ = wv.clear_all_browsing_data();
+                    }
+                    let _ = std::fs::remove_dir_all(&auth_data_dir);
+                    auth_web_context = WebContext::new(Some(auth_data_dir.clone()));
                 }
             },
             Event::UserEvent(DesktopEvent::Ipc(cmd)) => match cmd {
@@ -560,8 +604,53 @@ pub fn run_desktop(
                         window.set_minimized(true);
                     }
                 }
+                WebIpcCommand::OpenLogin => {
+                    let locale_code = backend.resolved_locale().code();
+                    open_or_focus_login_window(
+                        target,
+                        &mut auth_web_context,
+                        &mut login_window,
+                        &mut last_login_poll,
+                        locale_code,
+                    );
+                }
+                WebIpcCommand::SignOut => {
+                    let b = backend.clone();
+                    runtime.spawn(async move {
+                        let _ = b.auth_sign_out().await;
+                    });
+                }
             },
             Event::MainEventsCleared => {
+                if login_window.is_some() && last_login_poll.elapsed() >= LOGIN_POLL_INTERVAL {
+                    last_login_poll = Instant::now();
+                    let harvested = login_window.as_ref().and_then(|(_, login_wv, _)| {
+                        let current_url = login_wv.url().ok()?;
+                        if !is_music_youtube_url(&current_url) {
+                            return None;
+                        }
+                        let music_cookies = login_wv
+                            .cookies_for_url("https://music.youtube.com")
+                            .unwrap_or_default();
+                        let yt_cookies = login_wv
+                            .cookies_for_url("https://www.youtube.com")
+                            .unwrap_or_default();
+                        let session = collect_auth_session_from_cookies(music_cookies, yt_cookies);
+                        session.is_authenticated().then_some(session)
+                    });
+
+                    if let Some(session) = harvested {
+                        tracing::info!(
+                            cookies = session.cookies.len(),
+                            "captured official YouTube Music session from isolated WebView2"
+                        );
+                        login_window = None;
+                        let b = backend.clone();
+                        runtime.spawn(async move {
+                            b.complete_webview_login(session).await;
+                        });
+                    }
+                }
                 if let Some(ref tray_ctrl) = tray {
                     for action in tray_ctrl.poll() {
                         match action {
@@ -780,6 +869,7 @@ pub fn run_desktop(
             Event::LoopDestroyed => {
                 if !cleaned_up {
                     cleaned_up = true;
+                    login_window = None;
                     webview = None;
                     backend.stop_playback();
                     let _ = clear_instance_info(&data_dir);
@@ -790,6 +880,135 @@ pub fn run_desktop(
             _ => {}
         }
     });
+}
+
+fn open_or_focus_login_window(
+    target: &EventLoopWindowTarget<DesktopEvent>,
+    auth_web_context: &mut WebContext,
+    login_window: &mut Option<(Window, WebView, WindowId)>,
+    last_login_poll: &mut Instant,
+    locale_code: &str,
+) {
+    if let Some((win, _, _)) = login_window {
+        win.set_visible(true);
+        win.set_minimized(false);
+        win.set_focus();
+        return;
+    }
+
+    let mut builder = WindowBuilder::new()
+        .with_title("Sign in to YouTube Music")
+        .with_decorations(true)
+        .with_resizable(true)
+        .with_inner_size(LogicalSize::new(LOGIN_WIDTH, LOGIN_HEIGHT));
+
+    let (icon_rgba, icon_w, icon_h) = generate_tray_rgba_icon();
+    if let Ok(icon) = Icon::from_rgba(icon_rgba, icon_w, icon_h) {
+        builder = builder.with_window_icon(Some(icon));
+    }
+
+    let win = match builder.build(target) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to create official YouTube Music login window");
+            return;
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        let raw = win.hwnd();
+        if let Err(err) = rytm_win::dwm::apply_windows_backdrop(raw, true) {
+            tracing::debug!(error = %err, "DWM backdrop unavailable for login window");
+        }
+    }
+
+    let login_url = build_login_url(locale_code);
+    // Keep the native WebView2 user agent so Google Sign-In never blocks the flow.
+    match WebViewBuilder::new_with_web_context(auth_web_context)
+        .with_url(&login_url)
+        .build(&win)
+    {
+        Ok(wv) => {
+            let win_id = win.id();
+            win.set_focus();
+            *last_login_poll = Instant::now();
+            *login_window = Some((win, wv, win_id));
+            tracing::info!("opened isolated WebView2 login window for YouTube Music");
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to build isolated login WebView2");
+        }
+    }
+}
+
+fn build_login_url(locale_code: &str) -> String {
+    let hl = if locale_code.eq_ignore_ascii_case("ja") {
+        "ja"
+    } else {
+        "en"
+    };
+    format!(
+        "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F&hl={hl}"
+    )
+}
+
+fn is_music_youtube_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|host| host.eq_ignore_ascii_case("music.youtube.com"))
+        })
+        .unwrap_or(false)
+}
+
+fn collect_auth_session_from_cookies<'a>(
+    music_cookies: Vec<wry::cookie::Cookie<'a>>,
+    youtube_cookies: Vec<wry::cookie::Cookie<'a>>,
+) -> YouTubeAuthSession {
+    let mut seen = HashSet::<(String, String)>::new();
+    let mut cookies = Vec::with_capacity(music_cookies.len() + youtube_cookies.len());
+
+    for (default_domain, batch) in [
+        ("music.youtube.com", music_cookies),
+        ("youtube.com", youtube_cookies),
+    ] {
+        for c in batch {
+            let name = c.name().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let domain = c
+                .domain()
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or(default_domain)
+                .to_string();
+            if !seen.insert((name.clone(), domain.to_ascii_lowercase())) {
+                continue;
+            }
+            let path = c.path().unwrap_or("/").to_string();
+            let secure = c.secure().unwrap_or(true);
+            let expires = c
+                .expires()
+                .and_then(|exp| exp.datetime())
+                .map(|dt| dt.unix_timestamp());
+            cookies.push(AuthCookie {
+                name,
+                value: c.value().to_string(),
+                domain,
+                path,
+                secure,
+                expires,
+            });
+        }
+    }
+
+    YouTubeAuthSession {
+        cookies,
+        auth_user: 0,
+    }
 }
 
 fn build_webview(
@@ -1011,5 +1230,58 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_parses_open_login_and_sign_out() {
+        let open: WebIpcCommand =
+            serde_json::from_str(r#"{"cmd":"open_login"}"#).expect("open_login ipc");
+        assert!(matches!(open, WebIpcCommand::OpenLogin));
+
+        let sign_out: WebIpcCommand =
+            serde_json::from_str(r#"{"cmd":"sign_out"}"#).expect("sign_out ipc");
+        assert!(matches!(sign_out, WebIpcCommand::SignOut));
+    }
+
+    #[test]
+    fn login_url_and_music_host_detection() {
+        let ja_url = build_login_url("ja");
+        assert!(ja_url.starts_with("https://accounts.google.com/ServiceLogin?"));
+        assert!(ja_url.ends_with("&hl=ja"));
+
+        let en_url = build_login_url("en");
+        assert!(en_url.ends_with("&hl=en"));
+
+        assert!(is_music_youtube_url("https://music.youtube.com/"));
+        assert!(is_music_youtube_url("https://music.youtube.com/library/liked_music"));
+        assert!(!is_music_youtube_url("https://accounts.google.com/ServiceLogin"));
+        assert!(!is_music_youtube_url("https://www.youtube.com/"));
+        assert!(!is_music_youtube_url("not-a-url"));
+    }
+
+    #[test]
+    fn collect_auth_session_dedups_by_name_and_domain() {
+        let c1 = wry::cookie::Cookie::build(("SAPISID", "abc123"))
+            .domain(".youtube.com")
+            .path("/")
+            .secure(true)
+            .build();
+        let c1_dup = wry::cookie::Cookie::build(("SAPISID", "duplicate-ignored"))
+            .domain(".YOUTUBE.COM")
+            .path("/")
+            .secure(true)
+            .build();
+        let c2 = wry::cookie::Cookie::build(("LOGIN_INFO", "tok"))
+            .domain(".youtube.com")
+            .path("/")
+            .secure(true)
+            .build();
+
+        let session = collect_auth_session_from_cookies(vec![c1], vec![c1_dup, c2]);
+        assert!(session.is_authenticated());
+        assert_eq!(session.auth_user, 0);
+        assert_eq!(session.cookies.len(), 2);
+        assert_eq!(session.cookie_value("SAPISID"), Some("abc123"));
+        assert_eq!(session.cookie_value("LOGIN_INFO"), Some("tok"));
     }
 }

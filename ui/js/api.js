@@ -267,7 +267,41 @@
         { channel_id: "ch_sysaudio", name: "Systems Audio Tokyo", avatar_url: videos[1].channel_avatar, subscribed_at: "2026-12-01T00:00:00Z" }
       ],
       watchLater: [videos[1]],
-      dailyCounts
+      dailyCounts,
+      auth: {
+        signed_in: false,
+        name: null,
+        handle: null,
+        email: null,
+        avatar_url: null,
+        is_premium: false,
+        auth_source: "none"
+      },
+      cloudPlaylists: [
+        {
+          id: "cloud_pl_late_tokyo",
+          title: "Tokyo Midnight Analog",
+          subtitle: "YouTube Music · 4 tracks",
+          thumbnail_url: tracks[0].thumbnail_url
+        },
+        {
+          id: "cloud_pl_focus_keys",
+          title: "Rainy Cedar & Piano",
+          subtitle: "YouTube Music · 3 tracks",
+          thumbnail_url: tracks[1].thumbnail_url
+        },
+        {
+          id: "cloud_pl_citypop",
+          title: "Shibuya City Pop Vault",
+          subtitle: "YouTube Music · 3 tracks",
+          thumbnail_url: tracks[4].thumbnail_url
+        }
+      ],
+      cloudPlaylistTracks: {
+        cloud_pl_late_tokyo: [tracks[0], tracks[5], tracks[1], tracks[3]],
+        cloud_pl_focus_keys: [tracks[1], tracks[3], tracks[2]],
+        cloud_pl_citypop: [tracks[4], tracks[2], tracks[0]]
+      }
     };
   }
 
@@ -491,6 +525,14 @@
     getSettings() { return this.request("GET", "/api/settings"); }
     putSettings(cfg) { return this.request("PUT", "/api/settings", cfg); }
 
+    // ---- Official YouTube Music Auth & Cloud Library ----
+    authStatus() { return this.request("GET", "/api/auth/status"); }
+    signIn() { return this.request("POST", "/api/auth/sign-in"); }
+    signOut() { return this.request("POST", "/api/auth/sign-out"); }
+    cloudLiked() { return this.request("GET", "/api/music/cloud/liked"); }
+    cloudPlaylists() { return this.request("GET", "/api/music/cloud/playlists"); }
+    cloudHistory() { return this.request("GET", "/api/music/cloud/history"); }
+
     // ---- Music Axis ----
     getMusicHome() { return this.request("GET", "/api/music/home"); }
     getMusicCharts(country = "JP") { return this.request("GET", `/api/music/charts?country=${encodeURIComponent(country)}`); }
@@ -591,6 +633,64 @@
       if (pn === "/api/settings") {
         if (method === "PUT" && body) p.config = { ...p.config, ...body };
         return p.config;
+      }
+      if (pn === "/api/auth/status") {
+        return { ...p.auth };
+      }
+      if (pn === "/api/auth/sign-in" && method === "POST") {
+        p.auth = {
+          signed_in: true,
+          name: "Yebisu",
+          handle: "@yebisu",
+          email: "yebisu@music.youtube.com",
+          avatar_url: null,
+          is_premium: true,
+          auth_source: "webview_dpapi"
+        };
+        this.emit("auth", { ...p.auth });
+        return {
+          ok: true,
+          mode: "preview",
+          message: "Preview mode: signed in as Yebisu (Premium). Desktop app opens an isolated WebView2 window encrypted via DPAPI."
+        };
+      }
+      if (pn === "/api/auth/sign-out" && method === "POST") {
+        p.auth = {
+          signed_in: false,
+          name: null,
+          handle: null,
+          email: null,
+          avatar_url: null,
+          is_premium: false,
+          auth_source: "none"
+        };
+        this.emit("auth", { ...p.auth });
+        return { ...p.auth };
+      }
+      if (pn === "/api/music/cloud/liked") {
+        return { tracks: p.auth.signed_in ? p.tracks.filter((t) => t.is_liked) : [] };
+      }
+      if (pn === "/api/music/cloud/playlists") {
+        return { playlists: p.auth.signed_in ? p.cloudPlaylists : [] };
+      }
+      if (pn === "/api/music/cloud/history") {
+        return { tracks: p.auth.signed_in ? p.tracks.slice().reverse() : [] };
+      }
+      if (pn.startsWith("/api/music/playlist/")) {
+        const pid = decodeURIComponent(pn.split("/").pop());
+        const cloudMeta = p.cloudPlaylists.find((pl) => pl.id === pid);
+        if (cloudMeta) {
+          return {
+            id: cloudMeta.id,
+            name: cloudMeta.title,
+            description: cloudMeta.subtitle || null,
+            cover_url: cloudMeta.thumbnail_url,
+            tracks: p.cloudPlaylistTracks[pid] || p.tracks.slice(0, 3),
+            created_at: "2026-12-01T00:00:00Z",
+            updated_at: "2026-12-04T00:00:00Z"
+          };
+        }
+        return p.playlists.find((pl) => pl.id === pid) || p.playlists[0];
       }
       if (pn === "/api/music/home") {
         return {

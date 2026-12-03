@@ -9,6 +9,7 @@ English README: [README.md](README.md)
 `rytm` はネイティブなWindowsデスクトップ向けYouTube Musicクライアントです。音声パイプラインはネイティブRustで、UIはWebView2シェル上で動きます。
 
 - **音声エンジン**: `symphonia` でデコードし `cpal` で出力。10バンドのパラメトリックEQと64バンドのFFTビジュアライザー。
+- **YouTube Music 公式ログイン**: 外部ブラウザの Cookie には一切触れず、アプリ専用の分離 WebView2 ウィンドウ (`accounts.google.com` -> `music.youtube.com`) から安全にサインイン。セッションは Windows DPAPI でローカル暗号化保存 (`session.dpapi`) し、`SAPISIDHASH` 認証でクラウドライブラリ取得と双方向いいね同期に対応します。
 - **同期歌詞**: Lyrics StageでLRCLIBの歌詞を行単位で表示します。
 - **SponsorBlock**: `music_offtopic` セグメントを自動スキップします。
 - **オフラインキャッシュ**: ストリームとカバー画像をLRU方式でキャッシュします。
@@ -20,12 +21,12 @@ Windows 11 x86_64 MSVC 環境での実測値:
 
 | 項目 | 値 |
 | --- | --- |
-| `rytm.exe` サイズ | 15.22 MiB (15,957,504 bytes) |
-| `ryt.exe` サイズ | 15.22 MiB (15,957,504 bytes) |
-| ヘッドレス `--web` RAM | 起動時 18.99 MiB、ライブ E2E 後 24.87 MiB |
-| デスクトップ Rust 本体 RAM | 49.42 MiB (`rytm.exe` 本体、WebView2 子プロセス 128.23 MiB) |
-| コールドスタート | デスクトップ 234 ms、`--web` 533 ms |
-| テスト数 | 8 クレート合計 229 passed / 0 failed |
+| `rytm.exe` サイズ | 15.61 MiB (16,364,544 bytes) |
+| `ryt.exe` サイズ | 15.61 MiB (16,364,544 bytes) |
+| ヘッドレス `--web` RAM | 起動時 19.37 MiB、ライブ E2E 後 25.40 MiB |
+| デスクトップ Rust 本体 RAM | 49.95 MiB (`rytm.exe` 本体、WebView2 子プロセス 135.39 MiB) |
+| コールドスタート | デスクトップ 347 ms、`--web` 257 ms |
+| テスト数 | 8 クレート合計 262 passed / 0 failed |
 
 ## YouTube シネマ軸 (`ryt`)
 

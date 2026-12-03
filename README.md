@@ -9,6 +9,7 @@ Lightweight native Windows desktop client for YouTube Music, written in Rust. Au
 `rytm` is a native Windows YouTube Music client. The audio pipeline is native Rust, and the UI runs in a WebView2 shell.
 
 - **Audio engine**: `symphonia` decoding with `cpal` output, a 10-band parametric EQ, and a 64-band FFT visualizer.
+- **Official YouTube Music login**: isolated WebView2 sign-in window (`accounts.google.com` to `music.youtube.com`), Windows DPAPI encrypted session (`session.dpapi`), `SAPISIDHASH` authentication, Cloud Library (`Liked`, `Playlists`, `History`), and 2-way like sync. External browser cookies are never accessed.
 - **Synced lyrics**: line by line LRCLIB lyrics on the Lyrics Stage.
 - **SponsorBlock**: `music_offtopic` segments are skipped automatically.
 - **Offline cache**: LRU cache for streams and artwork.
@@ -20,12 +21,12 @@ Measured on Windows 11 x86_64 MSVC:
 
 | Metric | Value |
 | --- | --- |
-| `rytm.exe` size | 15.22 MiB (15,957,504 bytes) |
-| `ryt.exe` size | 15.22 MiB (15,957,504 bytes) |
-| Headless `--web` RAM | 18.99 MiB at boot, 24.87 MiB after live E2E |
-| Desktop Rust process RAM | 49.42 MiB (`rytm.exe`, plus 128.23 MiB WebView2) |
-| Cold startup | 234 ms desktop, 533 ms `--web` |
-| Test count | 229 passed, 0 failed across 8 crates |
+| `rytm.exe` size | 15.61 MiB (16,364,544 bytes) |
+| `ryt.exe` size | 15.61 MiB (16,364,544 bytes) |
+| Headless `--web` RAM | 19.37 MiB at boot, 25.40 MiB after live E2E |
+| Desktop Rust process RAM | 49.95 MiB (`rytm.exe`, plus 135.39 MiB WebView2) |
+| Cold startup | 347 ms desktop, 257 ms `--web` |
+| Test count | 262 passed, 0 failed across 8 crates |
 
 ## The YouTube cinema axis (`ryt`)
 

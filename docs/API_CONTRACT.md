@@ -18,6 +18,15 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `{ "type": "toast", "payload": { "level": "info|warn|error", "message": "..." } }`
 - `{ "type": "handoff", "payload": <HandoffPayload> }`
 - `{ "type": "sponsor_skipped", "payload": { "category": "...", "saved_ms": 12000 } }`
+- `{ "type": "auth", "payload": <AccountStatus> }`
+
+## Official YouTube Music Login & Cloud Library
+- `GET /api/auth/status` -> `<AccountStatus>` (`{ signed_in, name, handle, email, avatar_url, is_premium, auth_source }`)
+- `POST /api/auth/sign-in` -> `{ "ok": bool, "mode": "webview" | "web_hint", "message": String }` (opens isolated WebView2 login window in desktop mode)
+- `POST /api/auth/sign-out` -> `<AccountStatus>` (clears DPAPI session and isolated WebView2 auth profile)
+- `GET /api/music/cloud/liked` -> `{ "tracks": Vec<Track> }`
+- `GET /api/music/cloud/playlists` -> `{ "playlists": Vec<MusicShelfPlaylist> }`
+- `GET /api/music/cloud/history` -> `{ "tracks": Vec<Track> }`
 
 ## Health & Settings
 - `GET /api/health` -> `{ "ok": true, "version": "0.1.0", "ram_mb": 34.2, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia" }`
@@ -87,4 +96,6 @@ UI sends JSON string `{ "cmd": "...", ... }` to `wry` IPC handler:
 - `close` (minimizes to tray if `tray_hibernate_webview` or hides window, unless `{ "force": true }`)
 - `drag` (calls `window.drag_window()`)
 - `mini_mode` (`{ "enabled": bool }`) -> resizes/positions window to `360x112` always-on-top compact pill, or restores normal size
-- `hibernate` -> destroys WebView2 instance while keeping Rust audio/tray/SMTC alive (~12MB RAM!)
+- `hibernate` -> destroys WebView2 instance while keeping Rust audio/tray/SMTC alive
+- `open_login` -> opens the isolated official Google/YouTube Music sign-in WebView2 window
+- `sign_out` -> clears the DPAPI session and isolated login WebView2 browsing data

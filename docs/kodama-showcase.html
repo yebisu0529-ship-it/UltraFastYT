@@ -29,6 +29,10 @@
     --ink-dim: rgba(244, 245, 249, 0.65);
     --ink-muted: rgba(244, 245, 249, 0.40);
     --on-accent: #0b0c10;
+    --gold-ink: #ffd978;
+    --gold-bg: rgba(245, 182, 66, 0.16);
+    --gold-border: rgba(245, 182, 66, 0.48);
+    --gold-glow: 0 0 12px rgba(245, 182, 66, 0.34);
     --mesh-alpha: 0.9;
     --rad: 18px;
     --mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
@@ -59,6 +63,10 @@
     --accent: oklch(0.50 0.15 28);
     --accent-2: #158062;
     --on-accent: #faf7f0;
+    --gold-ink: #855200;
+    --gold-bg: rgba(217, 147, 26, 0.18);
+    --gold-border: rgba(168, 104, 8, 0.45);
+    --gold-glow: 0 0 8px rgba(217, 147, 26, 0.18);
     --mesh-alpha: 0.24;
   }
 
@@ -114,11 +122,11 @@
   /* Header Bar */
   .top-bar {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 11px;
+    gap: 6px;
+    padding: 7px 10px;
     border-radius: 999px;
     background: var(--surface);
     border: 1px solid var(--border);
@@ -128,19 +136,22 @@
   .brand {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     font-weight: 700;
-    font-size: 11.5px;
-    letter-spacing: 0.12em;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .disc {
-    width: 18px;
-    height: 18px;
+    width: 17px;
+    height: 17px;
     border-radius: 50%;
     background: conic-gradient(#111, #343846, #111, var(--accent), #111);
     border: 1px solid var(--border-hi);
     animation: spin 9s linear infinite;
+    flex-shrink: 0;
   }
   .kodama-frame.is-paused .disc { animation-play-state: paused; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -148,11 +159,12 @@
   .pill-group {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 2px;
     padding: 2px;
     border-radius: 999px;
     background: var(--well);
     border: 1px solid var(--border);
+    flex-shrink: 0;
   }
 
   .pill-btn {
@@ -160,11 +172,12 @@
     background: transparent;
     color: var(--ink-dim);
     font-family: inherit;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
-    padding: 4px 10px;
+    padding: 3.5px 8.5px;
     border-radius: 999px;
     cursor: pointer;
+    white-space: nowrap;
     transition: all 0.16s ease;
   }
 
@@ -177,19 +190,75 @@
   .meta-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    flex-shrink: 0;
   }
 
   .ram-chip {
     font-family: var(--mono);
-    font-size: 10.5px;
-    padding: 3px 8px;
+    font-size: 10px;
+    padding: 3px 7px;
     border-radius: 999px;
     background: var(--surface-2);
     border: 1px solid var(--border);
     color: var(--ink-dim);
+    white-space: nowrap;
   }
   .ram-chip b { color: var(--accent-2); }
+
+  .auth-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-hi);
+    background: var(--well);
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.16s ease;
+  }
+  .auth-pill:hover { border-color: var(--accent); }
+  .auth-pill.signed-out {
+    border-color: color-mix(in oklch, var(--accent) 52%, transparent);
+    background: color-mix(in oklch, var(--accent) 14%, var(--surface-2));
+  }
+  .auth-pill.signed-out:hover {
+    background: var(--accent);
+    color: var(--on-accent);
+    border-color: transparent;
+  }
+  .auth-pill.signed-in {
+    padding: 2px 7px 2px 3px;
+  }
+  .auth-avatar {
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    color: var(--on-accent);
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .auth-prem {
+    padding: 1px 5px;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 9px;
+    font-weight: 700;
+    color: var(--gold-ink);
+    background: var(--gold-bg);
+    border: 1px solid var(--gold-border);
+    box-shadow: var(--gold-glow);
+  }
 
   /* Tabs Row */
   .tabs-bar {
@@ -473,6 +542,10 @@
     color: var(--ink-dim);
   }
 
+  @media (max-width: 640px) {
+    .top-bar { flex-wrap: wrap; border-radius: 14px; }
+  }
+
   @media (max-width: 600px) {
     .bento-2, .stage-split, .eq-pal-grid { grid-template-columns: 1fr; }
     .album-row { grid-template-columns: repeat(2, 1fr); }
@@ -488,7 +561,7 @@
       <div class="top-bar">
         <div class="brand">
           <span class="disc"></span>
-          <span>RYTM · KODAMA UI</span>
+          <span>RYTM · KODAMA</span>
         </div>
 
         <div class="pill-group" id="themeBar">
@@ -499,7 +572,8 @@
         </div>
 
         <div class="meta-right">
-          <span class="ram-chip"><b>19.0 MB</b> · Rust</span>
+          <button class="auth-pill signed-in" id="authPillBtn" type="button" title="Toggle Official YouTube Music Login"></button>
+          <span class="ram-chip"><b>19.4 MB</b> · Rust</span>
           <button class="pill-btn" id="langBtn" style="border:1px solid var(--border);background:var(--surface-2)" type="button">EN / 日本語</button>
         </div>
       </div>
@@ -673,16 +747,23 @@
     en: {
       tab_music: "Music Axis", tab_stage: "Stage + Lyrics", tab_eq: "10-Band EQ + Ctrl+K", tab_cinema: "RustYoutube Cinema",
       hero_kicker: "Living Oklch Glass · Click Covers", play_pause: "Playing ❚❚", paused_label: "Paused ▶", watch_video: "Watch Video (V)",
-      lyrics_head: "Apple-Music-Grade Synced Lyrics", eq_head: "10-Band Parametric EQ (Drag Nodes)", pal_head: "Command Palette"
+      lyrics_head: "Apple-Music-Grade Synced Lyrics", eq_head: "10-Band Parametric EQ (Drag Nodes)", pal_head: "Command Palette",
+      auth_sign_in: "Sign in",
+      auth_on_status: "Official Login active: Yebisu · Premium (Isolated WebView2 + Windows DPAPI). Click pill to sign out.",
+      auth_off_status: "Signed out · Click 'Sign in' for isolated WebView2 Official Login (zero external browser access)."
     },
     ja: {
       tab_music: "Music軸", tab_stage: "ステージ + 歌詞", tab_eq: "10バンドEQ + Ctrl+K", tab_cinema: "RustYoutubeシネマ",
       hero_kicker: "動的Oklchグラス · ジャケットで色変化", play_pause: "再生中 ❚❚", paused_label: "一時停止 ▶", watch_video: "動画で見る (V)",
-      lyrics_head: "同期歌詞ステージ (クリックでシーク)", eq_head: "10バンド パラメトリックEQ (ドラッグ調整)", pal_head: "コマンドパレット"
+      lyrics_head: "同期歌詞ステージ (クリックでシーク)", eq_head: "10バンド パラメトリックEQ (ドラッグ調整)", pal_head: "コマンドパレット",
+      auth_sign_in: "公式ログイン",
+      auth_on_status: "公式ログイン中: Yebisu · Premium（分離 WebView2 + Windows DPAPI）。クリックでログアウト。",
+      auth_off_status: "ログアウト中 · 「公式ログイン」で分離 WebView2 ログインを起動（外部ブラウザ非接触）。"
     }
   };
   let lang = "en";
   let isPlaying = true;
+  let isSignedIn = true;
   let selectedAlbumIdx = 0;
 
   const ALBUMS = [
@@ -766,6 +847,25 @@
     setStatus(isPlaying ? "Playback resumed (native Rust cpal + symphonia)." : "Playback paused.");
   });
 
+  const authPillBtn = document.getElementById("authPillBtn");
+  function renderAuthPill() {
+    if (!authPillBtn) return;
+    if (isSignedIn) {
+      authPillBtn.className = "auth-pill signed-in";
+      authPillBtn.innerHTML = `<span class="auth-avatar">Y</span><span>Yebisu</span><span class="auth-prem">Premium</span>`;
+    } else {
+      authPillBtn.className = "auth-pill signed-out";
+      authPillBtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-3.6 4.5-5.5 8-5.5s6.5 1.9 8 5.5"/></svg><span>${I18N[lang].auth_sign_in}</span>`;
+    }
+  }
+  function toggleShowcaseAuth() {
+    isSignedIn = !isSignedIn;
+    renderAuthPill();
+    setStatus(isSignedIn ? I18N[lang].auth_on_status : I18N[lang].auth_off_status);
+  }
+  authPillBtn.addEventListener("click", toggleShowcaseAuth);
+  renderAuthPill();
+
   // i18n
   document.getElementById("langBtn").addEventListener("click", () => {
     lang = lang === "en" ? "ja" : "en";
@@ -774,6 +874,7 @@
       if (I18N[lang][k]) el.textContent = I18N[lang][k];
     });
     syncPlayBtnLabel();
+    renderAuthPill();
     setStatus(lang === "ja" ? "表示言語を日本語に切り替えました。" : "Switched language to English.");
   });
 
@@ -930,11 +1031,12 @@
   // Command Palette Preview
   const PAL_ITEMS = [
     ["Play Midnight Shibuya", "Music", () => { switchTab("music"); setStatus("Playing Midnight Shibuya on Music Axis"); }],
+    ["Official YouTube Music Login (DPAPI)", "Account", () => toggleShowcaseAuth()],
     ["Watch Analog Vinyl Set (4K)", "RustYoutube", () => { switchTab("cinema"); setStatus("Opened RustYoutube Cinema Axis"); }],
     ["Switch Theme: Kyoto Paper", "Theme", () => setTheme("kyoto-paper", true)],
     ["Switch Theme: Phosphor Studio", "Theme", () => setTheme("phosphor-studio", true)],
     ["Toggle Mini-Player (360×112)", "Action", () => setStatus("Mini-Player (360×112) always-on-top mode ready in desktop binary.")],
-    ["Hibernate WebView (19.0 MB Rust core)", "Rust IPC", () => setStatus("WebView2 hibernates to tray while native Rust audio continues.")]
+    ["Hibernate WebView (19.4 MB Rust core)", "Rust IPC", () => setStatus("WebView2 hibernates to tray while native Rust audio continues.")]
   ];
   const palInput = document.getElementById("palInput");
   const palList = document.getElementById("palList");

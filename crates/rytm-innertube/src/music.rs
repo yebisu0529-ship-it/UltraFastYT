@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use rytm_core::{
-    MediaSource, MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults,
-    MusicShelfPlaylist, Track,
+    AccountStatus, MediaSource, MusicChartsData, MusicHomeData, MusicHomeSection,
+    MusicSearchResults, MusicShelfPlaylist, Track,
 };
 
+use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
 use crate::util::{
     best_thumbnail_url, collect_by_keys, innertube_post, is_time_like, parse_hms_to_ms,
@@ -29,6 +30,8 @@ const CLIENT_NAME: &str = "WEB_REMIX";
 const CLIENT_VERSION: &str = "1.20250609.01.00";
 /// InnerTube numeric client index for WEB_REMIX.
 const CLIENT_INDEX: &str = "67";
+/// Auth / header origin for every `WEB_REMIX` request.
+const ORIGIN: &str = "https://music.youtube.com";
 
 /// A playlist returned by the YouTube Music browse endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,18 +50,53 @@ pub struct MusicClient {
     http: reqwest::Client,
     hl: String,
     gl: String,
+    /// Live sign-in slot; shared with the other rytm clients when wired
+    /// through [`crate::client::InnerTubeClient`].
+    auth: SharedAuth,
 }
 
 impl MusicClient {
     /// Build a client; `locale` may be `en`, `en-US`, `de-AT`, ...
     pub fn new(locale: &str) -> Self {
+        Self::with_auth(locale, crate::auth::shared_auth())
+    }
+
+    /// Build a client wired to a caller-provided live auth slot, so
+    /// sign-in / sign-out takes effect immediately across clients sharing it.
+    pub fn with_auth(locale: &str, auth: SharedAuth) -> Self {
         let (hl, gl) = split_locale(locale);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent(DESKTOP_UA)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, hl, gl }
+        Self { http, hl, gl, auth }
+    }
+
+    /// Replace the live auth session (sign-in / sign-out).
+    pub fn set_auth(&self, session: Option<YouTubeAuthSession>) {
+        *self.auth.write() = session;
+    }
+
+    /// True while a signed-in session is currently loaded.
+    pub fn is_authenticated(&self) -> bool {
+        self.auth
+            .read()
+            .as_ref()
+            .is_some_and(YouTubeAuthSession::is_authenticated)
+    }
+
+    /// Snapshot of the current session, filtered to authenticated ones.
+    fn auth_snapshot(&self) -> Option<YouTubeAuthSession> {
+        self.auth
+            .read()
+            .clone()
+            .filter(YouTubeAuthSession::is_authenticated)
+    }
+
+    /// The shared auth slot handle (for [`crate::client::InnerTubeClient`]).
+    pub(crate) fn auth_handle(&self) -> &SharedAuth {
+        &self.auth
     }
 
     fn context(&self) -> Value {
@@ -84,7 +122,7 @@ impl MusicClient {
             "X-YouTube-Client-Version",
             HeaderValue::from_static(CLIENT_VERSION),
         );
-        let _ = h.insert("X-Origin", HeaderValue::from_static("https://music.youtube.com"));
+        let _ = h.insert("X-Origin", HeaderValue::from_static(ORIGIN));
         let _ = h.insert("Referer", HeaderValue::from_static("https://music.youtube.com/"));
         h
     }
@@ -98,6 +136,8 @@ impl MusicClient {
             endpoint,
             body,
             self.context(),
+            self.auth_snapshot().as_ref(),
+            ORIGIN,
         )
         .await
     }
@@ -160,6 +200,77 @@ impl MusicClient {
         };
         let root = self.post("browse", json!({ "browseId": browse_id })).await?;
         Ok(parse_playlist_response(&root, id))
+    }
+
+    /// Signed-in account summary from `account/account_menu`.
+    ///
+    /// Returns [`AccountStatus::default`] (signed out, `auth_source: "none"`)
+    /// when no session is loaded or the response carries no
+    /// `activeAccountHeaderRenderer`.
+    pub async fn account_menu(&self) -> Result<AccountStatus> {
+        if !self.is_authenticated() {
+            return Ok(AccountStatus::default());
+        }
+        let root = self.post("account/account_menu", json!({})).await?;
+        Ok(parse_account_menu(&root))
+    }
+
+    /// Tracks the signed-in user liked on YouTube Music. Tries the
+    /// `FEmusic_liked_videos` library shelf first, falling back to
+    /// `FEmusic_liked_playlists` and the auto-playlist `VLLM` when a source
+    /// comes back empty.
+    pub async fn library_liked(&self) -> Result<Vec<Track>> {
+        const CANDIDATES: [&str; 3] = ["FEmusic_liked_videos", "FEmusic_liked_playlists", "VLLM"];
+        let mut last_err: Option<InnerTubeError> = None;
+        for browse_id in CANDIDATES {
+            match self.post("browse", json!({ "browseId": browse_id })).await {
+                Ok(root) => {
+                    let tracks = parse_library_tracks(&root);
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(browse_id, error = %e, "liked-music browse failed");
+                    last_err = Some(e);
+                }
+            }
+        }
+        match last_err {
+            Some(e) => Err(e),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Playlists saved or created by the signed-in user
+    /// (`browseId: FEmusic_liked_playlists`).
+    pub async fn library_playlists(&self) -> Result<Vec<MusicShelfPlaylist>> {
+        let root = self
+            .post("browse", json!({ "browseId": "FEmusic_liked_playlists" }))
+            .await?;
+        Ok(parse_library_playlists(&root))
+    }
+
+    /// Recently played history for the signed-in user
+    /// (`browseId: FEmusic_history`).
+    pub async fn library_history(&self) -> Result<Vec<Track>> {
+        let root = self
+            .post("browse", json!({ "browseId": "FEmusic_history" }))
+            .await?;
+        Ok(parse_library_tracks(&root))
+    }
+
+    /// Like / unlike one video on the signed-in account
+    /// (`like/like` or `like/removelike`).
+    pub async fn set_like_status(&self, video_id: &str, liked: bool) -> Result<()> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        let endpoint = if liked { "like/like" } else { "like/removelike" };
+        self.post(endpoint, json!({ "target": { "videoId": video_id } }))
+            .await?;
+        Ok(())
     }
 }
 
@@ -330,6 +441,107 @@ pub fn parse_playlist_response(root: &Value, playlist_id: &str) -> RemotePlaylis
     collect_by_keys(root, &["musicResponsiveListItemRenderer"], &mut items);
     out.tracks = items.into_iter().filter_map(track_from_list_item).collect();
     out
+}
+
+/// Parse the `account/account_menu` response into an [`AccountStatus`].
+///
+/// A response without an `activeAccountHeaderRenderer` (signed out, or an
+/// unexpected shape) yields the default status: `signed_in: false`,
+/// `auth_source: "none"`.
+pub fn parse_account_menu(root: &Value) -> AccountStatus {
+    let mut headers = Vec::new();
+    collect_by_keys(root, &["activeAccountHeaderRenderer"], &mut headers);
+    let Some(header) = headers.first() else {
+        return AccountStatus::default();
+    };
+    AccountStatus {
+        signed_in: true,
+        name: header_text(header, "accountName"),
+        handle: header_text(header, "channelHandle"),
+        email: header_text(header, "email"),
+        avatar_url: header.get("accountPhoto").and_then(best_thumbnail_url),
+        is_premium: menu_flags_premium(root),
+        auth_source: "innertube".to_string(),
+    }
+}
+
+/// `simpleText` / `runs` text under one named field of the account header.
+fn header_text(header: &Value, field: &str) -> Option<String> {
+    header
+        .get(field)
+        .map(runs_text)
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Premium markers on the account menu; upsell phrasing that free accounts
+/// also show ("Get YouTube Premium", "Try Music Premium", ...) is ignored.
+fn menu_flags_premium(root: &Value) -> bool {
+    const PREMIUM_MARKERS: [&str; 2] = ["YouTube Premium", "Music Premium"];
+    fn scan(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => map.iter().any(|(_, value)| {
+                if let Some(text) = value.as_str() {
+                    let lower = text.trim_start().to_ascii_lowercase();
+                    let upsell = lower.starts_with("get ")
+                        || lower.starts_with("try ")
+                        || lower.starts_with("upgrade")
+                        || lower.starts_with("learn more");
+                    if !upsell
+                        && PREMIUM_MARKERS.iter().any(|m| text.contains(m))
+                    {
+                        return true;
+                    }
+                }
+                scan(value)
+            }),
+            Value::Array(arr) => arr.iter().any(scan),
+            _ => false,
+        }
+    }
+    scan(root)
+}
+
+/// Every track-like item in a library browse response
+/// (liked music, listening history). Duplicated ids collapse.
+pub fn parse_library_tracks(root: &Value) -> Vec<Track> {
+    let mut items = Vec::new();
+    collect_by_keys(
+        root,
+        &[
+            "musicResponsiveListItemRenderer",
+            "musicTwoRowItemRenderer",
+            "musicMultiRowListItemRenderer",
+        ],
+        &mut items,
+    );
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(track_from_item)
+        .filter(|t| seen.insert(t.id.clone()))
+        .collect()
+}
+
+/// Every playlist-like card in a library browse response
+/// (saved / created playlists). Duplicated ids collapse.
+pub fn parse_library_playlists(root: &Value) -> Vec<MusicShelfPlaylist> {
+    let mut items = Vec::new();
+    collect_by_keys(
+        root,
+        &[
+            "musicResponsiveListItemRenderer",
+            "musicTwoRowItemRenderer",
+            "musicMultiRowListItemRenderer",
+        ],
+        &mut items,
+    );
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(playlist_from_item)
+        .filter(|p| seen.insert(p.id.clone()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,5 +1399,176 @@ mod tests {
         });
         // No title -> item is skipped, but nothing panics.
         assert_eq!(parse_search_response(&weird).tracks.len(), 0);
+    }
+
+    fn account_menu_root(active_header: Value, extra_contents: Value) -> Value {
+        json!({
+            "actions": [{ "openPopupAction": { "popup": { "multiPageMenuRenderer": {
+                "sections": [{ "accountSectionRenderer": {
+                    "contents": [extra_contents, { "activeAccountHeaderRenderer": active_header }]
+                } } ]
+            } } } }]
+        })
+    }
+
+    fn active_account_header() -> Value {
+        json!({
+            "accountName": { "simpleText": "Taro Yamada" },
+            "accountPhoto": { "thumbnails": [
+                { "url": "https://lh3.googleusercontent.com/a/small", "width": 64 },
+                { "url": "https://lh3.googleusercontent.com/a/big", "width": 256 }
+            ] },
+            "channelHandle": { "simpleText": "@taro-codes" },
+            "email": { "runs": [ { "text": "taro@example.com" } ] },
+            "manageAccountTitle": { "simpleText": "Manage your Google Account" }
+        })
+    }
+
+    #[test]
+    fn parses_account_menu_signed_in() {
+        let root = account_menu_root(
+            active_account_header(),
+            json!({ "accountItemSectionRenderer": { "contents": [
+                { "accountItem": {
+                    "title": { "runs": [ { "text": "taro@example.com" } ] },
+                    "serviceEndpoint": {}
+                } }
+            ] } }),
+        );
+        let status = parse_account_menu(&root);
+        assert!(status.signed_in);
+        assert_eq!(status.name.as_deref(), Some("Taro Yamada"));
+        assert_eq!(status.handle.as_deref(), Some("@taro-codes"));
+        assert_eq!(status.email.as_deref(), Some("taro@example.com"));
+        assert_eq!(
+            status.avatar_url.as_deref(),
+            Some("https://lh3.googleusercontent.com/a/big")
+        );
+        assert_eq!(status.auth_source, "innertube");
+        assert!(!status.is_premium);
+    }
+
+    #[test]
+    fn parses_account_menu_premium_badge() {
+        let root = account_menu_root(
+            active_account_header(),
+            json!({ "accountItemSectionRenderer": { "contents": [
+                { "accountItem": { "title": { "runs": [ { "text": "YouTube Premium" } ] } } },
+                { "accountItem": { "title": { "runs": [ { "text": "Settings" } ] } } }
+            ] } }),
+        );
+        let status = parse_account_menu(&root);
+        assert!(status.signed_in);
+        assert!(status.is_premium);
+
+        // "Music Premium" wording marks premium too.
+        let music_premium = account_menu_root(
+            active_account_header(),
+            json!({ "accountItem": { "title": { "simpleText": "Music Premium" } } }),
+        );
+        assert!(parse_account_menu(&music_premium).is_premium);
+    }
+
+    #[test]
+    fn account_menu_upsell_is_not_premium() {
+        let root = account_menu_root(
+            active_account_header(),
+            json!({ "accountItem": { "title": { "runs": [ { "text": "Get YouTube Premium" } ] } } }),
+        );
+        let status = parse_account_menu(&root);
+        assert!(status.signed_in);
+        assert!(!status.is_premium);
+    }
+
+    #[test]
+    fn parses_account_menu_signed_out() {
+        assert_eq!(parse_account_menu(&json!({})), AccountStatus::default());
+        assert_eq!(parse_account_menu(&json!(null)), AccountStatus::default());
+
+        let sign_in_only = json!({
+            "actions": [{ "openPopupAction": { "popup": { "multiPageMenuRenderer": {
+                "sections": [{ "multiPageMenuSectionRenderer": {
+                    "items": [ { "compactLinkRenderer": {
+                        "title": { "simpleText": "Sign in" }
+                    } } ]
+                } } ]
+            } } } }]
+        });
+        assert_eq!(parse_account_menu(&sign_in_only), AccountStatus::default());
+    }
+
+    #[test]
+    fn parses_library_liked_fixture() {
+        let root = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [
+                    { "musicShelfRenderer": {
+                        "title": { "runs": [ { "text": "Liked songs" } ] },
+                        "contents": [
+                            { "musicResponsiveListItemRenderer": {
+                                "navigationEndpoint": { "watchEndpoint": { "videoId": "liked111111" } },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Liked Song" } ] } } },
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Liked Artist" } ] } } }
+                                ],
+                                "fixedColumns": [
+                                    { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [ { "text": "3:00" } ] } } }
+                                ]
+                            } },
+                            { "musicResponsiveListItemRenderer": {
+                                "navigationEndpoint": { "watchEndpoint": { "videoId": "liked111111" } },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Liked Song" } ] } } }
+                                ]
+                            } }
+                        ]
+                    } }
+                ] } } } } ] } }
+        });
+        let tracks = parse_library_tracks(&root);
+        assert_eq!(tracks.len(), 1, "duplicate ids collapse");
+        assert_eq!(tracks[0].id, "liked111111");
+        assert_eq!(tracks[0].title, "Liked Song");
+        assert_eq!(tracks[0].artist, "Liked Artist");
+        assert_eq!(tracks[0].duration_ms, 180_000);
+        assert_eq!(tracks[0].source, MediaSource::YouTubeMusic);
+    }
+
+    #[test]
+    fn parses_library_playlists_fixture() {
+        let root = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [
+                    { "musicShelfRenderer": {
+                        "contents": [
+                            { "musicTwoRowItemRenderer": {
+                                "title": { "runs": [ { "text": "My Mix" } ] },
+                                "subtitle": { "runs": [ { "text": "Playlist" } ] },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLmine123" } },
+                                "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                                    { "url": "https://mine", "width": 200 }
+                                ] } } }
+                            } },
+                            { "musicTwoRowItemRenderer": {
+                                "title": { "runs": [ { "text": "Someone else" } ] },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "UCartist" } }
+                            } }
+                        ]
+                    } }
+                ] } } } } ] } }
+        });
+        let playlists = parse_library_playlists(&root);
+        assert_eq!(playlists.len(), 1, "UC channels are not playlists");
+        assert_eq!(playlists[0].id, "VLPLmine123");
+        assert_eq!(playlists[0].title, "My Mix");
+        assert_eq!(playlists[0].subtitle.as_deref(), Some("Playlist"));
+        assert_eq!(playlists[0].thumbnail_url, "https://mine");
+    }
+
+    #[test]
+    fn library_parsers_are_garbage_safe() {
+        assert!(parse_library_tracks(&json!({})).is_empty());
+        assert!(parse_library_tracks(&json!(null)).is_empty());
+        assert!(parse_library_playlists(&json!({})).is_empty());
     }
 }

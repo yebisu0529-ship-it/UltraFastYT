@@ -14,9 +14,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use rytm_core::{
-    AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription, EqSettings,
-    ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults,
-    PlaybackSnapshot, Playlist, QueueState, SponsorSegment, Track, VideoDetails, VideoItem,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription,
+    EqSettings, ListeningStats, LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults,
+    MusicShelfPlaylist, PlaybackSnapshot, Playlist, QueueState, SponsorSegment, Track,
+    VideoDetails, VideoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +112,20 @@ pub struct SpectrumFrame {
     pub position_ms: u64,
 }
 
+/// Body of `POST /api/auth/sign-in` — result of the official YouTube Music login flow.
+///
+/// `mode` is `"webview"` when an isolated WebView2 login window was opened (desktop builds)
+/// and `"web_hint"` when the caller is only handed a URL to open (`--web` / headless builds).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignInResponse {
+    /// Whether the official account session is usable after the flow returned.
+    pub ok: bool,
+    /// How the flow was carried out: `"webview"` or `"web_hint"`.
+    pub mode: String,
+    /// Human-readable status the UI can surface directly.
+    pub message: String,
+}
+
 /// Body of `POST /api/player/play`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,6 +217,20 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn get_config(&self) -> BoxedFut<'_, BackendResult<AppConfig>>;
     /// Persist and return a new [`AppConfig`].
     fn update_config(&self, config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>>;
+
+    // ------------------------------------------- official YouTube Music account & cloud library
+    /// `GET /api/auth/status` -> current official YouTube Music account state.
+    fn auth_status(&self) -> BoxedFut<'_, BackendResult<AccountStatus>>;
+    /// `POST /api/auth/sign-in` -> starts the official sign-in flow.
+    fn auth_sign_in(&self) -> BoxedFut<'_, BackendResult<SignInResponse>>;
+    /// `POST /api/auth/sign-out` -> clears the stored session; returns the signed-out status.
+    fn auth_sign_out(&self) -> BoxedFut<'_, BackendResult<AccountStatus>>;
+    /// `GET /api/music/cloud/liked` -> tracks liked on the official account.
+    fn music_cloud_liked(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>>;
+    /// `GET /api/music/cloud/playlists` -> cloud shelf playlists of the official account.
+    fn music_cloud_playlists(&self) -> BoxedFut<'_, BackendResult<Vec<MusicShelfPlaylist>>>;
+    /// `GET /api/music/cloud/history` -> official account watch history.
+    fn music_cloud_history(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>>;
 
     // ---------------------------------------------------------------- music axis
     /// `GET /api/music/home` payload.

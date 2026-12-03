@@ -198,6 +198,9 @@
         { title: "Immersive Stage & Lyrics", meta: "L", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
         { title: "10-Band Parametric EQ Studio", meta: "E", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
         { title: "Toggle Mini-Player (360×112)", meta: "F", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
+        { title: "Official YouTube Music Login", meta: "DPAPI", run: () => this.hooks.authSignIn && this.hooks.authSignIn() },
+        { title: "YT Music Cloud Liked", meta: "Cloud", run: () => this.hooks.navigate && this.hooks.navigate("cloud-liked") },
+        { title: "YT Music Cloud Playlists", meta: "Cloud", run: () => this.hooks.navigate && this.hooks.navigate("cloud-playlists") },
         { title: "Toggle Language (EN / 日本語)", meta: "i18n", run: () => this.hooks.toggleLang && this.hooks.toggleLang() },
         { title: "Open Settings", meta: "Config", run: () => this.hooks.openSettings && this.hooks.openSettings() },
         { title: "Hibernate WebView to Tray (~12MB)", meta: "Rust IPC", run: () => RYTM.api.ipc("hibernate") }

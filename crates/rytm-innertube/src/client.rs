@@ -1,6 +1,10 @@
 //! Unified [`InnerTubeClient`] — one handle over the music client, the
-//! (feature-gated) YouTube client, the stream resolver and URL parsing.
+//! (feature-gated) YouTube client, the stream resolver and URL parsing,
+//! all wired to one live auth slot.
 
+use std::sync::Arc;
+
+use crate::auth::{shared_auth, YouTubeAuthSession};
 use crate::error::Result;
 use crate::music::{MusicClient, RemotePlaylist};
 use crate::resolver::{ResolvedStream, ResolverConfig, StreamResolver};
@@ -31,13 +35,47 @@ impl InnerTubeClient {
 
     /// Build with a custom resolver configuration (yt-dlp path, cookies,
     /// Invidious base URL, cache TTL).
+    ///
+    /// Every axis shares one live auth slot, so [`Self::set_auth`] makes
+    /// sign-in / sign-out effective on the very next request anywhere.
     pub fn with_config(locale: &str, config: ResolverConfig) -> Self {
+        let auth = shared_auth();
         Self {
-            music: MusicClient::new(locale),
+            music: MusicClient::with_auth(locale, auth.clone()),
             #[cfg(feature = "rustyoutube")]
-            youtube: YouTubeClient::new(locale),
-            resolver: StreamResolver::new(config),
+            youtube: YouTubeClient::with_auth(locale, auth.clone()),
+            resolver: StreamResolver::with_auth(config, auth),
         }
+    }
+
+    /// Point every axis at one live auth session (sign-in / sign-out).
+    ///
+    /// The stream cache is cleared whenever the session changes, so URLs
+    /// resolved under the previous auth state are never replayed. When the
+    /// clients share a single auth slot (the [`Self::with_config`] wiring)
+    /// one write through the resolver updates every axis at once; otherwise
+    /// each component's own slot is updated.
+    pub fn set_auth(&self, session: Option<YouTubeAuthSession>) {
+        #[cfg(feature = "rustyoutube")]
+        let shared = Arc::ptr_eq(self.music.auth_handle(), self.resolver.auth_handle())
+            && Arc::ptr_eq(self.youtube.auth_handle(), self.resolver.auth_handle());
+        #[cfg(not(feature = "rustyoutube"))]
+        let shared = Arc::ptr_eq(self.music.auth_handle(), self.resolver.auth_handle());
+        if shared {
+            // One shared lock: a single write reaches music, youtube and the
+            // resolver, and the resolver clears its cache on change.
+            self.resolver.set_auth(session);
+        } else {
+            self.music.set_auth(session.clone());
+            #[cfg(feature = "rustyoutube")]
+            self.youtube.set_auth(session.clone());
+            self.resolver.set_auth(session);
+        }
+    }
+
+    /// True while a signed-in session is loaded in the (shared) auth slot.
+    pub fn is_authenticated(&self) -> bool {
+        self.music.is_authenticated()
     }
 
     /// Parse a raw URL through [`crate::url_parser`].
@@ -134,5 +172,38 @@ mod tests {
             },
         );
         assert!(client.resolver.config().yt_dlp_path.is_some());
+    }
+
+    #[test]
+    fn set_auth_reaches_every_client() {
+        use crate::auth::AuthCookie;
+
+        let client = InnerTubeClient::new("en-US");
+        assert!(!client.is_authenticated());
+
+        let session = YouTubeAuthSession {
+            cookies: vec![AuthCookie {
+                name: "SAPISID".into(),
+                value: "wiring-test".into(),
+                domain: "youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: Some(1_800_000_000),
+            }],
+            auth_user: 0,
+        };
+        client.set_auth(Some(session));
+        assert!(client.is_authenticated());
+        assert!(client.music.is_authenticated());
+        assert!(client.resolver.is_authenticated());
+        #[cfg(feature = "rustyoutube")]
+        assert!(client.youtube.is_authenticated());
+
+        client.set_auth(None);
+        assert!(!client.is_authenticated());
+        assert!(!client.music.is_authenticated());
+        assert!(!client.resolver.is_authenticated());
+        #[cfg(feature = "rustyoutube")]
+        assert!(!client.youtube.is_authenticated());
     }
 }

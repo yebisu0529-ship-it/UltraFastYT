@@ -10,6 +10,8 @@
 //! * [`dwm`] — dark title bar + rounded corners,
 //! * [`memory`] — live process RAM reporting,
 //! * [`ipc`] — single-instance discovery + CLI command forwarding,
+//! * [`dpapi`] — DPAPI-encrypted storage for the Official YouTube Music
+//!   login session,
 //! * [`icon`] — the programmatic KODAMA vinyl/wave tray icon,
 //! * [`error`] — the shared [`WinError`].
 //!
@@ -18,6 +20,7 @@
 //! rely on souvlaki/tray-icon's own platform backends or return a clean
 //! [`WinError`] the caller can ignore.
 
+pub mod dpapi;
 pub mod dwm;
 pub mod error;
 pub mod hotkeys;

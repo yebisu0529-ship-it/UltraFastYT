@@ -15,13 +15,14 @@ use rytm_core::i18n::Locale;
 use rytm_core::palette::extract_palette_from_bytes;
 use rytm_core::state::{Advance, PlayerEngineState};
 use rytm_core::{
-    AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription, EqSettings,
-    HandoffPayload, ListeningStats, LyricsBundle, MediaSource, MusicChartsData, MusicHomeData,
-    MusicSearchResults, PlaybackSnapshot, PlaybackStatus, Playlist, QueueState, SponsorSegment,
-    Track, VideoDetails, VideoItem, WsEvent,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription,
+    EqSettings, HandoffPayload, ListeningStats, LyricsBundle, MediaSource, MusicChartsData,
+    MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus,
+    Playlist, QueueState, SponsorSegment, Track, VideoDetails, VideoItem, WsEvent,
 };
 use rytm_db::{AudioCacheManager, LibraryDb};
-use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig};
+use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
+use rytm_server::backend::SignInResponse;
 use rytm_server::{
     BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat, PlayRequest, RytmBackend,
     ServerState, SpectrumFrame, StreamResolution,
@@ -29,6 +30,8 @@ use rytm_server::{
 use rytm_services::{Activity, DiscordRpc, LyricsClient, SponsorBlockClient};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
+
+use crate::desktop::{DesktopSignal, DesktopSignalSender};
 
 /// Discord application client id for KODAMA Rich Presence (optional best-effort decoration).
 const DISCORD_CLIENT_ID: &str = "1314000000000000000";
@@ -85,6 +88,9 @@ struct LiveInner {
     ws_hub: OnceLock<Weak<ServerState>>,
     smtc_state: Mutex<SmtcSyncState>,
     last_discord: Mutex<DiscordSyncKey>,
+    account_status: RwLock<AccountStatus>,
+    auth_session: RwLock<Option<YouTubeAuthSession>>,
+    desktop_signal: RwLock<Option<DesktopSignalSender>>,
 }
 
 /// Cloneable handle to the production backend implementation.
@@ -124,6 +130,33 @@ impl LiveBackend {
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
         let innertube = Arc::new(build_innertube(&config));
+        let (restored_session, initial_account_status) = match rytm_win::dpapi::load_encrypted_session(&data_dir) {
+            Ok(Some(bytes)) => match serde_json::from_slice::<YouTubeAuthSession>(&bytes) {
+                Ok(session) if session.is_authenticated() => {
+                    innertube.set_auth(Some(session.clone()));
+                    let provisional = AccountStatus {
+                        signed_in: true,
+                        auth_source: "dpapi_restoring".to_string(),
+                        ..Default::default()
+                    };
+                    (Some(session), provisional)
+                }
+                Ok(_) => {
+                    tracing::warn!("stored DPAPI session contained no valid SAPISID cookies");
+                    (None, AccountStatus::default())
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to deserialize restored DPAPI session");
+                    (None, AccountStatus::default())
+                }
+            },
+            Ok(None) => (None, AccountStatus::default()),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load encrypted DPAPI session; starting signed out");
+                (None, AccountStatus::default())
+            }
+        };
+
         let audio = AudioEngine::new();
         audio.set_eq(config.eq.clone());
 
@@ -175,6 +208,9 @@ impl LiveBackend {
                 ws_hub: OnceLock::new(),
                 smtc_state: Mutex::new(SmtcSyncState::default()),
                 last_discord: Mutex::new(DiscordSyncKey::default()),
+                account_status: RwLock::new(initial_account_status),
+                auth_session: RwLock::new(restored_session),
+                desktop_signal: RwLock::new(None),
             }),
         })
     }
@@ -183,6 +219,128 @@ impl LiveBackend {
     /// SponsorBlock skip events broadcast live over `/ws`.
     pub fn attach_server_state(&self, state: &Arc<ServerState>) {
         let _ = self.inner.ws_hub.set(Arc::downgrade(state));
+    }
+
+    /// Bind the desktop event-loop signal sink so auth endpoints can open or clear
+    /// the isolated WebView2 login window in native desktop mode.
+    pub fn attach_desktop_signal(&self, sender: DesktopSignalSender) {
+        *self.inner.desktop_signal.write() = Some(sender);
+    }
+
+    /// Persist and activate an official YouTube Music session harvested from `rytm`'s
+    /// isolated WebView2 sign-in window.
+    pub async fn complete_webview_login(&self, session: YouTubeAuthSession) {
+        if !session.is_authenticated() {
+            tracing::warn!("complete_webview_login called without valid SAPISID cookies");
+            return;
+        }
+
+        match serde_json::to_vec(&session) {
+            Ok(bytes) => {
+                if let Err(err) = rytm_win::dpapi::save_encrypted_session(&self.inner.data_dir, &bytes) {
+                    tracing::warn!(error = %err, "failed to persist encrypted DPAPI session");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to serialize YouTubeAuthSession");
+            }
+        }
+
+        self.apply_auth_session(Some(session));
+
+        let acct = match self.innertube().music.account_menu().await {
+            Ok(mut acct) if acct.signed_in => {
+                acct.auth_source = "official_webview".to_string();
+                if acct.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    acct.name = Some("YouTube Music Account".to_string());
+                }
+                acct
+            }
+            Ok(_) => AccountStatus {
+                signed_in: true,
+                name: Some("YouTube Music Account".to_string()),
+                auth_source: "official_webview".to_string(),
+                ..Default::default()
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "account_menu failed after WebView2 login; using fallback profile");
+                AccountStatus {
+                    signed_in: true,
+                    name: Some("YouTube Music Account".to_string()),
+                    auth_source: "official_webview".to_string(),
+                    ..Default::default()
+                }
+            }
+        };
+
+        *self.inner.account_status.write() = acct.clone();
+        self.emit_ws(WsEvent::Auth(acct.clone()));
+
+        let display_name = acct
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("YouTube Music Account");
+        let message = if acct.is_premium {
+            format!("Signed in as {display_name} · YouTube Music Premium")
+        } else {
+            format!("Signed in to YouTube Music as {display_name}")
+        };
+        self.emit_ws(WsEvent::Toast {
+            level: "info".to_string(),
+            message,
+        });
+    }
+
+    fn apply_auth_session(&self, session: Option<YouTubeAuthSession>) {
+        let it_guard = self.inner.innertube.read();
+        *self.inner.auth_session.write() = session.clone();
+        it_guard.set_auth(session);
+    }
+
+    async fn hydrate_restored_auth(&self) {
+        if !self.innertube().is_authenticated() {
+            return;
+        }
+        match self.innertube().music.account_menu().await {
+            Ok(mut acct) if acct.signed_in => {
+                if !self.innertube().is_authenticated() {
+                    return;
+                }
+                acct.auth_source = "official_webview".to_string();
+                if acct.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    acct.name = Some("YouTube Music Account".to_string());
+                }
+                *self.inner.account_status.write() = acct.clone();
+                self.emit_ws(WsEvent::Auth(acct));
+            }
+            Ok(_) => {
+                let still_restoring = self.inner.account_status.read().auth_source == "dpapi_restoring";
+                if !still_restoring {
+                    return;
+                }
+                tracing::info!("restored DPAPI YouTube Music session expired; clearing auth state");
+                let _ = rytm_win::dpapi::delete_encrypted_session(&self.inner.data_dir);
+                self.apply_auth_session(None);
+                let signed_out = AccountStatus::default();
+                *self.inner.account_status.write() = signed_out.clone();
+                self.emit_ws(WsEvent::Auth(signed_out));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to hydrate restored YouTube Music account profile");
+                let still_restoring = self.inner.account_status.read().auth_source == "dpapi_restoring";
+                if still_restoring && self.innertube().is_authenticated() {
+                    let fallback = AccountStatus {
+                        signed_in: true,
+                        name: Some("YouTube Music Account".to_string()),
+                        auth_source: "official_webview".to_string(),
+                        ..Default::default()
+                    };
+                    *self.inner.account_status.write() = fallback.clone();
+                    self.emit_ws(WsEvent::Auth(fallback));
+                }
+            }
+        }
     }
 
     /// Push a [`WsEvent`] to all connected WebSocket sessions.
@@ -279,6 +437,13 @@ impl LiveBackend {
     /// handles EOF (including Infinite Autoplay Radio), SponsorBlock auto-skip,
     /// AB-loop enforcement, Discord RPC, SMTC state, and live spectrum frames.
     pub fn spawn_background_ticker(&self) -> JoinHandle<()> {
+        if self.inner.account_status.read().auth_source == "dpapi_restoring" {
+            let auth_bg = self.clone();
+            tokio::spawn(async move {
+                auth_bg.hydrate_restored_auth().await;
+            });
+        }
+
         let backend = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(60));
@@ -1133,6 +1298,18 @@ fn map_innertube_err(err: rytm_innertube::InnerTubeError) -> BackendError {
     BackendError::Upstream(err.to_string())
 }
 
+#[cfg(feature = "rustyoutube")]
+fn merge_videos_dedup(cloud: Vec<VideoItem>, local: Vec<VideoItem>) -> Vec<VideoItem> {
+    let mut seen = HashSet::with_capacity(cloud.len() + local.len());
+    let mut merged = Vec::with_capacity(cloud.len() + local.len());
+    for item in cloud.into_iter().chain(local) {
+        if seen.insert(item.id.clone()) {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
 impl RytmBackend for LiveBackend {
     // ---------------------------------------------------------------- health & settings
 
@@ -1172,7 +1349,11 @@ impl RytmBackend for LiveBackend {
             };
 
             if rebuild_innertube {
-                *self.inner.innertube.write() = Arc::new(build_innertube(&config));
+                let new_it = Arc::new(build_innertube(&config));
+                let mut it_guard = self.inner.innertube.write();
+                let active_session = self.inner.auth_session.read().clone();
+                new_it.set_auth(active_session);
+                *it_guard = new_it;
             }
             if rebuild_cache {
                 if let Ok(new_cache) = AudioCacheManager::new(
@@ -1193,6 +1374,97 @@ impl RytmBackend for LiveBackend {
 
             self.emit_ws(WsEvent::State(self.current_snapshot()));
             Ok(config)
+        })
+    }
+
+    // ------------------------------------------- official YouTube Music account & cloud library
+
+    fn auth_status(&self) -> BoxedFut<'_, BackendResult<AccountStatus>> {
+        Box::pin(async { Ok(self.inner.account_status.read().clone()) })
+    }
+
+    fn auth_sign_in(&self) -> BoxedFut<'_, BackendResult<SignInResponse>> {
+        Box::pin(async {
+            let sender = self.inner.desktop_signal.read().clone();
+            if let Some(tx) = sender {
+                tx(DesktopSignal::OpenLogin);
+                Ok(SignInResponse {
+                    ok: true,
+                    mode: "webview".to_string(),
+                    message: "Opened official YouTube Music sign-in window.".to_string(),
+                })
+            } else {
+                Ok(SignInResponse {
+                    ok: false,
+                    mode: "web_hint".to_string(),
+                    message: "Official WebView login is only available in desktop mode (launch rytm without --web).".to_string(),
+                })
+            }
+        })
+    }
+
+    fn auth_sign_out(&self) -> BoxedFut<'_, BackendResult<AccountStatus>> {
+        Box::pin(async {
+            if let Err(err) = rytm_win::dpapi::delete_encrypted_session(&self.inner.data_dir) {
+                tracing::warn!(error = %err, "failed to delete DPAPI session file during sign-out");
+            }
+            self.apply_auth_session(None);
+            let signed_out = AccountStatus::default();
+            *self.inner.account_status.write() = signed_out.clone();
+            if let Some(tx) = self.inner.desktop_signal.read().clone() {
+                tx(DesktopSignal::ClearAuthWebView);
+            }
+            self.emit_ws(WsEvent::Auth(signed_out.clone()));
+            self.emit_ws(WsEvent::Toast {
+                level: "info".to_string(),
+                message: "Signed out of YouTube Music.".to_string(),
+            });
+            Ok(signed_out)
+        })
+    }
+
+    fn music_cloud_liked(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
+        Box::pin(async move {
+            let it = self.innertube();
+            if !it.is_authenticated() {
+                return Ok(Vec::new());
+            }
+            let mut tracks = it
+                .music
+                .library_liked()
+                .await
+                .map_err(map_innertube_err)?;
+            self.hydrate_tracks(&mut tracks);
+            Ok(tracks)
+        })
+    }
+
+    fn music_cloud_playlists(&self) -> BoxedFut<'_, BackendResult<Vec<MusicShelfPlaylist>>> {
+        Box::pin(async move {
+            let it = self.innertube();
+            if !it.is_authenticated() {
+                return Ok(Vec::new());
+            }
+            it.music
+                .library_playlists()
+                .await
+                .map_err(map_innertube_err)
+        })
+    }
+
+    fn music_cloud_history(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>> {
+        Box::pin(async move {
+            let it = self.innertube();
+            if !it.is_authenticated() {
+                return Ok(Vec::new());
+            }
+            let mut tracks = it
+                .music
+                .library_history()
+                .await
+                .map_err(map_innertube_err)?;
+            self.hydrate_tracks(&mut tracks);
+            Ok(tracks)
         })
     }
 
@@ -1413,6 +1685,17 @@ impl RytmBackend for LiveBackend {
                     }
                 }
                 items.sort_by(|a, b| b.published_text.cmp(&a.published_text));
+                if innertube.is_authenticated() {
+                    match innertube.youtube.subscriptions_feed_authenticated().await {
+                        Ok(cloud) => return Ok(merge_videos_dedup(cloud, items)),
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "authenticated YouTube subscriptions feed failed; falling back to local RSS"
+                            );
+                        }
+                    }
+                }
                 Ok(items)
             }
             #[cfg(not(feature = "rustyoutube"))]
@@ -1425,7 +1708,23 @@ impl RytmBackend for LiveBackend {
     fn youtube_watch_later(&self) -> BoxedFut<'_, BackendResult<Vec<VideoItem>>> {
         Box::pin(async move {
             self.ensure_youtube_enabled()?;
-            self.inner.db.list_watch_later().map_err(map_db_err)
+            let local_items = self.inner.db.list_watch_later().map_err(map_db_err)?;
+            #[cfg(feature = "rustyoutube")]
+            {
+                let innertube = self.innertube();
+                if innertube.is_authenticated() {
+                    match innertube.youtube.watch_later_authenticated().await {
+                        Ok(cloud) => return Ok(merge_videos_dedup(cloud, local_items)),
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "authenticated YouTube Watch Later failed; falling back to local DB"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(local_items)
         })
     }
 
@@ -2026,6 +2325,20 @@ impl RytmBackend for LiveBackend {
             if updated_snapshot {
                 self.emit_ws(WsEvent::State(self.current_snapshot()));
             }
+            let it = self.innertube();
+            if it.is_authenticated() {
+                let id = track.id.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = it.music.set_like_status(&id, liked).await {
+                        tracing::debug!(
+                            video_id = %id,
+                            liked,
+                            error = %err,
+                            "cloud like status sync failed"
+                        );
+                    }
+                });
+            }
             Ok(liked)
         })
     }
@@ -2269,5 +2582,142 @@ pub fn resolve_config_manager(portable: bool, data_dir: &Path) -> ConfigManager 
         ConfigManager::from_dir(data_dir)
     } else {
         ConfigManager::new(false).unwrap_or_else(|_| ConfigManager::from_dir(data_dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rytm_innertube::AuthCookie;
+    use std::sync::atomic::AtomicUsize;
+
+    fn sample_session() -> YouTubeAuthSession {
+        YouTubeAuthSession {
+            cookies: vec![AuthCookie {
+                name: "SAPISID".to_string(),
+                value: "test-sapisid-value".to_string(),
+                domain: ".youtube.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                expires: Some(1_900_000_000),
+            }],
+            auth_user: 0,
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn dpapi_restore_survives_config_rebuild_and_clears_on_sign_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-auth-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let bytes = serde_json::to_vec(&sample_session()).expect("serialize session");
+        rytm_win::dpapi::save_encrypted_session(&dir, &bytes).expect("save DPAPI session");
+
+        let backend = LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+            .expect("construct backend");
+
+        let status = backend.auth_status().await.expect("auth status");
+        assert!(status.signed_in);
+        assert_eq!(status.auth_source, "dpapi_restoring");
+        assert!(backend.innertube().is_authenticated());
+
+        // Trigger an InnerTube client rebuild via locale change; auth must survive.
+        let mut cfg = backend.get_config().await.expect("get config");
+        cfg.locale = if cfg.locale == "ja" { "en".to_string() } else { "ja".to_string() };
+        backend.update_config(cfg).await.expect("update config");
+        assert!(
+            backend.innertube().is_authenticated(),
+            "rebuilding InnerTubeClient on settings change must preserve auth session"
+        );
+
+        let cleared_count = Arc::new(AtomicUsize::new(0));
+        let cleared_clone = cleared_count.clone();
+        backend.attach_desktop_signal(Arc::new(move |sig| {
+            if matches!(sig, DesktopSignal::ClearAuthWebView) {
+                cleared_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        let signed_out = backend.auth_sign_out().await.expect("sign out");
+        assert!(!signed_out.signed_in);
+        assert_eq!(signed_out.auth_source, "none");
+        assert!(!backend.innertube().is_authenticated());
+        assert_eq!(cleared_count.load(Ordering::SeqCst), 1);
+        assert!(
+            rytm_win::dpapi::load_encrypted_session(&dir)
+                .expect("load after delete")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sign_in_reports_web_hint_without_desktop_and_webview_when_attached() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-signin-mode-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+            .expect("construct backend");
+
+        let hint = backend.auth_sign_in().await.expect("web_hint sign-in");
+        assert!(!hint.ok);
+        assert_eq!(hint.mode, "web_hint");
+
+        // Unauthenticated cloud endpoints return empty lists cleanly.
+        assert!(backend.music_cloud_liked().await.expect("cloud liked").is_empty());
+        assert!(backend.music_cloud_playlists().await.expect("cloud playlists").is_empty());
+        assert!(backend.music_cloud_history().await.expect("cloud history").is_empty());
+
+        let opened = Arc::new(AtomicUsize::new(0));
+        let opened_clone = opened.clone();
+        backend.attach_desktop_signal(Arc::new(move |sig| {
+            if matches!(sig, DesktopSignal::OpenLogin) {
+                opened_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        let webview = backend.auth_sign_in().await.expect("webview sign-in");
+        assert!(webview.ok);
+        assert_eq!(webview.mode, "webview");
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(feature = "rustyoutube")]
+    fn merge_videos_dedup_places_cloud_ahead_of_local() {
+        let make = |id: &str, title: &str| VideoItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            channel: "Channel".to_string(),
+            channel_id: None,
+            channel_avatar: None,
+            duration_ms: 60_000,
+            view_count_text: None,
+            published_text: None,
+            thumbnail_url: String::new(),
+            description: None,
+            is_short: false,
+            chapters: Vec::new(),
+        };
+
+        let merged = merge_videos_dedup(
+            vec![make("a", "cloud-a"), make("b", "cloud-b")],
+            vec![make("b", "local-b"), make("c", "local-c")],
+        );
+        let ids: Vec<&str> = merged.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        assert_eq!(merged[1].title, "cloud-b");
     }
 }

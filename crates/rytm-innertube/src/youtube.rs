@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use rytm_core::{Chapter, VideoDetails, VideoItem};
 
+use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::Result;
 use crate::util::{
     best_thumbnail_url, collect_by_keys, innertube_post, parse_hms_to_ms, runs_text, value_u64,
@@ -23,6 +24,8 @@ const CLIENT_NAME: &str = "WEB";
 const CLIENT_VERSION: &str = "2.20250609.01.00";
 /// InnerTube numeric client index for WEB.
 const CLIENT_INDEX: &str = "1";
+/// Auth / header origin for every `WEB` request.
+const ORIGIN: &str = "https://www.youtube.com";
 
 /// YouTube `WEB` client.
 #[derive(Debug, Clone)]
@@ -30,18 +33,53 @@ pub struct YouTubeClient {
     http: reqwest::Client,
     hl: String,
     gl: String,
+    /// Live sign-in slot; shared with the other rytm clients when wired
+    /// through [`crate::client::InnerTubeClient`].
+    auth: SharedAuth,
 }
 
 impl YouTubeClient {
     /// Build a client; `locale` may be `en`, `en-US`, ...
     pub fn new(locale: &str) -> Self {
+        Self::with_auth(locale, crate::auth::shared_auth())
+    }
+
+    /// Build a client wired to a caller-provided live auth slot, so
+    /// sign-in / sign-out takes effect immediately across clients sharing it.
+    pub fn with_auth(locale: &str, auth: SharedAuth) -> Self {
         let (hl, gl) = split_locale(locale);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent(DESKTOP_UA)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, hl, gl }
+        Self { http, hl, gl, auth }
+    }
+
+    /// Replace the live auth session (sign-in / sign-out).
+    pub fn set_auth(&self, session: Option<YouTubeAuthSession>) {
+        *self.auth.write() = session;
+    }
+
+    /// True while a signed-in session is currently loaded.
+    pub fn is_authenticated(&self) -> bool {
+        self.auth
+            .read()
+            .as_ref()
+            .is_some_and(YouTubeAuthSession::is_authenticated)
+    }
+
+    /// Snapshot of the current session, filtered to authenticated ones.
+    fn auth_snapshot(&self) -> Option<YouTubeAuthSession> {
+        self.auth
+            .read()
+            .clone()
+            .filter(YouTubeAuthSession::is_authenticated)
+    }
+
+    /// The shared auth slot handle (for [`crate::client::InnerTubeClient`]).
+    pub(crate) fn auth_handle(&self) -> &SharedAuth {
+        &self.auth
     }
 
     fn context(&self) -> Value {
@@ -66,7 +104,7 @@ impl YouTubeClient {
             "X-YouTube-Client-Version",
             HeaderValue::from_static(CLIENT_VERSION),
         );
-        let _ = h.insert("X-Origin", HeaderValue::from_static("https://www.youtube.com"));
+        let _ = h.insert("X-Origin", HeaderValue::from_static(ORIGIN));
         let _ = h.insert("Referer", HeaderValue::from_static("https://www.youtube.com/"));
         h
     }
@@ -80,8 +118,25 @@ impl YouTubeClient {
             endpoint,
             body,
             self.context(),
+            self.auth_snapshot().as_ref(),
+            ORIGIN,
         )
         .await
+    }
+
+    /// Subscriptions feed for the signed-in account
+    /// (`browseId: FEsubscriptions`).
+    pub async fn subscriptions_feed_authenticated(&self) -> Result<Vec<VideoItem>> {
+        let root = self
+            .post("browse", json!({ "browseId": "FEsubscriptions" }))
+            .await?;
+        Ok(parse_authenticated_feed(&root))
+    }
+
+    /// The signed-in account's Watch Later playlist (`browseId: VLWL`).
+    pub async fn watch_later_authenticated(&self) -> Result<Vec<VideoItem>> {
+        let root = self.post("browse", json!({ "browseId": "VLWL" })).await?;
+        Ok(parse_authenticated_feed(&root))
     }
 
     /// WEB search returning videos (and shorts unless `hide_shorts`).
@@ -150,6 +205,38 @@ pub fn parse_search_response(root: &Value, hide_shorts: bool) -> Vec<VideoItem> 
             if let Some(item) = video_item_from_reel_item(r)
                 .or_else(|| video_item_from_shorts_lockup(r))
             {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// Video items from an authenticated browse response (subscriptions feed,
+/// Watch Later). Accepts every renderer shape those pages use and collapses
+/// duplicated ids.
+pub fn parse_authenticated_feed(root: &Value) -> Vec<VideoItem> {
+    let mut renderers = Vec::new();
+    collect_by_keys(root, &["videoRenderer", "gridVideoRenderer"], &mut renderers);
+    let mut compact = Vec::new();
+    collect_by_keys(
+        root,
+        &["compactVideoRenderer", "videoWithContextRenderer"],
+        &mut compact,
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for r in renderers {
+        if let Some(item) = video_item_from_video_renderer(r) {
+            if seen.insert(item.id.clone()) {
+                out.push(item);
+            }
+        }
+    }
+    for c in compact {
+        if let Some(item) = video_item_from_compact(c) {
+            if seen.insert(item.id.clone()) {
                 out.push(item);
             }
         }
@@ -966,5 +1053,43 @@ mod tests {
         assert!(parse_rss_feed("").is_empty());
         assert!(parse_rss_feed("<entry><title>no id</title></entry>").is_empty());
         assert!(parse_rss_feed("<entry>unterminated").is_empty());
+    }
+
+    #[test]
+    fn parses_authenticated_feed_fixture() {
+        let root = json!({
+            "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                "sectionListRenderer": { "contents": [
+                    { "itemSectionRenderer": { "contents": [
+                        { "shelfRenderer": { "content": { "gridRenderer": { "items": [
+                            { "gridVideoRenderer": {
+                                "videoId": "subs1111111",
+                                "title": { "runs": [ { "text": "Subscribed Upload" } ] },
+                                "ownerText": { "runs": [ { "text": "Channel One",
+                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UCchannel11111" } } } ] },
+                                "lengthText": { "simpleText": "8:15" },
+                                "publishedTimeText": { "simpleText": "3 hours ago" },
+                                "viewCountText": { "simpleText": "12,345 views" },
+                                "thumbnail": { "thumbnails": [ { "url": "https://subs", "width": 360 } ] }
+                            } }
+                        ] } } } }
+                    ] } }
+                ] } } } } ] } }
+        });
+        let items = parse_authenticated_feed(&root);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "subs1111111");
+        assert_eq!(items[0].title, "Subscribed Upload");
+        assert_eq!(items[0].channel, "Channel One");
+        assert_eq!(items[0].channel_id.as_deref(), Some("UCchannel11111"));
+        assert_eq!(items[0].duration_ms, 495_000);
+        assert_eq!(items[0].published_text.as_deref(), Some("3 hours ago"));
+        assert!(!items[0].is_short);
+    }
+
+    #[test]
+    fn authenticated_feed_garbage_is_safe() {
+        assert!(parse_authenticated_feed(&json!({})).is_empty());
+        assert!(parse_authenticated_feed(&json!(null)).is_empty());
     }
 }

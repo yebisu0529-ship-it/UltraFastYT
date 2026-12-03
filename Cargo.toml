@@ -55,10 +55,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 urlencoding = "2"
 bytes = "1"
-http-range-header = "0.4"
 dirs = "7"
 mime_guess = "2"
 url = "2"
+sha1 = "0.10"
 
 [profile.release]
 lto = "thin"

@@ -3,6 +3,8 @@
 //!
 //! Modules:
 //! - [`url_parser`]: typed parsing of YouTube / YouTube Music URLs.
+//! - [`auth`]: the signed-in [`YouTubeAuthSession`] (SAPISIDHASH + cloud
+//!   library auth) shared live across every client.
 //! - [`music`]: YouTube Music `WEB_REMIX` JSON API client (browse/search/next).
 //! - [`youtube`]: YouTube `WEB` JSON API client + RSS channel feeds
 //!   (feature `rustyoutube`).
@@ -15,6 +17,7 @@
 
 mod util;
 
+pub mod auth;
 pub mod client;
 pub mod error;
 pub mod music;
@@ -23,6 +26,7 @@ pub mod url_parser;
 #[cfg(feature = "rustyoutube")]
 pub mod youtube;
 
+pub use auth::{shared_auth, AuthCookie, SharedAuth, YouTubeAuthSession};
 pub use client::InnerTubeClient;
 pub use error::{InnerTubeError, Result};
 pub use music::{MusicClient, RemotePlaylist};

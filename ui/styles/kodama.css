@@ -32,6 +32,10 @@
   --accent-secondary: #5fe6b4;
   --danger: #ff5c6c;
   --warn: #f5b642;
+  --gold-text: #ffd978;
+  --gold-bg: rgba(245, 182, 66, 0.16);
+  --gold-border: rgba(245, 182, 66, 0.48);
+  --gold-glow: 0 0 14px rgba(245, 182, 66, 0.34);
   --sb-sponsor: #00d46a;
   --sb-selfpromo: #ffd13b;
   --sb-interaction: #d264ff;
@@ -80,6 +84,10 @@
 
   --accent-luminous: oklch(0.50 0.15 28);
   --accent-secondary: #158062;
+  --gold-text: #855200;
+  --gold-bg: rgba(217, 147, 26, 0.18);
+  --gold-border: rgba(168, 104, 8, 0.45);
+  --gold-glow: 0 0 10px rgba(217, 147, 26, 0.18);
   --mesh-opacity: 0.28;
   --shadow-dock: 0 18px 44px rgba(34, 28, 18, 0.14);
   --shadow-card: 0 8px 24px rgba(34, 28, 18, 0.08);
@@ -232,10 +240,12 @@ svg { display: block; flex-shrink: 0; }
 
 /* Frameless Titlebar */
 .titlebar {
+  position: relative;
+  z-index: 45;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: minmax(190px, 1fr) auto minmax(min-content, 1fr);
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 0 10px 0 14px;
   border-radius: var(--radius-pill);
   background: var(--bg-glass);
@@ -425,6 +435,379 @@ body.is-playing .brand-disc { animation: spinVinyl 8s linear infinite; }
   height: 16px;
   background: var(--border-hairline);
   margin: 0 2px;
+}
+
+/* Official YouTube Music Account Pill & Popover */
+.account-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.account-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: all 0.18s ease;
+}
+
+.account-pill.signed-out {
+  border-color: var(--border-accent);
+  background: color-mix(in oklch, var(--accent-luminous) 14%, var(--bg-panel));
+}
+
+.account-pill.signed-out:hover {
+  background: var(--accent-luminous);
+  color: var(--text-on-accent);
+  border-color: transparent;
+  box-shadow: 0 4px 16px color-mix(in oklch, var(--accent-luminous) 32%, transparent);
+}
+
+.account-pill.signed-in {
+  padding: 2px 9px 2px 3px;
+  background: var(--bg-well);
+}
+
+.account-pill.signed-in:hover,
+.account-pill.signed-in[aria-expanded="true"] {
+  border-color: var(--border-accent);
+  background: var(--bg-hover);
+}
+
+.account-avatar {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: linear-gradient(135deg, var(--accent-luminous), var(--accent-secondary));
+  color: var(--text-on-accent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  border: 1px solid var(--border-strong);
+}
+
+.account-avatar.lg {
+  width: 38px;
+  height: 38px;
+  font-size: 15px;
+}
+
+.account-avatar.xl {
+  width: 44px;
+  height: 44px;
+  font-size: 17px;
+}
+
+.account-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.account-name {
+  max-width: 96px;
+}
+
+.premium-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--gold-text);
+  background: var(--gold-bg);
+  border: 1px solid var(--gold-border);
+  box-shadow: var(--gold-glow);
+  white-space: nowrap;
+}
+
+.account-popover {
+  display: none;
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 254px;
+  z-index: 70;
+  padding: 10px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(32px) saturate(1.4);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-dock);
+  flex-direction: column;
+  gap: 6px;
+}
+
+.account-popover.open {
+  display: flex;
+  animation: fadeRise 0.16s ease;
+}
+
+.account-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 4px 8px;
+}
+
+.account-popover-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-popover-divider {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 2px 0;
+}
+
+.account-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-align: left;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.account-menu-item:hover {
+  background: var(--bg-hover);
+}
+
+.account-menu-item.danger {
+  color: var(--danger);
+}
+
+.account-menu-item.danger:hover {
+  background: rgba(255, 92, 108, 0.14);
+}
+
+.nav-section-cloud {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cloud-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+
+.cloud-status-dot.online {
+  background: var(--accent-secondary);
+  opacity: 1;
+  box-shadow: 0 0 8px var(--accent-secondary);
+}
+
+/* Cloud Library Views & Signed-Out Frosted Card */
+.library-source-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+}
+
+.library-source-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: all 0.16s ease;
+}
+
+.library-source-btn:hover {
+  color: var(--text-primary);
+}
+
+.library-source-btn.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  border: 1px solid var(--border-accent);
+}
+
+.cloud-auth-card {
+  position: relative;
+  border-radius: var(--radius-xl);
+  padding: 28px 26px;
+  background: linear-gradient(140deg,
+    color-mix(in oklch, var(--ambient-primary) 42%, var(--bg-elevated)),
+    var(--bg-elevated) 65%,
+    color-mix(in oklch, var(--ambient-secondary) 28%, var(--bg-elevated)));
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  overflow: hidden;
+}
+
+.cloud-auth-emblem {
+  width: 48px;
+  height: 48px;
+  border-radius: 15px;
+  display: grid;
+  place-items: center;
+  background: color-mix(in oklch, var(--accent-luminous) 18%, var(--bg-well));
+  border: 1px solid var(--border-accent);
+  color: var(--accent-luminous);
+  box-shadow: 0 8px 24px color-mix(in oklch, var(--accent-luminous) 24%, transparent);
+}
+
+.cloud-auth-title {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.cloud-auth-desc {
+  max-width: 620px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.cloud-auth-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cloud-security-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.cloud-security-pill svg {
+  color: var(--accent-secondary);
+}
+
+/* Settings Account Section */
+.settings-account-card {
+  border-radius: var(--radius-lg);
+  padding: 15px 16px;
+  background: linear-gradient(135deg,
+    color-mix(in oklch, var(--ambient-primary) 26%, var(--bg-panel)),
+    var(--bg-panel));
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-account-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.settings-account-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.settings-account-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.settings-dpapi-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.48;
+}
+
+.settings-dpapi-note svg {
+  color: var(--accent-secondary);
+  margin-top: 2px;
+}
+
+.settings-account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.cloud-playlist-hero {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+}
+
+.cloud-playlist-hero img {
+  width: 88px;
+  height: 88px;
+  border-radius: var(--radius-md);
+  object-fit: cover;
+  border: 1px solid var(--border-hairline);
+  flex-shrink: 0;
 }
 
 /* ==========================================================================
@@ -1891,6 +2274,10 @@ body.mini-mode .mini-player-shell {
 /* ==========================================================================
    Responsive Breakpoints
    ========================================================================== */
+@media (max-width: 1120px) {
+  .titlebar-right .telemetry-badge { display: none; }
+}
+
 @media (max-width: 980px) {
   .workspace { grid-template-columns: 64px 1fr; }
   .nav-item span, .nav-section, .nav-badge, .sidebar-mini-meta { display: none; }
@@ -1898,10 +2285,12 @@ body.mini-mode .mini-player-shell {
   .hero-bento, .stage-grid, .yt-cinema-grid { grid-template-columns: 1fr; }
   .floating-dock { grid-template-columns: 180px 1fr 130px; }
   .vol-slider { display: none; }
+  .account-pill.signed-in .account-name { display: none; }
 }
 
 @media (max-width: 640px) {
   .titlebar-right .telemetry-badge { display: none; }
+  .account-pill.signed-in .premium-badge { display: none; }
   .floating-dock { grid-template-columns: 1fr auto; height: auto; padding: 10px 14px; }
   .dock-right { display: none; }
 }

@@ -11,16 +11,21 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
 use crate::util::{split_mime, value_u64, walk};
 
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+/// Auth origin for the InnerTube player tier (`WEB` axis).
+const YT_WEB_ORIGIN: &str = "https://www.youtube.com";
 /// yt-dlp metadata fetch deadline.
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 /// yt-dlp discovery probe deadline.
@@ -69,10 +74,19 @@ pub struct StreamResolver {
     config: ResolverConfig,
     cache: RwLock<HashMap<String, CacheEntry>>,
     ytdlp_exe: RwLock<Option<PathBuf>>,
+    /// Live sign-in slot; shared with the other rytm clients when wired
+    /// through [`crate::client::InnerTubeClient`].
+    auth: SharedAuth,
 }
 
 impl StreamResolver {
     pub fn new(config: ResolverConfig) -> Self {
+        Self::with_auth(config, crate::auth::shared_auth())
+    }
+
+    /// Build with a caller-provided live auth slot, so sign-in / sign-out
+    /// takes effect immediately across clients sharing it.
+    pub fn with_auth(config: ResolverConfig, auth: SharedAuth) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -82,7 +96,40 @@ impl StreamResolver {
             config,
             cache: RwLock::new(HashMap::new()),
             ytdlp_exe: RwLock::new(None),
+            auth,
         }
+    }
+
+    /// The shared auth slot handle (for [`crate::client::InnerTubeClient`]).
+    pub(crate) fn auth_handle(&self) -> &SharedAuth {
+        &self.auth
+    }
+
+    /// Replace the live auth session (sign-in / sign-out). The stream cache
+    /// is cleared whenever the session identity changes, so URLs resolved
+    /// under the previous auth state are never replayed.
+    pub fn set_auth(&self, session: Option<YouTubeAuthSession>) {
+        let previous = self.auth.read().clone();
+        *self.auth.write() = session.clone();
+        if previous != session {
+            self.clear_cache();
+        }
+    }
+
+    /// True while a signed-in session is currently loaded.
+    pub fn is_authenticated(&self) -> bool {
+        self.auth
+            .read()
+            .as_ref()
+            .is_some_and(YouTubeAuthSession::is_authenticated)
+    }
+
+    /// Snapshot of the current session, filtered to authenticated ones.
+    fn auth_snapshot(&self) -> Option<YouTubeAuthSession> {
+        self.auth
+            .read()
+            .clone()
+            .filter(YouTubeAuthSession::is_authenticated)
     }
 
     /// The active resolver configuration.
@@ -187,6 +234,7 @@ impl StreamResolver {
     // -----------------------------------------------------------------------
 
     async fn resolve_innertube(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
+        let auth = self.auth_snapshot();
         let mut last_err: Option<InnerTubeError> = None;
         for spec in PLAYER_CLIENTS {
             let body = json!({
@@ -195,12 +243,24 @@ impl StreamResolver {
                 "racyCheckOk": true,
                 "context": { "client": player_client_context(spec) },
             });
+            let mut headers = HeaderMap::new();
+            let _ = headers.insert(reqwest::header::USER_AGENT, HeaderValue::from_static(spec.ua));
+            let _ = headers.insert(
+                "X-YouTube-Client-Name",
+                HeaderValue::from_static(spec.client_name),
+            );
+            let _ = headers.insert(
+                "X-YouTube-Client-Version",
+                HeaderValue::from_static(spec.version),
+            );
+            // Signed-in: stamp Cookie / SAPISIDHASH auth for www.youtube.com.
+            if let Some(session) = &auth {
+                session.apply_auth_headers(&mut headers, YT_WEB_ORIGIN);
+            }
             let resp = self
                 .http
                 .post(YT_PLAYER_URL)
-                .header(reqwest::header::USER_AGENT, spec.ua)
-                .header("X-YouTube-Client-Name", spec.client_name)
-                .header("X-YouTube-Client-Version", spec.version)
+                .headers(headers)
                 .json(&body)
                 .send()
                 .await;
@@ -251,17 +311,34 @@ impl StreamResolver {
             "bestaudio/best"
         };
 
+        // Signed-in without an explicit cookie jar: serialise the live
+        // session into a unique temp Netscape file for this one invocation,
+        // deleted again when this function returns (RAII drop).
+        let auth = self.auth_snapshot();
+        let explicit_cookies = self
+            .config
+            .cookies_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let temp_jar = explicit_cookies
+            .is_none()
+            .then(|| auth.as_ref())
+            .flatten()
+            .and_then(TempCookieJar::write);
+
         let mut raw = std::process::Command::new(&exe);
         raw.arg("-J")
             .arg("--no-warnings")
             .arg("-f")
             .arg(fmt_spec)
             .arg(&watch_url);
-        if let Some(cookies) = self.config.cookies_path.as_deref() {
-            let cookies = cookies.trim();
-            if !cookies.is_empty() {
-                raw.arg("--cookies").arg(cookies);
-            }
+        let cookie_arg = temp_jar
+            .as_ref()
+            .map(|jar| jar.path.to_string_lossy().into_owned())
+            .or_else(|| explicit_cookies.map(String::from));
+        if let Some(cookies) = cookie_arg {
+            raw.arg("--cookies").arg(cookies);
         }
         raw.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -359,6 +436,42 @@ impl StreamResolver {
         let root: Value = resp.json().await?;
         select_stream(&candidates_from_invidious(&root), want_video)
             .ok_or_else(|| InnerTubeError::NoStream(video_id.to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temporary signed-in cookie jar (RAII)
+// ---------------------------------------------------------------------------
+
+/// A temporary Netscape cookie jar for one signed-in `yt-dlp` invocation,
+/// deleted from disk the moment it is dropped.
+struct TempCookieJar {
+    path: PathBuf,
+}
+
+impl TempCookieJar {
+    /// Serialise `session` into a unique temp file; `None` on write failure.
+    fn write(session: &YouTubeAuthSession) -> Option<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rytm-cookies-{}-{}-{}.txt",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        std::fs::write(&path, session.to_netscape_cookies()).ok()?;
+        Some(Self { path })
+    }
+}
+
+impl Drop for TempCookieJar {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -912,5 +1025,69 @@ mod tests {
     fn cache_keys_distinguish_kinds() {
         assert_eq!(StreamResolver::cache_key("abc", false), "a:abc");
         assert_eq!(StreamResolver::cache_key("abc", true), "v:abc");
+    }
+
+    fn auth_session() -> YouTubeAuthSession {
+        YouTubeAuthSession {
+            cookies: vec![crate::auth::AuthCookie {
+                name: "SAPISID".into(),
+                value: "resolver-sapisid".into(),
+                domain: "youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: Some(1_800_000_000),
+            }],
+            auth_user: 0,
+        }
+    }
+
+    #[test]
+    fn set_auth_clears_stream_cache_on_change() {
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        resolver.cache_store("a:abc".into(), sample());
+        assert_eq!(resolver.cache_len(), 1);
+        assert!(!resolver.is_authenticated());
+
+        // None -> None: identity unchanged, cache survives.
+        resolver.set_auth(None);
+        assert_eq!(resolver.cache_len(), 1);
+
+        // Sign-in: cache dropped, auth visible immediately.
+        resolver.set_auth(Some(auth_session()));
+        assert_eq!(resolver.cache_len(), 0);
+        assert!(resolver.is_authenticated());
+
+        // Re-setting the identical session keeps the (re)built cache stable.
+        resolver.cache_store("a:abc".into(), sample());
+        let same = resolver.auth.read().clone();
+        assert!(same.is_some());
+        resolver.set_auth(same);
+        assert_eq!(resolver.cache_len(), 1);
+
+        // Sign-out drops it again.
+        resolver.set_auth(None);
+        assert_eq!(resolver.cache_len(), 0);
+        assert!(!resolver.is_authenticated());
+    }
+
+    #[test]
+    fn temp_cookie_jar_writes_then_deletes() {
+        let jar = TempCookieJar::write(&auth_session()).expect("jar written");
+        assert!(jar.path.exists());
+        let text = std::fs::read_to_string(&jar.path).expect("readable");
+        assert!(text.starts_with("# Netscape HTTP Cookie File"));
+        assert!(text.contains("SAPISID\tresolver-sapisid"));
+        let path = jar.path.clone();
+        drop(jar);
+        assert!(!path.exists(), "RAII drop removed the temp jar");
+    }
+
+    #[test]
+    fn temp_jar_names_are_unique_per_call() {
+        let a = TempCookieJar::write(&auth_session()).expect("jar a");
+        let b = TempCookieJar::write(&auth_session()).expect("jar b");
+        assert_ne!(a.path, b.path);
+        assert!(a.path.exists());
+        assert!(b.path.exists());
     }
 }

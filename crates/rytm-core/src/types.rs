@@ -332,6 +332,32 @@ pub enum WsEvent {
         category: String,
         saved_ms: u64,
     },
+    Auth(AccountStatus),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub signed_in: bool,
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_premium: bool,
+    pub auth_source: String,
+}
+
+impl Default for AccountStatus {
+    fn default() -> Self {
+        Self {
+            signed_in: false,
+            name: None,
+            handle: None,
+            email: None,
+            avatar_url: None,
+            is_premium: false,
+            auth_source: "none".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
