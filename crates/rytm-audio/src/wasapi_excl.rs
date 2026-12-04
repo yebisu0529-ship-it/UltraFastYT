@@ -89,7 +89,7 @@ mod win_impl {
 
     use windows::core::{w, HSTRING, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_OK, WAIT_OBJECT_0,
+        CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_OK, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Media::Audio::{
         eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
@@ -117,24 +117,70 @@ mod win_impl {
     const SPEAKER_FRONT_LEFT_RIGHT: u32 = 0x3;
     const CANDIDATE_RATES: [u32; 5] = [48_000, 44_100, 96_000, 192_000, 88_200];
 
+    struct OwnedEvent(HANDLE);
+
+    // Win32 event handles are kernel objects safe to signal/wait/close across threads when
+    // shared behind Arc<OwnedEvent> so CloseHandle runs exactly once after all users drop.
+    unsafe impl Send for OwnedEvent {}
+    unsafe impl Sync for OwnedEvent {}
+
+    impl OwnedEvent {
+        fn create() -> windows::core::Result<Self> {
+            let ev = unsafe { CreateEventW(None, false, false, None) }?;
+            Ok(Self(ev))
+        }
+
+        #[inline]
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct StreamStopGuard<'a>(&'a IAudioClient);
+
+    impl Drop for StreamStopGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.0.Stop();
+            }
+        }
+    }
+
+    struct MmcssGuard(HANDLE);
+
+    impl Drop for MmcssGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(self.0);
+            }
+        }
+    }
+
     pub(super) struct ExclusiveHandleInner {
         stop: Arc<AtomicBool>,
-        wake_event_raw: usize,
+        wake_event: Arc<OwnedEvent>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl ExclusiveHandleInner {
         pub(super) fn stop(&mut self) {
             self.stop.store(true, Ordering::Release);
-            if self.wake_event_raw != 0 {
-                unsafe {
-                    let _ = SetEvent(HANDLE(self.wake_event_raw as *mut _));
-                }
+            unsafe {
+                let _ = SetEvent(self.wake_event.raw());
             }
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
-            self.wake_event_raw = 0;
         }
     }
 
@@ -392,6 +438,15 @@ mod win_impl {
     }
 
     #[inline]
+    fn sanitize_unit_f32(s: f32) -> f32 {
+        if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
     unsafe fn write_exclusive_samples(
         dst_ptr: *mut u8,
         stereo_f32: &[f32],
@@ -404,7 +459,7 @@ mod win_impl {
                     std::slice::from_raw_parts_mut(dst_ptr as *mut f32, stereo_f32.len())
                 };
                 for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
-                    *d = s.clamp(-1.0, 1.0);
+                    *d = sanitize_unit_f32(s);
                 }
             }
             ExclusiveFormat::I24InI32 => {
@@ -413,7 +468,7 @@ mod win_impl {
                     std::slice::from_raw_parts_mut(dst_ptr as *mut i32, stereo_f32.len())
                 };
                 for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
-                    let clamped = f64::from(s.clamp(-1.0, 1.0));
+                    let clamped = f64::from(sanitize_unit_f32(s));
                     let s24 = (clamped * 8_388_607.0 + next_tpdf_lsb(rng))
                         .round()
                         .clamp(-8_388_608.0, 8_388_607.0) as i32;
@@ -425,7 +480,7 @@ mod win_impl {
                     std::slice::from_raw_parts_mut(dst_ptr as *mut i16, stereo_f32.len())
                 };
                 for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
-                    let clamped = f64::from(s.clamp(-1.0, 1.0));
+                    let clamped = f64::from(sanitize_unit_f32(s));
                     let s16 = (clamped * 32_767.0 + next_tpdf_lsb(rng))
                         .round()
                         .clamp(-32_768.0, 32_767.0) as i16;
@@ -444,7 +499,8 @@ mod win_impl {
         let dev_id_owned = device_id.map(str::to_owned);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
-        let (tx, rx) = mpsc::sync_channel::<Result<(u32, ExclusiveFormat, usize), AudioError>>(1);
+        let (tx, rx) =
+            mpsc::sync_channel::<Result<(u32, ExclusiveFormat, Arc<OwnedEvent>), AudioError>>(1);
 
         let join = std::thread::Builder::new()
             .name("rytm-wasapi-exclusive".into())
@@ -489,7 +545,7 @@ mod win_impl {
                     }
                 };
 
-                let event = match unsafe { CreateEventW(None, false, false, None) } {
+                let event = match OwnedEvent::create().map(Arc::new) {
                     Ok(ev) => ev,
                     Err(e) => {
                         let _ = tx.send(Err(AudioError::OutputStream(format!(
@@ -498,10 +554,7 @@ mod win_impl {
                         return;
                     }
                 };
-                if let Err(e) = unsafe { client.SetEventHandle(event) } {
-                    unsafe {
-                        let _ = CloseHandle(event);
-                    }
+                if let Err(e) = unsafe { client.SetEventHandle(event.raw()) } {
                     let _ = tx.send(Err(AudioError::OutputStream(format!(
                         "SetEventHandle: {e}"
                     ))));
@@ -511,9 +564,6 @@ mod win_impl {
                 let render_client: IAudioRenderClient = match unsafe { client.GetService() } {
                     Ok(rc) => rc,
                     Err(e) => {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
                         let _ = tx.send(Err(AudioError::OutputStream(format!(
                             "GetService IAudioRenderClient: {e}"
                         ))));
@@ -524,24 +574,22 @@ mod win_impl {
                 let buffer_frames = match unsafe { client.GetBufferSize() } {
                     Ok(n) if n > 0 => n,
                     Ok(_) => {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
                         let _ = tx.send(Err(AudioError::OutputStream(
                             "WASAPI Exclusive GetBufferSize returned 0".into(),
                         )));
                         return;
                     }
                     Err(e) => {
-                        unsafe {
-                            let _ = CloseHandle(event);
-                        }
                         let _ = tx.send(Err(AudioError::OutputStream(format!(
                             "GetBufferSize: {e}"
                         ))));
                         return;
                     }
                 };
+
+                // Pre-allocate stereo f32 scratch buffer outside the realtime loop.
+                let mut stereo_scratch = vec![0.0_f32; buffer_frames as usize * 2];
+                let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
 
                 // Pre-fill initial exclusive buffer with silence before Start().
                 unsafe {
@@ -552,32 +600,40 @@ mod win_impl {
                     }
                 }
 
+                let mut task_index = 0_u32;
+                let _mmcss_guard =
+                    unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }
+                        .ok()
+                        .map(MmcssGuard);
+
                 if let Err(e) = unsafe { client.Start() } {
-                    unsafe {
-                        let _ = CloseHandle(event);
-                    }
                     let _ = tx.send(Err(AudioError::OutputStream(format!(
                         "WASAPI Exclusive Start: {e}"
                     ))));
                     return;
                 }
+                let _stream_guard = StreamStopGuard(&client);
 
-                // Pre-allocate stereo f32 scratch buffer outside the realtime loop.
-                let mut stereo_scratch = vec![0.0_f32; buffer_frames as usize * 2];
-                let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
-
-                let mut task_index = 0_u32;
-                let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }.ok();
-
-                let _ = tx.send(Ok((rate, fmt, event.0 as usize)));
+                let _ = tx.send(Ok((rate, fmt, Arc::clone(&event))));
 
                 while !stop_worker.load(Ordering::Acquire) {
-                    let wait = unsafe { WaitForSingleObject(event, 100) };
+                    let wait = unsafe { WaitForSingleObject(event.raw(), 100) };
                     if stop_worker.load(Ordering::Acquire) {
                         break;
                     }
-                    if wait != WAIT_OBJECT_0 {
-                        continue;
+                    if wait == WAIT_FAILED {
+                        let err = std::io::Error::last_os_error();
+                        error_cb(format!(
+                            "WASAPI Exclusive WaitForSingleObject failed: {err}"
+                        ));
+                        break;
+                    }
+                    if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
+                        error_cb(format!(
+                            "WASAPI Exclusive WaitForSingleObject unexpected status: 0x{:08X}",
+                            wait.0
+                        ));
+                        break;
                     }
 
                     let padding = match unsafe { client.GetCurrentPadding() } {
@@ -592,6 +648,10 @@ mod win_impl {
                             break;
                         }
                     };
+
+                    if wait == WAIT_TIMEOUT {
+                        continue;
+                    }
 
                     let avail = buffer_frames.saturating_sub(padding);
                     if avail == 0 {
@@ -628,26 +688,18 @@ mod win_impl {
                         }
                     }
                 }
-
-                unsafe {
-                    let _ = client.Stop();
-                    if let Some(h) = mmcss {
-                        let _ = AvRevertMmThreadCharacteristics(h);
-                    }
-                    let _ = CloseHandle(event);
-                }
             })
             .map_err(|e| AudioError::OutputStream(format!("spawn exclusive render thread: {e}")))?;
 
         match rx.recv() {
-            Ok(Ok((rate, fmt, wake_event_raw))) => Ok((
+            Ok(Ok((rate, fmt, wake_event))) => Ok((
                 rate,
                 2,
                 fmt,
                 ExclusiveStreamHandle {
                     inner: Some(ExclusiveHandleInner {
                         stop,
-                        wake_event_raw,
+                        wake_event,
                         thread: Some(join),
                     }),
                 },
@@ -662,6 +714,28 @@ mod win_impl {
                     "WASAPI Exclusive render thread exited unexpectedly".into(),
                 ))
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn f32_exclusive_sanitizes_non_finite_and_clamps() {
+            let input = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5, -2.0, 0.25];
+            let mut out = [0.0_f32; 6];
+            let mut rng = 1_u64;
+            unsafe {
+                write_exclusive_samples(
+                    out.as_mut_ptr() as *mut u8,
+                    &input,
+                    ExclusiveFormat::F32,
+                    &mut rng,
+                );
+            }
+            assert_eq!(out, [0.0, 0.0, 0.0, 1.0, -1.0, 0.25]);
+            assert!(out.iter().all(|s| s.is_finite()));
         }
     }
 }

@@ -60,12 +60,13 @@
       // DOM, otherwise the active pointer drag is interrupted and jumps back.
       const dragging = this.isDraggingBand === true;
       const keepLocalBands = dragging && Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
+      const prev = this.eq;
       const cf = String(eq.crossfeed || "off").toLowerCase();
-      this.eq = {
+      const next = {
         enabled: Boolean(eq.enabled),
         preset: keepLocalBands ? "Custom" : (eq.preset || "Custom"),
         bands_db: keepLocalBands
-          ? this.eq.bands_db.slice()
+          ? prev.bands_db.slice()
           : (Array.isArray(eq.bands_db) && eq.bands_db.length === 10
             ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
             : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
@@ -77,7 +78,69 @@
         auto_headroom: eq.auto_headroom !== undefined ? Boolean(eq.auto_headroom) : true,
         crossfeed: CROSSFEED_MODES.some((m) => m.id === cf) ? cf : "off"
       };
-      if (rerender && !dragging && this.container) this.render();
+
+      // Fable P1-5: 500ms State echoes must never interrupt the user. Skip the
+      // full render when the incoming values are identical, or while an
+      // <input>/<select> inside the studio holds focus (active crossfade/bass
+      // slider drags). Only genuinely changed, unfocused state re-renders.
+      const active = this.container?.contains(document.activeElement) ? document.activeElement : null;
+      const focusIsControl = active instanceof HTMLElement && (active.tagName === "INPUT" || active.tagName === "SELECT");
+      if (focusIsControl) {
+        // Keep the field the focused slider governs so the pending pointerup
+        // "change" still emits the user's final value, not the stale echo.
+        if (active.id === "eqCrossfadeSlider") next.crossfade_secs = prev.crossfade_secs;
+        else if (active.id === "eqBassSlider") next.bass_boost = prev.bass_boost;
+      }
+      const unchanged = serializeEq(next) === serializeEq(prev);
+
+      this.eq = next;
+      if (!rerender || unchanged) return;
+      if (focusIsControl || dragging) {
+        this.syncEqReadouts();
+      } else if (this.container) {
+        this.render();
+      }
+    }
+
+    // Light-touch sync for echoes that arrive while the user interacts:
+    // updates existing nodes only, never rebuilds the DOM, so active
+    // crossfade/bass slider drags and band drags survive untouched.
+    syncEqReadouts() {
+      const root = this.container;
+      if (!root) return;
+      const eq = this.eq;
+      root.querySelectorAll("[data-preset]").forEach((b) => {
+        b.classList.toggle("active", eq.preset === b.dataset.preset);
+      });
+      root.querySelectorAll("[data-crossfeed]").forEach((b) => {
+        b.classList.toggle("active", eq.crossfeed === b.dataset.crossfeed);
+      });
+      const card = root.querySelector(".eq-canvas-card");
+      if (card) card.style.opacity = eq.enabled && !eq.pure_direct ? "1" : "0.45";
+      const setSwitch = (sel, on) => {
+        const el = root.querySelector(sel);
+        if (!el) return;
+        el.classList.toggle("on", on);
+        el.setAttribute("aria-checked", String(on));
+      };
+      setSwitch("#eqEnableSwitch", eq.enabled);
+      setSwitch("#eqPureDirectSwitch", eq.pure_direct);
+      setSwitch("#eqLoudnessSwitch", eq.loudness_norm);
+      setSwitch("#eqHeadroomSwitch", eq.auto_headroom);
+      setSwitch("#eqTruePeakSwitch", eq.true_peak_limiter);
+      const cfSlider = root.querySelector("#eqCrossfadeSlider");
+      if (cfSlider && cfSlider !== document.activeElement) {
+        cfSlider.value = String(eq.crossfade_secs);
+        const val = root.querySelector("#eqCrossfadeVal");
+        if (val) val.textContent = `${eq.crossfade_secs.toFixed(1)}s`;
+      }
+      const bassSlider = root.querySelector("#eqBassSlider");
+      if (bassSlider && bassSlider !== document.activeElement) {
+        bassSlider.value = String(eq.bass_boost);
+        const val = root.querySelector("#eqBassVal");
+        if (val) val.textContent = `+${eq.bass_boost.toFixed(1)} dB`;
+      }
+      this.drawCurve();
     }
 
     emitUpdate(immediate = false) {
@@ -545,6 +608,15 @@
 
   function clampDb(v) {
     return Math.max(-12, Math.min(12, v));
+  }
+
+  // Deterministic fingerprint used by setEq to skip redundant renders
+  // (identical echoed state must not rebuild the DOM).
+  function serializeEq(eq) {
+    return JSON.stringify([
+      eq.enabled, eq.preset, eq.bands_db, eq.loudness_norm, eq.crossfade_secs,
+      eq.bass_boost, eq.pure_direct, eq.true_peak_limiter, eq.auto_headroom, eq.crossfeed
+    ]);
   }
 
   function firstFinite(...vals) {

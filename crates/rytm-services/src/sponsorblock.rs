@@ -59,7 +59,8 @@ impl SponsorBlockClient {
         video_id: &str,
         categories: &[String],
     ) -> Result<Vec<SponsorSegment>> {
-        if video_id.trim().is_empty() {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
             tracing::trace!("sponsorblock: empty video id, skipping lookup");
             return Ok(Vec::new());
         }
@@ -94,6 +95,7 @@ pub fn build_skip_segments_url(
     video_id: &str,
     categories: &[String],
 ) -> Result<String> {
+    let video_id = video_id.trim();
     let categories_json = serde_json::to_string(categories)?;
     Ok(format!(
         "{}/api/skipSegments?videoID={}&categories={}",
@@ -110,17 +112,53 @@ pub fn parse_segments_json(body: &str) -> Result<Vec<SponsorSegment>> {
     Ok(items.into_iter().map(to_segment).collect())
 }
 
-/// Pure lookup: the segment whose `[start_ms, end_ms)` window contains
+fn is_skippable(segment: &SponsorSegment) -> bool {
+    segment.action_type.is_empty() || segment.action_type.eq_ignore_ascii_case("skip")
+}
+
+/// Pure lookup: the skippable segment whose `[start_ms, end_ms)` window contains
 /// `position_ms`. On overlaps the earliest-starting segment wins. `None`
-/// outside every window (or for an empty slice).
+/// outside every skippable window (or for an empty slice).
 pub fn find_active_segment<'a>(
     segments: &'a [SponsorSegment],
     position_ms: u64,
 ) -> Option<&'a SponsorSegment> {
     segments
         .iter()
-        .filter(|segment| position_ms >= segment.start_ms && position_ms < segment.end_ms)
+        .filter(|segment| {
+            is_skippable(segment)
+                && position_ms >= segment.start_ms
+                && position_ms < segment.end_ms
+        })
         .min_by_key(|segment| segment.start_ms)
+}
+
+/// Resolve the effective skip destination for `position_ms`, extending across
+/// overlapping or abutting skippable segments until a fixed point.
+pub fn skip_target_ms(segments: &[SponsorSegment], position_ms: u64) -> Option<u64> {
+    let mut target = segments
+        .iter()
+        .filter(|segment| {
+            is_skippable(segment)
+                && position_ms >= segment.start_ms
+                && position_ms < segment.end_ms
+        })
+        .map(|segment| segment.end_ms)
+        .max()?;
+
+    loop {
+        let next = segments
+            .iter()
+            .filter(|segment| {
+                is_skippable(segment) && segment.start_ms <= target && segment.end_ms > target
+            })
+            .map(|segment| segment.end_ms)
+            .max();
+        match next {
+            Some(extended) if extended > target => target = extended,
+            _ => return Some(target),
+        }
+    }
 }
 
 fn to_segment(dto: SkipSegmentDto) -> SponsorSegment {
@@ -221,10 +259,7 @@ mod tests {
     fn segment_lookup_respects_half_open_window() {
         let segments = parse_segments_json(&sample_body()).unwrap();
 
-        assert_eq!(
-            find_active_segment(&segments, 500).map(|s| s.category.as_str()),
-            Some("chapter")
-        );
+        assert!(find_active_segment(&segments, 500).is_none());
         assert_eq!(
             find_active_segment(&segments, 11_500).map(|s| s.category.as_str()),
             Some("sponsor")
@@ -316,5 +351,84 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    fn seg_with_action(uuid: &str, start_ms: u64, end_ms: u64, action_type: &str) -> SponsorSegment {
+        SponsorSegment {
+            uuid: uuid.to_string(),
+            category: "sponsor".to_string(),
+            start_ms,
+            end_ms,
+            action_type: action_type.to_string(),
+        }
+    }
+
+    #[test]
+    fn non_skip_action_types_never_trigger_skip() {
+        let segments = vec![
+            seg_with_action("m", 1_000, 2_000, "mute"),
+            seg_with_action("c", 2_000, 3_000, "chapter"),
+            seg_with_action("f", 3_000, 4_000, "full"),
+            seg_with_action("p", 4_000, 5_000, "poi"),
+            seg_with_action("empty-action", 5_000, 6_000, ""),
+            seg_with_action("upper-skip", 6_000, 7_000, "Skip"),
+        ];
+
+        assert!(find_active_segment(&segments, 1_500).is_none());
+        assert!(find_active_segment(&segments, 2_500).is_none());
+        assert!(find_active_segment(&segments, 3_500).is_none());
+        assert!(find_active_segment(&segments, 4_500).is_none());
+        assert!(skip_target_ms(&segments, 1_500).is_none());
+        assert!(skip_target_ms(&segments, 2_500).is_none());
+        assert!(skip_target_ms(&segments, 3_500).is_none());
+        assert!(skip_target_ms(&segments, 4_500).is_none());
+
+        assert_eq!(
+            find_active_segment(&segments, 5_500).map(|s| s.uuid.as_str()),
+            Some("empty-action")
+        );
+        assert_eq!(skip_target_ms(&segments, 5_500), Some(7_000));
+    }
+
+    #[test]
+    fn skip_target_ms_chains_overlapping_and_abutting_segments() {
+        let segments = vec![
+            seg("third", 20_000, 25_000),
+            seg("second", 15_000, 20_000),
+            seg("first", 10_000, 16_000),
+            seg_with_action("mute-tail", 24_000, 30_000, "mute"),
+            seg("disjoint", 40_000, 45_000),
+        ];
+
+        assert_eq!(skip_target_ms(&segments, 9_999), None);
+        assert_eq!(skip_target_ms(&segments, 10_000), Some(25_000));
+        assert_eq!(skip_target_ms(&segments, 15_500), Some(25_000));
+        assert_eq!(skip_target_ms(&segments, 25_000), None);
+        assert_eq!(skip_target_ms(&segments, 42_000), Some(45_000));
+    }
+
+    #[test]
+    fn trims_whitespace_padded_video_id_in_url_and_fetch() {
+        let url = build_skip_segments_url(
+            "https://sponsor.ajay.app",
+            "  dQw4w9WgXcQ \n",
+            &["sponsor".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://sponsor.ajay.app/api/skipSegments?videoID=dQw4w9WgXcQ&categories=%5B%22sponsor%22%5D"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_accepts_whitespace_padded_video_id() {
+        let base = testutil::spawn(vec![(200, sample_body())]);
+        let segments = SponsorBlockClient::new(reqwest::Client::new())
+            .with_base_url(base)
+            .fetch_segments("  vid \t", &[])
+            .await
+            .unwrap();
+        assert_eq!(segments.len(), 3);
     }
 }

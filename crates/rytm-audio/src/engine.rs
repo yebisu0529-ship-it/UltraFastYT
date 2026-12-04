@@ -26,8 +26,8 @@ use crate::decoder::{DecodedSource, DecoderDescription, ResamplerKind, UrlRefres
 use crate::dsp::EqProcessor;
 use crate::fft::SpectrumAnalyzer;
 use crate::gapless::{
-    spawn_standby_predecoder, GaplessController, GaplessPromotion, PullResult, RingBuffer,
-    SourceTap, TapSourceSpec, STANDBY_RING_SAMPLES,
+    ring_samples_for_crossfade, spawn_standby_predecoder, GaplessController, GaplessPromotion,
+    PullResult, RingBuffer, SourceTap, TapSourceSpec,
 };
 use crate::meter::{LoudnessMeter, MeterTelemetry, METER_TAP_LABEL};
 use crate::wasapi_excl::{self, ExclusiveStreamHandle};
@@ -40,8 +40,6 @@ const STATUS_PAUSED: u8 = 3;
 
 /// Engine always plays interleaved stereo internally.
 const STEREO: usize = 2;
-/// Ring buffer capacity, in milliseconds at the output rate.
-const RING_CAPACITY_MS: usize = 1_200;
 /// Amount of audio buffered before a source reports `Playing`.
 const PREFILL_MS: usize = 120;
 /// Decoder chunk size, in milliseconds of stereo audio.
@@ -1202,7 +1200,8 @@ impl AudioEngine {
         let generation_id = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
         let output_rate = self.inner.output_rate.load(Ordering::Relaxed).max(1);
-        let ring_samples = (output_rate as usize * STEREO * RING_CAPACITY_MS / 1_000).max(4_096);
+        let crossfade_secs = self.inner.eq.read().crossfade_secs;
+        let ring_samples = ring_samples_for_crossfade(crossfade_secs, output_rate).max(4_096);
         let label = if codec_info.trim().is_empty() {
             "Loading".to_string()
         } else {
@@ -1275,13 +1274,15 @@ impl AudioEngine {
         source.validate()?;
         let sb_gen = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let output_rate = self.inner.output_rate.load(Ordering::Relaxed).max(1);
+        let crossfade_secs = self.inner.eq.read().crossfade_secs;
+        let ring_samples = ring_samples_for_crossfade(crossfade_secs, output_rate).max(4_096);
         let label = if codec_info.trim().is_empty() {
             "Preloading".to_string()
         } else {
             codec_info
         };
         let tap = SourceTap::new(
-            STANDBY_RING_SAMPLES,
+            ring_samples,
             duration_hint_ms,
             label,
             track_lkfs,
@@ -1679,7 +1680,27 @@ impl AudioEngine {
                 });
             }
         }
+        let (default_rates, default_exclusive) = out
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| (d.supported_rates.clone(), d.supports_exclusive))
+            .unwrap_or_else(|| (Vec::new(), false));
+        out.insert(
+            0,
+            AudioDeviceInfo {
+                id: "default".into(),
+                name: "System Default".into(),
+                is_default: true,
+                supported_rates: default_rates,
+                supports_exclusive: default_exclusive,
+            },
+        );
         out
+    }
+
+    /// Take and clear the latest asynchronous output stream error, if any.
+    pub fn take_stream_error(&self) -> Option<String> {
+        self.inner.stream_error.lock().take()
     }
 
     /// Active output endpoint `(device_id, device_name, wasapi_exclusive_active)`.
@@ -1709,7 +1730,10 @@ impl AudioEngine {
         *self.inner.stream.lock() = None;
         *self.inner.exclusive_stream.lock() = None;
 
-        let target_id = device_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let target_id = device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
 
         if exclusive {
             let cb_inner = Arc::clone(&self.inner);
@@ -1748,6 +1772,7 @@ impl AudioEngine {
                         .wasapi_exclusive_active
                         .store(true, Ordering::Release);
                     self.inner.headless.store(false, Ordering::Release);
+                    *self.inner.stream_error.lock() = None;
                     *self.inner.exclusive_stream.lock() = Some(handle);
 
                     if was_playing_or_paused && new_rate != old_rate {
@@ -1785,6 +1810,7 @@ impl AudioEngine {
                 *self.inner.active_device_name.write() = name.clone();
                 *self.inner.output_format_label.write() = fmt_label;
                 self.inner.headless.store(false, Ordering::Release);
+                *self.inner.stream_error.lock() = None;
                 *self.inner.stream.lock() = Some(stream);
                 if was_playing_or_paused && new_rate != old_rate {
                     self.seek_ms(pos_before);
@@ -2306,5 +2332,61 @@ mod tests {
         assert_eq!(engine.sleep_fade_gain(), 1.0);
         engine.set_sleep_fade_gain(-1.0);
         assert_eq!(engine.sleep_fade_gain(), 0.0);
+    }
+
+    #[test]
+    fn default_device_entry_stream_error_and_crossfade_ring_sizing() {
+        let engine = AudioEngine::new();
+        let devices = engine.list_output_devices();
+        assert!(!devices.is_empty());
+        assert_eq!(devices[0].id, "default");
+        assert_eq!(devices[0].name, "System Default");
+        assert!(devices[0].is_default);
+
+        *engine.inner.stream_error.lock() = Some("stale stream failure".to_string());
+        let (name, _excl) = engine
+            .set_output_device(Some("DEFAULT".into()), false)
+            .expect("set_output_device default");
+        assert!(!name.is_empty());
+        if !engine.is_headless() {
+            assert!(
+                engine.take_stream_error().is_none(),
+                "shared output open should clear stale stream_error"
+            );
+        } else {
+            assert_eq!(
+                engine.take_stream_error().as_deref(),
+                Some("stale stream failure")
+            );
+        }
+        assert!(engine.take_stream_error().is_none());
+
+        let mut eq = EqSettings::default();
+        eq.crossfade_secs = 12.0;
+        engine.set_eq(eq);
+        let path_a = temp_wav("engine_xfade_ring_a.wav");
+        let path_b = temp_wav("engine_xfade_ring_b.wav");
+        write_sine_wav(&path_a, 440.0, SR, 0.2).expect("write wav a");
+        write_sine_wav(&path_b, 880.0, SR, 0.2).expect("write wav b");
+        engine
+            .play_source(AudioInput::File(path_a.clone()), 200, "wav-a".into())
+            .expect("play_source");
+        engine
+            .prepare_next_with_id(AudioInput::File(path_b.clone()), 200, "wav-b".into(), None, None)
+            .expect("prepare_next");
+
+        let rate = engine.output_sample_rate();
+        let expected_ring = ring_samples_for_crossfade(12.0, rate).max(4_096);
+        {
+            let pipe = engine.inner.pipeline.lock();
+            let active_cap = pipe.gapless.active().expect("active tap").ring.capacity();
+            let standby_cap = pipe.gapless.standby().expect("standby tap").ring.capacity();
+            assert_eq!(active_cap, expected_ring);
+            assert_eq!(standby_cap, expected_ring);
+        }
+
+        engine.stop();
+        let _ = std::fs::remove_file(&path_a);
+        let _ = std::fs::remove_file(&path_b);
     }
 }

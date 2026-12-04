@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::signal::{
-    CaptionTrack, CinemaVideoMode, LoudnessMeterSnapshot, SignalPath, VideoSyncFrame,
+    CaptionTrack, CinemaVideoMode, LoudnessMeterSnapshot, SignalPath, SleepTimerStatus,
+    VideoSyncFrame,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -38,6 +39,10 @@ pub struct Track {
     pub is_liked: bool,
     pub is_cached: bool,
     pub source: MediaSource,
+    /// Optional local file path for `MediaSource::Local` tracks (persists cleanly
+    /// across queue serialization so reload/restore can replay the file directly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,6 +148,22 @@ fn default_video_quality() -> String {
 
 fn default_ui_density() -> String {
     "standard".to_string()
+}
+
+fn default_wallpaper_alpha() -> f32 {
+    0.35
+}
+
+fn default_wallpaper_blur_px() -> f32 {
+    0.0
+}
+
+fn default_wallpaper_fit() -> String {
+    "cover".to_string()
+}
+
+fn default_surface_alpha() -> f32 {
+    0.84
 }
 
 pub const CANONICAL_THEMES: &[&str] = &[
@@ -364,6 +385,62 @@ pub struct HandoffPayload {
     pub was_playing: bool,
 }
 
+/// User-defined Custom Theme Extension: an original wallpaper plus optional
+/// accent / surface / canvas color overrides and raw CSS, layered on top of
+/// the active canonical theme. Every field degrades gracefully — unset values
+/// keep the stock theme's rendering.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomThemeConfig {
+    /// Master switch — `false` keeps the stock theme rendering untouched.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Original wallpaper source: `"local"` (app-shipped), an `https://...`
+    /// URL, or an inline `data:...` URI. `None` disables the wallpaper layer.
+    #[serde(default)]
+    pub wallpaper_source: Option<String>,
+    /// Opacity of the wallpaper behind the app surface (`0.0`–`1.0`).
+    #[serde(default = "default_wallpaper_alpha")]
+    pub wallpaper_alpha: f32,
+    /// Background blur radius applied to the wallpaper, in CSS pixels.
+    #[serde(default = "default_wallpaper_blur_px")]
+    pub wallpaper_blur_px: f32,
+    /// CSS `background-size` fit for the wallpaper (`"cover"`, `"contain"`, ...).
+    #[serde(default = "default_wallpaper_fit")]
+    pub wallpaper_fit: String,
+    /// Opacity of the translucent app surface floating above the wallpaper.
+    #[serde(default = "default_surface_alpha")]
+    pub surface_alpha: f32,
+    /// Primary accent color override as `#rrggbb`.
+    #[serde(default)]
+    pub accent_hex: Option<String>,
+    /// Secondary accent color override as `#rrggbb`.
+    #[serde(default)]
+    pub accent_secondary_hex: Option<String>,
+    /// Canvas / base color override as `#rrggbb`.
+    #[serde(default)]
+    pub canvas_hex: Option<String>,
+    /// Raw CSS injected after the theme stylesheets.
+    #[serde(default)]
+    pub custom_css: Option<String>,
+}
+
+impl Default for CustomThemeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            wallpaper_source: None,
+            wallpaper_alpha: 0.35,
+            wallpaper_blur_px: 0.0,
+            wallpaper_fit: "cover".to_string(),
+            surface_alpha: 0.84,
+            accent_hex: None,
+            accent_secondary_hex: None,
+            canvas_hex: None,
+            custom_css: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub locale: String,
@@ -394,6 +471,8 @@ pub struct AppConfig {
     pub video_sync_native_audio: bool,
     #[serde(default = "default_ui_density")]
     pub ui_density: String,
+    #[serde(default)]
+    pub custom_theme: CustomThemeConfig,
 }
 
 impl Default for AppConfig {
@@ -426,6 +505,7 @@ impl Default for AppConfig {
             video_preferred_quality: default_video_quality(),
             video_sync_native_audio: true,
             ui_density: default_ui_density(),
+            custom_theme: CustomThemeConfig::default(),
         }
     }
 }
@@ -452,6 +532,12 @@ pub enum WsEvent {
     Loudness(LoudnessMeterSnapshot),
     SignalPath(SignalPath),
     VideoSync(VideoSyncFrame),
+    SleepTimer(SleepTimerStatus),
+    UiCommand {
+        request_id: String,
+        action: serde_json::Value,
+    },
+    AiStep(serde_json::Value),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -726,5 +812,25 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&sleep).unwrap()).unwrap();
         assert_eq!(prog_dec, prog);
         assert_eq!(sleep_dec, sleep);
+    }
+
+    #[test]
+    fn ws_event_ui_command_and_ai_step_roundtrip() {
+        let events = [
+            WsEvent::UiCommand {
+                request_id: "req-1".to_string(),
+                action: serde_json::json!({ "type": "navigate", "view": "home" }),
+            },
+            WsEvent::AiStep(serde_json::json!({
+                "step_id": "s1",
+                "tool": "ui_snapshot",
+                "status": "ok"
+            })),
+        ];
+        for event in events {
+            let json = serde_json::to_string(&event).unwrap();
+            let decoded: WsEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, event);
+        }
     }
 }

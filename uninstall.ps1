@@ -2,12 +2,16 @@
 
 <#
 .SYNOPSIS
-    Removes RustYouTubeMusic (rytm) from this computer.
+    Removes RustYouTubeMusic / UltraFastYT from this computer.
 
 .DESCRIPTION
-    Stops running rytm and ryt processes, removes the startup registry entry,
-    removes the install bin folder from the user PATH, and deletes the
-    installation folder.
+    Gracefully stops running UltraFastYT, rytm, and ryt processes before
+    removing binaries, removes the Desktop and Start Menu shortcuts, removes
+    the startup registry entry, removes the install bin folder from the user
+    PATH and broadcasts WM_SETTINGCHANGE, and deletes the installation folder.
+
+    This script never uses -WindowStyle Hidden and never writes executables
+    to %TEMP%.
 
 .PARAMETER InstallDir
     Installation root to remove. Default: %LOCALAPPDATA%\RustYouTubeMusic.
@@ -26,6 +30,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $RunKeyName = 'RustYouTubeMusic'
+$AppNames = @('UltraFastYT', 'rytm', 'ryt')
 
 function Get-UserPathValue {
     $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
@@ -56,11 +61,79 @@ function Set-UserPathValue {
     }
 }
 
+function Send-EnvironmentChangeNotification {
+    # Best effort broadcast so running shells and Explorer notice the PATH change.
+    try {
+        if (-not ('UltraFastYTUninstall.NativeMethods' -as [type])) {
+            Add-Type -Namespace UltraFastYTUninstall -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        $null = [UltraFastYTUninstall.NativeMethods]::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+    } catch {
+        # New terminals still pick the PATH change up from the registry.
+    }
+}
+
+function Stop-RunningAppProcesses {
+    # Graceful close first, then force, so binaries are never deleted while a
+    # running UltraFastYT, rytm, or ryt process keeps them locked.
+    $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+    if ($running.Count -eq 0) { return }
+
+    $seen = @($running | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
+    Write-Host ('Stopping running processes: {0} ...' -f ($seen -join ', '))
+
+    foreach ($process in $running) {
+        try {
+            if (-not $process.HasExited) { $null = $process.CloseMainWindow() }
+        } catch {
+            # Windowless or already exiting process, the wait below handles it.
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(5)
+    do {
+        Start-Sleep -Milliseconds 250
+        $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+    } until ($running.Count -eq 0 -or (Get-Date) -ge $deadline)
+
+    if ($running.Count -gt 0) {
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+}
+
 Write-Host "Uninstalling RustYouTubeMusic from $InstallDir ..."
 
-foreach ($processName in @('rytm', 'ryt')) {
-    Get-Process -Name $processName -ErrorAction SilentlyContinue |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+Stop-RunningAppProcesses
+
+$desktopDir = [Environment]::GetFolderPath('Desktop')
+if ($desktopDir) {
+    $desktopShortcut = Join-Path $desktopDir 'UltraFastYT.lnk'
+    if (Test-Path -LiteralPath $desktopShortcut) {
+        Remove-Item -LiteralPath $desktopShortcut -Force -ErrorAction SilentlyContinue
+        Write-Host "Removed shortcut: $desktopShortcut"
+    }
+}
+
+$programsDir = [Environment]::GetFolderPath('Programs')
+if ($programsDir) {
+    $startMenuDir = Join-Path $programsDir 'RustYouTubeMusic'
+    $startMenuShortcut = Join-Path $startMenuDir 'UltraFastYT.lnk'
+    if (Test-Path -LiteralPath $startMenuShortcut) {
+        Remove-Item -LiteralPath $startMenuShortcut -Force -ErrorAction SilentlyContinue
+        Write-Host "Removed shortcut: $startMenuShortcut"
+    }
+    if (Test-Path -LiteralPath $startMenuDir -PathType Container) {
+        $remaining = @(Get-ChildItem -LiteralPath $startMenuDir -Force -ErrorAction SilentlyContinue)
+        if ($remaining.Count -eq 0) {
+            Remove-Item -LiteralPath $startMenuDir -Force -ErrorAction SilentlyContinue
+            Write-Host "Removed empty Start Menu folder: $startMenuDir"
+        }
+    }
 }
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -77,6 +150,7 @@ if ($userPath) {
     $kept = @($entries | Where-Object { $_.TrimEnd('\') -ine $binDir.TrimEnd('\') })
     if ($kept.Count -ne $entries.Count) {
         Set-UserPathValue -NewPath ($kept -join ';')
+        Send-EnvironmentChangeNotification
         Write-Host "Removed $binDir from the user PATH."
     }
 }
@@ -88,10 +162,22 @@ if ($trimmedDir -match '^[A-Za-z]:$' -or $trimmedDir -match '^\\\\[^\\]+\\[^\\]+
 }
 
 if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-    $marker = Join-Path $binDir 'rytm.exe'
-    if (Test-Path -LiteralPath $marker) {
+    $hasMarker = (Test-Path -LiteralPath (Join-Path $binDir 'rytm.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $binDir 'UltraFastYT.exe'))
+    if ($hasMarker) {
         if ($env:USERPROFILE) { Set-Location -LiteralPath $env:USERPROFILE }
-        Remove-Item -LiteralPath $InstallDir -Recurse -Force
+        $maxDeleteAttempts = 3
+        for ($attempt = 1; $attempt -le $maxDeleteAttempts; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
+                break
+            } catch {
+                if ($attempt -eq $maxDeleteAttempts) { throw }
+                Write-Host 'Delete failed, retrying after stopping running processes ...'
+                Stop-RunningAppProcesses
+                Start-Sleep -Milliseconds 500
+            }
+        }
         Write-Host "Removed $InstallDir."
     } else {
         Write-Warning "$InstallDir does not look like a RustYouTubeMusic install. The folder was kept, remove it manually if needed."

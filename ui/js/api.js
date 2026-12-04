@@ -406,6 +406,13 @@
         cloud_pl_late_tokyo: [tracks[0], tracks[5], tracks[1], tracks[3]],
         cloud_pl_focus_keys: [tracks[1], tracks[3], tracks[2]],
         cloud_pl_citypop: [tracks[4], tracks[2], tracks[0]]
+      },
+      aiConfig: {
+        provider: "openai_oauth",
+        model: "gpt-5.4",
+        base_url: "",
+        connected: false,
+        has_credentials: false
       }
     };
   }
@@ -504,22 +511,40 @@
     }
 
     async init() {
-      const canTryBackend = window.location.protocol !== "file:" || Boolean(this.bootstrap.port);
+      const isFileProto = window.location.protocol === "file:";
+      const canTryBackend = !isFileProto || Boolean(this.bootstrap.port);
       if (canTryBackend) {
-        try {
-          const health = await this.rawRequest("GET", "/api/health");
-          if (health && health.axis === "youtube") this.youtubeWireAxis = "youtube";
-          if (health && health.axis === "you_tube") this.youtubeWireAxis = "you_tube";
-          this.previewMode = false;
-          this.emit("connection", { mode: "live", health });
-          this.connectWs();
-          return { mode: "live", health };
-        } catch (err) {
-          if (err && err.status === 401) {
-            this.emit("connection", { mode: "unauthorized", error: err });
-            this.emit("toast", { level: "error", message: "401 Unauthorized — missing or invalid session token." });
-            throw err;
+        // Fable P1-28: over http/https a real desktop app must never silently
+        // swap to mock data — retry the health check with a short backoff and
+        // surface a connection error instead. 401 is never retried.
+        const attempts = isFileProto ? 1 : 3;
+        let lastErr = null;
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          try {
+            const health = await this.rawRequest("GET", "/api/health");
+            if (health && health.axis === "youtube") this.youtubeWireAxis = "youtube";
+            if (health && health.axis === "you_tube") this.youtubeWireAxis = "you_tube";
+            this.previewMode = false;
+            this.emit("connection", { mode: "live", health });
+            this.connectWs();
+            return { mode: "live", health };
+          } catch (err) {
+            if (err && err.status === 401) {
+              this.emit("connection", { mode: "unauthorized", error: err });
+              this.emit("toast", { level: "error", message: "401 Unauthorized — missing or invalid session token." });
+              throw err;
+            }
+            lastErr = err;
+            if (attempt < attempts - 1) {
+              await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+            }
           }
+        }
+        if (!isFileProto) {
+          this.emit("connection", { mode: "error", error: lastErr });
+          const detail = lastErr && lastErr.message ? lastErr.message : "connection failed";
+          this.emit("toast", { level: "error", message: `Backend unreachable after ${attempts} attempts — staying offline. (${detail})` });
+          throw lastErr || new Error("Backend unreachable");
         }
       }
       this.enablePreviewMode();
@@ -598,6 +623,12 @@
               this.youtubeWireAxis = msg.payload.axis;
             }
             this.emit("state", msg.payload);
+          } else if (msg.type === "ui_command") {
+            window.RYTM?.domBridge?.handleRemoteCommand?.(msg.payload);
+            this.emit(msg.type, msg.payload);
+          } else if (msg.type === "ai_step") {
+            window.RYTM?.aiAgent?.onAiStep?.(msg.payload);
+            this.emit(msg.type, msg.payload);
           } else {
             this.emit(msg.type, msg.payload);
           }
@@ -661,6 +692,63 @@
     getSettings() { return this.request("GET", "/api/settings"); }
     putSettings(cfg) { return this.request("PUT", "/api/settings", cfg); }
 
+    // ---- Theme & Wallpaper ----
+    wallpaperUrl(bust = null) {
+      if (this.previewMode) {
+        try {
+          const dataUrl = localStorage.getItem("rytm_preview_wallpaper");
+          if (dataUrl) return dataUrl;
+        } catch (_) {}
+        return "";
+      }
+      return this.withTokenQuery(bust ? `/api/theme/wallpaper?v=${encodeURIComponent(bust)}` : "/api/theme/wallpaper");
+    }
+
+    async uploadWallpaperFile(file) {
+      if (this.previewMode) {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(reader.error || new Error("Failed to read wallpaper file"));
+          reader.readAsDataURL(file);
+        });
+        try {
+          localStorage.setItem("rytm_preview_wallpaper", dataUrl);
+        } catch (err) {
+          throw new Error("Preview wallpaper is too large for localStorage");
+        }
+        return { ok: true, preview: true };
+      }
+      const headers = { "Content-Type": file.type || "image/png" };
+      if (this.token) headers["X-Rytm-Token"] = this.token;
+      const res = await fetch(this.withTokenQuery("/api/theme/wallpaper"), {
+        method: "POST",
+        headers,
+        body: file
+      });
+      if (!res.ok) {
+        let data = null;
+        try { data = await res.json(); } catch (_) {}
+        const err = new Error((data && data.error) || `HTTP ${res.status}`);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+      }
+      return res.json();
+    }
+
+    uploadWallpaperPath(path) {
+      return this.request("POST", "/api/theme/wallpaper", { path });
+    }
+
+    deleteWallpaper() {
+      if (this.previewMode) {
+        try { localStorage.removeItem("rytm_preview_wallpaper"); } catch (_) {}
+        return Promise.resolve({ ok: true, preview: true });
+      }
+      return this.request("DELETE", "/api/theme/wallpaper");
+    }
+
     // ---- Official YouTube Music Auth & Cloud Library ----
     authStatus() { return this.request("GET", "/api/auth/status"); }
     signIn() { return this.request("POST", "/api/auth/sign-in"); }
@@ -701,7 +789,13 @@
     setAudioOutput(payload) { return this.request("POST", "/api/audio/output", payload); }
 
     // ---- UltraFastYT Cinema Axis ----
-    getYoutubeHome() { return this.request("GET", "/api/youtube/home"); }
+    getYoutubeHome(hideShorts, continuation = null) {
+      const qs = new URLSearchParams();
+      if (hideShorts !== undefined && hideShorts !== null) qs.set("hide_shorts", hideShorts ? "true" : "false");
+      if (continuation) qs.set("continuation", String(continuation));
+      const q = qs.toString();
+      return this.request("GET", `/api/youtube/home${q ? `?${q}` : ""}`);
+    }
     searchYoutube(q, hideShorts = true) {
       return this.request("GET", `/api/youtube/search?q=${encodeURIComponent(q)}&hide_shorts=${hideShorts ? "true" : "false"}`);
     }
@@ -763,6 +857,7 @@
     playLocalFile(path) { return this.request("POST", "/api/player/play-file", { path }); }
     getQueue() { return this.request("GET", "/api/player/queue"); }
     updateQueue(payload) { return this.request("POST", "/api/player/queue", payload); }
+    clearQueue() { return this.request("DELETE", "/api/player/queue"); }
     reorderQueue(from_index, to_index) { return this.request("PUT", "/api/player/queue", { from_index, to_index }); }
     removeQueueIndex(index) { return this.request("DELETE", `/api/player/queue/${index}`); }
     handoff(toAxis, media_id, position_ms) {
@@ -772,6 +867,7 @@
         position_ms: typeof position_ms === "number" ? Math.max(0, Math.round(position_ms)) : null
       });
     }
+    switchAxis(axis) { return this.request("POST", "/api/axis", { axis: this.toWireAxis(axis) }); }
 
     // ---- Library & External Services ----
     getLiked() { return this.request("GET", "/api/library/liked"); }
@@ -786,6 +882,9 @@
     deletePlaylist(playlistId) {
       return this.request("DELETE", `/api/library/playlists/${encodeURIComponent(playlistId)}`);
     }
+    removePlaylistTrack(playlistId, trackId) {
+      return this.request("DELETE", `/api/library/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`);
+    }
     getHistory() { return this.request("GET", "/api/library/history"); }
     getStats() { return this.request("GET", "/api/library/stats"); }
     getCache() { return this.request("GET", "/api/library/cache"); }
@@ -799,6 +898,44 @@
     }
     getSponsorBlock(id, axis = "music") {
       return this.request("GET", `/api/sponsorblock/${encodeURIComponent(id)}?axis=${encodeURIComponent(this.normalizeAxis(axis))}`);
+    }
+
+    // ---- AI Copilot & DOM Automation ----
+    getAiConfig() { return this.request("GET", "/api/ai/config"); }
+    putAiConfig(cfg) { return this.request("PUT", "/api/ai/config", cfg); }
+    saveAiCredentials(body) { return this.request("POST", "/api/ai/credentials", body); }
+    clearAiCredentials(provider = null) {
+      const qs = provider ? `?provider=${encodeURIComponent(provider)}` : "";
+      return this.request("DELETE", `/api/ai/credentials${qs}`);
+    }
+    startAiOAuth(body = {}) { return this.request("POST", "/api/ai/oauth/start", body); }
+    runAi(prompt) {
+      const body = typeof prompt === "string" ? { prompt } : (prompt || {});
+      return this.request("POST", "/api/ai/run", body);
+    }
+    sendUiCommand(action) { return this.request("POST", "/api/ui/command", action); }
+    submitUiCommandResult(payload) { return this.request("POST", "/api/ui/command-result", payload); }
+
+    // ---- Cloud Playlist Mutations ----
+    createCloudPlaylist(payload) {
+      return this.request("POST", "/api/library/cloud-playlists", payload);
+    }
+    addCloudPlaylistTracks(playlistId, videoIds) {
+      const body = Array.isArray(videoIds)
+        ? { video_ids: videoIds }
+        : (typeof videoIds === "string" ? { video_ids: [videoIds] } : (videoIds || { video_ids: [] }));
+      return this.request(
+        "POST",
+        `/api/library/cloud-playlists/${encodeURIComponent(playlistId)}/tracks`,
+        body
+      );
+    }
+    removeCloudPlaylistTrack(playlistId, videoId, setVideoId = null) {
+      const qs = setVideoId ? `?set_video_id=${encodeURIComponent(setVideoId)}` : "";
+      return this.request(
+        "DELETE",
+        `/api/library/cloud-playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(videoId)}${qs}`
+      );
     }
 
     // ---- Standalone Preview Mock Router ----
@@ -822,6 +959,21 @@
       if (pn === "/api/settings") {
         if (method === "PUT" && body) p.config = { ...p.config, ...body };
         return p.config;
+      }
+      if (pn === "/api/theme/wallpaper") {
+        if (method === "DELETE") {
+          try { localStorage.removeItem("rytm_preview_wallpaper"); } catch (_) {}
+          return { ok: true, preview: true };
+        }
+        if (method === "POST") {
+          const stored = svgArt("#2b3a67", "#c96f4a", "WALLPAPER");
+          try { localStorage.setItem("rytm_preview_wallpaper", stored); } catch (_) {}
+          this.emit("toast", { level: "info", message: "Preview mode: wallpaper stored as a local sample gradient." });
+          return { ok: true, preview: true };
+        }
+        let hasWallpaper = false;
+        try { hasWallpaper = Boolean(localStorage.getItem("rytm_preview_wallpaper")); } catch (_) {}
+        return { ok: true, preview: true, has_wallpaper: hasWallpaper };
       }
       if (pn === "/api/auth/status") {
         return { ...p.auth };
@@ -1273,6 +1425,12 @@
         return snap;
       }
       if (pn === "/api/player/queue") {
+        if (method === "DELETE") {
+          snap.queue.items = [];
+          snap.queue.current_index = 0;
+          this.emit("state", snap);
+          return snap.queue;
+        }
         if (method === "POST" && body) {
           if (typeof body.shuffle === "boolean") snap.queue.shuffle = body.shuffle;
           if (body.repeat) snap.queue.repeat = body.repeat;
@@ -1303,6 +1461,11 @@
         snap.queue.items.splice(idx, 1);
         this.emit("state", snap);
         return snap.queue;
+      }
+      if (pn === "/api/axis" && method === "POST" && body && body.axis) {
+        snap.axis = this.normalizeAxis(body.axis);
+        this.emit("state", snap);
+        return snap;
       }
       if (pn === "/api/handoff") {
         const fromAxis = snap.axis;
@@ -1358,6 +1521,14 @@
         if (pl && body && body.track) pl.tracks.push(body.track);
         return pl || p.playlists[0];
       }
+      if (pn.startsWith("/api/library/playlists/") && pn.includes("/tracks/") && method === "DELETE") {
+        const parts = pn.split("/");
+        const pid = decodeURIComponent(parts[4] || "");
+        const tid = decodeURIComponent(parts[6] || "");
+        const pl = p.playlists.find((x) => x.id === pid);
+        if (pl && Array.isArray(pl.tracks)) pl.tracks = pl.tracks.filter((t) => t && t.id !== tid);
+        return pl || { ok: true };
+      }
       if (pn.startsWith("/api/library/playlists/") && method === "DELETE") {
         const pid = pn.split("/")[4];
         p.playlists = p.playlists.filter((x) => x.id !== pid);
@@ -1410,10 +1581,144 @@
           ]
         };
       }
+      if (pn === "/api/ai/config") {
+        if (method === "PUT" && body) {
+          p.aiConfig = { ...p.aiConfig, ...body };
+        }
+        return { ...p.aiConfig };
+      }
+      if (pn === "/api/ai/credentials") {
+        if (method === "POST" && body) {
+          p.aiConfig = {
+            ...p.aiConfig,
+            provider: body.provider || p.aiConfig.provider,
+            model: body.model !== undefined ? body.model : p.aiConfig.model,
+            base_url: body.base_url !== undefined ? body.base_url : p.aiConfig.base_url,
+            has_credentials: true,
+            connected: true
+          };
+          return { ok: true, ...p.aiConfig };
+        }
+        if (method === "DELETE") {
+          p.aiConfig = { ...p.aiConfig, has_credentials: false, connected: false };
+          return { ok: true, ...p.aiConfig };
+        }
+      }
+      if (pn === "/api/ai/oauth/start" && method === "POST") {
+        p.aiConfig = {
+          ...p.aiConfig,
+          provider: (body && body.provider) || "openai_oauth",
+          model: (body && body.model) || p.aiConfig.model,
+          has_credentials: true,
+          connected: true
+        };
+        return {
+          ok: true,
+          mode: "preview",
+          message: "Preview mode: simulated OAuth PKCE flow.",
+          config: { ...p.aiConfig }
+        };
+      }
+      if (pn === "/api/ai/run" && method === "POST") {
+        return {
+          ok: true,
+          mode: "preview",
+          reply: "Preview mode: AI Copilot ran locally without a live backend.",
+          steps: [
+            {
+              id: `preview_step_${Date.now()}`,
+              tool: "ui_snapshot",
+              status: "ok",
+              detail: "Preview mock response"
+            }
+          ]
+        };
+      }
+      if (pn === "/api/ui/command" && method === "POST") {
+        return { ok: true, preview: true, action: body || null };
+      }
+      if (pn === "/api/ui/command-result" && method === "POST") {
+        return { ok: true, preview: true, request_id: body ? (body.request_id ?? null) : null };
+      }
+      if (pn === "/api/library/cloud-playlists") {
+        if (method === "POST" && body) {
+          const id = `cloud_pl_${Date.now()}`;
+          const title = body.title || body.name || "New Cloud Playlist";
+          const videoIds = Array.isArray(body.video_ids) ? body.video_ids : [];
+          const initialTracks = videoIds
+            .map((vid) => p.tracks.find((t) => t.id === vid))
+            .filter(Boolean);
+          const pl = {
+            id,
+            title,
+            subtitle: `YouTube Music · ${initialTracks.length} tracks`,
+            thumbnail_url: (initialTracks[0] && initialTracks[0].thumbnail_url) || p.tracks[0].thumbnail_url
+          };
+          p.cloudPlaylists.unshift(pl);
+          p.cloudPlaylistTracks[id] = initialTracks;
+          return { ok: true, playlist: pl, ...pl };
+        }
+        return { playlists: p.auth.signed_in ? p.cloudPlaylists : [] };
+      }
+      if (pn.startsWith("/api/library/cloud-playlists/") && pn.endsWith("/tracks") && method === "POST") {
+        const pid = decodeURIComponent(pn.split("/")[4] || "");
+        const list = (p.cloudPlaylistTracks[pid] = p.cloudPlaylistTracks[pid] || []);
+        const videoIds = Array.isArray(body && body.video_ids)
+          ? body.video_ids
+          : (body && body.video_id ? [body.video_id] : []);
+        for (const vid of videoIds) {
+          const tr = p.tracks.find((t) => t.id === vid) || {
+            id: String(vid),
+            title: `Track ${vid}`,
+            artist: "YouTube Music",
+            duration_ms: 210000,
+            thumbnail_url: p.tracks[0].thumbnail_url,
+            source: "youtube_music"
+          };
+          if (!list.some((t) => t.id === tr.id)) list.push(tr);
+        }
+        const meta = p.cloudPlaylists.find((pl) => pl.id === pid);
+        if (meta) meta.subtitle = `YouTube Music · ${list.length} tracks`;
+        return { ok: true, playlist_id: pid, tracks: list };
+      }
+      if (pn.startsWith("/api/library/cloud-playlists/") && pn.includes("/tracks/") && method === "DELETE") {
+        const parts = pn.split("/");
+        const pid = decodeURIComponent(parts[4] || "");
+        const vid = decodeURIComponent(parts[6] || "");
+        if (Array.isArray(p.cloudPlaylistTracks[pid])) {
+          p.cloudPlaylistTracks[pid] = p.cloudPlaylistTracks[pid].filter((t) => t && t.id !== vid);
+        }
+        const meta = p.cloudPlaylists.find((pl) => pl.id === pid);
+        if (meta) {
+          const count = (p.cloudPlaylistTracks[pid] || []).length;
+          meta.subtitle = `YouTube Music · ${count} tracks`;
+        }
+        return { ok: true, playlist_id: pid, removed_video_id: vid };
+      }
       return {};
     }
   }
 
   RYTM.api = new RytmClient();
   RYTM.svgArt = svgArt;
+
+  function bindAiCopilotControls() {
+    const toggleCopilot = () => {
+      window.RYTM?.aiAgent?.mount?.();
+      window.RYTM?.aiAgent?.toggle?.();
+    };
+    document.getElementById("aiCopilotBtn")?.addEventListener("click", toggleCopilot);
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        toggleCopilot();
+      }
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bindAiCopilotControls, { once: true });
+  } else {
+    bindAiCopilotControls();
+  }
 })();

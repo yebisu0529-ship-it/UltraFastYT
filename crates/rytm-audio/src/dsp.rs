@@ -87,7 +87,7 @@ impl BiquadCoeffs {
 
     /// RBJ Audio EQ Cookbook "peaking EQ" coefficients.
     fn peaking(f0: f64, gain_db: f64, q: f64, sample_rate: f64) -> BiquadCoeffs {
-        if gain_db.abs() < 1e-6 {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-6 {
             return BiquadCoeffs::IDENTITY;
         }
         let a = 10f64.powf(gain_db / 40.0);
@@ -106,7 +106,7 @@ impl BiquadCoeffs {
 
     /// RBJ Audio EQ Cookbook "low shelf" coefficients (shelf slope S = 1).
     fn low_shelf(f0: f64, gain_db: f64, sample_rate: f64) -> BiquadCoeffs {
-        if gain_db.abs() < 1e-6 {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-6 {
             return BiquadCoeffs::IDENTITY;
         }
         let a = 10f64.powf(gain_db / 40.0);
@@ -123,6 +123,22 @@ impl BiquadCoeffs {
             a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cw)) / denom,
             a2: ((a + 1.0) + (a - 1.0) * cw - sqrt_a_alpha) / denom,
         }
+    }
+
+    /// Squared digital transfer-function magnitude `|H(e^{j w})|^2` at `freq_hz`.
+    fn mag_sq_at(&self, freq_hz: f64, sample_rate: f64) -> f64 {
+        let w = std::f64::consts::TAU * freq_hz / sample_rate;
+        let cw = w.cos();
+        let sw = w.sin();
+        let c2w = (2.0 * w).cos();
+        let s2w = (2.0 * w).sin();
+        let num_re = self.b0 + self.b1 * cw + self.b2 * c2w;
+        let num_im = -self.b1 * sw - self.b2 * s2w;
+        let den_re = 1.0 + self.a1 * cw + self.a2 * c2w;
+        let den_im = -self.a1 * sw - self.a2 * s2w;
+        let num_sq = num_re * num_re + num_im * num_im;
+        let den_sq = (den_re * den_re + den_im * den_im).max(1e-30);
+        num_sq / den_sq
     }
 
     /// ITU-R BS.1770-4 Stage 1 acoustic-head high-shelf filter for arbitrary `sample_rate`.
@@ -430,24 +446,37 @@ impl TruePeakLimiter {
         self.peak_scratch.clear();
         self.peak_scratch.reserve(frames);
         for f in 0..frames {
-            let lp = self.fir[0].process(work[f * 2]);
-            let rp = self.fir[1].process(work[f * 2 + 1]);
-            self.peak_scratch.push(lp.max(rp));
+            let l_in = if work[f * 2].is_finite() { work[f * 2] } else { 0.0 };
+            let r_in = if work[f * 2 + 1].is_finite() { work[f * 2 + 1] } else { 0.0 };
+            work[f * 2] = l_in;
+            work[f * 2 + 1] = r_in;
+            let lp = self.fir[0].process(l_in);
+            let rp = self.fir[1].process(r_in);
+            let peak = match (lp.is_finite(), rp.is_finite()) {
+                (true, true) => lp.max(rp),
+                (true, false) => lp,
+                (false, true) => rp,
+                (false, false) => 0.0,
+            };
+            self.peak_scratch.push(peak);
         }
 
         for f in 0..frames {
             let end = (f + TRUE_PEAK_LOOKAHEAD).min(frames);
             let mut max_tp = 0.0_f64;
             for &p in &self.peak_scratch[f..end] {
-                if p > max_tp {
+                if p.is_finite() && p > max_tp {
                     max_tp = p;
                 }
             }
-            let target_gain = if max_tp > TRUE_PEAK_CEILING {
+            let target_gain = if max_tp.is_finite() && max_tp > TRUE_PEAK_CEILING {
                 TRUE_PEAK_CEILING / max_tp
             } else {
                 1.0
             };
+            if !self.gain_env.is_finite() {
+                self.gain_env = 1.0;
+            }
             if target_gain < self.gain_env {
                 // Smooth linear ramp down over the lookahead distance to catch the peak cleanly.
                 let ramp = ((target_gain - self.gain_env) * 0.25).min(-1e-6);
@@ -457,15 +486,19 @@ impl TruePeakLimiter {
             }
             // Guarantee the immediate frame never exceeds the true-peak ceiling.
             let cur_tp = self.peak_scratch[f];
-            let frame_gain = if cur_tp * self.gain_env > TRUE_PEAK_CEILING {
+            let frame_gain = if !cur_tp.is_finite() {
+                0.0
+            } else if cur_tp > 0.0 && cur_tp * self.gain_env > TRUE_PEAK_CEILING {
                 let capped = TRUE_PEAK_CEILING / cur_tp;
                 self.gain_env = self.gain_env.min(capped);
                 capped
             } else {
                 self.gain_env
             };
-            work[f * 2] = (work[f * 2] * frame_gain).clamp(-1.0, 1.0);
-            work[f * 2 + 1] = (work[f * 2 + 1] * frame_gain).clamp(-1.0, 1.0);
+            let out_l = work[f * 2] * frame_gain;
+            let out_r = work[f * 2 + 1] * frame_gain;
+            work[f * 2] = if out_l.is_finite() { out_l.clamp(-1.0, 1.0) } else { 0.0 };
+            work[f * 2 + 1] = if out_r.is_finite() { out_r.clamp(-1.0, 1.0) } else { 0.0 };
         }
     }
 }
@@ -474,6 +507,9 @@ impl TruePeakLimiter {
 /// bounded to ±1.0 above it. Never exceeds `[-1.0, 1.0]` for any finite input.
 #[inline]
 fn soft_clip(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x.is_nan() { 0.0 } else { x.signum() };
+    }
     let ax = x.abs();
     if ax <= LIMITER_KNEE {
         return x;
@@ -493,14 +529,39 @@ fn smoothing_coef(tau_secs: f64, sample_rate: f64) -> f64 {
     1.0 - (-1.0 / (tau_secs * sample_rate)).exp()
 }
 
+/// Reference sample rate for Auto-Headroom transfer-function evaluation.
+const AUTO_HEADROOM_REF_SR: f64 = 48_000.0;
+
 /// Compute linear Auto-Headroom attenuation compensating for positive EQ/shelf boosts.
 fn compute_auto_headroom_gain(bands_db: &[f32; 10], bass_boost: f32) -> f64 {
-    let max_band = bands_db.iter().copied().fold(0.0_f32, f32::max);
-    let total_pos_db = max_band.max(0.0) + bass_boost.max(0.0);
-    if total_pos_db <= 0.1 {
+    let mut filters = [BiquadCoeffs::IDENTITY; 11];
+    for (i, (&freq, &gain)) in EQ_FREQUENCIES_HZ.iter().zip(bands_db.iter()).enumerate() {
+        let g = if gain.is_finite() { f64::from(gain) } else { 0.0 };
+        filters[i] = BiquadCoeffs::peaking(f64::from(freq), g, PEAKING_Q, AUTO_HEADROOM_REF_SR);
+    }
+    let bass = if bass_boost.is_finite() { f64::from(bass_boost) } else { 0.0 };
+    filters[10] = BiquadCoeffs::low_shelf(BASS_SHELF_HZ, bass, AUTO_HEADROOM_REF_SR);
+
+    let mut max_peak_db = 0.0_f64;
+    for &freq in &EQ_FREQUENCIES_HZ {
+        let db: f64 = filters
+            .iter()
+            .map(|c| {
+                10.0 * c
+                    .mag_sq_at(f64::from(freq), AUTO_HEADROOM_REF_SR)
+                    .max(1e-30)
+                    .log10()
+            })
+            .sum();
+        if db.is_finite() && db > max_peak_db {
+            max_peak_db = db;
+        }
+    }
+
+    if max_peak_db <= 0.1 {
         1.0
     } else {
-        10f64.powf(-f64::from(total_pos_db).min(24.0) / 20.0)
+        10f64.powf(-max_peak_db.min(24.0) / 20.0)
     }
 }
 
@@ -798,8 +859,10 @@ impl EqProcessor {
 
         for f in 0..frames {
             // 0. 5 Hz single-pole DC blocker (bypassed in Pure Direct).
-            let mut l = self.dc_blocker[0].process(interleaved[f * 2] as f64);
-            let mut r = self.dc_blocker[1].process(interleaved[f * 2 + 1] as f64);
+            let in_l = interleaved[f * 2];
+            let in_r = interleaved[f * 2 + 1];
+            let mut l = self.dc_blocker[0].process(if in_l.is_finite() { in_l as f64 } else { 0.0 });
+            let mut r = self.dc_blocker[1].process(if in_r.is_finite() { in_r as f64 } else { 0.0 });
 
             // 1. Loudness normalization toward −14 LUFS.
             if self.loudness_norm {
@@ -1331,6 +1394,71 @@ mod tests {
         assert!(
             (tail_rms - expected_rms).abs() < 1e-2,
             "did not converge after 10ms ramp: {tail_rms} vs {expected_rms}"
+        );
+    }
+
+    #[test]
+    fn non_finite_samples_are_sanitized_and_recover() {
+        let mut eq = settings([0.0; 10], 3.0, true);
+        eq.bands_db[5] = 6.0;
+        eq.auto_headroom = true;
+        eq.true_peak_limiter = true;
+        eq.crossfeed = "default".into();
+
+        let mut proc = EqProcessor::new(SR);
+        proc.apply_settings(&eq);
+
+        let mut buf = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        buf.extend(std::iter::repeat_n(0.25_f32, 256));
+        proc.process(&mut buf);
+        assert!(
+            buf.iter().all(|s| s.is_finite()),
+            "non-finite output escaped EqProcessor::process"
+        );
+
+        let mut clean = sine(1000.0, 0.25, 0.25, SR);
+        proc.process(&mut clean);
+        assert!(
+            clean.iter().all(|s| s.is_finite()),
+            "subsequent audio remained non-finite"
+        );
+        let tail = &clean[clean.len() / 2..];
+        let tail_rms = (tail.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>()
+            / tail.len() as f64)
+            .sqrt();
+        assert!(
+            tail_rms > 0.05 && tail_rms.is_finite(),
+            "audio did not recover cleanly after non-finite burst: tail_rms={tail_rms}"
+        );
+
+        let mut lim = TruePeakLimiter::new(SR as f64);
+        let mut bad_work = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5, 0.2, 0.2];
+        lim.process_stereo_f64(&mut bad_work);
+        assert!(bad_work.iter().all(|s| s.is_finite()));
+        assert!(!soft_clip(f64::NAN).is_nan());
+        assert!(!soft_clip(f64::INFINITY).is_nan());
+        assert!(!soft_clip(f64::NEG_INFINITY).is_nan());
+    }
+
+    #[test]
+    fn auto_headroom_accounts_for_overlapping_adjacent_bands() {
+        let mut single = [0.0_f32; 10];
+        single[4] = 12.0;
+        let single_gain = compute_auto_headroom_gain(&single, 0.0);
+
+        let mut adjacent = [0.0_f32; 10];
+        adjacent[4] = 12.0;
+        adjacent[5] = 12.0;
+        let adjacent_gain = compute_auto_headroom_gain(&adjacent, 0.0);
+
+        assert!(
+            adjacent_gain < single_gain,
+            "expected adjacent +12 dB bands to attenuate more than single band: adjacent={adjacent_gain}, single={single_gain}"
+        );
+        let floor_gain = 10f64.powf(-24.0 / 20.0) - 1e-6;
+        assert!(
+            adjacent_gain >= floor_gain,
+            "adjacent gain {adjacent_gain} fell below -24 dB floor {floor_gain}"
         );
     }
 }

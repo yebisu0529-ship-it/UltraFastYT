@@ -6,6 +6,7 @@
 //! degrade to empty results or silent no-ops, never to a crash or a hung
 //! playback thread.
 
+pub mod ai;
 pub mod discord;
 pub mod error;
 pub mod lyrics;
@@ -16,6 +17,11 @@ pub(crate) mod testutil;
 
 pub use rytm_core;
 
+pub use ai::{
+    AI_SECRETS_ENTROPY, AI_SECRETS_FILE, AiChatMessage, AiChatRole, AiClient, AiProviderKind,
+    AiProviderSettings, AiSecretStore, AiToolCall, AiToolSpec, AiTurnResponse, OAuthPkceSession,
+    OAuthTokenSet, PkceChallenge, refresh_oauth_token,
+};
 pub use discord::{
     Activity, DiscordRpc, build_activity_payload, build_handshake_payload, encode_frame,
 };

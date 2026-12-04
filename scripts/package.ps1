@@ -10,6 +10,12 @@
     dist\RustYouTubeMusic-v<Version>-x86_64-pc-windows-msvc.zip and
     dist\SHA256SUMS.txt.
 
+    Install scripts are canonical in scripts\install.ps1 and
+    scripts\uninstall.ps1; when present there, package.ps1 refreshes the repo
+    root copies that the release workflow uploads as standalone release
+    assets. Staging happens in dist\.staging-*, never in %TEMP%, because the
+    archive contains executables. This script never uses -WindowStyle Hidden.
+
 .PARAMETER Version
     Version used in artifact names, for example 0.1.0. Default: 0.1.0.
 
@@ -46,7 +52,7 @@ if (-not $Version) { throw 'Version must not be empty' }
 $Root = Split-Path -Parent $PSScriptRoot
 $ReleaseDir = Join-Path $Root 'target\release'
 $Dist = Join-Path $Root 'dist'
-$Stage = Join-Path ([System.IO.Path]::GetTempPath()) ('rytm-package-' + [Guid]::NewGuid().ToString('N'))
+$Stage = Join-Path $Dist ('.staging-' + [Guid]::NewGuid().ToString('N'))
 
 if (-not $SkipBuild) {
     Push-Location $Root
@@ -70,6 +76,7 @@ $artifactSuffix = ''
 if ($MusicOnly) { $artifactSuffix = '-musiconly' }
 $zipName = "RustYouTubeMusic-v$Version-x86_64-pc-windows-msvc$artifactSuffix.zip"
 
+New-Item -ItemType Directory -Path $Dist -Force | Out-Null
 New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 
 try {
@@ -96,12 +103,35 @@ try {
         Copy-Item -LiteralPath $rytExe -Destination $stageBin -Force
     }
 
-    foreach ($fileName in @('README.md', 'README.ja.md', 'LICENSE', 'install.ps1', 'uninstall.ps1')) {
+    foreach ($fileName in @('README.md', 'README.ja.md', 'LICENSE')) {
         $src = Join-Path $Root $fileName
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination $Stage -Force
         } else {
             Write-Warning "Missing $fileName, skipping it in the archive."
+        }
+    }
+
+    # Install scripts are canonical in scripts\; the repo root copies are
+    # generated artifacts that the release workflow uploads as standalone
+    # release assets (the irm | iex one line installer downloads them).
+    foreach ($scriptName in @('install.ps1', 'uninstall.ps1')) {
+        $canonical = Join-Path $Root (Join-Path 'scripts' $scriptName)
+        $legacy = Join-Path $Root $scriptName
+        $src = $null
+        if (Test-Path -LiteralPath $canonical) {
+            $src = $canonical
+            Copy-Item -LiteralPath $canonical -Destination $legacy -Force
+            Write-Host "Refreshed $legacy from $canonical for the release workflow."
+        } elseif (Test-Path -LiteralPath $legacy) {
+            $src = $legacy
+        }
+        if ($src) {
+            Copy-Item -LiteralPath $src -Destination $Stage -Force
+        } elseif ($scriptName -eq 'install.ps1') {
+            throw "install.ps1 not found at $canonical or $legacy. The release ZIP and the one line installer need it."
+        } else {
+            Write-Warning "Missing $scriptName, skipping it in the archive."
         }
     }
 

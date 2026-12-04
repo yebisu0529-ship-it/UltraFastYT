@@ -11,11 +11,10 @@
 //! on a background worker thread — callers never block and never receive a
 //! fatal error.
 
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-
-use crate::error::Result;
 
 /// Discord IPC opcodes used by this client.
 pub mod opcode {
@@ -118,10 +117,68 @@ pub fn build_activity_payload(nonce: &str, pid: u32, activity: &Activity) -> Str
     .to_string()
 }
 
-struct Inner {
+const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+enum PendingCmd {
+    Update(Activity),
+    Disconnect,
+}
+
+struct WorkerState {
+    pending: Option<PendingCmd>,
+    disconnect_pending: bool,
+    worker_started: bool,
+    shutdown: bool,
+}
+
+struct WorkerShared {
     client_id: String,
-    /// `None` until the first successful connect; reset on any I/O failure.
-    conn: Mutex<Option<std::fs::File>>,
+    state: Mutex<WorkerState>,
+    cv: Condvar,
+}
+
+struct Inner {
+    shared: Arc<WorkerShared>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoison(&self.shared.state);
+        guard.shutdown = true;
+        self.shared.cv.notify_one();
+    }
+}
+
+/// Exponential backoff tracker (`2s -> 60s`) used when Discord is not running
+/// so absent Discord does not probe all 10 named pipes on every track change.
+struct ReconnectBackoff {
+    delay: Duration,
+    next_attempt: Option<Instant>,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            delay: RECONNECT_BACKOFF_INITIAL,
+            next_attempt: None,
+        }
+    }
+
+    fn can_attempt(&self, now: Instant) -> bool {
+        self.next_attempt.is_none_or(|at| now >= at)
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.next_attempt = Some(now + self.delay);
+        self.delay = self.delay.saturating_mul(2).min(RECONNECT_BACKOFF_MAX);
+    }
+
+    fn reset(&mut self) {
+        self.delay = RECONNECT_BACKOFF_INITIAL;
+        self.next_attempt = None;
+    }
 }
 
 /// Fire-and-forget Discord Rich Presence handle. Cheap to clone.
@@ -135,74 +192,128 @@ impl DiscordRpc {
     pub fn new(client_id: impl Into<String>) -> Self {
         Self {
             inner: Arc::new(Inner {
-                client_id: client_id.into(),
-                conn: Mutex::new(None),
+                shared: Arc::new(WorkerShared {
+                    client_id: client_id.into(),
+                    state: Mutex::new(WorkerState {
+                        pending: None,
+                        disconnect_pending: false,
+                        worker_started: false,
+                        shutdown: false,
+                    }),
+                    cv: Condvar::new(),
+                }),
             }),
         }
     }
 
-    /// Queue a presence update. Returns immediately; the work happens on a
-    /// short-lived worker thread and every failure is swallowed (logged at
-    /// trace/debug). Safe to call at any frequency.
+    /// Queue a presence update. Returns immediately; a single lazy persistent
+    /// worker delivers the latest coalesced command without blocking callers.
+    /// Rapid calls overwrite unconsumed updates rather than dropping them.
     pub fn update(&self, activity: Activity) {
-        let inner = Arc::clone(&self.inner);
-        let spawned = std::thread::Builder::new()
-            .name("rytm-discord-rpc".to_string())
-            .spawn(move || {
-                if let Err(err) = run_update(&inner, activity) {
-                    tracing::debug!(error = %err, "discord rpc update failed");
-                }
-            });
-        if let Err(err) = spawned {
-            tracing::debug!(error = %err, "discord rpc: worker thread could not be spawned");
-        }
+        let mut guard = lock_unpoison(&self.inner.shared.state);
+        guard.pending = Some(PendingCmd::Update(activity));
+        ensure_worker_started(&self.inner.shared, &mut guard);
+        self.inner.shared.cv.notify_one();
     }
 
     /// Forget the current pipe so the next update reconnects from scratch.
     pub fn disconnect(&self) {
-        if let Some(mut guard) = try_lock_conn(&self.inner.conn) {
-            *guard = None;
+        let mut guard = lock_unpoison(&self.inner.shared.state);
+        guard.pending = Some(PendingCmd::Disconnect);
+        guard.disconnect_pending = true;
+        if guard.worker_started {
+            self.inner.shared.cv.notify_one();
         }
     }
 }
 
-/// Try to take the connection lock without ever blocking: a busy lock means
-/// a previous worker is mid-update and this update can simply be skipped;
-/// poisoning is recovered from (the state is still `Option<File>`).
-fn try_lock_conn(
-    lock: &Mutex<Option<std::fs::File>>,
-) -> Option<MutexGuard<'_, Option<std::fs::File>>> {
-    match lock.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
+fn lock_unpoison<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
-fn run_update(inner: &Inner, activity: Activity) -> Result<()> {
-    let Some(mut guard) = try_lock_conn(&inner.conn) else {
-        return Ok(()); // a previous update is in flight; it wins
-    };
+fn ensure_worker_started(shared: &Arc<WorkerShared>, guard: &mut WorkerState) {
+    if guard.worker_started || guard.shutdown {
+        return;
+    }
+    let worker_shared = Arc::clone(shared);
+    match std::thread::Builder::new()
+        .name("rytm-discord-rpc".to_string())
+        .spawn(move || worker_loop(worker_shared))
+    {
+        Ok(_) => guard.worker_started = true,
+        Err(err) => {
+            tracing::debug!(error = %err, "discord rpc: worker thread could not be spawned");
+        }
+    }
+}
 
-    if guard.is_none() {
-        match imp::try_connect(&inner.client_id) {
-            Ok(sock) => *guard = Some(sock),
+fn worker_loop(shared: Arc<WorkerShared>) {
+    let mut conn: Option<std::fs::File> = None;
+    let mut backoff = ReconnectBackoff::new();
+
+    loop {
+        let (cmd, do_disconnect) = {
+            let mut guard = lock_unpoison(&shared.state);
+            while guard.pending.is_none() && !guard.disconnect_pending && !guard.shutdown {
+                guard = shared.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if guard.shutdown {
+                return;
+            }
+            (
+                guard.pending.take(),
+                std::mem::take(&mut guard.disconnect_pending),
+            )
+        };
+
+        if do_disconnect {
+            conn = None;
+            backoff.reset();
+        }
+
+        if let Some(PendingCmd::Update(activity)) = cmd {
+            process_update(&shared.client_id, &mut conn, &mut backoff, &activity);
+        }
+    }
+}
+
+fn process_update(
+    client_id: &str,
+    conn: &mut Option<std::fs::File>,
+    backoff: &mut ReconnectBackoff,
+    activity: &Activity,
+) {
+    let now = Instant::now();
+    if conn.is_none() {
+        if !backoff.can_attempt(now) {
+            tracing::trace!("discord rpc: skipping connect during backoff window");
+            return;
+        }
+        match imp::try_connect(client_id) {
+            Ok(sock) => {
+                *conn = Some(sock);
+                backoff.reset();
+            }
             Err(err) => {
-                // Discord not running (or not on Windows): stay silent.
+                // Discord not running (or not on Windows): stay silent and back off.
                 tracing::trace!(error = %err, "discord rpc unavailable");
-                return Ok(());
+                backoff.record_failure(now);
+                return;
             }
         }
     }
 
-    if let Some(sock) = guard.as_mut() {
-        if let Err(err) = imp::send_activity(sock, &activity) {
+    if let Some(sock) = conn.as_mut() {
+        if let Err(err) = imp::send_activity(sock, activity) {
             // Pipe broke: drop it so the next update reconnects.
             tracing::debug!(error = %err, "discord rpc: dropping connection after failure");
-            *guard = None;
+            *conn = None;
+            backoff.reset();
         }
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -443,5 +554,41 @@ mod tests {
         let len = u32::from_le_bytes(frame[4..8].try_into().unwrap()) as usize;
         assert_eq!(len, payload.len());
         assert_eq!(frame.len(), 8 + payload.len());
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_caps_at_60s() {
+        let start = Instant::now();
+        let mut backoff = ReconnectBackoff::new();
+        assert!(backoff.can_attempt(start));
+
+        let expected_secs = [2u64, 4, 8, 16, 32, 60, 60];
+        let mut t = start;
+        for secs in expected_secs {
+            backoff.record_failure(t);
+            assert!(!backoff.can_attempt(t + Duration::from_millis(100)));
+            t += Duration::from_secs(secs);
+            assert!(backoff.can_attempt(t), "expected ready after {secs}s");
+        }
+
+        backoff.reset();
+        assert!(backoff.can_attempt(start));
+    }
+
+    #[test]
+    fn coalesces_rapid_updates_and_disconnects() {
+        let rpc = DiscordRpc::new("test-app");
+        for i in 0..10 {
+            rpc.update(Activity {
+                details: Some(format!("track-{i}")),
+                ..Activity::default()
+            });
+        }
+        rpc.disconnect();
+        rpc.update(Activity {
+            details: Some("final-track".to_string()),
+            ..Activity::default()
+        });
+        drop(rpc);
     }
 }

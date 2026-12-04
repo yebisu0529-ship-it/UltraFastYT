@@ -46,6 +46,15 @@
     return q;
   }
 
+  // Bounded memoization: repeat capability probes (quality re-ranking, prefetched loads) cost 0ms.
+  const MEDIA_CAPABILITY_CACHE = new Map();
+  const MEDIA_CAPABILITY_CACHE_MAX = 48;
+
+  // Client-side stream catalog cache for instant video binding on prefetched/hovered cards.
+  const STREAM_CATALOG_CACHE = new Map();
+  const STREAM_CATALOG_CACHE_MAX = 24;
+  const STREAM_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+
   function codecFamily(fmt) {
     const c = String((fmt && (fmt.codec || fmt.mime_type)) || "").toLowerCase();
     if (c.includes("avc1") || c.includes("h264")) return "avc1";
@@ -61,18 +70,43 @@
       : fam === "av01"
         ? 'video/mp4; codecs="av01.0.08M.08"'
         : 'video/mp4; codecs="avc1.640028"';
-    const contentType = fmt.mime_type || defaultMime;
 
+    // Build a proper contentType: append "; codecs=..." when the mime type lacks it
+    // but the format carries a concrete codec string.
+    let mime = String(fmt.mime_type || "").trim();
+    const codec = String(fmt.codec || "").trim();
+    if (mime && !/codecs\s*=/i.test(mime) && codec) {
+      mime = `${mime}; codecs="${codec}"`;
+    }
+    const contentType = mime || defaultMime;
+
+    const width = Math.max(16, Number(fmt.width) || 1920);
+    const height = Math.max(16, Number(fmt.height) || 1080);
+    const fps = Math.max(1, Number(fmt.fps) || 30);
+    const cacheKey = `${contentType}|${width}x${height}@${fps}`;
+    const cached = MEDIA_CAPABILITY_CACHE.get(cacheKey);
+    if (cached) return cached;
+
+    const result = await probeMediaCapabilityUncached(fam, contentType, fmt, width, height, fps);
+    MEDIA_CAPABILITY_CACHE.set(cacheKey, result);
+    while (MEDIA_CAPABILITY_CACHE.size > MEDIA_CAPABILITY_CACHE_MAX) {
+      const oldest = MEDIA_CAPABILITY_CACHE.keys().next().value;
+      MEDIA_CAPABILITY_CACHE.delete(oldest);
+    }
+    return result;
+  }
+
+  async function probeMediaCapabilityUncached(fam, contentType, fmt, width, height, fps) {
     if (navigator.mediaCapabilities && typeof navigator.mediaCapabilities.decodingInfo === "function") {
       try {
         const res = await navigator.mediaCapabilities.decodingInfo({
           type: "file",
           video: {
             contentType,
-            width: Math.max(16, Number(fmt.width) || 1920),
-            height: Math.max(16, Number(fmt.height) || 1080),
+            width,
+            height,
             bitrate: Math.max(100000, Number(fmt.bitrate) || 2500000),
-            framerate: Math.max(1, Number(fmt.fps) || 30)
+            framerate: fps
           }
         });
         return {
@@ -116,9 +150,9 @@
     }
 
     if (h <= 1080) {
-      if (fam === "avc1") score += 180;
-      else if (fam === "vp9") score += 90;
-      else if (fam === "av01") score += 40;
+      if (fam === "avc1") score += cap.supported ? 240 : -5000;
+      else if (fam === "vp9") score += cap.supported ? 120 : -5000;
+      else if (fam === "av01") score += cap.supported ? 30 : -5000;
     } else {
       if (fam === "vp9") score += 180;
       else if (fam === "av01") score += 160;
@@ -204,9 +238,16 @@
     return cues;
   }
 
+  function normalizeSnapState(snap) {
+    if (!snap) return "";
+    if (typeof snap.status === "string") return snap.status.toLowerCase();
+    if (snap.status && typeof snap.status.state === "string") return snap.status.state.toLowerCase();
+    if (typeof snap.state === "string") return snap.state.toLowerCase();
+    return "";
+  }
+
   function isPlayingState(snap) {
-    if (!snap || !snap.status) return false;
-    return snap.status === "playing" || snap.status.state === "playing";
+    return normalizeSnapState(snap) === "playing";
   }
 
   class YouTubeCinemaAxis {
@@ -229,6 +270,11 @@
       this.homeSections = [];
       this.homeLoaded = false;
       this.homeLoading = false;
+      this.homeContinuation = null;
+      this.homeLoadingMore = false;
+      this.homeObserver = null;
+      this.homeFeedSeq = 0;
+      this.lastMirroredMuxedState = null;
       this.related = [];
       this.searchResults = [];
       this.lastSearchQuery = "";
@@ -296,6 +342,8 @@
       this.cornerMiniActive = false;
       this.cornerMiniSlot = null;
       this.videoElRef = null;
+      this.loopSingle = false;
+      this.streamPrefetchInflight = new Set();
       this.scrubbing = false;
       this.previewPosMs = 0;
       this.previewPlaying = false;
@@ -324,9 +372,10 @@
       }
 
       document.addEventListener("fullscreenchange", () => {
+        const active = Boolean(document.fullscreenElement);
+        RYTM.api?.ipc?.("fullscreen", { enabled: active });
         const fsBtn = this.root?.querySelector("#ytFullscreenBtn");
         if (fsBtn) {
-          const active = Boolean(document.fullscreenElement);
           fsBtn.classList.toggle("active", active);
         }
       });
@@ -456,6 +505,7 @@
     }
 
     deactivate() {
+      this.disconnectHomeObserver();
       this.saveCurrentProgress(true);
       const videoEl = this.getVideoEl();
       if (videoEl && !videoEl.paused && !this.cornerMiniActive) {
@@ -656,8 +706,20 @@
       };
 
       this.currentVideo = seed;
+      this.lastMirroredMuxedState = null;
       this.previewPosMs = this.stream.pendingSeekMs;
       this.activeTab = "cinema";
+      this.disconnectHomeObserver();
+      // Bug fix: renderShell() mounts #ytCinemaContainer hidden while cinema is not the
+      // active tab. Flip visibility explicitly here so a fresh load paints the Cinema
+      // stage immediately (existing #ytVideoEl DOM is preserved by ensureCinemaDom()).
+      const cinemaWrap = this.root?.querySelector("#ytCinemaContainer");
+      const tabWrap = this.root?.querySelector("#ytTabContainer");
+      if (cinemaWrap) cinemaWrap.classList.remove("hidden");
+      if (tabWrap) tabWrap.classList.add("hidden");
+      const mainContent = document.getElementById("mainContent");
+      if (mainContent) mainContent.scrollTop = 0;
+      if (this.root) this.root.scrollTop = 0;
       this.syncTabButtons();
       this.ensureCinemaDom();
       this.syncCinemaMetaDom();
@@ -728,6 +790,42 @@
       RYTM.api.prefetchMedia(next.id, true, this.prefetchAbort.signal).catch(() => {});
     }
 
+    getCachedStreamCatalog(id) {
+      if (!id) return null;
+      const entry = STREAM_CATALOG_CACHE.get(id);
+      if (!entry) return null;
+      if (Date.now() - entry.at > STREAM_CATALOG_CACHE_TTL_MS) {
+        STREAM_CATALOG_CACHE.delete(id);
+        return null;
+      }
+      return entry.catalog;
+    }
+
+    cacheStreamCatalog(id, catalog) {
+      if (!id || !catalog || !Array.isArray(catalog.formats) || !catalog.formats.length) return;
+      STREAM_CATALOG_CACHE.delete(id);
+      STREAM_CATALOG_CACHE.set(id, { catalog, at: Date.now() });
+      while (STREAM_CATALOG_CACHE.size > STREAM_CATALOG_CACHE_MAX) {
+        const oldest = STREAM_CATALOG_CACHE.keys().next().value;
+        STREAM_CATALOG_CACHE.delete(oldest);
+      }
+    }
+
+    prefetchVideo(id) {
+      if (!id || typeof RYTM.api?.getYoutubeStreams !== "function") return;
+      if (this.getCachedStreamCatalog(id) || this.streamPrefetchInflight.has(id)) return;
+      this.streamPrefetchInflight.add(id);
+      const jobs = [
+        RYTM.api.getYoutubeStreams(id)
+          .then((catalog) => this.cacheStreamCatalog(id, catalog))
+          .catch(() => {})
+      ];
+      if (typeof RYTM.api?.prefetchMedia === "function") {
+        jobs.push(RYTM.api.prefetchMedia(id, true).catch(() => {}));
+      }
+      Promise.all(jobs).finally(() => this.streamPrefetchInflight.delete(id));
+    }
+
     async resolveAndBindVideo(id, startPositionMs, seq) {
       if (RYTM.api.previewMode) {
         try {
@@ -749,10 +847,32 @@
         return;
       }
 
+      // Cache hit: bind <video> immediately without a network round-trip.
+      const cachedCatalog = this.getCachedStreamCatalog(id);
+      if (cachedCatalog) {
+        const cachedRanked = await rankStreamCandidates(
+          cachedCatalog?.formats,
+          this.stream.preferredQuality,
+          this.stream.videoMode
+        );
+        if (seq !== this.loadSeq) return;
+        this.stream.catalog = cachedCatalog;
+        if (Array.isArray(cachedCatalog?.captions) && cachedCatalog.captions.length && !this.captions.tracks.length) {
+          this.captions.tracks = cachedCatalog.captions;
+          this.syncCaptionControls();
+        }
+        this.stream.candidates = cachedRanked;
+        this.stream.candidateIdx = 0;
+        this.loadingVideoId = null;
+        this.bindCandidateAt(0, startPositionMs, seq);
+        return;
+      }
+
       let ranked = [];
       try {
         const catalog = await RYTM.api.getYoutubeStreams(id);
         if (seq !== this.loadSeq) return;
+        this.cacheStreamCatalog(id, catalog);
         this.stream.catalog = catalog;
         if (Array.isArray(catalog?.captions) && catalog.captions.length) {
           this.captions.tracks = catalog.captions;
@@ -822,12 +942,7 @@
       this.stream.pendingSeekMs = typeof startPositionMs === "number" ? Math.max(0, startPositionMs) : 0;
       this.stream.pendingAutoplay = preservePlayState;
 
-      const url = candidate?.format?.itag
-        ? RYTM.api.videoStreamUrl(this.currentVideo.id, {
-            itag: candidate.format.itag,
-            quality: candidate.format.height ? `${candidate.format.height}p` : this.stream.preferredQuality
-          })
-        : RYTM.api.videoStreamUrl(this.currentVideo.id, { quality: this.stream.preferredQuality });
+      const url = this.buildCandidateStreamUrl(candidate);
 
       this.applyAudioOwnershipToElement(videoEl);
       this.setOverlayState({ loading: true, error: null });
@@ -887,7 +1002,114 @@
       const desired = this.stream.candidates[0]?.format || null;
       if (prevItag && desired?.itag && prevItag === desired.itag) return;
 
+      // Glitch-free switch: stage the new stream on a hidden element while the current
+      // <video> keeps playing, then swap once the staged stream is ready to paint.
+      const liveEl = this.getVideoEl();
+      if (
+        liveEl &&
+        !this.cornerMiniActive &&
+        !this.scrubbing &&
+        liveEl.readyState >= 1 &&
+        liveEl.getAttribute("src")
+      ) {
+        const swapped = await this.stageQualitySwap(desired, wasPlaying, seq);
+        if (swapped) return;
+      }
+
       this.bindCandidateAt(0, exactPosMs, seq, wasPlaying);
+    }
+
+    buildCandidateStreamUrl(candidate) {
+      const fmt = candidate?.format || null;
+      if (fmt?.itag) {
+        return RYTM.api.videoStreamUrl(this.currentVideo.id, {
+          itag: fmt.itag,
+          quality: fmt.height ? `${fmt.height}p` : this.stream.preferredQuality
+        });
+      }
+      return RYTM.api.videoStreamUrl(this.currentVideo.id, { quality: this.stream.preferredQuality });
+    }
+
+    async stageQualitySwap(candidate, wasPlaying, seq) {
+      const oldEl = this.getVideoEl();
+      const frame = this.root?.querySelector("#ytPlayerFrame");
+      if (!oldEl || !frame || !this.currentVideo || !candidate?.format?.itag) return false;
+
+      const stage = document.createElement("video");
+      stage.className = oldEl.className;
+      stage.playsInline = true;
+      stage.preload = "auto";
+      stage.muted = true; // muted staging sidesteps autoplay policy; ownership re-applied after the swap
+      stage.src = this.buildCandidateStreamUrl(candidate);
+      stage.load();
+
+      const ready = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(ok);
+        };
+        const onMeta = () => {
+          const targetSec = this.getCurrentPositionMs() / 1000;
+          if (Number.isFinite(stage.duration) && stage.duration > 0) {
+            stage.currentTime = Math.min(stage.duration, Math.max(0, targetSec));
+          }
+        };
+        const onData = () => finish(true);
+        stage.addEventListener("loadedmetadata", onMeta);
+        stage.addEventListener("loadeddata", onData);
+        stage.addEventListener("canplay", onData);
+        stage.addEventListener("error", () => finish(false));
+        const timer = setTimeout(() => finish(stage.readyState >= 2 && stage.videoWidth > 0), 4500);
+      });
+
+      const usable = ready && stage.readyState >= 2 && stage.videoWidth > 0;
+      if (seq !== this.loadSeq || !usable) {
+        try { stage.pause(); } catch (_) {}
+        try { stage.removeAttribute("src"); stage.load(); } catch (_) {}
+        stage.remove();
+        return false;
+      }
+
+      // Re-align accurately to the live position right before the swap.
+      const targetSec = this.getCurrentPositionMs() / 1000;
+      if (Number.isFinite(stage.duration) && stage.duration > 0) {
+        stage.currentTime = Math.min(stage.duration, Math.max(0, targetSec));
+      }
+      if (wasPlaying || this.stream.pendingAutoplay) stage.play().catch(() => {});
+
+      frame.replaceChild(stage, oldEl);
+      stage.id = "ytVideoEl";
+      this.videoElRef = stage;
+      oldEl.querySelectorAll("track").forEach((t) => stage.appendChild(t));
+      stage.querySelectorAll("track").forEach((t) => { if (t.track) t.track.mode = "hidden"; });
+      this.applyAudioOwnershipToElement(stage);
+      this.stream.pendingSeekMs = null;
+      if (wasPlaying) this.stream.pendingAutoplay = true;
+      try { oldEl.cancelVideoFrameCallback?.(this.sync.rvfcId); } catch (_) {}
+      this.bindVideoElementEvents(stage);
+      this.startSyncLoop();
+
+      // Release the replaced element and its WebAudio tap.
+      this.stopAudioTap();
+      if (this.audioTap.source) {
+        try { this.audioTap.source.disconnect(); } catch (_) {}
+        this.audioTap.source = null;
+      }
+      try { oldEl.pause(); } catch (_) {}
+      try { oldEl.removeAttribute("src"); oldEl.load(); } catch (_) {}
+      oldEl.remove();
+
+      this.setOverlayState({ loading: false, error: null });
+      this.syncQualityUi();
+      this.syncVolumeUi();
+      this.syncPlayPauseUi();
+      this.syncModeBadgeUi();
+      this.updateBufferedHud();
+      this.updateTimelineHud();
+      return true;
     }
 
     handleVideoLoadError() {
@@ -958,10 +1180,27 @@
           this.applyAudioOwnershipToElement(videoEl);
           if (this.isSyncedNative()) {
             const shouldPlay = isPlayingState(snap);
-            if (shouldPlay && videoEl.paused && videoEl.readyState >= 2) {
-              videoEl.play().catch(() => {});
+            if (shouldPlay && videoEl.paused) {
+              // Latch autoplay so media load events resume as soon as data is available.
+              this.stream.pendingAutoplay = true;
+              if (videoEl.readyState >= 1) videoEl.play().catch(() => {});
             } else if (!shouldPlay && !videoEl.paused) {
               videoEl.pause();
+              this.stream.pendingAutoplay = false;
+            }
+          } else if (snap.current_video && this.currentVideo && snap.current_video.id === this.currentVideo.id) {
+            const snapState = normalizeSnapState(snap);
+            if (snapState && snapState !== this.lastMirroredMuxedState) {
+              this.lastMirroredMuxedState = snapState;
+              if (snapState === "paused" || snapState === "stopped") {
+                this.stream.pendingAutoplay = false;
+                if (!videoEl.paused) videoEl.pause();
+              } else if (isPlayingState(snap)) {
+                this.stream.pendingAutoplay = true;
+                if (videoEl.paused && videoEl.readyState >= 1) {
+                  videoEl.play().catch(() => {});
+                }
+              }
             }
           }
           if (modeChanged && nextMode === "audio_only") {
@@ -1015,10 +1254,13 @@
       if (this.isSyncedNative()) {
         const videoEl = this.getVideoEl();
         if (videoEl) {
-          if (frame.running && videoEl.paused && videoEl.readyState >= 2) {
-            videoEl.play().catch(() => {});
+          if (frame.running && videoEl.paused) {
+            // Latch autoplay so media load events resume as soon as data is available.
+            this.stream.pendingAutoplay = true;
+            if (videoEl.readyState >= 1) videoEl.play().catch(() => {});
           } else if (!frame.running && !videoEl.paused) {
             videoEl.pause();
+            this.stream.pendingAutoplay = false;
           }
         }
         this.syncPlayPauseUi();
@@ -1264,6 +1506,21 @@
       this.setVolume(this.volumeState.volume, !this.volumeState.muted);
     }
 
+    toggleLoopSingle() {
+      this.loopSingle = !this.loopSingle;
+      this.syncLoopUi();
+      if (!this.loopSingle || !this.currentVideo) return;
+      const videoEl = this.getVideoEl();
+      if (!videoEl || !videoEl.ended) return;
+      // Loop was enabled while the video had already finished — restart it immediately.
+      this.stream.pendingAutoplay = true;
+      this.seekToMs(0);
+      this.maybeAutoplayVideo(videoEl);
+      if (!RYTM.api.previewMode && !this.isBackendOrLocalPlaying()) {
+        RYTM.api.resume().then((snap) => snap && this.onBackendState(snap)).catch(() => {});
+      }
+    }
+
     setPlaybackRate(rate) {
       const next = Math.max(0.25, Math.min(4.0, Number(rate) || 1.0));
       this.playbackRate = next;
@@ -1285,8 +1542,10 @@
     toggleFullscreen() {
       const frame = this.root?.querySelector("#ytPlayerFrame");
       if (!frame) return;
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {});
+      const entering = !document.fullscreenElement;
+      RYTM.api?.ipc?.("fullscreen", { enabled: entering });
+      if (!entering) {
+        document.exitFullscreen?.().catch(() => {});
       } else if (frame.requestFullscreen) {
         frame.requestFullscreen().catch(() => {});
       }
@@ -1430,6 +1689,11 @@
       if (lower === "j") {
         e.preventDefault();
         this.seekByMs(-10000);
+        return true;
+      }
+      if (lower === "l" && e.shiftKey) {
+        e.preventDefault();
+        this.toggleLoopSingle();
         return true;
       }
       if (lower === "l") {
@@ -1581,6 +1845,9 @@
 
       this.syncTabButtons();
       const isCinema = this.activeTab === "cinema";
+      if (isCinema || this.activeTab !== "home") {
+        this.disconnectHomeObserver();
+      }
       cinemaWrap.classList.toggle("hidden", !isCinema);
       tabWrap.classList.toggle("hidden", isCinema);
 
@@ -1616,7 +1883,7 @@
           <div class="yt-stage-card ${this.theater ? "theater" : ""}">
             <canvas class="yt-glow-canvas" id="ytGlowCanvas" width="320" height="180"></canvas>
             <div class="yt-player-frame ${this.theater ? "theater" : ""}" id="ytPlayerFrame">
-              <video class="yt-video" id="ytVideoEl" playsinline preload="metadata"></video>
+              <video class="yt-video" id="ytVideoEl" playsinline preload="auto"></video>
               <div class="yt-preview-poster hidden" id="ytPreviewPoster">
                 <img id="ytPosterImg" src="" alt="" style="width:160px;border-radius:12px;border:1px solid var(--border-strong)">
                 <div id="ytPosterTitle" style="font-weight:650;font-size:15px"></div>
@@ -1658,6 +1925,7 @@
                     ${RATES.map((r) => `<option value="${r}">${r.toFixed(2).replace(/\.00$/, "")}×</option>`).join("")}
                   </select>
                   <button class="btn btn-sm" id="ytAbBtn" type="button"></button>
+                  <button class="btn btn-sm" id="ytLoopBtn" type="button" title="Loop Video (Shift+L)">↻</button>
                   <button class="btn btn-sm" id="ytCcBtn" type="button" title="Captions (C)">CC</button>
                   <select class="tb-pill-btn hidden" id="ytCcLangSelect" aria-label="Caption Language" style="cursor:pointer"></select>
                   <button class="btn btn-sm" id="ytPipBtn" type="button" title="Picture-in-Picture">PiP</button>
@@ -1722,9 +1990,11 @@
         if (v.published_text) metaParts.push(escapeHtml(v.published_text));
         if (this.videoMeta?.like_count_text) metaParts.push(`♥ ${escapeHtml(this.videoMeta.like_count_text)}`);
         if (this.videoMeta?.is_live) metaParts.push("LIVE");
-        const chanId = v.channel_id || v.channel;
+        const chanId = v.channel_id || null;
         const chanHtml = v.channel
-          ? `<button class="yt-channel-link" id="ytOpenChannelBtn" type="button" style="color:var(--text-primary);font-weight:600;padding:0;background:none;border:none;cursor:pointer;text-decoration:underline;text-underline-offset:2px">${escapeHtml(v.channel)}</button>`
+          ? (chanId
+            ? `<button class="yt-channel-link" id="ytOpenChannelBtn" type="button" style="color:var(--text-primary);font-weight:600;padding:0;background:none;border:none;cursor:pointer;text-decoration:underline;text-underline-offset:2px">${escapeHtml(v.channel)}</button>`
+            : `<span style="color:var(--text-primary);font-weight:600">${escapeHtml(v.channel)}</span>`)
           : "";
         subEl.innerHTML = [chanHtml, ...metaParts].filter(Boolean).join(" · ");
         subEl.querySelector("#ytOpenChannelBtn")?.addEventListener("click", () => {
@@ -1734,9 +2004,12 @@
 
       const subBtn = this.root.querySelector("#ytSubBtn");
       const wlBtn = this.root.querySelector("#ytWatchLaterBtn");
-      const isSub = this.subscriptions.some((s) => s.channel_id === (v.channel_id || v.channel));
+      const channelId = v.channel_id || null;
+      const isSub = Boolean(channelId && this.subscriptions.some((s) => s.channel_id === channelId));
       const isSaved = this.watchLater.some((w) => w.id === v.id);
       if (subBtn) {
+        subBtn.classList.toggle("hidden", !channelId);
+        subBtn.disabled = !channelId;
         subBtn.classList.toggle("btn-accent", isSub);
         subBtn.textContent = isSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
       }
@@ -1818,8 +2091,15 @@
 
     syncPlayPauseUi() {
       const btn = this.root?.querySelector("#ytPlayPauseBtn");
-      if (!btn) return;
-      btn.textContent = this.isBackendOrLocalPlaying() ? "❚❚" : "▶";
+      if (btn) {
+        btn.textContent = this.isBackendOrLocalPlaying() ? "❚❚" : "▶";
+      }
+      this.syncLoopUi();
+    }
+
+    syncLoopUi() {
+      const loopBtn = this.root?.querySelector("#ytLoopBtn");
+      if (loopBtn) loopBtn.classList.toggle("btn-accent", Boolean(this.loopSingle));
     }
 
     syncVolumeUi() {
@@ -1861,6 +2141,7 @@
       } else {
         badge.classList.add("hidden");
       }
+      this.syncLoopUi();
     }
 
     syncCaptionControls() {
@@ -1887,68 +2168,7 @@
       const frame = this.root.querySelector("#ytPlayerFrame");
       const scrubber = this.root.querySelector("#ytScrubber");
 
-      if (videoEl) {
-        videoEl.addEventListener("loadedmetadata", () => {
-          const seekMs = this.stream.pendingSeekMs;
-          this.stream.pendingSeekMs = null;
-          if (typeof seekMs === "number" && seekMs > 0 && Number.isFinite(videoEl.duration)) {
-            videoEl.currentTime = Math.min(videoEl.duration, seekMs / 1000);
-          }
-          if (this.stream.pendingAutoplay && (!this.isSyncedNative() || this.isBackendOrLocalPlaying())) {
-            videoEl.play().catch(() => {});
-          }
-          this.updateBufferedHud();
-          this.updateTimelineHud();
-        });
-
-        videoEl.addEventListener("canplay", () => {
-          this.setOverlayState({ loading: false, error: null });
-        });
-        videoEl.addEventListener("playing", () => {
-          this.setOverlayState({ loading: false, error: null });
-          this.syncPlayPauseUi();
-          this.ensureAudioTap();
-        });
-        videoEl.addEventListener("waiting", () => {
-          if (!this.stream.audioOnly) this.setOverlayState({ loading: true, error: null });
-        });
-        videoEl.addEventListener("stalled", () => {
-          if (!this.stream.audioOnly && videoEl.readyState < 3) {
-            this.setOverlayState({ loading: true, error: null });
-          }
-        });
-        videoEl.addEventListener("progress", () => this.updateBufferedHud());
-        videoEl.addEventListener("timeupdate", () => {
-          if (this.isSyncedNative()) return;
-          const posMs = Math.floor((videoEl.currentTime || 0) * 1000);
-          if (this.abLoop && posMs >= this.abLoop[1]) {
-            videoEl.currentTime = this.abLoop[0] / 1000;
-          }
-          this.checkSponsorBlock(posMs);
-          this.updateTimelineHud();
-        });
-        videoEl.addEventListener("play", () => {
-          this.syncPlayPauseUi();
-          this.ensureAudioTap();
-        });
-        videoEl.addEventListener("pause", () => {
-          this.syncPlayPauseUi();
-          this.stopAudioTap();
-          this.saveCurrentProgress(true);
-        });
-        videoEl.addEventListener("ended", () => {
-          this.saveCurrentProgress(true);
-          if (this.abLoop) {
-            this.seekToMs(this.abLoop[0]);
-            return;
-          }
-          if (this.currentVideo && this.sync.endedReportedEpoch !== this.sync.syncEpoch) {
-            this.sync.endedReportedEpoch = this.sync.syncEpoch;
-            RYTM.api.videoEnded(this.currentVideo.id, this.sync.syncEpoch).catch(() => {});
-          }
-        });
-        videoEl.addEventListener("error", () => this.handleVideoLoadError());
-      }
+      this.bindVideoElementEvents(videoEl);
 
       frame?.addEventListener("dblclick", (e) => {
         if (e.target.closest("button, select, input")) return;
@@ -2045,6 +2265,7 @@
         this.renderScrubMarkers();
       });
 
+      this.root.querySelector("#ytLoopBtn")?.addEventListener("click", () => this.toggleLoopSingle());
       this.root.querySelector("#ytCcBtn")?.addEventListener("click", () => this.toggleCaptions());
       this.root.querySelector("#ytCcLangSelect")?.addEventListener("change", (e) => {
         this.toggleCaptions(e.target.value);
@@ -2069,12 +2290,12 @@
 
       this.root.querySelector("#ytSubBtn")?.addEventListener("click", async (e) => {
         const v = this.currentVideo;
-        if (!v) return;
+        const cid = v?.channel_id || null;
+        if (!cid) return;
         const btn = e.currentTarget;
-        const cid = v.channel_id || v.channel;
         const exists = this.subscriptions.some((s) => s.channel_id === cid);
         if (exists) await RYTM.api.unsubscribeChannel(cid).catch(() => {});
-        else await RYTM.api.subscribeChannel({ channel_id: cid, name: v.channel, avatar_url: v.channel_avatar || null }).catch(() => {});
+        else await RYTM.api.subscribeChannel({ channel_id: cid, name: v.channel || cid, avatar_url: v.channel_avatar || null }).catch(() => {});
         await this.loadSubscriptions();
         const nowSub = this.subscriptions.some((s) => s.channel_id === cid);
         btn.classList.toggle("btn-accent", nowSub);
@@ -2093,6 +2314,98 @@
         btn.classList.toggle("btn-accent", nowSaved);
         btn.textContent = nowSaved ? tr("yt_saved", "Saved") : tr("yt_save_later", "Watch Later");
       });
+    }
+
+    bindVideoElementEvents(videoEl) {
+      if (!videoEl) return;
+
+      videoEl.addEventListener("loadedmetadata", () => {
+        const seekMs = this.stream.pendingSeekMs;
+        this.stream.pendingSeekMs = null;
+        if (typeof seekMs === "number" && seekMs > 0 && Number.isFinite(videoEl.duration)) {
+          videoEl.currentTime = Math.min(videoEl.duration, seekMs / 1000);
+        }
+        this.maybeAutoplayVideo(videoEl);
+        this.updateBufferedHud();
+        this.updateTimelineHud();
+      });
+
+      videoEl.addEventListener("loadeddata", () => {
+        // First frame is decodable: stop hiding the stage behind the loading overlay even
+        // while the synced backend still reports "loading".
+        this.setOverlayState({ loading: false, error: null });
+        this.maybeAutoplayVideo(videoEl);
+        this.updateBufferedHud();
+      });
+      videoEl.addEventListener("canplay", () => {
+        this.setOverlayState({ loading: false, error: null });
+        this.maybeAutoplayVideo(videoEl);
+      });
+      videoEl.addEventListener("playing", () => {
+        this.setOverlayState({ loading: false, error: null });
+        this.syncPlayPauseUi();
+        this.ensureAudioTap();
+      });
+      videoEl.addEventListener("waiting", () => {
+        if (!this.stream.audioOnly) this.setOverlayState({ loading: true, error: null });
+      });
+      videoEl.addEventListener("stalled", () => {
+        if (!this.stream.audioOnly && videoEl.readyState < 3) {
+          this.setOverlayState({ loading: true, error: null });
+        }
+      });
+      videoEl.addEventListener("progress", () => this.updateBufferedHud());
+      videoEl.addEventListener("timeupdate", () => {
+        if (this.isSyncedNative()) return;
+        const posMs = Math.floor((videoEl.currentTime || 0) * 1000);
+        if (this.abLoop && posMs >= this.abLoop[1]) {
+          videoEl.currentTime = this.abLoop[0] / 1000;
+        }
+        this.checkSponsorBlock(posMs);
+        this.updateTimelineHud();
+      });
+      videoEl.addEventListener("play", () => {
+        this.syncPlayPauseUi();
+        this.ensureAudioTap();
+      });
+      videoEl.addEventListener("pause", () => {
+        this.syncPlayPauseUi();
+        this.stopAudioTap();
+        this.saveCurrentProgress(true);
+      });
+      videoEl.addEventListener("ended", () => {
+        this.saveCurrentProgress(true);
+        if (this.abLoop) {
+          this.seekToMs(this.abLoop[0]);
+          return;
+        }
+        if (this.loopSingle) {
+          // Single-video loop: restart locally instead of reporting EOF to the backend.
+          this.stream.pendingAutoplay = true;
+          this.seekToMs(0);
+          if (!this.isSyncedNative()) {
+            videoEl.play().catch(() => {});
+            RYTM.api.resume().catch(() => {});
+          } else {
+            this.maybeAutoplayVideo(videoEl);
+            if (!this.isBackendOrLocalPlaying()) {
+              RYTM.api.resume().then((snap) => snap && this.onBackendState(snap)).catch(() => {});
+            }
+          }
+          return;
+        }
+        if (this.currentVideo && this.sync.endedReportedEpoch !== this.sync.syncEpoch) {
+          this.sync.endedReportedEpoch = this.sync.syncEpoch;
+          RYTM.api.videoEnded(this.currentVideo.id, this.sync.syncEpoch).catch(() => {});
+        }
+      });
+      videoEl.addEventListener("error", () => this.handleVideoLoadError());
+    }
+
+    maybeAutoplayVideo(videoEl) {
+      if (!videoEl || !this.stream.pendingAutoplay) return;
+      if (!(!this.isSyncedNative() || this.isBackendOrLocalPlaying())) return;
+      if (videoEl.paused) videoEl.play().catch(() => {});
     }
 
     renderScrubMarkers() {
@@ -2156,6 +2469,11 @@
       body.innerHTML = visibleRelated.map((item) => {
         const prog = this.progressMap.get(item.id);
         const progPct = progressPercent(prog);
+        const isLive = Boolean(item.is_live || item.live);
+        const durMs = Number(item.duration_ms);
+        const durHtml = isLive
+          ? `<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">LIVE</div>`
+          : (durMs > 0 ? `<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">${fmtTime(durMs)}</div>` : "");
         return `
         <div class="yt-related-item" data-rel-id="${escapeAttr(item.id)}">
           <div style="position:relative;overflow:hidden;border-radius:7px">
@@ -2165,7 +2483,7 @@
           <div style="min-width:0">
             <div style="font-size:12.5px;font-weight:600;line-height:1.3">${escapeHtml(item.title)}</div>
             <div class="section-sub truncate" style="margin-top:3px">${escapeHtml(item.channel)}</div>
-            <div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">${fmtTime(item.duration_ms)}</div>
+            ${durHtml}
           </div>
         </div>
       `;
@@ -2175,6 +2493,9 @@
       body.querySelectorAll("[data-rel-id]").forEach((el) => {
         const id = el.dataset.relId;
         RYTM.app?.attachPrefetchHandlers?.(el, () => id, true);
+        el.addEventListener("pointerenter", () => this.prefetchVideo(id));
+        el.addEventListener("focus", () => this.prefetchVideo(id));
+        el.addEventListener("pointerdown", () => this.prefetchVideo(id));
         el.addEventListener("click", () => {
           this.loadVideoById(id, null, { videoHint: relMap.get(id) || null });
         });
@@ -2189,6 +2510,9 @@
       mount.querySelectorAll("[data-vid-id]").forEach((el) => {
         const id = el.dataset.vidId;
         RYTM.app?.attachPrefetchHandlers?.(el, () => id, true);
+        el.addEventListener("pointerenter", () => this.prefetchVideo(id));
+        el.addEventListener("focus", () => this.prefetchVideo(id));
+        el.addEventListener("pointerdown", () => this.prefetchVideo(id));
         el.addEventListener("click", () => {
           this.loadVideoById(id, null, { videoHint: itemMap.get(id) || null });
         });
@@ -2244,14 +2568,34 @@
         }
       }).catch(() => {
         if (this.commentsLoadingId === vid) this.commentsLoadingId = null;
-        this.commentsCache.set(vid, []);
         if (this.currentVideo?.id === vid && this.drawerMode === "comments") {
-          this.renderDrawerBody();
+          const curBody = this.root?.querySelector("#ytDrawerBody");
+          if (curBody) {
+            curBody.innerHTML = `
+              <div class="section-sub" style="padding:12px 4px;display:flex;flex-direction:column;gap:8px;align-items:flex-start">
+                <span>${escapeHtml(tr("yt_comments_error", "Failed to load comments."))}</span>
+                <button class="btn btn-sm" id="ytCommentsRetryBtn" type="button">${escapeHtml(tr("yt_retry", "Retry"))}</button>
+              </div>
+            `;
+            curBody.querySelector("#ytCommentsRetryBtn")?.addEventListener("click", () => {
+              if (this.currentVideo?.id === vid && this.drawerMode === "comments") {
+                this.renderCommentsDrawer(curBody, this.currentVideo);
+              }
+            });
+          }
         }
       });
     }
 
+    disconnectHomeObserver() {
+      if (this.homeObserver) {
+        try { this.homeObserver.disconnect(); } catch (_) {}
+        this.homeObserver = null;
+      }
+    }
+
     renderHomeTab(mount) {
+      this.disconnectHomeObserver();
       if (this.homeLoading && !this.homeSections.length) {
         mount.innerHTML = `<div class="section-sub" style="padding:24px">${escapeHtml(tr("yt_loading_home", "Loading YouTube feed..."))}</div>`;
         return;
@@ -2268,6 +2612,14 @@
       const allItems = new Map();
       sections.forEach((s) => s.items.forEach((v) => allItems.set(v.id, v)));
 
+      const loadMoreHtml = this.homeContinuation ? `
+        <div id="ytHomeLoadMoreWrap" style="display:flex;justify-content:center;padding:18px 0 8px">
+          <button class="btn btn-sm" id="ytHomeLoadMoreBtn" type="button"${this.homeLoadingMore ? " disabled" : ""}>
+            ${escapeHtml(this.homeLoadingMore ? tr("yt_loading", "Loading...") : tr("yt_load_more", "Load more"))}
+          </button>
+        </div>
+      ` : "";
+
       mount.innerHTML = `
         <div style="display:flex;flex-direction:column;gap:20px">
           ${sections.map((sec) => `
@@ -2279,8 +2631,27 @@
             </div>
           `).join("")}
         </div>
+        ${loadMoreHtml}
       `;
       this.bindVideoCardEvents(mount, allItems);
+
+      const loadMoreWrap = mount.querySelector("#ytHomeLoadMoreWrap");
+      const loadMoreBtn = mount.querySelector("#ytHomeLoadMoreBtn");
+      if (loadMoreBtn) {
+        loadMoreBtn.addEventListener("click", () => this.loadMoreHomeFeed());
+      }
+      if (loadMoreWrap && this.homeContinuation && typeof IntersectionObserver === "function") {
+        this.homeObserver = new IntersectionObserver((entries) => {
+          if (this.activeTab !== "home") return;
+          if (entries.some((entry) => entry.isIntersecting)) {
+            this.loadMoreHomeFeed();
+          }
+        }, {
+          root: document.getElementById("mainContent") || null,
+          rootMargin: "320px"
+        });
+        this.homeObserver.observe(loadMoreWrap);
+      }
     }
 
     renderSearchTab(mount) {
@@ -2448,17 +2819,79 @@
 
     async loadHomeFeed(force = false) {
       if (this.homeLoading && !force) return;
+      const seq = ++this.homeFeedSeq;
       this.homeLoading = true;
+      this.homeContinuation = null;
+      this.homeLoadingMore = false;
       if (this.activeTab === "home") this.renderActiveTab();
       try {
-        const res = await RYTM.api.getYoutubeHome();
+        const res = await RYTM.api.getYoutubeHome(this.hideShorts);
+        if (seq !== this.homeFeedSeq) return;
         this.homeSections = (res && Array.isArray(res.sections)) ? res.sections : [];
+        this.homeContinuation = (res && typeof res.continuation === "string" && res.continuation) ? res.continuation : null;
         this.homeLoaded = true;
       } catch (_) {
+        if (seq !== this.homeFeedSeq) return;
         this.homeSections = [];
+        this.homeContinuation = null;
       } finally {
-        this.homeLoading = false;
-        if (this.activeTab === "home") this.renderActiveTab();
+        if (seq === this.homeFeedSeq) {
+          this.homeLoading = false;
+          if (this.activeTab === "home") this.renderActiveTab();
+        }
+      }
+    }
+
+    async loadMoreHomeFeed() {
+      if (!this.homeContinuation || this.homeLoadingMore) return;
+      const prevToken = this.homeContinuation;
+      const seq = this.homeFeedSeq;
+      this.homeLoadingMore = true;
+      const btn = this.root?.querySelector("#ytHomeLoadMoreBtn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = tr("yt_loading", "Loading...");
+      }
+      try {
+        const res = await RYTM.api.getYoutubeHome(this.hideShorts, prevToken);
+        if (seq !== this.homeFeedSeq) return;
+        const seenIds = new Set();
+        this.homeSections.forEach((sec) => {
+          (sec.items || []).forEach((item) => {
+            if (item && item.id) seenIds.add(item.id);
+          });
+        });
+        let addedCount = 0;
+        const nextSections = (res && Array.isArray(res.sections)) ? res.sections : [];
+        for (const sec of nextSections) {
+          if (!sec || !Array.isArray(sec.items)) continue;
+          const freshItems = [];
+          for (const v of sec.items) {
+            if (v && v.id && !seenIds.has(v.id)) {
+              seenIds.add(v.id);
+              freshItems.push(v);
+            }
+          }
+          if (!freshItems.length) continue;
+          addedCount += freshItems.length;
+          const existingSec = this.homeSections.find((s) => (s.title || "") === (sec.title || ""));
+          if (existingSec) {
+            existingSec.items = [...(existingSec.items || []), ...freshItems];
+          } else {
+            this.homeSections.push({ ...sec, items: freshItems });
+          }
+        }
+        this.homeContinuation = (addedCount > 0 && typeof res?.continuation === "string" && res.continuation && res.continuation !== prevToken)
+          ? res.continuation
+          : null;
+      } catch (_) {
+        if (seq !== this.homeFeedSeq) return;
+        this.homeContinuation = null;
+      } finally {
+        if (seq === this.homeFeedSeq) {
+          this.homeLoadingMore = false;
+          if (this.activeTab === "home") this.renderActiveTab();
+        }
       }
     }
 
@@ -2587,11 +3020,16 @@
 
   function videoCardHtml(v, progress = null) {
     const progPct = progressPercent(progress);
+    const isLive = Boolean(v.is_live || v.live);
+    const durMs = Number(v.duration_ms);
+    const badgeHtml = isLive
+      ? `<span class="thumb-badge live">LIVE</span>`
+      : (durMs > 0 ? `<span class="thumb-badge">${fmtTime(durMs)}</span>` : "");
     return `
       <div class="media-card" data-vid-id="${escapeAttr(v.id)}">
         <div class="media-thumb-wrap wide">
           <img class="media-thumb" src="${escapeAttr(v.thumbnail_url)}" alt="">
-          <span class="thumb-badge">${fmtTime(v.duration_ms)}</span>
+          ${badgeHtml}
           ${progPct > 0 ? `<div class="video-progress-bar"><span style="width:${progPct}%"></span></div>` : ""}
         </div>
         <div class="media-title truncate">${escapeHtml(v.title)}</div>

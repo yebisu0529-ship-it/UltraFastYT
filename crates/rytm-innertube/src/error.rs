@@ -50,3 +50,26 @@ pub enum InnerTubeError {
     #[error("no playable stream found for {0}")]
     NoStream(String),
 }
+
+/// Standard prefix rendered by [`InnerTubeError::NoStream`]'s `Display`.
+const NO_STREAM_PREFIX: &str = "no playable stream found for ";
+
+impl InnerTubeError {
+    /// Wrap `detail` in a [`InnerTubeError::NoStream`] exactly once.
+    ///
+    /// A detail that already starts with the rendered `NoStream` prefix
+    /// (e.g. a message formatted from an existing [`InnerTubeError::NoStream`]
+    /// via its `Display`) is kept as-is — the final message is the detail
+    /// itself, without a second `"no playable stream found for "` wrap.
+    /// Otherwise the raw detail is stored and the prefix is added exactly
+    /// once by the variant's `Display`.
+    pub fn no_stream(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        match detail.strip_prefix(NO_STREAM_PREFIX) {
+            // Already carries the prefix: unwrap it so `Display` re-adds it
+            // once instead of nesting it.
+            Some(rest) => Self::NoStream(rest.to_string()),
+            None => Self::NoStream(detail),
+        }
+    }
+}

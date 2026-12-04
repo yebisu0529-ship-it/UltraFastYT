@@ -154,11 +154,67 @@ impl YouTubeClient {
 
     /// YouTube Home feed (`FEwhat_to_watch`) with `FEtrending` and curated
     /// search fallbacks when signed out, respecting `hide_shorts`.
+    ///
+    /// The first page is enriched with up to three continuation pages (until
+    /// ~72 items or no next token) so the Home section becomes a rich,
+    /// scrollable feed instead of only the first two rows.
     pub async fn home_feed(&self, hide_shorts: bool) -> Result<YouTubeHomeData> {
         let root = self
             .post("browse", json!({ "browseId": "FEwhat_to_watch" }))
             .await?;
-        let home = parse_home_feed(&root, hide_shorts);
+        let mut home = parse_home_feed(&root, hide_shorts);
+
+        let mut seen_ids: HashSet<String> = home
+            .sections
+            .iter()
+            .flat_map(|s| s.items.iter().map(|i| i.id.clone()))
+            .collect();
+
+        if !seen_ids.is_empty() {
+            let mut next_token = extract_continuation_token(&root);
+            let mut remaining_token = next_token.clone();
+            for _ in 0..3 {
+                let Some(token) = next_token else {
+                    remaining_token = None;
+                    break;
+                };
+                if home.sections.iter().map(|s| s.items.len()).sum::<usize>() >= 72 {
+                    break;
+                }
+                match self.home_feed_continuation(&token, hide_shorts).await {
+                    Ok((items, next)) => {
+                        let fresh: Vec<VideoItem> = items
+                            .into_iter()
+                            .filter(|i| seen_ids.insert(i.id.clone()))
+                            .collect();
+                        if !fresh.is_empty() {
+                            let pos = match home.sections.iter().position(|s| s.title == "Home") {
+                                Some(pos) => pos,
+                                None => {
+                                    home.sections.insert(
+                                        0,
+                                        YouTubeSection {
+                                            title: "Home".to_string(),
+                                            items: Vec::new(),
+                                        },
+                                    );
+                                    0
+                                }
+                            };
+                            home.sections[pos].items.extend(fresh);
+                        }
+                        remaining_token = next.clone();
+                        next_token = next;
+                    }
+                    Err(_) => {
+                        remaining_token = None;
+                        break;
+                    }
+                }
+            }
+            home.continuation = remaining_token;
+        }
+
         if home.sections.iter().any(|s| !s.items.is_empty()) {
             return Ok(home);
         }
@@ -176,7 +232,7 @@ impl YouTubeClient {
             match self.search_videos(query, hide_shorts).await {
                 Ok(items) => {
                     let mut filtered = filter_shorts(items, hide_shorts);
-                    filtered.truncate(12);
+                    filtered.truncate(20);
                     if !filtered.is_empty() {
                         sections.push(YouTubeSection {
                             title: section_title.to_string(),
@@ -192,7 +248,24 @@ impl YouTubeClient {
                 return Err(err);
             }
         }
-        Ok(YouTubeHomeData { sections })
+        Ok(YouTubeHomeData {
+            sections,
+            continuation: None,
+        })
+    }
+
+    /// One extra Home page for a `FEwhat_to_watch` continuation token.
+    /// Returns that page's deduplicated items plus the next token, if any.
+    pub async fn home_feed_continuation(
+        &self,
+        token: &str,
+        hide_shorts: bool,
+    ) -> Result<(Vec<VideoItem>, Option<String>)> {
+        let root = self.post("browse", json!({ "continuation": token })).await?;
+        let mut seen_ids = HashSet::new();
+        let items = parse_home_continuation(&root, hide_shorts, &mut seen_ids);
+        let next = extract_continuation_token(&root);
+        Ok((items, next))
     }
 
     /// WEB search returning videos (and shorts unless `hide_shorts`).
@@ -489,7 +562,62 @@ pub fn parse_home_feed(root: &Value, hide_shorts: bool) -> YouTubeHomeData {
         }
     }
 
-    YouTubeHomeData { sections }
+    YouTubeHomeData {
+        sections,
+        continuation: extract_continuation_token(root),
+    }
+}
+
+/// Continuation token for the next Home page: prefers
+/// `continuationItemRenderer.continuationEndpoint.continuationCommand.token`
+/// and also accepts a direct `continuationItemRenderer.continuationCommand.token`.
+/// The Home grid's own token sits at the end of its contents, so the last
+/// marker in document order wins.
+pub fn extract_continuation_token(root: &Value) -> Option<String> {
+    let mut markers = Vec::new();
+    collect_by_keys(root, &["continuationItemRenderer"], &mut markers);
+    markers
+        .iter()
+        .rev()
+        .find_map(|marker| {
+            walk(marker, &["continuationEndpoint", "continuationCommand", "token"])
+                .or_else(|| walk(marker, &["continuationCommand", "token"]))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+}
+
+/// Items from one Home continuation response
+/// (`onResponseReceivedActions[].appendContinuationItemsAction.continuationItems`),
+/// deduplicated against `seen_ids` and filtered for Shorts when
+/// `hide_shorts` is enabled.
+pub fn parse_home_continuation(
+    root: &Value,
+    hide_shorts: bool,
+    seen_ids: &mut HashSet<String>,
+) -> Vec<VideoItem> {
+    let mut actions = Vec::new();
+    collect_by_keys(root, &["appendContinuationItemsAction"], &mut actions);
+    let mut items = Vec::new();
+    for action in actions {
+        let Some(entries) = action.get("continuationItems").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let target = entry
+                .get("richItemRenderer")
+                .and_then(|r| r.get("content"))
+                .unwrap_or(entry);
+            if let Some(item) = extract_home_video_item(target) {
+                if seen_ids.insert(item.id.clone()) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    filter_shorts(items, hide_shorts)
 }
 
 fn collect_home_items_in(
@@ -1479,35 +1607,69 @@ pub fn video_item_from_lockup(v: &Value) -> Option<VideoItem> {
         )
         .is_some();
 
-    if let Some(overlays) =
-        walk(v, &["contentImage", "thumbnailViewModel", "overlays"]).and_then(Value::as_array)
-    {
-        for ov in overlays {
-            let Some(badges) =
-                walk(ov, &["thumbnailOverlayBadgeViewModel", "thumbnailBadges"]).and_then(Value::as_array)
-            else {
-                continue;
-            };
-            for badge in badges {
-                let bvm = badge.get("thumbnailBadgeViewModel").unwrap_or(badge);
-                let text = bvm
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let style = bvm
-                    .get("badgeStyle")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if text.eq_ignore_ascii_case("SHORTS") || style.contains("SHORTS") {
-                    is_short = true;
-                }
-                if duration_ms == 0 {
-                    if let Some(ms) = parse_hms_to_ms(text) {
-                        duration_ms = ms;
-                    }
+    // Duration / Shorts / LIVE badges. Modern YouTube nests them under
+    // `contentImage.thumbnailViewModel.overlay.thumbnailBottomOverlayViewModel`
+    // -> `badges` -> `thumbnailBadgeViewModel`, while older shapes use
+    // `thumbnailOverlayBadgeViewModel.thumbnailBadges` and
+    // `thumbnailOverlayTimeStatusRenderer`; walk every badge descendant so all
+    // A/B shapes are covered (cards otherwise render as `0:00`).
+    let mut is_live = false;
+    let badge_root = v.get("contentImage").unwrap_or(v);
+    let mut badge_nodes = Vec::new();
+    collect_by_keys(
+        badge_root,
+        &[
+            "thumbnailBadgeViewModel",
+            "thumbnailOverlayTimeStatusRenderer",
+            "badgeViewModel",
+        ],
+        &mut badge_nodes,
+    );
+    for badge in badge_nodes {
+        let texts = badge_label_texts(badge);
+        let style = badge
+            .get("badgeStyle")
+            .and_then(Value::as_str)
+            .or_else(|| badge.get("style").and_then(Value::as_str))
+            .unwrap_or("");
+        let icon_type = walk(badge, &["icon", "iconType"])
+            .and_then(Value::as_str)
+            .or_else(|| badge.get("badgeIcon").and_then(Value::as_str))
+            .unwrap_or("");
+        if is_live_badge(&texts, style, icon_type) {
+            is_live = true;
+        }
+        if texts.iter().any(|t| t.eq_ignore_ascii_case("SHORTS"))
+            || style.contains("SHORTS")
+            || icon_type.contains("SHORTS")
+        {
+            is_short = true;
+        }
+        if duration_ms == 0 {
+            for text in &texts {
+                if let Some(ms) = parse_hms_to_ms(text) {
+                    duration_ms = ms;
+                    break;
                 }
             }
+        }
+    }
+    // A LIVE badge never means a Short, even without a parsed duration.
+    if is_live {
+        is_short = false;
+    }
+
+    // Last resort: recover the duration from accessibility labels such as
+    // `"... 12 minutes, 34 seconds 1,234 views ..."`.
+    if duration_ms == 0 {
+        let label = walk(v, &["rendererContext", "accessibilityContext", "label"])
+            .and_then(Value::as_str)
+            .or_else(|| {
+                meta.and_then(|m| walk(m, &["title", "accessibility", "accessibilityData", "label"]))
+                    .and_then(Value::as_str)
+            });
+        if let Some(ms) = label.and_then(parse_duration_from_label) {
+            duration_ms = ms;
         }
     }
 
@@ -1606,6 +1768,160 @@ pub fn video_item_from_lockup(v: &Value) -> Option<VideoItem> {
         is_short,
         chapters: Vec::new(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Lockup badge / accessibility-label helpers
+// ---------------------------------------------------------------------------
+
+/// Label strings a badge may carry its text in (`text`, `badgeText`, `label`,
+/// `accessibilityLabel`), trimmed and de-duplicated.
+fn badge_label_texts(badge: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in ["text", "badgeText", "label", "accessibilityLabel"] {
+        let Some(v) = badge.get(key) else {
+            continue;
+        };
+        let text = runs_text(v);
+        let text = text.trim();
+        if !text.is_empty() && !out.iter().any(|t| t == text) {
+            out.push(text.to_string());
+        }
+    }
+    out
+}
+
+/// True when a badge reads as a LIVE marker: `LIVE` / `ライブ` / `ライブ配信`
+/// text, or a `*LIVE*` badge style / icon type.
+fn is_live_badge(texts: &[String], style: &str, icon_type: &str) -> bool {
+    if style.contains("LIVE") || icon_type.contains("LIVE") {
+        return true;
+    }
+    texts.iter().any(|text| {
+        let text = text.trim();
+        text.eq_ignore_ascii_case("LIVE")
+            || text.eq_ignore_ascii_case("LIVE NOW")
+            || text.contains("ライブ")
+    })
+}
+
+/// Duration units matched inside accessibility labels (longest spellings first
+/// so `"minutes"` wins over `"min"`).
+#[derive(Debug, Clone, Copy)]
+enum LabelUnit {
+    Hour,
+    Minute,
+    Second,
+}
+
+const LABEL_UNIT_TOKENS: &[(&str, LabelUnit)] = &[
+    ("hours", LabelUnit::Hour),
+    ("hour", LabelUnit::Hour),
+    ("hrs", LabelUnit::Hour),
+    ("hr", LabelUnit::Hour),
+    ("時間", LabelUnit::Hour),
+    ("minutes", LabelUnit::Minute),
+    ("minute", LabelUnit::Minute),
+    ("mins", LabelUnit::Minute),
+    ("min", LabelUnit::Minute),
+    ("分", LabelUnit::Minute),
+    ("seconds", LabelUnit::Second),
+    ("second", LabelUnit::Second),
+    ("secs", LabelUnit::Second),
+    ("sec", LabelUnit::Second),
+    ("秒", LabelUnit::Second),
+];
+
+/// Match a `<number> <unit>` component at `pos`; returns the value, the unit
+/// and the offset just past the matched unit word.
+fn match_label_duration_component(text: &str, pos: usize) -> Option<(u64, LabelUnit, usize)> {
+    let bytes = text.as_bytes();
+    let start = pos.min(bytes.len());
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() && end - start < 9 {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let value: u64 = text[start..end].parse().ok()?;
+    let mut unit_pos = end;
+    while unit_pos < bytes.len() && bytes[unit_pos].is_ascii_whitespace() {
+        unit_pos += 1;
+    }
+    let rest = bytes.get(unit_pos..)?;
+    for (token, unit) in LABEL_UNIT_TOKENS {
+        let token_bytes = token.as_bytes();
+        if rest.len() >= token_bytes.len()
+            && rest[..token_bytes.len()].eq_ignore_ascii_case(token_bytes)
+        {
+            return Some((value, *unit, unit_pos + token_bytes.len()));
+        }
+    }
+    None
+}
+
+/// Parse a duration out of an accessibility label such as
+/// `"12 minutes, 34 seconds"`, `"1 hour, 2 minutes, 3 seconds"`,
+/// `"12 分 34 秒"` or `"1時間2分3秒"`.
+///
+/// Components must form one contiguous phrase (only spaces, commas and similar
+/// separators between them) and the phrase must include a seconds component,
+/// so published-time text (`"5 minutes ago"`, `"Streamed 3 hours ago"`) never
+/// leaks in as a duration.
+pub fn parse_duration_from_label(label: &str) -> Option<u64> {
+    let bytes = label.as_bytes();
+    let mut components: Vec<(u64, LabelUnit, usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some((value, unit, end)) = match_label_duration_component(label, pos) else {
+            pos += 1;
+            while pos < bytes.len() && (bytes[pos] & 0xC0) == 0x80 {
+                pos += 1;
+            }
+            continue;
+        };
+        components.push((value, unit, pos, end));
+        pos = end;
+    }
+
+    let eval = |parts: &[(u64, LabelUnit)]| -> Option<u64> {
+        if !parts
+            .iter()
+            .any(|(_, unit)| matches!(unit, LabelUnit::Second))
+        {
+            return None;
+        }
+        let mut ms = 0u64;
+        for (value, unit) in parts {
+            let mult = match unit {
+                LabelUnit::Hour => 3_600_000,
+                LabelUnit::Minute => 60_000,
+                LabelUnit::Second => 1_000,
+            };
+            ms = ms.saturating_add(value.saturating_mul(mult));
+        }
+        Some(ms)
+    };
+    let is_gap_separator = |gap: &str| {
+        gap.chars()
+            .all(|c| c.is_whitespace() || matches!(c, ',' | '、' | '，' | '·' | '・'))
+    };
+
+    // A phrase counts as a duration only when it includes a seconds part.
+    let mut phrase: Vec<(u64, LabelUnit)> = Vec::new();
+    let mut phrase_end = 0usize;
+    for (value, unit, start, end) in &components {
+        if !phrase.is_empty() && !is_gap_separator(&label[phrase_end..*start]) {
+            if let Some(ms) = eval(&phrase) {
+                return Some(ms);
+            }
+            phrase.clear();
+        }
+        phrase.push((*value, *unit));
+        phrase_end = *end;
+    }
+    eval(&phrase)
 }
 
 // ---------------------------------------------------------------------------
@@ -2408,5 +2724,191 @@ mod tests {
         assert!(!comments[1].is_creator);
 
         assert_eq!(parse_video_comments(&comments_resp, 1).len(), 1);
+    }
+
+    #[test]
+    fn parses_lockup_bottom_overlay_duration_badge() {
+        let lockup = json!({
+            "contentId": "lockupVid0001",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": {
+                "title": { "content": "Bottom Overlay Card" }
+            } },
+            "contentImage": { "thumbnailViewModel": {
+                "image": { "sources": [ { "url": "https://bo", "width": 720 } ] },
+                "overlay": { "thumbnailBottomOverlayViewModel": { "badges": [
+                    { "thumbnailBadgeViewModel": { "text": "14:25" } }
+                ] } }
+            } }
+        });
+        let item = video_item_from_lockup(&lockup).expect("lockup parses");
+        assert_eq!(item.id, "lockupVid0001");
+        // Modern nested badge path: the duration must not fall back to 0:00.
+        assert_eq!(item.duration_ms, (14 * 60 + 25) * 1000);
+        assert!(!item.is_short);
+    }
+
+    #[test]
+    fn lockup_badges_detect_shorts_and_live() {
+        let shorts = json!({
+            "contentId": "lockupShort01",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "Modern Short" } } },
+            "contentImage": { "thumbnailViewModel": {
+                "image": { "sources": [ { "url": "https://s", "width": 720 } ] },
+                "overlay": { "thumbnailBottomOverlayViewModel": { "badges": [
+                    { "thumbnailBadgeViewModel": {
+                        "text": "Shorts",
+                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_SHORTS",
+                        "icon": { "iconType": "SHORTS" }
+                    } }
+                ] } } }
+            }
+        });
+        let item = video_item_from_lockup(&shorts).expect("shorts lockup parses");
+        assert!(item.is_short);
+
+        // A LIVE badge never marks the card as a Short, even with no
+        // parseable duration (the title alone would flag it here).
+        let live = json!({
+            "contentId": "lockupLive001",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "Live #shorts" } } },
+            "contentImage": { "thumbnailViewModel": {
+                "image": { "sources": [ { "url": "https://l", "width": 720 } ] },
+                "overlay": { "thumbnailBottomOverlayViewModel": { "badges": [
+                    { "thumbnailBadgeViewModel": {
+                        "text": "LIVE",
+                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE",
+                        "icon": { "iconType": "LIVE" }
+                    } }
+                ] } } }
+            }
+        });
+        let item = video_item_from_lockup(&live).expect("live lockup parses");
+        assert!(!item.is_short);
+        assert_eq!(item.duration_ms, 0);
+    }
+
+    #[test]
+    fn lockup_recovers_duration_from_accessibility_labels() {
+        let via_renderer_context = json!({
+            "contentId": "lockupLabel01",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": { "title": { "content": "Label Fallback" } } },
+            "rendererContext": {
+                "accessibilityContext": {
+                    "label": "Label Fallback by Channel 12 minutes, 34 seconds 1,234,567 views 2 weeks ago - play video"
+                }
+            },
+            "contentImage": { "thumbnailViewModel": {
+                "image": { "sources": [ { "url": "https://lf", "width": 720 } ] }
+            } }
+        });
+        let item = video_item_from_lockup(&via_renderer_context).expect("parses");
+        assert_eq!(item.duration_ms, 754_000);
+
+        let via_title = json!({
+            "contentId": "lockupLabel02",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": { "lockupMetadataViewModel": {
+                "title": {
+                    "content": "Japanese Label Fallback",
+                    "accessibility": { "accessibilityData": {
+                        "label": "Japanese Label Fallback 1時間2分3秒 - 動画を再生"
+                    } }
+                }
+            } },
+            "contentImage": { "thumbnailViewModel": {
+                "image": { "sources": [ { "url": "https://lf2", "width": 720 } ] }
+            } }
+        });
+        let item = video_item_from_lockup(&via_title).expect("parses");
+        assert_eq!(item.duration_ms, 3_723_000);
+    }
+
+    #[test]
+    fn parses_durations_from_labels() {
+        assert_eq!(
+            parse_duration_from_label("12 minutes, 34 seconds"),
+            Some(754_000)
+        );
+        assert_eq!(
+            parse_duration_from_label("1 hour, 2 minutes, 3 seconds"),
+            Some(3_723_000)
+        );
+        assert_eq!(parse_duration_from_label("12 分 34 秒"), Some(754_000));
+        assert_eq!(parse_duration_from_label("1時間2分3秒"), Some(3_723_000));
+        assert_eq!(parse_duration_from_label("45 秒"), Some(45_000));
+        // Published-time phrases never count as durations (no seconds part).
+        assert_eq!(parse_duration_from_label("Fresh upload 5 minutes ago"), None);
+        assert_eq!(parse_duration_from_label("Streamed 3 hours ago"), None);
+        assert_eq!(parse_duration_from_label("1,234 views"), None);
+        assert_eq!(parse_duration_from_label(""), None);
+        assert_eq!(parse_duration_from_label("no numbers at all"), None);
+    }
+
+    #[test]
+    fn extracts_continuation_token_and_parses_continuation_page() {
+        let root = json!({
+            "onResponseReceivedActions": [
+                { "appendContinuationItemsAction": { "continuationItems": [
+                    { "richItemRenderer": { "content": { "lockupViewModel": {
+                        "contentId": "contVid00001",
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "metadata": { "lockupMetadataViewModel": {
+                            "title": { "content": "Continued One" }
+                        } },
+                        "contentImage": { "thumbnailViewModel": {
+                            "image": { "sources": [ { "url": "https://c1", "width": 720 } ] },
+                            "overlay": { "thumbnailBottomOverlayViewModel": { "badges": [
+                                { "thumbnailBadgeViewModel": { "text": "3:05" } }
+                            ] } }
+                        } }
+                    } } } },
+                    { "richItemRenderer": { "content": { "videoRenderer": {
+                        "videoId": "contVid00002",
+                        "title": { "runs": [ { "text": "Continued Two" } ] },
+                        "lengthText": { "simpleText": "10:00" },
+                        "thumbnail": { "thumbnails": [ { "url": "https://c2", "width": 480 } ] }
+                    } } } },
+                    { "richItemRenderer": { "content": { "shortsLockupViewModel": {
+                        "onTap": { "innertubeCommand": { "reelWatchEndpoint": { "videoId": "contShort001" } } },
+                        "overlayMetadata": { "primaryText": { "content": "Continued Short" } }
+                    } } } },
+                    { "continuationItemRenderer": {
+                        "continuationEndpoint": { "continuationCommand": { "token": "HOME_CONT_TOKEN_2" } }
+                    } }
+                ] } }
+            ]
+        });
+
+        assert_eq!(
+            extract_continuation_token(&root).as_deref(),
+            Some("HOME_CONT_TOKEN_2")
+        );
+        let direct = json!({
+            "continuationItemRenderer": { "continuationCommand": { "token": "DIRECT_TOKEN" } }
+        });
+        assert_eq!(
+            extract_continuation_token(&direct).as_deref(),
+            Some("DIRECT_TOKEN")
+        );
+        assert_eq!(extract_continuation_token(&json!({})), None);
+
+        // hide_shorts drops the short and the pre-seen id is skipped.
+        let mut seen = HashSet::from(["contVid00002".to_string()]);
+        let items = parse_home_continuation(&root, true, &mut seen);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "contVid00001");
+        assert_eq!(items[0].title, "Continued One");
+        assert_eq!(items[0].duration_ms, 185_000);
+
+        let mut seen_all = HashSet::new();
+        let all = parse_home_continuation(&root, false, &mut seen_all);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|i| i.id == "contShort001" && i.is_short));
+
+        assert!(parse_home_continuation(&json!({}), true, &mut HashSet::new()).is_empty());
     }
 }

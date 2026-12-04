@@ -36,6 +36,15 @@
       yt_fullscreen: "Fullscreen",
       yt_pip: "PiP",
       yt_retry: "Retry",
+      yt_quality_auto: "Auto",
+      yt_loading_video: "Loading video...",
+      yt_audio_only_synced: "Audio-only fallback active (Native Rust audio playing)",
+      yt_video_error: "Video stream failed to load.",
+      yt_comments_loading: "Loading comments...",
+      yt_load_more: "Load more",
+      yt_loading_more: "Loading...",
+      yt_home_more: "More videos",
+      yt_comments_error: "Failed to load comments.",
       yt_buffering: "Buffering stream...",
       yt_synced_native: "Synced Native Audio",
       yt_comments: "Comments",
@@ -256,7 +265,48 @@
       "cloud.pill_dpapi": "Windows DPAPI Encrypted",
       "cloud.pill_zero_browser": "Zero External Browser Access",
       "cloud.error_load": "Could not load cloud library. Check connection or sign in again.",
-      "cloud.retry": "Retry"
+      "cloud.retry": "Retry",
+      my_playlists: "My Playlists",
+      create_new_playlist: "Create New Playlist",
+      manage_playlists: "Manage Playlists",
+      repeat_off: "Repeat Off",
+      repeat_all: "Repeat All",
+      repeat_one: "Repeat One",
+      stage_lyrics_focus: "Lyrics Focus",
+      stage_split_view: "Split View",
+      lyrics_loading: "Searching lyrics...",
+      lyrics_offset: "Lyrics Offset",
+      lyrics_font_size: "Lyrics Font Size",
+      custom_theme_tab: "Custom & Wallpaper",
+      presets_tab: "Presets",
+      wallpaper_enable: "Custom Wallpaper",
+      wallpaper_choose: "Choose Image",
+      wallpaper_url_placeholder: "Image URL or local path...",
+      wallpaper_clear: "Clear",
+      wallpaper_alpha: "Wallpaper Opacity",
+      surface_alpha: "Panel Opacity",
+      wallpaper_blur: "Blur (px)",
+      wallpaper_fit: "Image Fit",
+      custom_accent: "Accent Color",
+      custom_secondary: "Secondary Accent",
+      custom_canvas: "Canvas Color",
+      custom_css_label: "Custom CSS",
+      custom_reset: "Reset",
+      custom_export: "Export JSON",
+      custom_import: "Import JSON",
+      premium_signin_hint: "Sign in to YouTube Music Premium for the best audio quality.",
+      yt_loop: "Loop",
+      charts_loading: "Loading charts...",
+      charts_empty: "No charts available right now.",
+      open_stage_lyrics: "Open Stage Lyrics",
+      lyrics_badge_synced: "SYNCED",
+      lyrics_badge_text: "TEXT",
+      ai_copilot: "AI Copilot",
+      ai_chat: "Chat",
+      ai_providers: "AI Providers",
+      ai_connect_oauth: "Connect with OAuth",
+      ai_save_key: "Save API Key",
+      ai_send: "Send"
     },
     ja: {
       app_title: "UltraFastYT",
@@ -292,6 +342,15 @@
       yt_fullscreen: "全画面",
       yt_pip: "ピクチャインピクチャ",
       yt_retry: "再試行",
+      yt_quality_auto: "自動",
+      yt_loading_video: "動画を読み込み中...",
+      yt_audio_only_synced: "音声のみモードで再生中（ネイティブRust音声）",
+      yt_video_error: "動画ストリームの読み込みに失敗しました。",
+      yt_comments_loading: "コメントを読み込み中...",
+      yt_load_more: "さらに読み込む",
+      yt_loading_more: "読み込み中...",
+      yt_home_more: "その他の動画",
+      yt_comments_error: "コメントの読み込みに失敗しました。",
       yt_buffering: "ストリームを読み込み中...",
       yt_synced_native: "ネイティブ音声同期",
       yt_comments: "コメント",
@@ -512,9 +571,52 @@
       "cloud.pill_dpapi": "Windows DPAPI ローカル暗号化",
       "cloud.pill_zero_browser": "外部ブラウザ Cookie 不使用",
       "cloud.error_load": "クラウドライブラリを取得できませんでした。接続を確認するか再ログインしてください。",
-      "cloud.retry": "再試行"
+      "cloud.retry": "再試行",
+      my_playlists: "マイプレイリスト",
+      create_new_playlist: "新しいプレイリストを作成",
+      manage_playlists: "プレイリストを管理",
+      repeat_off: "リピートオフ",
+      repeat_all: "全曲リピート",
+      repeat_one: "1曲リピート",
+      stage_lyrics_focus: "歌詞フォーカス",
+      stage_split_view: "分割表示",
+      lyrics_loading: "歌詞を検索中...",
+      lyrics_offset: "歌詞のずれ調整",
+      lyrics_font_size: "歌詞の文字サイズ",
+      custom_theme_tab: "カスタム & 壁紙",
+      presets_tab: "プリセット",
+      wallpaper_enable: "カスタム壁紙",
+      wallpaper_choose: "画像を選択",
+      wallpaper_url_placeholder: "画像URLまたはローカルパス...",
+      wallpaper_clear: "クリア",
+      wallpaper_alpha: "壁紙の不透明度",
+      surface_alpha: "パネルの不透明度",
+      wallpaper_blur: "ぼかし (px)",
+      wallpaper_fit: "画像の表示方法",
+      custom_accent: "アクセントカラー",
+      custom_secondary: "サブアクセント",
+      custom_canvas: "キャンバスカラー",
+      custom_css_label: "カスタムCSS",
+      custom_reset: "リセット",
+      custom_export: "JSON出力",
+      custom_import: "JSON読み込み",
+      premium_signin_hint: "YouTube Music Premium にログインすると高音質で再生できます。",
+      yt_loop: "ループ",
+      charts_loading: "チャートを読み込み中...",
+      charts_empty: "現在表示できるチャートはありません。",
+      open_stage_lyrics: "ステージ歌詞を開く",
+      lyrics_badge_synced: "同期",
+      lyrics_badge_text: "歌詞",
+      ai_copilot: "AIコパイロット",
+      ai_chat: "チャット",
+      ai_providers: "AIプロバイダー",
+      ai_connect_oauth: "OAuthで連携",
+      ai_save_key: "APIキーを保存",
+      ai_send: "送信"
     }
   };
+
+  const LOCALE_STORAGE_KEY = "rytm_locale";
 
   function detectLocale(pref) {
     if (pref === "en" || pref === "ja") return pref;
@@ -522,7 +624,18 @@
     return nav.startsWith("ja") ? "ja" : "en";
   }
 
-  let currentLocale = detectLocale("auto");
+  function loadStoredLocale() {
+    try {
+      return localStorage.getItem(LOCALE_STORAGE_KEY) || "auto";
+    } catch (_) {
+      return "auto";
+    }
+  }
+
+  let currentLocale = detectLocale(loadStoredLocale());
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = currentLocale;
+  }
   const listeners = new Set();
 
   function t(key, vars) {
@@ -548,6 +661,9 @@
   function setLocale(pref) {
     const next = detectLocale(pref);
     currentLocale = next;
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, pref === "auto" ? "auto" : next);
+    } catch (_) {}
     document.documentElement.lang = next;
     applyDom(document);
     if (RYTM.themes && typeof RYTM.themes.applyThemeVisual === "function") {

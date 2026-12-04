@@ -27,7 +27,8 @@ const DECAY_FACTOR: f32 = 0.80;
 /// Log-spaced band index for a frequency, the inverse of the analyzer's bin
 /// mapping. Useful for tests and for highlighting UI regions.
 pub fn band_index_for(freq_hz: f32, sample_rate: u32) -> usize {
-    let freq = f64::from(freq_hz).clamp(F_MIN_HZ, F_MAX_HZ.min(f64::from(sample_rate) / 2.0));
+    let max_hz = F_MAX_HZ.min(f64::from(sample_rate) / 2.0).max(F_MIN_HZ);
+    let freq = f64::from(freq_hz).clamp(F_MIN_HZ, max_hz);
     let t = freq / F_MIN_HZ;
     let raw = (NUM_BANDS as f64) * t.ln() / BAND_RATIO.ln();
     raw.clamp(0.0, (NUM_BANDS - 1) as f64) as usize
@@ -83,10 +84,13 @@ impl SpectrumAnalyzer {
         let ch = self.channel_count;
         for frame in interleaved.chunks_exact(ch) {
             let mut sum = 0.0_f32;
-            for s in frame {
-                sum += *s;
+            for &s in frame {
+                if s.is_finite() {
+                    sum += s;
+                }
             }
-            self.mono.push_back(sum / ch as f32);
+            let avg = sum / ch as f32;
+            self.mono.push_back(if avg.is_finite() { avg } else { 0.0 });
         }
         while self.mono.len() > FFT_SIZE * 2 {
             self.mono.pop_front();
@@ -117,12 +121,11 @@ impl SpectrumAnalyzer {
         self.peak = 0.0;
     }
 
-    /// FFT over the last `FFT_SIZE` mono samples.
+    /// FFT over the front `FFT_SIZE` mono samples.
     fn run_window(&mut self) {
-        // Copy tail, remove DC, apply the Hann window.
-        let start = self.mono.len() - FFT_SIZE;
+        // Copy front window, remove DC, apply the Hann window.
         let mut mean = 0.0_f64;
-        for (i, v) in self.mono.iter().skip(start).enumerate() {
+        for (i, v) in self.mono.iter().take(FFT_SIZE).enumerate() {
             mean += f64::from(*v);
             self.scratch[i] = Complex::new(*v, 0.0);
         }
@@ -135,22 +138,46 @@ impl SpectrumAnalyzer {
 
         self.fft.process(&mut self.scratch);
 
-        // Fold bins into log-spaced bands; keep the strongest bin per band.
+        // Fold bins into log-spaced bands; keep the strongest bin per band, and
+        // linearly interpolate adjacent bins when a low band is narrower than a bin.
         self.band_magnitudes.iter_mut().for_each(|b| *b = 0.0);
         let nyquist = f64::from(self.sample_rate) / 2.0;
         let f_max = F_MAX_HZ.min(nyquist * 0.95);
         let bin_hz = nyquist / (FFT_SIZE / 2) as f64;
-        for (bin, c) in self.scratch.iter().enumerate().skip(1).take(FFT_SIZE / 2 - 1) {
-            let freq = bin as f64 * bin_hz;
-            if freq < F_MIN_HZ || freq > f_max {
-                continue;
-            }
-            let t = freq / F_MIN_HZ;
-            let band = ((NUM_BANDS as f64) * t.ln() / BAND_RATIO.ln()) as usize;
-            let band = band.min(NUM_BANDS - 1);
-            let mag = (c.re * c.re + c.im * c.im).sqrt();
-            if mag > self.band_magnitudes[band] {
-                self.band_magnitudes[band] = mag;
+        if bin_hz > 0.0 && f_max >= F_MIN_HZ {
+            let max_bin = FFT_SIZE / 2 - 1;
+            let band_step = BAND_RATIO.powf(1.0 / NUM_BANDS as f64);
+            let bin_mag = |idx: usize| -> f32 {
+                let c = self.scratch[idx];
+                (c.re * c.re + c.im * c.im).sqrt()
+            };
+            let mut lo_hz = F_MIN_HZ;
+            for band in 0..NUM_BANDS {
+                let hi_hz = lo_hz * band_step;
+                if lo_hz > f_max {
+                    break;
+                }
+                let hi_clamped = hi_hz.min(f_max);
+                let first_bin = ((lo_hz / bin_hz).ceil() as usize).max(1);
+                let last_bin = ((hi_clamped / bin_hz).floor() as usize).min(max_bin);
+                if first_bin <= last_bin {
+                    let mut best = 0.0_f32;
+                    for bin in first_bin..=last_bin {
+                        let mag = bin_mag(bin);
+                        if mag > best {
+                            best = mag;
+                        }
+                    }
+                    self.band_magnitudes[band] = best;
+                } else {
+                    let center_bin =
+                        ((lo_hz * hi_clamped).sqrt() / bin_hz).clamp(0.0, max_bin as f64);
+                    let k0 = center_bin.floor() as usize;
+                    let k1 = (k0 + 1).min(max_bin);
+                    let frac = (center_bin - k0 as f64) as f32;
+                    self.band_magnitudes[band] = bin_mag(k0) * (1.0 - frac) + bin_mag(k1) * frac;
+                }
+                lo_hz = hi_hz;
             }
         }
 
@@ -284,5 +311,86 @@ mod tests {
         // No full window yet: nothing should have been analyzed.
         assert!(peak < 0.02);
         assert!(an.bands().iter().all(|b| *b < 0.02));
+    }
+
+    #[test]
+    fn front_window_progression_processes_earlier_half_of_batch() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        let mut buf = Vec::with_capacity(FFT_SIZE * 4);
+        for i in 0..FFT_SIZE {
+            let v = (std::f32::consts::TAU * 1000.0 * (i as f32) / SR as f32).sin() * 0.8;
+            buf.push(v);
+            buf.push(v);
+        }
+        buf.resize(FFT_SIZE * 4, 0.0);
+        an.analyze(&buf);
+        let (bands, _) = an.spectrum();
+        let idx = band_index_for(1000.0, SR);
+        assert!(
+            bands[idx] > 0.25,
+            "1 kHz front window was skipped or overwritten: band {idx} = {}",
+            bands[idx]
+        );
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_corrupt_fft() {
+        let mut an = SpectrumAnalyzer::new(SR);
+        let mut bad = Vec::with_capacity(FFT_SIZE * 4);
+        for i in 0..(FFT_SIZE * 2) {
+            match i % 3 {
+                0 => {
+                    bad.push(f32::NAN);
+                    bad.push(f32::INFINITY);
+                }
+                1 => {
+                    bad.push(f32::NEG_INFINITY);
+                    bad.push(f32::NAN);
+                }
+                _ => {
+                    bad.push(0.0);
+                    bad.push(0.0);
+                }
+            }
+        }
+        an.analyze(&bad);
+        let (bands_bad, peak_bad) = an.spectrum();
+        assert!(peak_bad.is_finite());
+        assert!(bands_bad.iter().all(|b| b.is_finite()));
+        assert!(peak_bad < 0.02);
+
+        an.analyze(&stereo_sine(1000.0, 0.8, 0.20, SR));
+        let (bands_ok, peak_ok) = an.spectrum();
+        assert!(peak_ok.is_finite());
+        assert!(bands_ok.iter().all(|b| b.is_finite()));
+        assert!(bands_ok[band_index_for(1000.0, SR)] > 0.3);
+    }
+
+    #[test]
+    fn low_sample_rate_does_not_panic_and_sub_bass_has_no_zero_gaps() {
+        for sr in [0_u32, 1, 16, 39] {
+            assert_eq!(band_index_for(20.0, sr), 0);
+            assert_eq!(band_index_for(100.0, sr), 0);
+            let mut an = SpectrumAnalyzer::new(sr);
+            an.analyze(&vec![0.25_f32; FFT_SIZE * 2]);
+            let (bands, peak) = an.spectrum();
+            assert!(peak.is_finite());
+            assert!(bands.iter().all(|b| b.is_finite()));
+        }
+
+        // A centered impulse has flat energy across all FFT bins; narrow sub-bass
+        // bands must be populated smoothly with no dead zero gaps.
+        let mut an = SpectrumAnalyzer::new(SR);
+        let mut impulse = vec![0.0_f32; FFT_SIZE * 2];
+        let center = (FFT_SIZE / 2) * 2;
+        impulse[center] = 1.0;
+        impulse[center + 1] = 1.0;
+        an.analyze(&impulse);
+        let (bands, _) = an.spectrum();
+        assert!(
+            bands[..20].iter().all(|&b| b > 0.0),
+            "sub-bass bands contain zero gaps: {:?}",
+            &bands[..20]
+        );
     }
 }

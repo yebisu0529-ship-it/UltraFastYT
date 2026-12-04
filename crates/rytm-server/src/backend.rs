@@ -234,6 +234,41 @@ pub trait RytmBackend: Send + Sync + 'static {
     /// Persist and return a new [`AppConfig`].
     fn update_config(&self, config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>>;
 
+    // ------------------------------------------------- theme / wallpaper & axis switching
+    /// `POST /api/theme/wallpaper` (raw bytes) — store wallpaper bytes with their MIME type.
+    ///
+    /// Returns a source descriptor for the stored wallpaper (e.g. `"memory"` for an
+    /// in-memory store, a file path for a disk-backed one).
+    fn save_wallpaper_bytes(
+        &self,
+        bytes: Vec<u8>,
+        content_type: String,
+    ) -> BoxedFut<'_, BackendResult<String>> {
+        let _ = (bytes, content_type);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/theme/wallpaper` (`{"path": ...}`) — import a wallpaper from a local
+    /// file path. Returns the source descriptor (typically the resolved path).
+    fn save_wallpaper_from_path(&self, path: String) -> BoxedFut<'_, BackendResult<String>> {
+        let _ = path;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `GET /api/theme/wallpaper` — the stored wallpaper bytes plus their full
+    /// `Content-Type` value.
+    fn load_wallpaper(&self) -> BoxedFut<'_, BackendResult<(Vec<u8>, String)>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `DELETE /api/theme/wallpaper` — remove the stored wallpaper (idempotent).
+    fn delete_wallpaper(&self) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/axis` — switch the active [`AppAxis`] without otherwise touching
+    /// playback state.
+    fn switch_axis(&self, axis: AppAxis) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        let _ = axis;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+
     // ------------------------------------------- official YouTube Music account & cloud library
     /// `GET /api/auth/status` -> current official YouTube Music account state.
     fn auth_status(&self) -> BoxedFut<'_, BackendResult<AccountStatus>>;
@@ -324,6 +359,16 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn youtube_home(&self, hide_shorts: bool) -> BoxedFut<'_, BackendResult<YouTubeHomeData>> {
         let _ = hide_shorts;
         Box::pin(async { Ok(YouTubeHomeData::default()) })
+    }
+    /// `GET /api/youtube/home?continuation=..` — fetch the next home page for a
+    /// continuation token previously handed out by [`RytmBackend::youtube_home`].
+    fn youtube_home_continuation(
+        &self,
+        token: String,
+        hide_shorts: bool,
+    ) -> BoxedFut<'_, BackendResult<YouTubeHomeData>> {
+        let _ = (token, hide_shorts);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `GET /api/youtube/streams/:id`.
     fn youtube_streams(&self, id: String) -> BoxedFut<'_, BackendResult<VideoStreamCatalog>> {
@@ -439,6 +484,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     ) -> BoxedFut<'_, BackendResult<QueueState>>;
     /// `DELETE /api/player/queue/:index`.
     fn remove_queue_item(&self, index: usize) -> BoxedFut<'_, BackendResult<QueueState>>;
+    /// `DELETE /api/player/queue` — drop every queued item and clear `current_index`.
+    fn clear_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `POST /api/handoff` — move playback between the music and YouTube axes.
     fn handoff(
         &self,
@@ -505,6 +554,16 @@ pub trait RytmBackend: Send + Sync + 'static {
         playlist_id: String,
         track: Track,
     ) -> BoxedFut<'_, BackendResult<Playlist>>;
+    /// `DELETE /api/library/playlists/:id/tracks/:track_id` — remove one track from a
+    /// playlist and return the updated playlist.
+    fn remove_playlist_track(
+        &self,
+        playlist_id: String,
+        track_id: String,
+    ) -> BoxedFut<'_, BackendResult<Playlist>> {
+        let _ = (playlist_id, track_id);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `DELETE /api/library/playlists/:id`.
     fn delete_playlist(&self, playlist_id: String) -> BoxedFut<'_, BackendResult<()>>;
     /// `GET /api/library/playlists/:id/export?format=..` -> rendered document.
@@ -563,4 +622,96 @@ pub trait RytmBackend: Send + Sync + 'static {
         mime_type: String,
         bytes: Vec<u8>,
     ) -> BoxedFut<'_, BackendResult<PathBuf>>;
+
+    // ---------------------------------------------------------------- cloud playlists
+    /// `POST /api/library/cloud-playlists` — create a cloud playlist on the official account.
+    fn create_cloud_playlist(
+        &self,
+        title: String,
+        description: String,
+        privacy: String,
+        video_ids: Vec<String>,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = (title, description, privacy, video_ids);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/library/cloud-playlists/:id/tracks` — append tracks to a cloud playlist.
+    fn add_cloud_playlist_tracks(
+        &self,
+        playlist_id: String,
+        video_ids: Vec<String>,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = (playlist_id, video_ids);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `DELETE /api/library/cloud-playlists/:id/tracks/:video_id` — remove one track from a cloud playlist.
+    fn remove_cloud_playlist_track(
+        &self,
+        playlist_id: String,
+        video_id: String,
+        set_video_id: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        let _ = (playlist_id, video_id, set_video_id);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+
+    // ---------------------------------------------------------------- AI assistant & credentials
+    /// `GET /api/ai/config` — return current AI provider configuration.
+    fn ai_get_config(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `PUT /api/ai/config` — update AI provider configuration.
+    fn ai_update_config(&self, body: serde_json::Value) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = body;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/ai/credentials` — persist provider credentials.
+    fn ai_save_credentials(
+        &self,
+        body: serde_json::Value,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = body;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `DELETE /api/ai/credentials` — clear stored provider credentials.
+    fn ai_clear_credentials(
+        &self,
+        provider: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = provider;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/ai/oauth/start` — begin an OAuth flow for an AI provider.
+    fn ai_start_oauth(&self, body: serde_json::Value) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = body;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/ai/run` — run an AI prompt against the current backend/UI.
+    fn ai_run(&self, prompt: String) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = prompt;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+
+    // ---------------------------------------------------------------- UI command bridge & MCP
+    /// `POST /api/ui/command` — dispatch a remote UI action and return the execution/ack payload.
+    fn ui_execute_command(
+        &self,
+        action: serde_json::Value,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = action;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/ui/command-result` — deliver the renderer's result for a prior UI command.
+    fn ui_submit_command_result(&self, result: serde_json::Value) -> BoxedFut<'_, BackendResult<()>> {
+        let _ = result;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /mcp` — handle one JSON-RPC 2.0 request (returns `None` for notifications).
+    fn mcp_handle_rpc(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxedFut<'_, BackendResult<Option<serde_json::Value>>> {
+        let _ = req;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
 }

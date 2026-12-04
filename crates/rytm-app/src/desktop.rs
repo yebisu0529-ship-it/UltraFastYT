@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use rytm_core::{AppAxis, PlaybackStatus};
+use rytm_core::{AppAxis, PlaybackStatus, WsEvent};
 use rytm_innertube::{AuthCookie, YouTubeAuthSession};
 use rytm_server::{RytmBackend, ServerState};
 use rytm_win::ipc::{
@@ -26,7 +26,7 @@ use serde::Deserialize;
 use tao::dpi::{LogicalSize, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tao::window::{Icon, Window, WindowBuilder, WindowId};
+use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use wry::{WebContext, WebView, WebViewBuilder};
@@ -40,6 +40,14 @@ const MINI_HEIGHT: f64 = 112.0;
 const LOGIN_WIDTH: f64 = 520.0;
 const LOGIN_HEIGHT: f64 = 720.0;
 const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(600);
+/// Google AccountChooser used for "Switch Account": it forces the account
+/// picker instead of silently reusing the logged-in session the isolated
+/// webview still holds.
+const ACCOUNT_CHOOSER_LOGIN_URL: &str =
+    "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fmusic.youtube.com%2F";
+/// File extensions accepted from OS drag-and-drop onto the main webview.
+const DROPPED_AUDIO_EXTS: &[&str] = &["flac", "wav", "mp3", "opus", "m4a", "ogg", "aac", "webm"];
+const DROPPED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "avif"];
 
 /// Signals sent from the HTTP `/cli` handler or background tasks to the host shell.
 #[derive(Debug, Clone)]
@@ -48,6 +56,9 @@ pub enum DesktopSignal {
     Hide,
     Quit,
     OpenLogin,
+    /// Re-open the isolated sign-in window on the Google AccountChooser so the
+    /// user can pick a different account instead of re-harvesting the current one.
+    SwitchAccount,
     ClearAuthWebView,
 }
 
@@ -59,6 +70,8 @@ pub type DesktopSignalSender = Arc<dyn Fn(DesktopSignal) + Send + Sync>;
 enum DesktopEvent {
     Signal(DesktopSignal),
     Ipc(WebIpcCommand),
+    /// Files dropped onto the main WebView2 (local audio or wallpaper image).
+    FilesDropped(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +89,12 @@ enum WebIpcCommand {
     },
     Hibernate,
     OpenLogin,
+    SwitchAccount,
+    Fullscreen {
+        /// `None` toggles; `Some(true)` / `Some(false)` set the state directly.
+        #[serde(default, alias = "fullscreen")]
+        enabled: Option<bool>,
+    },
     SignOut,
 }
 
@@ -400,6 +419,7 @@ pub fn run_desktop(
     })?;
 
     let token = server_state.token.clone();
+    backend.set_local_endpoint(format!("http://127.0.0.1:{bound_port}"), token.clone());
     let instance_info = InstanceInfo {
         port: bound_port,
         token: token.clone(),
@@ -512,6 +532,13 @@ pub fn run_desktop(
     let mut auth_web_context = WebContext::new(Some(auth_data_dir.clone()));
     let mut login_window: Option<(Window, WebView, WindowId)> = None;
     let mut last_login_poll = Instant::now();
+    // Armed while a "switch account" login window sits on the Google
+    // AccountChooser: harvesting must wait until the webview has navigated away
+    // from the chooser and back to music.youtube.com, so stale pre-switch state
+    // (the already logged-in session in the isolated cookie jar) is never
+    // re-captured silently.
+    let mut awaiting_account_switch = false;
+    let mut switch_seen_away = false;
 
     event_loop.run(move |event, target, control_flow| {
         let poll_ms = if webview.is_some() || login_window.is_some() {
@@ -532,6 +559,8 @@ pub fn run_desktop(
                     .is_some_and(|(_, _, login_id)| *login_id == window_id)
                 {
                     login_window = None;
+                    awaiting_account_switch = false;
+                    switch_seen_away = false;
                     tracing::info!("closed official YouTube Music login window");
                 } else if window_id == window.id() {
                     handle_close_request(
@@ -569,13 +598,28 @@ pub fn run_desktop(
                 }
                 DesktopSignal::OpenLogin => {
                     let locale_code = backend.resolved_locale().code();
-                    open_or_focus_login_window(
+                    let _ = open_or_focus_login_window(
                         target,
                         &mut auth_web_context,
                         &mut login_window,
                         &mut last_login_poll,
                         locale_code,
+                        false,
                     );
+                }
+                DesktopSignal::SwitchAccount => {
+                    let locale_code = backend.resolved_locale().code();
+                    if open_or_focus_login_window(
+                        target,
+                        &mut auth_web_context,
+                        &mut login_window,
+                        &mut last_login_poll,
+                        locale_code,
+                        true,
+                    ) {
+                        awaiting_account_switch = true;
+                        switch_seen_away = false;
+                    }
                 }
                 DesktopSignal::ClearAuthWebView => {
                     if let Some((_, wv, _)) = login_window.take() {
@@ -583,6 +627,8 @@ pub fn run_desktop(
                     }
                     let _ = std::fs::remove_dir_all(&auth_data_dir);
                     auth_web_context = WebContext::new(Some(auth_data_dir.clone()));
+                    awaiting_account_switch = false;
+                    switch_seen_away = false;
                 }
             },
             Event::UserEvent(DesktopEvent::Ipc(cmd)) => match cmd {
@@ -623,13 +669,42 @@ pub fn run_desktop(
                 }
                 WebIpcCommand::OpenLogin => {
                     let locale_code = backend.resolved_locale().code();
-                    open_or_focus_login_window(
+                    let _ = open_or_focus_login_window(
                         target,
                         &mut auth_web_context,
                         &mut login_window,
                         &mut last_login_poll,
                         locale_code,
+                        false,
                     );
+                }
+                WebIpcCommand::SwitchAccount => {
+                    tracing::info!("switching YouTube Music account via Google AccountChooser");
+                    let locale_code = backend.resolved_locale().code();
+                    if open_or_focus_login_window(
+                        target,
+                        &mut auth_web_context,
+                        &mut login_window,
+                        &mut last_login_poll,
+                        locale_code,
+                        true,
+                    ) {
+                        awaiting_account_switch = true;
+                        switch_seen_away = false;
+                    }
+                }
+                WebIpcCommand::Fullscreen { enabled } => {
+                    let next = match enabled {
+                        Some(true) => Some(Fullscreen::Borderless(None)),
+                        Some(false) => None,
+                        // Toggle: enter borderless fullscreen on the current
+                        // monitor, or leave it, based on the current state.
+                        None => window
+                            .fullscreen()
+                            .is_none()
+                            .then(|| Fullscreen::Borderless(None)),
+                    };
+                    window.set_fullscreen(next);
                 }
                 WebIpcCommand::SignOut => {
                     let b = backend.clone();
@@ -638,12 +713,24 @@ pub fn run_desktop(
                     });
                 }
             },
+            Event::UserEvent(DesktopEvent::FilesDropped(paths)) => {
+                dispatch_dropped_files(&backend, &runtime, webview.as_ref(), paths);
+            }
             Event::MainEventsCleared => {
                 if login_window.is_some() && last_login_poll.elapsed() >= LOGIN_POLL_INTERVAL {
                     last_login_poll = Instant::now();
                     let harvested = login_window.as_ref().and_then(|(_, login_wv, _)| {
                         let current_url = login_wv.url().ok()?;
                         if !is_music_youtube_url(&current_url) {
+                            if awaiting_account_switch {
+                                switch_seen_away = true;
+                            }
+                            return None;
+                        }
+                        // A pending switch may only harvest once the webview
+                        // has left the AccountChooser and is back on music —
+                        // anything else is stale pre-switch state.
+                        if awaiting_account_switch && !switch_seen_away {
                             return None;
                         }
                         let music_cookies = login_wv
@@ -662,8 +749,18 @@ pub fn run_desktop(
                             "captured official YouTube Music session from isolated WebView2"
                         );
                         login_window = None;
+                        // A completed account switch retires the stored DPAPI
+                        // session only now that the new login was actually
+                        // captured; the sign_out command keeps its immediate
+                        // delete-then-clear behavior.
+                        let switch_pending = std::mem::take(&mut awaiting_account_switch);
+                        switch_seen_away = false;
                         let b = backend.clone();
+                        let data_dir = data_dir.clone();
                         runtime.spawn(async move {
+                            if switch_pending {
+                                let _ = rytm_win::dpapi::delete_encrypted_session(&data_dir);
+                            }
                             b.complete_webview_login(session).await;
                         });
                     }
@@ -908,12 +1005,23 @@ fn open_or_focus_login_window(
     login_window: &mut Option<(Window, WebView, WindowId)>,
     last_login_poll: &mut Instant,
     locale_code: &str,
-) {
-    if let Some((win, _, _)) = login_window {
+    switch_account: bool,
+) -> bool {
+    let login_url = if switch_account {
+        ACCOUNT_CHOOSER_LOGIN_URL.to_string()
+    } else {
+        build_login_url(locale_code)
+    };
+
+    if let Some((win, wv, _)) = login_window {
+        if switch_account {
+            let _ = wv.load_url(&login_url);
+        }
         win.set_visible(true);
         win.set_minimized(false);
         win.set_focus();
-        return;
+        *last_login_poll = Instant::now();
+        return true;
     }
 
     let mut builder = WindowBuilder::new()
@@ -931,7 +1039,7 @@ fn open_or_focus_login_window(
         Ok(w) => w,
         Err(err) => {
             tracing::error!(error = %err, "failed to create official YouTube Music login window");
-            return;
+            return false;
         }
     };
 
@@ -944,7 +1052,6 @@ fn open_or_focus_login_window(
         }
     }
 
-    let login_url = build_login_url(locale_code);
     // Keep the native WebView2 user agent so Google Sign-In never blocks the flow.
     match WebViewBuilder::new_with_web_context(auth_web_context)
         .with_url(&login_url)
@@ -956,9 +1063,11 @@ fn open_or_focus_login_window(
             *last_login_poll = Instant::now();
             *login_window = Some((win, wv, win_id));
             tracing::info!("opened isolated WebView2 login window for YouTube Music");
+            true
         }
         Err(err) => {
             tracing::error!(error = %err, "failed to build isolated login WebView2");
+            false
         }
     }
 }
@@ -1053,11 +1162,21 @@ fn build_webview(
         "platform": "windows",
     });
     let init_script = format!("window.__RYTM_BOOTSTRAP__ = {bootstrap_json};");
+    let drop_proxy = proxy.clone();
 
     WebViewBuilder::new_with_web_context(web_context)
         .with_url(&url)
         .with_initialization_script(&init_script)
         .with_autoplay(true)
+        .with_drag_drop_handler(move |event| {
+            if let wry::DragDropEvent::Drop { paths, .. } = event {
+                if !paths.is_empty() {
+                    let _ = drop_proxy.send_event(DesktopEvent::FilesDropped(paths));
+                }
+                return true;
+            }
+            false
+        })
         .with_ipc_handler(move |req| {
             let body = req.body();
             match serde_json::from_str::<WebIpcCommand>(body) {
@@ -1071,6 +1190,114 @@ fn build_webview(
         })
         .build(window)
         .map_err(|e| format!("failed to build WebView2 instance: {e}"))
+}
+
+fn file_ext_lowercase(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn dispatch_dropped_files(
+    backend: &LiveBackend,
+    runtime: &Runtime,
+    webview: Option<&WebView>,
+    paths: Vec<PathBuf>,
+) {
+    let mut audio_path: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = file_ext_lowercase(&path) else {
+            continue;
+        };
+        if audio_path.is_none() && DROPPED_AUDIO_EXTS.contains(&ext.as_str()) {
+            audio_path = Some(path);
+        } else if image_path.is_none() && DROPPED_IMAGE_EXTS.contains(&ext.as_str()) {
+            image_path = Some(path);
+        }
+    }
+
+    if audio_path.is_none() && image_path.is_none() {
+        backend.emit_ws(WsEvent::Toast {
+            level: "warn".to_string(),
+            message: "Unsupported dropped file (drop an audio file or wallpaper image)."
+                .to_string(),
+        });
+        return;
+    }
+
+    if let Some(path) = audio_path {
+        let path_str = path.to_string_lossy().into_owned();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local audio")
+            .to_string();
+        let b = backend.clone();
+        runtime.spawn(async move {
+            match b.play_local_file(path_str).await {
+                Ok(_) => {
+                    b.emit_ws(WsEvent::Toast {
+                        level: "info".to_string(),
+                        message: format!("Playing local file: {file_name}"),
+                    });
+                }
+                Err(err) => {
+                    b.emit_ws(WsEvent::Toast {
+                        level: "error".to_string(),
+                        message: format!("Failed to play {file_name}: {err}"),
+                    });
+                }
+            }
+        });
+    }
+
+    if let Some(path) = image_path {
+        let path_str = path.to_string_lossy().into_owned();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wallpaper")
+            .to_string();
+        let res = runtime.block_on(async {
+            backend.save_wallpaper_from_path(path_str).await?;
+            let mut cfg = backend.get_config().await?;
+            cfg.custom_theme.enabled = true;
+            cfg.custom_theme.wallpaper_source = Some("local".to_string());
+            backend.update_config(cfg).await
+        });
+        match res {
+            Ok(updated) => {
+                if let Some(wv) = webview {
+                    if let Ok(cfg_json) = serde_json::to_string(&updated.custom_theme) {
+                        let js = format!(
+                            "(() => {{ \
+                                const cfg = {cfg_json}; \
+                                const url = window.RYTM?.api?.wallpaperUrl ? window.RYTM.api.wallpaperUrl(Date.now()) : '/api/theme/wallpaper'; \
+                                if (window.RYTM?.themes?.applyCustomTheme) {{ window.RYTM.themes.applyCustomTheme(cfg, {{ wallpaperUrl: url }}); }} \
+                                window.dispatchEvent(new CustomEvent('rytm:wallpaper', {{ detail: {{ custom_theme: cfg, wallpaper_url: url }} }})); \
+                            }})();"
+                        );
+                        let _ = wv.evaluate_script(&js);
+                    }
+                }
+                backend.emit_ws(WsEvent::Toast {
+                    level: "info".to_string(),
+                    message: format!("Wallpaper applied: {file_name}"),
+                });
+            }
+            Err(err) => {
+                backend.emit_ws(WsEvent::Toast {
+                    level: "error".to_string(),
+                    message: format!("Failed to apply wallpaper {file_name}: {err}"),
+                });
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1297,6 +1524,31 @@ mod tests {
         let sign_out: WebIpcCommand =
             serde_json::from_str(r#"{"cmd":"sign_out"}"#).expect("sign_out ipc");
         assert!(matches!(sign_out, WebIpcCommand::SignOut));
+
+        let fs_toggle: WebIpcCommand =
+            serde_json::from_str(r#"{"cmd":"fullscreen"}"#).expect("fullscreen toggle");
+        assert!(matches!(
+            fs_toggle,
+            WebIpcCommand::Fullscreen { enabled: None }
+        ));
+
+        let fs_enabled: WebIpcCommand =
+            serde_json::from_str(r#"{"cmd":"fullscreen","enabled":true}"#).expect("enabled");
+        assert!(matches!(
+            fs_enabled,
+            WebIpcCommand::Fullscreen {
+                enabled: Some(true)
+            }
+        ));
+
+        let fs_alias: WebIpcCommand =
+            serde_json::from_str(r#"{"cmd":"fullscreen","fullscreen":false}"#).expect("alias");
+        assert!(matches!(
+            fs_alias,
+            WebIpcCommand::Fullscreen {
+                enabled: Some(false)
+            }
+        ));
     }
 
     #[test]

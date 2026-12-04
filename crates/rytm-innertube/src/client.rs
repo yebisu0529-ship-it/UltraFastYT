@@ -59,6 +59,7 @@ impl InnerTubeClient {
     /// one write through the resolver updates every axis at once; otherwise
     /// each component's own slot is updated.
     pub fn set_auth(&self, session: Option<YouTubeAuthSession>) {
+        let clear_premium = session.is_none();
         #[cfg(feature = "rustyoutube")]
         let shared = Arc::ptr_eq(self.music.auth_handle(), self.resolver.auth_handle())
             && Arc::ptr_eq(self.youtube.auth_handle(), self.resolver.auth_handle());
@@ -68,12 +69,25 @@ impl InnerTubeClient {
             // One shared lock: a single write reaches music, youtube and the
             // resolver, and the resolver clears its cache on change.
             self.resolver.set_auth(session);
+            if clear_premium {
+                self.music.set_premium(false);
+            }
         } else {
             self.music.set_auth(session.clone());
             #[cfg(feature = "rustyoutube")]
             self.youtube.set_auth(session.clone());
             self.resolver.set_auth(session);
         }
+    }
+
+    /// Record whether the signed-in account holds YouTube / Music Premium.
+    pub fn set_premium(&self, is_premium: bool) {
+        self.music.set_premium(is_premium);
+    }
+
+    /// True when the latest account check marked the account as Premium.
+    pub fn is_premium(&self) -> bool {
+        self.music.is_premium()
     }
 
     /// True while a signed-in session is loaded in the (shared) auth slot.
@@ -118,12 +132,75 @@ impl InnerTubeClient {
         self.music.explore_mixes(mood).await
     }
 
+    /// Native YouTube Music lyrics (`MPLYt`) fallback for `video_id`.
+    pub async fn music_lyrics(&self, video_id: &str) -> Result<Option<rytm_core::LyricsBundle>> {
+        self.music.lyrics(video_id).await
+    }
+
+    /// Create a cloud playlist on the signed-in YouTube Music account (`playlist/create`).
+    pub async fn music_create_cloud_playlist(
+        &self,
+        title: &str,
+        description: &str,
+        privacy: &str,
+        video_ids: &[String],
+    ) -> Result<String> {
+        self.music
+            .create_cloud_playlist(title, description, privacy, video_ids)
+            .await
+    }
+
+    /// Add one or more tracks to a signed-in cloud playlist (`browse/edit_playlist`).
+    pub async fn music_add_to_cloud_playlist(
+        &self,
+        playlist_id: &str,
+        video_ids: &[String],
+    ) -> Result<usize> {
+        self.music
+            .add_tracks_to_cloud_playlist(playlist_id, video_ids)
+            .await
+    }
+
+    /// Remove one track from a signed-in cloud playlist (`browse/edit_playlist`).
+    pub async fn music_remove_from_cloud_playlist(
+        &self,
+        playlist_id: &str,
+        video_id: &str,
+        set_video_id: Option<&str>,
+    ) -> Result<()> {
+        self.music
+            .remove_track_from_cloud_playlist(playlist_id, video_id, set_video_id)
+            .await
+    }
+
     // ----- youtube axis (feature `rustyoutube`) ----------------------------
 
     /// YouTube home feed (`FEwhat_to_watch` with trending/search fallbacks).
     #[cfg(feature = "rustyoutube")]
     pub async fn youtube_home(&self, hide_shorts: bool) -> Result<YouTubeHomeData> {
         self.youtube.home_feed(hide_shorts).await
+    }
+
+    /// Next YouTube Home page for a continuation token.
+    #[cfg(feature = "rustyoutube")]
+    pub async fn youtube_home_continuation(
+        &self,
+        token: &str,
+        hide_shorts: bool,
+    ) -> Result<YouTubeHomeData> {
+        let (items, continuation) = self.youtube.home_feed_continuation(token, hide_shorts).await?;
+        let sections = if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![rytm_core::YouTubeSection {
+                title: "Home".to_string(),
+                items,
+            }]
+        };
+        Ok(YouTubeHomeData {
+            sections,
+            continuation,
+        })
     }
 
     /// YouTube search; `hide_shorts` filters shorts out of the results.
@@ -195,6 +272,11 @@ impl InnerTubeClient {
         self.resolver
             .resolve_video_by_itag(video_id, itag, max_height)
             .await
+    }
+
+    /// Pre-warm `visitorData` ahead of the first playback request.
+    pub async fn warm_visitor_data(&self) {
+        self.resolver.warm_visitor_data().await;
     }
 
     /// Invalidate cached audio, video, and catalog entries for `video_id`.

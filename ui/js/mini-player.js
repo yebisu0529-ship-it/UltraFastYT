@@ -1,6 +1,12 @@
 (() => {
   const RYTM = (window.RYTM = window.RYTM || {});
 
+  function tr(key, fallback) {
+    const val = RYTM.i18n?.t?.(key);
+    if (val && val !== key) return val;
+    return fallback;
+  }
+
   class MiniPlayerController {
     constructor() {
       this.enabled = false;
@@ -9,6 +15,8 @@
       this.bars = new Array(32).fill(0.35).map((_, i) => 0.25 + 0.65 * Math.abs(Math.sin(i * 0.45) * Math.cos(i * 0.19)));
       this.liveBands = new Float32Array(32);
       this.hooks = {};
+      this.lastSnapshot = null;
+      this.unsubI18n = null;
     }
 
     init(hooks = {}) {
@@ -33,6 +41,31 @@
       window.addEventListener("rytm:mini", (e) => {
         this.setEnabled(Boolean(e && e.detail && e.detail.enabled), { notifyIpc: false });
       });
+
+      this.applyStaticI18n();
+      if (!this.unsubI18n && RYTM.i18n && typeof RYTM.i18n.onChange === "function") {
+        this.unsubI18n = RYTM.i18n.onChange(() => {
+          this.applyStaticI18n();
+          if (this.lastSnapshot) this.sync(this.lastSnapshot);
+        });
+      }
+    }
+
+    applyStaticI18n() {
+      const expandArt = document.getElementById("miniExpandArtBtn");
+      const likeBtn = document.getElementById("miniLikeBtn");
+      const handoffBtn = document.getElementById("miniHandoffBtn");
+      const expandBtn = document.getElementById("miniExpandBtn");
+      if (expandArt) expandArt.title = tr("mini_expand", "Expand");
+      if (likeBtn) likeBtn.title = tr("mini_like", "Like");
+      if (handoffBtn) handoffBtn.title = tr("cmd_switch_axis", "Switch Axis");
+      if (expandBtn) expandBtn.title = tr("mini_expand_window", "Expand Window");
+      if (!this.lastSnapshot) {
+        const title = document.getElementById("miniTitle");
+        const artist = document.getElementById("miniArtist");
+        if (title) title.textContent = tr("mini_select_track", "Select a track");
+        if (artist) artist.textContent = tr("mini_ready", "Ready");
+      }
     }
 
     setEnabled(flag, { notifyIpc = true } = {}) {
@@ -59,6 +92,7 @@
 
     sync(snapshot) {
       if (!snapshot) return;
+      this.lastSnapshot = snapshot;
       const track = snapshot.current_track || null;
       const video = snapshot.current_video || null;
       const axis = this.readSnapshotAxis(snapshot);
@@ -78,9 +112,12 @@
       const playIcon = document.getElementById("miniPlayIcon");
       const likeBtn = document.getElementById("miniLikeBtn");
 
+      const fallbackTitle = tr("app_title", "UltraFastYT");
+      const fallbackSub = tr("mini_select_track", "Select a track");
+
       if (art && media && media.thumbnail_url) art.src = media.thumbnail_url;
-      if (title) title.textContent = media ? (media.title || "UltraFastYT") : "UltraFastYT";
-      if (artist) artist.textContent = media ? (media.artist || media.channel || "Select a track") : "Select a track";
+      if (title) title.textContent = media ? (media.title || fallbackTitle) : fallbackTitle;
+      if (artist) artist.textContent = media ? (media.artist || media.channel || fallbackSub) : fallbackSub;
       if (time) time.textContent = formatTime(snapshot.position_ms || 0);
       if (playIcon) {
         playIcon.innerHTML = playing

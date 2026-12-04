@@ -7,6 +7,8 @@
 //! exercise the parsing without network access.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -14,15 +16,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use rytm_core::{
-    AccountStatus, MediaSource, MusicChartsData, MusicHomeData, MusicHomeSection,
-    MusicSearchResults, MusicShelfPlaylist, Track,
+    AccountStatus, LyricsBundle, LyricLine, MediaSource, MusicChartsData, MusicHomeData,
+    MusicHomeSection, MusicSearchResults, MusicShelfPlaylist, Track,
 };
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
 use crate::util::{
     best_thumbnail_url, collect_by_keys, innertube_post, is_time_like, parse_hms_to_ms,
-    runs_text, split_bullet, walk, DESKTOP_UA, split_locale,
+    runs_text, split_bullet, value_u64, walk, DESKTOP_UA, split_locale,
 };
 
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -65,6 +67,9 @@ pub struct MusicClient {
     /// Live sign-in slot; shared with the other rytm clients when wired
     /// through [`crate::client::InnerTubeClient`].
     auth: SharedAuth,
+    /// Premium flag for the loaded account; `account_menu` refreshes it and
+    /// it starts `false`, so Premium-only filtering stays on until proven.
+    is_premium: Arc<AtomicBool>,
 }
 
 impl MusicClient {
@@ -82,12 +87,34 @@ impl MusicClient {
             .user_agent(DESKTOP_UA)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, hl, gl, auth }
+        Self {
+            http,
+            hl,
+            gl,
+            auth,
+            is_premium: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    /// Replace the live auth session (sign-in / sign-out).
+    /// Replace the live auth session (sign-in / sign-out). Signing out also
+    /// clears the premium flag.
     pub fn set_auth(&self, session: Option<YouTubeAuthSession>) {
+        let clear_premium = session.is_none();
         *self.auth.write() = session;
+        if clear_premium {
+            self.set_premium(false);
+        }
+    }
+
+    /// Record whether the loaded account holds Music / YouTube Premium
+    /// ([`MusicClient::account_menu`] refreshes this automatically).
+    pub fn set_premium(&self, v: bool) {
+        self.is_premium.store(v, Ordering::Relaxed);
+    }
+
+    /// True while the latest account check marked the account as premium.
+    pub fn is_premium(&self) -> bool {
+        self.is_premium.load(Ordering::Relaxed)
     }
 
     /// True while a signed-in session is currently loaded.
@@ -140,6 +167,50 @@ impl MusicClient {
     }
 
     async fn post(&self, endpoint: &str, body: Value) -> Result<Value> {
+        self.post_with_gl(endpoint, body, None).await
+    }
+
+    /// InnerTube context with `hl` / `gl` overrides, so charts / explore
+    /// requests pin one country and account requests pin one language.
+    fn context_with_locale(&self, gl_override: Option<&str>, hl_override: Option<&str>) -> Value {
+        json!({
+            "client": {
+                "clientName": CLIENT_NAME,
+                "clientVersion": CLIENT_VERSION,
+                "hl": hl_override.unwrap_or(&self.hl),
+                "gl": gl_override.unwrap_or(&self.gl),
+                "platform": "DESKTOP",
+                "originalUrl": "https://music.youtube.com/",
+            }
+        })
+    }
+
+    /// [`MusicClient::post`] with an optional `gl` override stamped into the
+    /// request context.
+    async fn post_with_gl(
+        &self,
+        endpoint: &str,
+        body: Value,
+        gl_override: Option<&str>,
+    ) -> Result<Value> {
+        self.post_with_locale(endpoint, body, gl_override, None).await
+    }
+
+    /// [`MusicClient::post_with_gl`] with an optional `hl` override, so
+    /// locale-sensitive account responses can be pinned to one language.
+    async fn post_with_locale(
+        &self,
+        endpoint: &str,
+        body: Value,
+        gl_override: Option<&str>,
+        hl_override: Option<&str>,
+    ) -> Result<Value> {
+        let context = match (gl_override, hl_override) {
+            (Some(gl), Some(hl)) => self.context_with_locale(Some(gl), Some(hl)),
+            (Some(gl), None) => self.context_with_locale(Some(gl), None),
+            (None, Some(hl)) => self.context_with_locale(None, Some(hl)),
+            (None, None) => self.context(),
+        };
         innertube_post(
             &self.http,
             API_BASE,
@@ -147,11 +218,25 @@ impl MusicClient {
             &self.headers(),
             endpoint,
             body,
-            self.context(),
+            context,
             self.auth_snapshot().as_ref(),
             ORIGIN,
         )
         .await
+    }
+
+    fn require_auth(&self) -> Result<()> {
+        if !self.is_authenticated() {
+            return Err(InnerTubeError::NotConfigured(
+                "YouTube Music authentication".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn post_auth(&self, endpoint: &str, body: Value) -> Result<Value> {
+        self.require_auth()?;
+        self.post(endpoint, body).await
     }
 
     /// Home page (`browseId: FEmusic_home`).
@@ -159,21 +244,144 @@ impl MusicClient {
         let root = self
             .post("browse", json!({ "browseId": "FEmusic_home" }))
             .await?;
-        Ok(parse_home_response(&root))
+        let mut data = parse_home_response(&root);
+        if !self.is_premium() {
+            // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
+            let locked = locked_video_ids(&root);
+            data.quick_picks.retain(|t| !locked.contains(&t.id));
+            for section in &mut data.sections {
+                section.items.retain(|t| !locked.contains(&t.id));
+            }
+            data.sections.retain(|s| !s.items.is_empty());
+        }
+        Ok(data)
     }
 
-    /// Charts page (`browseId: FEmusic_charts`). The country is passed
-    /// best-effort; the response shape decides what is actually available.
+    /// Charts page (`browseId: FEmusic_charts`) for `country` (ISO code,
+    /// e.g. `US`, `JP`).
+    ///
+    /// Both the charts and the explore browse requests pin `gl` to the
+    /// requested country and run concurrently. When the charts response
+    /// carries no inline track shelves, the "Top songs" / "Trending"
+    /// playlist cards on the page are hydrated instead, so Explore Top
+    /// Tracks never comes back empty. Genre chips from the explore response
+    /// top up a sparse charts response.
     pub async fn charts(&self, country: &str) -> Result<MusicChartsData> {
-        let mut body = json!({ "browseId": "FEmusic_charts" });
-        let c = country.trim();
-        if !c.is_empty() {
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("country".to_string(), json!(c.to_uppercase()));
+        let cc = country.trim().to_ascii_uppercase();
+        let cc = if cc.is_empty() { "US".to_string() } else { cc };
+
+        let charts_fut = self.post_with_gl(
+            "browse",
+            json!({
+                "browseId": "FEmusic_charts",
+                "formData": { "selectedValues": [cc.clone()] }
+            }),
+            Some(&cc),
+        );
+        let explore_fut =
+            self.post_with_gl("browse", json!({ "browseId": "FEmusic_explore" }), Some(&cc));
+        let (charts_res, explore_res) = tokio::join!(charts_fut, explore_fut);
+
+        let mut last_err: Option<InnerTubeError> = None;
+        let charts_root = match charts_res {
+            Ok(root) => Some(root),
+            Err(e) => {
+                last_err = Some(e);
+                None
+            }
+        };
+        let explore_root = match explore_res {
+            Ok(root) => Some(root),
+            Err(e) => {
+                last_err = last_err.or(Some(e));
+                None
+            }
+        };
+        if charts_root.is_none() && explore_root.is_none() {
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
-        let root = self.post("browse", body).await?;
-        Ok(parse_charts_response(&root))
+
+        let mut data = MusicChartsData::default();
+        data.country = cc.clone();
+
+        let mut top_pid: Option<String> = None;
+        let mut trending_pid: Option<String> = None;
+        if let Some(root) = charts_root.as_ref() {
+            data = parse_charts_response(root);
+            if data.country.is_empty() {
+                data.country = cc.clone();
+            }
+            let (top, trend) = extract_chart_playlist_ids(root);
+            top_pid = top;
+            trending_pid = trend;
+        }
+        if let Some(explore) = explore_root.as_ref() {
+            if data.genres.len() < SPARSE_GENRE_LIMIT {
+                merge_explore_genre_chips(&mut data.genres, explore);
+            }
+        }
+
+        if !self.is_premium() {
+            // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
+            let locked = charts_root.as_ref().map(locked_video_ids).unwrap_or_default();
+            data.top_tracks.retain(|t| !locked.contains(&t.id));
+            data.trending_videos.retain(|t| !locked.contains(&t.id));
+        }
+
+        // Hydrate the chart playlists when the inline shelves came back empty.
+        let top_pid = if data.top_tracks.is_empty() {
+            top_pid
+                .clone()
+                .or_else(|| trending_pid.clone().filter(|_| data.trending_videos.is_empty()))
+        } else {
+            None
+        };
+        let trending_pid = if data.trending_videos.is_empty() {
+            trending_pid
+        } else {
+            None
+        };
+
+        let (top_extra, trending_extra) = match (top_pid, trending_pid) {
+            (Some(tp), Some(tpp)) if tp == tpp => {
+                let tracks = fetch_chart_playlist_tracks(self, &tp).await;
+                let trending = tracks.clone();
+                (tracks, trending)
+            }
+            (Some(tp), Some(tpp)) => {
+                let (tracks, trending) = tokio::join!(
+                    fetch_chart_playlist_tracks(self, &tp),
+                    fetch_chart_playlist_tracks(self, &tpp)
+                );
+                (tracks, trending)
+            }
+            (Some(tp), None) => (fetch_chart_playlist_tracks(self, &tp).await, Vec::new()),
+            (None, Some(tpp)) => (Vec::new(), fetch_chart_playlist_tracks(self, &tpp).await),
+            (None, None) => (Vec::new(), Vec::new()),
+        };
+
+        let mut seen_top = HashSet::new();
+        data.top_tracks.retain(|t| seen_top.insert(t.id.clone()));
+        for t in top_extra {
+            if seen_top.insert(t.id.clone()) {
+                data.top_tracks.push(t);
+            }
+        }
+        data.top_tracks.truncate(50);
+
+        let mut seen_trending = HashSet::new();
+        data.trending_videos
+            .retain(|t| seen_trending.insert(t.id.clone()));
+        for t in trending_extra {
+            if seen_trending.insert(t.id.clone()) {
+                data.trending_videos.push(t);
+            }
+        }
+        data.trending_videos.truncate(20);
+
+        Ok(data)
     }
 
     /// Full search across songs, videos, albums and playlists.
@@ -181,6 +389,11 @@ impl MusicClient {
         let root = self.post("search", json!({ "query": query })).await?;
         let mut out = parse_search_response(&root);
         out.query = query.to_string();
+        if !self.is_premium() {
+            // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
+            let locked = locked_video_ids(&root);
+            out.tracks.retain(|t| !locked.contains(&t.id));
+        }
         Ok(out)
     }
 
@@ -196,7 +409,13 @@ impl MusicClient {
                 }),
             )
             .await?;
-        Ok(parse_radio_response(&root))
+        let mut tracks = parse_radio_response(&root);
+        if !self.is_premium() {
+            // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
+            let locked = locked_video_ids(&root);
+            tracks.retain(|t| !locked.contains(&t.id));
+        }
+        Ok(tracks)
     }
 
     /// Fetch a playlist by id (`VL` browse id).
@@ -211,7 +430,35 @@ impl MusicClient {
             format!("VL{id}")
         };
         let root = self.post("browse", json!({ "browseId": browse_id })).await?;
-        Ok(parse_playlist_response(&root, id))
+        let mut out = parse_playlist_response(&root, id);
+        if !self.is_premium() {
+            // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
+            let locked = locked_video_ids(&root);
+            out.tracks.retain(|t| !locked.contains(&t.id));
+        }
+        Ok(out)
+    }
+
+    /// Native YouTube Music lyrics for one video. The `/next` response is
+    /// scanned for the lyrics tab (`MPLYt...` browse id), which is then
+    /// browsed for timed (`timedLyricsModel`) or plain
+    /// (`musicDescriptionShelfRenderer`) lyrics.
+    ///
+    /// Returns `Ok(None)` when the track has no lyrics tab or the browse
+    /// response carries no lyrics content.
+    pub async fn lyrics(&self, video_id: &str) -> Result<Option<LyricsBundle>> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        let next_root = self
+            .post("next", json!({ "videoId": video_id, "isAudioOnly": true }))
+            .await?;
+        let Some(browse_id) = find_lyrics_browse_id(&next_root) else {
+            return Ok(None);
+        };
+        let root = self.post("browse", json!({ "browseId": browse_id })).await?;
+        Ok(parse_ytmusic_lyrics(video_id, &root))
     }
 
     /// Signed-in account summary from `account/account_menu`.
@@ -221,10 +468,17 @@ impl MusicClient {
     /// `activeAccountHeaderRenderer`.
     pub async fn account_menu(&self) -> Result<AccountStatus> {
         if !self.is_authenticated() {
+            self.set_premium(false);
             return Ok(AccountStatus::default());
         }
-        let root = self.post("account/account_menu", json!({})).await?;
-        Ok(parse_account_menu(&root))
+        // `hl: "en"` pins the menu wording, and `menu_flags_premium` rejects
+        // upsell phrasing on top, so free accounts never flag as premium.
+        let root = self
+            .post_with_locale("account/account_menu", json!({}), None, Some("en"))
+            .await?;
+        let acct = parse_account_menu(&root);
+        self.set_premium(acct.is_premium);
+        Ok(acct)
     }
 
     /// Tracks the signed-in user liked on YouTube Music. Tries the
@@ -282,6 +536,68 @@ impl MusicClient {
         let endpoint = if liked { "like/like" } else { "like/removelike" };
         self.post(endpoint, json!({ "target": { "videoId": video_id } }))
             .await?;
+        Ok(())
+    }
+
+    /// Create a cloud playlist on the signed-in YouTube Music account (`playlist/create`).
+    pub async fn create_cloud_playlist(
+        &self,
+        title: &str,
+        description: &str,
+        privacy: &str,
+        video_ids: &[String],
+    ) -> Result<String> {
+        self.require_auth()?;
+        if title.trim().is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty playlist title".into()));
+        }
+        let body = build_create_playlist_body(title, description, privacy, video_ids);
+        let root = self.post_auth("playlist/create", body).await?;
+        extract_created_playlist_id(&root).ok_or_else(|| {
+            InnerTubeError::Json(serde::de::Error::custom(
+                "missing playlistId in playlist/create response",
+            ))
+        })
+    }
+
+    /// Add one or more tracks to a signed-in cloud playlist (`browse/edit_playlist`).
+    pub async fn add_tracks_to_cloud_playlist(
+        &self,
+        playlist_id: &str,
+        video_ids: &[String],
+    ) -> Result<usize> {
+        self.require_auth()?;
+        if strip_playlist_prefix(playlist_id).is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty playlist id".into()));
+        }
+        let body = build_edit_playlist_add_body(playlist_id, video_ids);
+        let added = body
+            .get("actions")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if added == 0 {
+            return Ok(0);
+        }
+        self.post_auth("browse/edit_playlist", body).await?;
+        Ok(added)
+    }
+
+    /// Remove one track from a signed-in cloud playlist (`browse/edit_playlist`).
+    pub async fn remove_track_from_cloud_playlist(
+        &self,
+        playlist_id: &str,
+        video_id: &str,
+        set_video_id: Option<&str>,
+    ) -> Result<()> {
+        self.require_auth()?;
+        if strip_playlist_prefix(playlist_id).is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty playlist id".into()));
+        }
+        if video_id.trim().is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        let body = build_edit_playlist_remove_body(playlist_id, video_id, set_video_id);
+        self.post_auth("browse/edit_playlist", body).await?;
         Ok(())
     }
 
@@ -535,6 +851,212 @@ pub fn parse_charts_response(root: &Value) -> MusicChartsData {
     data
 }
 
+/// Genre chips below this count count as sparse, so the `FEmusic_explore`
+/// response may top them up.
+const SPARSE_GENRE_LIMIT: usize = 4;
+
+/// True for the top navigation tabs on `FEmusic_explore`, which are not
+/// genre chips.
+fn is_top_nav_tab(label: &str) -> bool {
+    const TABS: [&str; 8] = [
+        "new releases",
+        "charts",
+        "moods & genres",
+        "podcasts",
+        "ニューリリース",
+        "チャート",
+        "ムードとジャンル",
+        "ポッドキャスト",
+    ];
+    let lower = label.trim().to_ascii_lowercase();
+    TABS.contains(&lower.as_str())
+}
+
+/// Merge the genre chips (`musicNavigationButtonRenderer`) of an
+/// `FEmusic_explore` response into `genres`, skipping top navigation tabs
+/// and labels already present.
+fn merge_explore_genre_chips(genres: &mut Vec<String>, explore_root: &Value) {
+    let mut buttons = Vec::new();
+    collect_by_keys(explore_root, &["musicNavigationButtonRenderer"], &mut buttons);
+    for button in buttons {
+        let label = walk(button, &["buttonText", "runs", "0", "text"])
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if label.is_empty() || is_top_nav_tab(&label) || genres.contains(&label) {
+            continue;
+        }
+        genres.push(label);
+    }
+}
+
+/// Detect the "Top songs" / "Trending" playlist cards on an
+/// `FEmusic_charts` response, so charts without inline track shelves can be
+/// hydrated from the playlists they link to.
+///
+/// Returns `(top_songs_pl, trending_pl)`. General "Top 100" / "Daily Top" /
+/// "Top Songs" titles win, then `VLPL` / `VLOLAK` playlist ids, with
+/// live-only lists as a last resort; the trending pick is never the same
+/// playlist as the top pick. `None` entries mean the page had no match.
+pub fn extract_chart_playlist_ids(root: &Value) -> (Option<String>, Option<String>) {
+    const TOP_HINTS: [&str; 6] = [
+        "top 100",
+        "top songs",
+        "トップ 100",
+        "トップ100",
+        "デイリー トップ",
+        "トップソング",
+    ];
+    const TRENDING_HINTS: [&str; 3] = ["trending", "人気上昇中", "viral"];
+
+    let mut items = Vec::new();
+    collect_by_keys(root, &["musicTwoRowItemRenderer"], &mut items);
+
+    let mut top_keyword: Vec<String> = Vec::new();
+    let mut top_prefix: Vec<String> = Vec::new();
+    let mut top_live: Vec<String> = Vec::new();
+    let mut trending: Vec<String> = Vec::new();
+
+    for item in items {
+        let Some(id) = walk(item, &["navigationEndpoint", "browseEndpoint", "browseId"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let id = id.to_string();
+        let title = item.get("title").map(runs_text).unwrap_or_default();
+        let lower = title.to_lowercase();
+        let live_only = lower.contains("live") || title.contains("ライブ");
+
+        if TOP_HINTS.iter().any(|hint| lower.contains(hint)) {
+            if live_only {
+                top_live.push(id);
+            } else {
+                top_keyword.push(id);
+            }
+        } else if TRENDING_HINTS.iter().any(|hint| lower.contains(hint)) {
+            trending.push(id);
+        } else if id.starts_with("VLPL") || id.starts_with("VLOLAK") {
+            if live_only {
+                top_live.push(id);
+            } else {
+                top_prefix.push(id);
+            }
+        }
+    }
+
+    let top_songs = top_keyword
+        .first()
+        .cloned()
+        .or_else(|| top_prefix.first().cloned())
+        .or_else(|| top_live.first().cloned());
+
+    let mut trending_pl = trending.first().cloned();
+    if trending_pl.is_some() && trending_pl == top_songs {
+        trending_pl = trending.get(1).cloned();
+    }
+    (top_songs, trending_pl)
+}
+
+/// Parse a `MPLYt...` lyrics browse response into a [`LyricsBundle`].
+///
+/// Supports both shapes YouTube Music ships: synced
+/// `timedLyricsModel.lyricsData.timedLyricsData[]` cues
+/// (`cueRange.startTimeMilliseconds` / `endTimeMilliseconds` / `lyricLine`)
+/// and a plain `musicDescriptionShelfRenderer.description` shelf. `None`
+/// when neither is present.
+pub fn parse_ytmusic_lyrics(video_id: &str, root: &Value) -> Option<LyricsBundle> {
+    let track_id = video_id.trim().to_string();
+
+    let mut models = Vec::new();
+    collect_by_keys(root, &["timedLyricsModel"], &mut models);
+    if models.is_empty() {
+        collect_by_keys(root, &["lyricsData"], &mut models);
+    }
+    let mut lines: Vec<LyricLine> = Vec::new();
+    for model in &models {
+        let Some(cues) = walk(model, &["lyricsData", "timedLyricsData"])
+            .or_else(|| walk(model, &["timedLyricsData"]))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for cue in cues {
+            let text = cue
+                .get("lyricLine")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let time_ms = walk(cue, &["cueRange", "startTimeMilliseconds"])
+                .and_then(value_u64)
+                .unwrap_or(0);
+            let end_ms = walk(cue, &["cueRange", "endTimeMilliseconds"]).and_then(value_u64);
+            lines.push(LyricLine {
+                time_ms,
+                end_ms,
+                text,
+                translation: None,
+            });
+        }
+    }
+    if !lines.is_empty() {
+        lines.sort_by_key(|line| line.time_ms);
+        let plain = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(LyricsBundle {
+            track_id,
+            synced: true,
+            source: "ytmusic".to_string(),
+            lines,
+            plain: Some(plain),
+        });
+    }
+
+    let mut shelves = Vec::new();
+    collect_by_keys(root, &["musicDescriptionShelfRenderer"], &mut shelves);
+    let plain = shelves
+        .first()
+        .and_then(|shelf| shelf.get("description"))
+        .map(runs_text)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if plain.is_empty() {
+        return None;
+    }
+    Some(LyricsBundle {
+        track_id,
+        synced: false,
+        source: "ytmusic".to_string(),
+        lines: Vec::new(),
+        plain: Some(plain),
+    })
+}
+
+/// Find the lyrics tab browse id (`MPLYt...`) on a `/next` response.
+/// Description tabs (`MPLYt_descriptions...`) are not lyrics.
+fn find_lyrics_browse_id(root: &Value) -> Option<String> {
+    let mut tabs = Vec::new();
+    collect_by_keys(root, &["tabRenderer"], &mut tabs);
+    tabs.into_iter().find_map(|tab| {
+        walk(tab, &["endpoint", "browseEndpoint", "browseId"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| id.starts_with("MPLYt") && !id.contains("descriptions"))
+            .map(String::from)
+    })
+}
+
 /// Parse a search response into tracks and playlists.
 pub fn parse_search_response(root: &Value) -> MusicSearchResults {
     let mut out = MusicSearchResults::default();
@@ -631,21 +1153,33 @@ fn header_text(header: &Value, field: &str) -> Option<String> {
 }
 
 /// Premium markers on the account menu; upsell phrasing that free accounts
-/// also show ("Get YouTube Premium", "Try Music Premium", ...) is ignored.
+/// also show ("Get Music Premium", "Upgrade", "無料トライアル", ...) is
+/// rejected before matching, so free accounts in English and Japanese never
+/// flip `is_premium`.
 fn menu_flags_premium(root: &Value) -> bool {
     const PREMIUM_MARKERS: [&str; 2] = ["YouTube Premium", "Music Premium"];
+    const UPSELL_PHRASES: [&str; 9] = [
+        "get music premium",
+        "get youtube premium",
+        "upgrade",
+        "try it free",
+        "登録",
+        "無料",
+        "トライアル",
+        "アップグレード",
+        "メンバーシップを取得",
+    ];
     fn scan(v: &Value) -> bool {
         match v {
             Value::Object(map) => map.iter().any(|(_, value)| {
                 if let Some(text) = value.as_str() {
-                    let lower = text.trim_start().to_ascii_lowercase();
+                    let lower = text.trim_start().to_lowercase();
                     let upsell = lower.starts_with("get ")
                         || lower.starts_with("try ")
                         || lower.starts_with("upgrade")
-                        || lower.starts_with("learn more");
-                    if !upsell
-                        && PREMIUM_MARKERS.iter().any(|m| text.contains(m))
-                    {
+                        || lower.starts_with("learn more")
+                        || UPSELL_PHRASES.iter().any(|p| lower.contains(p));
+                    if !upsell && PREMIUM_MARKERS.iter().any(|m| text.contains(m)) {
                         return true;
                     }
                 }
@@ -698,6 +1232,98 @@ pub fn parse_library_playlists(root: &Value) -> Vec<MusicShelfPlaylist> {
         .filter_map(playlist_from_item)
         .filter(|p| seen.insert(p.id.clone()))
         .collect()
+}
+
+/// Normalize a caller privacy label into InnerTube's `PUBLIC` / `UNLISTED` / `PRIVATE`.
+pub fn normalize_privacy_status(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("public") {
+        "PUBLIC"
+    } else if trimmed.eq_ignore_ascii_case("unlisted") {
+        "UNLISTED"
+    } else {
+        "PRIVATE"
+    }
+}
+
+/// Strip a leading `"VL"` browse prefix from a playlist id if present.
+pub fn strip_playlist_prefix(id: &str) -> &str {
+    let trimmed = id.trim();
+    trimmed.strip_prefix("VL").unwrap_or(trimmed)
+}
+
+/// Build the request JSON body for `playlist/create`.
+pub fn build_create_playlist_body(
+    title: &str,
+    description: &str,
+    privacy: &str,
+    video_ids: &[String],
+) -> Value {
+    let cleaned_ids: Vec<&str> = video_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    json!({
+        "title": title.trim(),
+        "description": description.trim(),
+        "privacyStatus": normalize_privacy_status(privacy),
+        "videoIds": cleaned_ids,
+    })
+}
+
+/// Extract the newly created `"playlistId"` from a `playlist/create` response.
+pub fn extract_created_playlist_id(root: &Value) -> Option<String> {
+    root.get("playlistId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+}
+
+/// Build the request JSON body for adding tracks via `browse/edit_playlist`.
+pub fn build_edit_playlist_add_body(playlist_id: &str, video_ids: &[String]) -> Value {
+    let actions: Vec<Value> = video_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|vid| !vid.is_empty())
+        .map(|vid| {
+            json!({
+                "action": "ACTION_ADD_VIDEO",
+                "addedVideoId": vid,
+            })
+        })
+        .collect();
+    json!({
+        "playlistId": strip_playlist_prefix(playlist_id),
+        "actions": actions,
+    })
+}
+
+/// Build the request JSON body for removing a track via `browse/edit_playlist`.
+pub fn build_edit_playlist_remove_body(
+    playlist_id: &str,
+    video_id: &str,
+    set_video_id: Option<&str>,
+) -> Value {
+    let vid = video_id.trim();
+    let action = match set_video_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(set_id) => json!({
+            "action": "ACTION_REMOVE_VIDEO",
+            "removedVideoId": vid,
+            "setVideoId": set_id,
+        }),
+        None => json!({
+            "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+            "removedVideoId": vid,
+        }),
+    };
+    json!({
+        "playlistId": strip_playlist_prefix(playlist_id),
+        "actions": [action],
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1322,6 +1948,118 @@ fn item_is_explicit(v: &Value) -> bool {
     })
 }
 
+/// InnerTube icon-type markers that flag a track as Premium-only,
+/// members-only or otherwise unplayable for a signed-out user.
+const LOCKED_ICON_MARKERS: [&str; 5] = [
+    "MUSIC_PREMIUM",
+    "MEMBERS_ONLY",
+    "LOCK",
+    "UNAVAILABLE",
+    "OFFLINE",
+];
+
+/// True for InnerTube icon types that signal a locked / unplayable item.
+fn icon_type_is_locked(icon_type: &str) -> bool {
+    let upper = icon_type.to_ascii_uppercase();
+    LOCKED_ICON_MARKERS.iter().any(|marker| upper.contains(marker))
+}
+
+/// True when a shelf item is greyed out, Premium-only, members-only or
+/// otherwise unplayable, so a signed-out user should never see it as a
+/// playable card. Fixtures that omit badges / display policies safely
+/// return `false`.
+pub fn item_is_unplayable_or_premium_locked(item: &Value) -> bool {
+    if item
+        .get("musicItemRendererDisplayPolicy")
+        .and_then(Value::as_str)
+        .is_some_and(|policy| policy.contains("GREY_OUT"))
+    {
+        return true;
+    }
+    scan_locked_markers(item)
+}
+
+/// Recursively scan badge icon types and accessibility labels / reasons for
+/// locked-item markers (`MUSIC_PREMIUM`, `MEMBERS_ONLY`, ..., "Music
+/// Premium", "Members only", "unavailable").
+fn scan_locked_markers(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    "iconType" => {
+                        if value.as_str().is_some_and(icon_type_is_locked) {
+                            return true;
+                        }
+                    }
+                    "label" | "reason" => {
+                        if let Some(text) = value.as_str() {
+                            let lower = text.to_ascii_lowercase();
+                            if lower.contains("music premium")
+                                || lower.contains("members only")
+                                || lower.contains("unavailable")
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if scan_locked_markers(value) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(scan_locked_markers),
+        _ => false,
+    }
+}
+
+/// Video ids of every locked / unplayable shelf item in a browse / next /
+/// search response, used to filter tracks for signed-out users and free
+/// accounts.
+fn locked_video_ids(root: &Value) -> HashSet<String> {
+    let mut items = Vec::new();
+    collect_by_keys(
+        root,
+        &[
+            "musicResponsiveListItemRenderer",
+            "musicTwoRowItemRenderer",
+            "musicMultiRowListItemRenderer",
+            "playlistPanelVideoRenderer",
+        ],
+        &mut items,
+    );
+    let mut out = HashSet::new();
+    for item in items {
+        if !item_is_unplayable_or_premium_locked(item) {
+            continue;
+        }
+        if let Some(id) = extract_video_id(item) {
+            out.insert(id);
+        } else if let Some(id) = item.get("videoId").and_then(Value::as_str) {
+            let id = id.trim();
+            if !id.is_empty() {
+                out.insert(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Best-effort playlist hydration for the charts fallback; failures log a
+/// warning and yield no tracks.
+async fn fetch_chart_playlist_tracks(client: &MusicClient, playlist_id: &str) -> Vec<Track> {
+    match client.playlist(playlist_id).await {
+        Ok(pl) => pl.tracks,
+        Err(e) => {
+            tracing::warn!(playlist_id, error = %e, "chart playlist hydration failed");
+            Vec::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1753,6 +2491,57 @@ mod tests {
     }
 
     #[test]
+    fn account_menu_japanese_upsell_is_not_premium() {
+        let root = account_menu_root(
+            active_account_header(),
+            json!({ "accountItem": { "title": { "runs": [
+                { "text": "YouTube Premium を無料で試す" }
+            ] } } }),
+        );
+        let status = parse_account_menu(&root);
+        assert!(status.signed_in);
+        assert!(!status.is_premium);
+    }
+
+    #[test]
+    fn menu_flags_premium_rejects_upsell_and_accepts_membership() {
+        let upsell = [
+            "Get Music Premium",
+            "Get YouTube Premium",
+            "Upgrade",
+            "Try it free",
+            "Music Premium に登録",
+            "YouTube Premium を無料で試す",
+            "アップグレード",
+            "メンバーシップを取得",
+        ];
+        for text in upsell {
+            assert!(
+                !menu_flags_premium(&json!({ "label": { "simpleText": text } })),
+                "`{text}` is upsell wording and must not flag premium"
+            );
+        }
+        for text in ["Music Premium", "YouTube Premium", "Music Premium メンバー"] {
+            assert!(
+                menu_flags_premium(&json!({ "label": { "simpleText": text } })),
+                "`{text}` is a membership badge"
+            );
+        }
+    }
+
+    #[test]
+    fn premium_flag_starts_false_and_resets_on_sign_out() {
+        let client = MusicClient::new("en");
+        assert!(!client.is_premium());
+        client.set_premium(true);
+        assert!(client.is_premium());
+
+        // Signing out clears the premium flag along with the session.
+        client.set_auth(None);
+        assert!(!client.is_premium());
+    }
+
+    #[test]
     fn parses_account_menu_signed_out() {
         assert_eq!(parse_account_menu(&json!({})), AccountStatus::default());
         assert_eq!(parse_account_menu(&json!(null)), AccountStatus::default());
@@ -1902,5 +2691,341 @@ mod tests {
         assert_eq!(cats[0].0, "Chill");
         assert_eq!(cats[0].1, "FEmusic_moods_and_genres_category");
         assert_eq!(cats[0].2.as_deref(), Some("ggMPOg1uX1hOSERQSk00VWpo"));
+    }
+
+    fn chart_card(title: &str, browse_id: &str) -> Value {
+        json!({
+            "musicTwoRowItemRenderer": {
+                "title": { "runs": [ { "text": title } ] },
+                "navigationEndpoint": { "browseEndpoint": { "browseId": browse_id } }
+            }
+        })
+    }
+
+    #[test]
+    fn extracts_chart_playlist_ids() {
+        let root = json!({ "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [
+            { "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                { "musicCarouselShelfRenderer": { "contents": [
+                    chart_card("トップ 100 ソング", "VLPLdaily-top-jp"),
+                    chart_card("人気上昇中", "VLRDtrending-jp")
+                ] } },
+                { "musicCarouselShelfRenderer": { "contents": [
+                    chart_card("Top 100 Songs Global", "VLPLtop-global"),
+                    chart_card("Top songs live from the studio", "VLPLlive-only")
+                ] } }
+            ] } } } } ] } } });
+        let (top, trending) = extract_chart_playlist_ids(&root);
+        assert_eq!(top.as_deref(), Some("VLPLdaily-top-jp"), "first keyword hit wins");
+        assert_eq!(trending.as_deref(), Some("VLRDtrending-jp"));
+    }
+
+    #[test]
+    fn chart_playlist_ids_skip_live_only_when_general_exists() {
+        let root = json!({ "contents": [
+            chart_card("Live Top 100", "VLPLlive"),
+            chart_card("デイリー トップソング", "VLPLdaily")
+        ] });
+        let (top, trending) = extract_chart_playlist_ids(&root);
+        assert_eq!(top.as_deref(), Some("VLPLdaily"));
+        assert_eq!(trending, None);
+
+        // With no general list, a live-only one is still the last resort.
+        let live_only = json!({ "contents": [chart_card("Live Top 100", "VLPLlive")] });
+        let (top, _) = extract_chart_playlist_ids(&live_only);
+        assert_eq!(top.as_deref(), Some("VLPLlive"));
+
+        // `VLPL` / `VLOLAK` ids match when the title gives no hint.
+        let prefix_only = json!({ "contents": [chart_card("Great Hits", "VLOLAK5uy_prefix")] });
+        let (top, _) = extract_chart_playlist_ids(&prefix_only);
+        assert_eq!(top.as_deref(), Some("VLOLAK5uy_prefix"));
+
+        assert_eq!(extract_chart_playlist_ids(&json!({})), (None, None));
+    }
+
+    #[test]
+    fn chart_trending_pick_is_distinct_from_top() {
+        let root = json!({ "contents": [
+            chart_card("Top 100", "VLRDtop"),
+            chart_card("Trending", "VLRDtop"),
+            chart_card("Viral", "VLRDviral")
+        ] });
+        let (top, trending) = extract_chart_playlist_ids(&root);
+        assert_eq!(top.as_deref(), Some("VLRDtop"));
+        assert_eq!(trending.as_deref(), Some("VLRDviral"), "trending skips the top id");
+
+        // A title hitting both hint sets counts as top, not trending.
+        let both = json!({ "contents": [
+            chart_card("Top 100 Trending", "VLRDhot1"),
+            chart_card("Viral Hits", "VLRDhot2")
+        ] });
+        let (top, trending) = extract_chart_playlist_ids(&both);
+        assert_eq!(top.as_deref(), Some("VLRDhot1"));
+        assert_eq!(trending.as_deref(), Some("VLRDhot2"));
+    }
+
+    #[test]
+    fn parses_timed_ytmusic_lyrics() {
+        let root = json!({
+            "frameworkUpdates": { "entityBatchUpdate": { "mutations": [
+                { "payload": { "timedLyricsModel": { "lyricsData": { "timedLyricsData": [
+                    { "lyricLine": "Second line", "cueRange": {
+                        "startTimeMilliseconds": 4000, "endTimeMilliseconds": 8000
+                    } },
+                    { "lyricLine": "First line", "cueRange": {
+                        "startTimeMilliseconds": "1000", "endTimeMilliseconds": "4000"
+                    } }
+                ] } } } }
+            ] } }
+        });
+        let bundle = parse_ytmusic_lyrics("v1234567890", &root).expect("timed lyrics parsed");
+        assert_eq!(bundle.track_id, "v1234567890");
+        assert!(bundle.synced);
+        assert_eq!(bundle.source, "ytmusic");
+        assert_eq!(bundle.lines.len(), 2);
+        assert_eq!(bundle.lines[0].time_ms, 1000);
+        assert_eq!(bundle.lines[0].end_ms, Some(4000));
+        assert_eq!(bundle.lines[0].text, "First line");
+        assert_eq!(bundle.lines[1].time_ms, 4000);
+        assert_eq!(bundle.plain.as_deref(), Some("First line\nSecond line"));
+    }
+
+    #[test]
+    fn parses_plain_ytmusic_lyrics() {
+        let root = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [
+                { "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                    { "musicDescriptionShelfRenderer": {
+                        "description": { "runs": [ { "text": "Line one\n" }, { "text": "Line two" } ] },
+                        "footer": { "runs": [ { "text": "Lyrics provided by" } ] }
+                    } }
+                ] } } } } ] } }
+        });
+        let bundle = parse_ytmusic_lyrics("v1234567890", &root).expect("plain lyrics parsed");
+        assert_eq!(bundle.track_id, "v1234567890");
+        assert!(!bundle.synced);
+        assert_eq!(bundle.source, "ytmusic");
+        assert!(bundle.lines.is_empty());
+        assert_eq!(bundle.plain.as_deref(), Some("Line one\nLine two"));
+    }
+
+    #[test]
+    fn ytmusic_lyrics_missing_is_none() {
+        assert_eq!(parse_ytmusic_lyrics("v1234567890", &json!({})), None);
+        assert_eq!(parse_ytmusic_lyrics("v1234567890", &json!(null)), None);
+    }
+
+    #[test]
+    fn explore_genre_chips_skip_nav_tabs() {
+        let explore = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [
+                { "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                    { "musicCarouselShelfRenderer": { "contents": [
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "New releases" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "Charts" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "Moods & genres" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "Podcasts" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "ニューリリース" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "チャート" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "Pop" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "Hip-hop" } ] } } },
+                        { "musicNavigationButtonRenderer": { "buttonText": { "runs": [ { "text": "Pop" } ] } } }
+                    ] } }
+                ] } } } } ] } }
+        });
+        let mut genres: Vec<String> = Vec::new();
+        merge_explore_genre_chips(&mut genres, &explore);
+        assert_eq!(genres, vec!["Pop".to_string(), "Hip-hop".to_string()]);
+
+        // Existing labels are kept and never duplicated.
+        let mut existing = vec!["Jazz".to_string()];
+        merge_explore_genre_chips(&mut existing, &explore);
+        assert_eq!(
+            existing,
+            vec!["Jazz".to_string(), "Pop".to_string(), "Hip-hop".to_string()]
+        );
+    }
+
+    #[test]
+    fn premium_locked_items_are_flagged() {
+        let grey = json!({ "musicItemRendererDisplayPolicy": "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT" });
+        assert!(item_is_unplayable_or_premium_locked(&grey));
+
+        let premium_badge = json!({ "badges": [
+            { "musicInlineBadgeRenderer": { "icon": { "iconType": "MUSIC_PREMIUM" } } }
+        ] });
+        assert!(item_is_unplayable_or_premium_locked(&premium_badge));
+
+        let members_badge = json!({ "badges": [
+            { "musicInlineBadgeRenderer": { "icon": { "iconType": "MEMBERS_ONLY" } } }
+        ] });
+        assert!(item_is_unplayable_or_premium_locked(&members_badge));
+
+        let unavailable_icon = json!({ "badges": [
+            { "musicInlineBadgeRenderer": { "icon": { "iconType": "UNAVAILABLE" } } }
+        ] });
+        assert!(item_is_unplayable_or_premium_locked(&unavailable_icon));
+
+        let premium_label = json!({ "musicItemThumbnailOverlayRenderer": {
+            "content": { "musicPlayButtonRenderer": {
+                "accessibilityPlayData": { "accessibilityData": {
+                    "label": "Play Song A - Music Premium"
+                } }
+            } }
+        } });
+        assert!(item_is_unplayable_or_premium_locked(&premium_label));
+
+        let members_label = json!({ "overlay": { "musicItemThumbnailOverlayRenderer": {
+            "content": { "musicPlayButtonRenderer": {
+                "accessibilityPlayData": { "accessibilityData": {
+                    "label": "Play Song B - Members only"
+                } }
+            } }
+        } } });
+        assert!(item_is_unplayable_or_premium_locked(&members_label));
+    }
+
+    #[test]
+    fn playable_items_are_not_flagged() {
+        let normal = json!({ "musicTwoRowItemRenderer": {
+            "title": { "runs": [ { "text": "Normal Song" } ] },
+            "subtitle": { "runs": [ { "text": "Normal Artist" } ] },
+            "navigationEndpoint": { "watchEndpoint": { "videoId": "nnnnnnnnnnn" } },
+            "badges": [ { "musicInlineBadgeRenderer": { "icon": { "iconType": "MUSIC_EXPLICIT_BADGE" } } } ],
+            "overlay": { "musicItemThumbnailOverlayRenderer": {
+                "content": { "musicPlayButtonRenderer": {
+                    "accessibilityPlayData": { "accessibilityData": {
+                        "label": "Play Normal Song by Normal Artist"
+                    } }
+                } }
+            } }
+        } });
+        assert!(!item_is_unplayable_or_premium_locked(&normal));
+        assert!(!item_is_unplayable_or_premium_locked(&json!({})));
+        assert!(!item_is_unplayable_or_premium_locked(&json!(null)));
+    }
+
+    #[test]
+    fn normalizes_privacy_status() {
+        assert_eq!(normalize_privacy_status("public"), "PUBLIC");
+        assert_eq!(normalize_privacy_status(" PUBLIC "), "PUBLIC");
+        assert_eq!(normalize_privacy_status("unlisted"), "UNLISTED");
+        assert_eq!(normalize_privacy_status("Unlisted"), "UNLISTED");
+        assert_eq!(normalize_privacy_status("private"), "PRIVATE");
+        assert_eq!(normalize_privacy_status(""), "PRIVATE");
+        assert_eq!(normalize_privacy_status("friends_only"), "PRIVATE");
+    }
+
+    #[test]
+    fn strips_playlist_vl_prefix() {
+        assert_eq!(strip_playlist_prefix("VLPLabc123"), "PLabc123");
+        assert_eq!(strip_playlist_prefix("  VLPLabc123  "), "PLabc123");
+        assert_eq!(strip_playlist_prefix("PLabc123"), "PLabc123");
+        assert_eq!(strip_playlist_prefix("  "), "");
+    }
+
+    #[test]
+    fn builds_create_playlist_body() {
+        let body = build_create_playlist_body(
+            "  Late Night Mix  ",
+            "  Chill tracks  ",
+            "unlisted",
+            &[
+                "  vid1  ".to_string(),
+                "".to_string(),
+                "   ".to_string(),
+                "vid2".to_string(),
+            ],
+        );
+        assert_eq!(
+            body,
+            json!({
+                "title": "Late Night Mix",
+                "description": "Chill tracks",
+                "privacyStatus": "UNLISTED",
+                "videoIds": ["vid1", "vid2"],
+            })
+        );
+    }
+
+    #[test]
+    fn builds_edit_playlist_add_and_remove_bodies() {
+        let add_body = build_edit_playlist_add_body(
+            "VLPLxyz",
+            &["  v1 ".to_string(), "".to_string(), "v2".to_string()],
+        );
+        assert_eq!(
+            add_body,
+            json!({
+                "playlistId": "PLxyz",
+                "actions": [
+                    { "action": "ACTION_ADD_VIDEO", "addedVideoId": "v1" },
+                    { "action": "ACTION_ADD_VIDEO", "addedVideoId": "v2" },
+                ],
+            })
+        );
+
+        let remove_with_set = build_edit_playlist_remove_body("VLPLxyz", " v1 ", Some(" set1 "));
+        assert_eq!(
+            remove_with_set,
+            json!({
+                "playlistId": "PLxyz",
+                "actions": [
+                    {
+                        "action": "ACTION_REMOVE_VIDEO",
+                        "removedVideoId": "v1",
+                        "setVideoId": "set1",
+                    }
+                ],
+            })
+        );
+
+        let remove_by_video = build_edit_playlist_remove_body("PLxyz", "v1", None);
+        assert_eq!(
+            remove_by_video,
+            json!({
+                "playlistId": "PLxyz",
+                "actions": [
+                    {
+                        "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+                        "removedVideoId": "v1",
+                    }
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn extracts_created_playlist_id() {
+        assert_eq!(
+            extract_created_playlist_id(&json!({ "playlistId": " PLcreated123 " })),
+            Some("PLcreated123".to_string())
+        );
+        assert_eq!(extract_created_playlist_id(&json!({ "playlistId": "   " })), None);
+        assert_eq!(extract_created_playlist_id(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn cloud_playlist_mutations_require_auth() {
+        let client = MusicClient::new("en-US");
+        assert!(!client.is_authenticated());
+
+        let create_err = client
+            .create_cloud_playlist("Title", "Desc", "private", &[])
+            .await
+            .expect_err("signed-out create should fail");
+        assert!(matches!(create_err, InnerTubeError::NotConfigured(_)));
+
+        let add_err = client
+            .add_tracks_to_cloud_playlist("PL123", &["v1".to_string()])
+            .await
+            .expect_err("signed-out add should fail");
+        assert!(matches!(add_err, InnerTubeError::NotConfigured(_)));
+
+        let remove_err = client
+            .remove_track_from_cloud_playlist("PL123", "v1", None)
+            .await
+            .expect_err("signed-out remove should fail");
+        assert!(matches!(remove_err, InnerTubeError::NotConfigured(_)));
     }
 }

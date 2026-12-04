@@ -1,5 +1,6 @@
 //! LRCLIB (https://lrclib.net) lyrics client plus a self-contained `.lrc`
-//! parser.
+//! parser, plus title/artist hygiene helpers for the noisy metadata YouTube
+//! and YouTube Music attach to their uploads.
 //!
 //! The parser accepts the common LRC dialects: `[mm:ss]`, `[mm:ss.xx]`,
 //! `[mm:ss.xxx]`, several timestamps on one line, the global
@@ -26,6 +27,9 @@ struct LrclibHit {
     synced_lyrics: Option<String>,
     #[serde(rename = "plainLyrics")]
     plain_lyrics: Option<String>,
+    /// Track length in whole seconds; absent on some responses.
+    #[serde(default)]
+    duration: Option<f64>,
 }
 
 /// Parse an `.lrc` document into chronologically sorted [`LyricLine`]s.
@@ -179,8 +183,278 @@ pub fn active_line_index(lines: &[LyricLine], position_ms: u64) -> Option<usize>
     }
 }
 
-/// HTTP client for LRCLIB: exact `/api/get` lookup first, `/api/search` as
-/// fallback, and a graceful empty bundle when nothing is found.
+/// Bracket pairs recognised when scanning titles for noisy video-kind
+/// groups. `「」`/`『』` are deliberately absent: they quote the song itself
+/// in `"Artist 「Song」"` titles.
+const NOISE_BRACKETS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('（', '）'), ('【', '】')];
+
+/// Trailing artist-name suffixes attached by YouTube / YouTube Music
+/// automation (matched case-insensitively against the tail of the name).
+const ARTIST_NOISE_SUFFIXES: [&str; 4] = [" - topic", " - official", " official channel", "vevo"];
+
+/// Unbracketed markers that start a trailing credit on a title
+/// ("Song feat. Someone"); everything from the marker on is dropped.
+const TITLE_CREDIT_MARKERS: [&str; 3] = ["feat.", "ft.", "prod."];
+
+/// Collapse runs of whitespace and trim both ends.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalise an artist name for lyric lookups: strip the channel suffixes
+/// YouTube / YouTube Music appends to auto-generated uploads — ` - Topic`,
+/// ` - Official`, `VEVO` and ` Official Channel` (case-insensitive) — then
+/// collapse whitespace. A suffix is only removed while a non-empty core
+/// name remains, so an artist literally named "VEVO" survives untouched.
+pub fn clean_artist_name(raw: &str) -> String {
+    let mut name = collapse_whitespace(raw);
+    while let Some(stripped) = strip_artist_suffix(&name) {
+        name = stripped;
+    }
+    // Removing " Official Channel" can leave a dangling "-"; drop a
+    // trailing separator as well, but never empty the name.
+    let tidy = name.trim_end_matches([' ', '-']);
+    if tidy.is_empty() {
+        name
+    } else {
+        tidy.to_string()
+    }
+}
+
+/// Strip one trailing channel suffix from `name`, if a non-empty core
+/// remains.
+fn strip_artist_suffix(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    for suffix in ARTIST_NOISE_SUFFIXES {
+        if lower.len() > suffix.len() && lower.ends_with(suffix) {
+            let core = name[..name.len() - suffix.len()].trim_end();
+            if !core.is_empty() {
+                return Some(core.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Normalise a track title for lyric lookups: repeatedly strip the noisy
+/// video-kind suffixes YouTube / YouTube Music titles carry —
+/// `(Official Music Video)`, `(Official Audio)`, `(Lyric Video)`, `(MV)`,
+/// `[Official ...]`, `【MV】`, `【公式】`, `/ THE FIRST TAKE`, `(feat. ...)`,
+/// `feat. ...`, `ft. ...`, `prod. ...` — from the tail and then the head,
+/// collapsing whitespace. Nothing is removed when that would leave an empty
+/// core, so a title made purely of noise (e.g. `(Official Video)`) is
+/// returned unchanged.
+pub fn clean_track_title(raw: &str) -> String {
+    let mut title = collapse_whitespace(raw);
+    while let Some(stripped) = strip_title_noise_suffix(&title) {
+        title = stripped;
+    }
+    while let Some(stripped) = strip_leading_noise_group(&title) {
+        title = stripped;
+    }
+    title
+}
+
+/// Split a YouTube-style `"Artist - Song"` or `"Artist 「Song」"` /
+/// `"Artist 『Song』"` title into `(artist, song)` for callers whose artist
+/// metadata is empty or a generic placeholder. Returns `None` unless both
+/// halves are non-empty. Whitespace is collapsed in both halves.
+pub fn split_artist_title_from_youtube(title: &str) -> Option<(String, String)> {
+    let title = collapse_whitespace(title);
+
+    if let Some((artist, song)) = title.split_once(" - ") {
+        let artist = artist.trim();
+        let song = song.trim();
+        if !artist.is_empty() && !song.is_empty() {
+            return Some((artist.to_string(), song.to_string()));
+        }
+    }
+
+    for (open, close) in [('「', '」'), ('『', '』')] {
+        if title.ends_with(close)
+            && let Some(open_idx) = title.rfind(open)
+        {
+            let artist = title[..open_idx].trim();
+            let song = &title[open_idx + open.len_utf8()..title.len() - close.len_utf8()];
+            let song = song.trim();
+            if !artist.is_empty() && !song.is_empty() {
+                return Some((artist.to_string(), song.to_string()));
+            }
+        }
+    }
+
+    None
+}
+
+/// Artist metadata that carries no usable signal: empty, whitespace, or a
+/// generic placeholder such as "Unknown Artist".
+fn is_generic_artist_name(artist: &str) -> bool {
+    let trimmed = artist.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "unknown" | "unknown artist" | "n/a" | "none" | "no artist" | "-" | "—"
+    )
+}
+
+/// Strip one noisy suffix from the tail of `title`; `None` when the tail is
+/// already clean.
+fn strip_title_noise_suffix(title: &str) -> Option<String> {
+    // Trailing bracketed group with noise content: "(Official Video)".
+    if let Some(last) = title.chars().last() {
+        for (open, close) in NOISE_BRACKETS {
+            if close == last {
+                if let Some(open_idx) = find_matching_open(title, open, close) {
+                    let content =
+                        &title[open_idx + open.len_utf8()..title.len() - close.len_utf8()];
+                    if is_noise_bracket_content(content) {
+                        let core = title[..open_idx].trim_end();
+                        if !core.is_empty() {
+                            return Some(core.to_string());
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    strip_first_take_suffix(title).or_else(|| strip_trailing_credit(title))
+}
+
+/// Strip one noisy bracketed group from the head of `title`
+/// (e.g. `【公式】Title`), keeping a non-empty core.
+fn strip_leading_noise_group(title: &str) -> Option<String> {
+    let first = title.chars().next()?;
+    for (open, close) in NOISE_BRACKETS {
+        if open == first {
+            if let Some(close_idx) = find_matching_close(title, open, close) {
+                let content = &title[open.len_utf8()..close_idx];
+                if is_noise_bracket_content(content) {
+                    let core = title[close_idx + close.len_utf8()..].trim_start();
+                    if !core.is_empty() {
+                        return Some(core.to_string());
+                    }
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+/// Decide whether bracketed title content is video-kind noise rather than
+/// part of the song name: "Official ...", "MV", "Lyric(s) ...", "公式 ...",
+/// a credit like "feat. ...", or any explicit "official/lyric video"
+/// wording anywhere in the group ("YOASOBI Official Music Video").
+fn is_noise_bracket_content(content: &str) -> bool {
+    let content = content.trim();
+    if content.is_empty() {
+        return false;
+    }
+    let lower = content.to_ascii_lowercase();
+    lower.starts_with("official")
+        || lower.starts_with("mv")
+        || lower.starts_with("lyric")
+        || lower.starts_with("feat.")
+        || lower.starts_with("ft.")
+        || lower.starts_with("prod.")
+        || lower.starts_with("公式")
+        || lower.contains("official music video")
+        || lower.contains("official video")
+        || lower.contains("official audio")
+        || lower.contains("official mv")
+        || lower.contains("lyric video")
+        || lower.contains("music video")
+}
+
+/// Strip a trailing `/ THE FIRST TAKE` session suffix, keeping a non-empty
+/// core. Case-insensitive, with flexible spacing around the slash.
+fn strip_first_take_suffix(title: &str) -> Option<String> {
+    const TAKE: &str = "the first take";
+    let lower = title.to_ascii_lowercase();
+    let end = lower.rfind(TAKE)? + TAKE.len();
+    if end != lower.len() {
+        return None;
+    }
+    let head = title[..end - TAKE.len()]
+        .trim_end()
+        .strip_suffix('/')?
+        .trim_end();
+    if head.is_empty() {
+        None
+    } else {
+        Some(head.to_string())
+    }
+}
+
+/// Strip a trailing, unbracketed credit ("feat. ...", "ft. ...",
+/// "prod. ...") together with everything after it, keeping a non-empty
+/// core. The marker must start its own word, so "Left." stays intact.
+fn strip_trailing_credit(title: &str) -> Option<String> {
+    let lower = title.to_ascii_lowercase();
+    let mut marker_idx: Option<usize> = None;
+    for marker in TITLE_CREDIT_MARKERS {
+        for (idx, _) in lower.match_indices(marker) {
+            let preceded_by_space =
+                lower[..idx]
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_whitespace());
+            if preceded_by_space {
+                marker_idx = Some(match marker_idx {
+                    Some(previous) if previous > idx => previous,
+                    _ => idx,
+                });
+            }
+        }
+    }
+    let core = title[..marker_idx?].trim_end();
+    if core.is_empty() {
+        None
+    } else {
+        Some(core.to_string())
+    }
+}
+
+/// Index of the `open` bracket matching a `close` that ends `text`.
+fn find_matching_open(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth: u32 = 0;
+    for (idx, ch) in text.char_indices().rev() {
+        if ch == close {
+            depth += 1;
+        } else if ch == open {
+            if depth <= 1 {
+                return Some(idx);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// Index of the `close` bracket matching an `open` that starts `text`.
+fn find_matching_close(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth: u32 = 0;
+    for (idx, ch) in text.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            if depth <= 1 {
+                return Some(idx);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// HTTP client for LRCLIB: exact `/api/get` lookups (raw metadata first,
+/// then cleaned metadata for noisy YouTube titles), `/api/search` fallbacks
+/// ranked by duration agreement, and a graceful empty bundle when nothing
+/// is found.
 pub struct LyricsClient {
     http: reqwest::Client,
     base_url: String,
@@ -204,6 +478,17 @@ impl LyricsClient {
     /// Fetch lyrics for a track. "Not found" (404, empty search, hit without
     /// lyrics) never fails: it degrades to an empty, unsynced bundle. Only
     /// transport failures return [`ServiceError`].
+    ///
+    /// Lookup ladder:
+    /// 1. `/api/get` with the raw `(title, artist, duration)`;
+    /// 2. `/api/get` again with cleaned metadata ([`clean_track_title`] /
+    ///    [`clean_artist_name`], plus a YouTube `"Artist - Song"` split when
+    ///    the caller's artist is empty or generic) whenever it differs from
+    ///    the raw pair;
+    /// 3. `/api/search` with `"{clean_artist} {clean_title}"`, ranked by
+    ///    synced-ness and duration agreement;
+    /// 4. a final `/api/search` on the cleaned title alone, accepting only
+    ///    hits whose duration agrees within ±10s.
     pub async fn fetch_lyrics(
         &self,
         track_id: &str,
@@ -211,13 +496,84 @@ impl LyricsClient {
         artist: &str,
         duration_ms: u64,
     ) -> Result<LyricsBundle> {
-        // 1) Exact lookup. `duration` is sent in whole seconds, as the API
-        //    expects, and omitted when unknown.
+        // 1) Exact lookup with the raw metadata. `duration` is sent in whole
+        //    seconds, as the API expects, and omitted when unknown.
+        let duration_secs = duration_ms / 1000;
+        if let Some(hit) = self.get_lookup(title, artist, duration_secs).await
+            && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
+        {
+            return Ok(bundle);
+        }
+
+        // 2) Cleaned retry: YouTube Music / YouTube uploads append noise
+        //    ("(Official Music Video)", "- Topic") that breaks exact
+        //    matching. When the caller has no artist at all, a YouTube-style
+        //    "Artist - Song" split fills the gap first.
+        let mut clean_title = clean_track_title(title);
+        let mut clean_artist = clean_artist_name(artist);
+        if is_generic_artist_name(artist)
+            && let Some((split_artist, split_title)) = split_artist_title_from_youtube(title)
+        {
+            let split_title = clean_track_title(&split_title);
+            let split_artist = clean_artist_name(&split_artist);
+            if !split_title.is_empty() {
+                clean_title = split_title;
+            }
+            if !split_artist.is_empty() {
+                clean_artist = split_artist;
+            }
+        }
+        if !clean_title.is_empty()
+            && (clean_title != title || clean_artist != artist)
+            && let Some(hit) = self.get_lookup(&clean_title, &clean_artist, duration_secs).await
+            && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
+        {
+            return Ok(bundle);
+        }
+
+        // 3) Search fallback with the cleaned query, ranked so that a
+        //    duration-correct synced hit beats a random plain one.
+        let query = format!("{clean_artist} {clean_title}").trim().to_string();
+        if !query.is_empty() {
+            let hits = self.search_hits(&query).await?;
+            if let Some(hit) = pick_best_hit(&hits, duration_secs)
+                && let Some(bundle) = bundle_from_hit(track_id, hit, "lrclib:search")
+            {
+                return Ok(bundle);
+            }
+        }
+
+        // 4) Last resort: the cleaned title alone. Broad enough to match
+        //    the wrong song, so only accept hits whose duration agrees
+        //    within ±10s (skipped when the query above was already the bare
+        //    title).
+        if !clean_title.is_empty() && query != clean_title {
+            let hits = self.search_hits(&clean_title).await?;
+            if let Some(hit) = pick_title_only_hit(&hits, duration_secs)
+                && let Some(bundle) = bundle_from_hit(track_id, hit, "lrclib:search")
+            {
+                return Ok(bundle);
+            }
+        }
+
+        // 5) Graceful miss: empty unsynced bundle, never an error.
+        Ok(LyricsBundle {
+            track_id: track_id.to_string(),
+            synced: false,
+            source: "lrclib".to_string(),
+            lines: Vec::new(),
+            plain: None,
+        })
+    }
+
+    /// One `/api/get` lookup. Every miss (non-success status, unparsable
+    /// body) is logged and reported as `None`; transport failures are
+    /// logged, not raised.
+    async fn get_lookup(&self, title: &str, artist: &str, duration_secs: u64) -> Option<LrclibHit> {
         let mut params: Vec<(&str, String)> = vec![
             ("track_name", title.to_string()),
             ("artist_name", artist.to_string()),
         ];
-        let duration_secs = duration_ms / 1000;
         if duration_secs > 0 {
             params.push(("duration", duration_secs.to_string()));
         }
@@ -233,26 +589,28 @@ impl LyricsClient {
         {
             Ok(response) if response.status().is_success() => {
                 match response.json::<LrclibHit>().await {
-                    Ok(hit) => {
-                        if let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get") {
-                            return Ok(bundle);
-                        }
-                    }
+                    Ok(hit) => Some(hit),
                     Err(err) => {
                         tracing::debug!(error = %err, "lrclib /api/get body was not a lyrics object");
+                        None
                     }
                 }
             }
             Ok(response) => {
                 tracing::debug!(status = %response.status(), "lrclib /api/get miss");
+                None
             }
             Err(err) => {
                 tracing::warn!(error = %err, "lrclib /api/get transport failure");
+                None
             }
         }
+    }
 
-        // 2) Search fallback.
-        let query = format!("{artist} {title}");
+    /// One `/api/search` call. Transport failures return `Err`; every other
+    /// miss (non-success status, unparsable body) degrades to an empty hit
+    /// list.
+    async fn search_hits(&self, query: &str) -> Result<Vec<LrclibHit>> {
         match self
             .http
             .get(format!("{}/api/search", self.base_url))
@@ -264,49 +622,22 @@ impl LyricsClient {
         {
             Ok(response) if response.status().is_success() => {
                 match response.json::<Vec<LrclibHit>>().await {
-                    Ok(hits) => {
-                        let best = hits
-                            .iter()
-                            .find(|hit| {
-                                hit.synced_lyrics
-                                    .as_deref()
-                                    .is_some_and(|lrc| !lrc.trim().is_empty())
-                            })
-                            .or_else(|| {
-                                hits.iter().find(|hit| {
-                                    hit.plain_lyrics
-                                        .as_deref()
-                                        .is_some_and(|plain| !plain.trim().is_empty())
-                                })
-                            });
-                        if let Some(hit) = best {
-                            if let Some(bundle) = bundle_from_hit(track_id, hit, "lrclib:search") {
-                                return Ok(bundle);
-                            }
-                        }
-                    }
+                    Ok(hits) => Ok(hits),
                     Err(err) => {
                         tracing::debug!(error = %err, "lrclib /api/search body was not a list");
+                        Ok(Vec::new())
                     }
                 }
             }
             Ok(response) => {
                 tracing::debug!(status = %response.status(), "lrclib /api/search miss");
+                Ok(Vec::new())
             }
             Err(err) => {
                 tracing::warn!(error = %err, "lrclib /api/search transport failure");
-                return Err(ServiceError::Http(err));
+                Err(ServiceError::Http(err))
             }
         }
-
-        // 3) Graceful miss: empty unsynced bundle, never an error.
-        Ok(LyricsBundle {
-            track_id: track_id.to_string(),
-            synced: false,
-            source: "lrclib".to_string(),
-            lines: Vec::new(),
-            plain: None,
-        })
     }
 }
 
@@ -343,6 +674,65 @@ fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<Lyri
         })
 }
 
+/// Pick the best hit from a search response, preferring:
+/// 1. synced lyrics with a duration within ±6s of the track,
+/// 2. any synced lyrics,
+/// 3. plain lyrics with a duration within ±6s,
+/// 4. any plain lyrics.
+///
+/// The duration tiers only apply when `duration_secs > 0` and the hit
+/// reports a duration at all; otherwise any usable lyric wins in the order
+/// synced-before-plain.
+fn pick_best_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&LrclibHit> {
+    hits.iter()
+        .find(|hit| has_usable_synced(hit) && duration_within(hit, duration_secs, 6.0))
+        .or_else(|| hits.iter().find(|hit| has_usable_synced(hit)))
+        .or_else(|| {
+            hits.iter()
+                .find(|hit| has_usable_plain(hit) && duration_within(hit, duration_secs, 6.0))
+        })
+        .or_else(|| hits.iter().find(|hit| has_usable_plain(hit)))
+}
+
+/// Pick a hit from a title-only search. Such a query matches too broadly,
+/// so a hit is only accepted when its duration agrees with the track within
+/// ±10s; without a track duration, fall back to the regular ranking.
+fn pick_title_only_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&LrclibHit> {
+    if duration_secs == 0 {
+        return pick_best_hit(hits, 0);
+    }
+    hits.iter()
+        .find(|hit| has_usable_synced(hit) && duration_within(hit, duration_secs, 10.0))
+        .or_else(|| {
+            hits.iter()
+                .find(|hit| has_usable_plain(hit) && duration_within(hit, duration_secs, 10.0))
+        })
+}
+
+/// Whether the hit carries synced lyrics worth using.
+fn has_usable_synced(hit: &LrclibHit) -> bool {
+    hit.synced_lyrics
+        .as_deref()
+        .is_some_and(|lrc| !lrc.trim().is_empty())
+}
+
+/// Whether the hit carries plain lyrics worth using.
+fn has_usable_plain(hit: &LrclibHit) -> bool {
+    hit.plain_lyrics
+        .as_deref()
+        .is_some_and(|plain| !plain.trim().is_empty())
+}
+
+/// Whether the hit's reported duration agrees with the track duration
+/// within `tolerance_secs`. Always false without a track duration or a
+/// reported hit duration.
+fn duration_within(hit: &LrclibHit, duration_secs: u64, tolerance_secs: f64) -> bool {
+    duration_secs > 0
+        && hit
+            .duration
+            .is_some_and(|secs| (secs - duration_secs as f64).abs() <= tolerance_secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +740,15 @@ mod tests {
 
     fn client(base: &str) -> LyricsClient {
         LyricsClient::new(reqwest::Client::new()).with_base_url(base.to_string())
+    }
+
+    /// Build a search/get hit with an optional synced/plain body and length.
+    fn hit_with(synced: Option<&str>, plain: Option<&str>, duration: Option<f64>) -> LrclibHit {
+        LrclibHit {
+            synced_lyrics: synced.map(str::to_string),
+            plain_lyrics: plain.map(str::to_string),
+            duration,
+        }
     }
 
     #[test]
@@ -480,7 +879,13 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_returns_empty_bundle_when_nothing_found() {
-        let base = testutil::spawn(vec![(404, String::new()), (200, "[]".to_string())]);
+        // 1: raw /api/get miss; 2: artist+title search without hits;
+        // 3: the title-only fallback search, also without hits.
+        let base = testutil::spawn(vec![
+            (404, String::new()),
+            (200, "[]".to_string()),
+            (200, "[]".to_string()),
+        ]);
 
         let bundle = client(&base).fetch_lyrics("id", "T", "A", 0).await.unwrap();
 
@@ -502,5 +907,247 @@ mod tests {
         assert!(bundle.lines.is_empty());
         assert_eq!(bundle.plain.as_deref(), Some("just words"));
         assert_eq!(bundle.source, "lrclib:get");
+    }
+
+    #[test]
+    fn clean_track_title_strips_youtube_noise() {
+        assert_eq!(clean_track_title("夜に駆ける (Official Music Video)"), "夜に駆ける");
+        assert_eq!(clean_track_title("アイドル [Official MV]"), "アイドル");
+        assert_eq!(clean_track_title("ブリブリ [MV]"), "ブリブリ");
+        assert_eq!(clean_track_title("歌に形はないけれど 【公式】"), "歌に形はないけれど");
+        assert_eq!(clean_track_title("Silence 【Official Music Video】"), "Silence");
+        assert_eq!(clean_track_title("Rocket (OFFICIAL VIDEO)"), "Rocket");
+        assert_eq!(clean_track_title("Song (Lyric Video)"), "Song");
+        assert_eq!(clean_track_title("Song (Official Audio)"), "Song");
+        assert_eq!(clean_track_title("Stacked (Official Video) [MV]"), "Stacked");
+    }
+
+    #[test]
+    fn clean_track_title_strips_credits_first_take_and_leading_noise() {
+        assert_eq!(clean_track_title("Song (feat. Someone)"), "Song");
+        assert_eq!(clean_track_title("Song feat. Someone"), "Song");
+        assert_eq!(clean_track_title("Song ft. Someone"), "Song");
+        assert_eq!(clean_track_title("Song (prod. Beatmaker)"), "Song");
+        assert_eq!(clean_track_title("メフィスト / THE FIRST TAKE"), "メフィスト");
+        assert_eq!(clean_track_title("song / The First Take (Official Video)"), "song");
+        assert_eq!(clean_track_title("【公式】夜に駆ける"), "夜に駆ける");
+        assert_eq!(clean_track_title("【公式】夜に駆ける (Official Video)"), "夜に駆ける");
+        // never blank out the whole title
+        assert_eq!(clean_track_title("(Official Video)"), "(Official Video)");
+        assert_eq!(clean_track_title("feat. Someone"), "feat. Someone");
+        assert_eq!(clean_track_title("Left. Right"), "Left. Right");
+        assert_eq!(clean_track_title("   "), "");
+    }
+
+    #[test]
+    fn clean_artist_name_strips_channel_suffixes() {
+        assert_eq!(clean_artist_name("YOASOBI - Topic"), "YOASOBI");
+        assert_eq!(clean_artist_name("yoasobi - TOPIC"), "yoasobi");
+        assert_eq!(clean_artist_name("ArtistVEVO"), "Artist");
+        assert_eq!(clean_artist_name("Artist - Official"), "Artist");
+        assert_eq!(clean_artist_name("Artist Official Channel"), "Artist");
+        assert_eq!(clean_artist_name("Artist - Official Channel"), "Artist");
+        assert_eq!(clean_artist_name("  Many   Spaces  "), "Many Spaces");
+        // never blank out the whole name
+        assert_eq!(clean_artist_name("VEVO"), "VEVO");
+        assert_eq!(clean_artist_name(""), "");
+    }
+
+    #[test]
+    fn split_artist_title_handles_youtube_patterns() {
+        assert_eq!(
+            split_artist_title_from_youtube("YOASOBI - 夜に駆ける"),
+            Some(("YOASOBI".to_string(), "夜に駆ける".to_string()))
+        );
+        assert_eq!(
+            split_artist_title_from_youtube("Ado 「うっせぇわ」"),
+            Some(("Ado".to_string(), "うっせぇわ".to_string()))
+        );
+        assert_eq!(
+            split_artist_title_from_youtube("A - B - C"),
+            Some(("A".to_string(), "B - C".to_string()))
+        );
+        assert_eq!(split_artist_title_from_youtube("no separator"), None);
+        assert_eq!(split_artist_title_from_youtube(" - Part"), None);
+        assert_eq!(split_artist_title_from_youtube("「Untitled」"), None);
+    }
+
+    #[test]
+    fn generic_artist_detection() {
+        assert!(is_generic_artist_name(""));
+        assert!(is_generic_artist_name("  "));
+        assert!(is_generic_artist_name("Unknown Artist"));
+        assert!(is_generic_artist_name("-"));
+        assert!(!is_generic_artist_name("YOASOBI"));
+        assert!(!is_generic_artist_name("A"));
+    }
+
+    #[test]
+    fn search_ranking_prefers_duration_matched_synced_hit() {
+        let hits = vec![
+            hit_with(None, Some("plain"), Some(300.0)),
+            hit_with(Some("[00:01.00]synced"), None, Some(305.0)),
+            hit_with(Some("[00:01.00]other"), None, Some(400.0)),
+        ];
+        let best = pick_best_hit(&hits, 300).unwrap();
+        assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]synced"));
+
+        // Without a track duration, any synced hit still beats plain text.
+        let hits = vec![
+            hit_with(None, Some("plain"), None),
+            hit_with(Some("[00:01.00]synced"), None, None),
+        ];
+        assert!(pick_best_hit(&hits, 0).unwrap().synced_lyrics.is_some());
+    }
+
+    #[test]
+    fn search_ranking_falls_back_to_duration_matched_plain() {
+        let hits = vec![hit_with(None, Some("plain"), Some(302.0))];
+        let best = pick_best_hit(&hits, 300).unwrap();
+        assert_eq!(best.plain_lyrics.as_deref(), Some("plain"));
+
+        // A synced hit with a wrong duration still outranks plain text
+        // (tier 2 beats tier 3).
+        let hits = vec![
+            hit_with(None, Some("plain"), Some(300.0)),
+            hit_with(Some("[00:01.00]synced"), None, Some(999.0)),
+        ];
+        assert!(pick_best_hit(&hits, 300).unwrap().synced_lyrics.is_some());
+    }
+
+    #[test]
+    fn title_only_hits_must_agree_on_duration() {
+        let hits = vec![
+            hit_with(None, Some("plain"), Some(999.0)),
+            hit_with(Some("[00:01.00]synced"), None, Some(254.0)),
+        ];
+        let best = pick_title_only_hit(&hits, 254).unwrap();
+        assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]synced"));
+
+        // Nothing within ±10s: reject everything, even synced lyrics.
+        let hits = vec![hit_with(Some("[00:01.00]synced"), None, Some(999.0))];
+        assert!(pick_title_only_hit(&hits, 254).is_none());
+
+        // Unknown track duration: fall back to the regular ranking.
+        let hits = vec![hit_with(None, Some("plain"), None)];
+        let best = pick_title_only_hit(&hits, 0).unwrap();
+        assert_eq!(best.plain_lyrics.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn lrclib_hit_tolerates_missing_duration() {
+        let hit: LrclibHit = serde_json::from_str(
+            r#"{"trackName":"T","artistName":"A","syncedLyrics":null,"plainLyrics":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(hit.duration, None);
+
+        let hit: LrclibHit = serde_json::from_str(r#"{"duration": 253.5}"#).unwrap();
+        assert_eq!(hit.duration, Some(253.5));
+    }
+
+    #[tokio::test]
+    async fn fetch_retries_get_with_cleaned_metadata() {
+        // 1: raw /api/get with the noisy title and channel artist → miss.
+        // 2: cleaned /api/get → a lyrics *object*, which only a /api/get
+        //    call can consume (searches expect arrays).
+        let cleaned = serde_json::json!({
+            "trackName": "夜に駆ける",
+            "artistName": "YOASOBI",
+            "syncedLyrics": "[00:01.000]夜に\n",
+            "plainLyrics": null,
+        })
+        .to_string();
+        let base = testutil::spawn(vec![(404, String::new()), (200, cleaned)]);
+
+        let bundle = client(&base)
+            .fetch_lyrics("id", "夜に駆ける (Official Music Video)", "YOASOBI - Topic", 0)
+            .await
+            .unwrap();
+
+        assert!(bundle.synced);
+        assert_eq!(bundle.source, "lrclib:get");
+        assert_eq!(bundle.lines[0].text, "夜に");
+    }
+
+    #[tokio::test]
+    async fn fetch_search_ranks_duration_matched_synced_first() {
+        // Raw and cleaned metadata agree, so there is no second /api/get;
+        // the search must rank the ±6s synced hit over the plain one.
+        let search = serde_json::json!([
+            { "syncedLyrics": null, "plainLyrics": "plain", "duration": 300 },
+            { "syncedLyrics": "[00:01.000]synced", "plainLyrics": null, "duration": 201 },
+        ])
+        .to_string();
+        let base = testutil::spawn(vec![(404, String::new()), (200, search)]);
+
+        let bundle = client(&base)
+            .fetch_lyrics("id", "Title", "Artist", 200_000)
+            .await
+            .unwrap();
+
+        assert!(bundle.synced);
+        assert_eq!(bundle.source, "lrclib:search");
+        assert_eq!(bundle.lines[0].text, "synced");
+    }
+
+    #[tokio::test]
+    async fn fetch_falls_back_to_title_only_search_with_duration_guard() {
+        // 1: raw /api/get miss. 2: cleaned /api/get miss. 3: artist+title
+        // search, empty. 4: title-only search — only the hit whose duration
+        // is within ±10s may be accepted.
+        let title_only = serde_json::json!([
+            { "plainLyrics": "a cover of the wrong song", "duration": 999 },
+            { "syncedLyrics": "[00:02.000]matched", "duration": 254 },
+        ])
+        .to_string();
+        let base = testutil::spawn(vec![
+            (404, String::new()),
+            (404, String::new()),
+            (200, "[]".to_string()),
+            (200, title_only),
+        ]);
+
+        let bundle = client(&base)
+            .fetch_lyrics("id", "夜に駆ける (Official MV)", "YOASOBI", 254_000)
+            .await
+            .unwrap();
+
+        assert!(bundle.synced);
+        assert_eq!(bundle.source, "lrclib:search");
+        assert_eq!(bundle.lines[0].text, "matched");
+        assert_eq!(bundle.lines[0].time_ms, 2_000);
+    }
+
+    #[tokio::test]
+    async fn fetch_splits_artist_from_title_when_artist_is_generic() {
+        // 1: raw /api/get with the whole "Artist - Song" string → miss.
+        // 2: cleaned /api/get after the YouTube split → plain lyrics.
+        let cleaned = serde_json::json!({ "plainLyrics": "just words", "syncedLyrics": null }).to_string();
+        let base = testutil::spawn(vec![(404, String::new()), (200, cleaned)]);
+
+        let bundle = client(&base)
+            .fetch_lyrics("id", "YOASOBI - 夜に駆ける", "", 0)
+            .await
+            .unwrap();
+
+        assert!(!bundle.synced);
+        assert_eq!(bundle.source, "lrclib:get");
+        assert_eq!(bundle.plain.as_deref(), Some("just words"));
+    }
+
+    #[tokio::test]
+    async fn fetch_skips_title_only_search_when_query_is_already_title_only() {
+        // No separator to split on and no cleaning gain: the search query
+        // is already the bare title, so the title-only retry must not
+        // repeat it — a third request would exhaust the mock responses and
+        // fail the fetch.
+        let base = testutil::spawn(vec![(404, String::new()), (200, "[]".to_string())]);
+
+        let bundle = client(&base).fetch_lyrics("id", "Song", "", 0).await.unwrap();
+
+        assert!(!bundle.synced);
+        assert!(bundle.lines.is_empty());
+        assert_eq!(bundle.source, "lrclib");
     }
 }

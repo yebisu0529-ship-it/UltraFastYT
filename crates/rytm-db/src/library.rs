@@ -260,6 +260,65 @@ impl LibraryDb {
         Ok(playlist)
     }
 
+    /// Removes every row in the playlist whose stored track has `track.id == track_id`,
+    /// bumps `playlists.updated_at` when at least one row is deleted, and returns the
+    /// hydrated playlist.
+    pub fn remove_playlist_track(&self, playlist_id: &str, track_id: &str) -> Result<Playlist> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlists WHERE id = ?1)",
+            params![playlist_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(DbError::PlaylistNotFound(playlist_id.to_string()));
+        }
+
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT position, track_json
+                 FROM playlist_tracks
+                 WHERE playlist_id = ?1
+                 ORDER BY position ASC",
+            )?;
+            let mapped = stmt
+                .query_map(params![playlist_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        let mut positions_to_delete = Vec::new();
+        for (position, track_json) in rows {
+            let track: Track = serde_json::from_str(&track_json)?;
+            if track.id == track_id {
+                positions_to_delete.push(position);
+            }
+        }
+
+        if !positions_to_delete.is_empty() {
+            for position in positions_to_delete {
+                tx.execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
+                    params![playlist_id, position],
+                )?;
+            }
+            tx.execute(
+                "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
+                params![playlist_id, now_iso()],
+            )?;
+        }
+        tx.commit()?;
+
+        let mut playlist = playlist_row(&conn, playlist_id)?
+            .ok_or_else(|| DbError::PlaylistNotFound(playlist_id.to_string()))?;
+        playlist.tracks = playlist_tracks(&conn, playlist_id)?;
+        hydrate_flags(&conn, &mut playlist.tracks)?;
+        Ok(playlist)
+    }
+
     /// Deletes a playlist together with its track rows. Returns whether the
     /// playlist existed.
     pub fn delete_playlist(&self, id: &str) -> Result<bool> {
@@ -318,6 +377,38 @@ impl LibraryDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// Updates `listen_ms` in place on the single highest-`seq` `play_history`
+    /// row when `row.track_id == track_id && row.listen_ms == 0`. Returns
+    /// `Ok(true)` if the row was updated, `Ok(false)` otherwise.
+    pub fn update_latest_play_listen_ms(&self, track_id: &str, listen_ms: u64) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let latest: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT seq, track_id, listen_ms
+                 FROM play_history
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((seq, latest_track_id, current_listen_ms)) = latest else {
+            return Ok(false);
+        };
+        if latest_track_id != track_id || current_listen_ms != 0 {
+            return Ok(false);
+        }
+
+        let updated = tx.execute(
+            "UPDATE play_history SET listen_ms = ?2 WHERE seq = ?1",
+            params![seq, i64::try_from(listen_ms).unwrap_or(i64::MAX)],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
     }
 
     /// Lists the most recent plays, newest first.
@@ -954,6 +1045,7 @@ fn liked_row_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Track, String)>
             is_liked: true,
             is_cached: false,
             source: MediaSource::default(),
+            local_path: None,
         },
         row.get(9)?,
     ))
@@ -1012,6 +1104,7 @@ mod tests {
             is_liked: false,
             is_cached: false,
             source: MediaSource::YouTubeMusic,
+            local_path: None,
         }
     }
 
@@ -1142,6 +1235,38 @@ mod tests {
     }
 
     #[test]
+    fn remove_playlist_track_deletes_matches_bumps_updated_at_and_hydrates() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let t1 = track("t1", "One", "A");
+        let t2 = track("t2", "Two", "B");
+        let t3 = track("t3", "Three", "C");
+        db.toggle_like(&t3)?;
+
+        let created = db.create_playlist("Mix", None, vec![t1.clone(), t2, t1, t3])?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let updated = db.remove_playlist_track(&created.id, "t1")?;
+        assert_eq!(
+            updated
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t2", "t3"]
+        );
+        assert!(updated.tracks[1].is_liked);
+        assert!(!updated.tracks[0].is_liked);
+        assert!(updated.updated_at > created.updated_at);
+
+        let loaded = db.get_playlist(&created.id)?.expect("playlist exists");
+        assert_eq!(loaded, updated);
+
+        let err = db.remove_playlist_track("missing", "t2").unwrap_err();
+        assert!(matches!(err, DbError::PlaylistNotFound(_)));
+        Ok(())
+    }
+
+    #[test]
     fn delete_playlist_reports_existence() -> Result<()> {
         let db = LibraryDb::open_in_memory()?;
         let created = db.create_playlist("Mix", None, vec![track("t1", "One", "A")])?;
@@ -1226,6 +1351,33 @@ mod tests {
         );
 
         assert!(db.list_history(0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn update_latest_play_listen_ms_only_updates_zero_latest_matching_track() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let a = track("a", "Alpha", "Artist A");
+        let b = track("b", "Beta", "Artist B");
+
+        // Empty history -> false.
+        assert!(!db.update_latest_play_listen_ms("a", 45_000)?);
+
+        // Latest row matches `a` with listen_ms == 0 -> updates in place.
+        db.record_play(&a, 0)?;
+        assert!(db.update_latest_play_listen_ms("a", 45_000)?);
+        assert_eq!(db.listening_stats()?.total_listen_ms, 45_000);
+
+        // Latest row now has non-zero listen_ms -> subsequent update returns false.
+        assert!(!db.update_latest_play_listen_ms("a", 90_000)?);
+        assert_eq!(db.listening_stats()?.total_listen_ms, 45_000);
+
+        // Different latest track leaves older zero-ms row untouched.
+        db.record_play(&a, 0)?;
+        db.record_play(&b, 0)?;
+        assert!(!db.update_latest_play_listen_ms("a", 12_000)?);
+        assert!(db.update_latest_play_listen_ms("b", 15_000)?);
+        assert_eq!(db.listening_stats()?.total_listen_ms, 60_000);
         Ok(())
     }
 

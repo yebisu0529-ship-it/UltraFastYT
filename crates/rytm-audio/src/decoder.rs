@@ -369,6 +369,39 @@ fn fetch_range_with_retry(
 }
 
 fn prefetch_worker(shared: Arc<HttpSharedState>) {
+    struct InFlightGuard<'a> {
+        shared: &'a HttpSharedState,
+        target_idx: u64,
+        active: bool,
+    }
+
+    impl<'a> InFlightGuard<'a> {
+        fn new(shared: &'a HttpSharedState, target_idx: u64) -> Self {
+            Self {
+                shared,
+                target_idx,
+                active: true,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.active = false;
+        }
+    }
+
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            let mut cache = self.shared.cache.lock();
+            if cache.in_flight == Some(self.target_idx) {
+                cache.in_flight = None;
+            }
+            self.shared.cv.notify_all();
+        }
+    }
+
     loop {
         let target_idx = {
             let mut cache = shared.cache.lock();
@@ -393,14 +426,13 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
             idx
         };
 
+        let mut in_flight_guard = InFlightGuard::new(&shared, target_idx);
+
         let start = target_idx * HTTP_CHUNK_SIZE as u64;
         let known_total = shared.cache.lock().total_len;
         let end = match known_total {
             Some(t) if start < t => (start + HTTP_CHUNK_SIZE as u64 - 1).min(t - 1),
             Some(_) => {
-                let mut cache = shared.cache.lock();
-                cache.in_flight = None;
-                shared.cv.notify_all();
                 continue;
             }
             None => start + HTTP_CHUNK_SIZE as u64 - 1,
@@ -408,35 +440,38 @@ fn prefetch_worker(shared: Arc<HttpSharedState>) {
 
         let outcome = fetch_range_with_retry(&shared, start, end);
 
-        let mut cache = shared.cache.lock();
-        if cache.in_flight == Some(target_idx) {
-            cache.in_flight = None;
-        }
-        if let Ok(res) = outcome {
-            match res {
-                RangeOutcome::Chunk {
-                    data,
-                    total_len,
-                    truncated_hint,
-                    ..
-                } => {
-                    if let Some(t) = total_len {
-                        cache.total_len = Some(t);
-                    } else if truncated_hint {
-                        cache.total_len = Some(start + data.len() as u64);
+        {
+            let mut cache = shared.cache.lock();
+            if cache.in_flight == Some(target_idx) {
+                cache.in_flight = None;
+            }
+            if let Ok(res) = outcome {
+                match res {
+                    RangeOutcome::Chunk {
+                        data,
+                        total_len,
+                        truncated_hint,
+                        ..
+                    } => {
+                        if let Some(t) = total_len {
+                            cache.total_len = Some(t);
+                        } else if truncated_hint {
+                            cache.total_len = Some(start + data.len() as u64);
+                        }
+                        cache.insert_chunk(target_idx, data);
                     }
-                    cache.insert_chunk(target_idx, data);
-                }
-                RangeOutcome::FullBody { body, .. } => {
-                    cache.total_len = Some(body.len() as u64);
-                    cache.full_body = Some(body);
-                }
-                RangeOutcome::NotSatisfiable { total_len } => {
-                    if let Some(t) = total_len {
-                        cache.total_len = Some(t);
+                    RangeOutcome::FullBody { body, .. } => {
+                        cache.total_len = Some(body.len() as u64);
+                        cache.full_body = Some(body);
+                    }
+                    RangeOutcome::NotSatisfiable { total_len } => {
+                        if let Some(t) = total_len {
+                            cache.total_len = Some(t);
+                        }
                     }
                 }
             }
+            in_flight_guard.disarm();
         }
         shared.cv.notify_all();
     }
@@ -468,7 +503,8 @@ impl Drop for HttpRangeMediaSource {
 impl HttpRangeMediaSource {
     fn open_with_refresh(url: &str, refresh_cb: Option<UrlRefreshFn>) -> Result<Self, AudioError> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(15))
             .user_agent(HTTP_AUDIO_UA)
             .build()
             .map_err(|e| AudioError::Io(format!("http client init: {e}")))?;
@@ -1535,7 +1571,7 @@ fn spawn_ffmpeg(
     // keeping a small tail for error messages.
     let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let tail_handle = Arc::clone(&stderr_tail);
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("ffmpeg-stderr".into())
         .spawn(move || {
             let mut buf = [0_u8; 512];
@@ -1555,7 +1591,11 @@ fn spawn_ffmpeg(
                 }
             }
         })
-        .map_err(|e| AudioError::Ffmpeg(format!("stderr thread: {e}")))?;
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(AudioError::Ffmpeg(format!("stderr thread: {e}")));
+    }
 
     let pump_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if piped_url {
@@ -1563,11 +1603,12 @@ fn spawn_ffmpeg(
             let url_copy = input.to_string();
             let stop_flag = Arc::clone(&pump_stop);
             let tail_for_http = Arc::clone(&stderr_tail);
-            std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name("ffmpeg-http-pump".into())
                 .spawn(move || {
                     let client = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(30))
+                        .connect_timeout(Duration::from_secs(10))
+                        .tcp_keepalive(Duration::from_secs(15))
                         .user_agent(HTTP_AUDIO_UA)
                         .build();
                     let resp = client.and_then(|c| c.get(&url_copy).send());
@@ -1604,7 +1645,11 @@ fn spawn_ffmpeg(
                     }
                     drop(stdin_pipe);
                 })
-                .map_err(|e| AudioError::Ffmpeg(format!("http pump thread: {e}")))?;
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AudioError::Ffmpeg(format!("http pump thread: {e}")));
+            }
         }
     }
 
@@ -1906,8 +1951,8 @@ impl DecodedSource {
                     duration,
                 ))
             }
-            Err(AudioError::Unsupported(reason)) => {
-                tracing::debug!(error = %reason, "symphonia does not support stream codec; falling back to piped ffmpeg");
+            Err(AudioError::Unsupported(reason) | AudioError::Decode(reason)) => {
+                tracing::debug!(error = %reason, "symphonia failed on stream; falling back to piped ffmpeg");
                 let ff = FfmpegPcmSource::open(&effective_url, target_rate, None, true)?;
                 let codec = format!("ffmpeg stream f32le {target_rate}Hz 2ch");
                 Ok(Self::wrap(
@@ -2084,8 +2129,8 @@ fn local_path_from_url(url: &str) -> Option<PathBuf> {
         let rest = if cfg!(windows)
             && rest.len() > 2
             && rest.starts_with('/')
-            && rest.as_bytes()[2].is_ascii_alphabetic()
-            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[1].is_ascii_alphabetic()
+            && rest.as_bytes()[2] == b':'
         {
             &rest[1..]
         } else {
@@ -2724,5 +2769,25 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn local_path_from_url_handles_windows_file_urls() {
+        if cfg!(windows) {
+            assert_eq!(
+                local_path_from_url("file:///C:/Music/song.flac"),
+                Some(PathBuf::from("C:/Music/song.flac"))
+            );
+            assert_eq!(
+                local_path_from_url("file:///d:/audio/track.wav"),
+                Some(PathBuf::from("d:/audio/track.wav"))
+            );
+        } else {
+            assert_eq!(
+                local_path_from_url("file:///tmp/song.flac"),
+                Some(PathBuf::from("/tmp/song.flac"))
+            );
+        }
+        assert_eq!(local_path_from_url("https://example.com/a.opus"), None);
     }
 }

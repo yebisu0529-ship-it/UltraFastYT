@@ -1,8 +1,10 @@
 //! Multi-tier stream resolver.
 //!
-//! Tier 1 — InnerTube `/youtubei/v1/player` with `VISIONOS` / `IOS` /
-//! `ANDROID_VR` client payloads, extracting direct (non-ciphered) URLs from
-//! `streamingData.{formats,adaptiveFormats}`.
+//! Tier 1 — InnerTube `/youtubei/v1/player`: with a signed-in session the
+//! authenticated `TVHTML5` / `VISIONOS` / `WEB_REMIX` clients are tried first
+//! (they unlock Music-Premium-only tracks), then the keyless `VISIONOS` /
+//! `IOS` / `ANDROID_VR` client payloads, extracting direct (non-ciphered)
+//! URLs from `streamingData.{formats,adaptiveFormats}`.
 //! Tier 2 — automatic `yt-dlp -J` metadata fallback, discovered from the
 //! configured path, `PATH`, or the agent-reach venv.
 //! Tier 3 — optional Invidious REST API (`/api/v1/videos/:id`).
@@ -28,9 +30,14 @@ use crate::error::{InnerTubeError, Result};
 use crate::util::{runs_text, split_mime, value_u64, walk, DESKTOP_UA};
 
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+/// InnerTube player endpoint for YouTube Music (`WEB_REMIX` axis).
+const YT_MUSIC_PLAYER_URL: &str =
+    "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YT_SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 /// Auth origin for the InnerTube player tier (`WEB` axis).
 const YT_WEB_ORIGIN: &str = "https://www.youtube.com";
+/// Auth origin for YouTube Music InnerTube requests (`WEB_REMIX` axis).
+const YT_MUSIC_ORIGIN: &str = "https://music.youtube.com";
 /// yt-dlp metadata fetch deadline.
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 /// yt-dlp discovery probe deadline.
@@ -101,6 +108,11 @@ impl FlightError {
         match e {
             InnerTubeError::HttpStatus(code) => Self::HttpStatus(*code),
             InnerTubeError::TimedOut(msg) => Self::TimedOut(msg.clone()),
+            // Keep the raw detail: `NoStream`'s Display already prepends the
+            // standard prefix once, so storing `other.to_string()` here used
+            // to nest it ("no playable stream found for no playable stream
+            // found for …") for every follower of the flight.
+            InnerTubeError::NoStream(inner) => Self::NoStream(inner.clone()),
             other => Self::NoStream(other.to_string()),
         }
     }
@@ -112,6 +124,42 @@ impl FlightError {
             Self::NoStream(msg) => InnerTubeError::NoStream(msg),
         }
     }
+}
+
+/// Prefix-free rendering of one tier failure, for combined multi-tier
+/// messages (`NoStream` stores its raw detail; other variants render
+/// concisely via their `Display`).
+fn tier_error_text(e: &InnerTubeError) -> String {
+    match e {
+        InnerTubeError::NoStream(detail) => detail.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Combine two tier failures into one concise, single-wrapped `NoStream`.
+fn combine_tier_errors(first: &InnerTubeError, second: &InnerTubeError) -> InnerTubeError {
+    InnerTubeError::no_stream(format!(
+        "{}; yt-dlp: {}",
+        tier_error_text(first),
+        tier_error_text(second),
+    ))
+}
+
+/// True when a playability failure names Music Premium / membership gating
+/// (or an explicit `UNPLAYABLE` status) — the meaningful reason preserved
+/// when every player client fails for a signed-in user.
+fn is_premium_playability_error(e: &InnerTubeError) -> bool {
+    let text = e.to_string().to_ascii_lowercase();
+    text.contains("music premium") || text.contains("members") || text.contains("unplayable")
+}
+
+/// True when a yt-dlp failure names the Music Premium / membership gating —
+/// tracks a cookieless retry can never play, so the failure must be retried
+/// against `music.youtube.com` with the session jar (or reported as-is)
+/// instead of masked by a cookieless error.
+fn is_premium_members_error(err: &InnerTubeError) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("music premium") || text.contains("members")
 }
 
 type FlightResult<V> = std::result::Result<V, FlightError>;
@@ -205,6 +253,9 @@ pub struct StreamResolver {
     catalog_cache: RwLock<HashMap<String, CatalogCacheEntry>>,
     in_flight_stream: SingleFlight<ResolvedStream>,
     in_flight_catalog: SingleFlight<CatalogCacheEntry>,
+    /// Coalesces concurrent `visitorData` fetches into one `sw.js_data`
+    /// request, warmed eagerly via [`StreamResolver::warm_visitor_data`].
+    in_flight_visitor: SingleFlight<Option<String>>,
     ytdlp_exe: RwLock<Option<PathBuf>>,
     visitor_data: RwLock<Option<(String, Instant)>>,
     /// Live sign-in slot; shared with the other rytm clients when wired
@@ -222,6 +273,9 @@ impl StreamResolver {
     pub fn with_auth(config: ResolverConfig, auth: SharedAuth) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -231,6 +285,7 @@ impl StreamResolver {
             catalog_cache: RwLock::new(HashMap::new()),
             in_flight_stream: SingleFlight::new(),
             in_flight_catalog: SingleFlight::new(),
+            in_flight_visitor: SingleFlight::new(),
             ytdlp_exe: RwLock::new(None),
             visitor_data: RwLock::new(None),
             auth,
@@ -259,6 +314,14 @@ impl StreamResolver {
             .read()
             .as_ref()
             .is_some_and(YouTubeAuthSession::is_authenticated)
+    }
+
+    /// Pre-warm the shared `visitorData` token (a single coalesced
+    /// `sw.js_data` fetch) so the first stream resolution never pays for it.
+    /// Safe to call on startup and repeatedly: in-flight fetches coalesce and
+    /// the cached token is reused until it expires.
+    pub async fn warm_visitor_data(&self) {
+        self.get_visitor_data("").await;
     }
 
     /// Snapshot of the current session, filtered to authenticated ones.
@@ -513,8 +576,24 @@ impl StreamResolver {
                         }
                     }
 
-                    let first_err = match self.resolve_innertube_catalog(id).await {
+                    // Route Tier 1 through the coalesced catalog flight:
+                    // calling `resolve_innertube_catalog` directly bypasses
+                    // `in_flight_catalog` and triggers a duplicate `/player`
+                    // request whenever video-catalog and native-audio
+                    // resolution race for the same video.
+                    let first_err = match self.resolve_catalog_entry(id, false).await {
                         Ok(entry) => {
+                            // The catalog tier already paid for the `/player`
+                            // request — opportunistically pre-populate the
+                            // sibling cache slot so a follow-up resolve of
+                            // the other axis (audio/video) is an instant hit.
+                            let sibling_key = Self::cache_key(id, !want_video);
+                            if self.cache_get(&sibling_key).is_none() {
+                                if let Some(sibling) = select_stream(&entry.candidates, !want_video)
+                                {
+                                    self.cache_store(sibling_key, id.to_string(), sibling);
+                                }
+                            }
                             if let Some(stream) = select_stream(&entry.candidates, want_video) {
                                 self.cache_store(key_inner, id.to_string(), stream.clone());
                                 return Ok(stream);
@@ -557,9 +636,7 @@ impl StreamResolver {
                     }
                     match ytdlp_err {
                         InnerTubeError::YtDlpNotFound(_) => Err(first_err),
-                        other => Err(InnerTubeError::NoStream(format!(
-                            "{first_err}; yt-dlp: {other}"
-                        ))),
+                        other => Err(combine_tier_errors(&first_err, &other)),
                     }
                 }
             })
@@ -618,9 +695,7 @@ impl StreamResolver {
                 }
                 match ytdlp_err {
                     InnerTubeError::YtDlpNotFound(_) => Err(first_err),
-                    other => Err(InnerTubeError::NoStream(format!(
-                        "{first_err}; yt-dlp: {other}"
-                    ))),
+                    other => Err(combine_tier_errors(&first_err, &other)),
                 }
             })
             .await
@@ -651,6 +726,22 @@ impl StreamResolver {
             }
         }
 
+        // Coalesce concurrent fetches so `sw.js_data` is requested at most
+        // once, no matter how many resolutions race for a token.
+        let video_id = video_id.to_string();
+        self.in_flight_visitor
+            .run_coalesced("visitor-data".to_string(), || {
+                let video_id = video_id.clone();
+                async move { Ok(self.fetch_visitor_data(&video_id).await) }
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Uncached `visitorData` fetch: `sw.js_data` first, then the watch-page
+    /// HTML as a fallback. On success the token is cached for `ttl`.
+    async fn fetch_visitor_data(&self, video_id: &str) -> Option<String> {
         let mut fetched: Option<String> = None;
         if let Ok(resp) = self
             .http
@@ -718,11 +809,11 @@ impl StreamResolver {
             }
         }
         if let Some(session) = session {
-            session.apply_auth_headers(&mut headers, YT_WEB_ORIGIN);
+            session.apply_auth_headers(&mut headers, spec.auth_origin);
         }
         let resp = self
             .http
-            .post(YT_PLAYER_URL)
+            .post(spec.endpoint)
             .headers(headers)
             .json(&body)
             .send()
@@ -758,7 +849,49 @@ impl StreamResolver {
     async fn resolve_innertube_catalog(&self, video_id: &str) -> Result<CatalogCacheEntry> {
         let auth = self.auth_snapshot();
         let mut cached_visitor_data: Option<String> = None;
+        // Meaningful gating reason captured from the authenticated attempts,
+        // preferred over a generic last error when every client fails.
+        let mut premium_err: Option<InnerTubeError> = None;
         let mut last_err: Option<InnerTubeError> = None;
+
+        if let Some(session) = auth.as_ref() {
+            // Signed in: the authenticated TV / visionOS / Music clients
+            // first — they are the ones that can play Music-Premium-only
+            // tracks. Stop as soon as playable formats come back.
+            for &spec in AUTH_PLAYER_CLIENTS {
+                if !spec.allow_auth {
+                    continue;
+                }
+                if spec.needs_visitor_data && cached_visitor_data.is_none() {
+                    cached_visitor_data = self.get_visitor_data(video_id).await;
+                }
+                let vd = if spec.needs_visitor_data {
+                    cached_visitor_data.as_deref()
+                } else {
+                    None
+                };
+                match self
+                    .try_innertube_client(video_id, spec, Some(session), vd)
+                    .await
+                {
+                    Ok((candidates, captions)) => {
+                        let entry = self.make_catalog_entry(candidates, captions);
+                        self.catalog_cache_store(video_id.to_string(), entry.clone());
+                        return Ok(entry);
+                    }
+                    Err(e) => {
+                        if is_premium_playability_error(&e) {
+                            premium_err.get_or_insert(e);
+                        } else {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keyless device clients: used signed-out, and as the fallback after
+        // the authenticated roster failed — the fastest clients first.
         for spec in PLAYER_CLIENTS {
             if spec.needs_visitor_data && cached_visitor_data.is_none() {
                 cached_visitor_data = self.get_visitor_data(video_id).await;
@@ -768,25 +901,18 @@ impl StreamResolver {
             } else {
                 None
             };
-            let (attempts, count) = match (spec.allow_auth, auth.as_ref()) {
-                (true, Some(s)) => ([Some(s), None], 2),
-                _ => ([None, None], 1),
-            };
-            for session in attempts.into_iter().take(count) {
-                match self
-                    .try_innertube_client(video_id, spec, session, vd)
-                    .await
-                {
-                    Ok((candidates, captions)) => {
-                        let entry = self.make_catalog_entry(candidates, captions);
-                        self.catalog_cache_store(video_id.to_string(), entry.clone());
-                        return Ok(entry);
-                    }
-                    Err(e) => last_err = Some(e),
+            match self.try_innertube_client(video_id, spec, None, vd).await {
+                Ok((candidates, captions)) => {
+                    let entry = self.make_catalog_entry(candidates, captions);
+                    self.catalog_cache_store(video_id.to_string(), entry.clone());
+                    return Ok(entry);
                 }
+                Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string())))
+        Err(premium_err
+            .or(last_err)
+            .unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string())))
     }
 
     // -----------------------------------------------------------------------
@@ -806,6 +932,12 @@ impl StreamResolver {
             .arg("-f")
             .arg(fmt_spec)
             .arg(watch_url);
+        if cookie_arg.is_some() {
+            // Signed in: prefer the TV / web_music / web players, the ones
+            // that honour the session cookies for Music-Premium-only tracks.
+            raw.arg("--extractor-args")
+                .arg("youtube:player_client=tv,web_music,web");
+        }
         if let Some(cookies) = cookie_arg {
             raw.arg("--cookies").arg(cookies);
         }
@@ -877,8 +1009,29 @@ impl StreamResolver {
         {
             Ok(val) => val,
             Err(err) if cookie_arg.is_some() => {
-                tracing::debug!(video_id, error = %err, "yt-dlp with cookies failed; retrying without cookies");
-                self.run_ytdlp_json(&exe, &watch_url, fmt_spec, None).await?
+                if is_premium_members_error(&err) {
+                    // Music-Premium-only tracks fail on `www.youtube.com` even
+                    // with the session jar: retry once against
+                    // `music.youtube.com`, jar still attached. A Premium
+                    // failure there is final — a cookieless retry can never
+                    // play these tracks either, so its error must not
+                    // overwrite the meaningful reason.
+                    let music_url = format!("https://music.youtube.com/watch?v={video_id}");
+                    tracing::debug!(
+                        video_id,
+                        error = %err,
+                        "yt-dlp hit a Premium/members wall; retrying via music.youtube.com with cookies"
+                    );
+                    self.run_ytdlp_json(&exe, &music_url, fmt_spec, cookie_arg.as_deref())
+                        .await?
+                } else {
+                    tracing::debug!(
+                        video_id,
+                        error = %err,
+                        "yt-dlp with cookies failed; retrying without cookies"
+                    );
+                    self.run_ytdlp_json(&exe, &watch_url, fmt_spec, None).await?
+                }
             }
             Err(err) => return Err(err),
         };
@@ -1025,6 +1178,10 @@ struct PlayerClientSpec {
     needs_visitor_data: bool,
     /// Whether WEB SAPISID cookies should be attempted before keyless fallback.
     allow_auth: bool,
+    /// `/youtubei/v1/player` endpoint this client posts to.
+    endpoint: &'static str,
+    /// Origin stamped into auth headers (`Origin`, `X-Origin`, SAPISIDHASH).
+    auth_origin: &'static str,
     /// Extra `context.client` fields for this device family.
     extra: fn() -> Value,
 }
@@ -1035,6 +1192,8 @@ const VISIONOS_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const ANDROID_VR_UA: &str =
     "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+/// Cobalt-style UA of the living-room `TVHTML5` player family.
+const TVHTML5_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/1.5";
 
 fn ios_extra() -> Value {
     json!({
@@ -1070,35 +1229,94 @@ fn android_vr_extra() -> Value {
     })
 }
 
-const PLAYER_CLIENTS: &[PlayerClientSpec] = &[
-    PlayerClientSpec {
-        client_name: "101",
-        client: "VISIONOS",
-        version: "1.02",
-        ua: VISIONOS_UA,
-        needs_visitor_data: true,
-        allow_auth: true,
-        extra: visionos_extra,
-    },
-    PlayerClientSpec {
-        client_name: "5",
-        client: "IOS",
-        version: "20.10.4",
-        ua: IOS_UA,
-        needs_visitor_data: false,
-        allow_auth: false,
-        extra: ios_extra,
-    },
-    PlayerClientSpec {
-        client_name: "28",
-        client: "ANDROID_VR",
-        version: "1.60.19",
-        ua: ANDROID_VR_UA,
-        needs_visitor_data: false,
-        allow_auth: true,
-        extra: android_vr_extra,
-    },
-];
+fn tvhtml5_extra() -> Value {
+    json!({
+        "hl": "ja",
+        "gl": "JP",
+    })
+}
+
+fn web_remix_extra() -> Value {
+    json!({
+        "hl": "ja",
+        "gl": "JP",
+    })
+}
+
+/// Signed-in living-room TV player: accepts the WEB session cookies and
+/// unlocks Music-Premium-only tracks on `www.youtube.com`.
+const AUTH_TVHTML5: PlayerClientSpec = PlayerClientSpec {
+    client_name: "7",
+    client: "TVHTML5",
+    version: "7.20250312.16.00",
+    ua: TVHTML5_UA,
+    needs_visitor_data: false,
+    allow_auth: true,
+    endpoint: YT_PLAYER_URL,
+    auth_origin: YT_WEB_ORIGIN,
+    extra: tvhtml5_extra,
+};
+
+/// Signed-in YouTube Music `WEB_REMIX` player: the authenticated Music
+/// endpoint that grants Music-Premium streams with the session cookies.
+const AUTH_WEB_REMIX: PlayerClientSpec = PlayerClientSpec {
+    client_name: "67",
+    client: "WEB_REMIX",
+    version: "1.20260401.01.00",
+    ua: DESKTOP_UA,
+    needs_visitor_data: false,
+    allow_auth: true,
+    endpoint: YT_MUSIC_PLAYER_URL,
+    auth_origin: YT_MUSIC_ORIGIN,
+    extra: web_remix_extra,
+};
+
+const VISIONOS_CLIENT: PlayerClientSpec = PlayerClientSpec {
+    client_name: "101",
+    client: "VISIONOS",
+    version: "1.02",
+    ua: VISIONOS_UA,
+    needs_visitor_data: true,
+    allow_auth: true,
+    endpoint: YT_PLAYER_URL,
+    auth_origin: YT_WEB_ORIGIN,
+    extra: visionos_extra,
+};
+
+const IOS_CLIENT: PlayerClientSpec = PlayerClientSpec {
+    client_name: "5",
+    client: "IOS",
+    version: "20.10.4",
+    ua: IOS_UA,
+    needs_visitor_data: false,
+    allow_auth: false,
+    endpoint: YT_PLAYER_URL,
+    auth_origin: YT_WEB_ORIGIN,
+    extra: ios_extra,
+};
+
+const ANDROID_VR_CLIENT: PlayerClientSpec = PlayerClientSpec {
+    client_name: "28",
+    client: "ANDROID_VR",
+    version: "1.60.19",
+    ua: ANDROID_VR_UA,
+    needs_visitor_data: false,
+    allow_auth: true,
+    endpoint: YT_PLAYER_URL,
+    auth_origin: YT_WEB_ORIGIN,
+    extra: android_vr_extra,
+};
+
+/// Keyless device clients, tried when signed out or after the authenticated
+/// roster failed.
+const PLAYER_CLIENTS: &[PlayerClientSpec] =
+    &[VISIONOS_CLIENT, IOS_CLIENT, ANDROID_VR_CLIENT];
+
+/// Clients tried WITH the signed-in session first (stopping at the first one
+/// that returns playable formats): the TV and Music endpoints that can play
+/// Music-Premium-only tracks, plus the auth-capable `VISIONOS` client.
+const AUTH_PLAYER_CLIENTS: &[&PlayerClientSpec] =
+    &[&AUTH_TVHTML5, &VISIONOS_CLIENT, &AUTH_WEB_REMIX];
 
 fn player_client_context(spec: &PlayerClientSpec, visitor_data: Option<&str>) -> Value {
     let mut client = json!({
@@ -2466,5 +2684,96 @@ mod tests {
             assert_eq!(t.await.unwrap().unwrap(), 42);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn flight_and_multi_tier_errors_never_duplicate_no_stream_prefix() {
+        let tier1 = InnerTubeError::NoStream(
+            "abc (UNPLAYABLE: This video is available to Music Premium members)".into(),
+        );
+
+        // SingleFlight round-trip: `from_err` must keep the RAW detail (no
+        // Display prefix baked into the stored string), so `into_err` +
+        // `Display` render the prefix exactly once.
+        assert!(matches!(
+            FlightError::from_err(&tier1),
+            FlightError::NoStream(detail)
+                if detail == "abc (UNPLAYABLE: This video is available to Music Premium members)"
+        ));
+        let flight_err = FlightError::from_err(&tier1).into_err();
+        assert_eq!(flight_err.to_string(), tier1.to_string());
+        assert_eq!(
+            flight_err.to_string().matches("no playable stream found for ").count(),
+            1,
+            "flight round-trip duplicated the NoStream prefix"
+        );
+
+        // Multi-tier combination renders one concise detail, wrapped once.
+        let tier2 = InnerTubeError::YtDlpFailed {
+            code: Some(1),
+            stderr: "ERROR: [youtube] abc: This video is available to Music Premium members only"
+                .into(),
+        };
+        let combined = combine_tier_errors(&tier1, &tier2);
+        let text = combined.to_string();
+        assert_eq!(
+            text.matches("no playable stream found for ").count(),
+            1,
+            "combined multi-tier error duplicated the NoStream prefix: {text}"
+        );
+        assert!(
+            text.starts_with("no playable stream found for abc (UNPLAYABLE:"),
+            "unexpected combined message: {text}"
+        );
+        assert!(text.contains("; yt-dlp: "), "missing tier 2 detail: {text}");
+
+        // Idempotence: re-wrapping an already-rendered message (e.g. a third
+        // tier joining the chain) never doubles the prefix.
+        assert_eq!(InnerTubeError::no_stream(text.clone()).to_string(), text);
+        // A raw detail is wrapped exactly once.
+        assert_eq!(
+            InnerTubeError::no_stream("abc (UNPLAYABLE)").to_string(),
+            "no playable stream found for abc (UNPLAYABLE)"
+        );
+    }
+
+    #[test]
+    fn premium_playability_and_members_errors_are_detected() {
+        assert!(is_premium_members_error(&InnerTubeError::YtDlpFailed {
+            code: Some(1),
+            stderr: "ERROR: [youtube] azohlspRr3E: This video is available to Music Premium members only".into(),
+        }));
+        assert!(!is_premium_members_error(&InnerTubeError::YtDlpFailed {
+            code: Some(1),
+            stderr: "ERROR: Sign in to confirm you are not a bot".into(),
+        }));
+        assert!(is_premium_playability_error(&InnerTubeError::NoStream(
+            "azohlspRr3E (UNPLAYABLE: This video is available to Music Premium members)".into()
+        )));
+        assert!(!is_premium_playability_error(&InnerTubeError::NoStream(
+            "azohlspRr3E (LIVE_STREAM_OFFLINE)".into()
+        )));
+    }
+
+    #[test]
+    fn authed_player_roster_specs_and_order() {
+        assert_eq!(AUTH_PLAYER_CLIENTS.len(), 3);
+        assert_eq!(AUTH_PLAYER_CLIENTS[0].client, "TVHTML5");
+        assert_eq!(AUTH_PLAYER_CLIENTS[0].client_name, "7");
+        assert_eq!(AUTH_PLAYER_CLIENTS[0].version, "7.20250312.16.00");
+        assert_eq!(AUTH_PLAYER_CLIENTS[0].endpoint, YT_PLAYER_URL);
+        assert_eq!(AUTH_PLAYER_CLIENTS[0].auth_origin, YT_WEB_ORIGIN);
+        assert!(AUTH_PLAYER_CLIENTS[0].allow_auth);
+        assert!(!AUTH_PLAYER_CLIENTS[0].needs_visitor_data);
+
+        assert_eq!(AUTH_PLAYER_CLIENTS[1].client, "VISIONOS");
+
+        assert_eq!(AUTH_PLAYER_CLIENTS[2].client, "WEB_REMIX");
+        assert_eq!(AUTH_PLAYER_CLIENTS[2].client_name, "67");
+        assert_eq!(AUTH_PLAYER_CLIENTS[2].version, "1.20260401.01.00");
+        assert_eq!(AUTH_PLAYER_CLIENTS[2].endpoint, YT_MUSIC_PLAYER_URL);
+        assert_eq!(AUTH_PLAYER_CLIENTS[2].auth_origin, YT_MUSIC_ORIGIN);
+        assert!(AUTH_PLAYER_CLIENTS[2].allow_auth);
+        assert!(!AUTH_PLAYER_CLIENTS[2].needs_visitor_data);
     }
 }

@@ -232,7 +232,7 @@ impl TruePeak4xFir {
 
 #[inline]
 fn power_to_lufs(power_sum: f64) -> f32 {
-    if power_sum <= 1e-12 {
+    if !power_sum.is_finite() || power_sum <= 1e-12 {
         SILENCE_DB
     } else {
         (-0.691 + 10.0 * power_sum.log10()).clamp(f64::from(SILENCE_DB), 24.0) as f32
@@ -241,7 +241,7 @@ fn power_to_lufs(power_sum: f64) -> f32 {
 
 #[inline]
 fn linear_to_dbtp(peak: f64) -> f32 {
-    if peak <= 1e-6 {
+    if !peak.is_finite() || peak <= 1e-6 {
         SILENCE_DB
     } else {
         (20.0 * peak.log10()).clamp(f64::from(SILENCE_DB), 24.0) as f32
@@ -298,6 +298,10 @@ impl MeterTelemetry {
     }
 
     pub fn store(&self, momentary: f32, short_term: f32, true_peak: f32, headroom: f32) {
+        let momentary = if momentary.is_finite() { momentary } else { SILENCE_DB };
+        let short_term = if short_term.is_finite() { short_term } else { SILENCE_DB };
+        let true_peak = if true_peak.is_finite() { true_peak } else { SILENCE_DB };
+        let headroom = if headroom.is_finite() { headroom } else { -SILENCE_DB };
         self.momentary_bits
             .store(momentary.to_bits(), Ordering::Relaxed);
         self.short_term_bits
@@ -417,8 +421,10 @@ impl LoudnessMeter {
         }
 
         for f in 0..frames {
-            let l = f64::from(interleaved[f * 2]);
-            let r = f64::from(interleaved[f * 2 + 1]);
+            let raw_l = interleaved[f * 2];
+            let raw_r = interleaved[f * 2 + 1];
+            let l = if raw_l.is_finite() { f64::from(raw_l) } else { 0.0 };
+            let r = if raw_r.is_finite() { f64::from(raw_r) } else { 0.0 };
 
             // 48-tap 4x polyphase FIR True-Peak per channel.
             let tp_l = self.tp_fir[0].process(l);
@@ -696,5 +702,64 @@ mod tests {
         meter.process_stereo_and_publish(&vec![0.0_f32; 960 * 2], &telemetry);
         let s3 = telemetry.snapshot();
         assert!(s3.momentary_lufs <= -100.0);
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_poison_meter_or_telemetry() {
+        assert_eq!(power_to_lufs(f64::NAN), SILENCE_DB);
+        assert_eq!(power_to_lufs(f64::INFINITY), SILENCE_DB);
+        assert_eq!(linear_to_dbtp(f64::NAN), SILENCE_DB);
+        assert_eq!(linear_to_dbtp(f64::NEG_INFINITY), SILENCE_DB);
+
+        let telemetry = MeterTelemetry::new();
+        let mut meter = LoudnessMeter::new(SR);
+
+        let mut bad = Vec::with_capacity(1024 * 2);
+        for i in 0..1024 {
+            match i % 4 {
+                0 => {
+                    bad.push(f32::NAN);
+                    bad.push(f32::INFINITY);
+                }
+                1 => {
+                    bad.push(f32::NEG_INFINITY);
+                    bad.push(f32::NAN);
+                }
+                2 => {
+                    bad.push(f32::INFINITY);
+                    bad.push(0.0);
+                }
+                _ => {
+                    bad.push(0.0);
+                    bad.push(f32::NEG_INFINITY);
+                }
+            }
+        }
+        meter.process_stereo_and_publish(&bad, &telemetry);
+        let bad_snap = telemetry.snapshot();
+        assert!(bad_snap.momentary_lufs.is_finite());
+        assert!(bad_snap.short_term_lufs.is_finite());
+        assert!(bad_snap.true_peak_dbtp.is_finite());
+        assert!(bad_snap.headroom_db.is_finite());
+        assert_eq!(bad_snap.momentary_lufs, SILENCE_DB);
+        assert_eq!(bad_snap.true_peak_dbtp, SILENCE_DB);
+
+        let amp = std::f32::consts::FRAC_1_SQRT_2;
+        meter.process_stereo_and_publish(&stereo_sine(997.0, amp, 3.2, SR), &telemetry);
+        let recovered = telemetry.snapshot();
+        assert!(recovered.momentary_lufs.is_finite());
+        assert!(recovered.short_term_lufs.is_finite());
+        assert!(recovered.true_peak_dbtp.is_finite());
+        assert!(recovered.headroom_db.is_finite());
+        assert!(
+            (recovered.momentary_lufs - (-3.05)).abs() < 0.15,
+            "recovered momentary LUFS = {}, expected ~ -3.05",
+            recovered.momentary_lufs
+        );
+        assert!(
+            (recovered.true_peak_dbtp - (-3.01)).abs() < 0.1,
+            "recovered true peak dBTP = {}, expected ~ -3.01",
+            recovered.true_peak_dbtp
+        );
     }
 }

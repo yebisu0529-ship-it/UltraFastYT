@@ -22,10 +22,12 @@ mod tests;
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::http::header;
 use axum::routing::get;
 use axum::Router;
+use bytes::Bytes;
 use tokio::task::JoinHandle;
 
 pub use backend::{
@@ -42,6 +44,142 @@ pub type StaticAssetFn = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + 
 /// A [`StaticAssetFn`] that serves nothing (placeholder until the UI shell is embedded).
 pub fn noop_assets() -> StaticAssetFn {
     Arc::new(|_| None)
+}
+
+/// Maximum number of entries kept in the [`VideoPrimerCache`].
+pub const VIDEO_PRIMER_CAPACITY: usize = 8;
+/// Hard byte ceiling for a single primed video prefix (512 KiB).
+pub const VIDEO_PRIMER_MAX_ENTRY_BYTES: usize = 512 * 1024;
+/// How long a primed prefix stays valid before it must be primed again.
+pub const VIDEO_PRIMER_TTL: Duration = Duration::from_secs(120);
+
+/// One prefetched prefix of a video stream: the initial bytes of the stream,
+/// starting at byte 0, kept in RAM so a following hover/prefetch stream
+/// request starts without an upstream wait.
+#[derive(Debug, Clone)]
+pub struct VideoPrimerEntry {
+    /// Video the prefix belongs to.
+    pub video_id: String,
+    /// `itag` the prefix was primed for (`None` = backend-default format).
+    pub itag: Option<u32>,
+    /// `max_height` constraint the prefix was primed under.
+    pub max_height: Option<u32>,
+    /// The prefix bytes themselves (stream offsets `0..bytes.len()`).
+    pub bytes: Bytes,
+    /// Full `Content-Type` value (MIME plus `codecs=` when known).
+    pub mime_type: String,
+    /// Total stream length advertised by upstream `Content-Range`, if known.
+    pub total_length: Option<u64>,
+    /// When the prefix was stored; the basis for [`VIDEO_PRIMER_TTL`].
+    pub created_at: Instant,
+}
+
+impl VideoPrimerEntry {
+    /// Whether this entry describes the exact stream variant requested.
+    fn matches(&self, video_id: &str, itag: Option<u32>, max_height: Option<u32>) -> bool {
+        self.video_id == video_id && self.itag == itag && self.max_height == max_height
+    }
+
+    /// Whether the entry has outlived [`VIDEO_PRIMER_TTL`].
+    fn is_expired(&self, now: Instant) -> bool {
+        now.duration_since(self.created_at) >= VIDEO_PRIMER_TTL
+    }
+}
+
+/// Bounded in-memory cache of video stream prefixes (the "video primer"
+/// accelerator): at most [`VIDEO_PRIMER_CAPACITY`] entries of at most
+/// [`VIDEO_PRIMER_MAX_ENTRY_BYTES`] each, each expiring after
+/// [`VIDEO_PRIMER_TTL`]. Entries are keyed by `(video_id, itag, max_height)`.
+/// Plain state, held behind a [`parking_lot::Mutex`] on [`ServerState`].
+pub struct VideoPrimerCache {
+    entries: Vec<VideoPrimerEntry>,
+}
+
+impl VideoPrimerCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Number of entries currently stored (expired entries are purged by the
+    /// next [`VideoPrimerCache::get`] or [`VideoPrimerCache::insert`]).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no entries are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Look up a fresh entry for the exact `(video_id, itag, max_height)`
+    /// variant, returning a cheap clone of it (`Bytes` is refcounted).
+    /// Expired entries are purged first; an expired match yields `None`.
+    pub fn get(
+        &mut self,
+        video_id: &str,
+        itag: Option<u32>,
+        max_height: Option<u32>,
+    ) -> Option<VideoPrimerEntry> {
+        self.purge_expired();
+        self.entries
+            .iter()
+            .find(|entry| entry.matches(video_id, itag, max_height))
+            .cloned()
+    }
+
+    /// Store an entry, replacing any existing entry for the same variant.
+    /// Oversized prefixes are clamped to [`VIDEO_PRIMER_MAX_ENTRY_BYTES`],
+    /// empty prefixes are dropped, expired entries are purged, and the cache
+    /// is trimmed back down to [`VIDEO_PRIMER_CAPACITY`] by evicting the
+    /// oldest entries.
+    pub fn insert(&mut self, mut entry: VideoPrimerEntry) {
+        if entry.bytes.is_empty() {
+            return;
+        }
+        if entry.bytes.len() > VIDEO_PRIMER_MAX_ENTRY_BYTES {
+            entry.bytes.truncate(VIDEO_PRIMER_MAX_ENTRY_BYTES);
+        }
+        self.purge_expired();
+        self.entries
+            .retain(|existing| !existing.matches(&entry.video_id, entry.itag, entry.max_height));
+        self.entries.push(entry);
+        while self.entries.len() > VIDEO_PRIMER_CAPACITY {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(index, _)| index)
+                .expect("non-empty entries have a minimum");
+            self.entries.remove(oldest);
+        }
+    }
+
+    /// Drop entries whose TTL has expired.
+    fn purge_expired(&mut self) {
+        let now = Instant::now();
+        self.entries.retain(|entry| !entry.is_expired(now));
+    }
+}
+
+impl Default for VideoPrimerCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Extracts the total length from a `Content-Range` value such as
+/// `bytes 0-524287/10485760`; `*` or a malformed value yields `None`.
+fn parse_content_range_total(content_range: &str) -> Option<u64> {
+    content_range
+        .rsplit('/')
+        .next()?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 /// Errors produced by [`start_server`].
@@ -67,6 +205,10 @@ pub struct ServerState {
     pub http: reqwest::Client,
     /// Static UI asset provider for `/` and `/styles/*`, `/js/*`, `/assets/*`.
     pub static_assets: StaticAssetFn,
+    /// In-memory video primer accelerator: prefixes of hovered/prefetched
+    /// videos are served from localhost RAM instead of the first upstream
+    /// round trip.
+    pub video_primer: Arc<parking_lot::Mutex<VideoPrimerCache>>,
 }
 
 impl ServerState {
@@ -76,9 +218,10 @@ impl ServerState {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
+            .pool_max_idle_per_host(16)
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -88,6 +231,7 @@ impl ServerState {
             ws: WsBroadcaster::new(),
             http,
             static_assets: noop_assets(),
+            video_primer: Arc::new(parking_lot::Mutex::new(VideoPrimerCache::new())),
         }
     }
 
@@ -101,6 +245,81 @@ impl ServerState {
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
+    }
+
+    /// Best-effort prefetch of a video stream's first
+    /// [`VIDEO_PRIMER_MAX_ENTRY_BYTES`] bytes into the in-memory
+    /// [`VideoPrimerCache`], so a following hover/prefetch stream request can
+    /// start serving from localhost RAM in well under a millisecond instead
+    /// of waiting for the first upstream round trip.
+    ///
+    /// Every failure is silently ignored: this is a pure accelerator and must
+    /// never turn into a user-visible error.
+    pub async fn prime_video_prefix(&self, id: &str, itag: Option<u32>, max_height: Option<u32>) {
+        let resolution = match self
+            .backend
+            .resolve_stream_ex(id.to_string(), true, itag, max_height)
+            .await
+        {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                tracing::debug!(%id, %error, "video primer resolve failed");
+                return;
+            }
+        };
+        if resolution.is_hls {
+            return;
+        }
+        let range = format!("bytes=0-{}", VIDEO_PRIMER_MAX_ENTRY_BYTES - 1);
+        let upstream = match self
+            .http
+            .get(&resolution.url)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, range)
+            .send()
+            .await
+        {
+            Ok(upstream) => upstream,
+            Err(error) => {
+                tracing::debug!(%id, %error, "video primer fetch failed");
+                return;
+            }
+        };
+        let status = upstream.status();
+        if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
+            tracing::debug!(%id, status = %status, "video primer got unexpected status");
+            return;
+        }
+        let total_length = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            // `bytes 0-524287/10485760` -> the advertised stream total.
+            upstream
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_total)
+        } else {
+            upstream
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        let bytes = match upstream.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::debug!(%id, %error, "video primer body read failed");
+                return;
+            }
+        };
+        self.video_primer.lock().insert(VideoPrimerEntry {
+            video_id: id.to_string(),
+            itag,
+            max_height,
+            bytes,
+            mime_type: crate::proxy::format_content_type(&resolution.mime_type, &resolution.codec),
+            total_length,
+            created_at: Instant::now(),
+        });
     }
 }
 

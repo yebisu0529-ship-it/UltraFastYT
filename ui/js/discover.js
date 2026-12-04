@@ -58,6 +58,12 @@
       this.reroll = 0;
       this.loading = false;
       this.loadSeq = 0;
+      this.abortController = null;
+      this.lastError = null;
+      // Fable P2: feed cache keyed by "mode:mood" with a 60s TTL so leaving
+      // and re-entering Discovery Lab renders instantly instead of fetching
+      // and rebuilding the same feed twice.
+      this.feedCache = new Map();
       this.feed = {
         mode: "unheard_radar",
         mood: "all",
@@ -96,17 +102,38 @@
 
     async refresh() {
       this.reroll += 1;
-      return this.load();
+      // Manual refresh always bypasses the cache (that is its whole purpose).
+      return this.load({ force: true });
     }
 
-    async load() {
+    async load({ force = false } = {}) {
       if (!this.container) return;
+      if (this.abortController) {
+        try { this.abortController.abort(); } catch (_) {}
+        this.abortController = null;
+      }
       const seq = ++this.loadSeq;
+      const cacheKey = `${this.mode}:${this.mood}`;
+      if (!force) {
+        const hit = this.feedCache.get(cacheKey);
+        if (hit && Date.now() - hit.at < 60_000) {
+          this.feed = hit.feed;
+          this.extraMixes = hit.extraMixes;
+          this.lastError = null;
+          this.loading = false;
+          this.render();
+          return;
+        }
+      }
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      this.abortController = controller;
       this.loading = true;
+      this.lastError = null;
       this.render();
 
       const newArtistsOnly = this.mode === "new_artists";
       const moodParam = this.mood === "all" ? null : this.mood;
+      const reqOpts = controller ? { signal: controller.signal } : undefined;
 
       try {
         const [feedRes, mixesRes] = await Promise.all([
@@ -116,14 +143,14 @@
                 mood: moodParam,
                 new_artists_only: newArtistsOnly,
                 reroll: this.reroll
-              })
+              }, reqOpts)
             : Promise.resolve(null),
           RYTM.api && typeof RYTM.api.getMusicMixes === "function"
-            ? RYTM.api.getMusicMixes({ mood: moodParam }).catch(() => null)
+            ? RYTM.api.getMusicMixes({ mood: moodParam }, reqOpts).catch(() => null)
             : Promise.resolve(null)
         ]);
 
-        if (seq !== this.loadSeq) return;
+        if (seq !== this.loadSeq || (controller && controller.signal.aborted)) return;
 
         const feed = feedRes || {
           mode: this.mode,
@@ -144,9 +171,27 @@
           mixes: Array.isArray(feed.mixes) ? feed.mixes : []
         };
         this.extraMixes = fetchedMixes;
-      } catch (_) {
-        if (seq !== this.loadSeq) return;
+
+        if (feedRes) {
+          if (this.feedCache.size >= 32) {
+            const oldestKey = this.feedCache.keys().next().value;
+            if (oldestKey !== undefined) this.feedCache.delete(oldestKey);
+          }
+          this.feedCache.set(cacheKey, {
+            at: Date.now(),
+            feed: this.feed,
+            extraMixes: this.extraMixes
+          });
+        }
+      } catch (err) {
+        if (seq !== this.loadSeq || (err && err.name === "AbortError") || (controller && controller.signal.aborted)) {
+          return;
+        }
+        this.lastError = (err && err.message) || t("discover_empty", null, "No unheard tracks matched this mood. Try Reroll or another vibe.");
       } finally {
+        if (this.abortController === controller) {
+          this.abortController = null;
+        }
         if (seq === this.loadSeq) {
           this.loading = false;
           this.render();
@@ -373,7 +418,7 @@
               </div>
             ` : `
               <div class="control-card">
-                <span class="section-sub">${escapeHtml(this.loading ? t("cloud.loading", null, "Loading...") : t("discover_empty", null, "No unheard tracks matched this mood. Try Reroll or another vibe."))}</span>
+                <span class="section-sub">${escapeHtml(this.loading ? t("cloud.loading", null, "Loading...") : (this.lastError || t("discover_empty", null, "No unheard tracks matched this mood. Try Reroll or another vibe.")))}</span>
               </div>
             `}
           </div>

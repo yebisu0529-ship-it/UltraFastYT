@@ -25,7 +25,7 @@
 
   --text-primary: #f0f2f5;
   --text-secondary: #a1a8b8;
-  --text-muted: #6d7485;
+  --text-muted: #828a9b;
   --text-on-accent: #141414;
 
   --accent-luminous: #e5a94c;
@@ -83,7 +83,7 @@
 
   --text-primary: #f0f2f5;
   --text-secondary: #a1a8b8;
-  --text-muted: #6d7485;
+  --text-muted: #828a9b;
   --text-on-accent: #141414;
 
   --accent-luminous: #e5a94c;
@@ -165,7 +165,7 @@
 
   --text-primary: #ffffff;
   --text-secondary: #a8abb5;
-  --text-muted: #727682;
+  --text-muted: #808899;
   --text-on-accent: #141414;
 
   --accent-luminous: #e8ecf2;
@@ -198,14 +198,14 @@
 
   --border-hairline: #c2beb5;
   --border-strong: #9e998e;
-  --border-accent: rgba(196, 66, 15, 0.48);
+  --border-accent: rgba(181, 56, 10, 0.48);
 
   --text-primary: #181818;
   --text-secondary: #4d4c48;
   --text-muted: #5f5d57;
   --text-on-accent: #ffffff;
 
-  --accent-luminous: #c4420f;
+  --accent-luminous: #b5380a;
   --accent-secondary: #236b52;
   --danger: #c62828;
   --warn: #a85d00;
@@ -282,7 +282,7 @@
 
   --text-primary: #2e3440;
   --text-secondary: #4c566a;
-  --text-muted: #5b6779;
+  --text-muted: #526075;
   --text-on-accent: #ffffff;
 
   --accent-luminous: #2d6496;
@@ -326,7 +326,7 @@
 
   --text-primary: #e6ecf5;
   --text-secondary: #99a6bd;
-  --text-muted: #697791;
+  --text-muted: #828ca1;
   --text-on-accent: #141414;
 
   --accent-luminous: #6ba4ff;
@@ -523,7 +523,7 @@
 
   --text-primary: #cdd6f4;
   --text-secondary: #a6adc8;
-  --text-muted: #7f849c;
+  --text-muted: #8c92ad;
   --text-on-accent: #141414;
 
   --accent-luminous: #cba6f7;
@@ -605,6 +605,55 @@ svg { display: block; flex-shrink: 0; }
   display: none !important;
   opacity: var(--mesh-opacity) !important;
   pointer-events: none;
+}
+
+/* ==========================================================================
+   Custom Wallpaper Layer (#customWallpaperLayer · Theme Studio customizer)
+   Fixed behind the shell; the app shell (z-index: 1) and every chrome surface
+   stay above it. Alpha/blur/fit/panel-opacity are driven by Theme Studio vars.
+   ========================================================================== */
+.custom-wallpaper-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: var(--wallpaper-fit, cover);
+  opacity: var(--wallpaper-alpha, 0);
+  filter: blur(var(--wallpaper-blur, 0px));
+  transform: scale(1.03);
+  transition: opacity 0.2s ease;
+}
+
+/* Wallpaper mode: canvas goes transparent so the layer shows through */
+html[data-has-wallpaper="on"] body,
+html[data-has-wallpaper="on"] .app-shell,
+html[data-has-wallpaper="on"] .main-content {
+  background: transparent;
+}
+
+/* Chrome surfaces become translucent glass over the wallpaper */
+html[data-has-wallpaper="on"] .titlebar,
+html[data-has-wallpaper="on"] .sidebar,
+html[data-has-wallpaper="on"] .floating-dock,
+html[data-has-wallpaper="on"] .hero-card,
+html[data-has-wallpaper="on"] .control-card,
+html[data-has-wallpaper="on"] .stage-left,
+html[data-has-wallpaper="on"] .stage-lyrics-panel,
+html[data-has-wallpaper="on"] .yt-stage-card,
+html[data-has-wallpaper="on"] .yt-drawer,
+html[data-has-wallpaper="on"] .queue-drawer,
+html[data-has-wallpaper="on"] .modal-card,
+html[data-has-wallpaper="on"] .theme-studio-popover {
+  background: color-mix(in srgb, var(--bg-elevated) var(--surface-alpha-pct, 84%), transparent);
+  backdrop-filter: blur(12px);
+}
+
+/* Keep the wallpaper crisp: the shell must always sit above the fixed layer */
+html[data-has-wallpaper="on"] .app-shell {
+  position: relative;
+  z-index: 1;
 }
 
 /* ==========================================================================
@@ -816,6 +865,27 @@ svg { display: block; flex-shrink: 0; }
   border-color: var(--border-strong);
   color: var(--text-primary);
   background: var(--bg-hover);
+}
+
+#aiCopilotBtn,
+.ai-copilot-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border-color: var(--border-accent);
+  background: color-mix(in srgb, var(--accent-luminous) 14%, var(--bg-panel));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent-luminous) 16%, transparent);
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+#aiCopilotBtn:hover,
+.ai-copilot-btn:hover {
+  background: color-mix(in srgb, var(--accent-luminous) 24%, var(--bg-hover));
+  border-color: var(--accent-luminous);
+  box-shadow: 0 0 16px color-mix(in srgb, var(--accent-luminous) 26%, transparent);
 }
 
 .theme-swatch-dot {
@@ -1136,6 +1206,123 @@ svg { display: block; flex-shrink: 0; }
 .theme-tint-desc {
   font-size: 10.5px;
   color: var(--text-muted);
+}
+
+/* Theme Studio Customizer (Custom Theme & Wallpaper, inside 420px popover) */
+.theme-studio-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border-hairline);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.theme-studio-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+}
+
+.theme-studio-tabs .chip {
+  flex: 1;
+  justify-content: center;
+  background: transparent;
+  border-color: transparent;
+}
+
+.theme-studio-tabs .chip.active {
+  background: var(--bg-active);
+  border-color: var(--border-accent);
+}
+
+.theme-studio-custom .switch { flex-shrink: 0; }
+
+.theme-range-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.theme-range-row > span:first-child {
+  flex: 1;
+  min-width: 0;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.theme-range-row input[type="range"] {
+  flex: 1.2;
+  min-width: 0;
+  height: 4px;
+}
+
+.theme-range-row .mono,
+.theme-range-row output {
+  flex-shrink: 0;
+  min-width: 44px;
+  text-align: right;
+  color: var(--text-secondary);
+}
+
+.theme-color-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.theme-color-row > span:first-child {
+  flex: 1;
+  min-width: 0;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.theme-color-row input[type="color"] {
+  width: 34px;
+  height: 24px;
+  padding: 0 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-well);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.theme-color-row .theme-color-value {
+  flex-shrink: 0;
+  min-width: 58px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.theme-css-input {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-well);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.theme-css-input:focus-visible {
+  outline: none;
+  border-color: var(--border-accent);
 }
 
 /* Official YouTube Music Account Pill & Popover */
@@ -1666,6 +1853,13 @@ body.axis-youtube .workspace {
 
 .section-sub { font-size: 12.5px; color: var(--text-secondary); }
 
+.section-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -1887,6 +2081,15 @@ body.axis-youtube .workspace {
   font-size: 10px;
 }
 
+.thumb-badge.live {
+  background: #d92d20;
+  color: #fff;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+}
+
 .thumb-play-fab {
   position: absolute;
   right: 8px;
@@ -1907,6 +2110,63 @@ body.axis-youtube .workspace {
 
 .media-title { font-size: 13px; font-weight: 600; }
 .media-sub { font-size: 11.5px; color: var(--text-secondary); }
+
+/* Home My Playlists Grid (crisp borderless cards, no hover lift) */
+.home-playlists-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(186px, 1fr));
+  gap: 12px;
+}
+
+.playlist-home-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--radius-lg);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.playlist-home-card:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-hairline);
+}
+
+.playlist-home-card.playing {
+  background: var(--bg-active);
+  border-color: var(--border-accent);
+}
+
+.playlist-home-card img,
+.playlist-home-card .media-thumb-wrap,
+.playlist-home-card .playlist-home-thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: var(--radius-art);
+  overflow: hidden;
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+}
+
+.playlist-home-title {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.playlist-home-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
 
 /* Track Table List */
 .track-list {
@@ -1978,9 +2238,46 @@ body.axis-youtube .workspace {
    ========================================================================== */
 .stage-grid {
   display: grid;
-  grid-template-columns: minmax(290px, 1fr) minmax(320px, 1.15fr);
+  grid-template-columns: minmax(250px, 0.72fr) minmax(420px, 1.45fr);
   gap: 20px;
   min-height: calc(100vh - 200px);
+}
+
+/* Lyrics-focused mode: single column, cover becomes a compact banner,
+   lyrics panel takes the full stage width and a taller max-height */
+.stage-grid.lyrics-focus {
+  grid-template-columns: 1fr;
+}
+
+.stage-grid.lyrics-focus .stage-left {
+  flex-direction: row;
+  justify-content: space-between;
+  padding: 12px 18px;
+  gap: 14px;
+}
+
+.stage-grid.lyrics-focus .stage-cover-wrap {
+  width: 64px;
+  aspect-ratio: 1;
+  box-shadow: none;
+  flex-shrink: 0;
+}
+
+.stage-grid.lyrics-focus .stage-viz-box {
+  width: min(220px, 34%);
+  height: 64px;
+  flex-shrink: 0;
+}
+
+.stage-grid.lyrics-focus .stage-left .stage-transport-bar {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
+.stage-grid.lyrics-focus .stage-lyrics-panel {
+  min-height: 0;
+  max-height: calc(100vh - 150px);
 }
 
 .stage-left {
@@ -2023,6 +2320,83 @@ body.axis-youtube .workspace {
 
 .stage-viz-box canvas { width: 100%; height: 100%; display: block; }
 
+/* Inline transport controls right on Stage */
+.stage-transport-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border-hairline);
+}
+
+.stage-transport-bar .ctrl-btn {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+}
+
+.stage-transport-bar .play-orb {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+}
+
+.stage-transport-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stage-transport-meta-title { font-size: 13px; font-weight: 600; }
+.stage-transport-meta-sub { font-size: 11px; color: var(--text-secondary); }
+
+.stage-scrub-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.stage-scrub-row .dock-waveform,
+.stage-scrub-waveform {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.stage-scrub-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.stage-scrub-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0%;
+  background: var(--accent-luminous);
+  border-radius: 2px;
+}
+
 .stage-lyrics-panel {
   border-radius: var(--radius-lg);
   background: var(--bg-elevated);
@@ -2043,6 +2417,20 @@ body.axis-youtube .workspace {
   margin-bottom: 10px;
 }
 
+/* Lyrics control chips (scale, focus, source...) */
+.lyrics-controls-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lyrics-controls-bar .chip {
+  padding: 3px 9px;
+  font-size: 11px;
+  border-radius: var(--radius-sm);
+}
+
 .lyrics-scroller {
   flex: 1;
   overflow-y: auto;
@@ -2055,7 +2443,7 @@ body.axis-youtube .workspace {
 }
 
 .lyric-item {
-  font-size: 20px;
+  font-size: calc(20px * var(--lyric-scale, 1.05));
   font-weight: 650;
   line-height: 1.38;
   overflow-wrap: anywhere;
@@ -2076,7 +2464,7 @@ body.axis-youtube .workspace {
 
 .lyric-item.active {
   color: var(--text-primary);
-  font-size: 23px;
+  font-size: calc(23px * var(--lyric-scale, 1.05));
   transform: translateX(4px);
 }
 
@@ -2831,6 +3219,30 @@ body.adaptive-tint-on.theme-allows-tint .dock-art-wrap::before,
 
 .ctrl-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
 .ctrl-btn.active { color: var(--accent-luminous); }
+
+/* Repeat One: clear accent highlight + inline badge */
+#dockRepeatBtn[data-repeat="one"] {
+  position: relative;
+  color: var(--accent-luminous);
+  background: var(--bg-active);
+  box-shadow: inset 0 0 0 1px var(--border-accent);
+}
+
+.repeat-one-badge {
+  position: absolute;
+  top: -4px;
+  right: -5px;
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-luminous);
+  color: var(--text-on-accent);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.35;
+  pointer-events: none;
+  z-index: 2;
+}
 
 .play-orb {
   width: 34px;

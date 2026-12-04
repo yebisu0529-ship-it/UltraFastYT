@@ -47,13 +47,16 @@
     sleepPopoverOpen: false,
     committedTheme: "studio-noir",
     previewTheme: null,
+    wallpaperBust: 0,
     homePlaybackOpen: false,
     homeHeroMenuOpen: false,
+    homeNewPlaylistOpen: false,
     pendingHandoffId: null,
     pendingPreviewSignIn: false,
     nextPrefetchedKey: null,
     lastVideoIdForPrefetch: null,
     sleepTimer: { active: false, mode: "off", remaining_ms: 0, fading: false },
+    sleepSelectedPreset: null,
     lastSleepSyncAt: Date.now(),
     lastSleepPollAt: 0,
     cloudLiked: [],
@@ -63,11 +66,21 @@
     cloudLoading: false,
     cloudError: null,
     activeCloudPlaylist: null,
+    selectedLocalPlaylistId: null,
     sponsorSegments: [],
     queueOpen: false,
+    queueDragging: false,
+    pendingQueueSync: false,
+    lastQueueFingerprint: null,
+    repeatSeq: 0,
+    repeatOptimisticUntil: 0,
+    repeatOptimisticValue: null,
+    stageLyricsFocus: null,
     lastTrackId: null,
     lastPosSyncAt: Date.now(),
     lastSyncedPosMs: 0,
+    lastFallbackBackendPosMs: null,
+    lastFallbackSyncEpoch: null,
     abPendingA: null
   };
 
@@ -104,7 +117,7 @@
       document.documentElement.setAttribute("data-density", norm);
     }
     if (persist && state.config) {
-      queueSettingsWrite({ ui_density: norm });
+      queueSettingsWrite({ ui_density: norm }).catch(() => {});
     }
     return norm;
   }
@@ -175,17 +188,128 @@
     return committed;
   }
 
-  function queueSettingsWrite(buildPatch) {
+  function getLatestEqConfig() {
+    return RYTM.eqStudio?.eq || state.snapshot?.eq || state.config?.eq || null;
+  }
+
+  function getCustomWallpaperUrl(customCfg = state.config?.custom_theme) {
+    return customCfg?.wallpaper_source === "local"
+      ? RYTM.api.wallpaperUrl(state.wallpaperBust || null)
+      : "";
+  }
+
+  function normalizeCustomThemeCfg(raw) {
+    if (RYTM.themes && typeof RYTM.themes.normalizeCustomTheme === "function") {
+      return RYTM.themes.normalizeCustomTheme(raw || {});
+    }
+    return { ...(raw || {}) };
+  }
+
+  function applyCurrentCustomTheme(customCfg = state.config?.custom_theme, wallpaperUrlOverride = undefined) {
+    const norm = normalizeCustomThemeCfg(customCfg);
+    if (state.config) state.config.custom_theme = norm;
+    const wpUrl = wallpaperUrlOverride !== undefined
+      ? wallpaperUrlOverride
+      : getCustomWallpaperUrl(norm);
+    RYTM.themes?.applyCustomTheme?.(norm, { wallpaperUrl: wpUrl });
+    return { norm, wpUrl };
+  }
+
+  function handleCustomThemeChange(nextCustom, { persist = false, source = "" } = {}) {
+    const { norm, wpUrl } = applyCurrentCustomTheme(nextCustom);
+    if (source !== "popover") popoverStudioCtrl?.setCustomTheme?.(norm, wpUrl);
+    if (source !== "settings") settingsStudioCtrl?.setCustomTheme?.(norm, wpUrl);
+    if (persist && state.config) {
+      queueSettingsWrite({ custom_theme: norm }).catch(() => {});
+    }
+  }
+
+  async function handleUploadWallpaper(fileOrPath) {
+    try {
+      if (typeof fileOrPath === "string") {
+        await RYTM.api.uploadWallpaperPath(fileOrPath);
+      } else if (fileOrPath) {
+        await RYTM.api.uploadWallpaperFile(fileOrPath);
+      } else {
+        return;
+      }
+      state.wallpaperBust = Date.now();
+      const base = state.config?.custom_theme || {};
+      const nextCustom = normalizeCustomThemeCfg({
+        ...base,
+        enabled: true,
+        wallpaper_source: "local"
+      });
+      const wpUrl = RYTM.api.wallpaperUrl(state.wallpaperBust);
+      applyCurrentCustomTheme(nextCustom, wpUrl);
+      popoverStudioCtrl?.setCustomTheme?.(nextCustom, wpUrl);
+      settingsStudioCtrl?.setCustomTheme?.(nextCustom, wpUrl);
+      if (state.config) {
+        await queueSettingsWrite({ custom_theme: nextCustom });
+      }
+    } catch (err) {
+      showToast("error", err?.message || "Failed to upload wallpaper");
+    }
+  }
+
+  async function handleClearWallpaper() {
+    try {
+      await RYTM.api.deleteWallpaper();
+    } catch (err) {
+      showToast("error", err?.message || "Failed to clear wallpaper");
+      return;
+    }
+    state.wallpaperBust = Date.now();
+    const base = state.config?.custom_theme || {};
+    const nextCustom = normalizeCustomThemeCfg({
+      ...base,
+      wallpaper_source: null
+    });
+    applyCurrentCustomTheme(nextCustom, "");
+    popoverStudioCtrl?.setCustomTheme?.(nextCustom, "");
+    settingsStudioCtrl?.setCustomTheme?.(nextCustom, "");
+    if (state.config) {
+      await queueSettingsWrite({ custom_theme: nextCustom }).catch(() => {});
+    }
+  }
+
+  function getThemeStudioCustomOptions(sourceKey) {
+    return {
+      customTheme: state.config?.custom_theme,
+      customWallpaperUrl: getCustomWallpaperUrl(state.config?.custom_theme),
+      onCustomChange: (nextCustom, opts = {}) => handleCustomThemeChange(nextCustom, { ...opts, source: sourceKey }),
+      onUploadWallpaper: (fileOrPath) => handleUploadWallpaper(fileOrPath),
+      onClearWallpaper: () => handleClearWallpaper()
+    };
+  }
+
+  function queueSettingsWrite(buildPatch, { suppressToast = false } = {}) {
+    const prevCfg = state.config ? { ...state.config } : null;
     settingsWriteChain = settingsWriteChain
       .catch(() => {})
       .then(async () => {
         if (!state.config) return null;
         const patch = typeof buildPatch === "function" ? buildPatch(state.config) : buildPatch;
-        const nextCfg = { ...state.config, ...patch };
-        state.config = nextCfg;
-        const saved = await RYTM.api.putSettings(nextCfg).catch(() => nextCfg);
-        state.config = { ...nextCfg, ...saved };
-        return state.config;
+        const liveEq = getLatestEqConfig();
+        const mergeLiveEq = liveEq && !(patch && Object.prototype.hasOwnProperty.call(patch, "eq"));
+        const nextCfg = {
+          ...state.config,
+          ...(mergeLiveEq
+            ? { eq: { ...liveEq, bands_db: Array.isArray(liveEq.bands_db) ? liveEq.bands_db.slice() : liveEq.bands_db } }
+            : {}),
+          ...patch
+        };
+        try {
+          const saved = await RYTM.api.putSettings(nextCfg);
+          state.config = { ...nextCfg, ...(saved && typeof saved === "object" ? saved : {}) };
+          return state.config;
+        } catch (err) {
+          if (prevCfg) state.config = prevCfg;
+          if (!suppressToast) {
+            showToast("error", err?.message || "Failed to save settings");
+          }
+          throw err;
+        }
       });
     return settingsWriteChain;
   }
@@ -206,7 +330,7 @@
     settingsStudioCtrl?.setCommitted?.(canonical);
     applyPalette(state.snapshot?.palette);
     if (persist && state.config) {
-      queueSettingsWrite({ theme: canonical });
+      queueSettingsWrite({ theme: canonical }).catch(() => {});
     }
     return canonical;
   }
@@ -219,7 +343,7 @@
     settingsStudioCtrl?.setAdaptiveTint?.(on);
     applyPalette(state.snapshot?.palette);
     if (persist && state.config) {
-      queueSettingsWrite({ album_art_adaptive_tint: on });
+      queueSettingsWrite({ album_art_adaptive_tint: on }).catch(() => {});
     }
     return on;
   }
@@ -234,8 +358,9 @@
     state.themeStudioOpen = false;
     pop?.classList.remove("open");
     btn?.setAttribute("aria-expanded", "false");
-    if (restoreCommitted && state.previewTheme) {
-      restoreCommittedThemeVisual();
+    if (restoreCommitted) {
+      if (state.previewTheme) restoreCommittedThemeVisual();
+      if (state.config) applyCurrentCustomTheme(state.config.custom_theme);
     }
   }
 
@@ -250,6 +375,7 @@
       popoverStudioCtrl = RYTM.themes.renderThemeStudioGrid(pop, {
         committedId: getCommittedTheme(),
         adaptiveTint: Boolean(state.config?.album_art_adaptive_tint),
+        ...getThemeStudioCustomOptions("popover"),
         onPreview: (id) => previewThemeVisual(id),
         onCommit: (id) => commitTheme(id, { persist: true }),
         onToggleTint: (on) => setAdaptiveTintEnabled(on, { persist: true }),
@@ -433,7 +559,7 @@
     }
   }
 
-  async function switchAxis(targetAxis, { mediaId = null, positionMs = null, allowCornerMini = false } = {}) {
+  async function switchAxis(targetAxis, { mediaId = null, positionMs = null, allowCornerMini = false, handoff = false } = {}) {
     const norm = RYTM.api.normalizeAxis(targetAxis);
     if (norm === "youtube" && !isYoutubeEnabled()) {
       showToast("warn", RYTM.i18n.t("yt_disabled_msg"));
@@ -445,6 +571,9 @@
       hideAndDetachCornerMini({ pauseIfPlaying: false });
       setAxisUI("youtube");
       RYTM.youtubeAxis.setTab("cinema");
+      if (!handoff) {
+        RYTM.api.switchAxis("youtube").catch(() => null);
+      }
       return;
     }
 
@@ -457,6 +586,21 @@
 
     if (norm === "music") {
       hideAndDetachCornerMini({ pauseIfPlaying: false });
+    }
+
+    // P1-18: Top-bar axis toggle switches axes via RYTM.api.switchAxis(axis) cleanly
+    // without unintended forced playback handoff.
+    if (!handoff && !mediaId) {
+      const hadActiveVideo = Boolean(RYTM.youtubeAxis?.currentVideo);
+      setAxisUI(norm);
+      if (norm === "youtube" && !hadActiveVideo) {
+        await RYTM.youtubeAxis.activate(null, null, { notifyBackend: false });
+      }
+      const resSnap = await RYTM.api.switchAxis(norm).catch(() => null);
+      if (resSnap) {
+        applySnapshot(resSnap, { skipVideoActivate: norm === "youtube" && !hadActiveVideo });
+      }
+      return;
     }
 
     const snapBefore = state.snapshot;
@@ -715,9 +859,23 @@
     attachAvatarFallbacks(pop);
 
     pop.querySelector('[data-auth-action="sync"]')?.addEventListener("click", () => handleSyncCloud());
-    pop.querySelector('[data-auth-action="switch"]')?.addEventListener("click", () => handleSignIn());
+    pop.querySelector('[data-auth-action="switch"]')?.addEventListener("click", () => handleSwitchAccount());
     pop.querySelector('[data-auth-action="signout"]')?.addEventListener("click", () => handleSignOut());
     setAccountMenuOpen(state.accountMenuOpen);
+  }
+
+  async function handleSwitchAccount() {
+    setAccountMenuOpen(false);
+    const t = RYTM.i18n.t;
+    const sent = RYTM.api.ipc("switch_account");
+    if (sent) {
+      showToast("info", t("auth.opening_login"));
+      return;
+    }
+    const msg = RYTM.i18n.getLocale() === "ja"
+      ? "アカウント切替はデスクトップアプリ（分離 WebView2）で利用できます。"
+      : "Switch Account requires the native desktop window (isolated WebView2).";
+    showToast("info", msg);
   }
 
   async function handleSignIn() {
@@ -932,11 +1090,37 @@
     updatePlaybackInfoPanel();
   }
 
-  function applySnapshot(snap) {
+  function applySnapshot(snap, { skipVideoActivate = false } = {}) {
     if (!snap) return;
+
+    if (Date.now() < (state.repeatOptimisticUntil || 0) && state.repeatOptimisticValue && snap.queue) {
+      if (snap.queue.repeat === state.repeatOptimisticValue) {
+        state.repeatOptimisticUntil = 0;
+        state.repeatOptimisticValue = null;
+      } else {
+        snap = {
+          ...snap,
+          queue: { ...snap.queue, repeat: state.repeatOptimisticValue }
+        };
+      }
+    }
+
+    const audioEl = document.getElementById("fallbackAudio");
+    const sameFallbackTrack = Boolean(
+      audioEl && snap.current_track && audioEl.dataset.trackId === snap.current_track.id
+    );
+    const backendPosUnchanged = sameFallbackTrack
+      && (snap.position_ms || 0) === state.lastFallbackBackendPosMs
+      && (snap.sync_epoch ?? null) === state.lastFallbackSyncEpoch;
+
     state.snapshot = snap;
-    state.lastSyncedPosMs = snap.position_ms || 0;
-    state.lastPosSyncAt = Date.now();
+    if (isBrowserAudioMode(snap) && RYTM.api.normalizeAxis(snap.axis) === "music" && backendPosUnchanged && Number.isFinite(audioEl.currentTime)) {
+      state.lastSyncedPosMs = Math.floor(audioEl.currentTime * 1000);
+      state.lastPosSyncAt = Date.now();
+    } else {
+      state.lastSyncedPosMs = snap.position_ms || 0;
+      state.lastPosSyncAt = Date.now();
+    }
     if (snap.signal_path) state.signalPath = snap.signal_path;
     if (snap.loudness) state.loudness = snap.loudness;
 
@@ -948,7 +1132,7 @@
     if (snapAxis === "youtube" && isYoutubeEnabled()) {
       if (state.axis !== "youtube" && !cornerMiniActive) setAxisUI("youtube");
       const vid = snap.current_video?.id || null;
-      if (vid && RYTM.youtubeAxis.currentVideo?.id !== vid && RYTM.youtubeAxis.loadingVideoId !== vid) {
+      if (!skipVideoActivate && vid && RYTM.youtubeAxis.currentVideo?.id !== vid && RYTM.youtubeAxis.loadingVideoId !== vid) {
         RYTM.youtubeAxis.activate(vid, snap.position_ms || 0, {
           notifyBackend: false,
           videoHint: snap.current_video || buildSeedVideoFromSnapshot(vid)
@@ -975,12 +1159,24 @@
     if (codecEl && snap.codec_info) codecEl.textContent = snap.codec_info;
 
     applyPalette(snap.palette);
-    if (snap.eq) RYTM.eqStudio.setEq(snap.eq, state.view === "eq");
+    if (snap.eq) {
+      RYTM.eqStudio.setEq(snap.eq, state.view === "eq");
+      if (state.config) {
+        const eqSrc = RYTM.eqStudio?.eq || snap.eq;
+        state.config.eq = {
+          ...eqSrc,
+          bands_db: Array.isArray(eqSrc.bands_db) ? eqSrc.bands_db.slice() : eqSrc.bands_db
+        };
+      }
+    }
 
     const track = snap.current_track;
     if (track && track.id !== state.lastTrackId) {
       state.lastTrackId = track.id;
       onTrackChanged(track);
+    } else if (!track && state.lastTrackId !== null) {
+      state.lastTrackId = null;
+      state.abPendingA = null;
     }
 
     dispatchTelemetry();
@@ -996,6 +1192,7 @@
 
   async function onTrackChanged(track) {
     state.nextPrefetchedKey = null;
+    state.abPendingA = null;
     RYTM.lyrics.loadForTrack(track);
     buildDockWaveform(track.id);
     try {
@@ -1031,9 +1228,14 @@
       return;
     }
     const desiredSrc = RYTM.api.audioStreamUrl(snap.current_track.id);
-    const targetSec = Math.max(0, (snap.position_ms || 0) / 1000);
+    const targetMs = Math.max(0, Number(snap.position_ms) || 0);
+    const targetSec = targetMs / 1000;
+    const syncEpoch = snap.sync_epoch ?? null;
+
     if (audioEl.dataset.trackId !== snap.current_track.id) {
       audioEl.dataset.trackId = snap.current_track.id;
+      state.lastFallbackBackendPosMs = targetMs;
+      state.lastFallbackSyncEpoch = syncEpoch;
       audioEl.src = desiredSrc;
       if (targetSec > 0) {
         audioEl.addEventListener("loadedmetadata", () => {
@@ -1042,9 +1244,15 @@
           }
         }, { once: true });
       }
-    } else if (Number.isFinite(audioEl.currentTime) && Math.abs(audioEl.currentTime - targetSec) > 1.8) {
-      audioEl.currentTime = targetSec;
+    } else {
+      const backendPosChanged = targetMs !== state.lastFallbackBackendPosMs || syncEpoch !== state.lastFallbackSyncEpoch;
+      state.lastFallbackBackendPosMs = targetMs;
+      state.lastFallbackSyncEpoch = syncEpoch;
+      if (backendPosChanged && Number.isFinite(audioEl.currentTime) && Math.abs(audioEl.currentTime * 1000 - targetMs) > 1500) {
+        audioEl.currentTime = Number.isFinite(audioEl.duration) ? Math.min(audioEl.duration, targetSec) : targetSec;
+      }
     }
+    audioEl.loop = Boolean(snap.queue?.repeat === "one");
     audioEl.volume = snap.muted ? 0 : Math.max(0, Math.min(1, snap.volume ?? 0.85));
     audioEl.playbackRate = snap.playback_rate || 1.0;
     const playing = isPlayingSnapshot(snap);
@@ -1131,8 +1339,16 @@
     document.getElementById("dockShuffleBtn")?.classList.toggle("active", Boolean(q.shuffle));
     const repBtn = document.getElementById("dockRepeatBtn");
     if (repBtn) {
-      repBtn.classList.toggle("active", q.repeat && q.repeat !== "off");
-      repBtn.title = `Repeat: ${q.repeat || "off"}`;
+      const rep = q.repeat || "off";
+      repBtn.dataset.repeat = rep;
+      repBtn.classList.toggle("active", rep !== "off");
+      const tipKey = rep === "one" ? "repeat_one" : (rep === "all" ? "repeat_all" : "repeat_off");
+      const tip = RYTM.i18n.t(tipKey);
+      repBtn.title = tip;
+      repBtn.setAttribute("aria-label", tip);
+      repBtn.innerHTML = rep === "one"
+        ? `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="9.5" font-weight="800" font-family="system-ui, sans-serif">1</text></svg>`
+        : `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
     }
 
     const vol = document.getElementById("dockVolume");
@@ -1158,17 +1374,43 @@
     return Math.max(0, (st.remaining_ms || 0) - elapsed);
   }
 
+  function matchSleepPresetFromRemaining(remMs) {
+    const mins = Math.max(0, (remMs || 0) / 60000);
+    if (mins <= 15) return "15";
+    if (mins <= 30) return "30";
+    if (mins <= 45) return "45";
+    return "60";
+  }
+
   function applySleepTimerState(status) {
     if (!status) return;
+    const payload = status.sleep_timer || status;
+    const prevActive = Boolean(state.sleepTimer?.active);
+    const prevMode = state.sleepTimer?.mode || "off";
+    const nextActive = Boolean(payload.active);
+    const nextMode = payload.mode || "off";
+    const nextRem = Math.max(0, Number(payload.remaining_ms) || 0);
+
     state.sleepTimer = {
-      active: Boolean(status.active),
-      mode: status.mode || "off",
-      remaining_ms: Math.max(0, Number(status.remaining_ms) || 0),
-      fading: Boolean(status.fading)
+      active: nextActive,
+      mode: nextMode,
+      remaining_ms: nextRem,
+      fading: Boolean(payload.fading)
     };
     state.lastSleepSyncAt = Date.now();
+
+    if (!nextActive || nextMode === "off") {
+      state.sleepSelectedPreset = "off";
+    } else if (nextMode === "end_of_track") {
+      state.sleepSelectedPreset = "end_of_track";
+    } else if (!state.sleepSelectedPreset || !["15", "30", "45", "60"].includes(state.sleepSelectedPreset)) {
+      state.sleepSelectedPreset = matchSleepPresetFromRemaining(nextRem);
+    }
+
     updateSleepTimerUi();
-    if (state.sleepPopoverOpen) renderSleepTimerPopover();
+    if (state.sleepPopoverOpen && (prevActive !== nextActive || prevMode !== nextMode)) {
+      renderSleepTimerPopover();
+    }
   }
 
   async function refreshSleepTimer() {
@@ -1239,9 +1481,13 @@
     ];
 
     const remMs = getEffectiveSleepRemainingMs();
-    const approxMins = st.active && st.mode !== "end_of_track" && st.mode !== "off"
-      ? String(Math.max(15, Math.round((st.remaining_ms || 0) / 60000)))
-      : null;
+    const activePresetId = !st.active
+      ? "off"
+      : (st.mode === "end_of_track"
+        ? "end_of_track"
+        : (state.sleepSelectedPreset && ["15", "30", "45", "60"].includes(state.sleepSelectedPreset)
+          ? state.sleepSelectedPreset
+          : matchSleepPresetFromRemaining(st.remaining_ms)));
 
     pop.innerHTML = `
       <div class="sleep-timer-head">
@@ -1252,9 +1498,7 @@
       </div>
       <div class="sleep-timer-presets">
         ${presets.map((p) => {
-          const isCur = (!st.active && p.id === "off")
-            || (st.active && st.mode === "end_of_track" && p.id === "end_of_track")
-            || (st.active && st.mode !== "end_of_track" && st.mode !== "off" && (approxMins === p.id || st.mode === p.id));
+          const isCur = activePresetId === p.id;
           return `<button class="btn btn-sm ${isCur ? "btn-accent" : ""}" data-sleep-preset="${escapeAttr(p.id)}" type="button">${escapeHtml(p.label)}</button>`;
         }).join("")}
       </div>
@@ -1264,8 +1508,12 @@
       btn.addEventListener("click", async () => {
         const chosen = presets.find((p) => p.id === btn.dataset.sleepPreset);
         if (!chosen || typeof RYTM.api?.setSleepTimer !== "function") return;
+        state.sleepSelectedPreset = chosen.id;
         const next = await RYTM.api.setSleepTimer(chosen.payload).catch(() => null);
-        if (next) applySleepTimerState(next);
+        if (next) {
+          applySleepTimerState(next);
+          if (state.sleepPopoverOpen) renderSleepTimerPopover();
+        }
       });
     });
   }
@@ -1348,7 +1596,21 @@
         wf.setAttribute("aria-valuetext", `${fmtTime(pos)} / ${fmtTime(dur)}`);
       }
 
-      if (state.view === "stage") RYTM.lyrics.updateTime(pos);
+      if (state.view === "stage") {
+        const sCur = document.getElementById("stageCurTime");
+        const sDur = document.getElementById("stageDurTime");
+        const sFill = document.getElementById("stageScrubFill");
+        const sWf = document.getElementById("stageScrubWaveform");
+        if (sCur) sCur.textContent = fmtTime(pos);
+        if (sDur) sDur.textContent = fmtTime(dur);
+        if (sFill) sFill.style.width = `${(ratio * 100).toFixed(2)}%`;
+        if (sWf) {
+          sWf.setAttribute("aria-valuemax", String(Math.max(0, Math.round(dur / 1000))));
+          sWf.setAttribute("aria-valuenow", String(Math.max(0, Math.round(pos / 1000))));
+          sWf.setAttribute("aria-valuetext", `${fmtTime(pos)} / ${fmtTime(dur)}`);
+        }
+        RYTM.lyrics.updateTime(pos);
+      }
     }
 
     maybePrefetchNext(pos, dur);
@@ -1365,7 +1627,13 @@
   // =========================================================================
   // Slide-Over Queue Drawer with Drag-and-Drop Reorder
   // =========================================================================
-  function syncQueueUI() {
+  function getQueueFingerprint(q) {
+    const items = Array.isArray(q?.items) ? q.items : [];
+    const ids = items.map((tr) => tr?.id || "").join(",");
+    return `${ids}|${q?.current_index ?? ""}|${q?.repeat || "off"}|${Boolean(q?.shuffle)}|${Boolean(q?.autoplay_radio)}|${items.length}`;
+  }
+
+  function syncQueueUI({ force = false } = {}) {
     const q = state.snapshot?.queue || { items: [], current_index: null, autoplay_radio: true };
     const list = document.getElementById("queueList");
     const radioSwitch = document.getElementById("smartRadioToggle");
@@ -1376,6 +1644,18 @@
     }
     if (sub) sub.textContent = `${q.items.length} tracks · ${RYTM.i18n.t("queue_drag_hint")}`;
     if (!list) return;
+
+    if (state.queueDragging && !force) {
+      state.pendingQueueSync = true;
+      return;
+    }
+
+    const fp = getQueueFingerprint(q);
+    if (!force && fp === state.lastQueueFingerprint) {
+      return;
+    }
+    state.lastQueueFingerprint = fp;
+    state.pendingQueueSync = false;
 
     if (!q.items.length) {
       list.innerHTML = `<div class="section-sub" style="padding:18px 8px">${RYTM.i18n.t("empty_queue")}</div>`;
@@ -1398,8 +1678,24 @@
     list.querySelectorAll(".queue-item").forEach((row) => {
       const idx = Number(row.dataset.qidx);
       row.addEventListener("dragstart", (e) => {
+        state.queueDragging = true;
         dragFromIdx = idx;
-        e.dataTransfer.effectAllowed = "move";
+        row.classList.add("dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          try { e.dataTransfer.setData("text/plain", String(idx)); } catch (_) {}
+        }
+      });
+      row.addEventListener("dragend", () => {
+        state.queueDragging = false;
+        dragFromIdx = null;
+        list.querySelectorAll(".queue-item.drag-over, .queue-item.dragging").forEach((el) => {
+          el.classList.remove("drag-over", "dragging");
+        });
+        if (state.pendingQueueSync) {
+          state.pendingQueueSync = false;
+          syncQueueUI();
+        }
       });
       row.addEventListener("dragover", (e) => {
         e.preventDefault();
@@ -1409,13 +1705,14 @@
       row.addEventListener("drop", async (e) => {
         e.preventDefault();
         row.classList.remove("drag-over");
+        state.queueDragging = false;
         if (dragFromIdx === null || dragFromIdx === idx) return;
         const from = dragFromIdx;
         dragFromIdx = null;
         const nextQueue = await RYTM.api.reorderQueue(from, idx).catch(() => null);
         if (nextQueue && state.snapshot) {
           state.snapshot.queue = nextQueue;
-          syncQueueUI();
+          syncQueueUI({ force: true });
         }
       });
     });
@@ -1433,7 +1730,7 @@
         const nextQueue = await RYTM.api.removeQueueIndex(Number(btn.dataset.qdel)).catch(() => null);
         if (nextQueue && state.snapshot) {
           state.snapshot.queue = nextQueue;
-          syncQueueUI();
+          syncQueueUI({ force: true });
         }
       });
     });
@@ -1445,6 +1742,14 @@
   async function loadHomeData() {
     state.homeData = await RYTM.api.getMusicHome().catch(() => ({ quick_picks: [], sections: [], featured_playlists: [] }));
     if (state.view === "home") renderHomeView();
+  }
+
+  async function loadPlaylistsData() {
+    const res = await RYTM.api.getPlaylists().catch(() => null);
+    if (res && Array.isArray(res.playlists)) {
+      state.playlists = res.playlists;
+      if (state.view === "home") renderHomeView();
+    }
   }
 
   const loadHome = loadHomeData;
@@ -1497,6 +1802,79 @@
     `;
   }
 
+  function renderHomeMyPlaylistsSection() {
+    const t = RYTM.i18n.t;
+    const localLists = Array.isArray(state.playlists) ? state.playlists : [];
+    const cloudLists = state.auth?.signed_in && Array.isArray(state.cloudPlaylists)
+      ? state.cloudPlaylists
+      : [];
+    const totalCount = localLists.length + cloudLists.length;
+
+    const localCards = localLists.map((pl) => {
+      const thumb = pl.cover_url || pl.tracks?.[0]?.thumbnail_url || RYTM.svgArt("#4b32b8", "#e59a50", "PL");
+      const trackCount = (pl.tracks || []).length;
+      const subText = `${trackCount} tracks${pl.description ? ` · ${pl.description}` : ""}`;
+      return `
+        <div class="playlist-home-card" data-home-pl-open="${escapeAttr(pl.id)}" data-home-pl-kind="local" tabindex="0" role="button">
+          <div class="media-thumb-wrap">
+            <img class="media-thumb playlist-home-thumb" src="${escapeAttr(thumb)}" alt="">
+            <button class="thumb-play-fab" data-home-pl-play="${escapeAttr(pl.id)}" data-home-pl-kind="local" type="button" title="${escapeAttr(t("play_now"))}">▶</button>
+          </div>
+          <div class="playlist-home-title truncate">${escapeHtml(pl.name)}</div>
+          <div class="playlist-home-sub truncate">${escapeHtml(subText)}</div>
+        </div>
+      `;
+    });
+
+    const cloudCards = cloudLists.map((pl) => {
+      const thumb = pl.thumbnail_url || RYTM.svgArt("#23478f", "#7eb7eb", "YTM");
+      const title = pl.title || pl.name || "Playlist";
+      const subText = pl.subtitle || t("cloud.playlists");
+      return `
+        <div class="playlist-home-card" data-home-pl-open="${escapeAttr(pl.id)}" data-home-pl-kind="cloud" tabindex="0" role="button">
+          <div class="media-thumb-wrap">
+            <img class="media-thumb playlist-home-thumb" src="${escapeAttr(thumb)}" alt="">
+            <button class="thumb-play-fab" data-home-pl-play="${escapeAttr(pl.id)}" data-home-pl-kind="cloud" type="button" title="${escapeAttr(t("play_now"))}">▶</button>
+          </div>
+          <div class="playlist-home-title truncate">${escapeHtml(title)}</div>
+          <div class="playlist-home-sub truncate">${escapeHtml(subText)}</div>
+        </div>
+      `;
+    });
+
+    return `
+      <section id="homeMyPlaylists">
+        <div class="section-bar" style="margin-bottom:12px">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2 class="section-title">${escapeHtml(t("my_playlists"))}</h2>
+            <span class="section-sub">${totalCount}</span>
+          </div>
+          <div class="chip-row">
+            <button class="btn btn-sm" id="homeManagePlaylistsBtn" type="button">${escapeHtml(t("manage_playlists"))}</button>
+            <button class="btn btn-accent btn-sm" id="homeNewPlaylistBtn" type="button">+ ${escapeHtml(t("create_playlist"))}</button>
+          </div>
+        </div>
+        ${state.homeNewPlaylistOpen ? `
+          <form id="homeNewPlaylistForm" class="control-card" style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-bottom:12px;padding:10px 12px">
+            <input class="text-input" id="homeNewPlaylistInput" type="text" placeholder="${escapeAttr(t("playlist_name_placeholder"))}" style="flex:1;min-width:160px">
+            <button class="btn btn-accent btn-sm" type="submit">${escapeHtml(t("create_playlist"))}</button>
+            <button class="btn btn-sm" id="homeNewPlaylistCancelBtn" type="button">×</button>
+          </form>
+        ` : ""}
+        ${totalCount > 0 ? `
+          <div class="home-playlists-grid">
+            ${localCards.join("")}
+            ${cloudCards.join("")}
+          </div>
+        ` : `
+          <div class="control-card">
+            <span class="section-sub">${escapeHtml(state.auth?.signed_in ? t("create_new_playlist") : t("premium_signin_hint"))}</span>
+          </div>
+        `}
+      </section>
+    `;
+  }
+
   function renderHomeView() {
     const el = document.getElementById("view-home");
     if (!el) return;
@@ -1542,6 +1920,8 @@
           ${home.quick_picks.map((tr) => quickRowHtml(tr)).join("")}
         </div>
       </div>
+
+      ${renderHomeMyPlaylistsSection()}
 
       ${(home.featured_playlists || []).length ? `
         <div>
@@ -1622,7 +2002,103 @@
     });
     el.querySelector("#homeWatchVidBtn")?.addEventListener("click", () => {
       setHomeHeroMenuOpen(false);
-      switchAxis("youtube");
+      switchAxis("youtube", { handoff: true });
+    });
+
+    el.querySelector("#homeManagePlaylistsBtn")?.addEventListener("click", () => {
+      state.selectedLocalPlaylistId = null;
+      navigateView("playlists");
+    });
+
+    el.querySelector("#homeNewPlaylistBtn")?.addEventListener("click", () => {
+      state.homeNewPlaylistOpen = !state.homeNewPlaylistOpen;
+      renderHomeView();
+      if (state.homeNewPlaylistOpen) {
+        el.querySelector("#homeNewPlaylistInput")?.focus();
+      }
+    });
+
+    el.querySelector("#homeNewPlaylistCancelBtn")?.addEventListener("click", () => {
+      state.homeNewPlaylistOpen = false;
+      renderHomeView();
+    });
+
+    el.querySelector("#homeNewPlaylistForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = el.querySelector("#homeNewPlaylistInput");
+      const name = (input?.value || "").trim();
+      if (!name) {
+        showToast("warn", RYTM.i18n.t("playlist_name_placeholder"));
+        input?.focus();
+        return;
+      }
+      try {
+        await RYTM.api.createPlaylist(name, null, state.snapshot?.current_track ? [state.snapshot.current_track] : []);
+        state.homeNewPlaylistOpen = false;
+        await loadPlaylistsData();
+        showToast("info", `${RYTM.i18n.t("create_playlist")}: ${name}`);
+      } catch (err) {
+        showToast("error", err?.message || "Failed to create playlist");
+      }
+    });
+
+    el.querySelectorAll("[data-home-pl-play]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const pid = btn.dataset.homePlPlay;
+        const kind = btn.dataset.homePlKind;
+        let tracks = [];
+        if (kind === "local") {
+          const pl = state.playlists.find((p) => p.id === pid);
+          tracks = pl?.tracks || [];
+        } else {
+          const pl = await RYTM.api.getMusicPlaylist(pid).catch(() => null);
+          tracks = pl?.tracks || [];
+        }
+        if (!tracks.length) {
+          if (kind === "local") {
+            state.selectedLocalPlaylistId = pid;
+            navigateView("playlists");
+          } else {
+            showToast("info", RYTM.i18n.t("empty_queue"));
+          }
+          return;
+        }
+        hideAndDetachCornerMini({ pauseIfPlaying: true });
+        setAxisUI("music");
+        await RYTM.api.updateQueue({ tracks, play_now: true }).catch(() => {});
+        const snap = await RYTM.api.getPlayerState().catch(() => null);
+        if (snap) applySnapshot(snap);
+      });
+    });
+
+    el.querySelectorAll("[data-home-pl-open]").forEach((card) => {
+      const openHomePl = async () => {
+        const pid = card.dataset.homePlOpen;
+        const kind = card.dataset.homePlKind;
+        if (kind === "local") {
+          state.selectedLocalPlaylistId = pid;
+          navigateView("playlists");
+          return;
+        }
+        const meta = state.cloudPlaylists.find((p) => p.id === pid);
+        const full = await RYTM.api.getMusicPlaylist(pid).catch(() => null);
+        if (full) {
+          state.activeCloudPlaylist = {
+            ...full,
+            name: full.name || meta?.title || "Playlist",
+            cover_url: full.cover_url || meta?.thumbnail_url || null
+          };
+        }
+        navigateView("cloud-playlists");
+      };
+      card.addEventListener("click", openHomePl);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openHomePl();
+        }
+      });
     });
 
     el.querySelectorAll("[data-viz-mode]").forEach((btn) => {
@@ -1737,25 +2213,63 @@
     if (!el) return;
     const t = RYTM.i18n.t;
     const tr = state.snapshot?.current_track;
+    const playing = isPlayingSnapshot(state.snapshot);
+    const liked = Boolean(tr && tr.is_liked);
     const mode = RYTM.visualizer.getMode();
+    if (state.stageLyricsFocus === null) {
+      state.stageLyricsFocus = Boolean(RYTM.lyrics?.focusMode);
+    }
+    const focusOn = Boolean(state.stageLyricsFocus);
 
     el.innerHTML = `
-      <div class="stage-grid">
+      <div class="stage-grid ${focusOn ? "lyrics-focus" : ""}">
         <div class="stage-left">
           <div class="stage-cover-wrap">
             <img class="stage-cover" id="stageCoverImg" src="${escapeAttr((tr && tr.thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "STAGE"))}" alt="">
           </div>
-          <div style="text-align:center;max-width:100%">
-            <h2 id="stageTrackTitle" class="truncate" style="font-size:21px;font-weight:700">${escapeHtml(tr ? tr.title : "Idle")}</h2>
-            <div id="stageTrackArtist" class="section-sub truncate">${escapeHtml(tr ? tr.artist : "Select a track")}</div>
+
+          <div class="stage-transport-bar">
+            <button class="ctrl-btn" id="stagePrevBtn" type="button" title="Previous">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
+            </button>
+            <button class="play-orb" id="stagePlayBtn" type="button" title="Play / Pause (Space)">
+              <svg id="stagePlayIcon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                ${playing
+                  ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
+                  : '<polygon points="7 4 20 12 7 20 7 4"/>'}
+              </svg>
+            </button>
+            <button class="ctrl-btn" id="stageNextBtn" type="button" title="Next">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
+            </button>
+
+            <div class="stage-transport-meta">
+              <div id="stageTrackTitle" class="stage-transport-meta-title truncate">${escapeHtml(tr ? tr.title : "Idle")}</div>
+              <div id="stageTrackArtist" class="stage-transport-meta-sub truncate">${escapeHtml(tr ? tr.artist : "Select a track")}</div>
+              <div class="stage-scrub-row">
+                <span id="stageCurTime">0:00</span>
+                <div class="stage-scrub-waveform" id="stageScrubWaveform" role="slider" tabindex="0" aria-label="Seek timeline" aria-valuemin="0">
+                  <div class="stage-scrub-track">
+                    <div class="stage-scrub-fill" id="stageScrubFill"></div>
+                  </div>
+                </div>
+                <span id="stageDurTime">0:00</span>
+              </div>
+            </div>
+
+            <button class="ctrl-btn ${liked ? "active" : ""}" id="stageLikeBtn" type="button" title="Like" style="${liked ? "color:var(--danger)" : ""}">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+            </button>
           </div>
-          <div class="chip-row">
+
+          <div class="stage-viz-box"><canvas id="stageVizCanvas"></canvas></div>
+
+          <div class="chip-row stage-viz-chips" style="${focusOn ? "display:none" : ""}">
             ${["silk", "bars", "vinyl", "off"].map((m) => `
               <button class="chip ${mode === m ? "active" : ""}" data-stage-viz="${m}" type="button">${t(`viz_${m}`)}</button>
             `).join("")}
             <button class="chip" id="stageAbBtn" type="button">${state.snapshot?.ab_loop ? "Clear A-B" : (state.abPendingA !== null ? "Set B" : "A-B Loop")}</button>
           </div>
-          <div class="stage-viz-box"><canvas id="stageVizCanvas"></canvas></div>
         </div>
 
         <div class="stage-lyrics-panel" id="lyricsStageMount"></div>
@@ -1764,9 +2278,74 @@
 
     RYTM.visualizer.register("stage", document.getElementById("stageVizCanvas"));
     RYTM.lyrics.mount(document.getElementById("lyricsStageMount"), {
-      onSeek: (ms) => seekTo(ms)
+      onSeek: (ms) => seekTo(ms),
+      focusMode: focusOn,
+      onToggleFocus: (flag) => {
+        state.stageLyricsFocus = Boolean(flag);
+        el.querySelector(".stage-grid")?.classList.toggle("lyrics-focus", state.stageLyricsFocus);
+        const chips = el.querySelector(".stage-viz-chips");
+        if (chips) chips.style.display = state.stageLyricsFocus ? "none" : "";
+      }
     });
     if (tr) RYTM.lyrics.loadForTrack(tr);
+
+    el.querySelector("#stagePlayBtn")?.addEventListener("click", togglePlayPause);
+    el.querySelector("#stagePrevBtn")?.addEventListener("click", async () => {
+      const snap = await RYTM.api.prev().catch(() => null);
+      if (snap) applySnapshot(snap);
+    });
+    el.querySelector("#stageNextBtn")?.addEventListener("click", async () => {
+      const snap = await RYTM.api.next().catch(() => null);
+      if (snap) applySnapshot(snap);
+    });
+    el.querySelector("#stageLikeBtn")?.addEventListener("click", () => {
+      if (state.snapshot?.current_track) toggleLikeTrack(state.snapshot.current_track);
+    });
+
+    const stageWf = el.querySelector("#stageScrubWaveform");
+    if (stageWf) {
+      const scrubFromPointer = (clientX) => {
+        const dur = state.snapshot?.duration_ms || state.snapshot?.current_track?.duration_ms || 0;
+        if (!dur) return;
+        const rect = stageWf.getBoundingClientRect();
+        if (!rect.width) return;
+        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        seekTo(ratio * dur);
+      };
+      stageWf.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        scrubFromPointer(e.clientX);
+        const onMove = (ev) => scrubFromPointer(ev.clientX);
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+      stageWf.addEventListener("keydown", (e) => {
+        const dur = state.snapshot?.duration_ms || state.snapshot?.current_track?.duration_ms || 0;
+        if (!dur) return;
+        const pos = getInterpolatedPosMs();
+        if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+          e.preventDefault();
+          e.stopPropagation();
+          seekTo(Math.min(dur, pos + 5000));
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+          e.preventDefault();
+          e.stopPropagation();
+          seekTo(Math.max(0, pos - 5000));
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          e.stopPropagation();
+          seekTo(0);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          e.stopPropagation();
+          seekTo(dur);
+        }
+      });
+    }
 
     el.querySelectorAll("[data-stage-viz]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1794,17 +2373,44 @@
       renderDockSponsorMarkers();
       renderStageView();
     });
+
+    updateStageMeta();
+    updateProgressTick();
   }
 
   function updateStageMeta() {
     const tr = state.snapshot?.current_track;
-    if (!tr) return;
+    const playing = isPlayingSnapshot(state.snapshot);
     const img = document.getElementById("stageCoverImg");
     const title = document.getElementById("stageTrackTitle");
     const artist = document.getElementById("stageTrackArtist");
-    if (img && tr.thumbnail_url) img.src = tr.thumbnail_url;
-    if (title) title.textContent = tr.title;
-    if (artist) artist.textContent = tr.artist;
+    const playIcon = document.getElementById("stagePlayIcon");
+    const likeBtn = document.getElementById("stageLikeBtn");
+    const abBtn = document.getElementById("stageAbBtn");
+
+    if (tr) {
+      if (img && tr.thumbnail_url) img.src = tr.thumbnail_url;
+      if (title) title.textContent = tr.title;
+      if (artist) artist.textContent = tr.artist;
+    } else {
+      if (title) title.textContent = "Idle";
+      if (artist) artist.textContent = "Select a track";
+    }
+    if (playIcon) {
+      playIcon.innerHTML = playing
+        ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
+        : '<polygon points="7 4 20 12 7 20 7 4"/>';
+    }
+    if (likeBtn) {
+      const liked = Boolean(tr && tr.is_liked);
+      likeBtn.classList.toggle("active", liked);
+      likeBtn.style.color = liked ? "var(--danger)" : "";
+    }
+    if (abBtn) {
+      abBtn.textContent = state.snapshot?.ab_loop
+        ? "Clear A-B"
+        : (state.abPendingA !== null ? "Set B" : "A-B Loop");
+    }
   }
 
   function renderEqView() {
@@ -1867,7 +2473,7 @@
       </div>
       <div style="display:flex;flex-direction:column;gap:14px">
         ${state.playlists.map((pl) => `
-          <div class="control-card">
+          <div class="control-card" data-pl-card="${escapeAttr(pl.id)}" style="${state.selectedLocalPlaylistId === pl.id ? "border-color:var(--border-accent)" : ""}">
             <div class="section-bar">
               <div>
                 <strong style="font-size:15px">${escapeHtml(pl.name)}</strong>
@@ -1881,19 +2487,33 @@
                 <button class="btn btn-sm" data-pl-del="${escapeAttr(pl.id)}" type="button" style="color:var(--danger)">${t("delete")}</button>
               </div>
             </div>
-            <div class="track-list">${(pl.tracks || []).map((tr, i) => trackRowHtml(tr, i)).join("")}</div>
+            <div class="track-list">${(pl.tracks || []).map((tr, i) => trackRowHtml(tr, i, { removeFromPlaylistId: pl.id })).join("")}</div>
           </div>
         `).join("")}
       </div>
     `;
 
+    if (state.selectedLocalPlaylistId) {
+      const targetCard = el.querySelector(`[data-pl-card="${CSS.escape(state.selectedLocalPlaylistId)}"]`);
+      targetCard?.scrollIntoView?.({ block: "nearest" });
+    }
+
     bindLibraryScopeSwitch(el);
     el.querySelector("#createPlForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const name = el.querySelector("#newPlName").value.trim();
-      if (!name) return;
-      await RYTM.api.createPlaylist(name, null, state.snapshot?.current_track ? [state.snapshot.current_track] : []).catch(() => {});
-      loadAndRenderPlaylists();
+      const input = el.querySelector("#newPlName");
+      const name = (input?.value || "").trim();
+      if (!name) {
+        showToast("warn", RYTM.i18n.t("playlist_name_placeholder"));
+        input?.focus();
+        return;
+      }
+      try {
+        await RYTM.api.createPlaylist(name, null, state.snapshot?.current_track ? [state.snapshot.current_track] : []);
+        await loadAndRenderPlaylists();
+      } catch (err) {
+        showToast("error", err?.message || "Failed to create playlist");
+      }
     });
 
     el.querySelectorAll("[data-pl-play]").forEach((btn) => {
@@ -1940,8 +2560,35 @@
 
     el.querySelectorAll("[data-pl-del]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await RYTM.api.deletePlaylist(btn.dataset.plDel).catch(() => {});
-        loadAndRenderPlaylists();
+        const pid = btn.dataset.plDel;
+        const pl = state.playlists.find((p) => p.id === pid);
+        const label = pl ? `"${pl.name}"` : "this playlist";
+        const msg = RYTM.i18n.getLocale() === "ja"
+          ? `プレイリスト ${label} を削除しますか？`
+          : `Delete playlist ${label}?`;
+        if (typeof window.confirm === "function" && !window.confirm(msg)) return;
+        try {
+          await RYTM.api.deletePlaylist(pid);
+          if (state.selectedLocalPlaylistId === pid) state.selectedLocalPlaylistId = null;
+          await loadAndRenderPlaylists();
+        } catch (err) {
+          showToast("error", err?.message || "Failed to delete playlist");
+        }
+      });
+    });
+
+    el.querySelectorAll("[data-row-pl-remove]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const pid = btn.dataset.plId;
+        const tid = btn.dataset.rowPlRemove;
+        if (!pid || !tid) return;
+        try {
+          await RYTM.api.removePlaylistTrack(pid, tid);
+          await loadAndRenderPlaylists();
+        } catch (err) {
+          showToast("error", err?.message || "Failed to remove track");
+        }
       });
     });
 
@@ -1997,18 +2644,43 @@
     if (isCloudView(state.view) && !state.cloudLoaded) renderCloudView(state.view);
 
     try {
-      const [likedRes, plRes, histRes] = await Promise.all([
+      const [likedSettle, plSettle, histSettle] = await Promise.allSettled([
         RYTM.api.cloudLiked(),
         RYTM.api.cloudPlaylists(),
         RYTM.api.cloudHistory()
       ]);
-      state.cloudLiked = (likedRes && likedRes.tracks) || [];
-      state.cloudPlaylists = (plRes && plRes.playlists) || [];
-      state.cloudHistory = (histRes && histRes.tracks) || [];
-      state.cloudLoaded = true;
-      state.cloudError = null;
+
+      const errors = [];
+      if (likedSettle.status === "fulfilled") {
+        state.cloudLiked = (likedSettle.value && likedSettle.value.tracks) || [];
+      } else {
+        errors.push(likedSettle.reason?.message || "Liked sync failed");
+      }
+
+      if (plSettle.status === "fulfilled") {
+        state.cloudPlaylists = (plSettle.value && plSettle.value.playlists) || [];
+      } else {
+        errors.push(plSettle.reason?.message || "Playlists sync failed");
+      }
+
+      if (histSettle.status === "fulfilled") {
+        state.cloudHistory = (histSettle.value && histSettle.value.tracks) || [];
+      } else {
+        errors.push(histSettle.reason?.message || "History sync failed");
+      }
+
+      const anySuccess = likedSettle.status === "fulfilled"
+        || plSettle.status === "fulfilled"
+        || histSettle.status === "fulfilled";
+
+      state.cloudLoaded = anySuccess;
+      state.cloudError = anySuccess ? null : (errors[0] || "Cloud sync failed");
+      if (anySuccess && errors.length) {
+        showToast("warn", `Partial cloud sync: ${errors[0]}`);
+      }
+
       const badge = document.getElementById("cloudLikedCountBadge");
-      if (badge) {
+      if (badge && likedSettle.status === "fulfilled") {
         badge.textContent = String(state.cloudLiked.length);
         badge.classList.remove("hidden");
       }
@@ -2017,6 +2689,7 @@
     } finally {
       state.cloudLoading = false;
       if (isCloudView(state.view)) renderCloudView(state.view);
+      if (state.view === "home") renderHomeView();
     }
   }
 
@@ -2180,7 +2853,7 @@
       });
     });
     el.querySelectorAll("[data-cloud-signin]").forEach((btn) => {
-      btn.addEventListener("click", () => handleSignIn());
+      btn.addEventListener("click", () => (state.auth.signed_in ? handleSwitchAccount() : handleSignIn()));
     });
     el.querySelectorAll("[data-cloud-sync]").forEach((btn) => {
       btn.addEventListener("click", () => handleSyncCloud());
@@ -2394,7 +3067,7 @@
     attachAvatarFallbacks(mount);
 
     mount.querySelector("#cfgSignInBtn")?.addEventListener("click", () => handleSignIn());
-    mount.querySelector("#cfgSwitchAccountBtn")?.addEventListener("click", () => handleSignIn());
+    mount.querySelector("#cfgSwitchAccountBtn")?.addEventListener("click", () => handleSwitchAccount());
     mount.querySelector("#cfgSyncCloudBtn")?.addEventListener("click", () => handleSyncCloud());
     mount.querySelector("#cfgSignOutBtn")?.addEventListener("click", () => handleSignOut());
   }
@@ -2406,6 +3079,9 @@
     settingsStudioCtrl = null;
     if (state.previewTheme) {
       restoreCommittedThemeVisual();
+    }
+    if (state.config) {
+      applyCurrentCustomTheme(state.config.custom_theme);
     }
     if (state.config?.ui_density) {
       applyDensitySetting(state.config.ui_density, { persist: false });
@@ -2573,6 +3249,7 @@
       settingsStudioCtrl = RYTM.themes.renderThemeStudioGrid(themeMount, {
         committedId: getCommittedTheme(),
         adaptiveTint: Boolean(c.album_art_adaptive_tint),
+        ...getThemeStudioCustomOptions("settings"),
         onPreview: (id) => previewThemeVisual(id),
         onCommit: (id) => commitTheme(id, { persist: true }),
         onToggleTint: (on) => setAdaptiveTintEnabled(on, { persist: true }),
@@ -2632,6 +3309,7 @@
         theme: getCommittedTheme(),
         ui_density: normalizeDensityId(body.querySelector("#cfgUiDensity")?.value || state.config?.ui_density),
         album_art_adaptive_tint: Boolean(state.config?.album_art_adaptive_tint),
+        custom_theme: settingsStudioCtrl?.getCustomTheme?.() || state.config?.custom_theme,
         locale: body.querySelector("#cfgLocale").value,
         youtube_axis_enabled: body.querySelector("#cfgYtAxis").classList.contains("on"),
         audio_engine: body.querySelector("#cfgEngine").value,
@@ -2651,12 +3329,21 @@
         cookies_path: body.querySelector("#cfgCookies").value.trim() || null
       };
 
-      const saved = await queueSettingsWrite(patch);
-      await RYTM.api.setAudioOutput({ device_id: selectedDevice, exclusive: wasapiExcl }).catch(() => null);
+      let saved = null;
+      try {
+        saved = await queueSettingsWrite(patch);
+      } catch (_) {
+        return;
+      }
+      await RYTM.api.setAudioOutput({ device_id: selectedDevice, exclusive: wasapiExcl }).catch((err) => {
+        showToast("error", err?.message || "Failed to update audio device");
+        return null;
+      });
 
       const effective = saved || { ...state.config, ...patch };
       state.config = effective;
       commitTheme(effective.theme, { persist: false });
+      applyCurrentCustomTheme(effective.custom_theme);
       applyDensitySetting(effective.ui_density, { persist: false });
       setAdaptiveTintEnabled(effective.album_art_adaptive_tint, { persist: false });
       RYTM.i18n.setLocale(effective.locale);
@@ -2718,7 +3405,16 @@
   }
 
   async function seekTo(ms) {
-    const snap = await RYTM.api.seek(ms).catch(() => null);
+    const clamped = Math.max(0, Math.round(ms || 0));
+    const audioEl = document.getElementById("fallbackAudio");
+    if (audioEl && isBrowserAudioMode(state.snapshot) && state.axis === "music" && state.snapshot?.current_track) {
+      const targetSec = clamped / 1000;
+      audioEl.currentTime = Number.isFinite(audioEl.duration) ? Math.min(audioEl.duration, targetSec) : targetSec;
+      state.lastFallbackBackendPosMs = clamped;
+      state.lastSyncedPosMs = clamped;
+      state.lastPosSyncAt = Date.now();
+    }
+    const snap = await RYTM.api.seek(clamped).catch(() => null);
     if (snap) applySnapshot(snap);
   }
 
@@ -2770,7 +3466,7 @@
     `;
   }
 
-  function trackRowHtml(tr, idx) {
+  function trackRowHtml(tr, idx, { removeFromPlaylistId = null } = {}) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
     return `
       <div class="track-row ${isNow ? "playing" : ""}" data-row-track="${escapeAttr(tr.id)}">
@@ -2784,6 +3480,7 @@
           ${tr.is_cached ? `<span class="tag-pill accent">CACHE</span>` : ""}
           <button class="tb-icon-btn" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${tr.is_liked ? "var(--danger)" : ""}" title="Like">♥</button>
           <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="Add to Queue">+</button>
+          ${removeFromPlaylistId ? `<button class="tb-icon-btn" data-row-pl-remove="${escapeAttr(tr.id)}" data-pl-id="${escapeAttr(removeFromPlaylistId)}" type="button" title="${escapeAttr(RYTM.i18n.t("delete"))}" style="color:var(--danger)">×</button>` : ""}
         </div>
         <span class="mono" style="font-size:11px;color:var(--text-muted)">${fmtTime(tr.duration_ms)}</span>
       </div>
@@ -3123,8 +3820,13 @@
       fallbackAudio.addEventListener("timeupdate", () => {
         if (!isBrowserAudioMode(state.snapshot) || state.axis !== "music") return;
         if (Number.isFinite(fallbackAudio.currentTime)) {
-          state.lastSyncedPosMs = Math.floor(fallbackAudio.currentTime * 1000);
+          const posMs = Math.floor(fallbackAudio.currentTime * 1000);
+          state.lastSyncedPosMs = posMs;
           state.lastPosSyncAt = Date.now();
+          const ab = state.snapshot?.ab_loop;
+          if (Array.isArray(ab) && ab.length === 2 && ab[1] > ab[0] && posMs >= ab[1]) {
+            fallbackAudio.currentTime = ab[0] / 1000;
+          }
         }
         if (Number.isFinite(fallbackAudio.duration) && fallbackAudio.duration > 0 && state.snapshot && !state.snapshot.duration_ms) {
           state.snapshot.duration_ms = Math.floor(fallbackAudio.duration * 1000);
@@ -3132,6 +3834,13 @@
       });
       fallbackAudio.addEventListener("ended", async () => {
         if (!isBrowserAudioMode(state.snapshot) || state.axis !== "music") return;
+        if (state.snapshot?.queue?.repeat === "one") {
+          fallbackAudio.currentTime = 0;
+          fallbackAudio.play().catch(() => {});
+          state.lastSyncedPosMs = 0;
+          state.lastPosSyncAt = Date.now();
+          return;
+        }
         const snap = await RYTM.api.next().catch(() => null);
         if (snap) applySnapshot(snap);
       });
@@ -3168,7 +3877,7 @@
       const next = RYTM.i18n.toggleLocale();
       updateLangButton();
       if (state.config) {
-        queueSettingsWrite({ locale: next });
+        queueSettingsWrite({ locale: next }).catch(() => {});
       }
       if (state.axis === "youtube") {
         RYTM.youtubeAxis.refreshShellI18n?.();
@@ -3177,8 +3886,8 @@
       }
     });
 
-    document.getElementById("axisMusicBtn")?.addEventListener("click", () => switchAxis("music", { allowCornerMini: true }));
-    document.getElementById("axisYoutubeBtn")?.addEventListener("click", () => switchAxis("youtube"));
+    document.getElementById("axisMusicBtn")?.addEventListener("click", () => switchAxis("music", { allowCornerMini: true, handoff: false }));
+    document.getElementById("axisYoutubeBtn")?.addEventListener("click", () => switchAxis("youtube", { handoff: false }));
 
     document.querySelectorAll("#musicNav [data-view]").forEach((btn) => {
       btn.addEventListener("click", () => navigateView(btn.dataset.view));
@@ -3203,11 +3912,23 @@
     document.getElementById("dockLikeBtn")?.addEventListener("click", () => {
       if (state.snapshot?.current_track) toggleLikeTrack(state.snapshot.current_track);
     });
-    document.getElementById("dockHandoffYtBtn")?.addEventListener("click", () => switchAxis("youtube"));
+    document.getElementById("dockHandoffYtBtn")?.addEventListener("click", () => switchAxis("youtube", { handoff: true }));
     document.getElementById("dockStageBtn")?.addEventListener("click", () => navigateView("stage"));
     document.getElementById("dockEqBtn")?.addEventListener("click", () => navigateView("eq"));
     document.getElementById("dockQueueBtn")?.addEventListener("click", toggleQueueDrawer);
     document.getElementById("queueCloseBtn")?.addEventListener("click", () => setQueueDrawer(false));
+    document.getElementById("queueClearBtn")?.addEventListener("click", async () => {
+      const nextQueue = await RYTM.api.clearQueue().catch((err) => {
+        showToast("error", err?.message || "Failed to clear queue");
+        return null;
+      });
+      if (nextQueue && state.snapshot) {
+        state.snapshot.queue = nextQueue;
+        state.lastQueueFingerprint = null;
+        syncQueueUI({ force: true });
+        syncDockUI();
+      }
+    });
 
     document.getElementById("dockShuffleBtn")?.addEventListener("click", async () => {
       const q = state.snapshot?.queue || { items: [], shuffle: false };
@@ -3216,11 +3937,28 @@
     });
 
     document.getElementById("dockRepeatBtn")?.addEventListener("click", async () => {
-      const q = state.snapshot?.queue || { items: [], repeat: "off" };
+      if (!state.snapshot) state.snapshot = { queue: { items: [], repeat: "off" } };
+      if (!state.snapshot.queue) state.snapshot.queue = { items: [], repeat: "off" };
       const order = ["off", "all", "one"];
-      const nextRep = order[(order.indexOf(q.repeat || "off") + 1) % order.length];
+      const cur = state.snapshot.queue.repeat || "off";
+      const nextRep = order[(order.indexOf(cur) + 1) % order.length];
+      const seq = (state.repeatSeq = (state.repeatSeq || 0) + 1);
+      state.snapshot.queue.repeat = nextRep;
+      state.repeatOptimisticValue = nextRep;
+      state.repeatOptimisticUntil = Date.now() + 1200;
+      syncDockUI();
+      syncFallbackAudio(state.snapshot);
       const next = await RYTM.api.updateQueue({ tracks: [], repeat: nextRep }).catch(() => null);
-      if (next && state.snapshot) { state.snapshot.queue = next; syncDockUI(); }
+      if (seq !== state.repeatSeq) return;
+      if (next && state.snapshot) {
+        state.snapshot.queue = next;
+        if (next.repeat === nextRep) {
+          state.repeatOptimisticUntil = 0;
+          state.repeatOptimisticValue = null;
+        }
+        syncDockUI();
+        syncFallbackAudio(state.snapshot);
+      }
     });
 
     document.getElementById("smartRadioToggle")?.addEventListener("click", async () => {
@@ -3256,15 +3994,19 @@
         const pos = getInterpolatedPosMs();
         if (e.key === "ArrowRight" || e.key === "ArrowUp") {
           e.preventDefault();
+          e.stopPropagation();
           seekTo(Math.min(dur, pos + 5000));
         } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
           e.preventDefault();
+          e.stopPropagation();
           seekTo(Math.max(0, pos - 5000));
         } else if (e.key === "Home") {
           e.preventDefault();
+          e.stopPropagation();
           seekTo(0);
         } else if (e.key === "End") {
           e.preventDefault();
+          e.stopPropagation();
           seekTo(dur);
         }
       });
@@ -3366,7 +4108,7 @@
         }
         if (lower === "v" && !e.shiftKey) {
           e.preventDefault();
-          switchAxis("youtube");
+          switchAxis("youtube", { handoff: true });
           return;
         }
       }
@@ -3383,9 +4125,21 @@
         return;
       }
 
+      const inSlider = Boolean(
+        e.target?.closest?.('input[type="range"], [role="slider"]')
+        || document.activeElement?.matches?.('input[type="range"], [role="slider"]')
+      );
       if (e.key === " ") { e.preventDefault(); togglePlayPause(); }
-      else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(getInterpolatedPosMs() + 10000); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(Math.max(0, getInterpolatedPosMs() - 10000)); }
+      else if (e.key === "ArrowRight") {
+        if (inSlider) return;
+        e.preventDefault();
+        seekTo(getInterpolatedPosMs() + 10000);
+      }
+      else if (e.key === "ArrowLeft") {
+        if (inSlider) return;
+        e.preventDefault();
+        seekTo(Math.max(0, getInterpolatedPosMs() - 10000));
+      }
       else if (lower === "l") { e.preventDefault(); navigateView("stage"); }
       else if (lower === "e") { e.preventDefault(); navigateView("eq"); }
       else if (lower === "q") { e.preventDefault(); toggleQueueDrawer(); }
@@ -3460,6 +4214,12 @@
     RYTM.api.on("sleep_timer", (status) => {
       applySleepTimerState(status);
     });
+    RYTM.api.on("ui_command", (payload) => {
+      window.RYTM?.domBridge?.handleRemoteCommand?.(payload);
+    });
+    RYTM.api.on("ai_step", (payload) => {
+      window.RYTM?.aiAgent?.onAiStep?.(payload);
+    });
 
     RYTM.i18n.onChange(() => {
       document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
@@ -3500,11 +4260,11 @@
         }
       },
       toggleMini: () => RYTM.miniPlayer.toggle(),
-      toggleAxis: () => switchAxis(state.axis === "music" ? "youtube" : "music"),
+      toggleAxis: () => switchAxis(state.axis === "music" ? "youtube" : "music", { handoff: false }),
       toggleLang: () => {
         const next = RYTM.i18n.toggleLocale();
         updateLangButton();
-        if (state.config) queueSettingsWrite({ locale: next });
+        if (state.config) queueSettingsWrite({ locale: next }).catch(() => {});
         if (state.axis === "youtube") RYTM.youtubeAxis.refreshShellI18n?.();
         else navigateView(state.view);
       },
@@ -3518,12 +4278,12 @@
       toast: showToast,
       onHideShortsChange: (val) => {
         if (state.config) {
-          queueSettingsWrite({ hide_shorts: Boolean(val) });
+          queueSettingsWrite({ hide_shorts: Boolean(val) }).catch(() => {});
         }
       },
       onQualityChange: (quality) => {
         if (state.config && quality) {
-          queueSettingsWrite({ video_preferred_quality: quality });
+          queueSettingsWrite({ video_preferred_quality: quality }).catch(() => {});
         }
       },
       onHandoffToMusic: async (videoId, posMs) => {
@@ -3532,7 +4292,8 @@
           && state.snapshot?.audio_media_id === videoId;
         await switchAxis("music", {
           mediaId: videoId,
-          positionMs: sameBackendAudio ? null : posMs
+          positionMs: sameBackendAudio ? null : posMs,
+          handoff: true
         });
       }
     });
@@ -3545,7 +4306,7 @@
       },
       next: () => RYTM.api.next().then((s) => s && applySnapshot(s)).catch(() => {}),
       toggleLike: () => state.snapshot?.current_track && toggleLikeTrack(state.snapshot.current_track),
-      handoff: () => switchAxis(state.axis === "music" ? "youtube" : "music"),
+      handoff: () => switchAxis(state.axis === "music" ? "youtube" : "music", { handoff: true }),
       seek: (ms) => {
         if (state.axis === "youtube") RYTM.youtubeAxis.seekToMs(ms);
         else seekTo(ms);
@@ -3587,6 +4348,7 @@
     };
 
     commitTheme(state.config.theme, { persist: false });
+    applyCurrentCustomTheme(state.config.custom_theme);
     applyDensitySetting(state.config.ui_density, { persist: false });
     setAdaptiveTintEnabled(state.config.album_art_adaptive_tint, { persist: false });
     RYTM.i18n.setLocale(state.config.locale || "auto");
@@ -3601,6 +4363,7 @@
     const [authRes] = await Promise.all([
       RYTM.api.authStatus().catch(() => null),
       loadHomeData(),
+      loadPlaylistsData(),
       loadAndRenderLiked(),
       refreshSleepTimer()
     ]);

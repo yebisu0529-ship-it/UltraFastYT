@@ -340,6 +340,254 @@
       .replaceAll('"', "&quot;");
   }
 
+  const HEX_RE = /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/;
+  const WALLPAPER_FITS = ["cover", "contain", "stretch", "auto"];
+  const WALLPAPER_FIT_CSS = {
+    cover: "cover",
+    contain: "contain",
+    stretch: "100% 100%",
+    auto: "auto"
+  };
+  const LOCAL_WALLPAPER_URL = "/api/theme/wallpaper";
+
+  const DEFAULT_CUSTOM_THEME = {
+    enabled: false,
+    wallpaper_source: null,
+    wallpaper_alpha: 0.35,
+    wallpaper_blur_px: 0,
+    wallpaper_fit: "cover",
+    surface_alpha: 0.84,
+    accent_hex: null,
+    accent_secondary_hex: null,
+    canvas_hex: null,
+    custom_css: null
+  };
+
+  function clampNumber(value, min, max, fallback) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  function normalizeHexOrNull(value) {
+    const s = typeof value === "string" ? value.trim() : "";
+    const m = HEX_RE.exec(s);
+    if (!m) return null;
+    const h = m[1].toLowerCase();
+    if (h.length === 3) {
+      return `#${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
+    }
+    return `#${h}`;
+  }
+
+  function parseHexRgb(hex) {
+    const m = /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/.exec(String(hex || "").trim());
+    if (!m) return { r: 0, g: 0, b: 0 };
+    const h =
+      m[1].length === 3
+        ? m[1][0] + m[1][0] + m[1][1] + m[1][1] + m[1][2] + m[1][2]
+        : m[1];
+    return {
+      r: parseInt(h.slice(0, 2), 16),
+      g: parseInt(h.slice(2, 4), 16),
+      b: parseInt(h.slice(4, 6), 16)
+    };
+  }
+
+  function relativeLuminance(hex) {
+    const { r, g, b } = parseHexRgb(hex);
+    const lin = (v) => {
+      const c = v / 255;
+      return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  function contrastRatio(l1, l2) {
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  function pickContrastInk(bgHex, lightHex = "#f5f7fa", darkHex = "#141414") {
+    const bgLum = relativeLuminance(bgHex);
+    const lightRatio = contrastRatio(bgLum, relativeLuminance(lightHex));
+    const darkRatio = contrastRatio(bgLum, relativeLuminance(darkHex));
+    return darkRatio > lightRatio ? darkHex : lightHex;
+  }
+
+  function mixHex(hexA, hexB, ratio) {
+    const a = parseHexRgb(hexA);
+    const b = parseHexRgb(hexB);
+    const ch = (x, y) => Math.round(x + (y - x) * ratio);
+    const toHex2 = (v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, "0");
+    return `#${toHex2(ch(a.r, b.r))}${toHex2(ch(a.g, b.g))}${toHex2(ch(a.b, b.b))}`;
+  }
+
+  function normalizeCustomTheme(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const cfg = { ...DEFAULT_CUSTOM_THEME };
+    cfg.enabled = Boolean(src.enabled);
+    const source = typeof src.wallpaper_source === "string" ? src.wallpaper_source.trim() : "";
+    cfg.wallpaper_source = source ? source : null;
+    cfg.wallpaper_alpha = clampNumber(src.wallpaper_alpha, 0, 1, DEFAULT_CUSTOM_THEME.wallpaper_alpha);
+    cfg.wallpaper_blur_px = clampNumber(src.wallpaper_blur_px, 0, 40, DEFAULT_CUSTOM_THEME.wallpaper_blur_px);
+    const fit = typeof src.wallpaper_fit === "string" ? src.wallpaper_fit.trim().toLowerCase() : "";
+    cfg.wallpaper_fit = WALLPAPER_FITS.includes(fit) ? fit : DEFAULT_CUSTOM_THEME.wallpaper_fit;
+    cfg.surface_alpha = clampNumber(src.surface_alpha, 0.35, 1, DEFAULT_CUSTOM_THEME.surface_alpha);
+    cfg.accent_hex = normalizeHexOrNull(src.accent_hex);
+    cfg.accent_secondary_hex = normalizeHexOrNull(src.accent_secondary_hex);
+    cfg.canvas_hex = normalizeHexOrNull(src.canvas_hex);
+    const css = typeof src.custom_css === "string" ? src.custom_css : "";
+    cfg.custom_css = css.trim() ? css : null;
+    return cfg;
+  }
+
+  function ensureCustomWallpaperLayer() {
+    let layer = document.getElementById("customWallpaperLayer");
+    if (!layer) {
+      layer = document.createElement("div");
+      layer.id = "customWallpaperLayer";
+      layer.setAttribute("aria-hidden", "true");
+      (document.body || document.documentElement).prepend(layer);
+    }
+    return layer;
+  }
+
+  function ensureCustomStyleElement() {
+    let el = document.getElementById("rytmCustomThemeCss");
+    if (!el) {
+      el = document.createElement("style");
+      el.id = "rytmCustomThemeCss";
+      (document.head || document.documentElement).appendChild(el);
+    }
+    return el;
+  }
+
+  function resolveLocalWallpaperUrl() {
+    let candidate = null;
+    try {
+      if (typeof RYTM !== "undefined" && RYTM.api && typeof RYTM.api.wallpaperUrl === "function") {
+        candidate = RYTM.api.wallpaperUrl();
+      }
+    } catch (_) {
+      candidate = null;
+    }
+    return typeof candidate === "string" && candidate ? candidate : LOCAL_WALLPAPER_URL;
+  }
+
+  function resolveCustomWallpaperUrl(cfg, wallpaperUrl) {
+    const override = typeof wallpaperUrl === "string" ? wallpaperUrl.trim() : "";
+    if (override) return override;
+    const source = cfg.wallpaper_source || "";
+    if (!source) return "";
+    if (source === "local") return cfg.enabled ? resolveLocalWallpaperUrl() : LOCAL_WALLPAPER_URL;
+    return source;
+  }
+
+  function applyCustomTheme(cfg, { wallpaperUrl = null } = {}) {
+    const norm = normalizeCustomTheme(cfg || {});
+    const root = document.documentElement;
+    const layer = ensureCustomWallpaperLayer();
+    const url = resolveCustomWallpaperUrl(norm, wallpaperUrl);
+    const wallpaperOn = Boolean(norm.enabled && url);
+
+    if (wallpaperOn) {
+      root.setAttribute("data-has-wallpaper", "on");
+      root.style.setProperty("--wallpaper-alpha", String(norm.wallpaper_alpha));
+      root.style.setProperty("--wallpaper-blur", `${Math.round(norm.wallpaper_blur_px)}px`);
+      root.style.setProperty("--wallpaper-fit", WALLPAPER_FIT_CSS[norm.wallpaper_fit] || "cover");
+      const safeUrl = url.replace(/\\/g, "/").replace(/"/g, "%22");
+      layer.style.backgroundImage = `url("${safeUrl}")`;
+    } else {
+      root.removeAttribute("data-has-wallpaper");
+      root.style.setProperty("--wallpaper-alpha", "0");
+      layer.style.backgroundImage = "";
+    }
+
+    if (norm.enabled) {
+      root.style.setProperty(
+        "--surface-alpha-pct",
+        `${Math.round(clampNumber(norm.surface_alpha, 0.35, 1, 0.84) * 100)}%`
+      );
+    } else {
+      root.style.removeProperty("--surface-alpha-pct");
+    }
+
+    const colorOverrides = [
+      ["--accent-luminous", norm.accent_hex],
+      ["--accent-secondary", norm.accent_secondary_hex],
+      ["--bg-canvas", norm.canvas_hex]
+    ];
+    colorOverrides.forEach(([varName, hex]) => {
+      if (norm.enabled && hex) {
+        root.style.setProperty(varName, hex);
+      } else {
+        root.style.removeProperty(varName);
+      }
+    });
+
+    // Derived WCAG-safe tokens: keep text legible over a custom accent/canvas.
+    const accentHex = norm.accent_hex;
+    if (norm.enabled && accentHex) {
+      root.style.setProperty("--text-on-accent", pickContrastInk(accentHex, "#f5f7fa", "#141414"));
+      const { r, g, b } = parseHexRgb(accentHex);
+      root.style.setProperty("--bg-active", `rgba(${r}, ${g}, ${b}, 0.14)`);
+      root.style.setProperty("--border-accent", `rgba(${r}, ${g}, ${b}, 0.48)`);
+    } else {
+      root.style.removeProperty("--text-on-accent");
+      root.style.removeProperty("--bg-active");
+      root.style.removeProperty("--border-accent");
+    }
+
+    const canvasHex = norm.canvas_hex;
+    if (norm.enabled && canvasHex) {
+      if (pickContrastInk(canvasHex, "#ffffff", "#141414") === "#141414") {
+        // Light canvas: force clean light-mode readable surfaces.
+        root.style.setProperty("--text-primary", "#17181c");
+        root.style.setProperty("--text-secondary", "#444854");
+        root.style.setProperty("--text-muted", "#5c6170");
+        root.style.setProperty("--bg-elevated", "#ffffff");
+        root.style.setProperty("--bg-panel", "#eceef2");
+        root.style.setProperty("--bg-well", "#e3e6ec");
+      } else {
+        // Dark canvas: readable text plus lightly tinted surfaces.
+        root.style.setProperty("--text-primary", "#f0f2f5");
+        root.style.setProperty("--text-secondary", "#a5acbc");
+        root.style.setProperty("--text-muted", "#808899");
+        root.style.setProperty("--bg-elevated", mixHex(canvasHex, "#ffffff", 0.1));
+        root.style.setProperty("--bg-panel", mixHex(canvasHex, "#ffffff", 0.06));
+        root.style.setProperty("--bg-well", mixHex(canvasHex, "#000000", 0.2));
+      }
+    } else {
+      root.style.removeProperty("--text-primary");
+      root.style.removeProperty("--text-secondary");
+      root.style.removeProperty("--text-muted");
+      root.style.removeProperty("--bg-elevated");
+      root.style.removeProperty("--bg-panel");
+      root.style.removeProperty("--bg-well");
+    }
+
+    root.setAttribute("data-custom-theme", norm.enabled ? "on" : "off");
+
+    const styleEl = ensureCustomStyleElement();
+    styleEl.textContent = norm.enabled && norm.custom_css ? norm.custom_css : "";
+
+    return { ...norm };
+  }
+
+  function exportCustomThemeJson(cfg) {
+    try {
+      const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "rytm-custom-theme.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (_) {}
+  }
+
   function renderThemeStudioGrid(containerEl, options = {}) {
     if (!containerEl) return null;
 
@@ -353,6 +601,28 @@
     const onCommit = typeof options.onCommit === "function" ? options.onCommit : null;
     const onToggleTint = typeof options.onToggleTint === "function" ? options.onToggleTint : null;
     const onEscape = typeof options.onEscape === "function" ? options.onEscape : null;
+    const onCustomChange = typeof options.onCustomChange === "function" ? options.onCustomChange : null;
+    const onUploadWallpaper = typeof options.onUploadWallpaper === "function" ? options.onUploadWallpaper : null;
+    const onClearWallpaper = typeof options.onClearWallpaper === "function" ? options.onClearWallpaper : null;
+
+    let studioMode = options.initialMode === "custom" ? "custom" : "presets";
+    let customCfg = normalizeCustomTheme(options.customTheme || DEFAULT_CUSTOM_THEME);
+    let customWallpaperUrl = typeof options.customWallpaperUrl === "string" ? options.customWallpaperUrl : "";
+    let committedCustom = { ...customCfg };
+    let committedWallpaperUrl = customWallpaperUrl;
+
+    function commitCustom(patch, { persist = false, rerender = false } = {}) {
+      customCfg = normalizeCustomTheme({ ...customCfg, ...patch });
+      applyCustomTheme(customCfg, { wallpaperUrl: customWallpaperUrl });
+      if (persist) {
+        committedCustom = { ...customCfg };
+        committedWallpaperUrl = customWallpaperUrl;
+      }
+      if (onCustomChange) {
+        try { onCustomChange({ ...customCfg }, { persist }); } catch (_) {}
+      }
+      if (rerender) render();
+    }
 
     const FILTERS = [
       { id: "all", key: "theme_all", fallback: "All" },
@@ -366,11 +636,153 @@
       return THEMES.filter((th) => th.categories.includes(activeFilter));
     }
 
+    const STUDIO_MODES = [
+      { id: "presets", key: "presets_tab", fallback: "Presets" },
+      { id: "custom", key: "custom_theme_tab", fallback: "Custom & Wallpaper" }
+    ];
+
+    function renderModeRow() {
+      return `
+        <div class="theme-mode-row" role="tablist" aria-label="Theme Studio Mode" style="display:flex;gap:6px;margin-bottom:10px">
+          ${STUDIO_MODES.map((m) => `
+            <button
+              class="chip theme-mode-chip ${studioMode === m.id ? "active" : ""}"
+              data-studio-mode="${m.id}"
+              type="button"
+              role="tab"
+              aria-selected="${studioMode === m.id ? "true" : "false"}"
+            >${escapeHtml(t(m.key, m.fallback))}</button>
+          `).join("")}
+        </div>
+      `;
+    }
+
+    function renderCustomSliderRow(id, label, min, max, step, value, fmt) {
+      return `
+        <label class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px">
+          <span>${escapeHtml(label)}</span>
+          <span style="display:flex;align-items:center;gap:8px">
+            <span class="mono" id="${id}Val" style="min-width:44px;text-align:right">${fmt(value)}</span>
+            <input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}" style="width:112px">
+          </span>
+        </label>
+      `;
+    }
+
+    function renderCustomColorRow(key, label, hex, fallback) {
+      return `
+        <div class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px">
+          <span>${escapeHtml(label)}</span>
+          <span style="display:flex;align-items:center;gap:6px">
+            <button
+              class="chip"
+              data-custom-color-clear="${key}"
+              type="button"
+              aria-label="${escapeHtml(label)}"
+              ${hex ? "" : "disabled"}
+              style="padding:1px 7px;font-size:11px;line-height:1.4"
+            >&times;</button>
+            <input
+              type="color"
+              data-custom-color="${key}"
+              value="${hex || fallback}"
+              ${hex ? "" : 'style="opacity:0.45"'}
+              aria-label="${escapeHtml(label)}"
+              style="width:32px;height:24px;padding:0;border:0;background:transparent;cursor:pointer"
+            >
+          </span>
+        </div>
+      `;
+    }
+
+    function renderCustomMode() {
+      const cfg = customCfg;
+      const usingLocal = Boolean(customWallpaperUrl) || cfg.wallpaper_source === "local";
+      const urlValue = cfg.wallpaper_source && cfg.wallpaper_source !== "local" ? cfg.wallpaper_source : "";
+      const alphaPct = Math.round(clampNumber(cfg.wallpaper_alpha, 0, 1, 0.35) * 100);
+      const surfacePct = Math.round(clampNumber(cfg.surface_alpha, 0.35, 1, 0.84) * 100);
+      const blurPx = Math.round(clampNumber(cfg.wallpaper_blur_px, 0, 40, 0));
+
+      containerEl.innerHTML = `
+        ${renderModeRow()}
+        <div class="theme-custom-panel" style="display:flex;flex-direction:column;gap:10px;padding:4px 2px 8px">
+          <div class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <span style="font-size:12px;font-weight:650">${escapeHtml(t("wallpaper_enable", "Custom Wallpaper"))}</span>
+            <button
+              class="switch ${cfg.enabled ? "on" : ""}"
+              id="customThemeEnableSwitch"
+              type="button"
+              role="switch"
+              aria-checked="${cfg.enabled ? "true" : "false"}"
+              aria-label="${escapeHtml(t("wallpaper_enable", "Custom Wallpaper"))}"
+            ></button>
+          </div>
+
+          <div class="theme-custom-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <button class="chip ${usingLocal ? "active" : ""}" id="customWallpaperChooseBtn" type="button">${escapeHtml(t("wallpaper_choose", "Choose Image"))}</button>
+            <button class="chip" id="customWallpaperClearBtn" type="button" ${cfg.wallpaper_source || customWallpaperUrl ? "" : "disabled"}>${escapeHtml(t("wallpaper_clear", "Clear"))}</button>
+            <input type="file" id="customWallpaperFileInput" accept="image/*" style="display:none">
+          </div>
+
+          <input
+            class="text-input"
+            id="customWallpaperUrlInput"
+            type="text"
+            value="${escapeHtml(urlValue)}"
+            placeholder="${escapeHtml(t("wallpaper_url_placeholder", "Image URL or local path..."))}"
+            style="width:100%;font-size:12px;padding:6px 8px"
+          >
+
+          ${renderCustomSliderRow("customWallpaperAlpha", t("wallpaper_alpha", "Wallpaper Opacity"), 0, 100, 1, alphaPct, (v) => `${v}%`)}
+          ${renderCustomSliderRow("customSurfaceAlpha", t("surface_alpha", "Panel Opacity"), 35, 100, 1, surfacePct, (v) => `${v}%`)}
+          ${renderCustomSliderRow("customWallpaperBlur", t("wallpaper_blur", "Blur (px)"), 0, 40, 1, blurPx, (v) => `${v}px`)}
+
+          <label class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px">
+            <span>${escapeHtml(t("wallpaper_fit", "Image Fit"))}</span>
+            <select class="text-input" id="customWallpaperFitSelect" style="font-size:12px;padding:3px 6px;max-width:140px">
+              <option value="cover" ${cfg.wallpaper_fit === "cover" ? "selected" : ""}>Cover</option>
+              <option value="contain" ${cfg.wallpaper_fit === "contain" ? "selected" : ""}>Contain</option>
+              <option value="stretch" ${cfg.wallpaper_fit === "stretch" ? "selected" : ""}>Stretch</option>
+              <option value="auto" ${cfg.wallpaper_fit === "auto" ? "selected" : ""}>Auto</option>
+            </select>
+          </label>
+
+          ${renderCustomColorRow("accent_hex", t("custom_accent", "Accent Color"), cfg.accent_hex, "#e5a94c")}
+          ${renderCustomColorRow("accent_secondary_hex", t("custom_secondary", "Secondary Accent"), cfg.accent_secondary_hex, "#4cc9a0")}
+          ${renderCustomColorRow("canvas_hex", t("custom_canvas", "Canvas Color"), cfg.canvas_hex, "#0e0f12")}
+
+          <label class="theme-custom-row" for="customCssInput" style="font-size:12px;font-weight:650">${escapeHtml(t("custom_css_label", "Custom CSS"))}</label>
+          <textarea
+            class="text-input mono"
+            id="customCssInput"
+            rows="4"
+            spellcheck="false"
+            style="width:100%;font-size:11px;line-height:1.5;resize:vertical"
+            placeholder=":root { --radius-md: 10px; }"
+          >${escapeHtml(cfg.custom_css || "")}</textarea>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="chip" id="customThemeResetBtn" type="button">${escapeHtml(t("custom_reset", "Reset"))}</button>
+            <button class="chip" id="customThemeExportBtn" type="button">${escapeHtml(t("custom_export", "Export JSON"))}</button>
+            <button class="chip" id="customThemeImportBtn" type="button">${escapeHtml(t("custom_import", "Import JSON"))}</button>
+            <input type="file" id="customThemeImportInput" accept="application/json,.json" style="display:none">
+          </div>
+        </div>
+      `;
+    }
+
     function render() {
+      if (studioMode === "custom") {
+        renderCustomMode();
+        bindEvents();
+        return;
+      }
+
       const visible = getFilteredThemes();
       const tintAllowed = getMeta(committedId).allowsAdaptiveTint;
 
       containerEl.innerHTML = `
+        ${renderModeRow()}
         <div class="theme-studio-head">
           <div class="theme-studio-title-row">
             <span class="theme-studio-title">${escapeHtml(t("theme_studio_title", "Theme Studio"))}</span>
@@ -450,6 +862,7 @@
             role="switch"
             aria-checked="${adaptiveTint ? "true" : "false"}"
             aria-label="${escapeAttrLabel(t("adaptive_tint_label", "Album Art Tint on Playback Bar"))}"
+            ${tintAllowed ? "" : 'disabled aria-disabled="true" style="opacity:0.48;cursor:not-allowed"'}
           ></button>
         </div>
       `;
@@ -467,6 +880,20 @@
         card.classList.toggle("active", match);
         card.setAttribute("aria-selected", match ? "true" : "false");
       });
+      // Keep the tint switch honest when the committed theme changes without a re-render.
+      const tintSwitch = containerEl.querySelector("#themeStudioTintSwitch");
+      if (tintSwitch) {
+        const allowed = Boolean(getMeta(committedId).allowsAdaptiveTint);
+        tintSwitch.disabled = !allowed;
+        tintSwitch.setAttribute("aria-disabled", allowed ? "false" : "true");
+        if (allowed) {
+          tintSwitch.style.removeProperty("opacity");
+          tintSwitch.style.removeProperty("cursor");
+        } else {
+          tintSwitch.style.opacity = "0.48";
+          tintSwitch.style.cursor = "not-allowed";
+        }
+      }
     }
 
     function previewTheme(id) {
@@ -481,7 +908,174 @@
       if (onCommit) onCommit(committedId);
     }
 
+    function bindCustomEvents() {
+      const panel = containerEl.querySelector(".theme-custom-panel");
+      if (!panel) return;
+
+      const enableSwitch = panel.querySelector("#customThemeEnableSwitch");
+      if (enableSwitch) {
+        enableSwitch.addEventListener("click", () => {
+          const nextOn = !customCfg.enabled;
+          enableSwitch.classList.toggle("on", nextOn);
+          enableSwitch.setAttribute("aria-checked", nextOn ? "true" : "false");
+          commitCustom({ enabled: nextOn }, { persist: true });
+        });
+      }
+
+      const chooseBtn = panel.querySelector("#customWallpaperChooseBtn");
+      const fileInput = panel.querySelector("#customWallpaperFileInput");
+      if (chooseBtn && fileInput) {
+        chooseBtn.addEventListener("click", () => fileInput.click());
+        fileInput.addEventListener("change", () => {
+          const file = fileInput.files && fileInput.files[0];
+          fileInput.value = "";
+          if (!file) return;
+          if (onUploadWallpaper) {
+            try { onUploadWallpaper(file); } catch (_) {}
+            return;
+          }
+          const reader = new FileReader();
+          reader.addEventListener("load", () => {
+            customWallpaperUrl = String(reader.result || "");
+            commitCustom({ wallpaper_source: "local" }, { persist: true, rerender: true });
+          });
+          reader.readAsDataURL(file);
+        });
+      }
+
+      const clearBtn = panel.querySelector("#customWallpaperClearBtn");
+      if (clearBtn) {
+        clearBtn.addEventListener("click", () => {
+          customWallpaperUrl = "";
+          commitCustom({ wallpaper_source: null }, { persist: true, rerender: true });
+          if (onClearWallpaper) {
+            try { onClearWallpaper(); } catch (_) {}
+          }
+        });
+      }
+
+      const urlInput = panel.querySelector("#customWallpaperUrlInput");
+      if (urlInput) {
+        urlInput.addEventListener("change", () => {
+          const val = String(urlInput.value || "").trim();
+          customWallpaperUrl = "";
+          commitCustom({ wallpaper_source: val || null }, { persist: true });
+        });
+      }
+
+      const alphaSlider = panel.querySelector("#customWallpaperAlpha");
+      if (alphaSlider) {
+        alphaSlider.addEventListener("input", () => {
+          const label = panel.querySelector("#customWallpaperAlphaVal");
+          if (label) label.textContent = `${alphaSlider.value}%`;
+          commitCustom({ wallpaper_alpha: Number(alphaSlider.value) / 100 }, { persist: false });
+        });
+        alphaSlider.addEventListener("change", () => {
+          commitCustom({ wallpaper_alpha: Number(alphaSlider.value) / 100 }, { persist: true });
+        });
+      }
+
+      const surfaceSlider = panel.querySelector("#customSurfaceAlpha");
+      if (surfaceSlider) {
+        surfaceSlider.addEventListener("input", () => {
+          const label = panel.querySelector("#customSurfaceAlphaVal");
+          if (label) label.textContent = `${surfaceSlider.value}%`;
+          commitCustom({ surface_alpha: Number(surfaceSlider.value) / 100 }, { persist: false });
+        });
+        surfaceSlider.addEventListener("change", () => {
+          commitCustom({ surface_alpha: Number(surfaceSlider.value) / 100 }, { persist: true });
+        });
+      }
+
+      const blurSlider = panel.querySelector("#customWallpaperBlur");
+      if (blurSlider) {
+        blurSlider.addEventListener("input", () => {
+          const label = panel.querySelector("#customWallpaperBlurVal");
+          if (label) label.textContent = `${blurSlider.value}px`;
+          commitCustom({ wallpaper_blur_px: Number(blurSlider.value) }, { persist: false });
+        });
+        blurSlider.addEventListener("change", () => {
+          commitCustom({ wallpaper_blur_px: Number(blurSlider.value) }, { persist: true });
+        });
+      }
+
+      const fitSelect = panel.querySelector("#customWallpaperFitSelect");
+      if (fitSelect) {
+        fitSelect.addEventListener("change", () => {
+          commitCustom({ wallpaper_fit: fitSelect.value }, { persist: true });
+        });
+      }
+
+      panel.querySelectorAll("[data-custom-color]").forEach((input) => {
+        const key = input.dataset.customColor;
+        input.addEventListener("input", () => commitCustom({ [key]: input.value }, { persist: false }));
+        input.addEventListener("change", () => commitCustom({ [key]: input.value }, { persist: true }));
+      });
+      panel.querySelectorAll("[data-custom-color-clear]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          commitCustom({ [btn.dataset.customColorClear]: null }, { persist: true, rerender: true });
+        });
+      });
+
+      const cssInput = panel.querySelector("#customCssInput");
+      if (cssInput) {
+        cssInput.addEventListener("input", () => commitCustom({ custom_css: cssInput.value || null }, { persist: false }));
+        cssInput.addEventListener("change", () => commitCustom({ custom_css: cssInput.value || null }, { persist: true }));
+      }
+
+      const resetBtn = panel.querySelector("#customThemeResetBtn");
+      if (resetBtn) {
+        resetBtn.addEventListener("click", () => {
+          customWallpaperUrl = "";
+          commitCustom(DEFAULT_CUSTOM_THEME, { persist: true, rerender: true });
+        });
+      }
+
+      const exportBtn = panel.querySelector("#customThemeExportBtn");
+      if (exportBtn) {
+        exportBtn.addEventListener("click", () => exportCustomThemeJson({ ...customCfg }));
+      }
+
+      const importBtn = panel.querySelector("#customThemeImportBtn");
+      const importInput = panel.querySelector("#customThemeImportInput");
+      if (importBtn && importInput) {
+        importBtn.addEventListener("click", () => importInput.click());
+        importInput.addEventListener("change", () => {
+          const file = importInput.files && importInput.files[0];
+          importInput.value = "";
+          if (!file) return;
+          const reader = new FileReader();
+          reader.addEventListener("load", () => {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(String(reader.result || ""));
+            } catch (_) {
+              parsed = null;
+            }
+            if (!parsed || typeof parsed !== "object") return;
+            commitCustom(normalizeCustomTheme(parsed), { persist: true, rerender: true });
+          });
+          reader.readAsText(file);
+        });
+      }
+    }
+
     function bindEvents() {
+      containerEl.querySelectorAll("[data-studio-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const next = btn.dataset.studioMode === "custom" ? "custom" : "presets";
+          if (next !== studioMode) {
+            studioMode = next;
+            render();
+          }
+        });
+      });
+
+      if (studioMode === "custom") {
+        bindCustomEvents();
+        return;
+      }
+
       containerEl.querySelectorAll("[data-theme-filter]").forEach((btn) => {
         btn.addEventListener("click", () => {
           activeFilter = btn.dataset.themeFilter || "all";
@@ -492,13 +1086,44 @@
       const grid = containerEl.querySelector(".theme-studio-grid");
       const cards = Array.from(containerEl.querySelectorAll(".theme-studio-card"));
 
+      // Columns are derived from the real layout so Up/Down move by one visual row.
+      // Falls back to 3 when layout metrics are unavailable (headless/zero rects).
+      function gridColumnCount() {
+        const first = cards[0];
+        if (!first || typeof first.getBoundingClientRect !== "function") return 3;
+        let firstRect = null;
+        try {
+          firstRect = first.getBoundingClientRect();
+        } catch (_) {
+          return 3;
+        }
+        const finite = (v) => typeof v === "number" && Number.isFinite(v);
+        const hasMetrics =
+          firstRect &&
+          finite(firstRect.top) &&
+          (firstRect.top !== 0 || firstRect.left !== 0 || firstRect.width !== 0 || firstRect.height !== 0);
+        if (!hasMetrics) return 3;
+        const firstTop = Math.round(firstRect.top);
+        let sameRow = 0;
+        cards.forEach((card) => {
+          let rect = null;
+          try {
+            rect = card.getBoundingClientRect();
+          } catch (_) {
+            return;
+          }
+          if (rect && finite(rect.top) && Math.round(rect.top) === firstTop) sameRow += 1;
+        });
+        return Math.max(1, sameRow || 3);
+      }
+
       cards.forEach((card, idx) => {
         const id = card.dataset.themeId;
         card.addEventListener("mouseenter", () => previewTheme(id));
         card.addEventListener("focus", () => previewTheme(id));
         card.addEventListener("click", () => commitTheme(id));
         card.addEventListener("keydown", (e) => {
-          const cols = 3;
+          const cols = gridColumnCount();
           let targetIdx = null;
           if (e.key === "ArrowRight") targetIdx = (idx + 1) % cards.length;
           else if (e.key === "ArrowLeft") targetIdx = (idx - 1 + cards.length) % cards.length;
@@ -509,11 +1134,6 @@
           else if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             commitTheme(id);
-            return;
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            previewTheme(committedId);
-            if (onEscape) onEscape();
             return;
           }
           if (targetIdx !== null && cards[targetIdx]) {
@@ -535,6 +1155,7 @@
       const tintSwitch = containerEl.querySelector("#themeStudioTintSwitch");
       if (tintSwitch) {
         tintSwitch.addEventListener("click", () => {
+          if (!getMeta(committedId).allowsAdaptiveTint) return;
           adaptiveTint = !adaptiveTint;
           tintSwitch.classList.toggle("on", adaptiveTint);
           tintSwitch.setAttribute("aria-checked", adaptiveTint ? "true" : "false");
@@ -543,6 +1164,26 @@
         });
       }
     }
+
+    function revertPreviewToCommitted() {
+      previewTheme(committedId);
+      customCfg = { ...committedCustom };
+      customWallpaperUrl = committedWallpaperUrl;
+      applyCustomTheme(committedCustom, { wallpaperUrl: committedWallpaperUrl });
+      if (studioMode === "custom") render();
+      if (onEscape) onEscape();
+    }
+
+    if (containerEl._rytmKeydownHandler) {
+      containerEl.removeEventListener("keydown", containerEl._rytmKeydownHandler);
+    }
+    const onContainerKeydown = (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      revertPreviewToCommitted();
+    };
+    containerEl._rytmKeydownHandler = onContainerKeydown;
+    containerEl.addEventListener("keydown", onContainerKeydown);
 
     render();
 
@@ -563,6 +1204,23 @@
       },
       getCommitted() {
         return committedId;
+      },
+      setCustomTheme(cfg, wallpaperUrl) {
+        customCfg = normalizeCustomTheme(cfg || DEFAULT_CUSTOM_THEME);
+        if (typeof wallpaperUrl === "string") customWallpaperUrl = wallpaperUrl;
+        committedCustom = { ...customCfg };
+        committedWallpaperUrl = customWallpaperUrl;
+        applyCustomTheme(customCfg, { wallpaperUrl: customWallpaperUrl });
+        if (studioMode === "custom") render();
+      },
+      getCustomTheme() {
+        return { ...customCfg };
+      },
+      setStudioMode(mode) {
+        const next = mode === "custom" ? "custom" : "presets";
+        if (next === studioMode) return;
+        studioMode = next;
+        render();
       },
       rerender: render
     };
@@ -615,6 +1273,9 @@
     setAdaptiveTint,
     getComputedColors,
     renderThemeStudioGrid,
+    DEFAULT_CUSTOM_THEME,
+    normalizeCustomTheme,
+    applyCustomTheme,
     onChange(fn) {
       if (typeof fn !== "function") return () => {};
       subscribers.add(fn);

@@ -27,6 +27,12 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
   - `SignalStage`: `{ "name": String, "detail": String, "quality_tier": "lossless" | "enhanced" | "high" | "source" }`
 - `{ "type": "video_sync", "payload": <VideoSyncFrame> }`
   - `VideoSyncFrame`: `{ "media_id": String, "sync_epoch": u64, "seq": u64, "media_pts_ms": u64, "rate": f32, "running": bool }`
+- `{ "type": "sleep_timer", "payload": <SleepTimerStatus> }`
+  - `SleepTimerStatus`: `{ "active": bool, "mode": String, "remaining_ms": u64, "fading": bool }` (`mode`: `"off" | "countdown" | "end_of_track"`)
+- `{ "type": "ui_command", "payload": { "request_id": String, "action": Value } }`
+  - Dispatched by `POST /api/ui/command`; `RYTM.domBridge.handleRemoteCommand` executes the Browser-Use DOM action on the active renderer and posts the result back to `POST /api/ui/command-result`.
+- `{ "type": "ai_step", "payload": Value }`
+  - Real-time AI Copilot progress / completion event (`AiStepEvent`: `{ "step": usize, "kind": "tool_start" | "tool_result" | "final" | "oauth_connected", "tool_name": Option<String>, "summary": String, "detail": Option<Value> }`, or mock step `{ "step_id": String, "tool": String, "status": String, "output": String }`). When `kind === "oauth_connected"`, the AI Copilot drawer refreshes `/api/ai/config` and shows `"OAuth connected!"` feedback.
 
 ## Official YouTube Music Login & Cloud Library
 - `GET /api/auth/status` -> `<AccountStatus>` (`{ signed_in, name, handle, email, avatar_url, is_premium, auth_source }`)
@@ -62,8 +68,27 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
     - `video_preferred_quality: String` (`#[serde(default = "default_video_quality")]`, default `"1080p"`)
     - `video_sync_native_audio: bool` (`#[serde(default = "default_true")]`, default `true`)
     - `ui_density: String` (`#[serde(default = "default_ui_density")]`, `"compact" | "standard" | "comfortable"`, default `"standard"`)
+    - `custom_theme: CustomThemeConfig` (`#[serde(default)]`)
+      - `enabled: bool` (default `false`)
+      - `wallpaper_source: Option<String>` (default `null`; `"local"`, `"memory"`, local file path, `https://...` URL, or `data:...` URI)
+      - `wallpaper_alpha: f32` (default `0.35`, `0.0..=1.0`)
+      - `wallpaper_blur_px: f32` (default `0.0`)
+      - `wallpaper_fit: String` (default `"cover"`)
+      - `surface_alpha: f32` (default `0.84`)
+      - `accent_hex: Option<String>` (default `null`, `#rrggbb`)
+      - `accent_secondary_hex: Option<String>` (default `null`, `#rrggbb`)
+      - `canvas_hex: Option<String>` (default `null`, `#rrggbb`)
+      - `custom_css: Option<String>` (default `null`)
   - Canonical Themes (`CANONICAL_THEMES`, 12 total): `studio-noir`, `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, `catppuccin-mocha`.
   - Legacy theme normalization (`normalize_theme_id`): `obsidian-vinyl` -> `studio-noir`, `kyoto-paper` -> `kyoto-washi`, `oled-pure` -> `oled-ink`, `phosphor-studio` -> `amber-tape`; unknown IDs -> `studio-noir`.
+- `GET /api/theme/wallpaper` -> raw wallpaper bytes with stored `Content-Type` and `Cache-Control: no-store` (`404 Not Found` if no wallpaper is stored)
+- `POST /api/theme/wallpaper` -> stores/imports a custom wallpaper (`DefaultBodyLimit` 16 MiB; raw body upload limit **15 MiB** / `15 * 1024 * 1024` bytes; dispatches on `Content-Type`):
+  - `application/json`: body `{ "path": String }` imports wallpaper from a local file path
+  - `image/*` or `application/octet-stream`: stores raw image bytes (empty body or `> 15 MiB` returns `400 Bad Request`)
+  - Unsupported `Content-Type` returns `400 Bad Request`
+  - Response: `{ "ok": true, "wallpaper_source": String }`
+- `DELETE /api/theme/wallpaper` -> clears the stored wallpaper (idempotent) -> `{ "ok": true }`
+- `POST /api/axis` (body `{ "axis": "music" | "youtube" }`) -> switches the active axis without modifying playback state -> `<PlaybackSnapshot>` (`422 Unprocessable Entity` on unknown axis)
 - `GET /api/audio/devices` -> `{ "active_device": String, "exclusive_active": bool, "devices": Vec<AudioDeviceInfo> }`
   - `AudioDeviceInfo`: `{ "id": String, "name": String, "is_default": bool, "supported_rates": Vec<u32>, "supports_exclusive": bool }`
 - `POST /api/audio/output` (body `{ "device_id": Option<String>, "exclusive": bool }`) -> `{ "active_device": String, "exclusive_active": bool, "devices": Vec<AudioDeviceInfo> }`
@@ -82,7 +107,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 
 ## YouTube Cinema Axis (`rustyoutube`)
 Return `403 Forbidden` `{ "error": "youtube_axis_disabled" }` if `!youtube_axis_enabled` or compiled without `rustyoutube` feature.
-- `GET /api/youtube/home?hide_shorts=<bool>` -> `<YouTubeHomeData>` (`{ "sections": [{ "title": String, "items": Vec<VideoItem> }] }`; `hide_shorts` defaults to `AppConfig.hide_shorts`, which is `true`)
+- `GET /api/youtube/home?hide_shorts=<bool>&continuation=<token>` -> `<YouTubeHomeData>` (`{ "sections": [{ "title": String, "items": Vec<VideoItem> }], "continuation"?: String }`; `hide_shorts` defaults to `AppConfig.hide_shorts`, which is `true`; non-empty `continuation` pages the next home items, empty falls back to the initial home feed)
 - `GET /api/youtube/search?q=<query>&hide_shorts=<bool>` -> `{ "query": String, "items": Vec<VideoItem> }` (`hide_shorts` defaults to `AppConfig.hide_shorts`, which is `true`)
 - `GET /api/youtube/video/:id` -> `<VideoDetails>` (`{ "video": VideoItem, "related": Vec<VideoItem>, "has_music_counterpart": bool, "captions": Vec<CaptionTrack>, "like_count_text": Option<String>, "subscriber_count_text": Option<String>, "is_live": bool }`; `related` respects `AppConfig.hide_shorts`)
 - `GET /api/youtube/streams/:id` -> `<VideoStreamCatalog>` (`{ "video_id": String, "formats": Vec<VideoFormatInfo>, "best_audio_itag": Option<u32>, "captions": Vec<CaptionTrack>, "expires_in_secs": u64 }`)
@@ -129,9 +154,12 @@ Endpoints:
 - `GET /api/player/sleep-timer` -> `<SleepTimerStatus>` (`{ "active": bool, "mode": String, "remaining_ms": u64, "fading": bool }`)
 - `POST /api/player/sleep-timer` (body `{ "mode": String, "minutes": Option<u32> }`) -> `<SleepTimerStatus>`
 - `POST /api/player/play-file` (body `{ "path": String }`) -> `<PlaybackSnapshot>`
-- `GET /api/player/queue` -> `<QueueState>`
+- `GET /api/player/queue` -> `<QueueState>` (`{ "items": Vec<Track>, "current_index": Option<usize>, "shuffle": bool, "repeat": RepeatMode, "autoplay_radio": bool }`)
+  - `RepeatMode`: `"off" | "all" | "one"` (default `"off"`; `"one"` repeats the current track on automatic end-of-track while explicit `POST /api/player/next` still advances past the focused track and wraps at end)
 - `POST /api/player/queue` (body `{ "tracks": Vec<Track>, "play_now": Option<bool>, "shuffle": Option<bool>, "repeat": Option<RepeatMode>, "autoplay_radio": Option<bool> }`) -> `<QueueState>`
+  - When `play_now` is `true` and `tracks` is non-empty, replaces the entire queue with `tracks` and starts playing from index `0`; when `false` or omitted, appends `tracks` to the existing queue.
 - `PUT /api/player/queue` (body `{ "from_index": usize, "to_index": usize }`) -> `<QueueState>`
+- `DELETE /api/player/queue` -> clears every queued item and sets `current_index` to `null` (idempotent; preserves `shuffle`, `repeat`, `autoplay_radio`) -> `<QueueState>`
 - `DELETE /api/player/queue/:index` -> `<QueueState>`
 - `POST /api/handoff` (body `{ "to_axis": AppAxis, "media_id": Option<String>, "position_ms": Option<u64> }`) -> `<PlaybackSnapshot>` (omitting `position_ms` during a same-ID `Music <-> YouTube` switch preserves the running native audio clock, queue, and A-B loop with zero restart)
 
@@ -145,6 +173,7 @@ Endpoints:
 - `GET /api/library/playlists` -> `{ "playlists": Vec<Playlist> }`
 - `POST /api/library/playlists` (body `{ "name": String, "description": Option<String>, "tracks": Option<Vec<Track>> }`) -> `<Playlist>`
 - `POST /api/library/playlists/:id/tracks` (body `{ "track": Track }`) -> `<Playlist>`
+- `DELETE /api/library/playlists/{id}/tracks/{track_id}` -> removes the track with `track_id` from playlist `id` and returns updated `<Playlist>` (`404 Not Found` if playlist or track is missing)
 - `DELETE /api/library/playlists/:id` -> `{ "ok": true }`
 - `GET /api/library/playlists/:id/export?format=m3u8|json` -> text/m3u8 or json download
 - `GET /api/library/history` -> `{ "tracks": Vec<Track> }`
@@ -153,6 +182,51 @@ Endpoints:
 - `DELETE /api/library/cache` -> `<CacheSummary>`
 - `GET /api/lyrics/:id?title=...&artist=...&duration_ms=...` -> `<LyricsBundle>`
 - `GET /api/sponsorblock/:id?axis=music|youtube` -> `{ "segments": Vec<SponsorSegment> }`
+
+### Cloud Playlist Mutations (Official YouTube Music Account)
+- `POST /api/library/cloud-playlists`
+  - Request body: `{ "title": String, "description"?: String, "privacy"?: "PRIVATE" | "UNLISTED" | "PUBLIC" | "private" | "unlisted" | "public", "video_ids"?: Vec<String> }` (`title.trim()` must be non-empty or returns `400 Bad Request`; `description` defaults to `""`, `privacy` defaults to `"PRIVATE"`, `video_ids` defaults to `[]`).
+  - Response: `{ "ok": true, "id": String, "title": String, "description": String, "privacy": String, "video_ids": Vec<String>, "items": [{ "video_id": String, "set_video_id": String }] }`
+- `POST /api/library/cloud-playlists/:id/tracks`
+  - Request body: `{ "video_ids": Vec<String> }`
+  - Response: `{ "ok": true, "playlist_id": String, "added": usize, "total": usize, "items": [{ "video_id": String, "set_video_id": String }] }` (`404 Not Found` if playlist is missing)
+- `DELETE /api/library/cloud-playlists/:id/tracks/:video_id?set_video_id=<set_video_id>`
+  - Query: optional `set_video_id: String` to disambiguate duplicate tracks on YouTube Music
+  - Response: `{ "ok": true }` (`404 Not Found` if playlist or track is missing)
+
+## AI Copilot, Credentials & Browser-Use Bridge
+Provider settings (`AiProviderSettings`):
+- `provider`: `"openai_oauth" | "openai_api" | "openrouter" | "gemini_api" | "anthropic_api" | "ollama" | "custom_openai_compatible"`
+- `model`: `String`
+- `base_url`: `Option<String>` (optional override; required for `custom_openai_compatible`, defaults to `http://127.0.0.1:11434/v1` for `ollama`)
+- `oauth_client_id`: `Option<String>` (required for `openai_oauth` PKCE)
+- `oauth_authorize_url`: `Option<String>`
+- `oauth_token_url`: `Option<String>`
+- `oauth_scopes`: `Option<String>`
+- `max_steps`: `usize` (default `8`, clamped `1..=16`)
+- `confirm_destructive`: `bool` (default `true`)
+
+Credentials are encrypted via Windows DPAPI in `ai-secrets.dpapi` (`AI_SECRETS_FILE`); external CLI or browser auth caches are never accessed.
+
+Endpoints:
+- `GET /api/ai/config` -> `{ "provider": AiProviderKind, "model": String, "base_url": Option<String>, "oauth_client_id"?: Option<String>, "has_credentials": bool, "oauth_connected": bool, "connected": bool }`
+- `PUT /api/ai/config` (body partial or full config JSON: `provider`, `model`, `base_url`, `oauth_client_id`, etc.) -> updated config JSON
+- `POST /api/ai/credentials` (body `{ "provider"?: String, "model"?: String, "base_url"?: Option<String>, "api_key"?: String, "oauth_client_id"?: String }`) -> `{ "ok": true, "provider": String, "model": String, "base_url": Option<String>, "has_credentials": bool, "oauth_connected": bool, "connected": bool }`
+- `DELETE /api/ai/credentials?provider=<provider>` (optional `?provider=` filter) -> `{ "ok": true, "provider": String, "model": String, "base_url": Option<String>, "has_credentials": bool, "oauth_connected": bool, "connected": bool }`
+- `POST /api/ai/oauth/start` (body `{ "provider"?: "openai_oauth" | "openrouter", "model"?: String, "oauth_client_id"?: String }`) -> starts a loopback `127.0.0.1` PKCE S256 OAuth flow -> `{ "ok": bool, "provider": String, "model": String, "auth_url"?: String, "url"?: String, "connected"?: bool, "mode"?: String, "message"?: String }`
+- `POST /api/ai/run` (body `{ "prompt": String, "snapshot"?: Value, "provider"?: String }`; empty `prompt` returns `400 Bad Request`) -> runs multi-turn tool loop, streams `WsEvent::AiStep`, and returns `{ "ok": true, "reply": String, "steps": Vec<AiStepEvent>, "tool_calls_executed"?: usize, "provider"?: String, "model"?: String }`
+- `POST /api/ui/command` (body UI action JSON `{ "type": "snapshot" | "click" | "type" | "select" | "scroll" | "navigate" | "wait", ... }` or `{ "action": { ... } }`; `snapshot` supports `maxElements` in `1..=500`, `click`/`type`/`select` accept `ref` (`data-ai-ref`) or `selector` / `matchText`, `scroll` accepts `deltaY` / `target` / `to`, `navigate` accepts `view` / `axis`, `wait` accepts `ms` in `0..=5000`) -> emits `WsEvent::UiCommand { request_id, action }` -> `{ "ok": bool, "request_id": String, "dispatched"?: bool, "action"?: Value, "result"?: Value, "error"?: Option<String>, "snapshot"?: Value }`
+- `POST /api/ui/command-result` (body `{ "request_id": Option<String>, "ok": bool, "result": Option<Value>, "error"?: Option<String>, "snapshot"?: Value }`) -> `{ "ok": true }`
+
+## Model Context Protocol (MCP)
+UltraFastYT exposes the same 18 tools and 4 resources over both stdio (`UltraFastYT.exe mcp [--url <URL>] [--token <TOKEN>]`, newline-delimited JSON-RPC 2.0) and authenticated HTTP:
+- `POST /mcp` (requires `X-Rytm-Token` or `?token=`, returns `401 Unauthorized` if missing/invalid)
+  - Request body: JSON-RPC 2.0 object `{ "jsonrpc": "2.0", "id"?: Value, "method": String, "params"?: Value }`
+  - Supported protocol versions: `"2025-03-26"` (default) and `"2024-11-05"` (compat)
+  - Supported methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`
+  - Response: `200 OK` JSON-RPC 2.0 response `{ "jsonrpc": "2.0", "id": Value, "result" | "error": Value }`, or `204 No Content` with empty body for notifications (requests omitting `id`)
+- Exposed tools (18): `get_player_state`, `control_playback`, `search_music`, `play_music`, `search_youtube`, `play_youtube_video`, `get_charts`, `get_lyrics`, `list_playlists`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`, `set_eq`, `set_theme`, `ui_snapshot`, `ui_act`, `run_ai_task`.
+- Exposed resources (4): `ultrafastyt://state`, `ultrafastyt://queue`, `ultrafastyt://playlists`, `ultrafastyt://ui/tree`.
 
 ## Native Desktop Bridge (WebView2 `window.ipc.postMessage`)
 UI sends JSON string `{ "cmd": "...", ... }` to `wry` IPC handler:
@@ -163,4 +237,6 @@ UI sends JSON string `{ "cmd": "...", ... }` to `wry` IPC handler:
 - `mini_mode` (`{ "enabled": bool }`) -> resizes/positions window to `360x112` always-on-top compact pill, or restores normal size
 - `hibernate` -> destroys WebView2 instance while keeping Rust audio/tray/SMTC alive
 - `open_login` -> opens the isolated official Google/YouTube Music sign-in WebView2 window
+- `switch_account` -> opens the isolated WebView2 window on Google `AccountChooser` to pick/switch accounts
+- `fullscreen` (`{ "enabled": Option<bool> }`) -> sets or toggles borderless fullscreen on the main window
 - `sign_out` -> clears the DPAPI session and isolated login WebView2 browsing data

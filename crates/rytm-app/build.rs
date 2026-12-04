@@ -8,6 +8,8 @@ fn main() {
         let arg = format!("/MANIFESTINPUT:{}", manifest.display());
         println!("cargo:rustc-link-arg-bin=rytm=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=rytm={arg}");
+        println!("cargo:rustc-link-arg-bin=UltraFastYT=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=UltraFastYT={arg}");
         if std::env::var_os("CARGO_FEATURE_RUSTYOUTUBE").is_some() {
             println!("cargo:rustc-link-arg-bin=ryt=/MANIFEST:EMBED");
             println!("cargo:rustc-link-arg-bin=ryt={arg}");

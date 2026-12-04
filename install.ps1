@@ -2,12 +2,20 @@
 
 <#
 .SYNOPSIS
-    Installs RustYouTubeMusic (rytm) from GitHub Releases.
+    Installs RustYouTubeMusic / UltraFastYT from GitHub Releases.
 
 .DESCRIPTION
     Downloads the release ZIP for the requested version, verifies it against
-    SHA256SUMS.txt, installs the binaries to %LOCALAPPDATA%\RustYouTubeMusic\bin,
-    and manages the user PATH and the startup registry key.
+    SHA256SUMS.txt, and installs the binaries (UltraFastYT.exe, rytm.exe and,
+    in the full build, ryt.exe) to %LOCALAPPDATA%\RustYouTubeMusic\bin.
+    It stops running UltraFastYT/rytm/ryt processes before replacing binaries,
+    creates UltraFastYT desktop and Start Menu shortcuts, manages the user
+    PATH, and registers UltraFastYT.exe for startup.
+
+    Download and unpack staging lives in a hidden .staging-* folder inside the
+    install directory, never in %TEMP%, so no executables are written to
+    %TEMP%. This script never uses -WindowStyle Hidden and never launches the
+    app minimized or hidden.
 
 .PARAMETER NoStartup
     Do not create the startup registry entry.
@@ -57,6 +65,7 @@ $Repo = 'yebisu0529-ship-it/RustYouTubeMusic'
 $RepoUrl = "https://github.com/$Repo"
 $LatestDownloadBase = "$RepoUrl/releases/latest/download"
 $RunKeyName = 'RustYouTubeMusic'
+$AppNames = @('UltraFastYT', 'rytm', 'ryt')
 
 function Resolve-ReleaseVersion {
     param([string]$Requested)
@@ -126,7 +135,70 @@ function Set-UserPathValue {
     }
 }
 
+function Send-EnvironmentChangeNotification {
+    # Best effort broadcast so running shells and Explorer notice the PATH change.
+    try {
+        if (-not ('UltraFastYTInstall.NativeMethods' -as [type])) {
+            Add-Type -Namespace UltraFastYTInstall -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        $null = [UltraFastYTInstall.NativeMethods]::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+    } catch {
+        # New terminals still pick the PATH change up from the registry.
+    }
+}
+
+function Stop-RunningAppProcesses {
+    # Graceful close first, then force, so binaries are never replaced or
+    # deleted while a running UltraFastYT/rytm/ryt keeps them locked.
+    $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+    if ($running.Count -eq 0) { return }
+
+    $seen = @($running | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
+    Write-Host ('Stopping running processes: {0} ...' -f ($seen -join ', '))
+
+    foreach ($process in $running) {
+        try {
+            if (-not $process.HasExited) { $null = $process.CloseMainWindow() }
+        } catch {
+            # Windowless or already exiting process, the wait below handles it.
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(5)
+    do {
+        Start-Sleep -Milliseconds 250
+        $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+    } until ($running.Count -eq 0 -or (Get-Date) -ge $deadline)
+
+    if ($running.Count -gt 0) {
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function New-AppShortcut {
+    param([string]$ShortcutPath, [string]$TargetPath, [string]$WorkingDirectory)
+
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($ShortcutPath)
+    $shortcut.TargetPath = $TargetPath
+    $shortcut.WorkingDirectory = $WorkingDirectory
+    $shortcut.IconLocation = ('{0},0' -f $TargetPath)
+    $shortcut.Description = 'UltraFastYT - YouTube & YouTube Music'
+    # Window style is deliberately left at its Normal default: never hidden, never minimized.
+    $shortcut.Save()
+    Write-Host "Shortcut created: $ShortcutPath"
+}
+
 if ($Uninstall) {
+    # Safety net for the branded binary: uninstall.ps1 stops rytm/ryt itself,
+    # UltraFastYT is stopped here so the bin folder is never locked.
+    Stop-RunningAppProcesses
+
     $localUninstaller = $null
     if ($PSScriptRoot) {
         $candidate = Join-Path $PSScriptRoot 'uninstall.ps1'
@@ -138,6 +210,7 @@ if ($Uninstall) {
         $tempUninstaller = Join-Path ([System.IO.Path]::GetTempPath()) ('rytm-uninstall-' + [Guid]::NewGuid().ToString('N') + '.ps1')
         Write-Host "Downloading uninstall.ps1 from $LatestDownloadBase ..."
         Invoke-WebRequest -UseBasicParsing -Uri "$LatestDownloadBase/uninstall.ps1" -OutFile $tempUninstaller
+        Unblock-File -LiteralPath $tempUninstaller -ErrorAction SilentlyContinue
         try {
             & $tempUninstaller -InstallDir $InstallDir
         } finally {
@@ -147,6 +220,7 @@ if ($Uninstall) {
     return
 }
 
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $Version = Resolve-ReleaseVersion -Requested $Version
 $artifactSuffix = ''
 if ($MusicOnly) { $artifactSuffix = '-musiconly' }
@@ -154,7 +228,10 @@ $zipName = "RustYouTubeMusic-v$Version-x86_64-pc-windows-msvc$artifactSuffix.zip
 $tag = "v$Version"
 $downloadBase = "$RepoUrl/releases/download/$tag"
 
-$stage = Join-Path ([System.IO.Path]::GetTempPath()) ('rytm-install-' + [Guid]::NewGuid().ToString('N'))
+# Stage the download and the unpack inside the install tree, never in %TEMP%:
+# the ZIP contains executables and must not be unpacked into %TEMP%.
+New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+$stage = Join-Path $InstallDir ('.staging-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 Write-Host "Downloading $zipName from $downloadBase ..."
@@ -183,7 +260,22 @@ if (-not (Test-Path -LiteralPath $srcBin)) {
 
 $destBin = Join-Path $InstallDir 'bin'
 New-Item -ItemType Directory -Path $destBin -Force | Out-Null
-Copy-Item -Path (Join-Path $srcBin '*') -Destination $destBin -Force
+
+# Stop running copies first so the exes are not locked while replaced.
+Stop-RunningAppProcesses
+
+$maxCopyAttempts = 3
+for ($attempt = 1; $attempt -le $maxCopyAttempts; $attempt++) {
+    try {
+        Copy-Item -Path (Join-Path $srcBin '*') -Destination $destBin -Force -ErrorAction Stop
+        break
+    } catch {
+        if ($attempt -eq $maxCopyAttempts) { throw }
+        Write-Host 'Copy failed, retrying after stopping running processes ...'
+        Stop-RunningAppProcesses
+        Start-Sleep -Milliseconds 750
+    }
+}
 
 foreach ($docName in @('README.md', 'README.ja.md', 'LICENSE')) {
     $docPath = Join-Path $unpacked $docName
@@ -199,6 +291,7 @@ if (-not $NoPath) {
     $alreadyListed = @($entries | Where-Object { $_.TrimEnd('\') -ieq $destBin.TrimEnd('\') })
     if ($alreadyListed.Count -eq 0) {
         Set-UserPathValue -NewPath (($entries + $destBin) -join ';')
+        Send-EnvironmentChangeNotification
         Write-Host "Added $destBin to the user PATH. Open a new terminal to use the rytm command."
     } else {
         Write-Host "$destBin is already on the user PATH."
@@ -208,22 +301,44 @@ if (-not $NoPath) {
 }
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$ultrafastytExe = Join-Path $destBin 'UltraFastYT.exe'
 $rytmExe = Join-Path $destBin 'rytm.exe'
+if (-not (Test-Path -LiteralPath $rytmExe)) {
+    throw "rytm.exe was not found at $rytmExe"
+}
+if (-not (Test-Path -LiteralPath $ultrafastytExe)) {
+    throw "UltraFastYT.exe was not found at $ultrafastytExe"
+}
+
 if (-not $NoStartup) {
-    if (-not (Test-Path -LiteralPath $rytmExe)) {
-        throw "rytm.exe was not found at $rytmExe"
-    }
     New-Item -Path $runKey -Force | Out-Null
-    Set-ItemProperty -Path $runKey -Name $RunKeyName -Value ('"{0}"' -f $rytmExe)
-    Write-Host 'Startup registry entry created.'
+    Set-ItemProperty -Path $runKey -Name $RunKeyName -Value ('"{0}"' -f $ultrafastytExe)
+    Write-Host 'Startup registry entry created for UltraFastYT.exe.'
 } else {
     Write-Host 'Skipping the startup registry entry (-NoStartup).'
+}
+
+$desktopDir = [Environment]::GetFolderPath('Desktop')
+if ($desktopDir) {
+    New-AppShortcut -ShortcutPath (Join-Path $desktopDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
+} else {
+    Write-Warning 'Desktop folder could not be resolved, desktop shortcut skipped.'
+}
+
+$programsDir = [Environment]::GetFolderPath('Programs')
+if ($programsDir) {
+    $startMenuDir = Join-Path $programsDir 'RustYouTubeMusic'
+    New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
+    New-AppShortcut -ShortcutPath (Join-Path $startMenuDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
+} else {
+    Write-Warning 'Start Menu Programs folder could not be resolved, Start Menu shortcut skipped.'
 }
 
 Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ''
-Write-Host "RustYouTubeMusic v$Version installed."
+Write-Host "UltraFastYT v$Version installed."
 Write-Host "  Binaries : $destBin"
+Write-Host '  Shortcuts: Desktop\UltraFastYT.lnk and Start Menu\RustYouTubeMusic\UltraFastYT.lnk'
 Write-Host '  Try      : rytm status'
 Write-Host "  Release  : $RepoUrl/releases/tag/$tag"

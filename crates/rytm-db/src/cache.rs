@@ -2,13 +2,20 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use parking_lot::Mutex;
 use rytm_core::CacheSummary;
 
 use crate::error::{DbError, Result};
 use crate::library::LibraryDb;
+
+/// Monotonic sequence mixed into `.part` filenames so concurrent writers in
+/// the same process never collide on a shared staging path.
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One megabyte in bytes, the unit of the `max_mb` budget.
 const BYTES_PER_MB: u64 = 1_048_576;
@@ -18,12 +25,14 @@ const BYTES_PER_MB: u64 = 1_048_576;
 const STALE_PART_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Serves cached audio files from `<data_dir>/cache/audio` under an LRU byte
-/// budget. Cheap to clone; every clone shares the caller's [`LibraryDb`].
+/// budget. Cheap to clone; every clone shares the caller's [`LibraryDb`] and
+/// cache mutation lock.
 #[derive(Clone)]
 pub struct AudioCacheManager {
     cache_dir: PathBuf,
     max_bytes: u64,
     db: LibraryDb,
+    lock: Arc<Mutex<()>>,
 }
 
 impl AudioCacheManager {
@@ -37,6 +46,7 @@ impl AudioCacheManager {
             cache_dir,
             max_bytes: max_mb.saturating_mul(BYTES_PER_MB),
             db,
+            lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -63,46 +73,34 @@ impl AudioCacheManager {
     ) -> Result<PathBuf> {
         let file_name = format!("{}.{}", sanitize_component(id), sanitize_ext(ext));
         let final_path = self.cache_dir.join(&file_name);
-        let part_path = self.cache_dir.join(format!("{file_name}.part"));
+        let part_path = self.cache_dir.join(unique_part_filename(&file_name));
 
-        fs::write(&part_path, bytes)?;
-        // The rename replaces an existing destination and never leaves a
-        // half-written final file behind.
-        rename_with_av_retry(&part_path, &final_path)?;
-
-        // A changed extension orphans the previous file name: drop it.
-        if let Ok(Some(previous)) = self.db.cache_entry(id) {
-            if previous.file_name != file_name {
-                let previous_path = self.cache_dir.join(&previous.file_name);
-                let _ = fs::remove_file(&previous_path);
-            }
+        if let Err(err) = fs::write(&part_path, bytes) {
+            let _ = fs::remove_file(&part_path);
+            return Err(err.into());
         }
 
-        self.db
-            .cache_record(id, &file_name, bytes.len() as u64, mime)?;
-        // The entry is already on disk and in the index: a transient LRU
-        // failure (e.g. a cached file still held by a player) must not abort
-        // an already-committed entry.
-        if let Err(err) = self.enforce_lru() {
-            tracing::warn!(
-                id = %id,
-                error = %err,
-                "audio cache LRU enforcement failed after commit; keeping committed entry"
-            );
-        }
+        let _guard = self.lock.lock();
+        commit_part_and_index(
+            &self.db,
+            &self.cache_dir,
+            self.max_bytes,
+            id,
+            &file_name,
+            bytes.len() as u64,
+            mime,
+            &part_path,
+            &final_path,
+        )?;
         Ok(final_path)
     }
 
     /// Opens an incremental cache write for `track_id`: chunks land in
-    /// `<id>.<ext>.part` (the extension is derived from `mime_type`), and
-    /// [`StreamingCachePart::finish`] commits them with an atomic rename
+    /// `<id>.<ext>.<pid>.<seq>.part` (the extension is derived from `mime_type`),
+    /// and [`StreamingCachePart::finish`] commits them with an atomic rename
     /// plus an index upsert — the same commit path as
     /// [`Self::write_cached_bytes`]. Dropping the part uncommitted deletes
     /// the `.part` file and leaves the index untouched.
-    ///
-    /// An existing `.part` file for the id (left by a crashed run or a
-    /// restarted stream) is truncated; the caller must serialize parts per
-    /// id, since two open parts would append to the same `.part` file.
     pub fn begin_streaming_part(
         &self,
         track_id: &str,
@@ -114,10 +112,11 @@ impl AudioCacheManager {
             sanitize_ext(ext_from_mime(mime_type))
         );
         let final_path = self.cache_dir.join(&file_name);
-        let part_path = self.cache_dir.join(format!("{file_name}.part"));
+        let part_path = self.cache_dir.join(unique_part_filename(&file_name));
         let file = fs::File::create(&part_path)?;
         Ok(StreamingCachePart {
             db: self.db.clone(),
+            lock: Arc::clone(&self.lock),
             cache_dir: self.cache_dir.clone(),
             max_bytes: self.max_bytes,
             track_id: track_id.to_string(),
@@ -135,6 +134,7 @@ impl AudioCacheManager {
     /// order on every hit. A `None` also heals an index row whose file
     /// vanished outside the manager.
     pub fn get_cached_file(&self, id: &str) -> Option<(PathBuf, String)> {
+        let _guard = self.lock.lock();
         let entry = match self.db.cache_entry(id) {
             Ok(Some(entry)) => entry,
             Ok(None) => return None,
@@ -172,6 +172,7 @@ impl AudioCacheManager {
     /// Deletes every file in the cache directory (including stale `.part`
     /// leftovers) and clears the index.
     pub fn clear_all(&self) -> Result<()> {
+        let _guard = self.lock.lock();
         fs::create_dir_all(&self.cache_dir)?;
         for entry in fs::read_dir(&self.cache_dir)? {
             let path = entry?.path();
@@ -181,12 +182,6 @@ impl AudioCacheManager {
         }
         self.db.cache_clear()?;
         Ok(())
-    }
-
-    /// Evicts entries in least-recently-accessed order until the total fits
-    /// the budget. A budget of 0 keeps everything.
-    fn enforce_lru(&self) -> Result<()> {
-        enforce_lru_db(&self.db, &self.cache_dir, self.max_bytes)
     }
 }
 
@@ -201,6 +196,7 @@ impl AudioCacheManager {
 /// untouched, so a cancelled stream never leaves a half-written entry behind.
 pub struct StreamingCachePart {
     db: LibraryDb,
+    lock: Arc<Mutex<()>>,
     cache_dir: PathBuf,
     max_bytes: u64,
     track_id: String,
@@ -226,8 +222,7 @@ impl StreamingCachePart {
 
     /// Flushes and commits the streamed bytes: atomic rename onto the final
     /// file name, index upsert, then LRU enforcement. If `finish` fails, the
-    /// `.part` file is removed by the subsequent drop and the index stays
-    /// untouched.
+    /// `.part` file is removed and the index stays untouched.
     pub fn finish(mut self) -> Result<PathBuf> {
         let mut file = self.file.take().ok_or_else(|| {
             DbError::Io(std::io::Error::other("streaming cache part already finished"))
@@ -235,34 +230,20 @@ impl StreamingCachePart {
         file.flush()?;
         drop(file); // release the write handle before the rename
 
-        rename_with_av_retry(&self.part_path, &self.final_path)?;
-
-        // A changed extension orphans the previous file name: drop it.
-        if let Ok(Some(previous)) = self.db.cache_entry(&self.track_id) {
-            if previous.file_name != self.file_name {
-                let previous_path = self.cache_dir.join(&previous.file_name);
-                let _ = fs::remove_file(&previous_path);
-            }
-        }
-
-        self.db.cache_record(
+        let _guard = self.lock.lock();
+        commit_part_and_index(
+            &self.db,
+            &self.cache_dir,
+            self.max_bytes,
             &self.track_id,
             &self.file_name,
             self.written,
             &self.mime_type,
+            &self.part_path,
+            &self.final_path,
         )?;
         self.committed = true;
 
-        // The entry is already on disk and in the index: a transient LRU
-        // failure (e.g. a cached file still held by a player) must not abort
-        // an already-committed entry.
-        if let Err(err) = enforce_lru_db(&self.db, &self.cache_dir, self.max_bytes) {
-            tracing::warn!(
-                id = %self.track_id,
-                error = %err,
-                "audio cache LRU enforcement failed after streaming commit; keeping committed entry"
-            );
-        }
         // `StreamingCachePart` implements `Drop`, so no field may be moved
         // out; the path is cloned instead.
         Ok(self.final_path.clone())
@@ -295,9 +276,60 @@ impl Drop for StreamingCachePart {
     }
 }
 
+/// Builds a per-writer `.part` filename (`<base>.<ext>.<pid>.<seq>.part`).
+fn unique_part_filename(file_name: &str) -> String {
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{file_name}.{}.{seq}.part", std::process::id())
+}
+
+/// Atomically renames `part_path` into `final_path`, records the entry in the
+/// index, removes any safe superseded file after the DB commit succeeds, and
+/// enforces the LRU budget. Callers must hold the shared cache lock.
+#[allow(clippy::too_many_arguments)]
+fn commit_part_and_index(
+    db: &LibraryDb,
+    cache_dir: &Path,
+    max_bytes: u64,
+    id: &str,
+    file_name: &str,
+    size_bytes: u64,
+    mime: &str,
+    part_path: &Path,
+    final_path: &Path,
+) -> Result<()> {
+    if let Err(err) = rename_with_av_retry(part_path, final_path) {
+        let _ = fs::remove_file(part_path);
+        return Err(err.into());
+    }
+
+    let previous = db.cache_entry(id).ok().flatten();
+    db.cache_record(id, file_name, size_bytes, mime)?;
+
+    // Delete an orphaned file from a previous extension only after the new
+    // index row is durably recorded and the stored filename is verified safe.
+    if let Some(previous) = previous {
+        if previous.file_name != file_name && is_safe_cache_filename(&previous.file_name) {
+            let previous_path = cache_dir.join(&previous.file_name);
+            let _ = fs::remove_file(&previous_path);
+        }
+    }
+
+    // The entry is already on disk and in the index: a transient LRU
+    // failure (e.g. a cached file still held by a player) must not abort
+    // an already-committed entry.
+    if let Err(err) = enforce_lru_db(db, cache_dir, max_bytes) {
+        tracing::warn!(
+            id = %id,
+            error = %err,
+            "audio cache LRU enforcement failed after commit; keeping committed entry"
+        );
+    }
+    Ok(())
+}
+
 /// Evicts entries in least-recently-accessed order until the total fits
-/// `max_bytes`. A budget of 0 keeps everything. Shared by whole-buffer
-/// writes and streaming commits.
+/// `max_bytes`. A budget of 0 keeps everything. Callers must hold the shared
+/// cache lock.
 fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()> {
     if max_bytes == 0 {
         return Ok(());
@@ -314,6 +346,7 @@ fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()
                 file_name = %entry.file_name,
                 "skipping unsafe cache filename during eviction"
             );
+            total = total.saturating_sub(entry.size_bytes);
             db.cache_remove(&entry.id)?;
             continue;
         }
@@ -418,7 +451,8 @@ fn ext_from_mime(mime: &str) -> &'static str {
 
 /// Strips path separators, control characters, Windows reserved device names,
 /// and characters Windows cannot store in file names, so an id can never escape
-/// the cache directory.
+/// the cache directory. Whenever normalization changes the raw id, appends a
+/// short deterministic hex suffix so distinct ids never collide on disk.
 fn sanitize_component(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -429,13 +463,30 @@ fn sanitize_component(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() {
+    let mut modified = trimmed != raw;
+    let base = if trimmed.is_empty() {
+        modified = true;
         "_".to_string()
     } else if is_windows_reserved_name(trimmed) {
+        modified = true;
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
+    };
+    if modified {
+        format!("{base}-{:08x}", short_fnv1a_32(raw.as_bytes()))
+    } else {
+        base
     }
+}
+
+fn short_fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((hash >> 32) ^ hash) as u32
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
@@ -469,7 +520,11 @@ fn is_windows_reserved_name(name: &str) -> bool {
 }
 
 fn is_safe_cache_filename(name: &str) -> bool {
-    !name.is_empty() && !name.contains(['/', '\\', '\0']) && !name.contains("..")
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let components: Vec<Component<'_>> = Path::new(name).components().collect();
+    matches!(components.as_slice(), [Component::Normal(_)])
 }
 
 /// Keeps only the ASCII alphanumeric characters of a file extension.
@@ -731,8 +786,8 @@ mod tests {
         let dir = tempdir()?;
         let cache = manager(dir.path(), 4);
 
-        let part_path = dir.path().join("cache").join("audio").join("s1.m4a.part");
         let mut part = cache.begin_streaming_part("s1", "audio/mp4")?;
+        let part_path = part.part_path.clone();
         part.write_chunk(b"AAAA")?;
         part.write_chunk(b"BBBB")?;
         assert!(part_path.exists());
@@ -757,9 +812,10 @@ mod tests {
         let dir = tempdir()?;
         let cache = manager(dir.path(), 4);
 
-        let part_path = dir.path().join("cache").join("audio").join("s2.webm.part");
+        let part_path;
         {
             let mut part = cache.begin_streaming_part("s2", "audio/webm")?;
+            part_path = part.part_path.clone();
             part.write_chunk(b"partial")?;
             assert!(part_path.exists());
         } // dropped uncommitted
@@ -770,8 +826,8 @@ mod tests {
         assert_eq!(fs::read_dir(cache.dir())?.count(), 0);
 
         // An explicit abort behaves the same as an implicit drop.
-        let part_path = dir.path().join("cache").join("audio").join("s3.mp3.part");
         let part = cache.begin_streaming_part("s3", "audio/mpeg")?;
+        let part_path = part.part_path.clone();
         assert!(part_path.exists());
         part.abort();
         assert!(!part_path.exists(), "abort must delete the .part file");
@@ -797,6 +853,88 @@ mod tests {
         let summary = cache.summary()?;
         assert_eq!(summary.entry_count, 1);
         assert_eq!(summary.total_bytes, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn double_dot_filename_is_allowed_while_traversal_is_rejected() -> Result<()> {
+        assert!(is_safe_cache_filename("track..1.m4a"));
+        assert!(!is_safe_cache_filename(".."));
+        assert!(!is_safe_cache_filename("."));
+        assert!(!is_safe_cache_filename("../evil.m4a"));
+        assert!(!is_safe_cache_filename("a/b.m4a"));
+        assert!(!is_safe_cache_filename("a\\b.m4a"));
+        assert!(!is_safe_cache_filename("C:evil.m4a"));
+
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 4);
+        let path = cache.write_cached_bytes("track..1", "m4a", "audio/mp4", b"dots")?;
+        assert_eq!(
+            path,
+            dir.path().join("cache").join("audio").join("track..1.m4a")
+        );
+        let (hit, mime) = cache
+            .get_cached_file("track..1")
+            .expect("legitimate '..' in filename must hit");
+        assert_eq!(hit, path);
+        assert_eq!(mime, "audio/mp4");
+        Ok(())
+    }
+
+    #[test]
+    fn sanitized_ids_do_not_collide_on_disk() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 4);
+
+        let slash = cache.write_cached_bytes("a/b", "m4a", "audio/mp4", b"slash")?;
+        let colon = cache.write_cached_bytes("a:b", "m4a", "audio/mp4", b"colon")?;
+        let underscore = cache.write_cached_bytes("a_b", "m4a", "audio/mp4", b"under")?;
+
+        assert_ne!(slash, colon);
+        assert_ne!(slash, underscore);
+        assert_ne!(colon, underscore);
+        assert_eq!(fs::read(&slash)?, b"slash");
+        assert_eq!(fs::read(&colon)?, b"colon");
+        assert_eq!(fs::read(&underscore)?, b"under");
+        assert_eq!(cache.summary()?.entry_count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_cache_writes_for_same_id_do_not_collide() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 8);
+
+        let mut handles = Vec::new();
+        for idx in 0..8u8 {
+            let cache = cache.clone();
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                for round in 0..4u8 {
+                    let payload = vec![idx.wrapping_add(round); 1024];
+                    cache.write_cached_bytes("shared-track", "m4a", "audio/mp4", &payload)?;
+                    let mut part = cache.begin_streaming_part("shared-track", "audio/mp4")?;
+                    part.write_chunk(&payload)?;
+                    part.finish()?;
+                }
+                Ok(())
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("writer thread panicked")?;
+        }
+
+        let (path, mime) = cache
+            .get_cached_file("shared-track")
+            .expect("entry present after concurrent writes");
+        assert_eq!(mime, "audio/mp4");
+        assert_eq!(fs::read(&path)?.len(), 1024);
+        // No leftover `.part` files after all writers finish.
+        let leftover_parts = fs::read_dir(cache.dir())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("part"))
+            .count();
+        assert_eq!(leftover_parts, 0);
         Ok(())
     }
 }

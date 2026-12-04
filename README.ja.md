@@ -8,15 +8,18 @@ English README: [README.md](README.md)
 
 UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouTube Music & YouTube シネマクライアントです。音声パイプラインはネイティブ Rust で、UI は軽量な WebView2 シェル上で動作します。
 
-- **オーディオファイル向けネイティブ音声エンジン**: `symphonia` + `rusty-opus` SIMD による 48 kHz Opus デコード（48 kHz `1:1` パススルーおよび `Rubato` FFT64 リサンプリング）、5 Hz DC ブロッカー付き10バンド `f64` パラメトリック EQ、BS2B クロスフィード、ITU-R BS.1770-4 Annex 2 準拠 48タップ (12x4 ポリフェーズ) FIR 4倍オーバーサンプリング True-Peak リミッター (`-1.0 dBTP`)、Momentary/Short-Term LUFS + True-Peak メーター、60 dB 聴感対数ボリュームカーブ、ライブ Signal Path インスペクター、フェードアウト付きスリープタイマー、ローカル音声ファイルのドラッグ&ドロップ再生、ギャップレス / 等パワー・クロスフェード再生。
+- **コンソールポップアップ無しのネイティブ GUI & 単一インスタンス制御**: `UltraFastYT.exe` / `rytm.exe` / `ryt.exe` はリリースビルドで Windows GUI サブシステム (`windows_subsystem = "windows"`) を採用し、GUI 起動時に黒いコンソール画面を開きません。`--help` / `--version` / `--web` / `--print-url` やサブコマンド (`play` / `pause` / `next` / `prev` / `status` / `search` / `yt`) 実行時のみ親コンソールへアタッチします。すでに起動中の場合は重複起動せず既存ウィンドウを前面に表示します（`--web` サーバーは併用可能）。
+- **オーディオファイル向けネイティブ音声エンジン**: `symphonia` + `rusty-opus` SIMD による 48 kHz Opus デコード（48 kHz `1:1` パススルーおよび `Rubato` FFT64 リサンプリング）、5 Hz DC ブロッカー付き10バンド `f64` パラメトリック EQ、BS2B クロスフィード、ITU-R BS.1770-4 Annex 2 準拠 48タップ (12x4 ポリフェーズ) FIR 4倍オーバーサンプリング True-Peak リミッター (`-1.0 dBTP`)、Momentary/Short-Term LUFS + True-Peak メーター、60 dB 聴感対数ボリュームカーブ、ライブ Signal Path インスペクター、フェードアウト付きスリープタイマー、ローカル音声ファイルのドラッグ&ドロップ再生、リピート切替 (`off -> all -> one`)、ギャップレス / 等パワー・クロスフェード再生。
 - **WASAPI Exclusive + ライブ出力デバイス切替**: オプトインのイベント駆動 Windows WASAPI Exclusive モード (`IAudioClient`、非対応・使用中時は WASAPI Shared へ自動フォールバック) と、アプリ再起動不要のリアルタイム出力デバイス切替に対応。
-- **Discovery Lab & Popular Mixes**: 未知の楽曲発掘に特化した Discovery Lab（`Unheard Radar` / `New Artists Only` / `Taste Bridge`、8種のムードピル、ワンクリック「Dive Into Unknown」、未聴率バッジ付き Popular Mixes）を搭載。
-- **ゼロギャップ同期 HD/4K シネマ**: 独立した YouTube 動画シネマ軸 (`ryt.exe` / `--youtube`) を搭載。最大 2160p (H.264 / VP9 / AV1) の画質・コーデック選択、字幕 (`WEBVTT`)、ホームフィード、自動レジューム進捗バー、YouTube コメントドロワー、チャンネル動画一覧ページ、Music 閲覧中も動画を止めずに浮かべる Corner Mini-Cinema PiP、`SyncedNative` オーディオ同期により、`M` キー1つで再生位置・キュー・A-B ループを保ったまま Music <-> YouTube を音切れなく引き継げます。
+- **Discovery Lab・Explore チャート・プレイリスト**: 未知の楽曲発掘に特化した Discovery Lab（`Unheard Radar` / `New Artists Only` / `Taste Bridge`、8種のムードピル、ワンクリック「Dive Into Unknown」、未聴率バッジ付き Popular Mixes、60秒 TTL フィードキャッシュ）、Explore & Global Charts（`Top Tracks`・急上昇 MV・ジャンル）、Quick Picks・注目プレイリスト・ローカル/クラウドプレイリストを搭載。
+- **高速同期 HD/4K YouTube シネマ**: 独立した YouTube 動画シネマ軸 (`ryt.exe` / `--youtube`) を搭載。ホバー/フォーカス時の事前プリフェッチ、最大 2160p (H.264 / VP9 / AV1) の高速画質・コーデック切替、字幕 (`WEBVTT`)、無限スクロール対応ホームフィード (`continuation`)、`Shift+L` 単曲動画ループ、自動レジューム進捗バー、YouTube コメントドロワー、チャンネル動画一覧ページ、Music 閲覧中も動画を止めずに浮かべる Corner Mini-Cinema PiP、`SyncedNative` オーディオ同期により、`M` キー1つで再生位置・キュー・A-B ループを保ったまま Music <-> YouTube を音切れなく引き継げます。
 - **Shorts 既定オフ**: `hide_shorts = true` を既定とし、検索・ホームフィード・関連動画・チャンネル動画・登録チャンネルフィードから Shorts を標準で除外します（設定でいつでも切替可能）。
-- **12 WCAG準拠テーマ + UI 密度設定**: `studio-noir`（既定）、`kyoto-washi`、`oled-ink`、`braun-atelier`、`mcintosh-blue`、`nord-frost`、`tokyo-rain`、`sakura-dusk`、`matcha-zen`、`amber-tape`、`swiss-gallery`、`catppuccin-mocha` の12テーマと `compact | standard | comfortable` の UI 密度 (`ui_density`) に対応（旧テーマ ID からの自動マイグレーション、および既定オフの `album_art_adaptive_tint` に対応）。
-- **YouTube Music 公式ログイン**: 外部ブラウザの Cookie には一切触れず、アプリ専用の分離 WebView2 ウィンドウ (`accounts.google.com` -> `music.youtube.com`) から安全にサインイン。セッションは Windows DPAPI でローカル暗号化保存 (`session.dpapi`) し、`SAPISIDHASH` 認証でクラウドライブラリ取得と双方向いいね同期に対応します。
-- **同期歌詞 & SponsorBlock**: Lyrics Stage での LRCLIB 行単位歌詞表示と、SponsorBlock セグメントの自動スキップに対応。
-- **オフラインキャッシュ & Windows 統合**: SQLite WAL + LRU キャッシュ、SMTC メディアコントロール、システムトレイ、グローバルホットキー、WebView2 トレイ休止、Discord RPC、360x112 ミニプレイヤーを搭載。
+- **12 WCAG準拠テーマ + カスタム壁紙スタジオ**: `studio-noir`（既定）、`kyoto-washi`、`oled-ink`、`braun-atelier`、`mcintosh-blue`、`nord-frost`、`tokyo-rain`、`sakura-dusk`、`matcha-zen`、`amber-tape`、`swiss-gallery`、`catppuccin-mocha` の12テーマと `compact | standard | comfortable` の UI 密度 (`ui_density`) に対応（旧テーマ ID からの自動マイグレーション、既定オフの `album_art_adaptive_tint` に対応）。さらに `カスタム & 壁紙` タブ (`CustomThemeConfig`) で透過カスタム壁紙（`/api/theme/wallpaper` で最大 15 MiB までアップロード、または URL/パス指定）、ぼかし、パネル不透明度、16進カラー上書き、カスタム CSS、JSON 入出力を利用できます。
+- **YouTube Music 公式ログイン & Premium 判定フィルタ**: 外部ブラウザの Cookie には一切触れず、アプリ専用の分離 WebView2 ウィンドウ (`accounts.google.com` -> `music.youtube.com`) から安全にサインインし、Google `AccountChooser` によるアカウント切替にも対応。セッションは Windows DPAPI でローカル暗号化保存 (`session.dpapi`) し、`SAPISIDHASH` 認証でクラウドライブラリ取得、双方向いいね同期、Premium アカウント判定 (`is_premium`) を行い、未ログイン・非 Premium 時には Premium 限定/再生不可アイテムを自動除外します。
+- **Lyrics Stage & SponsorBlock**: Lyrics Stage での LRCLIB 同期/プレーン歌詞表示（文字サイズ調整・タイミングオフセット `±0.25s`・歌詞フォーカス）、`rytm-innertube` の YouTube Music ネイティブ歌詞 (`MPLYt`) パーサー、SponsorBlock セグメント自動スキップに対応。
+- **オフラインキャッシュ・コマンドパレット・Windows 統合**: SQLite WAL + LRU キャッシュ、`Ctrl+K` / `/` コマンドパレット（URL タイムスタンプ再生、キュー/リピート/アカウント/テーマ操作）、SMTC メディアコントロール、システムトレイ、グローバルホットキー、WebView2 トレイ休止、Discord RPC、360x112 ミニプレイヤーを搭載。
+- **内蔵 AI コパイロット (`Ctrl+J` & ヘッダーピルボタン)**: タイトルバーの `#aiCopilotBtn` または `Ctrl+J` / `Cmd+J` で開くスライドイン式アシスタントドロワー。7種のプロバイダーモード (`openai_oauth` / `openai_api` / `openrouter` / `gemini_api` / `anthropic_api` / `ollama` / `custom_openai_compatible`)、PKCE S256 OAuth と Windows DPAPI 暗号化保存 (`ai-secrets.dpapi`、外部 CLI やブラウザの認証キャッシュには非アクセス)、ローカルおよび YouTube Music 公式クラウドプレイリストの自動作成 (`create_playlist` / `add_to_playlist` / `remove_from_playlist`)、キュー選曲、EQ/テーマ切替 (`set_eq` / `set_theme`)、Browser-Use DOM 自動操作 (`RYTM.domBridge` による `data-ai-ref` スナップショットと `.rytm-ai-highlight` ハイライト付きアクション) に対応。
+- **MCP サーバー & AI フレンドリー CLI (`--json`)**: 改行区切り JSON-RPC 2.0 stdio MCP サーバー (`UltraFastYT.exe mcp`、プロトコル `2025-03-26` / `2024-11-05`) および認証付き HTTP JSON-RPC (`POST /mcp`) を提供し、18種のツールと4種の `ultrafastyt://` リソース (`state` / `queue` / `playlists` / `ui/tree`) を公開。`--json` 対応 CLI (`mcp` / `ai` / `playlist` / `queue` / `axis` / `ui`) からも操作可能。
 
 ## YouTube シネマ軸 (`ryt`)
 
@@ -32,13 +35,13 @@ UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouT
 
 要件: Windows 10 または 11、MSVC ツールチェーンの Rust stable、WebView2 ランタイム。
 
-Music 単体ビルド:
+Music 単体ビルド (`rytm.exe` と `UltraFastYT.exe`):
 
 ```powershell
-cargo build --release --no-default-features -p rytm-app --bin rytm
+cargo build --release --no-default-features -p rytm-app --bin rytm --bin UltraFastYT
 ```
 
-両軸フルビルド (`rytm.exe` と `ryt.exe` を生成):
+両軸フルビルド (`UltraFastYT.exe` / `rytm.exe` / `ryt.exe`):
 
 ```powershell
 cargo build --release --workspace
@@ -63,7 +66,7 @@ irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/downl
 .\install.ps1 -Uninstall             # 既存インストールを削除
 ```
 
-バイナリは `%LOCALAPPDATA%\RustYouTubeMusic\bin` に置かれます（ユーザー設定・DB・キャッシュは互換性維持のため `%APPDATA%\RustYouTubeMusic` を継続利用します）。`install.ps1` はリリースの `SHA256SUMS.txt` でダウンロードを検証します。`uninstall.ps1` はバイナリ、PATH 設定、スタートアップのレジストリキーを削除します。
+バイナリは `%LOCALAPPDATA%\RustYouTubeMusic\bin` に置かれます（ユーザー設定・DB・キャッシュは互換性維持のため `%APPDATA%\RustYouTubeMusic` を継続利用します）。`install.ps1`（正本は `scripts/install.ps1`）は `%LOCALAPPDATA%\RustYouTubeMusic\.staging-*` 内でダウンロードと展開を行い（`%TEMP%` へ実行ファイルを展開しません）、`SHA256SUMS.txt` を検証し、起動中の `UltraFastYT`/`rytm`/`ryt` を安全に終了してから差し替えます。デスクトップおよびスタートメニューの `UltraFastYT.lnk` は通常ウィンドウ（非表示・最小化なし）で作成され、`-NoStartup` を指定しない限り `UltraFastYT.exe` をスタートアップ登録します。`uninstall.ps1` はバイナリ、ショートカット、PATH 設定、スタートアップのレジストリキーを削除します。
 
 ## CLI コマンド
 
@@ -79,6 +82,7 @@ irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/downl
 | `rytm --portable` | バイナリ隣の `rytm-portable` に設定・DB・キャッシュを保存 |
 | `rytm --no-tray` | システムトレイのアイコンを無効化 |
 | `rytm --print-url` | 認証済みローカル URL (`http://127.0.0.1:<port>/?token=<token>`) を出力 |
+| `rytm --json <SUBCOMMAND>` | CLI サブコマンドの出力を機械可読な JSON で出力（グローバルフラグ） |
 | `rytm play [QUERY_OR_URL]` | 再生再開、または検索語・URL を再生 |
 | `rytm pause` | 再生を一時停止 |
 | `rytm next` | 次の曲へ |
@@ -86,7 +90,67 @@ irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/downl
 | `rytm status` | 再生状態を表示 |
 | `rytm search <QUERY>` | 起動中インスタンス経由で YouTube Music を検索 |
 | `rytm yt [QUERY_OR_URL]` | YouTube 軸へ切替（検索語を指定可能） |
+| `rytm mcp [--url <URL>] [--token <TOKEN>]` | MCP stdio JSON-RPC 2.0 サーバーを起動 |
+| `rytm ai <PROMPT>...` | 内蔵 AI アシスタントで自然言語タスクを実行 |
+| `rytm playlist list` | ローカルおよび YouTube Music クラウドプレイリストを一覧表示 |
+| `rytm playlist create <NAME> [--description <TEXT>] [--cloud] [--privacy <private\|unlisted\|public>] [--video-id <ID>] [--query <QUERY>]` | ローカルまたは YouTube Music クラウドプレイリストを作成 |
+| `rytm playlist add <PLAYLIST_ID> [--cloud] [--video-id <ID>] [--query <QUERY>]` | video ID または検索語からプレイリストへ楽曲を追加 |
+| `rytm playlist remove <PLAYLIST_ID> <TRACK_ID> [--cloud] [--set-video-id <ID>]` | ローカルまたはクラウドプレイリストから楽曲を削除 |
+| `rytm playlist delete <PLAYLIST_ID>` | ローカルプレイリストを削除 |
+| `rytm queue list` | 現在の再生キューを表示 |
+| `rytm queue clear` | 再生キューを全消去 |
+| `rytm axis <music\|youtube>` | アクティブなアプリケーション軸を切替 |
+| `rytm ui snapshot [--max-elements <N>]` | 数値 `data-ai-ref` ID 付きで対話可能 DOM スナップショットを取得 |
+| `rytm ui click [--ref <N>] [--selector <CSS>]` | `ref` または CSS セレクタで表示中の UI 要素をクリック |
+| `rytm ui type [--ref <N>] [--selector <CSS>] <TEXT> [--submit]` | 入力欄へテキストを入力（`--submit` で Enter 送信） |
+| `rytm ui select [--ref <N>] [--selector <CSS>] <VALUE>` | `<select>` 要素の選択肢を選択 |
+| `rytm ui scroll [--delta-y <PX>] [--selector <CSS>]` | アクティブビューまたは指定コンテナを縦スクロール |
+| `rytm ui navigate [--view <VIEW>] [--axis <music\|youtube>]` | UI ビュー遷移および/または軸の切替 |
 | `ryt [QUERY_OR_URL]` | YouTube シネマを直接起動 |
+
+## AI コパイロット & MCP サーバー
+
+### 内蔵 AI コパイロット (`Ctrl+J`)
+
+`Ctrl+J` (`Cmd+J`)、タイトルバーの **AI コパイロット** ボタン (`#aiCopilotBtn`)、またはコマンドパレット (`Ctrl+K`) の **Open AI Copilot** からドロワーを開けます (`ui/js/ai-agent.js`)。
+
+- **7種のプロバイダーモード**: `openai_oauth` (ChatGPT OAuth PKCE)、`openai_api`、`openrouter` (API キーまたは OpenRouter PKCE)、`gemini_api`、`anthropic_api`、`ollama` (ローカル `http://127.0.0.1:11434/v1`)、`custom_openai_compatible` (LM Studio / vLLM / `llama.cpp` 等)。
+- **PKCE S256 OAuth & DPAPI 保管**: OS CSPRNG + SHA-256 `S256` PKCE + CSRF `state` とエフェメラルな `127.0.0.1` `/callback` リスナーで認可し（`openai_oauth` では任意の `oauth_client_id` に対応）、認証情報は Windows DPAPI で `ai-secrets.dpapi` に暗号化保存します。外部 CLI やブラウザの認証キャッシュは一切参照しません。
+- **主な機能**: ローカルおよび YouTube Music 公式クラウドプレイリストの自動作成 (`POST /api/library/cloud-playlists`)、キュー選曲、再生/軸操作、10バンド EQ・テーマ切替、Browser-Use DOM 自動操作 (`RYTM.domBridge` の `data-ai-ref` スナップショットおよび `.rytm-ai-highlight` 視覚ハイライト)。
+
+### MCP サーバー (`UltraFastYT.exe mcp` & `POST /mcp`)
+
+改行区切り JSON-RPC 2.0 over stdio (`UltraFastYT.exe mcp` / `rytm mcp`、プロトコル `2025-03-26` および `2024-11-05`) と認証付き HTTP (`POST /mcp`、`X-Rytm-Token` または `?token=`) の両方で接続できます。stdio モードは `--url` / `--token` 省略時に `instance.json` から起動中インスタンスを自動検出します。
+
+- **18種の MCP ツール**: `get_player_state`、`control_playback`、`search_music`、`play_music`、`search_youtube`、`play_youtube_video`、`get_charts`、`get_lyrics`、`list_playlists`、`create_playlist`、`add_to_playlist`、`remove_from_playlist`、`delete_playlist`、`set_eq`、`set_theme`、`ui_snapshot`、`ui_act`、`run_ai_task`。
+- **4種の `ultrafastyt://` リソース**: `ultrafastyt://state`、`ultrafastyt://queue`、`ultrafastyt://playlists`、`ultrafastyt://ui/tree`。
+
+Claude Desktop / Cursor (`mcpServers`) 設定例:
+
+```json
+{
+  "mcpServers": {
+    "ultrafastyt": {
+      "command": "UltraFastYT.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+VS Code (`.vscode/mcp.json`) 設定例:
+
+```json
+{
+  "servers": {
+    "ultrafastyt": {
+      "type": "stdio",
+      "command": "UltraFastYT.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
 ## キーボードショートカット
 
@@ -94,13 +158,16 @@ irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/downl
 | --- | --- |
 | `Space` | 再生 / 一時停止（YouTube 軸ではシネマ操作） |
 | `Ctrl+K` または `/` | コマンドパレット |
+| `Ctrl+J` / `Cmd+J` | AI コパイロットドロワー切替 |
 | `M` | Music / YouTube シームレス引き継ぎ |
-| `L` | Lyrics Stage |
-| `E` | EQ Studio |
-| `J` / `L`（または `Left` / `Right`） | 10秒戻る / 10秒進む（シネマ） |
-| `F` / `C` | フルスクリーン / CC 字幕切替（シネマ） |
-| `[` / `]` | 速度 -0.25x / +0.25x |
-| `Alt+M` | ミニプレイヤー |
+| `L` | Lyrics Stage (Music) / 10秒進む (シネマ) |
+| `Shift+L` | 単曲動画ループ (シネマ) |
+| `E` | EQ Studio (Music) |
+| `Q` | キュードロワー |
+| `J` / `K` / `Left` / `Right` | 10秒戻る / 再生・停止 / 5秒戻る / 5秒進む (シネマ) |
+| `F` | ミニプレイヤー (Music) / フルスクリーン (シネマ) |
+| `T` / `C` / `0-9` | シアター / CC 字幕 / 位置ジャンプ (シネマ) |
+| `Shift+M` | ミュート |
 | `Ctrl+Alt+Space` | グローバル再生 / 一時停止 |
 | `Ctrl+Alt+Left` | グローバルで前の曲 |
 | `Ctrl+Alt+Right` | グローバルで次の曲 |
@@ -124,8 +191,9 @@ flowchart LR
 - `rytm-audio`: Symphonia + `rusty-opus` デコード、Rubato FFT64 リサンプラー、10バンド `f64` EQ、BS2B クロスフィード、4倍 True-Peak リミッター、ITU-R BS.1770-4 ラウドネスメーター、ギャップレス/クロスフェード、cpal / WASAPI Exclusive 出力。
 - `rytm-innertube`: マルチクライアント InnerTube リゾルバー（ストリーム、カタログ、VTT 字幕、ホームフィード）、yt-dlp、Invidious。
 - `rytm-db`: WAL モードの SQLite と LRU オフラインキャッシュ。
-- `rytm-services`: LRCLIB 歌詞、SponsorBlock セグメント、Discord RPC。
+- `rytm-services`: LRCLIB 歌詞、SponsorBlock セグメント、Discord RPC、PKCE S256 OAuth + DPAPI (`ai-secrets.dpapi`) 対応マルチプロバイダー AI クライアント (`ai`)。
 - `rytm-win`: SMTC、トレイ、DWM、グローバルホットキー。
+- `rytm-app`: デスクトップ WebView2 シェル、`LiveBackend`、AI コパイロットツール実行ループ (`ai_agent`)、MCP JSON-RPC 2.0 サーバー (`mcp`)、CLI (`cli`)。
 
 CLI と IPC の詳細は [docs/API_CONTRACT.md](docs/API_CONTRACT.md) を参照してください。
 

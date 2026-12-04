@@ -20,6 +20,61 @@ pub const STANDBY_RING_BYTES: usize = 613 * 1024;
 /// Bounded standby PCM ring capacity in interleaved `f32` samples (even).
 pub const STANDBY_RING_SAMPLES: usize = (STANDBY_RING_BYTES / std::mem::size_of::<f32>()) & !1;
 
+/// Maximum equal-power crossfade window the engine stages, in seconds
+/// (matches the EQ UI range `0..=12`).
+pub const MAX_CROSSFADE_SECS: f32 = 12.0;
+/// Crossfades at or below this length keep the compact idle rings; longer
+/// crossfades expand only the two taps in the crossfade window to the smallest
+/// ring that can stage the full window (opt-in memory, never idle cost).
+pub const CROSSFADE_RING_THRESHOLD_SECS: f32 = 1.0;
+/// Pump headroom above the staged window (ms at the output rate) so decoder
+/// pumps never clip a full window and the window edge stays reachable.
+const CROSSFADE_RING_MARGIN_MS: usize = 25;
+
+/// Ring capacity, in interleaved stereo `f32` samples, for a tap that must be
+/// able to stage `crossfade_secs` of audio.
+///
+/// Taps playing without a meaningful crossfade keep the compact bounded idle
+/// ring ([`STANDBY_RING_SAMPLES`], ~613 KiB). A crossfade longer than
+/// [`CROSSFADE_RING_THRESHOLD_SECS`] expands the tap to the smallest capacity
+/// that still stages the full requested window (bounded by
+/// [`MAX_CROSSFADE_SECS`], plus a small decoder-pump margin), so a 12 s
+/// crossfade is no longer truncated to the ~1.2 s fixed rings used to hold.
+/// The size is fixed when the tap is created; rings are never grown while a
+/// realtime consumer is attached.
+#[must_use]
+pub fn ring_samples_for_crossfade(crossfade_secs: f32, output_rate: u32) -> usize {
+    let secs = if crossfade_secs.is_finite() {
+        crossfade_secs
+    } else {
+        0.0
+    };
+    if secs <= CROSSFADE_RING_THRESHOLD_SECS {
+        return STANDBY_RING_SAMPLES;
+    }
+    let rate = output_rate.max(1) as usize;
+    let window_frames =
+        (f64::from(secs.min(MAX_CROSSFADE_SECS)) * f64::from(rate as u32)).ceil() as usize;
+    let margin_samples = rate * STEREO * CROSSFADE_RING_MARGIN_MS / 1_000;
+    let samples = window_frames
+        .saturating_mul(STEREO)
+        .saturating_add(margin_samples);
+    samples.max(STANDBY_RING_SAMPLES) & !1
+}
+
+/// Equal-power crossfade window length in output frames for `crossfade_secs`
+/// at `output_rate` (`0` for a disabled or zero-length window).
+#[inline]
+#[must_use]
+pub fn crossfade_window_frames(crossfade_secs: f32, output_rate: u32) -> usize {
+    if !crossfade_secs.is_finite() || crossfade_secs <= 0.0 {
+        return 0;
+    }
+    let frames =
+        f64::from(crossfade_secs.min(MAX_CROSSFADE_SECS)) * f64::from(output_rate.max(1));
+    frames.round() as usize
+}
+
 /// Decoder pump chunk size in milliseconds.
 const DECODER_CHUNK_MS: usize = 10;
 
@@ -404,9 +459,139 @@ impl GaplessController {
         Some(next.track_lkfs)
     }
 
+    /// Length of the equal-power crossfade window that can open right now
+    /// between `active` and the queued standby tap, or `None` when no window
+    /// can open (crossfade disabled, active not at EOF, no standby audio
+    /// staged, or a zero-frame window).
+    fn crossfade_window_len(
+        &self,
+        active: &SourceTap,
+        crossfade_secs: f32,
+        output_rate: u32,
+    ) -> Option<usize> {
+        let desired = crossfade_window_frames(crossfade_secs, output_rate);
+        if self.xfade_active || desired == 0 {
+            return None;
+        }
+        if !active.eof.load(Ordering::Acquire) {
+            return None;
+        }
+        let sb = self.standby.as_ref()?;
+        if !(sb.ready.load(Ordering::Acquire) || sb.has_buffered_frames()) {
+            return None;
+        }
+        if active.ring.len() < STEREO || sb.ring.len() < STEREO {
+            return None;
+        }
+        Some(
+            desired
+                .min(active.ring.len() / STEREO)
+                .min(sb.ring.len() / STEREO),
+        )
+    }
+
+    /// Open the equal-power crossfade window once the active tap reaches its
+    /// edge: EOF reached and the active ring holds at most the requested
+    /// window, so the crossfade starts with its full requested length.
+    fn try_open_crossfade(
+        &mut self,
+        active: &Arc<SourceTap>,
+        crossfade_secs: f32,
+        output_rate: u32,
+    ) {
+        if self.xfade_active {
+            return;
+        }
+        let Some(xlen) = self.crossfade_window_len(active, crossfade_secs, output_rate) else {
+            return;
+        };
+        if active.ring.len() / STEREO <= crossfade_window_frames(crossfade_secs, output_rate) {
+            self.xfade_active = true;
+            self.xfade_pos = 0;
+            self.xfade_len = xlen;
+        }
+    }
+
+    /// Advance an open equal-power crossfade frame by frame until the window
+    /// completes (standby promoted), a ring runs dry, or the output buffer is
+    /// full. Returns the updated write position and promotion record.
+    fn step_crossfade(
+        &mut self,
+        active: &Arc<SourceTap>,
+        out: &mut [f32],
+        mut written_frames: usize,
+        req_frames: usize,
+    ) -> (usize, bool, usize, Option<Option<f32>>) {
+        let mut promoted = false;
+        let mut promotion_frame_offset = 0usize;
+        let mut new_track_lkfs = None;
+
+        while self.xfade_active && written_frames < req_frames {
+            let Some(sb) = self.standby.as_ref() else {
+                self.xfade_active = false;
+                break;
+            };
+            let mut a_frame = [0.0_f32; STEREO];
+            let mut b_frame = [0.0_f32; STEREO];
+            let got_a = active.ring.pop(&mut a_frame);
+            let got_b = sb.ring.pop(&mut b_frame);
+            if got_a < STEREO || got_b < STEREO {
+                self.xfade_active = false;
+                if got_a == STEREO {
+                    out[written_frames * STEREO] = a_frame[0];
+                    out[written_frames * STEREO + 1] = a_frame[1];
+                    written_frames += 1;
+                    self.active_frames_pulled += 1;
+                }
+                if got_b == STEREO {
+                    // Standby had an extra frame; promote immediately if A is exhausted.
+                    if active.eof.load(Ordering::Acquire) && active.ring.len() < STEREO {
+                        if let Some(lkfs) = self.promote_standby(self.xfade_pos as u64) {
+                            promoted = true;
+                            promotion_frame_offset = written_frames;
+                            new_track_lkfs = Some(lkfs);
+                        }
+                        out[written_frames * STEREO] = b_frame[0];
+                        out[written_frames * STEREO + 1] = b_frame[1];
+                        written_frames += 1;
+                        self.active_frames_pulled += 1;
+                    }
+                }
+                break;
+            }
+
+            let t = (self.xfade_pos as f64 + 0.5) / self.xfade_len as f64;
+            let g_a = (FRAC_PI_2 * t).cos() as f32;
+            let g_b = (FRAC_PI_2 * t).sin() as f32;
+            out[written_frames * STEREO] = a_frame[0] * g_a + b_frame[0] * g_b;
+            out[written_frames * STEREO + 1] = a_frame[1] * g_a + b_frame[1] * g_b;
+            written_frames += 1;
+            self.xfade_pos += 1;
+            self.active_frames_pulled += 1;
+
+            if self.xfade_pos >= self.xfade_len {
+                self.xfade_active = false;
+                let played_b = self.xfade_len as u64;
+                if let Some(lkfs) = self.promote_standby(played_b) {
+                    promoted = true;
+                    promotion_frame_offset = written_frames;
+                    new_track_lkfs = Some(lkfs);
+                }
+            }
+        }
+
+        (written_frames, promoted, promotion_frame_offset, new_track_lkfs)
+    }
+
     /// Pull up to `out.len() / 2` stereo frames into `out`, performing bit-exact
     /// 0-ms seam splicing when `crossfade_secs <= 0.0` or equal-power
     /// `cos(pi*t/2)` / `sin(pi*t/2)` crossfading when `crossfade_secs > 0.0`.
+    ///
+    /// The crossfade window opens once the active tap is at EOF and its
+    /// remaining audio fits the requested window (bounded to
+    /// [`MAX_CROSSFADE_SECS`]); plain playback stops exactly at the window
+    /// edge so the requested length — up to 12 s when the taps were staged
+    /// with [`ring_samples_for_crossfade`] — plays without truncation.
     ///
     /// Zero heap allocations on the audio callback thread.
     pub fn pull_interleaved(
@@ -440,97 +625,69 @@ impl GaplessController {
         let mut promotion_frame_offset = 0usize;
         let mut new_track_lkfs = None;
 
-        // Check if we should begin an equal-power crossfade.
-        if !self.xfade_active && crossfade_secs > 0.0 && active.eof.load(Ordering::Acquire) {
-            if let Some(sb) = self.standby.as_ref() {
-                if sb.ready.load(Ordering::Acquire) || sb.has_buffered_frames() {
-                    let rem_a = active.ring.len() / STEREO;
-                    let rem_b = sb.ring.len() / STEREO;
-                    let desired =
-                        (f64::from(crossfade_secs.clamp(0.0, 12.0)) * f64::from(output_rate.max(1)))
-                            .round() as usize;
-                    if rem_a > 0 && rem_a <= desired && rem_b > 0 {
-                        let xlen = desired.min(rem_a).min(rem_b);
-                        if xlen > 0 {
-                            self.xfade_active = true;
-                            self.xfade_pos = 0;
-                            self.xfade_len = xlen;
-                        }
-                    }
-                }
+        // Open the equal-power crossfade as soon as the active tap's remaining
+        // audio already fits inside the requested window (EOF reached, standby
+        // staged), or once plain playback drains it to the window edge below.
+        self.try_open_crossfade(&active, crossfade_secs, output_rate);
+
+        if self.xfade_active {
+            let (w, p, off, lkfs) = self.step_crossfade(&active, out, written_frames, req_frames);
+            written_frames = w;
+            promoted = p;
+            promotion_frame_offset = off;
+            new_track_lkfs = lkfs;
+        }
+
+        if !self.xfade_active && written_frames < req_frames && !promoted {
+            // Plain playback of the active tap. When a crossfade window is
+            // staged, hold the window back so it opens at its full requested
+            // length instead of being clipped by the plain-pop granularity.
+            let mut plain = req_frames - written_frames;
+            if self
+                .crossfade_window_len(&active, crossfade_secs, output_rate)
+                .is_some()
+            {
+                let rem_a = active.ring.len() / STEREO;
+                let desired = crossfade_window_frames(crossfade_secs, output_rate);
+                // A staged but unopened window implies rem_a > desired here:
+                // stop the plain pop exactly at the window edge.
+                plain = plain.min(rem_a.saturating_sub(desired));
+            }
+            if plain > 0 {
+                let got = active
+                    .ring
+                    .pop(&mut out[written_frames * STEREO..(written_frames + plain) * STEREO]);
+                let gf = got / STEREO;
+                written_frames += gf;
+                self.active_frames_pulled += gf as u64;
+            }
+
+            // The plain pop just reached the window edge: open now, mid-buffer,
+            // so the rest of this buffer crossfades at the full window length.
+            self.try_open_crossfade(&active, crossfade_secs, output_rate);
+            if self.xfade_active {
+                let (w, p, off, lkfs) =
+                    self.step_crossfade(&active, out, written_frames, req_frames);
+                written_frames = w;
+                promoted = p;
+                promotion_frame_offset = off;
+                new_track_lkfs = lkfs;
             }
         }
 
-        if self.xfade_active {
-            while self.xfade_active && written_frames < req_frames {
-                let Some(sb) = self.standby.as_ref() else {
-                    self.xfade_active = false;
-                    break;
-                };
-                let mut a_frame = [0.0_f32; STEREO];
-                let mut b_frame = [0.0_f32; STEREO];
-                let got_a = active.ring.pop(&mut a_frame);
-                let got_b = sb.ring.pop(&mut b_frame);
-                if got_a < STEREO || got_b < STEREO {
-                    self.xfade_active = false;
-                    if got_a == STEREO {
-                        out[written_frames * STEREO] = a_frame[0];
-                        out[written_frames * STEREO + 1] = a_frame[1];
-                        written_frames += 1;
-                        self.active_frames_pulled += 1;
-                    }
-                    if got_b == STEREO {
-                        // Standby had an extra frame; promote immediately if A is exhausted.
-                        if active.eof.load(Ordering::Acquire) && active.ring.len() < STEREO {
-                            if let Some(lkfs) = self.promote_standby(self.xfade_pos as u64) {
-                                promoted = true;
-                                promotion_frame_offset = written_frames;
-                                new_track_lkfs = Some(lkfs);
-                            }
-                            out[written_frames * STEREO] = b_frame[0];
-                            out[written_frames * STEREO + 1] = b_frame[1];
-                            written_frames += 1;
-                            self.active_frames_pulled += 1;
-                        }
-                    }
-                    break;
-                }
-
-                let t = (self.xfade_pos as f64 + 0.5) / self.xfade_len as f64;
-                let g_a = (FRAC_PI_2 * t).cos() as f32;
-                let g_b = (FRAC_PI_2 * t).sin() as f32;
-                out[written_frames * STEREO] = a_frame[0] * g_a + b_frame[0] * g_b;
-                out[written_frames * STEREO + 1] = a_frame[1] * g_a + b_frame[1] * g_b;
-                written_frames += 1;
-                self.xfade_pos += 1;
-                self.active_frames_pulled += 1;
-
-                if self.xfade_pos >= self.xfade_len {
-                    self.xfade_active = false;
-                    let played_b = self.xfade_len as u64;
-                    if let Some(lkfs) = self.promote_standby(played_b) {
-                        promoted = true;
-                        promotion_frame_offset = written_frames;
-                        new_track_lkfs = Some(lkfs);
-                    }
-                }
+        if !self.xfade_active && written_frames < req_frames {
+            let still_active = self.active.as_ref().is_some_and(|c| Arc::ptr_eq(c, &active));
+            if let Some(curr) = self.active.as_ref() {
+                let got = curr.ring.pop(&mut out[written_frames * STEREO..req_frames * STEREO]);
+                let gf = got / STEREO;
+                written_frames += gf;
+                self.active_frames_pulled += gf as u64;
             }
 
-            if !self.xfade_active && written_frames < req_frames {
-                if let Some(curr) = self.active.as_ref() {
-                    let got = curr.ring.pop(&mut out[written_frames * STEREO..req_frames * STEREO]);
-                    let gf = got / STEREO;
-                    written_frames += gf;
-                    self.active_frames_pulled += gf as u64;
-                }
-            }
-        } else {
-            let got = active.ring.pop(&mut out[..req_frames * STEREO]);
-            let gf = got / STEREO;
-            written_frames += gf;
-            self.active_frames_pulled += gf as u64;
-
-            if written_frames < req_frames
+            // Check natural standby handover once the original active tap is
+            // exhausted and no crossfade could open.
+            if still_active
+                && written_frames < req_frames
                 && active.eof.load(Ordering::Acquire)
                 && active.ring.len() < STEREO
             {

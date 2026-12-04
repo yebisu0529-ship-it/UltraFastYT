@@ -95,7 +95,7 @@ pub fn parse_timestamp_ms(raw: &str) -> Option<u64> {
             num.push(ch);
             continue;
         }
-        let unit_ms = match ch {
+        let unit_ms = match ch.to_ascii_lowercase() {
             'h' => 3_600_000u64,
             'm' => 60_000,
             's' => 1_000,
@@ -151,6 +151,9 @@ pub fn parse_url(raw: &str) -> ParsedUrl {
     let Ok(url) = Url::parse(&with_scheme) else {
         return out;
     };
+    if !matches!(url.scheme(), "http" | "https") {
+        return out;
+    }
 
     let host = url.host_str().unwrap_or("").to_lowercase();
     let is_youtube = host == "youtu.be"
@@ -216,7 +219,9 @@ pub fn parse_url(raw: &str) -> ParsedUrl {
         }
     }
 
-    let time_raw = query_param(&url, "t").or_else(|| query_param(&url, "start"));
+    let time_raw = query_param(&url, "t")
+        .or_else(|| query_param(&url, "start"))
+        .or_else(|| fragment_time_param(&url));
     if let Some(t) = time_raw {
         out.position_ms = parse_timestamp_ms(&t);
     }
@@ -228,6 +233,14 @@ fn query_param(url: &Url, key: &str) -> Option<String> {
     url.query_pairs()
         .find(|(k, _)| k.as_ref() == key)
         .map(|(_, v)| v.to_string())
+}
+
+fn fragment_time_param(url: &Url) -> Option<String> {
+    let frag = url.fragment()?;
+    let frag = frag.strip_prefix('?').unwrap_or(frag);
+    url::form_urlencoded::parse(frag.as_bytes())
+        .find(|(k, v)| (k == "t" || k == "start") && !v.is_empty())
+        .map(|(_, v)| v.into_owned())
 }
 
 #[cfg(test)]
@@ -332,11 +345,34 @@ mod tests {
         assert_eq!(parse_timestamp_ms("2m"), Some(120_000));
         assert_eq!(parse_timestamp_ms("45s"), Some(45_000));
         assert_eq!(parse_timestamp_ms("1h2m3s"), Some(3_723_000));
+        assert_eq!(parse_timestamp_ms("1H2M3S"), Some(3_723_000));
+        assert_eq!(parse_timestamp_ms("1M30S"), Some(90_000));
         assert_eq!(parse_timestamp_ms("1:30"), Some(90_000));
         assert_eq!(parse_timestamp_ms(" 90 "), Some(90_000));
         assert_eq!(parse_timestamp_ms("abc"), None);
         assert_eq!(parse_timestamp_ms(""), None);
         assert_eq!(parse_timestamp_ms("s"), None);
         assert_eq!(parse_timestamp_ms("1x"), None);
+    }
+
+    #[test]
+    fn rejects_non_http_schemes() {
+        assert!(parse_url("javascript://youtube.com/%0aalert(1)?v=dQw4w9WgXcQ").is_empty());
+        assert!(parse_url("ftp://youtube.com/watch?v=dQw4w9WgXcQ").is_empty());
+        assert!(parse_url("file://youtube.com/watch?v=dQw4w9WgXcQ").is_empty());
+    }
+
+    #[test]
+    fn parses_fragment_and_uppercase_timestamps() {
+        let frag = parse_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=1m30s");
+        assert_eq!(frag.video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(frag.position_ms, Some(90_000));
+
+        // Query timestamp takes precedence when both are present.
+        let both = parse_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=15s#t=1m30s");
+        assert_eq!(both.position_ms, Some(15_000));
+
+        let upper = parse_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1M30S");
+        assert_eq!(upper.position_ms, Some(90_000));
     }
 }

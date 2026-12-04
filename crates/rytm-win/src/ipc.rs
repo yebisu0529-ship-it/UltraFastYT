@@ -22,8 +22,9 @@
 //! `{"cmd":"play"}`, `{"cmd":"next"}`, `{"cmd":"switch_axis","axis":"youtube"}`,
 //! `{"cmd":"yt","query":"yorushika"}`, `{"cmd":"status"}`.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,13 @@ use serde::{Deserialize, Serialize};
 use rytm_core::AppAxis;
 
 use crate::error::{WinError, WinResult};
+
+/// Hard cap on `<data_dir>/instance.json` before parsing into memory.
+const MAX_INSTANCE_INFO_BYTES: u64 = 16 * 1024;
+/// Hard cap on the `/cli` JSON reply body before parsing.
+const MAX_INSTANCE_REPLY_BYTES: usize = 64 * 1024;
+
+static INSTANCE_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Identity of a running KODAMA instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,28 +116,57 @@ pub fn instance_info_path(data_dir: &Path) -> PathBuf {
     data_dir.join("instance.json")
 }
 
-/// Atomically-enough write of the instance descriptor: the directory is
-/// created if missing and the payload is flushed to disk before returning.
+/// Atomically writes the instance descriptor via a sibling `.part` file +
+/// rename: the directory is created if missing, the payload is flushed to
+/// disk, and any write or rename failure cleans up the staging `.part` file.
 pub fn write_instance_info(data_dir: &Path, info: &InstanceInfo) -> WinResult<()> {
     std::fs::create_dir_all(data_dir)?;
     let path = instance_info_path(data_dir);
+    let seq = INSTANCE_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = data_dir.join(format!("instance.json.{}.{seq}.part", std::process::id()));
     let json = serde_json::to_string_pretty(info)?;
-    let mut file = std::fs::File::create(&path)?;
-    file.write_all(json.as_bytes())?;
-    file.write_all(b"\n")?;
-    let _ = file.sync_all();
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&part)?;
+        file.write_all(json.as_bytes())?;
+        file.write_all(b"\n")?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&part);
+        return Err(WinError::Io(err));
+    }
+    if let Err(err) = std::fs::rename(&part, &path) {
+        let _ = std::fs::remove_file(&part);
+        return Err(WinError::Io(err));
+    }
     tracing::debug!(path = %path.display(), pid = info.pid, "instance descriptor written");
     Ok(())
 }
 
 /// Reads the instance descriptor; `Ok(None)` when it simply does not exist.
+/// Files larger than 16 KiB are rejected before parsing.
 pub fn read_instance_info(data_dir: &Path) -> WinResult<Option<InstanceInfo>> {
     let path = instance_info_path(data_dir);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(WinError::Io(e)),
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(WinError::Io(e)),
+    };
+    let meta = file.metadata()?;
+    if meta.len() > MAX_INSTANCE_INFO_BYTES {
+        return Err(WinError::Ipc(format!(
+            "instance.json exceeds maximum size of {MAX_INSTANCE_INFO_BYTES} bytes"
+        )));
     }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_INSTANCE_INFO_BYTES as usize));
+    file.take(MAX_INSTANCE_INFO_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_INSTANCE_INFO_BYTES {
+        return Err(WinError::Ipc(format!(
+            "instance.json exceeds maximum size of {MAX_INSTANCE_INFO_BYTES} bytes"
+        )));
+    }
+    Ok(Some(serde_json::from_slice(&buf)?))
 }
 
 /// Removes the instance descriptor (clean shutdown); missing is fine.
@@ -157,16 +194,33 @@ pub async fn send_instance_command(
     command: &InstanceCommand,
 ) -> WinResult<InstanceReply> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()?;
     let request = CliRequest { token, command };
-    let response = client
+    let mut response = client
         .post(format!("http://127.0.0.1:{port}/cli"))
         .json(&request)
         .send()
         .await?
         .error_for_status()?;
-    Ok(response.json::<InstanceReply>().await?)
+    if let Some(len) = response.content_length() {
+        if len > MAX_INSTANCE_REPLY_BYTES as u64 {
+            return Err(WinError::Ipc(format!(
+                "instance reply exceeds maximum size of {MAX_INSTANCE_REPLY_BYTES} bytes"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_INSTANCE_REPLY_BYTES {
+            return Err(WinError::Ipc(format!(
+                "instance reply exceeds maximum size of {MAX_INSTANCE_REPLY_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice::<InstanceReply>(&body)?)
 }
 
 /// Convenience: reads `<data_dir>/instance.json` and forwards `command` to
@@ -278,5 +332,24 @@ mod tests {
         let dir = default_data_dir();
         assert!(dir.ends_with("rytm"), "data dir must end in 'rytm': {dir:?}");
         assert_eq!(instance_info_path(&dir).file_name(), Some("instance.json".as_ref()));
+    }
+
+    #[test]
+    fn oversized_instance_info_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-ipc-oversize-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let oversized = vec![b' '; (MAX_INSTANCE_INFO_BYTES as usize) + 1];
+        std::fs::write(instance_info_path(&dir), &oversized).expect("write oversized file");
+
+        let err = read_instance_info(&dir).expect_err("oversized instance.json must be rejected");
+        assert!(matches!(err, WinError::Ipc(_)), "unexpected error: {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

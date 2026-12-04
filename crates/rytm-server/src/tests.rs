@@ -118,6 +118,7 @@ fn mk_track(id: &str, duration_ms: u64) -> Track {
         is_liked: false,
         is_cached: false,
         source: MediaSource::YouTubeMusic,
+        local_path: None,
     }
 }
 

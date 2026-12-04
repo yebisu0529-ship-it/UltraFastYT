@@ -126,7 +126,7 @@ pub fn resolve_config_dir(portable: bool) -> Result<PathBuf, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{normalize_theme_id, EqSettings, CANONICAL_THEMES};
+    use crate::types::{normalize_theme_id, CustomThemeConfig, EqSettings, CANONICAL_THEMES};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -246,6 +246,51 @@ bass_boost = 0.0
         assert_eq!(cfg.video_preferred_quality, "1080p");
         assert!(cfg.video_sync_native_audio);
         assert_eq!(cfg.ui_density, "standard");
+        // A legacy document without a `[custom_theme]` table still loads the
+        // stock Custom Theme Extension defaults.
+        assert_eq!(cfg.custom_theme, CustomThemeConfig::default());
+        assert!(!cfg.custom_theme.enabled);
+        assert_eq!(cfg.custom_theme.wallpaper_source, None);
+        assert_eq!(cfg.custom_theme.wallpaper_alpha, 0.35);
+        assert_eq!(cfg.custom_theme.wallpaper_blur_px, 0.0);
+        assert_eq!(cfg.custom_theme.wallpaper_fit, "cover");
+        assert_eq!(cfg.custom_theme.surface_alpha, 0.84);
+        assert_eq!(cfg.custom_theme.accent_hex, None);
+        assert_eq!(cfg.custom_theme.accent_secondary_hex, None);
+        assert_eq!(cfg.custom_theme.canvas_hex, None);
+        assert_eq!(cfg.custom_theme.custom_css, None);
+    }
+
+    #[test]
+    fn custom_theme_wallpaper_settings_roundtrip() {
+        let dir = temp_dir("custom-theme");
+        let manager = ConfigManager::from_dir(&dir);
+        let mut config = AppConfig::default();
+        config.custom_theme = CustomThemeConfig {
+            enabled: true,
+            wallpaper_source: Some("https://cdn.example/wall-4k.png".to_string()),
+            wallpaper_alpha: 0.55,
+            wallpaper_blur_px: 8.0,
+            wallpaper_fit: "contain".to_string(),
+            surface_alpha: 0.9,
+            accent_hex: Some("#ff8800".to_string()),
+            accent_secondary_hex: Some("#22ddff".to_string()),
+            canvas_hex: Some("#101014".to_string()),
+            custom_css: Some(".now-playing { backdrop-filter: blur(4px); }".to_string()),
+        };
+        manager.save(&config).expect("save config with wallpaper");
+        let loaded = manager.load().expect("load config");
+        assert_eq!(loaded, config);
+        assert_eq!(
+            loaded.custom_theme.wallpaper_source.as_deref(),
+            Some("https://cdn.example/wall-4k.png")
+        );
+        assert_eq!(loaded.custom_theme.wallpaper_alpha, 0.55);
+        assert_eq!(loaded.custom_theme.wallpaper_blur_px, 8.0);
+        assert_eq!(loaded.custom_theme.wallpaper_fit, "contain");
+        assert_eq!(loaded.custom_theme.surface_alpha, 0.9);
+        assert_eq!(loaded.custom_theme.accent_hex.as_deref(), Some("#ff8800"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

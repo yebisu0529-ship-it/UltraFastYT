@@ -19,17 +19,34 @@
     { id: "catppuccin-mocha", label: "Catppuccin Mocha", desc: "Velvet mocha dark & pastel mauve" }
   ];
 
+  function tr(key, fallback, vars) {
+    const val = RYTM.i18n?.t?.(key, vars);
+    if (val && val !== key) return val;
+    let str = fallback || key;
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        str = str.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return str;
+  }
+
   function getThemeList() {
     const live = window.RYTM && Array.isArray(window.RYTM.THEMES) && window.RYTM.THEMES.length
       ? window.RYTM.THEMES
       : FALLBACK_THEMES;
+    const loc = RYTM.i18n?.getLocale?.() || (document.documentElement.lang === "ja" ? "ja" : "en");
     return live.map((th) => {
-      const title = (th.title && typeof th.title === "object") ? (th.title.en || th.title.ja) : th.title;
-      const desc = (th.desc && typeof th.desc === "object") ? (th.desc.en || th.desc.ja) : th.desc;
+      const enTitle = (th.title && typeof th.title === "object") ? (th.title.en || th.title.ja) : th.title;
+      const locTitle = (th.title && typeof th.title === "object") ? (th.title[loc] || th.title.en || th.title.ja) : th.title;
+      const themeKey = `theme_${String(th.id || "").replace(/-/g, "_")}`;
+      const i18nLabel = tr(themeKey, locTitle || th.label || th.id);
+      const desc = (th.desc && typeof th.desc === "object") ? (th.desc[loc] || th.desc.en || th.desc.ja) : th.desc;
       return {
         id: th.id,
-        label: th.label || title || th.id,
-        desc: desc || th.category || "Theme",
+        label: i18nLabel,
+        searchText: `${i18nLabel} ${enTitle || ""} ${th.label || ""} ${th.id} ${desc || ""}`,
+        desc: desc || th.category || tr("cmd_meta_theme", "Theme"),
         isDark: Boolean(th.isDark)
       };
     });
@@ -146,7 +163,7 @@
 
     open(prefill = "") {
       if (!this.overlay) return;
-      this.input.placeholder = RYTM.i18n.t("cmd_placeholder");
+      this.input.placeholder = tr("cmd_placeholder", "Search Music, Library, YouTube, actions, or paste URL...");
       this.input.value = prefill;
       this.selectedIdx = 0;
       this.remoteMusic = [];
@@ -197,107 +214,167 @@
     rebuild() {
       const q = (this.input.value || "").trim();
       const ql = q.toLowerCase();
-      const t = RYTM.i18n.t;
       const ytEnabled = Boolean(this.hooks.isYoutubeEnabled && this.hooks.isYoutubeEnabled());
       const groups = [];
 
       const parsedUrl = extractYouTubeUrl(q);
       if (parsedUrl) {
         const startSuffix = parsedUrl.startMs > 0 ? ` @ ${formatStartMs(parsedUrl.startMs)}` : "";
+        const musicAxisLabel = tr("cmd_axis_music", "Music Axis");
+        const ytAxisLabel = tr("cmd_axis_youtube", "YouTube Cinema");
         const urlActions = [
           {
-            title: `${t("cmd_url_play")} (${parsedUrl.id})${startSuffix}`,
-            meta: parsedUrl.isMusicUrl || !ytEnabled ? "Music Axis" : "YouTube Cinema",
+            title: `${tr("cmd_url_play", "Play pasted URL directly")} (${parsedUrl.id})${startSuffix}`,
+            meta: parsedUrl.isMusicUrl || !ytEnabled ? musicAxisLabel : ytAxisLabel,
             run: () => this.hooks.playUrlId && this.hooks.playUrlId(parsedUrl.id, parsedUrl.isMusicUrl || !ytEnabled ? "music" : "youtube", parsedUrl.startMs || 0)
           }
         ];
         if (ytEnabled) {
+          const targetAxisLabel = parsedUrl.isMusicUrl ? ytAxisLabel : musicAxisLabel;
           urlActions.push({
-            title: `Open ${parsedUrl.id} in ${parsedUrl.isMusicUrl ? "YouTube Cinema" : "Music Axis"}${startSuffix}`,
-            meta: "Alternate Axis",
+            title: tr(
+              "cmd_url_open_alt",
+              `Open ${parsedUrl.id} in ${targetAxisLabel}${startSuffix}`,
+              { id: parsedUrl.id, axis: targetAxisLabel, suffix: startSuffix }
+            ),
+            meta: tr("cmd_alt_axis", "Alternate Axis"),
             run: () => this.hooks.playUrlId && this.hooks.playUrlId(parsedUrl.id, parsedUrl.isMusicUrl ? "youtube" : "music", parsedUrl.startMs || 0)
           });
         }
-        groups.push({ label: "URL Auto-Play", items: urlActions });
+        groups.push({ label: tr("cmd_group_url", "URL Auto-Play"), items: urlActions });
       }
 
       if (this.remoteMusic.length) {
         groups.push({
-          label: t("cmd_group_music"),
-          items: this.remoteMusic.map((tr) => ({
-            title: tr.title,
-            meta: `${tr.artist} · Music`,
-            run: () => this.hooks.playTrack && this.hooks.playTrack(tr)
+          label: tr("cmd_group_music", "YouTube Music"),
+          items: this.remoteMusic.map((trItem) => ({
+            title: trItem.title,
+            meta: `${trItem.artist} · ${tr("axis_music", "Music")}`,
+            run: () => this.hooks.playTrack && this.hooks.playTrack(trItem)
           }))
         });
       }
 
       if (ytEnabled && this.remoteYoutube.length) {
         groups.push({
-          label: t("cmd_group_youtube"),
+          label: tr("cmd_group_youtube", "YouTube Cinema"),
           items: this.remoteYoutube.map((v) => ({
             title: v.title,
-            meta: `${v.channel} · Cinema`,
+            meta: `${v.channel} · ${tr("cmd_meta_cinema", "Cinema")}`,
             run: () => this.hooks.playVideo && this.hooks.playVideo(v)
           }))
         });
       }
 
       const localTracks = (this.hooks.getLocalLibrary ? this.hooks.getLocalLibrary() : [])
-        .filter((tr) => !ql || `${tr.title} ${tr.artist} ${tr.album || ""}`.toLowerCase().includes(ql))
+        .filter((trItem) => !ql || `${trItem.title} ${trItem.artist} ${trItem.album || ""}`.toLowerCase().includes(ql))
         .slice(0, 5);
       if (localTracks.length) {
         groups.push({
-          label: t("cmd_group_library"),
-          items: localTracks.map((tr) => ({
-            title: tr.title,
-            meta: `${tr.artist}${tr.is_liked ? " · ♥" : ""}`,
-            run: () => this.hooks.playTrack && this.hooks.playTrack(tr)
+          label: tr("cmd_group_library", "Local Library"),
+          items: localTracks.map((trItem) => ({
+            title: trItem.title,
+            meta: `${trItem.artist}${trItem.is_liked ? " · ♥" : ""}`,
+            run: () => this.hooks.playTrack && this.hooks.playTrack(trItem)
           }))
         });
       }
 
       const actions = [
-        { title: "Play / Pause", meta: "Space", run: () => this.hooks.togglePlay && this.hooks.togglePlay() },
+        { title: tr("cmd_play_pause", "Play / Pause"), meta: "Space", run: () => this.hooks.togglePlay && this.hooks.togglePlay() },
         // No global keyboard binding for next track exists (music axis maps
         // Space/←/→/L/E/Q/F only), so the accurate source is the dock button.
-        { title: "Next Track", meta: "Dock ▸▸", run: () => this.hooks.next && this.hooks.next() },
-        { title: "YouTube Cinema Fullscreen", meta: "Cinema · F", run: () => RYTM.youtubeAxis?.toggleFullscreen?.() },
-        { title: "YouTube Cinema Theater Mode", meta: "Cinema · T", run: () => RYTM.youtubeAxis?.toggleTheater?.() },
-        { title: "Toggle YouTube Cinema Captions", meta: "Cinema · C", run: () => RYTM.youtubeAxis?.toggleCaptions?.() },
-        { title: "Discovery Lab (Unheard Music & Popular Mixes)", meta: "Discover", run: () => this.hooks.navigate && this.hooks.navigate("discover") },
-        { title: "Immersive Stage & Lyrics", meta: "L", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
-        { title: "10-Band Parametric EQ Studio", meta: "E", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
-        { title: "Toggle Mini-Player (360×112)", meta: "F", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
+        { title: tr("cmd_next_track", "Next Track"), meta: tr("cmd_meta_dock_next", "Dock ▸▸"), run: () => this.hooks.next && this.hooks.next() },
         {
-          title: "Open Theme Studio",
-          meta: "Theme",
+          title: tr("cmd_cycle_repeat", "Cycle Repeat Mode"),
+          meta: tr("cmd_meta_repeat", "Repeat"),
+          run: () => {
+            if (typeof this.hooks.cycleRepeat === "function") this.hooks.cycleRepeat();
+            else document.getElementById("dockRepeatBtn")?.click();
+          }
+        },
+        {
+          title: tr("cmd_clear_queue", "Clear Queue"),
+          meta: tr("cmd_meta_queue", "Queue"),
+          run: () => {
+            if (typeof this.hooks.clearQueue === "function") this.hooks.clearQueue();
+            else RYTM.api?.clearQueue?.().catch?.(() => {});
+          }
+        },
+        { title: tr("cmd_yt_fullscreen", "YouTube Cinema Fullscreen"), meta: "Cinema · F", run: () => RYTM.youtubeAxis?.toggleFullscreen?.() },
+        { title: tr("cmd_yt_theater", "YouTube Cinema Theater Mode"), meta: "Cinema · T", run: () => RYTM.youtubeAxis?.toggleTheater?.() },
+        { title: tr("cmd_yt_captions", "Toggle YouTube Cinema Captions"), meta: "Cinema · C", run: () => RYTM.youtubeAxis?.toggleCaptions?.() },
+        { title: tr("discover_title", "Discovery Lab (Unheard Music & Popular Mixes)"), meta: tr("nav_discover", "Discover"), run: () => this.hooks.navigate && this.hooks.navigate("discover") },
+        { title: tr("stage_title", "Immersive Stage & Lyrics"), meta: "L", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
+        { title: tr("eq_title", "10-Band Parametric EQ Studio"), meta: "E", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
+        { title: tr("cmd_toggle_mini", "Toggle Mini-Player (360×112)"), meta: "F", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
+        {
+          title: tr("theme_studio_title", "Open Theme Studio"),
+          meta: tr("setting_theme", "Theme"),
           run: () => {
             if (typeof this.hooks.openThemeStudio === "function") this.hooks.openThemeStudio();
             else document.getElementById("themeQuickBtn")?.click();
           }
         },
-        { title: "Official YouTube Music Login", meta: "DPAPI", run: () => this.hooks.authSignIn && this.hooks.authSignIn() },
-        { title: "YT Music Cloud Liked", meta: "Cloud", run: () => this.hooks.navigate && this.hooks.navigate("cloud-liked") },
-        { title: "YT Music Cloud Playlists", meta: "Cloud", run: () => this.hooks.navigate && this.hooks.navigate("cloud-playlists") },
-        { title: "Toggle Language (EN / 日本語)", meta: "i18n", run: () => this.hooks.toggleLang && this.hooks.toggleLang() },
-        { title: "Open Settings", meta: "Config", run: () => this.hooks.openSettings && this.hooks.openSettings() },
-        { title: "Hibernate WebView to Tray (~12MB)", meta: "IPC", run: () => RYTM.api.ipc("hibernate") }
+        {
+          title: tr("cmd_open_custom_theme", "Open Custom Wallpaper / Theme Studio"),
+          meta: tr("custom_theme_tab", "Custom & Wallpaper"),
+          run: () => {
+            if (typeof this.hooks.openCustomTheme === "function") {
+              this.hooks.openCustomTheme();
+              return;
+            }
+            if (typeof this.hooks.openThemeStudio === "function") this.hooks.openThemeStudio("custom");
+            else document.getElementById("themeQuickBtn")?.click();
+            requestAnimationFrame(() => {
+              document.querySelector('#themeStudio [data-studio-mode="custom"]')?.click();
+            });
+          }
+        },
+        {
+          title: tr("cmd_open_copilot", "Open AI Copilot"),
+          meta: "Ctrl+J",
+          run: () => {
+            if (typeof this.hooks.openCopilot === "function") this.hooks.openCopilot();
+            else if (typeof RYTM.aiAgent?.open === "function") RYTM.aiAgent.open();
+            else if (typeof RYTM.aiAgent?.toggle === "function") RYTM.aiAgent.toggle();
+            else if (document.getElementById("aiCopilotBtn")) document.getElementById("aiCopilotBtn").click();
+            else if (typeof RYTM.copilot?.open === "function") RYTM.copilot.open();
+            else if (typeof RYTM.copilot?.toggle === "function") RYTM.copilot.toggle();
+            else if (document.getElementById("copilotOpenBtn")) document.getElementById("copilotOpenBtn").click();
+            else if (document.getElementById("copilotBtn")) document.getElementById("copilotBtn").click();
+            else if (document.getElementById("view-copilot") && typeof this.hooks.navigate === "function") this.hooks.navigate("copilot");
+          }
+        },
+        { title: tr("auth.sign_in_cta", "Official YouTube Music Login"), meta: "DPAPI", run: () => this.hooks.authSignIn && this.hooks.authSignIn() },
+        {
+          title: tr("auth.switch_account", "Switch Account"),
+          meta: "DPAPI",
+          run: () => {
+            if (typeof this.hooks.switchAccount === "function") this.hooks.switchAccount();
+            else if (!RYTM.api?.ipc?.("switch_account") && typeof this.hooks.authSignIn === "function") this.hooks.authSignIn();
+          }
+        },
+        { title: tr("cloud.liked", "YT Music Cloud Liked"), meta: tr("cmd_meta_cloud", "Cloud"), run: () => this.hooks.navigate && this.hooks.navigate("cloud-liked") },
+        { title: tr("cloud.playlists", "YT Music Cloud Playlists"), meta: tr("cmd_meta_cloud", "Cloud"), run: () => this.hooks.navigate && this.hooks.navigate("cloud-playlists") },
+        { title: tr("cmd_toggle_lang", "Toggle Language (EN / 日本語)"), meta: "i18n", run: () => this.hooks.toggleLang && this.hooks.toggleLang() },
+        { title: tr("settings_title", "Open Settings"), meta: tr("cmd_meta_config", "Config"), run: () => this.hooks.openSettings && this.hooks.openSettings() },
+        { title: tr("setting_tray", "Hibernate WebView to Tray (~12MB)"), meta: "IPC", run: () => RYTM.api.ipc("hibernate") }
       ];
       if (ytEnabled) {
         actions.unshift({
-          title: "Switch Axis: Music ↔ YouTube",
+          title: tr("cmd_switch_axis", "Switch Axis: Music ↔ YouTube"),
           meta: "M / V",
           run: () => this.hooks.toggleAxis && this.hooks.toggleAxis()
         });
       }
       const matchedActions = actions.filter((a) => !ql || `${a.title} ${a.meta}`.toLowerCase().includes(ql));
-      if (matchedActions.length) groups.push({ label: t("cmd_group_actions"), items: matchedActions });
+      if (matchedActions.length) groups.push({ label: tr("cmd_group_actions", "Quick Actions"), items: matchedActions });
 
-      const matchedThemes = getThemeList().filter((th) => !ql || `${th.label} ${th.id} ${th.desc} theme`.toLowerCase().includes(ql));
+      const matchedThemes = getThemeList().filter((th) => !ql || `${th.searchText} theme`.toLowerCase().includes(ql));
       if (matchedThemes.length) {
         groups.push({
-          label: t("cmd_group_themes"),
+          label: tr("cmd_group_themes", "UltraFastYT Themes"),
           items: matchedThemes.map((th) => ({
             title: th.label,
             meta: th.desc,
@@ -306,24 +383,32 @@
         });
       }
 
-      this.items = [];
+      const nextItems = [];
+      groups.forEach((g) => {
+        g.items.forEach((item) => nextItems.push(item));
+      });
+      this.items = nextItems;
+      this.selectedIdx = nextItems.length
+        ? Math.max(0, Math.min(this.selectedIdx, nextItems.length - 1))
+        : 0;
+
       let html = "";
+      let idx = 0;
       groups.forEach((g) => {
         html += `<div class="palette-group">${escapeHtml(g.label)}</div>`;
         g.items.forEach((item) => {
-          const idx = this.items.length;
-          this.items.push(item);
           html += `
             <div class="palette-item ${idx === this.selectedIdx ? "selected" : ""}" data-pidx="${idx}">
               <span class="truncate" style="font-weight:550">${escapeHtml(item.title)}</span>
               <span class="kbd-chip">${escapeHtml(item.meta)}</span>
             </div>
           `;
+          idx += 1;
         });
       });
 
       if (!this.items.length) {
-        html = `<div class="section-sub" style="padding:18px 12px">No matching commands or tracks.</div>`;
+        html = `<div class="section-sub" style="padding:18px 12px">${escapeHtml(tr("cmd_empty", "No matching commands or tracks."))}</div>`;
       }
 
       this.resultsEl.innerHTML = html;
@@ -336,8 +421,12 @@
     }
 
     moveSelection(delta) {
-      if (!this.items.length) return;
-      this.selectedIdx = (this.selectedIdx + delta + this.items.length) % this.items.length;
+      if (!this.items.length) {
+        this.selectedIdx = 0;
+        return;
+      }
+      const clamped = Math.max(0, Math.min(this.selectedIdx, this.items.length - 1));
+      this.selectedIdx = (clamped + delta + this.items.length) % this.items.length;
       this.resultsEl.querySelectorAll("[data-pidx]").forEach((el) => {
         const active = Number(el.dataset.pidx) === this.selectedIdx;
         el.classList.toggle("selected", active);
@@ -346,7 +435,9 @@
     }
 
     executeSelected() {
-      const item = this.items[this.selectedIdx];
+      if (!this.items.length) return;
+      const idx = Math.max(0, Math.min(this.selectedIdx, this.items.length - 1));
+      const item = this.items[idx];
       if (!item) return;
       this.close();
       item.run();

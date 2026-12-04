@@ -17,6 +17,7 @@ use rytm_core::{
     VideoFormatInfo, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment,
     YouTubeHomeData, YouTubeSection,
 };
+use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::backend::{
@@ -33,6 +34,96 @@ struct CachedEntry {
     size: u64,
 }
 
+/// One in-memory cloud playlist tracked by [`MockBackend`].
+#[derive(Debug, Clone)]
+struct MockCloudPlaylist {
+    id: String,
+    title: String,
+    subtitle: Option<String>,
+    thumbnail_url: String,
+    tracks: Vec<(String, String)>,
+}
+
+/// In-memory AI provider configuration and credential state for [`MockBackend`].
+#[derive(Debug, Clone)]
+struct MockAiState {
+    provider: String,
+    model: String,
+    base_url: Option<String>,
+    has_credentials: bool,
+    oauth_connected: bool,
+}
+
+impl Default for MockAiState {
+    fn default() -> Self {
+        Self {
+            provider: "openai_oauth".to_string(),
+            model: "gpt-5.4".to_string(),
+            base_url: None,
+            has_credentials: false,
+            oauth_connected: false,
+        }
+    }
+}
+
+impl MockAiState {
+    fn is_connected(&self) -> bool {
+        self.has_credentials || self.oauth_connected || self.provider == "ollama"
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "provider": self.provider,
+            "model": self.model,
+            "base_url": self.base_url,
+            "has_credentials": self.has_credentials,
+            "oauth_connected": self.oauth_connected,
+            "connected": self.is_connected(),
+        })
+    }
+
+    fn apply_fields(&mut self, body: &Value) {
+        if let Some(provider) = body.get("provider").and_then(Value::as_str) {
+            let trimmed = provider.trim();
+            if !trimmed.is_empty() {
+                self.provider = trimmed.to_string();
+            }
+        }
+        if let Some(model) = body.get("model").and_then(Value::as_str) {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                self.model = trimmed.to_string();
+            }
+        }
+        if let Some(base_url) = body.get("base_url") {
+            self.base_url = base_url
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+}
+
+fn default_mock_cloud_playlists() -> Vec<MockCloudPlaylist> {
+    vec![
+        MockCloudPlaylist {
+            id: "pl-cloud-focus".to_string(),
+            title: "Focus Flow".to_string(),
+            subtitle: Some("Cloud · Instrumental beats".to_string()),
+            thumbnail_url: "https://i.ytimg.com/vi/pl-cloud-focus/hqdefault.jpg".to_string(),
+            tracks: vec![("t1".to_string(), "set-t1".to_string())],
+        },
+        MockCloudPlaylist {
+            id: "pl-cloud-late".to_string(),
+            title: "Late Night Mix".to_string(),
+            subtitle: None,
+            thumbnail_url: "https://i.ytimg.com/vi/pl-cloud-late/hqdefault.jpg".to_string(),
+            tracks: Vec::new(),
+        },
+    ]
+}
+
 /// Mutable mock state.
 struct Inner {
     config: AppConfig,
@@ -40,6 +131,7 @@ struct Inner {
     snapshot: PlaybackSnapshot,
     liked: Vec<Track>,
     playlists: Vec<Playlist>,
+    cloud_playlists: Vec<MockCloudPlaylist>,
     history: Vec<Track>,
     watch_later: Vec<VideoItem>,
     subscriptions: Vec<ChannelSubscription>,
@@ -50,6 +142,9 @@ struct Inner {
     invalidated_streams: Vec<(String, bool)>,
     video_progress: HashMap<String, VideoProgressItem>,
     sleep_timer: SleepTimerStatus,
+    wallpaper: Option<(Vec<u8>, String)>,
+    ai: MockAiState,
+    ui_command_results: Vec<Value>,
 }
 
 fn default_mock_devices() -> Vec<AudioDeviceInfo> {
@@ -97,6 +192,7 @@ impl MockBackend {
                 snapshot: PlaybackSnapshot::default(),
                 liked: Vec::new(),
                 playlists: Vec::new(),
+                cloud_playlists: default_mock_cloud_playlists(),
                 history: Vec::new(),
                 watch_later: Vec::new(),
                 subscriptions: Vec::new(),
@@ -112,6 +208,9 @@ impl MockBackend {
                     remaining_ms: 0,
                     fading: false,
                 },
+                wallpaper: None,
+                ai: MockAiState::default(),
+                ui_command_results: Vec::new(),
             }),
             cache_dir: cache_dir.into(),
             events: None,
@@ -138,6 +237,7 @@ impl MockBackend {
                 is_liked: false,
                 is_cached: false,
                 source: MediaSource::YouTubeMusic,
+                local_path: None,
             },
             Track {
                 id: "t2".to_string(),
@@ -152,6 +252,7 @@ impl MockBackend {
                 is_liked: false,
                 is_cached: false,
                 source: MediaSource::YouTubeMusic,
+                local_path: None,
             },
             Track {
                 id: "t3".to_string(),
@@ -166,6 +267,7 @@ impl MockBackend {
                 is_liked: false,
                 is_cached: false,
                 source: MediaSource::YouTubeMusic,
+                local_path: None,
             },
             Track {
                 id: "t4".to_string(),
@@ -180,6 +282,7 @@ impl MockBackend {
                 is_liked: false,
                 is_cached: false,
                 source: MediaSource::YouTube,
+                local_path: None,
             },
         ]
     }
@@ -217,6 +320,7 @@ fn stub_track(id: &str) -> Track {
         is_liked: false,
         is_cached: false,
         source: MediaSource::YouTubeMusic,
+        local_path: None,
     }
 }
 
@@ -514,6 +618,28 @@ fn sanitize_cache_id(id: &str) -> String {
         .collect()
 }
 
+/// Normalises a wallpaper `Content-Type` header down to its bare lowercase MIME type.
+fn normalize_wallpaper_mime(content_type: &str) -> String {
+    let base = content_type.split(';').next().unwrap_or("").trim();
+    if base.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        base.to_ascii_lowercase()
+    }
+}
+
+/// MIME type guessed for a wallpaper image file from its extension.
+fn wallpaper_mime_for_path(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    mime_guess::from_ext(&ext)
+        .first_or_octet_stream()
+        .to_string()
+}
+
 /// File extension used by the mock cache for a given MIME type.
 fn ext_for_mime(mime_type: &str) -> &'static str {
     let base = mime_type.split(';').next().unwrap_or("").trim();
@@ -563,6 +689,85 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    // ------------------------------------------- theme / wallpaper & axis switching
+
+    fn save_wallpaper_bytes(
+        &self,
+        bytes: Vec<u8>,
+        content_type: String,
+    ) -> BoxedFut<'_, BackendResult<String>> {
+        Box::pin(async move {
+            if bytes.is_empty() {
+                return Err(BackendError::bad_request("empty wallpaper"));
+            }
+            let mime = normalize_wallpaper_mime(&content_type);
+            self.with_inner(|inner| {
+                inner.wallpaper = Some((bytes, mime));
+            });
+            Ok("memory".to_string())
+        })
+    }
+
+    fn save_wallpaper_from_path(&self, path: String) -> BoxedFut<'_, BackendResult<String>> {
+        Box::pin(async move {
+            let trimmed = path.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(BackendError::bad_request("empty wallpaper path"));
+            }
+            let file = Path::new(&trimmed);
+            let bytes = match std::fs::read(file) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(BackendError::not_found(format!("wallpaper file {trimmed}")));
+                }
+                Err(error) => {
+                    return Err(BackendError::internal(format!(
+                        "wallpaper read failed: {error}"
+                    )));
+                }
+            };
+            if bytes.is_empty() {
+                return Err(BackendError::bad_request("wallpaper file is empty"));
+            }
+            let mime = wallpaper_mime_for_path(file);
+            self.with_inner(|inner| {
+                inner.wallpaper = Some((bytes, mime));
+            });
+            Ok(trimmed)
+        })
+    }
+
+    fn load_wallpaper(&self) -> BoxedFut<'_, BackendResult<(Vec<u8>, String)>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                inner
+                    .wallpaper
+                    .clone()
+                    .ok_or_else(|| BackendError::not_found("no wallpaper stored"))
+            })
+        })
+    }
+
+    fn delete_wallpaper(&self) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| inner.wallpaper = None);
+            Ok(())
+        })
+    }
+
+    fn switch_axis(&self, axis: AppAxis) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                // Axis switching only retargets the UI: position, status and the loaded
+                // media are left exactly as they were.
+                inner.snapshot.axis = axis;
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
     // ------------------------------------------- official YouTube Music account & cloud library
 
     fn auth_status(&self) -> BoxedFut<'_, BackendResult<AccountStatus>> {
@@ -609,20 +814,18 @@ impl RytmBackend for MockBackend {
 
     fn music_cloud_playlists(&self) -> BoxedFut<'_, BackendResult<Vec<MusicShelfPlaylist>>> {
         Box::pin(async move {
-            Ok(vec![
-                MusicShelfPlaylist {
-                    id: "pl-cloud-focus".to_string(),
-                    title: "Focus Flow".to_string(),
-                    subtitle: Some("Cloud · Instrumental beats".to_string()),
-                    thumbnail_url: "https://i.ytimg.com/vi/pl-cloud-focus/hqdefault.jpg".to_string(),
-                },
-                MusicShelfPlaylist {
-                    id: "pl-cloud-late".to_string(),
-                    title: "Late Night Mix".to_string(),
-                    subtitle: None,
-                    thumbnail_url: "https://i.ytimg.com/vi/pl-cloud-late/hqdefault.jpg".to_string(),
-                },
-            ])
+            Ok(self.with_inner(|inner| {
+                inner
+                    .cloud_playlists
+                    .iter()
+                    .map(|pl| MusicShelfPlaylist {
+                        id: pl.id.clone(),
+                        title: pl.title.clone(),
+                        subtitle: pl.subtitle.clone(),
+                        thumbnail_url: pl.thumbnail_url.clone(),
+                    })
+                    .collect()
+            }))
         })
     }
 
@@ -799,6 +1002,7 @@ impl RytmBackend for MockBackend {
                         is_liked: false,
                         is_cached: false,
                         source: MediaSource::YouTubeMusic,
+                        local_path: None,
                     },
                     reason: "Unheard pick matching your nocturnal synth affinity".to_string(),
                     is_new_artist: true,
@@ -818,6 +1022,7 @@ impl RytmBackend for MockBackend {
                         is_liked: false,
                         is_cached: false,
                         source: MediaSource::YouTubeMusic,
+                        local_path: None,
                     },
                     reason: "Fresh artist in City Pop & Late Night mixes".to_string(),
                     is_new_artist: true,
@@ -1061,7 +1266,50 @@ impl RytmBackend for MockBackend {
             .into_iter()
             .filter(|section| !section.items.is_empty())
             .collect();
-            Ok(YouTubeHomeData { sections })
+            Ok(YouTubeHomeData {
+                sections,
+                continuation: None,
+            })
+        })
+    }
+
+    fn youtube_home_continuation(
+        &self,
+        token: String,
+        hide_shorts: bool,
+    ) -> BoxedFut<'_, BackendResult<YouTubeHomeData>> {
+        Box::pin(async move {
+            let token = token.trim().to_string();
+            if token.is_empty() {
+                return Err(BackendError::bad_request("empty continuation token"));
+            }
+            let mut short_item = stub_video(&format!("yt-home-{token}-short"));
+            short_item.title = format!("Continuation Shorts ({token})");
+            short_item.is_short = true;
+            let picks: Vec<VideoItem> = (0..3u32)
+                .map(|i| {
+                    let mut item = stub_video(&format!("yt-home-{token}-{i}"));
+                    item.title = format!("Continuation pick {i} · {token}");
+                    item
+                })
+                .collect();
+            let sections = vec![YouTubeSection {
+                title: "Continued for you".to_string(),
+                items: rytm_core::filter_shorts(
+                    picks
+                        .into_iter()
+                        .chain(std::iter::once(short_item))
+                        .collect(),
+                    hide_shorts,
+                ),
+            }]
+            .into_iter()
+            .filter(|section| !section.items.is_empty())
+            .collect();
+            Ok(YouTubeHomeData {
+                sections,
+                continuation: None,
+            })
         })
     }
 
@@ -1484,6 +1732,18 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn clear_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            let queue = self.with_inner(|inner| {
+                inner.snapshot.queue.items.clear();
+                inner.snapshot.queue.current_index = None;
+                inner.snapshot.queue.clone()
+            });
+            self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
+            Ok(queue)
+        })
+    }
+
     fn handoff(
         &self,
         to_axis: AppAxis,
@@ -1642,6 +1902,7 @@ impl RytmBackend for MockBackend {
                 is_liked: false,
                 is_cached: false,
                 source: MediaSource::Local,
+                local_path: Some(trimmed.to_string()),
             };
             let snapshot = self.with_inner(|inner| {
                 apply_play(
@@ -1720,6 +1981,31 @@ impl RytmBackend for MockBackend {
                     Ok(playlist.clone())
                 }
                 None => Err(BackendError::not_found(format!("playlist {playlist_id}"))),
+            })
+        })
+    }
+
+    fn remove_playlist_track(
+        &self,
+        playlist_id: String,
+        track_id: String,
+    ) -> BoxedFut<'_, BackendResult<Playlist>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                let playlist = inner
+                    .playlists
+                    .iter_mut()
+                    .find(|playlist| playlist.id == playlist_id)
+                    .ok_or_else(|| BackendError::not_found(format!("playlist {playlist_id}")))?;
+                let before = playlist.tracks.len();
+                playlist.tracks.retain(|track| track.id != track_id);
+                if playlist.tracks.len() == before {
+                    return Err(BackendError::not_found(format!(
+                        "track {track_id} in playlist {playlist_id}"
+                    )));
+                }
+                playlist.updated_at = now_iso();
+                Ok(playlist.clone())
             })
         })
     }
@@ -2017,6 +2303,302 @@ impl RytmBackend for MockBackend {
                 );
             });
             Ok(path)
+        })
+    }
+
+    // ---------------------------------------------------------------- cloud playlists
+
+    fn create_cloud_playlist(
+        &self,
+        title: String,
+        description: String,
+        privacy: String,
+        video_ids: Vec<String>,
+    ) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            let trimmed_title = title.trim().to_string();
+            if trimmed_title.is_empty() {
+                return Err(BackendError::bad_request("title must not be empty"));
+            }
+            let id = format!("pl-cloud-{}", uuid::Uuid::new_v4());
+            let tracks: Vec<(String, String)> = video_ids
+                .iter()
+                .map(|vid| (vid.clone(), format!("set-{}", uuid::Uuid::new_v4())))
+                .collect();
+            let items: Vec<Value> = tracks
+                .iter()
+                .map(|(vid, set_id)| json!({ "video_id": vid, "set_video_id": set_id }))
+                .collect();
+            let subtitle = if description.trim().is_empty() {
+                None
+            } else {
+                Some(format!("Cloud · {}", description.trim()))
+            };
+            let playlist = MockCloudPlaylist {
+                id: id.clone(),
+                title: trimmed_title.clone(),
+                subtitle,
+                thumbnail_url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),
+                tracks,
+            };
+            self.with_inner(|inner| inner.cloud_playlists.push(playlist));
+            Ok(json!({
+                "ok": true,
+                "id": id,
+                "title": trimmed_title,
+                "description": description,
+                "privacy": privacy,
+                "video_ids": video_ids,
+                "items": items,
+            }))
+        })
+    }
+
+    fn add_cloud_playlist_tracks(
+        &self,
+        playlist_id: String,
+        video_ids: Vec<String>,
+    ) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                let playlist = inner
+                    .cloud_playlists
+                    .iter_mut()
+                    .find(|pl| pl.id == playlist_id)
+                    .ok_or_else(|| {
+                        BackendError::not_found(format!("cloud playlist {playlist_id}"))
+                    })?;
+                let mut added_items = Vec::with_capacity(video_ids.len());
+                for vid in &video_ids {
+                    let set_id = format!("set-{}", uuid::Uuid::new_v4());
+                    playlist.tracks.push((vid.clone(), set_id.clone()));
+                    added_items.push(json!({ "video_id": vid, "set_video_id": set_id }));
+                }
+                Ok(json!({
+                    "ok": true,
+                    "playlist_id": playlist.id,
+                    "added": added_items.len(),
+                    "total": playlist.tracks.len(),
+                    "items": added_items,
+                }))
+            })
+        })
+    }
+
+    fn remove_cloud_playlist_track(
+        &self,
+        playlist_id: String,
+        video_id: String,
+        set_video_id: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                let playlist = inner
+                    .cloud_playlists
+                    .iter_mut()
+                    .find(|pl| pl.id == playlist_id)
+                    .ok_or_else(|| {
+                        BackendError::not_found(format!("cloud playlist {playlist_id}"))
+                    })?;
+                let pos = playlist.tracks.iter().position(|(vid, sid)| {
+                    *vid == video_id
+                        && set_video_id
+                            .as_deref()
+                            .map(|expected| sid == expected)
+                            .unwrap_or(true)
+                });
+                match pos {
+                    Some(idx) => {
+                        playlist.tracks.remove(idx);
+                        Ok(())
+                    }
+                    None => Err(BackendError::not_found(format!(
+                        "track {video_id} in cloud playlist {playlist_id}"
+                    ))),
+                }
+            })
+        })
+    }
+
+    // ---------------------------------------------------------------- AI assistant & credentials
+
+    fn ai_get_config(&self) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.ai.to_json())) })
+    }
+
+    fn ai_update_config(&self, body: Value) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                inner.ai.apply_fields(&body);
+                inner.ai.to_json()
+            }))
+        })
+    }
+
+    fn ai_save_credentials(&self, body: Value) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                inner.ai.apply_fields(&body);
+                inner.ai.has_credentials = true;
+                let mut payload = inner.ai.to_json();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".to_string(), json!(true));
+                }
+                payload
+            }))
+        })
+    }
+
+    fn ai_clear_credentials(
+        &self,
+        provider: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                let matches_active = provider
+                    .as_deref()
+                    .map(|p| p.trim() == inner.ai.provider)
+                    .unwrap_or(true);
+                if matches_active {
+                    inner.ai.has_credentials = false;
+                    inner.ai.oauth_connected = false;
+                }
+                let mut payload = inner.ai.to_json();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".to_string(), json!(true));
+                }
+                payload
+            }))
+        })
+    }
+
+    fn ai_start_oauth(&self, body: Value) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                inner.ai.apply_fields(&body);
+                inner.ai.oauth_connected = true;
+                inner.ai.has_credentials = true;
+                json!({
+                    "ok": true,
+                    "provider": inner.ai.provider,
+                    "model": inner.ai.model,
+                    "mode": "mock",
+                    "connected": inner.ai.is_connected(),
+                    "message": "Mock OAuth PKCE session started",
+                })
+            }))
+        })
+    }
+
+    fn ai_run(&self, prompt: String) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            let clean = prompt.trim().to_string();
+            if clean.is_empty() {
+                return Err(BackendError::bad_request("prompt must not be empty"));
+            }
+            let step = json!({
+                "step_id": format!("step-{}", uuid::Uuid::new_v4()),
+                "tool": "ui_snapshot",
+                "status": "ok",
+                "output": "Mock UI state inspected",
+            });
+            self.emit(WsEvent::AiStep(step.clone()));
+            Ok(json!({
+                "ok": true,
+                "reply": format!("Mock AI reply for: {clean}"),
+                "steps": [step],
+            }))
+        })
+    }
+
+    // ---------------------------------------------------------------- UI command bridge & MCP
+
+    fn ui_execute_command(&self, action: Value) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            let request_id = format!("ui-cmd-{}", uuid::Uuid::new_v4());
+            self.emit(WsEvent::UiCommand {
+                request_id: request_id.clone(),
+                action: action.clone(),
+            });
+            Ok(json!({
+                "ok": true,
+                "request_id": request_id,
+                "dispatched": true,
+                "action": action,
+            }))
+        })
+    }
+
+    fn ui_submit_command_result(&self, result: Value) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| inner.ui_command_results.push(result));
+            Ok(())
+        })
+    }
+
+    fn mcp_handle_rpc(&self, req: Value) -> BoxedFut<'_, BackendResult<Option<Value>>> {
+        Box::pin(async move {
+            let id = req.get("id").cloned();
+            let Some(method) = req.get("method").and_then(Value::as_str) else {
+                return Ok(id.map(|id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32600, "message": "Invalid Request" },
+                    })
+                }));
+            };
+            // JSON-RPC notifications omit `id` and expect no response body (204).
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            let response = match method {
+                "initialize" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "rytm-mock-mcp",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                    },
+                }),
+                "ping" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {},
+                }),
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "player_state",
+                                "description": "Read the current playback snapshot",
+                                "inputSchema": { "type": "object", "properties": {} },
+                            },
+                            {
+                                "name": "ui_command",
+                                "description": "Dispatch a DOM bridge UI command",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "action": { "type": "object" } },
+                                    "required": ["action"],
+                                },
+                            },
+                        ],
+                    },
+                }),
+                other => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Method not found: {other}") },
+                }),
+            };
+            Ok(Some(response))
         })
     }
 }

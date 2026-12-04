@@ -1,8 +1,11 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use clap::Parser;
 use rytm_app::cli::CliArgs;
 use rytm_core::AppAxis;
 
 fn main() {
+    rytm_app::attach_parent_console_if_needed();
     let args = CliArgs::parse();
     if let Err(err) = rytm_app::run_app(args, AppAxis::YouTube) {
         eprintln!("ryt: {err}");

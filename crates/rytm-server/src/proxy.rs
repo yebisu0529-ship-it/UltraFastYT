@@ -2,12 +2,18 @@
 //!
 //! Resolution order per request:
 //!
-//! 1. **Local cache hit (audio only):** serve the file straight from disk with full HTTP
+//! 1. **Video primer hit:** for video streams whose `Range` starts at byte 0
+//!    (`bytes=0-` or `bytes=0-N`), a matching entry in the in-memory
+//!    [`crate::VideoPrimerCache`] is served straight from localhost RAM: a
+//!    covered `bytes=0-N` window answers with zero upstream wait, and an open
+//!    `bytes=0-` request chains the primed prefix in front of the upstream
+//!    tail. Anything unexpected falls through to the normal path below.
+//! 2. **Local cache hit (audio only):** serve the file straight from disk with full HTTP
 //!    `Range` support (`206 Partial Content`, `Content-Range`, `Accept-Ranges: bytes`).
-//! 2. **Cache miss:** resolve the upstream URL through the backend and stream it via
+//! 3. **Cache miss:** resolve the upstream URL through the backend and stream it via
 //!    `reqwest`, forwarding the client's `Range` header and passing through `206`/`200`
 //!    status, `Content-Length` and `Content-Range`.
-//! 3. **Write-through caching:** when proxying a *full* (non-range) audio stream whose size
+//! 4. **Write-through caching:** when proxying a *full* (non-range) audio stream whose size
 //!    is at most [`MAX_CACHED_AUDIO_BYTES`] (64 MiB), the chunks forwarded to the client are
 //!    simultaneously buffered and handed to `RytmBackend::store_cached_audio` once the
 //!    upstream stream completes. Video is never cached.
@@ -53,7 +59,7 @@ pub(crate) fn parse_quality_height(quality: Option<&str>) -> Option<u32> {
 }
 
 /// Format a `Content-Type` header including `codecs="..."` when `codec` is non-empty.
-fn format_content_type(mime_type: &str, codec: &str) -> String {
+pub(crate) fn format_content_type(mime_type: &str, codec: &str) -> String {
     let base = if mime_type.trim().is_empty() {
         "application/octet-stream"
     } else {
@@ -128,7 +134,23 @@ async fn stream_media(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
 
-    // 1. Local cache hit for audio.
+    // 1. In-memory video primer hit: hovered/prefetched videos start from
+    //    bytes already resident in localhost RAM.
+    if is_video {
+        if let Some(response) = serve_from_video_primer(
+            state,
+            id,
+            itag,
+            max_height,
+            range_header.as_deref(),
+        )
+        .await
+        {
+            return Ok(response);
+        }
+    }
+
+    // 2. Local cache hit for audio.
     if !is_video {
         if let Some(path) = state.backend.get_cached_audio_path(id.to_string()).await {
             if let Ok(metadata) = tokio::fs::metadata(&path).await {
@@ -138,7 +160,7 @@ async fn stream_media(
         }
     }
 
-    // 2. Resolve and proxy upstream (with one-shot 403/410 self-healing).
+    // 3. Resolve and proxy upstream (with one-shot 403/410 self-healing).
     let mut resolution: StreamResolution = state
         .backend
         .resolve_stream_ex(id.to_string(), is_video, itag, max_height)
@@ -203,7 +225,7 @@ async fn stream_media(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
 
-    // 3. Write-through caching: only for full, un-ranged audio responses.
+    // 4. Write-through caching: only for full, un-ranged audio responses.
     let full_download = status == StatusCode::OK && !is_video && range_header.is_none();
     let body = if full_download {
         let caching = content_length
@@ -246,6 +268,177 @@ async fn stream_media(
         }
     }
     Ok(response)
+}
+
+/// The `Range` shapes the video primer accelerator understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimerRange {
+    /// `bytes=0-` — everything from the start of the stream.
+    Open,
+    /// `bytes=0-N` — an explicit prefix window starting at byte 0.
+    Closed(u64),
+    /// Anything else: no header, suffix ranges, mid-stream starts,
+    /// multi-range or malformed values.
+    Other,
+}
+
+impl PrimerRange {
+    /// Classify a `Range` header. Returns `None` when absent; unparsable shapes
+    /// map to [`PrimerRange::Other`] so the normal path keeps handling them.
+    fn parse(range_header: Option<&str>) -> Option<Self> {
+        let raw = range_header?.trim();
+        let Some(spec) = raw.strip_prefix("bytes=").map(str::trim) else {
+            return Some(PrimerRange::Other);
+        };
+        // Multi-range requests are not accelerated.
+        if spec.contains(',') {
+            return Some(PrimerRange::Other);
+        }
+        let Some((start, end)) = spec.split_once('-') else {
+            return Some(PrimerRange::Other);
+        };
+        if start.trim() != "0" {
+            return Some(PrimerRange::Other);
+        }
+        let end = end.trim();
+        if end.is_empty() {
+            return Some(PrimerRange::Open);
+        }
+        match end.parse::<u64>() {
+            Ok(end) => Some(PrimerRange::Closed(end)),
+            Err(_) => Some(PrimerRange::Other),
+        }
+    }
+}
+
+/// Consult the in-memory [`crate::VideoPrimerCache`] for a video request.
+///
+/// Returns the ready-made `Response` when the request can be served (fully or
+/// partially) from the primed prefix, and `None` when the normal upstream
+/// path in [`stream_media`] should take over instead.
+async fn serve_from_video_primer(
+    state: &ServerState,
+    id: &str,
+    itag: Option<u32>,
+    max_height: Option<u32>,
+    range_header: Option<&str>,
+) -> Option<Response> {
+    match PrimerRange::parse(range_header)? {
+        PrimerRange::Closed(end) => serve_primer_closed(state, id, itag, max_height, end).await,
+        PrimerRange::Open => serve_primer_open(state, id, itag, max_height).await,
+        PrimerRange::Other => None,
+    }
+}
+
+/// `bytes=0-N` fully inside the primed prefix: a pure RAM answer with zero
+/// upstream wait.
+async fn serve_primer_closed(
+    state: &ServerState,
+    id: &str,
+    itag: Option<u32>,
+    max_height: Option<u32>,
+    end: u64,
+) -> Option<Response> {
+    let cached = state.video_primer.lock().get(id, itag, max_height)?;
+    let take = end.checked_add(1)? as usize;
+    if take > cached.bytes.len() {
+        return None;
+    }
+    let body = cached.bytes.slice(..take);
+    let mut response = (StatusCode::PARTIAL_CONTENT, Body::from(body)).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&cached.mime_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(take as u64));
+    let content_range = match cached.total_length {
+        Some(total) => format!("bytes 0-{end}/{total}"),
+        None => format!("bytes 0-{end}/*"),
+    };
+    if let Ok(value) = HeaderValue::from_str(&content_range) {
+        response_headers.insert(header::CONTENT_RANGE, value);
+    }
+    Some(response)
+}
+
+/// `bytes=0-` (open-ended at byte 0) with a known total beyond the primed
+/// prefix: emit the prefix from RAM instantly and chain the upstream tail
+/// behind it as one continuous `206` body.
+///
+/// Any hiccup — resolution failure, unexpected tail status, unknown total —
+/// returns `None` so [`stream_media`] falls back to its normal path cleanly.
+async fn serve_primer_open(
+    state: &ServerState,
+    id: &str,
+    itag: Option<u32>,
+    max_height: Option<u32>,
+) -> Option<Response> {
+    // The tail has to come from upstream, so resolve the stream URL first.
+    let resolution = state
+        .backend
+        .resolve_stream_ex(id.to_string(), true, itag, max_height)
+        .await
+        .ok()?;
+    if resolution.is_hls {
+        return None;
+    }
+    // Prefer the entry keyed by the request's `(itag, max_height)`; fall back
+    // to the concrete `itag` the backend resolved for the default format.
+    let cached = {
+        let mut primer = state.video_primer.lock();
+        primer
+            .get(id, itag, max_height)
+            .or_else(|| primer.get(id, resolution.itag, max_height))
+    }?;
+    let total = cached.total_length?;
+    if total <= cached.bytes.len() as u64 {
+        // The prefix already covers (or overshoots) the stream — let the
+        // normal path decide how to serve it.
+        return None;
+    }
+
+    // Fetch only the missing tail from upstream.
+    let tail_range = format!("bytes={}-", cached.bytes.len());
+    let upstream = send_upstream_request(&state.http, &resolution.url, id, Some(&tail_range))
+        .await
+        .ok()?;
+    if upstream.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let tail = upstream
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(std::io::Error::other));
+    let prefix = cached.bytes.clone();
+    let body = Body::from_stream(
+        futures_util::stream::once(futures_util::future::ready(Ok::<_, std::io::Error>(prefix)))
+            .chain(tail),
+    );
+
+    let mut response = (StatusCode::PARTIAL_CONTENT, body).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&cached.mime_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(total));
+    let content_range = format!("bytes 0-{}/{}", total - 1, total);
+    if let Ok(value) = HeaderValue::from_str(&content_range) {
+        response_headers.insert(header::CONTENT_RANGE, value);
+    }
+    Some(response)
 }
 
 /// Serve a local cache file with byte-range support.
@@ -480,4 +673,419 @@ fn mime_for_path(path: &StdPath) -> String {
             .unwrap_or("application/octet-stream"),
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::{
+        MockBackend, VideoPrimerCache, VideoPrimerEntry, VIDEO_PRIMER_CAPACITY,
+        VIDEO_PRIMER_MAX_ENTRY_BYTES, VIDEO_PRIMER_TTL,
+    };
+
+    // -----------------------------------------------------------------------------------
+    // VideoPrimerCache unit tests
+    // -----------------------------------------------------------------------------------
+
+    fn primer_entry(id: &str, itag: Option<u32>, max_height: Option<u32>, byte_len: usize) -> VideoPrimerEntry {
+        VideoPrimerEntry {
+            video_id: id.to_string(),
+            itag,
+            max_height,
+            bytes: Bytes::from(vec![0u8; byte_len]),
+            mime_type: "video/mp4; codecs=\"h264\"".to_string(),
+            total_length: Some(byte_len as u64),
+            created_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn primer_cache_entry_limit_matching_dedupe_and_empty_drop() {
+        let mut cache = VideoPrimerCache::new();
+        assert!(cache.is_empty());
+
+        // Oversized prefixes are clamped to the per-entry byte limit.
+        cache.insert(primer_entry("big", None, None, VIDEO_PRIMER_MAX_ENTRY_BYTES + 1));
+        let cached = cache.get("big", None, None).expect("entry stored");
+        assert_eq!(cached.bytes.len(), VIDEO_PRIMER_MAX_ENTRY_BYTES);
+
+        // Key matching is exact across (video_id, itag, max_height).
+        cache.insert(primer_entry("vid", Some(137), Some(1080), 16));
+        assert!(cache.get("vid", Some(137), Some(1080)).is_some());
+        assert!(cache.get("vid", Some(137), None).is_none());
+        assert!(cache.get("vid", None, Some(1080)).is_none());
+        assert!(cache.get("other", Some(137), Some(1080)).is_none());
+
+        // Re-inserting the same variant replaces it instead of duplicating.
+        cache.insert(primer_entry("vid", Some(137), Some(1080), 32));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.get("vid", Some(137), Some(1080)).expect("re-primed").bytes.len(),
+            32
+        );
+
+        // Empty prefixes are dropped outright.
+        cache.insert(primer_entry("empty", None, None, 0));
+        assert!(cache.get("empty", None, None).is_none());
+    }
+
+    #[test]
+    fn primer_cache_evicts_oldest_past_capacity() {
+        let base = Instant::now();
+        let mut cache = VideoPrimerCache::new();
+        cache.insert(primer_entry("old", None, None, 8));
+        for index in 1..VIDEO_PRIMER_CAPACITY {
+            let mut entry = primer_entry(&format!("v{index}"), None, None, 8);
+            entry.created_at = base + Duration::from_millis(index as u64);
+            cache.insert(entry);
+        }
+        assert_eq!(cache.len(), VIDEO_PRIMER_CAPACITY);
+
+        let mut overflow = primer_entry("overflow", None, None, 8);
+        overflow.created_at = base + Duration::from_secs(3600);
+        cache.insert(overflow);
+
+        assert_eq!(cache.len(), VIDEO_PRIMER_CAPACITY);
+        assert!(cache.get("old", None, None).is_none(), "oldest entry evicted");
+        assert!(cache.get("overflow", None, None).is_some());
+    }
+
+    #[test]
+    fn primer_cache_ttl_expires_and_purges() {
+        let mut cache = VideoPrimerCache::new();
+        let mut stale = primer_entry("stale", None, None, 8);
+        stale.created_at = Instant::now() - VIDEO_PRIMER_TTL - Duration::from_secs(1);
+        cache.insert(stale);
+
+        assert!(cache.get("stale", None, None).is_none(), "expired entry not served");
+        cache.insert(primer_entry("fresh", None, None, 8));
+        assert_eq!(cache.len(), 1, "expired entry purged by the next insert");
+        assert!(cache.get("fresh", None, None).is_some());
+    }
+
+    #[test]
+    fn primer_range_parses_only_start_at_zero_shapes() {
+        assert_eq!(PrimerRange::parse(Some("bytes=0-")), Some(PrimerRange::Open));
+        assert_eq!(PrimerRange::parse(Some("bytes=0-99")), Some(PrimerRange::Closed(99)));
+        assert_eq!(PrimerRange::parse(None), None);
+        assert_eq!(PrimerRange::parse(Some("bytes=5-")), Some(PrimerRange::Other));
+        assert_eq!(PrimerRange::parse(Some("bytes=-4")), Some(PrimerRange::Other));
+        assert_eq!(PrimerRange::parse(Some("bytes=0-1,5-6")), Some(PrimerRange::Other));
+        assert_eq!(PrimerRange::parse(Some("chunks=0-9")), Some(PrimerRange::Other));
+        assert_eq!(PrimerRange::parse(Some("bytes=abc")), Some(PrimerRange::Other));
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Primer accelerator against a stub upstream (primer + fallback paths)
+    // -----------------------------------------------------------------------------------
+
+    fn media_pattern(total: usize) -> Vec<u8> {
+        (0..total).map(|index| (index % 251) as u8).collect()
+    }
+
+    struct StubUpstream {
+        total: usize,
+        fail_tail: bool,
+        ranges: parking_lot::Mutex<Vec<String>>,
+        hits: AtomicU32,
+    }
+
+    impl StubUpstream {
+        fn hit_count(&self) -> u32 {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        fn requested_ranges(&self) -> Vec<String> {
+            self.ranges.lock().clone()
+        }
+    }
+
+    async fn spawn_stub_upstream(total: usize, fail_tail: bool) -> (u16, Arc<StubUpstream>) {
+        async fn serve_stub_media(
+            axum::extract::State(stub): axum::extract::State<Arc<StubUpstream>>,
+            Path(_): Path<(String, String)>,
+            headers: HeaderMap,
+        ) -> Response {
+            let range = headers
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            stub.hits.fetch_add(1, Ordering::SeqCst);
+            stub.ranges.lock().push(range.clone());
+
+            let data = media_pattern(stub.total);
+            match parse_range(Some(&range), stub.total as u64) {
+                RangeParse::Partial(start, end) => {
+                    if stub.fail_tail && start >= VIDEO_PRIMER_MAX_ENTRY_BYTES as u64 {
+                        // Pretend the upstream stops speaking ranges here:
+                        // the primer tail must fall back to the normal path.
+                        return StatusCode::OK.into_response();
+                    }
+                    let take = (end - start + 1) as usize;
+                    let slice = data[start as usize..start as usize + take].to_vec();
+                    let mut response =
+                        (StatusCode::PARTIAL_CONTENT, Body::from(slice)).into_response();
+                    let response_headers = response.headers_mut();
+                    response_headers
+                        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    response_headers.insert(
+                        header::CONTENT_RANGE,
+                        HeaderValue::from_str(&format!("bytes {start}-{end}/{}", stub.total))
+                            .unwrap(),
+                    );
+                    response_headers
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from(take as u64));
+                    response_headers
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+                    response
+                }
+                RangeParse::Full => {
+                    let mut response = (StatusCode::OK, Body::from(data)).into_response();
+                    let response_headers = response.headers_mut();
+                    response_headers
+                        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    response_headers.insert(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from(stub.total as u64),
+                    );
+                    response_headers
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+                    response
+                }
+                RangeParse::Unsatisfiable => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+            }
+        }
+
+        let stub = Arc::new(StubUpstream {
+            total,
+            fail_tail,
+            ranges: parking_lot::Mutex::new(Vec::new()),
+            hits: AtomicU32::new(0),
+        });
+        let app = axum::Router::new()
+            .route("/stream/{kind}/{id}", axum::routing::get(serve_stub_media))
+            .with_state(stub.clone());
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("stub upstream binds");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub upstream serves");
+        });
+        (port, stub)
+    }
+
+    fn primer_test_state(port: u16) -> (Arc<ServerState>, PathBuf) {
+        let cache_dir = std::env::temp_dir()
+            .join("rytm-proxy-tests")
+            .join(uuid::Uuid::new_v4().to_string());
+        let mut mock = MockBackend::new(&cache_dir);
+        mock.upstream_base = format!("http://127.0.0.1:{port}");
+        let state = Arc::new(ServerState::new(Arc::new(mock), "proxy-test-token"));
+        (state, cache_dir)
+    }
+
+    fn range_headers(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::RANGE,
+            HeaderValue::from_str(value).expect("valid range header"),
+        );
+        headers
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn primed_video_serves_closed_range_without_upstream() {
+        let total = 64 * 1024;
+        let (port, stub) = spawn_stub_upstream(total, false).await;
+        let (state, cache_dir) = primer_test_state(port);
+
+        // Priming fetches exactly the requested 512 KiB window (clamped by
+        // the stub to the stream total) and records the advertised total.
+        state.prime_video_prefix("vid", None, None).await;
+        {
+            let cached = state
+                .video_primer
+                .lock()
+                .get("vid", None, None)
+                .expect("prefix primed");
+            assert_eq!(cached.bytes.len(), total);
+            assert_eq!(cached.total_length, Some(total as u64));
+            assert_eq!(cached.mime_type, "video/mp4; codecs=\"h264\"");
+        }
+        assert_eq!(stub.hit_count(), 1, "priming is the only upstream hit");
+        assert_eq!(stub.requested_ranges(), vec!["bytes=0-524287"]);
+
+        // bytes=0-N fully covered by the prefix: instant 206 straight from RAM.
+        let response = stream_media(&state, "vid", &range_headers("bytes=0-4095"), true, None, None)
+            .await
+            .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let expected_range = format!("bytes 0-4095/{total}");
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            expected_range.as_str()
+        );
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "4096");
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4; codecs=\"h264\""
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body reads");
+        assert_eq!(bytes.as_ref(), &media_pattern(total)[..4096]);
+        assert_eq!(stub.hit_count(), 1, "closed range served from RAM only");
+
+        // A closed range beyond the prefix falls back to the upstream path.
+        let response =
+            stream_media(&state, "vid", &range_headers("bytes=0-999999"), true, None, None)
+                .await
+                .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let expected_range = format!("bytes 0-{}/{total}", total - 1);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            expected_range.as_str()
+        );
+        assert_eq!(stub.hit_count(), 2);
+
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn primer_matches_exact_itag_variant() {
+        let total = 64 * 1024;
+        let (port, stub) = spawn_stub_upstream(total, false).await;
+        let (state, cache_dir) = primer_test_state(port);
+
+        // Prime the concrete itag variant.
+        state.prime_video_prefix("vid", Some(137), None).await;
+        assert_eq!(stub.requested_ranges(), vec!["bytes=0-524287"]);
+
+        // Streaming that same itag is served from the RAM prefix...
+        let response =
+            stream_media(&state, "vid", &range_headers("bytes=0-2047"), true, Some(137), None)
+                .await
+                .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let expected_range = format!("bytes 0-2047/{total}");
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            expected_range.as_str()
+        );
+        assert_eq!(stub.hit_count(), 1);
+
+        // ...while a different variant falls back to the upstream path.
+        let response = stream_media(&state, "vid", &range_headers("bytes=0-2047"), true, None, None)
+            .await
+            .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(stub.hit_count(), 2);
+
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn primed_video_open_range_chains_prefix_with_upstream_tail() {
+        let total = 600_000; // > 512 KiB: the primed prefix never covers it all
+        let (port, stub) = spawn_stub_upstream(total, false).await;
+        let (state, cache_dir) = primer_test_state(port);
+
+        state.prime_video_prefix("vid", None, None).await;
+        assert_eq!(stub.hit_count(), 1);
+
+        let response = stream_media(&state, "vid", &range_headers("bytes=0-"), true, None, None)
+            .await
+            .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let expected_range = format!("bytes 0-{}/{}", total - 1, total);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            expected_range.as_str()
+        );
+        let expected_length = total.to_string();
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH).unwrap(),
+            expected_length.as_str()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("body reads");
+        assert_eq!(bytes.len(), total);
+        assert_eq!(bytes.as_ref(), media_pattern(total).as_slice());
+
+        // Exactly two upstream hits: the primer and the chained tail.
+        assert_eq!(stub.hit_count(), 2);
+        assert_eq!(
+            stub.requested_ranges(),
+            vec!["bytes=0-524287", "bytes=524288-"]
+        );
+
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn primer_open_range_falls_back_when_tail_is_not_206() {
+        let total = 600_000;
+        let (port, stub) = spawn_stub_upstream(total, true).await;
+        let (state, cache_dir) = primer_test_state(port);
+
+        state.prime_video_prefix("vid", None, None).await;
+        let response = stream_media(&state, "vid", &range_headers("bytes=0-"), true, None, None)
+            .await
+            .expect("stream responds");
+
+        // The non-206 tail made the fast path fall back to the normal
+        // upstream path, which still answers the client correctly.
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let expected_range = format!("bytes 0-{}/{}", total - 1, total);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            expected_range.as_str()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("body reads");
+        assert_eq!(bytes.as_ref(), media_pattern(total).as_slice());
+        assert_eq!(
+            stub.requested_ranges(),
+            vec!["bytes=0-524287", "bytes=524288-", "bytes=0-"]
+        );
+
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unprimed_video_streams_normally_and_stays_unprimed() {
+        let total = 64 * 1024;
+        let (port, stub) = spawn_stub_upstream(total, false).await;
+        let (state, cache_dir) = primer_test_state(port);
+
+        let response = stream_media(&state, "vid", &range_headers("bytes=0-"), true, None, None)
+            .await
+            .expect("stream responds");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        let expected_range = format!("bytes 0-{}/{}", total - 1, total);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            expected_range.as_str()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body reads");
+        assert_eq!(bytes.as_ref(), media_pattern(total).as_slice());
+        assert_eq!(stub.hit_count(), 1);
+        assert_eq!(stub.requested_ranges(), vec!["bytes=0-"]);
+
+        // Streaming does not implicitly prime the cache.
+        assert!(state.video_primer.lock().is_empty());
+
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
 }

@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -22,6 +22,12 @@ use crate::{proxy, ServerState};
 /// Engine label reported by `/api/health`.
 pub const AUDIO_ENGINE: &str = "rust-cpal-symphonia";
 
+/// Body-limit layer applied specifically to `/api/theme/wallpaper` (16 MiB), so the
+/// 15 MiB wallpaper ceiling clears axum's default 2 MiB request-body limit.
+const WALLPAPER_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Largest raw wallpaper upload accepted by `POST /api/theme/wallpaper`.
+const MAX_WALLPAPER_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------------------
@@ -33,6 +39,15 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         // Health & settings
         .route("/api/health", get(health))
         .route("/api/settings", get(get_settings).put(put_settings))
+        // Theme wallpaper & axis switching
+        .route(
+            "/api/theme/wallpaper",
+            get(theme_get_wallpaper)
+                .post(theme_post_wallpaper)
+                .delete(theme_delete_wallpaper)
+                .layer(DefaultBodyLimit::max(WALLPAPER_BODY_LIMIT_BYTES)),
+        )
+        .route("/api/axis", post(set_axis))
         // Official YouTube Music login & cloud library
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/sign-in", post(auth_sign_in))
@@ -104,7 +119,10 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/player/play-file", post(player_play_file))
         .route(
             "/api/player/queue",
-            get(player_queue).post(player_enqueue).put(player_reorder),
+            get(player_queue)
+                .post(player_enqueue)
+                .put(player_reorder)
+                .delete(player_clear_queue),
         )
         .route("/api/player/queue/{index}", delete(player_dequeue))
         .route("/api/handoff", post(handoff))
@@ -121,6 +139,10 @@ pub fn api_router() -> Router<Arc<ServerState>> {
             get(library_playlists).post(library_create_playlist),
         )
         .route("/api/library/playlists/{id}/tracks", post(library_add_track))
+        .route(
+            "/api/library/playlists/{id}/tracks/{track_id}",
+            delete(library_remove_track),
+        )
         .route("/api/library/playlists/{id}", delete(library_delete_playlist))
         .route(
             "/api/library/playlists/{id}/export",
@@ -134,6 +156,31 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         )
         .route("/api/lyrics/{id}", get(lyrics))
         .route("/api/sponsorblock/{id}", get(sponsorblock))
+        // Cloud playlists
+        .route(
+            "/api/library/cloud-playlists",
+            post(library_create_cloud_playlist),
+        )
+        .route(
+            "/api/library/cloud-playlists/{id}/tracks",
+            post(library_add_cloud_playlist_tracks),
+        )
+        .route(
+            "/api/library/cloud-playlists/{id}/tracks/{video_id}",
+            delete(library_remove_cloud_playlist_track),
+        )
+        // AI assistant & credentials
+        .route("/api/ai/config", get(ai_get_config).put(ai_update_config))
+        .route(
+            "/api/ai/credentials",
+            post(ai_save_credentials).delete(ai_clear_credentials),
+        )
+        .route("/api/ai/oauth/start", post(ai_start_oauth))
+        .route("/api/ai/run", post(ai_run))
+        // UI command bridge & MCP
+        .route("/api/ui/command", post(ui_execute_command))
+        .route("/api/ui/command-result", post(ui_submit_command_result))
+        .route("/mcp", post(mcp_handle_rpc))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -184,6 +231,100 @@ async fn put_settings(
     Json(config): Json<AppConfig>,
 ) -> Result<Json<AppConfig>, BackendError> {
     Ok(Json(state.backend.update_config(config).await?))
+}
+
+// ---------------------------------------------------------------------------------------
+// Theme wallpaper & axis switching
+// ---------------------------------------------------------------------------------------
+
+/// `GET /api/theme/wallpaper` — the stored wallpaper bytes with their `Content-Type`
+/// and `Cache-Control: no-store`.
+async fn theme_get_wallpaper(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Response, BackendError> {
+    let (bytes, content_type) = state.backend.load_wallpaper().await?;
+    let mut response = (StatusCode::OK, Body::from(bytes)).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// Body of `POST /api/theme/wallpaper` when `Content-Type: application/json`.
+#[derive(Debug, Deserialize)]
+struct WallpaperPathBody {
+    path: String,
+}
+
+/// `POST /api/theme/wallpaper` — dispatches on the request `Content-Type`:
+///
+/// * `application/json` -> `{"path": ...}`, the wallpaper is imported from that file.
+/// * `image/*` or `application/octet-stream` -> the raw body is stored (<= 15 MiB).
+async fn theme_post_wallpaper(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, BackendError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    let source = if content_type == "application/json" {
+        let parsed: WallpaperPathBody = serde_json::from_slice(&body)
+            .map_err(|error| BackendError::bad_request(format!("invalid wallpaper json: {error}")))?;
+        state.backend.save_wallpaper_from_path(parsed.path).await?
+    } else if content_type.starts_with("image/") || content_type == "application/octet-stream" {
+        if body.is_empty() {
+            return Err(BackendError::bad_request("empty wallpaper body"));
+        }
+        if body.len() > MAX_WALLPAPER_UPLOAD_BYTES {
+            return Err(BackendError::bad_request(format!(
+                "wallpaper too large: {} bytes (max {MAX_WALLPAPER_UPLOAD_BYTES})",
+                body.len()
+            )));
+        }
+        state
+            .backend
+            .save_wallpaper_bytes(body.to_vec(), content_type)
+            .await?
+    } else {
+        return Err(BackendError::bad_request(format!(
+            "unsupported wallpaper content-type: {content_type}"
+        )));
+    };
+    Ok(Json(json!({ "ok": true, "wallpaper_source": source })))
+}
+
+/// `DELETE /api/theme/wallpaper` — clears the stored wallpaper (idempotent).
+async fn theme_delete_wallpaper(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    state.backend.delete_wallpaper().await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Body of `POST /api/axis`.
+#[derive(Debug, Deserialize)]
+struct AxisBody {
+    axis: AppAxis,
+}
+
+/// `POST /api/axis` — switch the active axis and return the updated snapshot.
+async fn set_axis(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<AxisBody>,
+) -> Result<Json<PlaybackSnapshot>, BackendError> {
+    Ok(Json(state.backend.switch_axis(body.axis).await?))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -363,6 +504,7 @@ async fn require_youtube_axis(state: &ServerState) -> Result<(), BackendError> {
 #[derive(Debug, Deserialize)]
 struct YoutubeHomeParams {
     hide_shorts: Option<bool>,
+    continuation: Option<String>,
 }
 
 async fn youtube_home(
@@ -374,7 +516,19 @@ async fn youtube_home(
         Some(value) => value,
         None => state.backend.get_config().await?.hide_shorts,
     };
-    let mut home = state.backend.youtube_home(hide_shorts).await?;
+    let mut home = match params
+        .continuation
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        // A non-empty `continuation` token pages the next home items.
+        Some(token) => state
+            .backend
+            .youtube_home_continuation(token.to_string(), hide_shorts)
+            .await?,
+        None => state.backend.youtube_home(hide_shorts).await?,
+    };
     if hide_shorts {
         for section in &mut home.sections {
             let items = std::mem::take(&mut section.items);
@@ -736,6 +890,16 @@ async fn player_prefetch(
         .backend
         .prefetch_media(body.id.clone(), body.is_video)
         .await?;
+    // `prime_video_prefix` (Hikari-5) is live on `ServerState`: fire-and-forget the
+    // video primer so the next stream request for this id starts from RAM. Failures
+    // are silently swallowed by the primer itself.
+    if body.is_video {
+        let primer_state = state.clone();
+        let primer_id = body.id.clone();
+        tokio::spawn(async move {
+            primer_state.prime_video_prefix(&primer_id, None, None).await;
+        });
+    }
     Ok(Json(json!({
         "ok": true,
         "id": body.id,
@@ -840,6 +1004,13 @@ async fn player_dequeue(
     Ok(Json(state.backend.remove_queue_item(index).await?))
 }
 
+/// `DELETE /api/player/queue` — clears every queued item and `current_index`.
+async fn player_clear_queue(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<QueueState>, BackendError> {
+    Ok(Json(state.backend.clear_queue().await?))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 struct HandoffBody {
@@ -917,6 +1088,20 @@ async fn library_add_track(
     Json(body): Json<LikeBody>,
 ) -> Result<Json<rytm_core::Playlist>, BackendError> {
     Ok(Json(state.backend.add_playlist_track(id, body.track).await?))
+}
+
+/// `DELETE /api/library/playlists/:id/tracks/:track_id` — removes one track and
+/// returns the updated playlist.
+async fn library_remove_track(
+    State(state): State<Arc<ServerState>>,
+    Path((id, track_id)): Path<(String, String)>,
+) -> Result<Json<rytm_core::Playlist>, BackendError> {
+    Ok(Json(
+        state
+            .backend
+            .remove_playlist_track(id, track_id)
+            .await?,
+    ))
 }
 
 async fn library_delete_playlist(
@@ -1045,6 +1230,169 @@ async fn sponsorblock(
 }
 
 // ---------------------------------------------------------------------------------------
+// Cloud playlists
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct CreateCloudPlaylistBody {
+    title: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    privacy: Option<String>,
+    #[serde(default)]
+    video_ids: Option<Vec<String>>,
+}
+
+async fn library_create_cloud_playlist(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<CreateCloudPlaylistBody>,
+) -> Result<Json<Value>, BackendError> {
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return Err(BackendError::bad_request("title must not be empty"));
+    }
+    let description = body.description.unwrap_or_default();
+    let privacy = body
+        .privacy
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "PRIVATE".to_string());
+    let video_ids = body.video_ids.unwrap_or_default();
+    Ok(Json(
+        state
+            .backend
+            .create_cloud_playlist(title, description, privacy, video_ids)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct AddCloudPlaylistTracksBody {
+    video_ids: Vec<String>,
+}
+
+async fn library_add_cloud_playlist_tracks(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(body): Json<AddCloudPlaylistTracksBody>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(
+        state
+            .backend
+            .add_cloud_playlist_tracks(id, body.video_ids)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoveCloudTrackParams {
+    set_video_id: Option<String>,
+}
+
+async fn library_remove_cloud_playlist_track(
+    State(state): State<Arc<ServerState>>,
+    Path((id, video_id)): Path<(String, String)>,
+    Query(params): Query<RemoveCloudTrackParams>,
+) -> Result<Json<Value>, BackendError> {
+    let set_video_id = params.set_video_id.filter(|s| !s.trim().is_empty());
+    state
+        .backend
+        .remove_cloud_playlist_track(id, video_id, set_video_id)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------------------
+// AI assistant & credentials
+// ---------------------------------------------------------------------------------------
+
+async fn ai_get_config(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(state.backend.ai_get_config().await?))
+}
+
+async fn ai_update_config(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(state.backend.ai_update_config(body).await?))
+}
+
+async fn ai_save_credentials(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(state.backend.ai_save_credentials(body).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct AiCredentialsParams {
+    provider: Option<String>,
+}
+
+async fn ai_clear_credentials(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<AiCredentialsParams>,
+) -> Result<Json<Value>, BackendError> {
+    let provider = params.provider.filter(|p| !p.trim().is_empty());
+    Ok(Json(state.backend.ai_clear_credentials(provider).await?))
+}
+
+async fn ai_start_oauth(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(state.backend.ai_start_oauth(body).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct AiRunBody {
+    prompt: String,
+}
+
+async fn ai_run(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<AiRunBody>,
+) -> Result<Json<Value>, BackendError> {
+    if body.prompt.trim().is_empty() {
+        return Err(BackendError::bad_request("prompt must not be empty"));
+    }
+    Ok(Json(state.backend.ai_run(body.prompt).await?))
+}
+
+// ---------------------------------------------------------------------------------------
+// UI command bridge & MCP
+// ---------------------------------------------------------------------------------------
+
+async fn ui_execute_command(
+    State(state): State<Arc<ServerState>>,
+    Json(action): Json<Value>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(state.backend.ui_execute_command(action).await?))
+}
+
+async fn ui_submit_command_result(
+    State(state): State<Arc<ServerState>>,
+    Json(result): Json<Value>,
+) -> Result<Json<Value>, BackendError> {
+    state.backend.ui_submit_command_result(result).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn mcp_handle_rpc(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<Value>,
+) -> Result<Response, BackendError> {
+    match state.backend.mcp_handle_rpc(req).await? {
+        Some(val) => Ok((StatusCode::OK, Json(val)).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Static UI assets (unauthenticated)
 // ---------------------------------------------------------------------------------------
 
@@ -1083,4 +1431,613 @@ pub fn broadcast_toast(state: &ServerState, level: &str, message: &str) {
         level: level.to_string(),
         message: message.to_string(),
     });
+}
+
+// ---------------------------------------------------------------------------------------
+// Route tests (wallpaper / axis / queue clear / playlist track removal / home paging)
+// ---------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod route_tests {
+    use std::sync::Arc;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use crate::{build_router, MockBackend, ServerState};
+
+    const TOKEN: &str = "routes-test-token";
+
+    fn app() -> axum::Router {
+        build_router(Arc::new(ServerState::new(
+            Arc::new(MockBackend::new(std::env::temp_dir().join("rytm-routes-tests"))),
+            TOKEN,
+        )))
+    }
+
+    fn req(method: &str, uri: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-rytm-token", TOKEN)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn raw_req(
+        method: &str,
+        uri: &str,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-rytm-token", TOKEN)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(payload))
+            .unwrap()
+    }
+
+    fn json_req(method: &str, uri: &str, value: &Value) -> Request<Body> {
+        raw_req(method, uri, "application/json", value.to_string().into_bytes())
+    }
+
+    async fn call(
+        app: &axum::Router,
+        request: Request<Body>,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        let response = app.clone().oneshot(request).await.expect("service responds");
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 64 * 1024 * 1024).await.expect("body reads");
+        (parts.status, parts.headers, bytes)
+    }
+
+    fn json_of(bytes: &axum::body::Bytes) -> Value {
+        serde_json::from_slice(bytes).expect("json body")
+    }
+
+    fn track_json(id: &str) -> Value {
+        json!({
+            "id": id,
+            "title": format!("Track {id}"),
+            "artist": "Route Tester",
+            "artist_id": null,
+            "album": null,
+            "album_id": null,
+            "duration_ms": 120_000u64,
+            "thumbnail_url": "",
+            "is_explicit": false,
+            "is_liked": false,
+            "is_cached": false,
+            "source": "youtube_music",
+        })
+    }
+
+    #[tokio::test]
+    async fn wallpaper_post_get_delete_roundtrip() {
+        let app = app();
+
+        // Raw image/* upload stores the bytes and reports the source.
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let (status, _, bytes) = call(
+            &app,
+            raw_req(
+                "POST",
+                "/api/theme/wallpaper",
+                "image/png",
+                png_bytes.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["wallpaper_source"], "memory");
+
+        // GET returns the exact bytes with the stored MIME and no-store.
+        let (status, headers, bytes) = call(&app, req("GET", "/api/theme/wallpaper")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, png_bytes);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+        // application/json `{"path": ...}` imports from disk and replaces the bytes.
+        let path = std::env::temp_dir().join("rytm-routes-test-wallpaper.jpg");
+        std::fs::write(&path, b"jpeg-bytes").expect("temp wallpaper file writes");
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/theme/wallpaper",
+                &json!({ "path": path.to_string_lossy() }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        assert_eq!(body["ok"], true);
+        assert_eq!(
+            body["wallpaper_source"].as_str(),
+            Some(path.to_string_lossy().as_ref())
+        );
+
+        let (status, headers, bytes) = call(&app, req("GET", "/api/theme/wallpaper")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"jpeg-bytes");
+        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let _ = std::fs::remove_file(&path);
+
+        // Unsupported content types are rejected.
+        let (status, _, bytes) = call(
+            &app,
+            raw_req("POST", "/api/theme/wallpaper", "text/plain", b"nope".to_vec()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(json_of(&bytes)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported wallpaper content-type"));
+
+        // Empty raw uploads are rejected.
+        let (status, _, _) = call(
+            &app,
+            raw_req("POST", "/api/theme/wallpaper", "image/png", Vec::new()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // DELETE clears the wallpaper; GET then 404s; DELETE stays idempotent.
+        let (status, _, bytes) = call(&app, req("DELETE", "/api/theme/wallpaper")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["ok"], true);
+        let (status, _, _) = call(&app, req("GET", "/api/theme/wallpaper")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = call(&app, req("DELETE", "/api/theme/wallpaper")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn wallpaper_15mib_uploads_pass_but_larger_rejected() {
+        let app = app();
+
+        // Exactly 15 MiB is accepted (the task's hard requirement).
+        let max_bytes: Vec<u8> = vec![0u8; 15 * 1024 * 1024];
+        let (status, _, bytes) = call(
+            &app,
+            raw_req("POST", "/api/theme/wallpaper", "image/webp", max_bytes),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["ok"], true);
+
+        // One byte over the ceiling is rejected with a clear error.
+        let oversized: Vec<u8> = vec![0u8; 15 * 1024 * 1024 + 1];
+        let (status, _, bytes) = call(
+            &app,
+            raw_req("POST", "/api/theme/wallpaper", "image/webp", oversized),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(json_of(&bytes)["error"]
+            .as_str()
+            .unwrap()
+            .contains("wallpaper too large"));
+    }
+
+    #[tokio::test]
+    async fn axis_route_switches_snapshot_axis() {
+        let app = app();
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req("POST", "/api/axis", &json!({ "axis": "youtube" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["axis"], "youtube");
+
+        // The switch is reflected in the live player state.
+        let (status, _, bytes) = call(&app, req("GET", "/api/player/state")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["axis"], "youtube");
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req("POST", "/api/axis", &json!({ "axis": "music" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["axis"], "music");
+
+        // Unknown axis values are rejected by the JSON extractor (422).
+        let (status, _, _) = call(
+            &app,
+            json_req("POST", "/api/axis", &json!({ "axis": "bogus" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn clear_queue_route_empties_items_and_current_index() {
+        let app = app();
+
+        // Play a track (queue = [t1], current_index = Some(0)) and append another.
+        let (status, _, _) = call(
+            &app,
+            json_req("POST", "/api/player/play", &json!({ "track": track_json("t1") })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/player/queue",
+                &json!({ "tracks": [track_json("t2")] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["items"].as_array().unwrap().len(), 2);
+
+        // DELETE /api/player/queue clears everything.
+        let (status, _, bytes) = call(&app, req("DELETE", "/api/player/queue")).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        assert_eq!(body["items"].as_array().unwrap().len(), 0);
+        assert!(body["current_index"].is_null());
+
+        // Clearing is idempotent.
+        let (status, _, bytes) = call(&app, req("DELETE", "/api/player/queue")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json_of(&bytes)["current_index"].is_null());
+    }
+
+    #[tokio::test]
+    async fn remove_playlist_track_route_updates_playlist() {
+        let app = app();
+
+        // Create a playlist with two tracks.
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/library/playlists",
+                &json!({
+                    "name": "Route Mix",
+                    "tracks": [track_json("t1"), track_json("t2")],
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let playlist_id = json_of(&bytes)["id"].as_str().unwrap().to_string();
+
+        // DELETE /api/library/playlists/{id}/tracks/t1 returns the updated playlist.
+        let (status, _, bytes) = call(
+            &app,
+            req(
+                "DELETE",
+                &format!("/api/library/playlists/{playlist_id}/tracks/t1"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        assert_eq!(body["id"], playlist_id);
+        let tracks = body["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0]["id"], "t2");
+
+        // Unknown track id -> 404. Unknown playlist -> 404.
+        let (status, _, _) = call(
+            &app,
+            req(
+                "DELETE",
+                &format!("/api/library/playlists/{playlist_id}/tracks/t1"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = call(
+            &app,
+            req("DELETE", "/api/library/playlists/missing/tracks/t2"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn youtube_home_continuation_param_pages_items() {
+        let app = app();
+
+        // A non-empty continuation token pages the next items.
+        let (status, _, bytes) = call(
+            &app,
+            req("GET", "/api/youtube/home?continuation=tok-page-2"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        let sections = body["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["title"], "Continued for you");
+        // hide_shorts defaults to true, so the continuation short is filtered out.
+        let items = sections[0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items[0]["id"]
+            .as_str()
+            .unwrap()
+            .contains("tok-page-2"));
+
+        // An empty continuation token falls back to the regular home payload.
+        let (status, _, bytes) = call(&app, req("GET", "/api/youtube/home?continuation=")).await;
+        assert_eq!(status, StatusCode::OK);
+        let sections = json_of(&bytes)["sections"].as_array().unwrap().to_vec();
+        assert!(sections
+            .iter()
+            .any(|section| section["title"] == "Studio Sessions & 4K Live"));
+    }
+
+    #[tokio::test]
+    async fn cloud_playlist_routes_create_add_remove() {
+        let app = app();
+
+        // Empty title is rejected with 400.
+        let (status, _, _) = call(
+            &app,
+            json_req("POST", "/api/library/cloud-playlists", &json!({ "title": "   " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Minimal body uses sane defaults for description, privacy, and video_ids.
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/library/cloud-playlists",
+                &json!({ "title": "Night Cloud" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        let playlist_id = body["id"].as_str().unwrap().to_string();
+        assert_eq!(body["title"], "Night Cloud");
+        assert_eq!(body["privacy"], "PRIVATE");
+
+        // Add tracks to the cloud playlist.
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                &format!("/api/library/cloud-playlists/{playlist_id}/tracks"),
+                &json!({ "video_ids": ["v1", "v2"] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["added"], 2);
+        let set_video_id = body["items"][0]["set_video_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Remove track with explicit ?set_video_id=...
+        let (status, _, bytes) = call(
+            &app,
+            req(
+                "DELETE",
+                &format!(
+                    "/api/library/cloud-playlists/{playlist_id}/tracks/v1?set_video_id={set_video_id}"
+                ),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["ok"], true);
+
+        // Remove remaining track without ?set_video_id.
+        let (status, _, bytes) = call(
+            &app,
+            req(
+                "DELETE",
+                &format!("/api/library/cloud-playlists/{playlist_id}/tracks/v2"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["ok"], true);
+
+        // Removing again returns 404.
+        let (status, _, _) = call(
+            &app,
+            req(
+                "DELETE",
+                &format!("/api/library/cloud-playlists/{playlist_id}/tracks/v2"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn ai_config_credentials_oauth_and_run_routes() {
+        let app = app();
+
+        let (status, _, bytes) = call(&app, req("GET", "/api/ai/config")).await;
+        assert_eq!(status, StatusCode::OK);
+        let cfg = json_of(&bytes);
+        assert_eq!(cfg["has_credentials"], false);
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "PUT",
+                "/api/ai/config",
+                &json!({ "provider": "openrouter", "model": "anthropic/claude-sonnet-4" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cfg = json_of(&bytes);
+        assert_eq!(cfg["provider"], "openrouter");
+        assert_eq!(cfg["model"], "anthropic/claude-sonnet-4");
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/ai/credentials",
+                &json!({ "provider": "openrouter", "api_key": "sk-test-123" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["has_credentials"], true);
+
+        let (status, _, bytes) = call(
+            &app,
+            req("DELETE", "/api/ai/credentials?provider=openrouter"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["has_credentials"], false);
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/ai/oauth/start",
+                &json!({ "provider": "openai_oauth" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["ok"], true);
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req("POST", "/api/ai/run", &json!({ "prompt": "Play Neon Rainfall" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let run_res = json_of(&bytes);
+        assert_eq!(run_res["ok"], true);
+        assert!(run_res["reply"].as_str().unwrap().contains("Neon Rainfall"));
+    }
+
+    #[tokio::test]
+    async fn ui_command_and_result_routes() {
+        let app = app();
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/ui/command",
+                &json!({ "type": "navigate", "view": "home" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        assert_eq!(body["ok"], true);
+        let request_id = body["request_id"].as_str().unwrap().to_string();
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/ui/command-result",
+                &json!({ "request_id": request_id, "ok": true, "result": {} }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_rpc_and_notification_routes() {
+        let app = app();
+
+        // Missing token is rejected even on /mcp.
+        let unauth = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })
+                    .to_string()
+                    .into_bytes(),
+            ))
+            .unwrap();
+        let (status, _, _) = call(&app, unauth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // initialize returns JSON-RPC result.
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/mcp",
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = json_of(&bytes);
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], 1);
+        assert!(body["result"]["protocolVersion"].is_string());
+
+        // ping returns empty result object.
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/mcp",
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["result"], json!({}));
+
+        // tools/list returns non-empty tool list.
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/mcp",
+                &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!json_of(&bytes)["result"]["tools"].as_array().unwrap().is_empty());
+
+        // Notification (no id) returns 204 No Content with empty body.
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/mcp",
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+    }
 }

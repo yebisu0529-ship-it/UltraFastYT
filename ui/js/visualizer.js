@@ -13,13 +13,31 @@
       this.peakLevel = 0;
       this.phase = 0;
       this.running = false;
+      this.raf = null;
       this.rafId = null;
+      this.lastSpectrumAt = 0;
       this.accentColor = "#e8b66c";
       this.secondaryColor = "#5fe6b4";
       this.inkColor = "#f3f5f9";
       this.grooveColor = "rgba(255,255,255,0.16)";
       this.themeRefreshQueued = false;
       this.tick = this.tick.bind(this);
+
+      if (typeof ResizeObserver !== "undefined") {
+        this.resizeObserver = new ResizeObserver((entries) => {
+          let becameVisible = false;
+          for (const entry of entries) {
+            const cr = entry.contentRect;
+            if (cr && cr.width > 0 && cr.height > 0) {
+              becameVisible = true;
+              break;
+            }
+          }
+          if (becameVisible) this.ensureRunning();
+        });
+      } else {
+        this.resizeObserver = null;
+      }
 
       // Theme changes and Theme Studio hover previews both land as attribute
       // mutations on <html> (data-theme / inline style for adaptive tint), so
@@ -35,7 +53,7 @@
       if (typeof document !== "undefined" && document.addEventListener) {
         document.addEventListener("visibilitychange", () => {
           if (document.hidden) this.stopLoop();
-          else this.ensureLoop();
+          else this.ensureRunning();
         });
       }
     }
@@ -90,7 +108,7 @@
           return;
         }
       }
-      this.ensureLoop();
+      this.ensureRunning();
     }
 
     getMode() {
@@ -106,15 +124,57 @@
       return false;
     }
 
+    pruneDisconnected() {
+      for (const [id, entry] of this.canvases.entries()) {
+        if (!entry.canvas || !entry.canvas.isConnected) {
+          if (this.resizeObserver && entry.canvas) {
+            try { this.resizeObserver.unobserve(entry.canvas); } catch (_) {}
+          }
+          this.canvases.delete(id);
+        }
+      }
+    }
+
+    hasVisibleCanvas() {
+      for (const entry of this.canvases.values()) {
+        if (!entry.canvas || !entry.canvas.isConnected) continue;
+        const activeMode = entry.modeOverride || this.mode;
+        if (activeMode === "off") continue;
+        const rect = entry.canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return true;
+      }
+      return false;
+    }
+
     register(id, canvas, options = {}) {
       if (!canvas) return;
+      const prev = this.canvases.get(id);
+      if (prev && prev.canvas && prev.canvas !== canvas && this.resizeObserver) {
+        try { this.resizeObserver.unobserve(prev.canvas); } catch (_) {}
+      }
       this.canvases.set(id, { canvas, modeOverride: options.modeOverride || null });
+      if (this.resizeObserver) {
+        try { this.resizeObserver.observe(canvas); } catch (_) {}
+      }
       this.refreshThemeColors();
-      this.ensureLoop();
+      this.ensureRunning();
     }
 
     unregister(id) {
+      const prev = this.canvases.get(id);
       this.canvases.delete(id);
+      if (prev && prev.canvas && this.resizeObserver) {
+        let stillUsed = false;
+        for (const entry of this.canvases.values()) {
+          if (entry.canvas === prev.canvas) {
+            stillUsed = true;
+            break;
+          }
+        }
+        if (!stillUsed) {
+          try { this.resizeObserver.unobserve(prev.canvas); } catch (_) {}
+        }
+      }
       if (!this.hasActiveVisualMode()) {
         this.stopLoop();
       }
@@ -128,20 +188,30 @@
         this.target[i] = Math.max(0, Math.min(1, val));
       }
       this.peakLevel = Math.max(0, Math.min(1, Number(payload.peak) || 0));
+      this.lastSpectrumAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (this.hasVisibleCanvas()) {
+        this.ensureRunning();
+      }
+    }
+
+    ensureRunning() {
+      if (this.running || (typeof document !== "undefined" && document.hidden) || !this.hasActiveVisualMode()) return;
+      this.running = true;
+      this.raf = requestAnimationFrame(this.tick);
+      this.rafId = this.raf;
     }
 
     ensureLoop() {
-      if (this.running || (typeof document !== "undefined" && document.hidden) || !this.hasActiveVisualMode()) return;
-      this.running = true;
-      this.rafId = requestAnimationFrame(this.tick);
+      return this.ensureRunning();
     }
 
     stopLoop() {
       this.running = false;
-      if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
+      if (this.raf !== null) {
+        cancelAnimationFrame(this.raf);
+        this.raf = null;
       }
+      this.rafId = null;
     }
 
     tick() {
@@ -150,7 +220,39 @@
         this.stopLoop();
         return;
       }
-      this.rafId = requestAnimationFrame(this.tick);
+
+      this.pruneDisconnected();
+
+      const visibleEntries = [];
+      this.canvases.forEach((entry) => {
+        const { canvas, modeOverride } = entry;
+        const activeMode = modeOverride || this.mode;
+        if (activeMode === "off") return;
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          visibleEntries.push({ canvas, activeMode, rect });
+        }
+      });
+
+      if (visibleEntries.length === 0) {
+        this.running = false;
+        this.raf = null;
+        this.rafId = null;
+        return;
+      }
+
+      this.raf = requestAnimationFrame(this.tick);
+      this.rafId = this.raf;
+
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - this.lastSpectrumAt > 400) {
+        for (let i = 0; i < 64; i++) {
+          const decayed = this.target[i] * 0.86;
+          this.target[i] = decayed < 0.002 ? 0 : decayed;
+        }
+        const decayedPeak = this.peakLevel * 0.86;
+        this.peakLevel = decayedPeak < 0.002 ? 0 : decayedPeak;
+      }
 
       this.phase += 0.032 + this.peakLevel * 0.04;
       for (let i = 0; i < 64; i++) {
@@ -162,10 +264,7 @@
         this.peaks[i] = Math.max(next, this.peaks[i] - 0.008);
       }
 
-      this.canvases.forEach((entry) => {
-        const { canvas, modeOverride } = entry;
-        if (!canvas.isConnected) return;
-        const rect = canvas.getBoundingClientRect();
+      visibleEntries.forEach(({ canvas, activeMode, rect }) => {
         if (rect.width < 8 || rect.height < 8) return;
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -182,7 +281,6 @@
         ctx.scale(dpr, dpr);
         ctx.clearRect(0, 0, rect.width, rect.height);
 
-        const activeMode = modeOverride || this.mode;
         if (activeMode === "silk") this.drawSilk(ctx, rect.width, rect.height);
         else if (activeMode === "bars") this.drawBars(ctx, rect.width, rect.height);
         else if (activeMode === "vinyl") this.drawVinyl(ctx, rect.width, rect.height);

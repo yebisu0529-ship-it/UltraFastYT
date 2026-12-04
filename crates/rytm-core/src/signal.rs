@@ -84,6 +84,8 @@ pub struct YouTubeSection {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct YouTubeHomeData {
     pub sections: Vec<YouTubeSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
 }
 
 /// Audio/video ownership mode for the Cinema player.

@@ -136,9 +136,96 @@ mod ffi {
     }
 }
 
+const SESSION_FILE_NAME: &str = "session.dpapi";
+
 /// Path of the encrypted session blob inside `data_dir`.
 pub fn session_file_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("session.dpapi")
+    data_dir.join(SESSION_FILE_NAME)
+}
+
+fn validate_blob_file_name(file_name: &str) -> WinResult<&Path> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name.contains("..")
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0')
+    {
+        return Err(WinError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid DPAPI blob file name: {file_name:?}"),
+        )));
+    }
+
+    let path = Path::new(file_name);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(path),
+        _ => Err(WinError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid DPAPI blob file name: {file_name:?}"),
+        ))),
+    }
+}
+
+/// Encrypts `plaintext` with DPAPI (current Windows user + `entropy`) and
+/// writes the blob to `<data_dir>/<file_name>`, creating `data_dir` when missing.
+pub fn save_encrypted_blob(
+    data_dir: &Path,
+    file_name: &str,
+    entropy: &[u8],
+    plaintext: &[u8],
+) -> WinResult<()> {
+    let valid_name = validate_blob_file_name(file_name)?;
+    let cipher = protect_bytes_with_entropy(plaintext, entropy)?;
+
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(valid_name);
+    let part = part_path(&path);
+    if let Err(e) = write_part_file(&part, &cipher) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    if let Err(e) = rename_with_av_retry(&part, &path) {
+        let _ = std::fs::remove_file(&part);
+        return Err(WinError::Io(e));
+    }
+    tracing::debug!(
+        path = %path.display(),
+        bytes = cipher.len(),
+        "DPAPI blob written"
+    );
+    Ok(())
+}
+
+/// Reads and decrypts `<data_dir>/<file_name>` using `entropy`.
+///
+/// Returns `Ok(None)` when the file does not exist; a present but
+/// undecryptable blob returns [`WinError::Ipc`].
+pub fn load_encrypted_blob(
+    data_dir: &Path,
+    file_name: &str,
+    entropy: &[u8],
+) -> WinResult<Option<Vec<u8>>> {
+    let valid_name = validate_blob_file_name(file_name)?;
+    let path = data_dir.join(valid_name);
+    let cipher = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(WinError::Io(e)),
+    };
+    Ok(Some(unprotect_bytes_with_entropy(&cipher, entropy)?))
+}
+
+/// Removes `<data_dir>/<file_name>` idempotently.
+pub fn delete_encrypted_blob(data_dir: &Path, file_name: &str) -> WinResult<()> {
+    let valid_name = validate_blob_file_name(file_name)?;
+    let path = data_dir.join(valid_name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(WinError::Io(e)),
+    }
 }
 
 /// Encrypts `plain_json` with DPAPI (current Windows user +
@@ -149,23 +236,7 @@ pub fn session_file_path(data_dir: &Path) -> PathBuf {
 /// `session.dpapi.part` staging file, is flushed, and is then renamed over
 /// the previous blob (a failed staging write is cleaned up).
 pub fn save_encrypted_session(data_dir: &Path, plain_json: &[u8]) -> WinResult<()> {
-    // Failing DPAPI (e.g. off-Windows) must not create a stray directory.
-    let cipher = protect_bytes(plain_json)?;
-
-    std::fs::create_dir_all(data_dir)?;
-    let path = session_file_path(data_dir);
-    let part = part_path(&path);
-    if let Err(e) = write_part_file(&part, &cipher) {
-        let _ = std::fs::remove_file(&part); // leave no half-written secret
-        return Err(e);
-    }
-    std::fs::rename(&part, &path)?;
-    tracing::debug!(
-        path = %path.display(),
-        bytes = cipher.len(),
-        "DPAPI session blob written"
-    );
-    Ok(())
+    save_encrypted_blob(data_dir, SESSION_FILE_NAME, SESSION_ENTROPY, plain_json)
 }
 
 /// Reads and decrypts `<data_dir>/session.dpapi`.
@@ -174,13 +245,7 @@ pub fn save_encrypted_session(data_dir: &Path, plain_json: &[u8]) -> WinResult<(
 /// undecryptable blob (corrupt file, different user, changed entropy) is a
 /// hard [`WinError::Ipc`], not a silent "logged out".
 pub fn load_encrypted_session(data_dir: &Path) -> WinResult<Option<Vec<u8>>> {
-    let path = session_file_path(data_dir);
-    let cipher = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(WinError::Io(e)),
-    };
-    Ok(Some(unprotect_bytes(&cipher)?))
+    load_encrypted_blob(data_dir, SESSION_FILE_NAME, SESSION_ENTROPY)
 }
 
 /// Removes `<data_dir>/session.dpapi` (logout / token revocation).
@@ -188,12 +253,7 @@ pub fn load_encrypted_session(data_dir: &Path) -> WinResult<Option<Vec<u8>>> {
 /// Idempotent: deleting when nothing is stored is success, so callers can
 /// clean up unconditionally.
 pub fn delete_encrypted_session(data_dir: &Path) -> WinResult<()> {
-    let path = session_file_path(data_dir);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(WinError::Io(e)),
-    }
+    delete_encrypted_blob(data_dir, SESSION_FILE_NAME)
 }
 
 /// `path` + ".part" — the staging file for the atomic rename.
@@ -212,14 +272,29 @@ fn write_part_file(part: &Path, cipher: &[u8]) -> WinResult<()> {
     Ok(())
 }
 
-/// Encrypts `plain` with DPAPI, bound to the current Windows user and
-/// [`SESSION_ENTROPY`]. The result is an opaque blob that only
-/// [`unprotect_bytes`] (same user, same entropy) can read back.
+/// Renames `from` onto `to`, retrying once after a short pause on
+/// `PermissionDenied` to tolerate transient AV locks on Windows.
+fn rename_with_av_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::rename(from, to)
+        }
+        result => result,
+    }
+}
+
 #[cfg(windows)]
-pub fn protect_bytes(plain: &[u8]) -> WinResult<Vec<u8>> {
+fn protect_bytes_with_entropy(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
     let mut out = ffi::CryptoBlob {
         cb_data: 0,
         pb_data: std::ptr::null_mut(),
+    };
+    let entropy_blob = ffi::CryptoBlob::from_slice(entropy);
+    let entropy_ptr = if entropy.is_empty() {
+        std::ptr::null()
+    } else {
+        &entropy_blob as *const ffi::CryptoBlob
     };
 
     // SAFETY: both input blobs point at slices that outlive the call, `out`
@@ -228,10 +303,10 @@ pub fn protect_bytes(plain: &[u8]) -> WinResult<Vec<u8>> {
     let ok = unsafe {
         ffi::CryptProtectData(
             &ffi::CryptoBlob::from_slice(plain),
-            std::ptr::null(), // no blob description string
-            &ffi::CryptoBlob::from_slice(SESSION_ENTROPY),
-            std::ptr::null_mut(), // pvReserved
-            std::ptr::null(),     // prompt struct
+            std::ptr::null(),
+            entropy_ptr,
+            std::ptr::null_mut(),
+            std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out,
         )
@@ -249,31 +324,40 @@ pub fn protect_bytes(plain: &[u8]) -> WinResult<Vec<u8>> {
     Ok(mem.to_vec())
 }
 
-/// Non-Windows: DPAPI does not exist here; see the Windows twin.
 #[cfg(not(windows))]
-pub fn protect_bytes(_plain: &[u8]) -> WinResult<Vec<u8>> {
+fn protect_bytes_with_entropy(_plain: &[u8], _entropy: &[u8]) -> WinResult<Vec<u8>> {
     Err(WinError::Ipc("DPAPI is only available on Windows".into()))
 }
 
-/// Decrypts a blob produced by [`protect_bytes`] on the same Windows user
-/// with the same entropy. Any mismatch (corrupt blob, foreign blob,
-/// different user) is a clean [`WinError::Ipc`], never a panic or a prompt.
+/// Encrypts `plain` with DPAPI, bound to the current Windows user and
+/// [`SESSION_ENTROPY`]. The result is an opaque blob that only
+/// [`unprotect_bytes`] (same user, same entropy) can read back.
+pub fn protect_bytes(plain: &[u8]) -> WinResult<Vec<u8>> {
+    protect_bytes_with_entropy(plain, SESSION_ENTROPY)
+}
+
 #[cfg(windows)]
-pub fn unprotect_bytes(cipher: &[u8]) -> WinResult<Vec<u8>> {
+fn unprotect_bytes_with_entropy(cipher: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
     let mut out = ffi::CryptoBlob {
         cb_data: 0,
         pb_data: std::ptr::null_mut(),
     };
+    let entropy_blob = ffi::CryptoBlob::from_slice(entropy);
+    let entropy_ptr = if entropy.is_empty() {
+        std::ptr::null()
+    } else {
+        &entropy_blob as *const ffi::CryptoBlob
+    };
 
-    // SAFETY: as in `protect_bytes`; the optional description out-pointer is
-    // NULL, so DPAPI allocates nothing else we would have to free.
+    // SAFETY: as in `protect_bytes_with_entropy`; the optional description
+    // out-pointer is NULL, so DPAPI allocates nothing else we would have to free.
     let ok = unsafe {
         ffi::CryptUnprotectData(
             &ffi::CryptoBlob::from_slice(cipher),
-            std::ptr::null_mut(), // no description out
-            &ffi::CryptoBlob::from_slice(SESSION_ENTROPY),
-            std::ptr::null_mut(), // pvReserved
-            std::ptr::null(),     // prompt struct
+            std::ptr::null_mut(),
+            entropy_ptr,
+            std::ptr::null_mut(),
+            std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out,
         )
@@ -292,10 +376,16 @@ pub fn unprotect_bytes(cipher: &[u8]) -> WinResult<Vec<u8>> {
     Ok(mem.to_vec())
 }
 
-/// Non-Windows: DPAPI does not exist here; see the Windows twin.
 #[cfg(not(windows))]
-pub fn unprotect_bytes(_cipher: &[u8]) -> WinResult<Vec<u8>> {
+fn unprotect_bytes_with_entropy(_cipher: &[u8], _entropy: &[u8]) -> WinResult<Vec<u8>> {
     Err(WinError::Ipc("DPAPI is only available on Windows".into()))
+}
+
+/// Decrypts a blob produced by [`protect_bytes`] on the same Windows user
+/// with the same entropy. Any mismatch (corrupt blob, foreign blob,
+/// different user) is a clean [`WinError::Ipc`], never a panic or a prompt.
+pub fn unprotect_bytes(cipher: &[u8]) -> WinResult<Vec<u8>> {
+    unprotect_bytes_with_entropy(cipher, SESSION_ENTROPY)
 }
 
 #[cfg(test)]
@@ -402,5 +492,85 @@ mod tests {
         assert!(unprotect_bytes(b"cipher").is_err());
         // Save must fail before touching the filesystem.
         assert!(save_encrypted_session(Path::new("unused-dir"), b"x").is_err());
+    }
+
+    #[test]
+    fn generic_blob_rejects_path_traversal() {
+        let dir = Path::new("unused-dir");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret.dpapi",
+            "..\\secret.dpapi",
+            "sub/secret.dpapi",
+            "sub\\secret.dpapi",
+            "a..b.dpapi",
+            "/abs.dpapi",
+            "\\abs.dpapi",
+            "foo\0bar",
+        ] {
+            assert!(
+                save_encrypted_blob(dir, bad, b"ent", b"data").is_err(),
+                "save must reject {bad:?}"
+            );
+            assert!(
+                load_encrypted_blob(dir, bad, b"ent").is_err(),
+                "load must reject {bad:?}"
+            );
+            assert!(
+                delete_encrypted_blob(dir, bad).is_err(),
+                "delete must reject {bad:?}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(save_encrypted_blob(dir, "C:secret.dpapi", b"ent", b"data").is_err());
+            assert!(load_encrypted_blob(dir, "C:secret.dpapi", b"ent").is_err());
+            assert!(delete_encrypted_blob(dir, "C:secret.dpapi").is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn generic_blob_round_trip_and_entropy_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-dpapi-blob-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let file_name = "ai-secrets.dpapi";
+        let entropy = b"rytm-ai-secrets-v1";
+        let payload = br#"{"api_keys":{"openai_api":"sk-test"}}"#;
+
+        assert!(
+            load_encrypted_blob(&dir, file_name, entropy)
+                .expect("missing blob")
+                .is_none()
+        );
+
+        save_encrypted_blob(&dir, file_name, entropy, payload).expect("save blob");
+        let path = dir.join(file_name);
+        let raw = std::fs::read(&path).expect("blob exists");
+        assert_ne!(raw, payload);
+        assert!(!part_path(&path).exists());
+
+        let loaded = load_encrypted_blob(&dir, file_name, entropy)
+            .expect("load blob")
+            .expect("present");
+        assert_eq!(loaded, payload);
+
+        let wrong_entropy = load_encrypted_blob(&dir, file_name, b"wrong-entropy")
+            .expect_err("wrong entropy must fail");
+        assert!(wrong_entropy.to_string().contains("CryptUnprotectData"));
+
+        delete_encrypted_blob(&dir, file_name).expect("delete blob");
+        assert!(!path.exists());
+        delete_encrypted_blob(&dir, file_name).expect("idempotent delete");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
