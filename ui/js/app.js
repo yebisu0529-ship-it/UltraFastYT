@@ -574,6 +574,7 @@
       clearInterval(yt.previewTick);
       yt.stopSyncLoop?.();
       yt.stopAudioTap?.();
+      yt.stopCompanionAudio?.({ clearSrc: false });
     }
     yt?.detachCornerMini?.();
     mini?.classList.add("hidden");
@@ -669,7 +670,9 @@
       }
     }
 
-    if (norm === "youtube") {
+    if (norm === "music" && handoff) {
+      openLyricsPlayerForTrack(nextSnap?.current_track || null);
+    } else if (norm === "youtube") {
       const activatePos = typeof handoffPos === "number" ? handoffPos : (nextSnap?.position_ms ?? Math.floor(currentPos));
       await RYTM.youtubeAxis.activate(id, activatePos, {
         notifyBackend: !handoffSent,
@@ -2899,27 +2902,36 @@
     });
 
     el.querySelectorAll("[data-pl-export]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const pid = btn.dataset.plExport;
-        const fmt = btn.dataset.fmt;
-        if (!RYTM.api.previewMode) {
-          window.open(RYTM.api.playlistExportUrl(pid, fmt), "_blank");
-          return;
-        }
+        const fmt = btn.dataset.fmt || "m3u8";
         const pl = state.playlists.find((p) => p.id === pid);
-        if (!pl) return;
-        const content = fmt === "json"
-          ? JSON.stringify(pl, null, 2)
-          : `#EXTM3U\n${pl.tracks.map((tr) => `#EXTINF:${Math.round(tr.duration_ms / 1000)},${tr.artist} - ${tr.title}\nhttps://music.youtube.com/watch?v=${tr.id}`).join("\n")}`;
-        const blob = new Blob([content], { type: fmt === "json" ? "application/json" : "audio/x-mpegurl" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${pl.name.replace(/\W+/g, "_")}.${fmt}`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        const safeBase = (pl?.name || pid || "playlist").replace(/[\\/:*?"<>|\s]+/g, "_");
+        const filename = `${safeBase}.${fmt}`;
+        try {
+          let blob;
+          if (!RYTM.api.previewMode) {
+            const res = await fetch(RYTM.api.playlistExportUrl(pid, fmt));
+            if (!res.ok) throw new Error(`Export failed (${res.status})`);
+            blob = await res.blob();
+          } else {
+            if (!pl) return;
+            const content = fmt === "json"
+              ? JSON.stringify(pl, null, 2)
+              : `#EXTM3U\n${pl.tracks.map((tr) => `#EXTINF:${Math.round(tr.duration_ms / 1000)},${tr.artist} - ${tr.title}\nhttps://music.youtube.com/watch?v=${tr.id}`).join("\n")}`;
+            blob = new Blob([content], { type: fmt === "json" ? "application/json" : "audio/x-mpegurl" });
+          }
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1500);
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_export_playlist") || "Failed to export playlist");
+        }
       });
     });
 

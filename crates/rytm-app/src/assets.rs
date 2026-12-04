@@ -18,9 +18,16 @@ struct UiAssets;
 /// and rejects any path traversal (`..`) or null bytes.
 pub fn lookup(raw_path: &str) -> Option<(Vec<u8>, String)> {
     let normalized = normalize_path(raw_path)?;
-    let asset = UiAssets::get(&normalized)?;
-    let mime = detect_mime(&normalized);
-    Some((asset.data.into_owned(), mime))
+    if let Some(asset) = UiAssets::get(&normalized) {
+        let mime = detect_mime(&normalized);
+        return Some((asset.data.into_owned(), mime));
+    }
+    if normalized == "favicon.ico" {
+        let asset = UiAssets::get("favicon.svg")?;
+        let mime = detect_mime("favicon.svg");
+        return Some((asset.data.into_owned(), mime));
+    }
+    None
 }
 
 /// Construct the [`StaticAssetFn`] expected by `rytm_server::ServerState`.
@@ -106,5 +113,16 @@ mod tests {
         assert!(lookup("..\\Cargo.toml").is_none());
         assert!(lookup("index.html\0.png").is_none());
         assert!(lookup("does-not-exist.xyz").is_none());
+    }
+
+    #[test]
+    fn resolves_favicon_svg_and_ico_fallback() {
+        let (svg_bytes, svg_mime) = lookup("/favicon.svg").expect("favicon.svg must be embedded");
+        assert!(!svg_bytes.is_empty());
+        assert!(svg_mime.contains("svg"), "got {svg_mime}");
+
+        let (ico_bytes, ico_mime) = lookup("/favicon.ico").expect("favicon.ico fallback must resolve");
+        assert_eq!(ico_bytes, svg_bytes);
+        assert_eq!(ico_mime, svg_mime);
     }
 }

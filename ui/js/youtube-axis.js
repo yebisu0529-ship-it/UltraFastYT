@@ -1115,7 +1115,8 @@
       this.syncQualityUi();
       if (RYTM.api.previewMode) return;
 
-      const desired = this.stream.candidates[0]?.format || null;
+      const desiredCandidate = this.stream.candidates[0] || null;
+      const desired = desiredCandidate?.format || null;
       if (prevItag && desired?.itag && prevItag === desired.itag) return;
 
       // Glitch-free switch: stage the new stream on a hidden element while the current
@@ -1128,7 +1129,8 @@
         liveEl.readyState >= 1 &&
         liveEl.getAttribute("src")
       ) {
-        const swapped = await this.stageQualitySwap(desired, wasPlaying, seq);
+        this.stream.candidateIdx = 0;
+        const swapped = await this.stageQualitySwap(desiredCandidate, wasPlaying, seq);
         if (swapped) return;
       }
 
@@ -1194,6 +1196,7 @@
       if (Number.isFinite(stage.duration) && stage.duration > 0) {
         stage.currentTime = Math.min(stage.duration, Math.max(0, targetSec));
       }
+      stage.playbackRate = this.playbackRate || 1.0;
       if (wasPlaying || this.stream.pendingAutoplay) stage.play().catch(() => {});
 
       frame.replaceChild(stage, oldEl);
