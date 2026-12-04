@@ -130,6 +130,13 @@
       this.resultsEl = document.getElementById("cmdPaletteResults");
       if (!this.overlay || !this.input || !this.resultsEl) return;
 
+      RYTM.i18n?.onChange?.(() => {
+        if (this.input) {
+          this.input.placeholder = tr("cmd_placeholder", "Search Music, Library, YouTube, actions, or paste URL...");
+        }
+        if (this.isOpen()) this.rebuild();
+      });
+
       this.overlay.addEventListener("click", (e) => {
         if (e.target === this.overlay) this.close();
       });
@@ -301,9 +308,9 @@
             else RYTM.api?.clearQueue?.().catch?.(() => {});
           }
         },
-        { title: tr("cmd_yt_fullscreen", "YouTube Cinema Fullscreen"), meta: "Cinema · F", run: () => RYTM.youtubeAxis?.toggleFullscreen?.() },
-        { title: tr("cmd_yt_theater", "YouTube Cinema Theater Mode"), meta: "Cinema · T", run: () => RYTM.youtubeAxis?.toggleTheater?.() },
-        { title: tr("cmd_yt_captions", "Toggle YouTube Cinema Captions"), meta: "Cinema · C", run: () => RYTM.youtubeAxis?.toggleCaptions?.() },
+        { title: tr("cmd_yt_fullscreen", "YouTube Cinema Fullscreen"), meta: `${tr("cmd_meta_cinema", "Cinema")} · F`, run: () => RYTM.youtubeAxis?.toggleFullscreen?.() },
+        { title: tr("cmd_yt_theater", "YouTube Cinema Theater Mode"), meta: `${tr("cmd_meta_cinema", "Cinema")} · T`, run: () => RYTM.youtubeAxis?.toggleTheater?.() },
+        { title: tr("cmd_yt_captions", "Toggle YouTube Cinema Captions"), meta: `${tr("cmd_meta_cinema", "Cinema")} · C`, run: () => RYTM.youtubeAxis?.toggleCaptions?.() },
         { title: tr("discover_title", "Discovery Lab (Unheard Music & Popular Mixes)"), meta: tr("nav_discover", "Discover"), run: () => this.hooks.navigate && this.hooks.navigate("discover") },
         { title: tr("stage_title", "Immersive Stage & Lyrics"), meta: "L", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
         { title: tr("eq_title", "10-Band Parametric EQ Studio"), meta: "E", run: () => this.hooks.navigate && this.hooks.navigate("eq") },

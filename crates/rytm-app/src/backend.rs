@@ -6285,6 +6285,328 @@ impl RytmBackend for LiveBackend {
         })
     }
 
+    fn ai_test_connection(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        Box::pin(async move {
+            let settings = self.inner.ai_settings.read().clone();
+            let mut store = load_ai_secret_store(&self.inner.data_dir)?;
+            let started = Instant::now();
+
+            let mut extra_refresh_secret: Option<String> = None;
+            if let Some(token) = store.get_oauth_token(settings.provider).cloned()
+                && token.is_expired(Utc::now().timestamp(), 60)
+                && let Some(refresh_tok) = token.refresh_token.as_deref()
+            {
+                extra_refresh_secret = Some(refresh_tok.to_string());
+                match refresh_oauth_token(&self.inner.http, &settings, refresh_tok).await {
+                    Ok(refreshed) => {
+                        store.set_oauth_token(settings.provider, refreshed);
+                        save_ai_secret_store(&self.inner.data_dir, &store)?;
+                    }
+                    Err(err) => {
+                        let raw_msg = format!("OAuth token refresh failed: {err}");
+                        let secrets = [Some(refresh_tok), Some(token.access_token.as_str())];
+                        return Ok(build_ai_test_response(
+                            &settings,
+                            started,
+                            false,
+                            None,
+                            Vec::new(),
+                            &raw_msg,
+                            &secrets,
+                        ));
+                    }
+                }
+            }
+
+            let auth_secret = store.resolve_secret(settings.provider).map(str::to_string);
+            let secrets = [auth_secret.as_deref(), extra_refresh_secret.as_deref()];
+            let custom_base = settings
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            match settings.provider {
+                AiProviderKind::Ollama => {
+                    let raw_url = custom_base.unwrap_or(rytm_services::ai::OLLAMA_DEFAULT_BASE_URL);
+                    let origin = match parse_loopback_ollama_origin(raw_url) {
+                        Ok(origin) => origin,
+                        Err(err) => {
+                            return Ok(build_ai_test_response(
+                                &settings,
+                                started,
+                                false,
+                                None,
+                                Vec::new(),
+                                &err.to_string(),
+                                &secrets,
+                            ));
+                        }
+                    };
+                    let tags_url = format!("{origin}/api/tags");
+                    let client = build_probe_http_client(&tags_url, Duration::from_secs(5))?;
+                    match client.get(&tags_url).send().await {
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let body = resp.text().await.unwrap_or_default();
+                            if !(200..300).contains(&status) {
+                                let msg = extract_upstream_error_detail(status, &body);
+                                return Ok(build_ai_test_response(
+                                    &settings,
+                                    started,
+                                    false,
+                                    Some(status),
+                                    Vec::new(),
+                                    &msg,
+                                    &secrets,
+                                ));
+                            }
+                            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) else {
+                                return Ok(build_ai_test_response(
+                                    &settings,
+                                    started,
+                                    false,
+                                    Some(status),
+                                    Vec::new(),
+                                    "Ollama endpoint did not return valid JSON metadata.",
+                                    &secrets,
+                                ));
+                            };
+                            let models = extract_ollama_tag_names(&payload);
+                            let configured = settings.model.trim();
+                            let has_model = !configured.is_empty()
+                                && models.iter().any(|m| {
+                                    m == configured
+                                        || (!configured.contains(':')
+                                            && m.starts_with(&format!("{configured}:")))
+                                });
+                            let message = if models.is_empty() {
+                                "Connected to Ollama, but no models are installed yet. Pull a model first.".to_string()
+                            } else if has_model {
+                                format!(
+                                    "Connected to Ollama ({} model(s) installed; '{}' is ready).",
+                                    models.len(),
+                                    configured
+                                )
+                            } else {
+                                format!(
+                                    "Connected to Ollama ({} model(s) installed), but configured model '{}' is not pulled yet.",
+                                    models.len(),
+                                    configured
+                                )
+                            };
+                            Ok(build_ai_test_response(
+                                &settings,
+                                started,
+                                true,
+                                Some(status),
+                                models,
+                                &message,
+                                &secrets,
+                            ))
+                        }
+                        Err(_) => Ok(build_ai_test_response(
+                            &settings,
+                            started,
+                            false,
+                            None,
+                            Vec::new(),
+                            "Ollama is not reachable on this local address.",
+                            &secrets,
+                        )),
+                    }
+                }
+                AiProviderKind::OpenAiApi
+                | AiProviderKind::OpenAiOAuth
+                | AiProviderKind::OpenRouter
+                | AiProviderKind::CustomOpenAiCompatible => {
+                    let base_url = match (settings.provider, custom_base) {
+                        (_, Some(url)) => url,
+                        (AiProviderKind::OpenAiApi | AiProviderKind::OpenAiOAuth, None) => {
+                            rytm_services::ai::OPENAI_API_BASE_URL
+                        }
+                        (AiProviderKind::OpenRouter, None) => {
+                            rytm_services::ai::OPENROUTER_API_BASE_URL
+                        }
+                        (AiProviderKind::CustomOpenAiCompatible, None) => {
+                            return Ok(build_ai_test_response(
+                                &settings,
+                                started,
+                                false,
+                                None,
+                                Vec::new(),
+                                "Base URL is required for custom OpenAI-compatible providers.",
+                                &secrets,
+                            ));
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    if settings.provider != AiProviderKind::CustomOpenAiCompatible
+                        && auth_secret.is_none()
+                    {
+                        return Ok(build_ai_test_response(
+                            &settings,
+                            started,
+                            false,
+                            None,
+                            Vec::new(),
+                            &format!(
+                                "No credentials configured for '{}'. Save an API key or connect OAuth first.",
+                                settings.provider.key()
+                            ),
+                            &secrets,
+                        ));
+                    }
+
+                    let trimmed = base_url.trim_end_matches('/');
+                    let root = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
+                    let probe_url = format!("{root}/models");
+                    let client = build_probe_http_client(&probe_url, Duration::from_secs(8))?;
+                    let mut req = client.get(&probe_url);
+                    if let Some(secret) = auth_secret.as_deref() {
+                        req = req.bearer_auth(secret);
+                    }
+                    probe_models_request(req, &settings, started, &secrets, extract_openai_model_ids).await
+                }
+                AiProviderKind::GeminiApi => {
+                    let Some(api_key) = auth_secret.as_deref() else {
+                        return Ok(build_ai_test_response(
+                            &settings,
+                            started,
+                            false,
+                            None,
+                            Vec::new(),
+                            "No API key configured for 'gemini_api'. Save an API key first.",
+                            &secrets,
+                        ));
+                    };
+                    let base = custom_base
+                        .unwrap_or(rytm_services::ai::GEMINI_API_BASE_URL)
+                        .trim_end_matches('/');
+                    let root = base.strip_suffix("/v1beta").unwrap_or(base);
+                    let probe_url = format!("{root}/v1beta/models");
+                    let client = build_probe_http_client(&probe_url, Duration::from_secs(8))?;
+                    let req = client.get(&probe_url).header("x-goog-api-key", api_key);
+                    probe_models_request(req, &settings, started, &secrets, extract_gemini_model_ids).await
+                }
+                AiProviderKind::AnthropicApi => {
+                    let Some(api_key) = auth_secret.as_deref() else {
+                        return Ok(build_ai_test_response(
+                            &settings,
+                            started,
+                            false,
+                            None,
+                            Vec::new(),
+                            "No API key configured for 'anthropic_api'. Save an API key first.",
+                            &secrets,
+                        ));
+                    };
+                    let base = custom_base
+                        .unwrap_or(rytm_services::ai::ANTHROPIC_API_BASE_URL)
+                        .trim_end_matches('/');
+                    let root = base
+                        .strip_suffix("/v1/messages")
+                        .or_else(|| base.strip_suffix("/v1"))
+                        .unwrap_or(base);
+                    let probe_url = format!("{root}/v1/models");
+                    let client = build_probe_http_client(&probe_url, Duration::from_secs(8))?;
+                    let req = client
+                        .get(&probe_url)
+                        .header("x-api-key", api_key)
+                        .header("anthropic-version", rytm_services::ai::ANTHROPIC_API_VERSION);
+                    probe_models_request(req, &settings, started, &secrets, extract_openai_model_ids).await
+                }
+            }
+        })
+    }
+
+    fn ai_list_ollama_models(
+        &self,
+        base_url: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        Box::pin(async move {
+            let requested = base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let raw_url = match requested {
+                Some(url) => url,
+                None => {
+                    let settings = self.inner.ai_settings.read().clone();
+                    if settings.provider == AiProviderKind::Ollama {
+                        settings
+                            .base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(rytm_services::ai::OLLAMA_DEFAULT_BASE_URL)
+                            .to_string()
+                    } else {
+                        rytm_services::ai::OLLAMA_DEFAULT_BASE_URL.to_string()
+                    }
+                }
+            };
+
+            let origin = parse_loopback_ollama_origin(&raw_url)?;
+            let normalized_base_url = format!("{origin}/v1");
+            let tags_url = format!("{origin}/api/tags");
+
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(2500))
+                .build()
+                .map_err(|e| {
+                    BackendError::internal(format!("failed to build Ollama HTTP client: {e}"))
+                })?;
+
+            let response = match client.get(&tags_url).send().await {
+                Ok(resp) => resp,
+                Err(_) => {
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "reachable": false,
+                        "base_url": normalized_base_url,
+                        "models": [],
+                        "message": "Ollama is not running on this address.",
+                    }));
+                }
+            };
+
+            if !response.status().is_success() {
+                let status = response.status().as_u16();
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "reachable": false,
+                    "base_url": normalized_base_url,
+                    "models": [],
+                    "message": format!("Ollama returned HTTP {status}."),
+                }));
+            }
+
+            let Ok(payload) = response.json::<serde_json::Value>().await else {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "reachable": false,
+                    "base_url": normalized_base_url,
+                    "models": [],
+                    "message": "Endpoint did not return valid Ollama model metadata.",
+                }));
+            };
+
+            let models = extract_ollama_tag_names(&payload);
+            let message = format!("Found {} model(s).", models.len());
+            Ok(serde_json::json!({
+                "ok": true,
+                "reachable": true,
+                "base_url": normalized_base_url,
+                "models": models,
+                "message": message,
+            }))
+        })
+    }
+
     // ---------------------------------------------------------------- UI command bridge & MCP
 
     fn ui_execute_command(
@@ -6560,6 +6882,213 @@ fn sanitized_ai_config_json(
         "account_label": account_label,
         "providers_configured": providers_configured,
     })
+}
+
+const OLLAMA_LOOPBACK_ERROR: &str =
+    "Ollama base_url must point to localhost (127.0.0.1 / localhost / ::1)";
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    )
+}
+
+fn parse_loopback_ollama_origin(raw_url: &str) -> BackendResult<String> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|_| BackendError::bad_request(OLLAMA_LOOPBACK_ERROR))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BackendError::bad_request(OLLAMA_LOOPBACK_ERROR));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| BackendError::bad_request(OLLAMA_LOOPBACK_ERROR))?;
+    if !is_loopback_host(host) {
+        return Err(BackendError::bad_request(OLLAMA_LOOPBACK_ERROR));
+    }
+    Ok(match parsed.port() {
+        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+        None => format!("{}://{}", parsed.scheme(), host),
+    })
+}
+
+fn build_probe_http_client(url: &str, timeout: Duration) -> BackendResult<reqwest::Client> {
+    let is_loopback = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false);
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| BackendError::internal(format!("failed to build probe HTTP client: {e}")))
+}
+
+fn redact_secrets(text: &str, secrets: &[Option<&str>]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets.iter().flatten() {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            out = out.replace(trimmed, "[REDACTED]");
+        }
+        if !secret.is_empty() && *secret != trimmed {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    const MAX_MESSAGE_CHARS: usize = 320;
+    if out.chars().count() > MAX_MESSAGE_CHARS {
+        let truncated: String = out.chars().take(MAX_MESSAGE_CHARS).collect();
+        format!("{truncated}...")
+    } else {
+        out
+    }
+}
+
+fn extract_upstream_error_detail(status: u16, body: &str) -> String {
+    let parsed_msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    let detail = parsed_msg.unwrap_or_else(|| body.trim().to_string());
+    if detail.is_empty() {
+        format!("Provider returned HTTP {status}.")
+    } else {
+        format!("HTTP {status}: {detail}")
+    }
+}
+
+fn extract_ollama_tag_names(payload: &serde_json::Value) -> Vec<String> {
+    payload
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_openai_model_ids(payload: &serde_json::Value) -> Vec<String> {
+    payload
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(30)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_gemini_model_ids(payload: &serde_json::Value) -> Vec<String> {
+    payload
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .map(|s| s.strip_prefix("models/").unwrap_or(s))
+                .filter(|s| !s.is_empty())
+                .take(30)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_ai_test_response(
+    settings: &AiProviderSettings,
+    started: Instant,
+    ok: bool,
+    status_code: Option<u16>,
+    models: Vec<String>,
+    message: &str,
+    secrets: &[Option<&str>],
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": ok,
+        "provider": settings.provider.key(),
+        "model": settings.model,
+        "latency_ms": started.elapsed().as_millis() as u64,
+        "status_code": status_code,
+        "models": models,
+        "message": redact_secrets(message, secrets),
+    })
+}
+
+async fn probe_models_request(
+    req: reqwest::RequestBuilder,
+    settings: &AiProviderSettings,
+    started: Instant,
+    secrets: &[Option<&str>],
+    parse_models: fn(&serde_json::Value) -> Vec<String>,
+) -> BackendResult<serde_json::Value> {
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                let msg = extract_upstream_error_detail(status, &body);
+                return Ok(build_ai_test_response(
+                    settings,
+                    started,
+                    false,
+                    Some(status),
+                    Vec::new(),
+                    &msg,
+                    secrets,
+                ));
+            }
+            let models = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .map(|payload| parse_models(&payload))
+                .unwrap_or_default();
+            let msg = if models.is_empty() {
+                format!("Connected to {}.", settings.provider.key())
+            } else {
+                format!(
+                    "Connected to {} ({} model(s) available).",
+                    settings.provider.key(),
+                    models.len()
+                )
+            };
+            Ok(build_ai_test_response(
+                settings,
+                started,
+                true,
+                Some(status),
+                models,
+                &msg,
+                secrets,
+            ))
+        }
+        Err(err) => Ok(build_ai_test_response(
+            settings,
+            started,
+            false,
+            None,
+            Vec::new(),
+            &format!("Connection failed: {err}"),
+            secrets,
+        )),
+    }
 }
 
 fn map_service_err(err: ServiceError) -> BackendError {
@@ -7739,6 +8268,177 @@ mod tests {
             .await
             .expect("mcp notification");
         assert!(notif_resp.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ai_list_ollama_models_rejects_non_loopback_urls_and_parses_local_tags() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-ollama-tags-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+                .expect("construct backend");
+
+        for bad_url in [
+            "https://example.com",
+            "http://192.168.1.50:11434/v1",
+            "ftp://127.0.0.1:11434",
+            "not-a-valid-url",
+        ] {
+            let err = backend
+                .ai_list_ollama_models(Some(bad_url.to_string()))
+                .await
+                .expect_err("non-loopback or invalid URL must be rejected");
+            assert!(
+                matches!(err, BackendError::BadRequest(_)),
+                "expected BadRequest for {bad_url}, got {err:?}"
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read request");
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            assert!(req_str.starts_with("GET /api/tags "), "unexpected request: {req_str}");
+
+            let body = r#"{"models":[{"name":"llama3.2:latest"},{"name":"qwen2.5:7b"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write response");
+            let _ = stream.shutdown().await;
+        });
+
+        let result = backend
+            .ai_list_ollama_models(Some(format!("http://127.0.0.1:{port}/v1")))
+            .await
+            .expect("ollama tags list succeeds");
+        server_task.await.expect("mock server task");
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["reachable"], true);
+        assert_eq!(result["base_url"], format!("http://127.0.0.1:{port}/v1"));
+        assert_eq!(
+            result["models"],
+            serde_json::json!(["llama3.2:latest", "qwen2.5:7b"])
+        );
+
+        // Once the server is gone, probing the closed port reports reachable: false cleanly.
+        let unreachable = backend
+            .ai_list_ollama_models(Some(format!("http://127.0.0.1:{port}/v1")))
+            .await
+            .expect("unreachable ollama returns ok payload");
+        assert_eq!(unreachable["ok"], true);
+        assert_eq!(unreachable["reachable"], false);
+        assert_eq!(unreachable["models"], serde_json::json!([]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ai_test_connection_probes_bearer_models_and_redacts_secrets() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-ai-test-probe-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+                .expect("construct backend");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let secret = "sk-secret-test";
+        backend
+            .ai_save_credentials(serde_json::json!({
+                "provider": "custom_openai_compatible",
+                "model": "gpt-test",
+                "base_url": format!("http://127.0.0.1:{port}/v1"),
+                "api_key": secret
+            }))
+            .await
+            .expect("save custom provider credentials");
+
+        let server_task = tokio::spawn(async move {
+            // 1st request: 200 OK with models list, asserting Authorization header.
+            {
+                let (mut stream, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read req 1");
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.starts_with("GET /v1/models "), "unexpected req 1: {req_str}");
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer sk-secret-test"),
+                    "missing bearer token in request: {req_str}"
+                );
+                let body = r#"{"data":[{"id":"gpt-test"},{"id":"gpt-other"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write resp 1");
+                let _ = stream.shutdown().await;
+            }
+            // 2nd request: 401 echoing the secret in error body to verify redaction.
+            {
+                let (mut stream, _) = listener.accept().await.expect("accept 2");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.expect("read req 2");
+                let body = r#"{"error":{"message":"Rejected key sk-secret-test by upstream"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write resp 2");
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let ok_res = backend.ai_test_connection().await.expect("first test probe");
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["provider"], "custom_openai_compatible");
+        assert_eq!(ok_res["model"], "gpt-test");
+        assert_eq!(ok_res["status_code"], 200);
+        assert_eq!(ok_res["models"], serde_json::json!(["gpt-test", "gpt-other"]));
+        assert!(!serde_json::to_string(&ok_res).unwrap().contains(secret));
+
+        let err_res = backend.ai_test_connection().await.expect("second test probe");
+        server_task.await.expect("mock server task");
+
+        assert_eq!(err_res["ok"], false);
+        assert_eq!(err_res["status_code"], 401);
+        assert_eq!(err_res["models"], serde_json::json!([]));
+        let err_msg = err_res["message"].as_str().expect("error message string");
+        assert!(!err_msg.contains(secret), "secret leaked in message: {err_msg}");
+        assert!(err_msg.contains("[REDACTED]"), "expected [REDACTED] marker in: {err_msg}");
+        assert!(!serde_json::to_string(&err_res).unwrap().contains(secret));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

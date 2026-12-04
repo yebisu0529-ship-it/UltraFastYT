@@ -2511,6 +2511,53 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn ai_test_connection(&self) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            Ok(self.with_inner(|inner| {
+                let connected = inner.ai.is_connected();
+                let models = if inner.ai.provider == "ollama" {
+                    json!(["llama3.2:latest", "qwen2.5:7b"])
+                } else {
+                    json!([inner.ai.model])
+                };
+                json!({
+                    "ok": connected,
+                    "provider": inner.ai.provider,
+                    "model": inner.ai.model,
+                    "latency_ms": 12u64,
+                    "status_code": if connected { json!(200u16) } else { Value::Null },
+                    "models": models,
+                    "message": if connected {
+                        format!("Mock connection ok for {}", inner.ai.provider)
+                    } else {
+                        format!("No credentials configured for {}", inner.ai.provider)
+                    },
+                })
+            }))
+        })
+    }
+
+    fn ai_list_ollama_models(
+        &self,
+        base_url: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<Value>> {
+        Box::pin(async move {
+            let resolved = base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("http://127.0.0.1:11434/v1")
+                .to_string();
+            Ok(json!({
+                "ok": true,
+                "reachable": true,
+                "base_url": resolved,
+                "models": ["llama3.2:latest", "qwen2.5:7b"],
+                "message": "Found 2 model(s).",
+            }))
+        })
+    }
+
     // ---------------------------------------------------------------- UI command bridge & MCP
 
     fn ui_execute_command(&self, action: Value) -> BoxedFut<'_, BackendResult<Value>> {

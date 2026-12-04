@@ -18,7 +18,7 @@ UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouT
 - **YouTube Music 公式ログイン & Premium 判定フィルタ**: 外部ブラウザの Cookie には一切触れず、アプリ専用の分離 WebView2 ウィンドウ (`accounts.google.com` -> `music.youtube.com`) から安全にサインインし、Google `AccountChooser` によるアカウント切替にも対応。セッションは Windows DPAPI でローカル暗号化保存 (`session.dpapi`) し、`SAPISIDHASH` 認証でクラウドライブラリ取得、双方向いいね同期、Premium アカウント判定 (`is_premium`) を行い、未ログイン・非 Premium 時には Premium 限定/再生不可アイテムを自動除外します。
 - **Lyrics Stage & SponsorBlock**: Lyrics Stage での LRCLIB 同期/プレーン歌詞表示（文字サイズ調整・タイミングオフセット `±0.25s`・歌詞フォーカス）、`rytm-innertube` の YouTube Music ネイティブ歌詞 (`MPLYt`) パーサー、SponsorBlock セグメント自動スキップに対応。
 - **オフラインキャッシュ・コマンドパレット・Windows 統合**: SQLite WAL + LRU キャッシュ、`Ctrl+K` / `/` コマンドパレット（URL タイムスタンプ再生、キュー/リピート/アカウント/テーマ操作）、SMTC メディアコントロール、システムトレイ、グローバルホットキー、WebView2 トレイ休止、Discord RPC、360x112 ミニプレイヤーを搭載。
-- **内蔵 AI コパイロット (`Ctrl+J` & ヘッダーピルボタン)**: タイトルバーの `#aiCopilotBtn` または `Ctrl+J` / `Cmd+J` で開くスライドイン式アシスタントドロワー。7種のプロバイダーモード (`openai_oauth` / `openai_api` / `openrouter` / `gemini_api` / `anthropic_api` / `ollama` / `custom_openai_compatible`)、PKCE S256 OAuth と Windows DPAPI 暗号化保存 (`ai-secrets.dpapi`、外部 CLI やブラウザの認証キャッシュには非アクセス)、ローカルおよび YouTube Music 公式クラウドプレイリストの自動作成 (`create_playlist` / `add_to_playlist` / `remove_from_playlist`)、キュー選曲、EQ/テーマ切替 (`set_eq` / `set_theme`)、Browser-Use DOM 自動操作 (`RYTM.domBridge` による `data-ai-ref` スナップショットと `.rytm-ai-highlight` ハイライト付きアクション) に対応。
+- **内蔵 AI コパイロット (`Ctrl+J` & ヘッダーピルボタン)**: タイトルバーの `#aiCopilotBtn` または `Ctrl+J` / `Cmd+J` で開くスライドイン式アシスタントドロワー。わかりやすい4つの接続導線（Client ID 不要の **OpenRouter ワンクリック OAuth PKCE**、モデル自動検出対応の **ローカル Ollama**、Windows DPAPI で保護される **OpenAI 公式 API キー**、**ローカル / カスタム互換サーバー**、さらに外部 AI から設定不要で使える **Zero-Auth MCP**）、接続テスト (`POST /api/ai/test`)、Windows DPAPI 暗号化保存 (`ai-secrets.dpapi`、外部 CLI やブラウザの認証キャッシュには非アクセス)、ローカルおよび YouTube Music 公式クラウドプレイリストの自動作成 (`create_playlist` / `add_to_playlist` / `remove_from_playlist`)、キュー選曲、EQ/テーマ切替 (`set_eq` / `set_theme`)、Browser-Use DOM 自動操作 (`RYTM.domBridge` による `data-ai-ref` スナップショットと `.rytm-ai-highlight` ハイライト付きアクション) に対応。
 - **MCP サーバー & AI フレンドリー CLI (`--json`)**: 改行区切り JSON-RPC 2.0 stdio MCP サーバー (`UltraFastYT.exe mcp`、プロトコル `2025-03-26` / `2024-11-05`) および認証付き HTTP JSON-RPC (`POST /mcp`) を提供し、18種のツールと4種の `ultrafastyt://` リソース (`state` / `queue` / `playlists` / `ui/tree`) を公開。`--json` 対応 CLI (`mcp` / `ai` / `playlist` / `queue` / `axis` / `ui`) からも操作可能。
 
 ## YouTube シネマ軸 (`ryt`)
@@ -114,8 +114,13 @@ irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/downl
 
 `Ctrl+J` (`Cmd+J`)、タイトルバーの **AI コパイロット** ボタン (`#aiCopilotBtn`)、またはコマンドパレット (`Ctrl+K`) の **Open AI Copilot** からドロワーを開けます (`ui/js/ai-agent.js`)。
 
-- **7種のプロバイダーモード**: `openai_oauth` (ChatGPT OAuth PKCE)、`openai_api`、`openrouter` (API キーまたは OpenRouter PKCE)、`gemini_api`、`anthropic_api`、`ollama` (ローカル `http://127.0.0.1:11434/v1`)、`custom_openai_compatible` (LM Studio / vLLM / `llama.cpp` 等)。
-- **PKCE S256 OAuth & DPAPI 保管**: OS CSPRNG + SHA-256 `S256` PKCE + CSRF `state` とエフェメラルな `127.0.0.1` `/callback` リスナーで認可し（`openai_oauth` では任意の `oauth_client_id` に対応）、認証情報は Windows DPAPI で `ai-secrets.dpapi` に暗号化保存します。外部 CLI やブラウザの認証キャッシュは一切参照しません。
+- **迷わず選べる安全な接続方式**:
+  - **OpenRouter ワンクリック OAuth PKCE (`openrouter`)**: Client ID の入力不要でブラウザからログイン（手動の API キー指定にも対応）。
+  - **ローカル Ollama (`ollama`)**: `http://127.0.0.1:11434/v1` で完全ローカル・無料実行し、`GET /api/ai/ollama/models` で導入済みモデルを自動検出。
+  - **OpenAI 公式 API キー (`openai_api`)**: Windows DPAPI (`ai-secrets.dpapi`) でローカル暗号化保存。
+  - **ローカル / カスタム互換サーバー (`custom_openai_compatible`)**: LM Studio / `llama.cpp` サーバー / vLLM などの互換エンドポイントに接続。
+  - **Zero-Auth MCP (`UltraFastYT.exe mcp` / `POST /mcp`)**: Claude Desktop・Cursor・VS Code・Codex CLI からアプリ内のキー設定なしで直接操作。
+- **接続テスト & DPAPI セキュリティ**: `POST /api/ai/test` で保存済み設定をその場で検証できます。OAuth フローは OS CSPRNG + SHA-256 `S256` PKCE + CSRF `state` と一時的な `127.0.0.1` `/callback` リスナーを使用し、認証情報は Windows DPAPI (`ai-secrets.dpapi`) でローカル暗号化保存されます（バックエンドの既存設定・DPAPI 互換性は維持しつつ、レガシーなキー入力フォームはセットアップ UI から非表示にしています）。外部 CLI やブラウザの認証キャッシュは一切参照しません。
 - **主な機能**: ローカルおよび YouTube Music 公式クラウドプレイリストの自動作成 (`POST /api/library/cloud-playlists`)、キュー選曲、再生/軸操作、10バンド EQ・テーマ切替、Browser-Use DOM 自動操作 (`RYTM.domBridge` の `data-ai-ref` スナップショットおよび `.rytm-ai-highlight` 視覚ハイライト)。
 
 ### MCP サーバー (`UltraFastYT.exe mcp` & `POST /mcp`)

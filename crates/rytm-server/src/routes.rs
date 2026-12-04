@@ -177,6 +177,8 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         )
         .route("/api/ai/oauth/start", post(ai_start_oauth))
         .route("/api/ai/run", post(ai_run))
+        .route("/api/ai/test", post(ai_test_connection))
+        .route("/api/ai/ollama/models", get(ai_list_ollama_models))
         // UI command bridge & MCP
         .route("/api/ui/command", post(ui_execute_command))
         .route("/api/ui/command-result", post(ui_submit_command_result))
@@ -1363,6 +1365,24 @@ async fn ai_run(
     Ok(Json(state.backend.ai_run(body.prompt).await?))
 }
 
+async fn ai_test_connection(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(state.backend.ai_test_connection().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaModelsQuery {
+    base_url: Option<String>,
+}
+
+async fn ai_list_ollama_models(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<OllamaModelsQuery>,
+) -> Result<Json<Value>, BackendError> {
+    Ok(Json(state.backend.ai_list_ollama_models(query.base_url).await?))
+}
+
 // ---------------------------------------------------------------------------------------
 // UI command bridge & MCP
 // ---------------------------------------------------------------------------------------
@@ -1934,6 +1954,44 @@ mod route_tests {
         let run_res = json_of(&bytes);
         assert_eq!(run_res["ok"], true);
         assert!(run_res["reply"].as_str().unwrap().contains("Neon Rainfall"));
+
+        // Unauthenticated requests to /api/ai/test and /api/ai/ollama/models are rejected.
+        let unauth_test = Request::builder()
+            .method("POST")
+            .uri("/api/ai/test")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(&app, unauth_test).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let unauth_ollama = Request::builder()
+            .method("GET")
+            .uri("/api/ai/ollama/models?base_url=http://127.0.0.1:11434/v1")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(&app, unauth_ollama).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, bytes) = call(&app, req("POST", "/api/ai/test")).await;
+        assert_eq!(status, StatusCode::OK);
+        let test_res = json_of(&bytes);
+        assert_eq!(test_res["ok"], true);
+        assert_eq!(test_res["provider"], "openai_oauth");
+
+        let (status, _, bytes) = call(
+            &app,
+            req(
+                "GET",
+                "/api/ai/ollama/models?base_url=http%3A%2F%2F127.0.0.1%3A11434%2Fv1",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ollama_res = json_of(&bytes);
+        assert_eq!(ollama_res["ok"], true);
+        assert_eq!(ollama_res["reachable"], true);
+        assert_eq!(ollama_res["base_url"], "http://127.0.0.1:11434/v1");
+        assert!(ollama_res["models"].as_array().is_some_and(|a| !a.is_empty()));
     }
 
     #[tokio::test]

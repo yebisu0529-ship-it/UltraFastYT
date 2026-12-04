@@ -248,7 +248,7 @@
         await queueSettingsWrite({ custom_theme: nextCustom });
       }
     } catch (err) {
-      showToast("error", err?.message || "Failed to upload wallpaper");
+      showToast("error", err?.message || RYTM.i18n.t("err_upload_wallpaper"));
     }
   }
 
@@ -256,7 +256,7 @@
     try {
       await RYTM.api.deleteWallpaper();
     } catch (err) {
-      showToast("error", err?.message || "Failed to clear wallpaper");
+      showToast("error", err?.message || RYTM.i18n.t("err_clear_wallpaper"));
       return;
     }
     state.wallpaperBust = Date.now();
@@ -306,7 +306,7 @@
         } catch (err) {
           if (prevCfg) state.config = prevCfg;
           if (!suppressToast) {
-            showToast("error", err?.message || "Failed to save settings");
+            showToast("error", err?.message || RYTM.i18n.t("err_save_settings"));
           }
           throw err;
         }
@@ -1064,12 +1064,12 @@
 
     const codecEl = document.getElementById("homeVizCodec");
     const srcEl = document.getElementById("homeVizSource");
-    if (codecEl) codecEl.textContent = snap?.codec_info || "Idle";
-    if (srcEl) srcEl.textContent = snap?.cache_hit ? "LRU CACHE HIT" : (snap?.current_track ? "STREAMING" : "IDLE");
+    if (codecEl) codecEl.textContent = snap?.codec_info || RYTM.i18n.t("status_idle");
+    if (srcEl) srcEl.textContent = snap?.cache_hit ? RYTM.i18n.t("source_cache_hit") : (snap?.current_track ? RYTM.i18n.t("source_streaming") : RYTM.i18n.t("source_idle"));
 
     const homeDev = document.getElementById("homeTelemetryDevice");
     if (homeDev) {
-      const devLabel = snap?.output_device || state.config?.audio_output_device || "Default";
+      const devLabel = snap?.output_device || state.config?.audio_output_device || RYTM.i18n.t("audio_device_default");
       homeDev.textContent = snap?.wasapi_exclusive_active ? `${devLabel} · WASAPI Exclusive` : devLabel;
     }
 
@@ -1156,7 +1156,7 @@
     const engEl = document.getElementById("sidebarEngine");
     const codecEl = document.getElementById("sidebarCodec");
     if (engEl && snap.audio_engine) engEl.textContent = snap.audio_engine.replace("rust-", "");
-    if (codecEl && snap.codec_info) codecEl.textContent = snap.codec_info;
+    if (codecEl) codecEl.textContent = snap.codec_info || RYTM.i18n.t("status_idle");
 
     applyPalette(snap.palette);
     if (snap.eq) {
@@ -1318,8 +1318,8 @@
     if (art) art.src = (tr && tr.thumbnail_url) || RYTM.svgArt("#36267d", "#d48d48", "UF");
     const title = document.getElementById("dockTitle");
     const artist = document.getElementById("dockArtist");
-    if (title) title.textContent = tr ? tr.title : "Select a track";
-    if (artist) artist.textContent = tr ? `${tr.artist}${tr.is_cached ? " · CACHE" : ""}` : "Ready";
+    if (title) title.textContent = tr ? tr.title : RYTM.i18n.t("select_track");
+    if (artist) artist.textContent = tr ? `${tr.artist}${tr.is_cached ? " · CACHE" : ""}` : RYTM.i18n.t("status_ready");
 
     const playIcon = document.getElementById("dockPlayIcon");
     if (playIcon) {
@@ -1642,7 +1642,7 @@
       radioSwitch.classList.toggle("on", Boolean(q.autoplay_radio));
       radioSwitch.setAttribute("aria-checked", String(Boolean(q.autoplay_radio)));
     }
-    if (sub) sub.textContent = `${q.items.length} tracks · ${RYTM.i18n.t("queue_drag_hint")}`;
+    if (sub) sub.textContent = `${RYTM.i18n.t("queue_tracks_count", { count: q.items.length })} · ${RYTM.i18n.t("queue_drag_hint")}`;
     if (!list) return;
 
     if (state.queueDragging && !force) {
@@ -1671,7 +1671,7 @@
           <div class="truncate" style="font-size:12.5px;font-weight:600">${escapeHtml(tr.title)}</div>
           <div class="truncate" style="font-size:11px;color:var(--text-secondary)">${escapeHtml(tr.artist)}</div>
         </div>
-        <button class="tb-icon-btn" data-qdel="${i}" type="button" style="width:24px;height:24px" title="Remove">×</button>
+        <button class="tb-icon-btn" data-qdel="${i}" type="button" style="width:24px;height:24px" title="${escapeAttr(RYTM.i18n.t("queue_remove"))}">×</button>
       </div>
     `).join("");
 
@@ -1950,7 +1950,7 @@
         </summary>
         <div style="display:flex;flex-direction:column;gap:12px;padding-top:10px;border-top:1px solid var(--border-hairline);margin-top:8px">
           <div class="viz-meta-row">
-            <span>64-BAND SPECTRUM FFT</span>
+            <span>${escapeHtml(t("viz_spectrum_label"))}</span>
             <div class="chip-row">
               ${["silk", "bars", "vinyl", "off"].map((m) => `
                 <button class="chip ${mode === m ? "active" : ""}" data-viz-mode="${m}" style="padding:2px 8px;font-size:10.5px" type="button">${t(`viz_${m}`)}</button>
@@ -1959,9 +1959,9 @@
           </div>
           <div class="viz-canvas-wrap"><canvas id="homeVizCanvas"></canvas></div>
           <div class="viz-meta-row">
-            <span id="homeVizCodec">${escapeHtml(state.snapshot?.codec_info || "Idle")}</span>
+            <span id="homeVizCodec">${escapeHtml(state.snapshot?.codec_info || t("status_idle"))}</span>
             <span id="homeTelemetryDevice">${escapeHtml(devText)}</span>
-            <span id="homeVizSource" style="color:var(--accent-secondary)">${state.snapshot?.cache_hit ? "LRU CACHE HIT" : (state.snapshot?.current_track ? "STREAMING" : "IDLE")}</span>
+            <span id="homeVizSource" style="color:var(--accent-secondary)">${escapeHtml(state.snapshot?.cache_hit ? t("source_cache_hit") : (state.snapshot?.current_track ? t("source_streaming") : t("source_idle")))}</span>
           </div>
           <div id="homeSignalMount">${renderSignalPathHtml(sp)}</div>
           <div id="homeLufsMount">${renderLoudnessGridHtml(lm)}</div>
@@ -2038,7 +2038,7 @@
         await loadPlaylistsData();
         showToast("info", `${RYTM.i18n.t("create_playlist")}: ${name}`);
       } catch (err) {
-        showToast("error", err?.message || "Failed to create playlist");
+        showToast("error", err?.message || RYTM.i18n.t("err_create_playlist"));
       }
     });
 
@@ -2244,8 +2244,8 @@
             </button>
 
             <div class="stage-transport-meta">
-              <div id="stageTrackTitle" class="stage-transport-meta-title truncate">${escapeHtml(tr ? tr.title : "Idle")}</div>
-              <div id="stageTrackArtist" class="stage-transport-meta-sub truncate">${escapeHtml(tr ? tr.artist : "Select a track")}</div>
+              <div id="stageTrackTitle" class="stage-transport-meta-title truncate">${escapeHtml(tr ? tr.title : t("status_idle"))}</div>
+              <div id="stageTrackArtist" class="stage-transport-meta-sub truncate">${escapeHtml(tr ? tr.artist : t("select_track"))}</div>
               <div class="stage-scrub-row">
                 <span id="stageCurTime">0:00</span>
                 <div class="stage-scrub-waveform" id="stageScrubWaveform" role="slider" tabindex="0" aria-label="Seek timeline" aria-valuemin="0">
@@ -2268,7 +2268,7 @@
             ${["silk", "bars", "vinyl", "off"].map((m) => `
               <button class="chip ${mode === m ? "active" : ""}" data-stage-viz="${m}" type="button">${t(`viz_${m}`)}</button>
             `).join("")}
-            <button class="chip" id="stageAbBtn" type="button">${state.snapshot?.ab_loop ? "Clear A-B" : (state.abPendingA !== null ? "Set B" : "A-B Loop")}</button>
+            <button class="chip" id="stageAbBtn" type="button">${escapeHtml(state.snapshot?.ab_loop ? t("yt_ab_clear") : (state.abPendingA !== null ? t("yt_ab_set_b") : t("stage_ab_loop")))}</button>
           </div>
         </div>
 
@@ -2362,7 +2362,7 @@
         if (snap) applySnapshot(snap);
       } else if (state.abPendingA === null) {
         state.abPendingA = now;
-        showToast("info", `A-Loop point set at ${fmtTime(now)}`);
+        showToast("info", RYTM.i18n.t("toast_ab_set_a", { time: fmtTime(now) }));
       } else {
         const a = Math.min(state.abPendingA, now);
         const b = Math.max(state.abPendingA + 1000, now);
@@ -2393,8 +2393,8 @@
       if (title) title.textContent = tr.title;
       if (artist) artist.textContent = tr.artist;
     } else {
-      if (title) title.textContent = "Idle";
-      if (artist) artist.textContent = "Select a track";
+      if (title) title.textContent = RYTM.i18n.t("status_idle");
+      if (artist) artist.textContent = RYTM.i18n.t("select_track");
     }
     if (playIcon) {
       playIcon.innerHTML = playing
@@ -2408,8 +2408,8 @@
     }
     if (abBtn) {
       abBtn.textContent = state.snapshot?.ab_loop
-        ? "Clear A-B"
-        : (state.abPendingA !== null ? "Set B" : "A-B Loop");
+        ? RYTM.i18n.t("yt_ab_clear")
+        : (state.abPendingA !== null ? RYTM.i18n.t("yt_ab_set_b") : RYTM.i18n.t("stage_ab_loop"));
     }
   }
 
@@ -2512,7 +2512,7 @@
         await RYTM.api.createPlaylist(name, null, state.snapshot?.current_track ? [state.snapshot.current_track] : []);
         await loadAndRenderPlaylists();
       } catch (err) {
-        showToast("error", err?.message || "Failed to create playlist");
+        showToast("error", err?.message || RYTM.i18n.t("err_create_playlist"));
       }
     });
 
@@ -2532,7 +2532,7 @@
       btn.addEventListener("click", async () => {
         if (!state.snapshot?.current_track) return;
         await RYTM.api.addPlaylistTrack(btn.dataset.plAddcur, state.snapshot.current_track).catch(() => {});
-        showToast("info", "Added current track to playlist.");
+        showToast("info", RYTM.i18n.t("toast_added_to_playlist"));
         loadAndRenderPlaylists();
       });
     });
@@ -2572,7 +2572,7 @@
           if (state.selectedLocalPlaylistId === pid) state.selectedLocalPlaylistId = null;
           await loadAndRenderPlaylists();
         } catch (err) {
-          showToast("error", err?.message || "Failed to delete playlist");
+          showToast("error", err?.message || RYTM.i18n.t("err_delete_playlist"));
         }
       });
     });
@@ -2587,7 +2587,7 @@
           await RYTM.api.removePlaylistTrack(pid, tid);
           await loadAndRenderPlaylists();
         } catch (err) {
-          showToast("error", err?.message || "Failed to remove track");
+          showToast("error", err?.message || RYTM.i18n.t("err_remove_track"));
         }
       });
     });
@@ -2955,7 +2955,7 @@
           ${(s.top_artists || []).map((a) => `
             <div class="shortcut-row">
               <span>${escapeHtml(a.artist)}</span>
-              <span class="mono" style="color:var(--accent-luminous)">${a.play_count} plays</span>
+              <span class="mono" style="color:var(--accent-luminous)">${escapeHtml(t("stats_plays_unit", { count: a.play_count }))}</span>
             </div>
           `).join("")}
         </div>
@@ -2995,7 +2995,7 @@
       </div>
       <div class="control-card">
         <div class="control-card-head">
-          <span>LRU Utilization</span>
+          <span>${escapeHtml(t("cache_utilization"))}</span>
           <span class="mono">${pct.toFixed(1)}%</span>
         </div>
         <div class="cache-meter"><div class="cache-meter-fill" style="width:${pct}%"></div></div>
@@ -3121,9 +3121,9 @@
       <div class="settings-row">
         <span>${t("setting_locale")}</span>
         <select class="tb-pill-btn" id="cfgLocale">
-          <option value="auto" ${c.locale === "auto" ? "selected" : ""}>Auto</option>
-          <option value="en" ${c.locale === "en" ? "selected" : ""}>English</option>
-          <option value="ja" ${c.locale === "ja" ? "selected" : ""}>日本語</option>
+          <option value="auto" ${c.locale === "auto" ? "selected" : ""}>${escapeHtml(t("settings_lang_auto"))}</option>
+          <option value="en" ${c.locale === "en" ? "selected" : ""}>${escapeHtml(t("settings_lang_en"))}</option>
+          <option value="ja" ${c.locale === "ja" ? "selected" : ""}>${escapeHtml(t("settings_lang_ja"))}</option>
         </select>
       </div>
 
@@ -3135,15 +3135,15 @@
       <div class="settings-row">
         <span>${t("setting_audio_engine")}</span>
         <select class="tb-pill-btn" id="cfgEngine">
-          <option value="native" ${c.audio_engine === "native" ? "selected" : ""}>Native Rust (cpal + symphonia)</option>
-          <option value="webview" ${c.audio_engine === "webview" ? "selected" : ""}>WebView Audio Fallback</option>
+          <option value="native" ${c.audio_engine === "native" ? "selected" : ""}>${escapeHtml(t("audio_engine_native"))}</option>
+          <option value="webview" ${c.audio_engine === "webview" ? "selected" : ""}>${escapeHtml(t("audio_engine_webview"))}</option>
         </select>
       </div>
 
       <div class="settings-row audio-device-row">
         <span>${escapeHtml(t("audio_device"))}</span>
         <select class="tb-pill-btn" id="cfgAudioDevice" style="max-width:260px">
-          <option value="">${escapeHtml(c.audio_output_device || "System Default (WASAPI)")}</option>
+          <option value="">${escapeHtml(c.audio_output_device || t("audio_device_default"))}</option>
         </select>
       </div>
 
@@ -3158,20 +3158,20 @@
       <div class="settings-row">
         <span>${t("setting_audio_quality")}</span>
         <select class="tb-pill-btn" id="cfgQuality">
-          <option value="high" ${c.audio_quality === "high" ? "selected" : ""}>High (Opus 256k / Best)</option>
-          <option value="medium" ${c.audio_quality === "medium" ? "selected" : ""}>Medium (128k)</option>
-          <option value="low" ${c.audio_quality === "low" ? "selected" : ""}>Low (Bandwidth Saver)</option>
+          <option value="high" ${c.audio_quality === "high" ? "selected" : ""}>${escapeHtml(t("audio_quality_high"))}</option>
+          <option value="medium" ${c.audio_quality === "medium" ? "selected" : ""}>${escapeHtml(t("audio_quality_medium"))}</option>
+          <option value="low" ${c.audio_quality === "low" ? "selected" : ""}>${escapeHtml(t("audio_quality_low"))}</option>
         </select>
       </div>
 
       <div class="settings-row">
         <span>${escapeHtml(t("yt_quality"))}</span>
         <select class="tb-pill-btn" id="cfgVideoQuality">
-          <option value="auto" ${videoQualityVal === "auto" ? "selected" : ""}>Auto</option>
-          <option value="2160p" ${videoQualityVal === "2160p" ? "selected" : ""}>2160p (4K)</option>
-          <option value="1440p" ${videoQualityVal === "1440p" ? "selected" : ""}>1440p (QHD)</option>
-          <option value="1080p" ${videoQualityVal === "1080p" ? "selected" : ""}>1080p (FHD)</option>
-          <option value="720p" ${videoQualityVal === "720p" ? "selected" : ""}>720p (HD)</option>
+          <option value="auto" ${videoQualityVal === "auto" ? "selected" : ""}>${escapeHtml(t("video_quality_auto"))}</option>
+          <option value="2160p" ${videoQualityVal === "2160p" ? "selected" : ""}>${escapeHtml(t("video_quality_2160p"))}</option>
+          <option value="1440p" ${videoQualityVal === "1440p" ? "selected" : ""}>${escapeHtml(t("video_quality_1440p"))}</option>
+          <option value="1080p" ${videoQualityVal === "1080p" ? "selected" : ""}>${escapeHtml(t("video_quality_1080p"))}</option>
+          <option value="720p" ${videoQualityVal === "720p" ? "selected" : ""}>${escapeHtml(t("video_quality_720p"))}</option>
         </select>
       </div>
 
@@ -3189,7 +3189,7 @@
         <div style="font-size:12.5px;font-weight:600">${t("setting_sb_video")}</div>
         <div class="chip-row">
           ${SB_VIDEO_CATS.map((cat) => `
-            <button class="chip ${(c.sponsorblock_video_categories || []).includes(cat) ? "active" : ""}" data-sb-cat="${cat}" type="button">${cat}</button>
+            <button class="chip ${(c.sponsorblock_video_categories || []).includes(cat) ? "active" : ""}" data-sb-cat="${cat}" type="button">${escapeHtml(t(`sb_cat_${cat}`))}</button>
           `).join("")}
         </div>
       </div>
@@ -3293,8 +3293,8 @@
       if (!sel || !sel.isConnected || !res || !Array.isArray(res.devices)) return;
       const desired = c.audio_output_device || res.active_device || "default";
       sel.innerHTML = res.devices.map((d) => {
-        const suffix = d.supports_exclusive ? " · Exclusive" : "";
-        return `<option value="${escapeAttr(d.id)}" ${d.id === desired ? "selected" : ""}>${escapeHtml(d.name)}${suffix}</option>`;
+        const suffix = d.supports_exclusive ? RYTM.i18n.t("audio_device_exclusive_suffix") : "";
+        return `<option value="${escapeAttr(d.id)}" ${d.id === desired ? "selected" : ""}>${escapeHtml(d.name)}${escapeHtml(suffix)}</option>`;
       }).join("");
       if (!sel.value && res.devices.length) {
         sel.value = res.devices[0].id;
@@ -3336,7 +3336,7 @@
         return;
       }
       await RYTM.api.setAudioOutput({ device_id: selectedDevice, exclusive: wasapiExcl }).catch((err) => {
-        showToast("error", err?.message || "Failed to update audio device");
+        showToast("error", err?.message || RYTM.i18n.t("err_update_audio_device"));
         return null;
       });
 
@@ -3362,23 +3362,25 @@
     const modal = document.getElementById("shortcutsModal");
     const body = document.getElementById("shortcutsBody");
     if (!modal || !body) return;
+    const t = RYTM.i18n.t;
     const rows = [
-      ["Command Palette", "Ctrl+K / /"],
-      ["Play / Pause", "Space"],
-      ["Seek -10s / +10s", "← / →"],
-      ["Handoff to Music", "M"],
-      ["Handoff to YouTube", "V"],
-      ["Cinema Seek / Rate / Mute", "J / L / K / Shift+M"],
-      ["Cinema Fullscreen / CC / Jump", "F / C / 0-9"],
-      ["Immersive Stage & Lyrics", "L"],
-      ["10-Band EQ Studio", "E"],
-      ["Toggle Queue Drawer", "Q"],
-      ["Mini-Player (360×112)", "F"],
-      ["Keyboard Shortcuts", "?"],
-      ["Close Overlay", "Esc"]
+      [t("shortcut_cmd_palette"), "Ctrl+K / /"],
+      [t("shortcut_ai_copilot"), "Ctrl+J"],
+      [t("shortcut_play_pause"), "Space"],
+      [t("shortcut_seek"), "← / →"],
+      [t("shortcut_handoff_music"), "M"],
+      [t("shortcut_handoff_youtube"), "V"],
+      [t("shortcut_cinema_transport"), "J / L / K / Shift+M"],
+      [t("shortcut_cinema_view"), "F / C / 0-9"],
+      [t("shortcut_stage"), "L"],
+      [t("shortcut_eq"), "E"],
+      [t("shortcut_queue"), "Q"],
+      [t("shortcut_mini"), "F"],
+      [t("shortcut_help"), "?"],
+      [t("shortcut_close"), "Esc"]
     ];
     body.innerHTML = `<div class="shortcut-grid">${rows.map(([label, key]) => `
-      <div class="shortcut-row"><span>${label}</span><span class="kbd-chip">${key}</span></div>
+      <div class="shortcut-row"><span>${escapeHtml(label)}</span><span class="kbd-chip">${escapeHtml(key)}</span></div>
     `).join("")}</div>`;
     modal.classList.add("open");
   }
@@ -3391,7 +3393,7 @@
     hideAndDetachCornerMini({ pauseIfPlaying: true });
     setAxisUI("music");
     const snap = await RYTM.api.play({ track, axis: "music" }).catch((err) => {
-      showToast("error", err.message || "Playback error");
+      showToast("error", err.message || RYTM.i18n.t("err_playback"));
       return null;
     });
     if (snap) applySnapshot(snap);
@@ -3426,7 +3428,7 @@
     await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true }).catch(() => {});
     const snap = await RYTM.api.getPlayerState().catch(() => null);
     if (snap) applySnapshot(snap);
-    showToast("info", `Infinite Smart Radio seeded from "${track.title}"`);
+    showToast("info", RYTM.i18n.t("toast_smart_radio_seeded", { title: track.title }));
   }
 
   async function toggleLikeTrack(track) {
@@ -3479,7 +3481,7 @@
         <div class="track-row-actions">
           ${tr.is_cached ? `<span class="tag-pill accent">CACHE</span>` : ""}
           <button class="tb-icon-btn" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${tr.is_liked ? "var(--danger)" : ""}" title="Like">♥</button>
-          <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="Add to Queue">+</button>
+          <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}">+</button>
           ${removeFromPlaylistId ? `<button class="tb-icon-btn" data-row-pl-remove="${escapeAttr(tr.id)}" data-pl-id="${escapeAttr(removeFromPlaylistId)}" type="button" title="${escapeAttr(RYTM.i18n.t("delete"))}" style="color:var(--danger)">×</button>` : ""}
         </div>
         <span class="mono" style="font-size:11px;color:var(--text-muted)">${fmtTime(tr.duration_ms)}</span>
@@ -3805,7 +3807,7 @@
         hideAndDetachCornerMini({ pauseIfPlaying: true });
         setAxisUI("music");
         const snap = await RYTM.api.playLocalFile(audioFile.path.trim()).catch((err) => {
-          showToast("error", err?.message || "Failed to play local audio file");
+          showToast("error", err?.message || RYTM.i18n.t("err_play_local_file"));
           return null;
         });
         if (snap) applySnapshot(snap);
@@ -3851,7 +3853,7 @@
     document.getElementById("winCloseBtn")?.addEventListener("click", () => RYTM.api.ipc("close"));
     document.getElementById("hibernateBtn")?.addEventListener("click", () => {
       const sent = RYTM.api.ipc("hibernate");
-      if (!sent) showToast("info", "Tray WebView hibernation requires the native Rust desktop wrapper.");
+      if (!sent) showToast("info", RYTM.i18n.t("titlebar_hibernate_note"));
     });
 
     document.getElementById("miniToggleBtn")?.addEventListener("click", () => RYTM.miniPlayer.toggle());
@@ -3919,7 +3921,7 @@
     document.getElementById("queueCloseBtn")?.addEventListener("click", () => setQueueDrawer(false));
     document.getElementById("queueClearBtn")?.addEventListener("click", async () => {
       const nextQueue = await RYTM.api.clearQueue().catch((err) => {
-        showToast("error", err?.message || "Failed to clear queue");
+        showToast("error", err?.message || RYTM.i18n.t("err_clear_queue"));
         return null;
       });
       if (nextQueue && state.snapshot) {
@@ -4165,7 +4167,9 @@
       const dot = document.getElementById("connDot");
       if (!dot) return;
       dot.className = "status-dot" + (mode === "preview" ? " preview" : mode === "live" ? "" : " offline");
-      dot.title = mode === "preview" ? RYTM.i18n.t("preview_mode_badge") : mode;
+      dot.title = mode === "preview"
+        ? RYTM.i18n.t("preview_mode_badge")
+        : (mode === "live" ? RYTM.i18n.t("status_connected") : mode);
     });
 
     RYTM.api.on("state", (snap) => applySnapshot(snap));
@@ -4223,15 +4227,29 @@
 
     RYTM.i18n.onChange(() => {
       document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
+      document.title = `${RYTM.i18n.t("app_title")} — ${RYTM.i18n.t("app_subtitle")}`;
+      updateLangButton();
       renderAccountPill();
       updateSleepTimerUi();
       if (state.sleepPopoverOpen) renderSleepTimerPopover();
+      syncDockUI();
+      syncQueueUI({ force: true });
+      syncMiniPlayerFromSnapshot(state.snapshot);
+      updatePlaybackInfoPanel();
+      const codecEl = document.getElementById("sidebarCodec");
+      if (codecEl && !state.snapshot?.codec_info) {
+        codecEl.textContent = RYTM.i18n.t("status_idle");
+      }
+      if (state.view === "stage") updateStageMeta();
       RYTM.themes?.applyThemeVisual?.(state.previewTheme || getCommittedTheme());
       if (state.themeStudioOpen) popoverStudioCtrl?.rerender?.();
       if (document.getElementById("settingsModal")?.classList.contains("open")) {
-        renderSettingsAccountSection();
-        settingsStudioCtrl?.rerender?.();
+        openSettingsModal();
       }
+      if (document.getElementById("shortcutsModal")?.classList.contains("open")) {
+        openShortcutsModal();
+      }
+      RYTM.aiAgent?.refreshI18n?.();
     });
 
     RYTM.commandPalette.init({

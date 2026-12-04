@@ -691,6 +691,18 @@ pub trait RytmBackend: Send + Sync + 'static {
         let _ = prompt;
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
+    /// `POST /api/ai/test` — run a non-billing live connection probe for the active AI provider.
+    fn ai_test_connection(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `GET /api/ai/ollama/models` — probe a local Ollama server and list installed models.
+    fn ai_list_ollama_models(
+        &self,
+        base_url: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = base_url;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
 
     // ---------------------------------------------------------------- UI command bridge & MCP
     /// `POST /api/ui/command` — dispatch a remote UI action and return the execution/ack payload.

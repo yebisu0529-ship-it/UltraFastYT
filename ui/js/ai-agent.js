@@ -4,92 +4,76 @@
   const STYLE_ID = "rytmAiAgentStyles";
   const DRAWER_ID = "rytmAiDrawer";
 
+  const LEGACY_PROVIDERS = new Set(["openai_oauth", "gemini_api", "anthropic_api"]);
+
   const PROVIDERS = [
     {
-      id: "openai_oauth",
-      label: "OpenAI (ChatGPT OAuth PKCE)",
-      defaultModel: "gpt-5.4",
-      defaultBaseUrl: "",
-      needsKey: false,
-      needsBaseUrl: false,
-      hint: "Sign in securely via OpenAI OAuth PKCE in your browser without pasting an API key."
-    },
-    {
-      id: "openai_api",
-      label: "OpenAI (API Key)",
-      defaultModel: "gpt-4.1",
-      defaultBaseUrl: "https://api.openai.com/v1",
-      needsKey: true,
-      needsBaseUrl: false,
-      hint: "Uses your OpenAI Platform API key stored locally."
-    },
-    {
       id: "openrouter",
-      label: "OpenRouter",
+      labelKey: "ai_provider_openrouter_label",
+      hintKey: "ai_provider_openrouter_hint",
       defaultModel: "anthropic/claude-sonnet-4",
       defaultBaseUrl: "https://openrouter.ai/api/v1",
-      needsKey: true,
-      needsBaseUrl: true,
-      hint: "Route to any model available on OpenRouter."
-    },
-    {
-      id: "gemini_api",
-      label: "Google Gemini (API Key)",
-      defaultModel: "gemini-2.5-flash",
-      defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
-      needsKey: true,
+      needsKey: false,
       needsBaseUrl: false,
-      hint: "Uses Google AI Studio / Gemini API key."
-    },
-    {
-      id: "anthropic_api",
-      label: "Anthropic Claude (API Key)",
-      defaultModel: "claude-sonnet-4-20250514",
-      defaultBaseUrl: "https://api.anthropic.com/v1",
-      needsKey: true,
-      needsBaseUrl: false,
-      hint: "Uses your Anthropic Console API key."
+      presetModels: [
+        "anthropic/claude-sonnet-4",
+        "openai/gpt-4.1",
+        "google/gemini-2.5-flash",
+        "deepseek/deepseek-chat-v3-0324"
+      ]
     },
     {
       id: "ollama",
-      label: "Ollama (Local)",
+      labelKey: "ai_provider_ollama_label",
+      hintKey: "ai_provider_ollama_hint",
       defaultModel: "llama3.2",
       defaultBaseUrl: "http://127.0.0.1:11434/v1",
       needsKey: false,
       needsBaseUrl: true,
-      hint: "Runs locally against Ollama without cloud API keys."
+      presetModels: ["llama3.2", "qwen2.5:7b", "gemma3:4b"]
+    },
+    {
+      id: "openai_api",
+      labelKey: "ai_provider_openai_api_label",
+      hintKey: "ai_provider_openai_api_hint",
+      defaultModel: "gpt-4.1",
+      defaultBaseUrl: "https://api.openai.com/v1",
+      needsKey: true,
+      needsBaseUrl: false,
+      presetModels: ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"]
     },
     {
       id: "custom_openai_compatible",
-      label: "Custom OpenAI-Compatible",
+      labelKey: "ai_provider_custom_label",
+      hintKey: "ai_provider_custom_hint",
       defaultModel: "local-model",
       defaultBaseUrl: "http://127.0.0.1:8080/v1",
       needsKey: false,
       needsBaseUrl: true,
-      hint: "Connect LM Studio, vLLM, llama.cpp server, or any OpenAI-compatible endpoint (API key optional)."
+      presetModels: []
     }
   ];
 
   const QUICK_CHIPS = [
     {
       id: "yt_playlist",
-      label: "Create YouTube Playlist",
-      prompt: "Create a YouTube Music playlist of late-night Japanese jazz and ambient tracks based on my current taste."
+      labelKey: "ai_chip_yt_playlist_label",
+      promptKey: "ai_chip_yt_playlist_prompt"
     },
     {
       id: "curate_queue",
-      label: "Curate Queue by Mood",
-      prompt: "Curate my Up Next queue with 6 cohesive tracks matching the current track's mood."
+      labelKey: "ai_chip_curate_queue_label",
+      promptKey: "ai_chip_curate_queue_prompt"
     },
     {
       id: "theme_eq",
-      label: "Theme & EQ Preset",
-      prompt: "Switch to a fitting theme and adjust the 10-band EQ preset for warm late-night acoustic listening."
+      labelKey: "ai_chip_theme_eq_label",
+      promptKey: "ai_chip_theme_eq_prompt"
     },
     {
       id: "inspect_ui",
-      label: "Inspect UI Tree",
-      prompt: "Inspect the live UI tree and summarize the active view, playback state, and interactive controls."
+      labelKey: "ai_chip_inspect_ui_label",
+      promptKey: "ai_chip_inspect_ui_prompt"
     }
   ];
 
@@ -125,10 +109,15 @@
     "codex mcp add ultrafastyt -- UltraFastYT.exe mcp",
     "",
     "# Run AI Copilot tasks directly from CLI",
-    'UltraFastYT.exe ai run "Curate a late-night jazz queue"',
-    "UltraFastYT.exe ai status",
+    'UltraFastYT.exe ai "Curate a late-night jazz queue"',
     "UltraFastYT.exe mcp"
   ].join("\n");
+
+  function tr(key, vars) {
+    const fn = RYTM.i18n && typeof RYTM.i18n.t === "function" ? RYTM.i18n.t : null;
+    if (fn) return fn(key, vars);
+    return key;
+  }
 
   function escapeHtml(s) {
     return String(s ?? "")
@@ -221,6 +210,28 @@
     ta.remove();
   }
 
+  function normalizeModelList(raw) {
+    const arr = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw && raw.models)
+        ? raw.models
+        : Array.isArray(raw && raw.data)
+          ? raw.data
+          : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of arr) {
+      const name = typeof item === "string"
+        ? item.trim()
+        : String(item?.name || item?.id || item?.model || "").trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+
   function injectStyles() {
     if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
@@ -302,7 +313,7 @@
         background: var(--bg-card, var(--bg-panel, #191b22));
         border: 1px solid var(--border-subtle, var(--border-hairline, #252832));
         color: var(--text-secondary, #a1a8b8);
-        max-width: 170px;
+        max-width: 190px;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -427,6 +438,61 @@
         font-size: 12px;
         line-height: 1.5;
         color: var(--text-secondary, #a1a8b8);
+      }
+
+      .rytm-ai-onboard-section {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .rytm-ai-onboard-heading {
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+        color: var(--text-muted, #828a9b);
+        padding: 0 2px;
+      }
+
+      .rytm-ai-onboard-grid {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .rytm-ai-onboard-card {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 11px 12px;
+        border-radius: var(--radius-lg, 6px);
+        background: var(--bg-card, var(--bg-panel, #191b22));
+        border: 1px solid var(--border-subtle, var(--border-hairline, #252832));
+        transition: border-color 0.15s ease, background 0.15s ease;
+      }
+
+      .rytm-ai-onboard-card.recommended {
+        border-color: var(--border-accent, rgba(229, 169, 76, 0.45));
+        background: color-mix(in srgb, var(--accent-luminous, #e5a94c) 6%, var(--bg-card, #191b22));
+      }
+
+      .rytm-ai-onboard-card-title {
+        font-size: 12.5px;
+        font-weight: 650;
+        color: var(--text-primary, #f0f2f5);
+      }
+
+      .rytm-ai-onboard-card-desc {
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--text-secondary, #a1a8b8);
+      }
+
+      .rytm-ai-onboard-card-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        margin-top: 2px;
       }
 
       .rytm-ai-msg {
@@ -601,8 +667,15 @@
       }
 
       .rytm-ai-hint {
-        font-size: 10.5px;
+        font-size: 11px;
+        line-height: 1.45;
         color: var(--text-muted, #828a9b);
+      }
+
+      .rytm-ai-link {
+        color: var(--accent-luminous, #e5a94c);
+        text-decoration: underline;
+        text-underline-offset: 2px;
       }
 
       .rytm-ai-composer-actions {
@@ -650,6 +723,13 @@
         gap: 4px;
       }
 
+      .rytm-ai-label-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
       .rytm-ai-label {
         font-size: 11px;
         font-weight: 600;
@@ -674,15 +754,77 @@
         border-color: var(--accent-luminous, #e5a94c);
       }
 
+      .rytm-ai-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .rytm-ai-input-row .rytm-ai-input,
+      .rytm-ai-input-row .rytm-ai-select {
+        flex: 1;
+        min-width: 0;
+      }
+
       .rytm-ai-btn-row {
         display: flex;
         flex-wrap: wrap;
         gap: 6px;
+        align-items: center;
+      }
+
+      .rytm-ai-details {
+        border: 1px solid var(--border-subtle, var(--border-hairline, #252832));
+        border-radius: var(--radius-md, 4px);
+        padding: 8px 10px;
+        background: var(--bg-well, var(--bg-elevated, #0e0f12));
+      }
+
+      .rytm-ai-details summary {
+        cursor: pointer;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--text-secondary, #a1a8b8);
+        user-select: none;
+      }
+
+      .rytm-ai-details-body {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 9px;
+      }
+
+      .rytm-ai-banner {
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        padding: 9px 10px;
+        border-radius: var(--radius-md, 4px);
+        border: 1px solid color-mix(in srgb, var(--warn, #e6a832) 45%, transparent);
+        background: color-mix(in srgb, var(--warn, #e6a832) 10%, var(--bg-well, #0e0f12));
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--text-primary, #f0f2f5);
+      }
+
+      .rytm-ai-waiting {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: var(--radius-md, 4px);
+        border: 1px solid var(--border-accent, rgba(229, 169, 76, 0.45));
+        background: var(--bg-active, rgba(229, 169, 76, 0.14));
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--text-primary, #f0f2f5);
       }
 
       .rytm-ai-feedback {
         font-size: 11.5px;
-        padding: 6px 8px;
+        line-height: 1.45;
+        padding: 7px 9px;
         border-radius: var(--radius-sm, 4px);
         background: var(--bg-well, var(--bg-elevated, #0e0f12));
         border: 1px solid var(--border-subtle, var(--border-hairline, #252832));
@@ -691,10 +833,12 @@
 
       .rytm-ai-feedback.ok {
         color: var(--accent-secondary, #4cc9a0);
+        border-color: color-mix(in srgb, var(--accent-secondary, #4cc9a0) 35%, transparent);
       }
 
       .rytm-ai-feedback.error {
         color: var(--danger, #f0606d);
+        border-color: color-mix(in srgb, var(--danger, #f0606d) 35%, transparent);
       }
 
       .rytm-ai-mcp-tabs {
@@ -734,15 +878,20 @@
       this.sending = false;
       this.config = null;
       this.configLoaded = false;
-      this.providerFeedback = null;
       this.escapeBound = false;
       this.globalBindingsBound = false;
-      this.selectedProvider = "openai_oauth";
+      this.i18nUnsub = null;
+      this.selectedProvider = "openrouter";
+      this.legacyProvider = null;
+      this.ollamaModels = [];
+      this.ollamaGuideVisible = false;
+      this.oauthWaiting = false;
+      this.oauthPollTimer = null;
+      this.lastFeedback = null;
       this.previewConfig = {
-        provider: "openai_oauth",
-        model: "gpt-5.4",
-        base_url: "",
-        oauth_client_id: "",
+        provider: "openrouter",
+        model: "anthropic/claude-sonnet-4",
+        base_url: "https://openrouter.ai/api/v1",
         connected: false,
         has_credentials: false
       };
@@ -759,7 +908,7 @@
       const drawer = document.createElement("aside");
       drawer.id = DRAWER_ID;
       drawer.className = "rytm-ai-drawer";
-      drawer.setAttribute("aria-label", "AI Copilot");
+      drawer.setAttribute("aria-label", tr("ai_copilot"));
       drawer.setAttribute("aria-hidden", "true");
       drawer.innerHTML = this.buildShellHtml();
 
@@ -767,6 +916,7 @@
       host.appendChild(drawer);
       this.drawer = drawer;
       this.bindEvents();
+      this.subscribeI18n();
       this.syncProviderFormFromSelection();
       this.renderMessages();
       this.renderMcpSnippet();
@@ -774,13 +924,40 @@
       return drawer;
     }
 
+    subscribeI18n() {
+      if (this.i18nUnsub) return;
+      if (RYTM.i18n && typeof RYTM.i18n.onChange === "function") {
+        this.i18nUnsub = RYTM.i18n.onChange(() => this.refreshI18n());
+      }
+    }
+
+    getProviderMeta(id) {
+      return PROVIDERS.find((p) => p.id === id) || PROVIDERS[0];
+    }
+
+    isProviderConnected() {
+      if (isPreviewMode()) {
+        return Boolean(this.previewConfig?.connected || this.previewConfig?.has_credentials);
+      }
+      const cfg = this.config;
+      if (!cfg) return false;
+      return Boolean(
+        cfg.connected ||
+          cfg.authenticated ||
+          cfg.has_credentials ||
+          cfg.api_key_set ||
+          cfg.oauth_connected ||
+          cfg.provider === "ollama"
+      );
+    }
+
     buildShellHtml() {
       const chipsHtml = QUICK_CHIPS.map(
-        (c) => `<button class="rytm-ai-chip" type="button" data-ai-chip="${escapeAttr(c.id)}">${escapeHtml(c.label)}</button>`
+        (c) => `<button class="rytm-ai-chip" type="button" data-ai-chip="${escapeAttr(c.id)}">${escapeHtml(tr(c.labelKey))}</button>`
       ).join("");
 
       const providerOptionsHtml = PROVIDERS.map(
-        (p) => `<option value="${escapeAttr(p.id)}">${escapeHtml(p.label)}</option>`
+        (p) => `<option value="${escapeAttr(p.id)}">${escapeHtml(tr(p.labelKey))}</option>`
       ).join("");
 
       return `
@@ -791,14 +968,14 @@
                 <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2Z"/>
               </svg>
             </span>
-            <span class="rytm-ai-title">AI Copilot</span>
+            <span class="rytm-ai-title" id="rytmAiHeaderTitle">${escapeHtml(tr("ai_copilot"))}</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;min-width:0">
             <span class="rytm-ai-status-badge" id="rytmAiStatusBadge" data-state="idle">
               <span class="rytm-ai-status-dot"></span>
-              <span id="rytmAiStatusText">Checking…</span>
+              <span id="rytmAiStatusText">${escapeHtml(tr("ai_status_checking"))}</span>
             </span>
-            <button class="tb-icon-btn" id="rytmAiCloseBtn" type="button" aria-label="Close AI Copilot" title="Close">
+            <button class="tb-icon-btn" id="rytmAiCloseBtn" type="button" aria-label="${escapeAttr(tr("ai_close_aria"))}" title="${escapeAttr(tr("ai_close_title"))}">
               <svg width="14" height="14" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                 <line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>
               </svg>
@@ -806,30 +983,30 @@
           </div>
         </div>
 
-        <div class="rytm-ai-tabs" role="tablist" aria-label="AI Copilot Tabs">
+        <div class="rytm-ai-tabs" id="rytmAiTabList" role="tablist" aria-label="${escapeAttr(tr("ai_tabs_aria"))}">
           <button class="rytm-ai-tab-btn active" type="button" role="tab" aria-selected="true" data-ai-tab="chat">
-            Chat &amp; Automation
+            ${escapeHtml(tr("ai_tab_chat"))}
           </button>
           <button class="rytm-ai-tab-btn" type="button" role="tab" aria-selected="false" data-ai-tab="providers">
-            Providers &amp; MCP Setup
+            ${escapeHtml(tr("ai_tab_providers"))}
           </button>
         </div>
 
         <section class="rytm-ai-panel active" id="rytmAiTabChat" role="tabpanel">
-          <div class="rytm-ai-chips">${chipsHtml}</div>
+          <div class="rytm-ai-chips" id="rytmAiChipsRow">${chipsHtml}</div>
           <div class="rytm-ai-feed" id="rytmAiFeed"></div>
           <div class="rytm-ai-composer">
             <textarea
               class="rytm-ai-textarea"
               id="rytmAiPromptInput"
-              placeholder="Ask AI to curate queues, build playlists, tune EQ, or drive the UI..."
+              placeholder="${escapeAttr(tr("ai_chat_placeholder"))}"
               rows="2"
             ></textarea>
             <div class="rytm-ai-composer-bar">
-              <span class="rytm-ai-hint">Enter to send · Shift+Enter newline</span>
+              <span class="rytm-ai-hint" id="rytmAiComposerHint">${escapeHtml(tr("ai_composer_hint"))}</span>
               <div class="rytm-ai-composer-actions">
-                <button class="btn btn-sm" id="rytmAiClearChatBtn" type="button">Clear</button>
-                <button class="btn btn-accent btn-sm" id="rytmAiSendBtn" type="button">Send</button>
+                <button class="btn btn-sm" id="rytmAiClearChatBtn" type="button">${escapeHtml(tr("ai_clear_chat"))}</button>
+                <button class="btn btn-accent btn-sm" id="rytmAiSendBtn" type="button">${escapeHtml(tr("ai_send"))}</button>
               </div>
             </div>
           </div>
@@ -839,59 +1016,89 @@
           <div class="rytm-ai-settings-scroll">
             <div class="rytm-ai-card">
               <div class="rytm-ai-card-head">
-                <span class="rytm-ai-card-title">Model Provider &amp; Credentials</span>
-                <button class="btn btn-sm" id="rytmAiRefreshCfgBtn" type="button">Refresh</button>
+                <span class="rytm-ai-card-title" id="rytmAiProviderCardTitle">${escapeHtml(tr("ai_provider_card_title"))}</span>
+                <button class="btn btn-sm" id="rytmAiRefreshCfgBtn" type="button">${escapeHtml(tr("ai_refresh"))}</button>
+              </div>
+
+              <div class="rytm-ai-banner hidden" id="rytmAiLegacyBanner">
+                <div id="rytmAiLegacyBannerText"></div>
+                <div class="rytm-ai-btn-row">
+                  <button class="btn btn-accent btn-sm" id="rytmAiLegacySwitchBtn" type="button">${escapeHtml(tr("ai_legacy_switch_btn"))}</button>
+                  <button class="btn btn-sm" id="rytmAiLegacyClearBtn" type="button">${escapeHtml(tr("ai_btn_clear_auth"))}</button>
+                </div>
               </div>
 
               <div class="rytm-ai-field">
-                <label class="rytm-ai-label" for="rytmAiProviderSelect">Provider</label>
+                <label class="rytm-ai-label" id="rytmAiProviderLabel" for="rytmAiProviderSelect">${escapeHtml(tr("ai_provider_label"))}</label>
                 <select class="rytm-ai-select" id="rytmAiProviderSelect">${providerOptionsHtml}</select>
               </div>
 
               <div class="rytm-ai-hint" id="rytmAiProviderHint"></div>
 
-              <div class="rytm-ai-field">
-                <label class="rytm-ai-label" for="rytmAiModelInput">Model</label>
-                <input class="rytm-ai-input" id="rytmAiModelInput" type="text" autocomplete="off" placeholder="gpt-5.4">
+              <div class="rytm-ai-btn-row" id="rytmAiOAuthRow">
+                <button class="btn btn-accent btn-sm" id="rytmAiOAuthBtn" type="button">${escapeHtml(tr("ai_btn_openrouter_login"))}</button>
               </div>
 
-              <div class="rytm-ai-field">
-                <label class="rytm-ai-label" for="rytmAiBaseUrlInput">Base URL (optional)</label>
-                <input class="rytm-ai-input" id="rytmAiBaseUrlInput" type="url" autocomplete="off" placeholder="https://api.openai.com/v1">
+              <div class="rytm-ai-waiting hidden" id="rytmAiOAuthWaitingBanner">
+                <span class="rytm-ai-pulse"></span>
+                <span id="rytmAiOAuthWaitingText">${escapeHtml(tr("ai_oauth_waiting"))}</span>
               </div>
 
-              <div class="rytm-ai-field" id="rytmAiOAuthClientIdField">
-                <label class="rytm-ai-label" for="rytmAiOAuthClientIdInput">OAuth Client ID (optional)</label>
-                <input class="rytm-ai-input" id="rytmAiOAuthClientIdInput" type="text" autocomplete="off" placeholder="app_... / client_id">
+              <div class="rytm-ai-field" id="rytmAiBaseUrlField">
+                <label class="rytm-ai-label" id="rytmAiBaseUrlLabel" for="rytmAiBaseUrlInput">${escapeHtml(tr("ai_base_url_label"))}</label>
+                <div class="rytm-ai-input-row">
+                  <input class="rytm-ai-input" id="rytmAiBaseUrlInput" type="url" autocomplete="off" placeholder="http://127.0.0.1:11434/v1">
+                  <button class="btn btn-sm hidden" id="rytmAiDetectOllamaBtn" type="button">${escapeHtml(tr("ai_btn_detect_ollama"))}</button>
+                </div>
+              </div>
+
+              <div class="rytm-ai-hint hidden" id="rytmAiOllamaGuide">
+                <span id="rytmAiOllamaGuidePrefix">${escapeHtml(tr("ai_ollama_guide_prefix"))}</span>
+                <a class="rytm-ai-link" id="rytmAiOllamaGuideLink" href="https://ollama.com" target="_blank" rel="noopener">${escapeHtml(tr("ai_ollama_guide_link"))}</a>
+              </div>
+
+              <div class="rytm-ai-field hidden" id="rytmAiOllamaSelectField">
+                <select class="rytm-ai-select" id="rytmAiOllamaModelSelect"></select>
+              </div>
+
+              <div class="rytm-ai-field" id="rytmAiModelField">
+                <label class="rytm-ai-label" id="rytmAiModelLabel" for="rytmAiModelInput">${escapeHtml(tr("ai_model_label"))}</label>
+                <input class="rytm-ai-input" id="rytmAiModelInput" type="text" list="rytmAiModelDatalist" autocomplete="off" placeholder="${escapeAttr(tr("ai_model_placeholder"))}">
+                <datalist id="rytmAiModelDatalist"></datalist>
               </div>
 
               <div class="rytm-ai-field" id="rytmAiApiKeyField">
-                <label class="rytm-ai-label" for="rytmAiApiKeyInput">API Key</label>
+                <div class="rytm-ai-label-row">
+                  <label class="rytm-ai-label" id="rytmAiApiKeyLabel" for="rytmAiApiKeyInput">${escapeHtml(tr("ai_api_key_label"))}</label>
+                  <a class="rytm-ai-hint rytm-ai-link hidden" id="rytmAiKeyGuideLink" href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">${escapeHtml(tr("ai_openai_key_link"))}</a>
+                </div>
                 <input class="rytm-ai-input" id="rytmAiApiKeyInput" type="password" autocomplete="off" placeholder="sk-...">
               </div>
 
-              <div class="rytm-ai-btn-row">
-                <button class="btn btn-accent btn-sm" id="rytmAiOAuthBtn" type="button">Connect OpenAI / OAuth (PKCE)</button>
-                <button class="btn btn-accent btn-sm" id="rytmAiSaveCredsBtn" type="button">Save API Key</button>
-                <button class="btn btn-sm" id="rytmAiSaveConfigBtn" type="button">Save Config</button>
-                <button class="btn btn-sm" id="rytmAiClearCredsBtn" type="button">Clear Credentials</button>
+              <details class="rytm-ai-details hidden" id="rytmAiOpenRouterManual">
+                <summary id="rytmAiOpenRouterManualSummary">${escapeHtml(tr("ai_openrouter_manual_summary"))}</summary>
+                <div class="rytm-ai-details-body" id="rytmAiOpenRouterManualBody"></div>
+              </details>
+
+              <div class="rytm-ai-btn-row" id="rytmAiPrimaryActionsRow">
+                <button class="btn btn-accent btn-sm" id="rytmAiSaveAndTestBtn" type="button">${escapeHtml(tr("ai_btn_save_and_test"))}</button>
+                <button class="btn btn-sm" id="rytmAiTestBtn" type="button">${escapeHtml(tr("ai_btn_test_connection"))}</button>
+                <button class="btn btn-sm" id="rytmAiClearCredsBtn" type="button">${escapeHtml(tr("ai_btn_clear_auth"))}</button>
               </div>
 
               <div class="rytm-ai-feedback hidden" id="rytmAiProviderFeedback"></div>
             </div>
 
-            <div class="rytm-ai-card">
+            <div class="rytm-ai-card" id="rytmAiMcpCard">
               <div class="rytm-ai-card-head">
-                <span class="rytm-ai-card-title">MCP &amp; CLI Setup</span>
-                <button class="btn btn-sm" id="rytmAiCopyMcpBtn" type="button">Copy</button>
+                <span class="rytm-ai-card-title" id="rytmAiMcpTitle">${escapeHtml(tr("ai_mcp_title"))}</span>
+                <button class="btn btn-sm" id="rytmAiCopyMcpBtn" type="button">${escapeHtml(tr("ai_mcp_copy"))}</button>
               </div>
-              <div class="rytm-ai-hint">
-                Connect Claude Desktop, Cursor, VS Code, or Codex directly to UltraFastYT via stdio MCP or CLI.
-              </div>
+              <div class="rytm-ai-hint" id="rytmAiMcpDesc">${escapeHtml(tr("ai_mcp_desc"))}</div>
               <div class="rytm-ai-mcp-tabs">
-                <button class="rytm-ai-chip" type="button" data-mcp-tab="claude">Claude / Cursor</button>
-                <button class="rytm-ai-chip" type="button" data-mcp-tab="vscode">VS Code</button>
-                <button class="rytm-ai-chip" type="button" data-mcp-tab="codex">Codex &amp; CLI</button>
+                <button class="rytm-ai-chip" type="button" data-mcp-tab="claude">${escapeHtml(tr("ai_mcp_tab_claude"))}</button>
+                <button class="rytm-ai-chip" type="button" data-mcp-tab="vscode">${escapeHtml(tr("ai_mcp_tab_vscode"))}</button>
+                <button class="rytm-ai-chip" type="button" data-mcp-tab="codex">${escapeHtml(tr("ai_mcp_tab_codex"))}</button>
               </div>
               <div class="rytm-ai-code-wrap">
                 <pre class="rytm-ai-code" id="rytmAiMcpCode"></pre>
@@ -914,7 +1121,7 @@
       this.drawer.querySelectorAll("[data-ai-chip]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const chip = QUICK_CHIPS.find((c) => c.id === btn.dataset.aiChip);
-          if (chip) this.sendPrompt(chip.prompt);
+          if (chip) this.sendPrompt(tr(chip.promptKey));
         });
       });
 
@@ -941,15 +1148,33 @@
       if (providerSel) {
         providerSel.addEventListener("change", () => {
           this.selectedProvider = providerSel.value;
+          this.ollamaGuideVisible = false;
+          this.stopOAuthPolling();
           this.syncProviderFormFromSelection({ resetDefaults: true });
+        });
+      }
+
+      const ollamaSel = this.drawer.querySelector("#rytmAiOllamaModelSelect");
+      if (ollamaSel) {
+        ollamaSel.addEventListener("change", () => {
+          const modelInput = this.drawer?.querySelector("#rytmAiModelInput");
+          if (modelInput && ollamaSel.value) modelInput.value = ollamaSel.value;
         });
       }
 
       this.drawer.querySelector("#rytmAiRefreshCfgBtn")?.addEventListener("click", () => this.refreshConfig({ silent: false }));
       this.drawer.querySelector("#rytmAiOAuthBtn")?.addEventListener("click", () => this.startOAuth());
-      this.drawer.querySelector("#rytmAiSaveCredsBtn")?.addEventListener("click", () => this.saveCredentials());
-      this.drawer.querySelector("#rytmAiSaveConfigBtn")?.addEventListener("click", () => this.saveConfig());
+      this.drawer.querySelector("#rytmAiDetectOllamaBtn")?.addEventListener("click", () => this.detectOllamaModels());
+      this.drawer.querySelector("#rytmAiSaveAndTestBtn")?.addEventListener("click", () => this.saveAndTest());
+      this.drawer.querySelector("#rytmAiTestBtn")?.addEventListener("click", () => this.testConnection());
       this.drawer.querySelector("#rytmAiClearCredsBtn")?.addEventListener("click", () => this.clearCredentials());
+      this.drawer.querySelector("#rytmAiLegacyClearBtn")?.addEventListener("click", () => this.clearCredentials());
+      this.drawer.querySelector("#rytmAiLegacySwitchBtn")?.addEventListener("click", () => {
+        this.legacyProvider = null;
+        this.selectedProvider = "openrouter";
+        this.syncProviderFormFromSelection({ resetDefaults: true });
+        this.renderLegacyBanner();
+      });
 
       this.drawer.querySelectorAll("[data-mcp-tab]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -964,13 +1189,13 @@
         try {
           await copyToClipboard(text);
           if (btn) {
-            btn.textContent = "Copied!";
+            btn.textContent = tr("ai_mcp_copied");
             setTimeout(() => {
-              if (btn) btn.textContent = "Copy";
+              if (btn) btn.textContent = tr("ai_mcp_copy");
             }, 1500);
           }
         } catch (_) {
-          this.showProviderFeedback("error", "Clipboard access unavailable.");
+          this.showProviderFeedback("error", tr("ai_clipboard_unavailable"));
         }
       });
 
@@ -985,6 +1210,7 @@
     }
 
     initGlobalBindings() {
+      this.subscribeI18n();
       if (this.globalBindingsBound) return;
       this.globalBindingsBound = true;
 
@@ -1014,6 +1240,74 @@
         },
         true
       );
+    }
+
+    refreshI18n() {
+      if (!this.drawer) return;
+      this.drawer.setAttribute("aria-label", tr("ai_copilot"));
+
+      const setText = (sel, text) => {
+        const el = this.drawer.querySelector(sel);
+        if (el) el.textContent = text;
+      };
+
+      setText("#rytmAiHeaderTitle", tr("ai_copilot"));
+      const closeBtn = this.drawer.querySelector("#rytmAiCloseBtn");
+      if (closeBtn) {
+        closeBtn.setAttribute("aria-label", tr("ai_close_aria"));
+        closeBtn.setAttribute("title", tr("ai_close_title"));
+      }
+
+      const tabList = this.drawer.querySelector("#rytmAiTabList");
+      if (tabList) tabList.setAttribute("aria-label", tr("ai_tabs_aria"));
+      setText('[data-ai-tab="chat"]', tr("ai_tab_chat"));
+      setText('[data-ai-tab="providers"]', tr("ai_tab_providers"));
+
+      QUICK_CHIPS.forEach((chip) => {
+        setText(`[data-ai-chip="${chip.id}"]`, tr(chip.labelKey));
+      });
+
+      const promptInput = this.drawer.querySelector("#rytmAiPromptInput");
+      if (promptInput) promptInput.setAttribute("placeholder", tr("ai_chat_placeholder"));
+      setText("#rytmAiComposerHint", tr("ai_composer_hint"));
+      setText("#rytmAiClearChatBtn", tr("ai_clear_chat"));
+      setText("#rytmAiSendBtn", this.sending ? tr("ai_running") : tr("ai_send"));
+
+      setText("#rytmAiProviderCardTitle", tr("ai_provider_card_title"));
+      setText("#rytmAiRefreshCfgBtn", tr("ai_refresh"));
+      setText("#rytmAiProviderLabel", tr("ai_provider_label"));
+      setText("#rytmAiLegacySwitchBtn", tr("ai_legacy_switch_btn"));
+      setText("#rytmAiLegacyClearBtn", tr("ai_btn_clear_auth"));
+      setText("#rytmAiOAuthBtn", tr("ai_btn_openrouter_login"));
+      setText("#rytmAiOAuthWaitingText", tr("ai_oauth_waiting"));
+      setText("#rytmAiDetectOllamaBtn", tr("ai_btn_detect_ollama"));
+      setText("#rytmAiOllamaGuidePrefix", tr("ai_ollama_guide_prefix"));
+      setText("#rytmAiOllamaGuideLink", tr("ai_ollama_guide_link"));
+      setText("#rytmAiModelLabel", tr("ai_model_label"));
+      setText("#rytmAiOpenRouterManualSummary", tr("ai_openrouter_manual_summary"));
+      setText("#rytmAiSaveAndTestBtn", tr("ai_btn_save_and_test"));
+      setText("#rytmAiTestBtn", tr("ai_btn_test_connection"));
+      setText("#rytmAiClearCredsBtn", tr("ai_btn_clear_auth"));
+
+      setText("#rytmAiMcpTitle", tr("ai_mcp_title"));
+      setText("#rytmAiCopyMcpBtn", tr("ai_mcp_copy"));
+      setText("#rytmAiMcpDesc", tr("ai_mcp_desc"));
+      setText('[data-mcp-tab="claude"]', tr("ai_mcp_tab_claude"));
+      setText('[data-mcp-tab="vscode"]', tr("ai_mcp_tab_vscode"));
+      setText('[data-mcp-tab="codex"]', tr("ai_mcp_tab_codex"));
+
+      const providerSel = this.drawer.querySelector("#rytmAiProviderSelect");
+      if (providerSel) {
+        Array.from(providerSel.options).forEach((opt) => {
+          const meta = PROVIDERS.find((p) => p.id === opt.value);
+          if (meta) opt.textContent = tr(meta.labelKey);
+        });
+      }
+
+      this.syncProviderFormFromSelection();
+      this.renderLegacyBanner();
+      this.refreshStatusBadgeFromState();
+      this.renderMessages();
     }
 
     isOpen() {
@@ -1057,46 +1351,165 @@
       this.drawer.querySelector("#rytmAiTabProviders")?.classList.toggle("active", this.activeTab === "providers");
     }
 
+    renderLegacyBanner() {
+      if (!this.drawer) return;
+      const banner = this.drawer.querySelector("#rytmAiLegacyBanner");
+      const textEl = this.drawer.querySelector("#rytmAiLegacyBannerText");
+      if (!banner || !textEl) return;
+      if (!this.legacyProvider) {
+        banner.classList.add("hidden");
+        textEl.textContent = "";
+        return;
+      }
+      banner.classList.remove("hidden");
+      textEl.textContent = tr("ai_legacy_banner", { provider: this.legacyProvider });
+    }
+
+    updateModelDatalist(meta) {
+      if (!this.drawer) return;
+      const dl = this.drawer.querySelector("#rytmAiModelDatalist");
+      const ollamaSelField = this.drawer.querySelector("#rytmAiOllamaSelectField");
+      const ollamaSel = this.drawer.querySelector("#rytmAiOllamaModelSelect");
+      if (!dl) return;
+
+      const models = meta.id === "ollama" && this.ollamaModels.length
+        ? this.ollamaModels
+        : (meta.presetModels || []);
+
+      dl.innerHTML = models.map((m) => `<option value="${escapeAttr(m)}"></option>`).join("");
+
+      if (ollamaSelField && ollamaSel) {
+        const showSelect = meta.id === "ollama" && this.ollamaModels.length > 0;
+        ollamaSelField.classList.toggle("hidden", !showSelect);
+        if (showSelect) {
+          const curVal = this.drawer.querySelector("#rytmAiModelInput")?.value || "";
+          ollamaSel.innerHTML = this.ollamaModels
+            .map((m) => `<option value="${escapeAttr(m)}" ${m === curVal ? "selected" : ""}>${escapeHtml(m)}</option>`)
+            .join("");
+        } else {
+          ollamaSel.innerHTML = "";
+        }
+      }
+    }
+
     syncProviderFormFromSelection({ resetDefaults = false } = {}) {
       if (!this.drawer) return;
-      const meta = PROVIDERS.find((p) => p.id === this.selectedProvider) || PROVIDERS[0];
+      const meta = this.getProviderMeta(this.selectedProvider);
       const sel = this.drawer.querySelector("#rytmAiProviderSelect");
-      const modelInput = this.drawer.querySelector("#rytmAiModelInput");
-      const baseUrlInput = this.drawer.querySelector("#rytmAiBaseUrlInput");
-      const oauthClientIdField = this.drawer.querySelector("#rytmAiOAuthClientIdField");
-      const oauthClientIdInput = this.drawer.querySelector("#rytmAiOAuthClientIdInput");
       const hintEl = this.drawer.querySelector("#rytmAiProviderHint");
-      const oauthBtn = this.drawer.querySelector("#rytmAiOAuthBtn");
+      const oauthRow = this.drawer.querySelector("#rytmAiOAuthRow");
+      const waitingBanner = this.drawer.querySelector("#rytmAiOAuthWaitingBanner");
+      const manualDetails = this.drawer.querySelector("#rytmAiOpenRouterManual");
+      const manualBody = this.drawer.querySelector("#rytmAiOpenRouterManualBody");
+      const card = this.drawer.querySelector("#rytmAiTabProviders .rytm-ai-card");
+
+      const baseUrlField = this.drawer.querySelector("#rytmAiBaseUrlField");
+      const baseUrlLabel = this.drawer.querySelector("#rytmAiBaseUrlLabel");
+      const baseUrlInput = this.drawer.querySelector("#rytmAiBaseUrlInput");
+      const detectOllamaBtn = this.drawer.querySelector("#rytmAiDetectOllamaBtn");
+      const ollamaGuide = this.drawer.querySelector("#rytmAiOllamaGuide");
+      const ollamaSelectField = this.drawer.querySelector("#rytmAiOllamaSelectField");
+
+      const modelField = this.drawer.querySelector("#rytmAiModelField");
+      const modelInput = this.drawer.querySelector("#rytmAiModelInput");
+
       const apiKeyField = this.drawer.querySelector("#rytmAiApiKeyField");
-      const saveCredsBtn = this.drawer.querySelector("#rytmAiSaveCredsBtn");
+      const apiKeyLabel = this.drawer.querySelector("#rytmAiApiKeyLabel");
+      const apiKeyInput = this.drawer.querySelector("#rytmAiApiKeyInput");
+      const keyGuideLink = this.drawer.querySelector("#rytmAiKeyGuideLink");
+      const saveAndTestBtn = this.drawer.querySelector("#rytmAiSaveAndTestBtn");
+      const primaryActionsRow = this.drawer.querySelector("#rytmAiPrimaryActionsRow");
 
       const matchesLoaded = Boolean(this.config && this.config.provider === meta.id);
 
       if (sel && sel.value !== meta.id) sel.value = meta.id;
+      if (hintEl) hintEl.textContent = tr(meta.hintKey);
+
       if (modelInput) {
-        modelInput.placeholder = meta.defaultModel || "model-id";
+        modelInput.placeholder = meta.defaultModel || tr("ai_model_placeholder");
         if (resetDefaults) {
           modelInput.value = matchesLoaded && this.config.model ? this.config.model : (meta.defaultModel || "");
-        } else if (!modelInput.value && matchesLoaded && this.config.model) {
-          modelInput.value = this.config.model;
+        } else if (!modelInput.value) {
+          modelInput.value = (matchesLoaded && this.config.model) ? this.config.model : (meta.defaultModel || "");
         }
       }
+
       if (baseUrlInput) {
-        baseUrlInput.placeholder = meta.defaultBaseUrl || "https://api.example.com/v1";
+        baseUrlInput.placeholder = meta.defaultBaseUrl || "http://127.0.0.1:8080/v1";
         if (resetDefaults) {
           baseUrlInput.value = matchesLoaded && this.config.base_url
             ? this.config.base_url
             : (meta.needsBaseUrl ? (meta.defaultBaseUrl || "") : "");
+        } else if (!baseUrlInput.value && meta.needsBaseUrl) {
+          baseUrlInput.value = (matchesLoaded && this.config.base_url) ? this.config.base_url : (meta.defaultBaseUrl || "");
         }
       }
-      if (oauthClientIdInput && resetDefaults) {
-        oauthClientIdInput.value = matchesLoaded && this.config.oauth_client_id ? this.config.oauth_client_id : "";
+
+      if (apiKeyInput) {
+        const hasSavedKey = Boolean(matchesLoaded && (this.config?.has_credentials || this.config?.api_key_set));
+        if (hasSavedKey) {
+          apiKeyInput.placeholder = tr("ai_api_key_saved_placeholder");
+        } else {
+          apiKeyInput.placeholder = meta.id === "openrouter" ? "sk-or-v1-..." : "sk-...";
+        }
       }
-      if (hintEl) hintEl.textContent = meta.hint;
-      if (oauthClientIdField) oauthClientIdField.style.display = meta.id === "openai_oauth" ? "" : "none";
-      if (oauthBtn) oauthBtn.style.display = meta.id === "openai_oauth" || meta.id === "openrouter" ? "" : "none";
-      if (apiKeyField) apiKeyField.style.display = meta.id === "openai_oauth" ? "none" : "";
-      if (saveCredsBtn) saveCredsBtn.style.display = meta.id === "openai_oauth" || meta.id === "ollama" ? "none" : "";
+
+      // Place modelField and apiKeyField inside collapsible <details> for OpenRouter,
+      // or directly inside the card before primaryActionsRow for other providers.
+      if (meta.id === "openrouter") {
+        if (manualDetails && manualBody && modelField && apiKeyField && primaryActionsRow) {
+          manualDetails.classList.remove("hidden");
+          if (modelField.parentElement !== manualBody) manualBody.appendChild(modelField);
+          if (apiKeyField.parentElement !== manualBody) manualBody.appendChild(apiKeyField);
+          if (saveAndTestBtn && saveAndTestBtn.parentElement !== manualBody) {
+            manualBody.appendChild(saveAndTestBtn);
+          }
+        }
+      } else {
+        if (manualDetails && card && modelField && apiKeyField && primaryActionsRow) {
+          manualDetails.classList.add("hidden");
+          card.insertBefore(modelField, primaryActionsRow);
+          card.insertBefore(apiKeyField, primaryActionsRow);
+          if (saveAndTestBtn && saveAndTestBtn.parentElement !== primaryActionsRow) {
+            primaryActionsRow.prepend(saveAndTestBtn);
+          }
+        }
+      }
+
+      if (oauthRow) oauthRow.classList.toggle("hidden", meta.id !== "openrouter");
+      if (waitingBanner) waitingBanner.classList.toggle("hidden", !(meta.id === "openrouter" && this.oauthWaiting));
+
+      if (baseUrlField) baseUrlField.classList.toggle("hidden", !meta.needsBaseUrl);
+      if (baseUrlLabel) {
+        baseUrlLabel.textContent = meta.id === "custom_openai_compatible"
+          ? tr("ai_base_url_label")
+          : tr("ai_base_url_optional_label");
+      }
+      if (detectOllamaBtn) detectOllamaBtn.classList.toggle("hidden", meta.id !== "ollama");
+      if (ollamaGuide) ollamaGuide.classList.toggle("hidden", !(meta.id === "ollama" && this.ollamaGuideVisible));
+
+      if (apiKeyField) apiKeyField.classList.toggle("hidden", meta.id === "ollama");
+      if (apiKeyLabel) {
+        apiKeyLabel.textContent = meta.id === "custom_openai_compatible"
+          ? tr("ai_api_key_optional_label")
+          : tr("ai_api_key_label");
+      }
+
+      if (keyGuideLink) {
+        if (meta.id === "openrouter") {
+          keyGuideLink.classList.remove("hidden");
+          keyGuideLink.href = "https://openrouter.ai/keys";
+          keyGuideLink.textContent = tr("ai_openrouter_key_link");
+        } else if (meta.id === "openai_api") {
+          keyGuideLink.classList.remove("hidden");
+          keyGuideLink.href = "https://platform.openai.com/api-keys";
+          keyGuideLink.textContent = tr("ai_openai_key_link");
+        } else {
+          keyGuideLink.classList.add("hidden");
+        }
+      }
+
+      this.updateModelDatalist(meta);
     }
 
     getMcpSnippetText() {
@@ -1121,10 +1534,49 @@
       const badge = this.drawer.querySelector("#rytmAiStatusBadge");
       const text = this.drawer.querySelector("#rytmAiStatusText");
       if (badge) badge.setAttribute("data-state", state || "idle");
-      if (text) text.textContent = label || "Not Configured";
+      if (text) text.textContent = label || tr("ai_status_setup_needed");
+    }
+
+    refreshStatusBadgeFromState() {
+      if (this.oauthWaiting) {
+        this.updateStatusBadge("warning", tr("ai_status_waiting_oauth"));
+        return;
+      }
+      if (isPreviewMode()) {
+        const p = this.previewConfig;
+        this.updateStatusBadge(
+          p.has_credentials || p.connected ? "connected" : "warning",
+          p.has_credentials || p.connected
+            ? tr("ai_status_preview_connected", { provider: p.provider })
+            : tr("ai_status_preview")
+        );
+        return;
+      }
+      if (!this.configLoaded) {
+        this.updateStatusBadge("idle", tr("ai_status_checking"));
+        return;
+      }
+      if (!this.config) {
+        this.updateStatusBadge("warning", tr("ai_status_offline"));
+        return;
+      }
+      const cfg = this.config;
+      const provider = cfg.provider || cfg.active_provider || "openrouter";
+      const model = cfg.model || "";
+      if (this.isProviderConnected()) {
+        this.updateStatusBadge(
+          "connected",
+          model
+            ? tr("ai_status_ready_model", { provider, model })
+            : tr("ai_status_ready", { provider })
+        );
+      } else {
+        this.updateStatusBadge("warning", tr("ai_status_setup_needed"));
+      }
     }
 
     showProviderFeedback(level, message) {
+      this.lastFeedback = message ? { level, message } : null;
       if (!this.drawer) return;
       const el = this.drawer.querySelector("#rytmAiProviderFeedback");
       if (!el) return;
@@ -1143,53 +1595,51 @@
 
       if (preview) {
         const p = this.previewConfig;
-        const meta = PROVIDERS.find((item) => item.id === p.provider);
-        this.selectedProvider = p.provider || "openai_oauth";
+        const safeId = LEGACY_PROVIDERS.has(p.provider) ? "openrouter" : (p.provider || "openrouter");
+        this.legacyProvider = LEGACY_PROVIDERS.has(p.provider) ? p.provider : null;
+        this.selectedProvider = safeId;
+        const meta = this.getProviderMeta(safeId);
         if (this.drawer) {
           const modelInput = this.drawer.querySelector("#rytmAiModelInput");
           const baseUrlInput = this.drawer.querySelector("#rytmAiBaseUrlInput");
-          const oauthClientIdInput = this.drawer.querySelector("#rytmAiOAuthClientIdInput");
-          if (modelInput) modelInput.value = p.model || meta?.defaultModel || "";
+          if (modelInput) modelInput.value = p.model || meta.defaultModel || "";
           if (baseUrlInput) baseUrlInput.value = p.base_url || "";
-          if (oauthClientIdInput) oauthClientIdInput.value = p.oauth_client_id || "";
         }
         this.syncProviderFormFromSelection();
-        this.updateStatusBadge(p.has_credentials ? "connected" : "warning", p.has_credentials ? `Preview · ${p.provider}` : "Preview Mode");
+        this.renderLegacyBanner();
+        this.refreshStatusBadgeFromState();
+        this.renderMessages();
         return;
       }
 
-      const provider = cfg.provider || cfg.active_provider || "openai_oauth";
-      const meta = PROVIDERS.find((p) => p.id === provider);
-      const model = cfg.model || meta?.defaultModel || "";
-      const baseUrl = cfg.base_url || "";
-      const oauthClientId = cfg.oauth_client_id || "";
-      const connected = Boolean(
-        cfg.connected ||
-          cfg.authenticated ||
-          cfg.has_credentials ||
-          cfg.api_key_set ||
-          cfg.oauth_connected ||
-          provider === "ollama"
-      );
+      const rawProvider = cfg.provider || cfg.active_provider || "openrouter";
+      if (LEGACY_PROVIDERS.has(rawProvider)) {
+        this.legacyProvider = rawProvider;
+        this.selectedProvider = "openrouter";
+      } else {
+        this.legacyProvider = null;
+        this.selectedProvider = PROVIDERS.some((p) => p.id === rawProvider) ? rawProvider : "openrouter";
+      }
 
-      this.selectedProvider = provider;
+      const meta = this.getProviderMeta(this.selectedProvider);
+      const model = cfg.model || meta.defaultModel || "";
+      const baseUrl = cfg.base_url || (meta.needsBaseUrl ? meta.defaultBaseUrl : "");
+
       if (this.drawer) {
         const modelInput = this.drawer.querySelector("#rytmAiModelInput");
         const baseUrlInput = this.drawer.querySelector("#rytmAiBaseUrlInput");
-        const oauthClientIdInput = this.drawer.querySelector("#rytmAiOAuthClientIdInput");
-        if (modelInput) modelInput.value = model;
-        if (baseUrlInput) baseUrlInput.value = baseUrl;
-        if (oauthClientIdInput) oauthClientIdInput.value = oauthClientId;
+        if (modelInput && !LEGACY_PROVIDERS.has(rawProvider)) {
+          modelInput.value = model;
+        }
+        if (baseUrlInput && !LEGACY_PROVIDERS.has(rawProvider)) {
+          baseUrlInput.value = baseUrl;
+        }
       }
-      this.syncProviderFormFromSelection();
 
-      const providerMeta = PROVIDERS.find((p) => p.id === provider);
-      const shortName = providerMeta ? providerMeta.id : provider;
-      if (connected) {
-        this.updateStatusBadge("connected", model ? `${shortName} · ${model}` : `${shortName} · Ready`);
-      } else {
-        this.updateStatusBadge("warning", `${shortName} · Setup Needed`);
-      }
+      this.syncProviderFormFromSelection();
+      this.renderLegacyBanner();
+      this.refreshStatusBadgeFromState();
+      this.renderMessages();
     }
 
     async refreshConfig({ silent = false } = {}) {
@@ -1204,183 +1654,295 @@
           return this.previewConfig;
         }
         this.applyConfig(res, { preview: false });
-        if (!silent) this.showProviderFeedback("ok", "Configuration synced.");
+        if (!silent) this.showProviderFeedback("ok", tr("ai_config_synced"));
         return res;
       } catch (err) {
+        this.config = null;
         this.configLoaded = true;
-        this.updateStatusBadge("warning", "Offline / Unconfigured");
+        this.refreshStatusBadgeFromState();
         if (!silent) {
-          this.showProviderFeedback("error", err && err.message ? err.message : "Could not load /api/ai/config");
+          this.showProviderFeedback("error", err && err.message ? err.message : tr("ai_status_offline"));
         }
+        this.renderMessages();
         return null;
       }
     }
 
     readProviderFormPayload() {
       const provider = this.drawer?.querySelector("#rytmAiProviderSelect")?.value || this.selectedProvider;
-      const meta = PROVIDERS.find((p) => p.id === provider);
+      const meta = this.getProviderMeta(provider);
       const rawModel = (this.drawer?.querySelector("#rytmAiModelInput")?.value || "").trim();
       const rawBaseUrl = (this.drawer?.querySelector("#rytmAiBaseUrlInput")?.value || "").trim();
       const apiKey = (this.drawer?.querySelector("#rytmAiApiKeyInput")?.value || "").trim();
-      const oauthClientId = (this.drawer?.querySelector("#rytmAiOAuthClientIdInput")?.value || "").trim();
-      const model = rawModel || meta?.defaultModel || "";
-      const baseUrl = rawBaseUrl || (provider === "custom_openai_compatible" ? (meta?.defaultBaseUrl || "") : "");
+      const model = rawModel || meta.defaultModel || "";
+      const baseUrl = rawBaseUrl || (meta.needsBaseUrl ? (meta.defaultBaseUrl || "") : "");
       return {
         provider,
         model,
         base_url: baseUrl || null,
-        api_key: apiKey || null,
-        oauth_client_id: oauthClientId || null
+        api_key: apiKey || null
       };
     }
 
     buildConfigPayload(formPayload) {
-      const body = {
+      return {
         provider: formPayload.provider,
         model: formPayload.model,
         base_url: formPayload.base_url
       };
-      if (formPayload.oauth_client_id) {
-        body.oauth_client_id = formPayload.oauth_client_id;
+    }
+
+    stopOAuthPolling() {
+      if (this.oauthPollTimer) {
+        clearInterval(this.oauthPollTimer);
+        this.oauthPollTimer = null;
       }
-      return body;
+      if (this.oauthWaiting) {
+        this.oauthWaiting = false;
+        this.syncProviderFormFromSelection();
+        this.refreshStatusBadgeFromState();
+      }
+    }
+
+    startOAuthPolling() {
+      this.stopOAuthPolling();
+      this.oauthWaiting = true;
+      this.syncProviderFormFromSelection();
+      this.refreshStatusBadgeFromState();
+
+      let ticks = 0;
+      const maxTicks = 30;
+      this.oauthPollTimer = setInterval(async () => {
+        ticks += 1;
+        if (ticks > maxTicks) {
+          this.stopOAuthPolling();
+          this.showProviderFeedback("error", tr("ai_oauth_timeout"));
+          return;
+        }
+        try {
+          const res = await apiCall("GET", "/api/ai/config");
+          const connected = Boolean(
+            res && (res.connected || res.authenticated || res.has_credentials || res.oauth_connected)
+          );
+          if (connected) {
+            this.stopOAuthPolling();
+            this.applyConfig(res, { preview: false });
+            this.showProviderFeedback("ok", tr("ai_oauth_connected"));
+          }
+        } catch (_) {}
+      }, 2000);
     }
 
     async startOAuth() {
       const payload = this.readProviderFormPayload();
-      const targetProvider = payload.provider === "openrouter" ? "openrouter" : "openai_oauth";
+      const targetProvider = "openrouter";
+      this.selectedProvider = targetProvider;
+      this.legacyProvider = null;
+
       if (isPreviewMode()) {
         this.previewConfig = {
           ...this.previewConfig,
           provider: targetProvider,
-          model: payload.model || "gpt-5.4",
-          ...(payload.oauth_client_id ? { oauth_client_id: payload.oauth_client_id } : {}),
+          model: payload.model || this.getProviderMeta(targetProvider).defaultModel,
+          base_url: "https://openrouter.ai/api/v1",
           has_credentials: true,
           connected: true
         };
         this.applyConfig(this.previewConfig, { preview: true });
-        this.showProviderFeedback("ok", "Preview mode: simulated OAuth PKCE session.");
+        this.showProviderFeedback("ok", tr("ai_preview_oauth"));
         return;
       }
-      this.showProviderFeedback("", "Starting OAuth (PKCE) flow…");
+
+      this.showProviderFeedback("", tr("ai_oauth_waiting"));
       try {
-        const oauthBody = {
+        const res = await apiCall("POST", "/api/ai/oauth/start", {
           provider: targetProvider,
           model: payload.model || undefined
-        };
-        if (payload.oauth_client_id) {
-          oauthBody.oauth_client_id = payload.oauth_client_id;
-        }
-        const res = await apiCall("POST", "/api/ai/oauth/start", oauthBody);
+        });
         const authUrl = res && (res.auth_url || res.url);
         if (authUrl) {
           try { window.open(authUrl, "_blank", "noopener"); } catch (_) {}
-          this.showProviderFeedback("ok", "Browser sign-in opened. Complete OAuth to finish connecting.");
-        } else {
-          this.showProviderFeedback("ok", (res && res.message) || "OAuth PKCE flow started.");
         }
-        await this.refreshConfig({ silent: true });
+        this.startOAuthPolling();
       } catch (err) {
-        this.showProviderFeedback("error", err && err.message ? err.message : "OAuth start failed.");
+        this.stopOAuthPolling();
+        this.showProviderFeedback("error", tr("ai_oauth_failed", { msg: err?.message || "OAuth error" }));
       }
     }
 
-    async saveConfig() {
+    async detectOllamaModels() {
       const payload = this.readProviderFormPayload();
-      const meta = PROVIDERS.find((p) => p.id === payload.provider);
-      if (payload.provider === "custom_openai_compatible" && !payload.base_url) {
-        this.showProviderFeedback("error", "Enter a Base URL for custom OpenAI-compatible provider.");
-        return;
-      }
-      if (isPreviewMode()) {
-        this.previewConfig = {
-          ...this.previewConfig,
-          provider: payload.provider,
-          model: payload.model || meta?.defaultModel || "",
-          base_url: payload.base_url || "",
-          ...(payload.oauth_client_id ? { oauth_client_id: payload.oauth_client_id } : {}),
-          has_credentials: Boolean(this.previewConfig.has_credentials || payload.api_key || !meta?.needsKey),
-          connected: Boolean(this.previewConfig.connected || payload.api_key || !meta?.needsKey)
-        };
-        this.applyConfig(this.previewConfig, { preview: true });
-        this.showProviderFeedback("ok", "Preview mode: configuration saved locally.");
-        return;
-      }
+      const baseUrl = payload.base_url || this.getProviderMeta("ollama").defaultBaseUrl;
+      this.showProviderFeedback("", tr("ai_detecting_ollama"));
+      this.ollamaGuideVisible = false;
+      this.syncProviderFormFromSelection();
+
       try {
-        const configBody = this.buildConfigPayload(payload);
-        await apiCall("PUT", "/api/ai/config", configBody);
-        if (payload.api_key) {
-          await apiCall("POST", "/api/ai/credentials", {
-            ...configBody,
-            api_key: payload.api_key
-          });
-          const keyInput = this.drawer?.querySelector("#rytmAiApiKeyInput");
-          if (keyInput) keyInput.value = "";
+        const res = RYTM.api && typeof RYTM.api.listOllamaModels === "function"
+          ? await RYTM.api.listOllamaModels(baseUrl)
+          : await apiCall("GET", `/api/ai/ollama/models${baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ""}`);
+        if (res && res.reachable === false) {
+          this.ollamaModels = [];
+          this.ollamaGuideVisible = true;
+          this.syncProviderFormFromSelection();
+          this.showProviderFeedback("error", tr("ai_ollama_unreachable", { url: res.base_url || baseUrl }));
+          return;
         }
-        this.showProviderFeedback("ok", "Configuration saved.");
-        await this.refreshConfig({ silent: true });
-      } catch (err) {
-        this.showProviderFeedback("error", err && err.message ? err.message : "Failed to save configuration.");
+        const models = normalizeModelList(res);
+        this.ollamaModels = models;
+
+        if (!models.length) {
+          this.ollamaGuideVisible = true;
+          this.syncProviderFormFromSelection();
+          this.showProviderFeedback("error", tr("ai_ollama_none"));
+          return;
+        }
+
+        const modelInput = this.drawer?.querySelector("#rytmAiModelInput");
+        if (modelInput && (!modelInput.value || !models.includes(modelInput.value))) {
+          modelInput.value = models[0];
+        }
+        this.ollamaGuideVisible = false;
+        this.syncProviderFormFromSelection();
+        this.showProviderFeedback("ok", tr("ai_ollama_found", { count: models.length, models: models.slice(0, 4).join(", ") }));
+      } catch (_) {
+        this.ollamaModels = [];
+        this.ollamaGuideVisible = true;
+        this.syncProviderFormFromSelection();
+        this.showProviderFeedback("error", tr("ai_ollama_unreachable", { url: baseUrl }));
       }
     }
 
-    async saveCredentials() {
+    async saveAndTest() {
       const payload = this.readProviderFormPayload();
-      const meta = PROVIDERS.find((p) => p.id === payload.provider);
+      const meta = this.getProviderMeta(payload.provider);
+
       if (payload.provider === "custom_openai_compatible" && !payload.base_url) {
-        this.showProviderFeedback("error", "Enter a Base URL for custom OpenAI-compatible provider.");
+        this.showProviderFeedback("error", tr("ai_err_need_base_url"));
         return;
       }
-      if (meta && meta.needsKey && !payload.api_key && !this.config?.has_credentials) {
-        this.showProviderFeedback("error", "Enter an API key for this provider before saving.");
+
+      const matchesLoaded = Boolean(this.config && this.config.provider === payload.provider);
+      const hasSaved = Boolean(matchesLoaded && (this.config?.has_credentials || this.config?.api_key_set));
+      if (meta.needsKey && !payload.api_key && !hasSaved) {
+        this.showProviderFeedback("error", tr("ai_err_need_api_key"));
         return;
       }
+
       if (isPreviewMode()) {
+        this.legacyProvider = null;
         this.previewConfig = {
           ...this.previewConfig,
           provider: payload.provider,
-          model: payload.model || meta?.defaultModel || "",
+          model: payload.model || meta.defaultModel || "",
           base_url: payload.base_url || "",
-          ...(payload.oauth_client_id ? { oauth_client_id: payload.oauth_client_id } : {}),
           has_credentials: true,
           connected: true
         };
+        const keyInput = this.drawer?.querySelector("#rytmAiApiKeyInput");
+        if (keyInput) keyInput.value = "";
         this.applyConfig(this.previewConfig, { preview: true });
-        this.showProviderFeedback("ok", "Preview mode: credentials saved locally.");
+        this.showProviderFeedback("ok", tr("ai_preview_saved"));
         return;
       }
+
+      this.showProviderFeedback("", tr("ai_testing_connection"));
       try {
         const configBody = this.buildConfigPayload(payload);
         await apiCall("PUT", "/api/ai/config", configBody);
-        if (payload.api_key || !meta?.needsKey) {
+        if (payload.api_key || !meta.needsKey) {
           const credBody = { ...configBody };
           if (payload.api_key) credBody.api_key = payload.api_key;
           await apiCall("POST", "/api/ai/credentials", credBody);
         }
         const keyInput = this.drawer?.querySelector("#rytmAiApiKeyInput");
         if (keyInput) keyInput.value = "";
-        this.showProviderFeedback("ok", payload.api_key ? "Credentials saved." : "Configuration saved.");
+        this.legacyProvider = null;
+        await this.refreshConfig({ silent: true });
+        await this.testConnection({ fromSave: true });
+      } catch (err) {
+        this.showProviderFeedback("error", tr("ai_test_failed", { msg: err?.message || "error" }));
+      }
+    }
+
+    async testConnection({ fromSave = false } = {}) {
+      if (isPreviewMode()) {
+        this.showProviderFeedback("ok", fromSave ? tr("ai_preview_saved") : tr("ai_test_ok"));
+        return;
+      }
+      if (!fromSave) {
+        this.showProviderFeedback("", tr("ai_testing_connection"));
+      }
+      try {
+        const res = RYTM.api && typeof RYTM.api.testAiConnection === "function"
+          ? await RYTM.api.testAiConnection()
+          : await apiCall("POST", "/api/ai/test");
+        if (res && res.ok === false) {
+          throw new Error(res.error || res.message || "test failed");
+        }
+        this.showProviderFeedback("ok", tr("ai_test_ok"));
         await this.refreshConfig({ silent: true });
       } catch (err) {
-        this.showProviderFeedback("error", err && err.message ? err.message : "Failed to save credentials.");
+        this.showProviderFeedback("error", tr("ai_test_failed", { msg: err?.message || "unreachable" }));
       }
     }
 
     async clearCredentials() {
+      this.stopOAuthPolling();
       if (isPreviewMode()) {
+        this.legacyProvider = null;
         this.previewConfig = { ...this.previewConfig, has_credentials: false, connected: false };
         this.applyConfig(this.previewConfig, { preview: true });
-        this.showProviderFeedback("ok", "Preview mode: credentials cleared.");
+        this.showProviderFeedback("ok", tr("ai_preview_cleared"));
         return;
       }
       try {
         await apiCall("DELETE", "/api/ai/credentials");
         const keyInput = this.drawer?.querySelector("#rytmAiApiKeyInput");
         if (keyInput) keyInput.value = "";
-        this.showProviderFeedback("ok", "Credentials cleared.");
+        this.legacyProvider = null;
+        this.showProviderFeedback("ok", tr("ai_cleared_ok"));
         await this.refreshConfig({ silent: true });
       } catch (err) {
-        this.showProviderFeedback("error", err && err.message ? err.message : "Failed to clear credentials.");
+        this.showProviderFeedback("error", err && err.message ? err.message : tr("ai_request_failed"));
+      }
+    }
+
+    handleOnboardingAction(action) {
+      if (action === "openrouter") {
+        this.switchTab("providers");
+        this.selectedProvider = "openrouter";
+        this.legacyProvider = null;
+        this.syncProviderFormFromSelection({ resetDefaults: true });
+        this.renderLegacyBanner();
+        this.startOAuth();
+        return;
+      }
+      if (action === "ollama") {
+        this.switchTab("providers");
+        this.selectedProvider = "ollama";
+        this.legacyProvider = null;
+        this.syncProviderFormFromSelection({ resetDefaults: true });
+        this.renderLegacyBanner();
+        this.detectOllamaModels();
+        return;
+      }
+      if (action === "mcp") {
+        this.switchTab("providers");
+        requestAnimationFrame(() => {
+          this.drawer?.querySelector("#rytmAiMcpCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+        return;
+      }
+      if (action === "openai_api") {
+        this.switchTab("providers");
+        this.selectedProvider = "openai_api";
+        this.legacyProvider = null;
+        this.syncProviderFormFromSelection({ resetDefaults: true });
+        this.renderLegacyBanner();
+        requestAnimationFrame(() => {
+          this.drawer?.querySelector("#rytmAiApiKeyInput")?.focus();
+        });
       }
     }
 
@@ -1412,14 +1974,18 @@
     onAiStep(step) {
       if (!this.drawer) this.mount();
       if (step && step.kind === "oauth_connected") {
-        this.showProviderFeedback("ok", "OAuth connected!");
-        Promise.resolve(this.refreshConfig({ silent: false }))
+        this.stopOAuthPolling();
+        this.showProviderFeedback("ok", tr("ai_oauth_connected"));
+        Promise.resolve(this.refreshConfig({ silent: true }))
           .then(() => {
-            this.showProviderFeedback("ok", "OAuth connected!");
-            const provider = step.provider || this.config?.provider || this.selectedProvider || "openai_oauth";
+            this.showProviderFeedback("ok", tr("ai_oauth_connected"));
+            const provider = step.provider || this.config?.provider || this.selectedProvider || "openrouter";
             const model = step.model || this.config?.model || "";
-            if (!this.configLoaded || !this.config?.connected) {
-              this.updateStatusBadge("connected", model ? `${provider} · ${model}` : `${provider} · Connected`);
+            if (!this.configLoaded || !this.isProviderConnected()) {
+              this.updateStatusBadge(
+                "connected",
+                model ? tr("ai_status_ready_model", { provider, model }) : tr("ai_status_ready", { provider })
+              );
             }
           })
           .catch(() => {});
@@ -1494,11 +2060,11 @@
         assistantMsg.steps.push(previewStep);
         assistantMsg.pending = false;
         assistantMsg.text = [
-          "Running in preview mode (no live Rust backend attached).",
+          tr("ai_preview_reply"),
           uiSnapshot
-            ? `Inspected UI tree: axis \`${uiSnapshot.axis}\`, view \`${uiSnapshot.view}\`, ${uiSnapshot.elements.length} visible interactive controls.`
-            : "DOM bridge is not attached."
-        ].join("\n");
+            ? `axis: \`${uiSnapshot.axis}\`, view: \`${uiSnapshot.view}\`, ${uiSnapshot.elements.length} controls`
+            : ""
+        ].filter(Boolean).join("\n");
         this.activeRun = null;
         this.sending = false;
         this.updateComposerDisabled(false);
@@ -1507,10 +2073,11 @@
       }
 
       try {
+        const effectiveProvider = this.legacyProvider || this.selectedProvider;
         const res = await apiCall("POST", "/api/ai/run", {
           prompt: clean,
           snapshot: uiSnapshot,
-          provider: this.selectedProvider || undefined
+          provider: effectiveProvider || undefined
         });
 
         const returnedSteps = Array.isArray(res && res.steps)
@@ -1534,11 +2101,11 @@
         const replyText =
           (res && (res.reply || res.message || res.answer || res.text || res.output)) ||
           (res && Object.keys(res).length === 0
-            ? "Backend AI endpoint returned an empty response."
-            : "Completed.");
+            ? tr("ai_empty_reply")
+            : tr("ai_completed"));
         assistantMsg.text = String(replyText);
       } catch (err) {
-        assistantMsg.error = err && err.message ? err.message : "AI request failed.";
+        assistantMsg.error = err && err.message ? err.message : tr("ai_request_failed");
       } finally {
         assistantMsg.pending = false;
         if (this.activeRun === assistantMsg) this.activeRun = null;
@@ -1554,7 +2121,7 @@
       const sendBtn = this.drawer.querySelector("#rytmAiSendBtn");
       if (sendBtn) {
         sendBtn.disabled = Boolean(disabled);
-        sendBtn.textContent = disabled ? "Running…" : "Send";
+        sendBtn.textContent = disabled ? tr("ai_running") : tr("ai_send");
       }
     }
 
@@ -1564,14 +2131,74 @@
       if (!feed) return;
 
       if (!this.messages.length) {
+        const connected = this.isProviderConnected();
+        if (connected) {
+          feed.innerHTML = `
+            <div class="rytm-ai-empty">
+              <div class="rytm-ai-empty-title">${escapeHtml(tr("ai_empty_title"))}</div>
+              <div class="rytm-ai-empty-desc">${escapeHtml(tr("ai_empty_desc_connected"))}</div>
+            </div>
+          `;
+          return;
+        }
+
+        const cards = [
+          {
+            id: "openrouter",
+            recommended: true,
+            titleKey: "ai_onboard_openrouter_title",
+            descKey: "ai_onboard_openrouter_desc",
+            btnKey: "ai_onboard_openrouter_btn"
+          },
+          {
+            id: "ollama",
+            recommended: false,
+            titleKey: "ai_onboard_ollama_title",
+            descKey: "ai_onboard_ollama_desc",
+            btnKey: "ai_onboard_ollama_btn"
+          },
+          {
+            id: "mcp",
+            recommended: false,
+            titleKey: "ai_onboard_mcp_title",
+            descKey: "ai_onboard_mcp_desc",
+            btnKey: "ai_onboard_mcp_btn"
+          },
+          {
+            id: "openai_api",
+            recommended: false,
+            titleKey: "ai_onboard_openai_title",
+            descKey: "ai_onboard_openai_desc",
+            btnKey: "ai_onboard_openai_btn"
+          }
+        ];
+
         feed.innerHTML = `
           <div class="rytm-ai-empty">
-            <div class="rytm-ai-empty-title">UltraFastYT AI Copilot</div>
-            <div class="rytm-ai-empty-desc">
-              Ask me to create YouTube or local playlists, curate your queue by mood, switch themes or EQ presets, or inspect and drive any control in the UI.
+            <div class="rytm-ai-empty-title">${escapeHtml(tr("ai_empty_title"))}</div>
+            <div class="rytm-ai-empty-desc">${escapeHtml(tr("ai_empty_desc_setup"))}</div>
+          </div>
+          <div class="rytm-ai-onboard-section">
+            <div class="rytm-ai-onboard-heading">${escapeHtml(tr("ai_onboard_heading"))}</div>
+            <div class="rytm-ai-onboard-grid">
+              ${cards.map((c) => `
+                <div class="rytm-ai-onboard-card ${c.recommended ? "recommended" : ""}">
+                  <div class="rytm-ai-onboard-card-title">${escapeHtml(tr(c.titleKey))}</div>
+                  <div class="rytm-ai-onboard-card-desc">${escapeHtml(tr(c.descKey))}</div>
+                  <div class="rytm-ai-onboard-card-actions">
+                    <button class="btn btn-sm ${c.recommended ? "btn-accent" : ""}" type="button" data-ai-onboard="${escapeAttr(c.id)}">
+                      ${escapeHtml(tr(c.btnKey))}
+                    </button>
+                  </div>
+                </div>
+              `).join("")}
             </div>
           </div>
         `;
+
+        feed.querySelectorAll("[data-ai-onboard]").forEach((btn) => {
+          btn.addEventListener("click", () => this.handleOnboardingAction(btn.dataset.aiOnboard));
+        });
         return;
       }
 
@@ -1580,7 +2207,7 @@
           if (msg.role === "user") {
             return `
               <div class="rytm-ai-msg user">
-                <div class="rytm-ai-msg-role"><span>You</span></div>
+                <div class="rytm-ai-msg-role"><span>${escapeHtml(tr("ai_role_you"))}</span></div>
                 <div class="rytm-ai-msg-body">${formatRichText(msg.text)}</div>
               </div>
             `;
@@ -1603,7 +2230,7 @@
             : "";
 
           const statusHtml = msg.pending
-            ? `<span class="rytm-ai-running-pill"><span class="rytm-ai-pulse"></span><span>Working…</span></span>`
+            ? `<span class="rytm-ai-running-pill"><span class="rytm-ai-pulse"></span><span>${escapeHtml(tr("ai_working"))}</span></span>`
             : "";
 
           const bodyHtml = msg.text ? `<div class="rytm-ai-msg-body">${formatRichText(msg.text)}</div>` : "";
@@ -1612,7 +2239,7 @@
           return `
             <div class="rytm-ai-msg assistant">
               <div class="rytm-ai-msg-role">
-                <span>Copilot</span>
+                <span>${escapeHtml(tr("ai_role_copilot"))}</span>
                 ${statusHtml}
               </div>
               ${stepsHtml}

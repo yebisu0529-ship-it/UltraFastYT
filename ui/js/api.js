@@ -408,9 +408,9 @@
         cloud_pl_citypop: [tracks[4], tracks[2], tracks[0]]
       },
       aiConfig: {
-        provider: "openai_oauth",
-        model: "gpt-5.4",
-        base_url: "",
+        provider: "openrouter",
+        model: "anthropic/claude-sonnet-4",
+        base_url: "https://openrouter.ai/api/v1",
         connected: false,
         has_credentials: false
       }
@@ -909,6 +909,11 @@
       return this.request("DELETE", `/api/ai/credentials${qs}`);
     }
     startAiOAuth(body = {}) { return this.request("POST", "/api/ai/oauth/start", body); }
+    testAiConnection() { return this.request("POST", "/api/ai/test"); }
+    listOllamaModels(baseUrl = null) {
+      const qs = baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : "";
+      return this.request("GET", `/api/ai/ollama/models${qs}`);
+    }
     runAi(prompt) {
       const body = typeof prompt === "string" ? { prompt } : (prompt || {});
       return this.request("POST", "/api/ai/run", body);
@@ -1607,7 +1612,7 @@
       if (pn === "/api/ai/oauth/start" && method === "POST") {
         p.aiConfig = {
           ...p.aiConfig,
-          provider: (body && body.provider) || "openai_oauth",
+          provider: (body && body.provider) || "openrouter",
           model: (body && body.model) || p.aiConfig.model,
           has_credentials: true,
           connected: true
@@ -1617,6 +1622,24 @@
           mode: "preview",
           message: "Preview mode: simulated OAuth PKCE flow.",
           config: { ...p.aiConfig }
+        };
+      }
+      if (pn === "/api/ai/test" && method === "POST") {
+        return {
+          ok: true,
+          mode: "preview",
+          provider: (body && body.provider) || p.aiConfig.provider,
+          model: (body && body.model) || p.aiConfig.model,
+          message: "Preview mode: connection test succeeded."
+        };
+      }
+      if (pn === "/api/ai/ollama/models" && method === "GET") {
+        return {
+          ok: true,
+          mode: "preview",
+          reachable: true,
+          base_url: url.searchParams.get("base_url") || "http://127.0.0.1:11434/v1",
+          models: ["llama3.2", "qwen2.5:7b", "gemma3:4b"]
         };
       }
       if (pn === "/api/ai/run" && method === "POST") {
