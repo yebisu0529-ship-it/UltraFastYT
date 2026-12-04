@@ -58,8 +58,8 @@ if (-not $SkipBuild) {
     Push-Location $Root
     try {
         if ($MusicOnly) {
-            Write-Host 'Building the music only binaries (cargo build --release --no-default-features -p rytm-app --bin rytm --bin UltraFastYT)...'
-            cargo build --release --no-default-features -p rytm-app --bin rytm --bin UltraFastYT
+            Write-Host 'Building the music only binary (cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT)...'
+            cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT
         } else {
             Write-Host 'Building the full dual axis workspace (cargo build --release --workspace)...'
             cargo build --release --workspace
@@ -83,24 +83,25 @@ try {
     $stageBin = Join-Path $Stage 'bin'
     New-Item -ItemType Directory -Path $stageBin -Force | Out-Null
 
-    $rytmExe = Join-Path $ReleaseDir 'rytm.exe'
-    if (-not (Test-Path -LiteralPath $rytmExe)) {
-        throw "rytm.exe not found at $rytmExe. Build it first or drop -SkipBuild."
-    }
-    Copy-Item -LiteralPath $rytmExe -Destination $stageBin -Force
-
     $ultrafastytExe = Join-Path $ReleaseDir 'UltraFastYT.exe'
     if (-not (Test-Path -LiteralPath $ultrafastytExe)) {
         throw "UltraFastYT.exe not found at $ultrafastytExe. Build it first or drop -SkipBuild."
     }
     Copy-Item -LiteralPath $ultrafastytExe -Destination $stageBin -Force
 
+    $shimDir = Join-Path $PSScriptRoot 'shims'
+    $rytmShim = Join-Path $shimDir 'rytm.cmd'
+    if (-not (Test-Path -LiteralPath $rytmShim)) {
+        throw "rytm.cmd CLI shim not found at $rytmShim"
+    }
+    Copy-Item -LiteralPath $rytmShim -Destination $stageBin -Force
+
     if (-not $MusicOnly) {
-        $rytExe = Join-Path $ReleaseDir 'ryt.exe'
-        if (-not (Test-Path -LiteralPath $rytExe)) {
-            throw "ryt.exe not found at $rytExe. The dual axis build needs the rustyoutube feature, which is on by default."
+        $rytShim = Join-Path $shimDir 'ryt.cmd'
+        if (-not (Test-Path -LiteralPath $rytShim)) {
+            throw "ryt.cmd CLI shim not found at $rytShim"
         }
-        Copy-Item -LiteralPath $rytExe -Destination $stageBin -Force
+        Copy-Item -LiteralPath $rytShim -Destination $stageBin -Force
     }
 
     foreach ($fileName in @('README.md', 'README.ja.md', 'LICENSE')) {

@@ -1,6 +1,6 @@
 # UltraFastYT (`YT & YTM UltraFast`)
 
-Rust製の軽量ネイティブWindows向け YouTube Music & YouTube シネマクライアント (`UltraFastYT.exe` / `rytm.exe` / `ryt.exe`)。オーディオファイル志向の高音質再生、ゼロギャップ同期 HD/4K シネマ、12テーマスタジオ、日英両対応の WebView2 UI を備えます。
+Rust製の軽量ネイティブWindows向け YouTube Music & YouTube シネマクライアント (`UltraFastYT.exe` および CLI 用ラッパー `rytm.cmd` / `ryt.cmd`)。オーディオファイル志向の高音質再生、ゼロギャップ同期 HD/4K シネマ、12テーマスタジオ、日英両対応の WebView2 UI を備えます。
 
 English README: [README.md](README.md)
 
@@ -8,11 +8,11 @@ English README: [README.md](README.md)
 
 UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouTube Music & YouTube シネマクライアントです。音声パイプラインはネイティブ Rust で、UI は軽量な WebView2 シェル上で動作します。
 
-- **コンソールポップアップ無しのネイティブ GUI & 単一インスタンス制御**: `UltraFastYT.exe` / `rytm.exe` / `ryt.exe` はリリースビルドで Windows GUI サブシステム (`windows_subsystem = "windows"`) を採用し、GUI 起動時に黒いコンソール画面を開きません。`--help` / `--version` / `--web` / `--print-url` やサブコマンド (`play` / `pause` / `next` / `prev` / `status` / `search` / `yt`) 実行時のみ親コンソールへアタッチします。すでに起動中の場合は重複起動せず既存ウィンドウを前面に表示します（`--web` サーバーは併用可能）。
+- **コンソールポップアップ無しのネイティブ GUI & 単一インスタンス制御**: `UltraFastYT.exe` は 256px 対応アイコン (`ultrafastyt.ico`) と Windows GUI サブシステム (`windows_subsystem = "windows"`) を採用し、GUI 起動時に黒いコンソール画面を開きません。`--help` / `--version` / `--web` / `--print-url` やサブコマンド (`play` / `pause` / `next` / `prev` / `status` / `search` / `yt`) 実行時のみ親コンソールへアタッチします（`rytm.cmd` / `ryt.cmd` からも利用可能）。すでに起動中の場合は重複起動せず既存ウィンドウを前面に表示します（`--web` サーバーは併用可能）。
 - **オーディオファイル向けネイティブ音声エンジン**: `symphonia` + `rusty-opus` SIMD による 48 kHz Opus デコード（48 kHz `1:1` パススルーおよび `Rubato` FFT64 リサンプリング）、5 Hz DC ブロッカー付き10バンド `f64` パラメトリック EQ、BS2B クロスフィード、ITU-R BS.1770-4 Annex 2 準拠 48タップ (12x4 ポリフェーズ) FIR 4倍オーバーサンプリング True-Peak リミッター (`-1.0 dBTP`)、Momentary/Short-Term LUFS + True-Peak メーター、60 dB 聴感対数ボリュームカーブ、ライブ Signal Path インスペクター、フェードアウト付きスリープタイマー、ローカル音声ファイルのドラッグ&ドロップ再生、リピート切替 (`off -> all -> one`)、ギャップレス / 等パワー・クロスフェード再生。
 - **WASAPI Exclusive + ライブ出力デバイス切替**: オプトインのイベント駆動 Windows WASAPI Exclusive モード (`IAudioClient`、非対応・使用中時は WASAPI Shared へ自動フォールバック) と、アプリ再起動不要のリアルタイム出力デバイス切替に対応。
 - **Discovery Lab・Explore チャート・プレイリスト**: 未知の楽曲発掘に特化した Discovery Lab（`Unheard Radar` / `New Artists Only` / `Taste Bridge`、8種のムードピル、ワンクリック「Dive Into Unknown」、未聴率バッジ付き Popular Mixes、60秒 TTL フィードキャッシュ）、Explore & Global Charts（`Top Tracks`・急上昇 MV・ジャンル）、Quick Picks・注目プレイリスト・ローカル/クラウドプレイリストを搭載。
-- **高速同期 HD/4K YouTube シネマ**: 独立した YouTube 動画シネマ軸 (`ryt.exe` / `--youtube`) を搭載。ホバー/フォーカス時の事前プリフェッチ、最大 2160p (H.264 / VP9 / AV1) の高速画質・コーデック切替、字幕 (`WEBVTT`)、無限スクロール対応ホームフィード (`continuation`)、`Shift+L` 単曲動画ループ、自動レジューム進捗バー、YouTube コメントドロワー、チャンネル動画一覧ページ、Music 閲覧中も動画を止めずに浮かべる Corner Mini-Cinema PiP、`SyncedNative` オーディオ同期により、`M` キー1つで再生位置・キュー・A-B ループを保ったまま Music <-> YouTube を音切れなく引き継げます。
+- **高速同期 HD/4K YouTube シネマ**: 独立した YouTube 動画シネマ軸 (`ryt` / `UltraFastYT.exe --youtube`) を搭載。ホバー/フォーカス時の事前プリフェッチ、最大 2160p (H.264 / VP9 / AV1) の高速画質・コーデック切替、字幕 (`WEBVTT`)、無限スクロール対応ホームフィード (`continuation`)、`Shift+L` 単曲動画ループ、自動レジューム進捗バー、YouTube コメントドロワー、チャンネル動画一覧ページ、Music 閲覧中も動画を止めずに浮かべる Corner Mini-Cinema PiP、`SyncedNative` オーディオ同期により、`M` キー1つで再生位置・キュー・A-B ループを保ったまま Music <-> YouTube を音切れなく引き継げます。
 - **Shorts 既定オフ**: `hide_shorts = true` を既定とし、検索・ホームフィード・関連動画・チャンネル動画・登録チャンネルフィードから Shorts を標準で除外します（設定でいつでも切替可能）。
 - **12 WCAG準拠テーマ + カスタム壁紙スタジオ**: `studio-noir`（既定）、`kyoto-washi`、`oled-ink`、`braun-atelier`、`mcintosh-blue`、`nord-frost`、`tokyo-rain`、`sakura-dusk`、`matcha-zen`、`amber-tape`、`swiss-gallery`、`catppuccin-mocha` の12テーマと `compact | standard | comfortable` の UI 密度 (`ui_density`) に対応（旧テーマ ID からの自動マイグレーション、既定オフの `album_art_adaptive_tint` に対応）。さらに `カスタム & 壁紙` タブ (`CustomThemeConfig`) で透過カスタム壁紙（`/api/theme/wallpaper` で最大 15 MiB までアップロード、または URL/パス指定）、ぼかし、パネル不透明度、16進カラー上書き、カスタム CSS、JSON 入出力を利用できます。
 - **YouTube Music 公式ログイン & Premium 判定フィルタ**: 外部ブラウザの Cookie には一切触れず、アプリ専用の分離 WebView2 ウィンドウ (`accounts.google.com` -> `music.youtube.com`) から安全にサインインし、Google `AccountChooser` によるアカウント切替にも対応。セッションは Windows DPAPI でローカル暗号化保存 (`session.dpapi`) し、`SAPISIDHASH` 認証でクラウドライブラリ取得、双方向いいね同期、Premium アカウント判定 (`is_premium`) を行い、未ログイン・非 Premium 時には Premium 限定/再生不可アイテムを自動除外します。
@@ -23,11 +23,11 @@ UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouT
 
 ## YouTube シネマ軸 (`ryt`)
 
-`ryt.exe` / `UltraFastYT --youtube` は独立した YouTube 動画シネマ軸を起動します:
+`ryt` (`ryt.cmd`) / `UltraFastYT --youtube` は独立した YouTube 動画シネマ軸を起動します:
 
 - cargo フィーチャ `rustyoutube` (`--features rustyoutube`) が既定で有効です。
 - 実行時には `youtube_axis_enabled` で切り替えられます。
-- `ryt.exe` で直接起動、または `UltraFastYT --youtube` / `rytm --youtube` で開けます。
+- `ryt` (`ryt.cmd`) で直接起動、または `UltraFastYT --youtube` / `rytm --youtube` で開けます。
 - ネイティブ 48 kHz Opus 音声と最大 4K 映像の同期再生 (`SyncedNative`)、`MuxedBrowser` 自動フォールバック、画質・コーデックピッカー、CC 字幕、チャプタータイムライン、SponsorBlock セグメントスキップ、Shorts 既定オフフィルター、サブスクリプション RSS を利用できます。
 - `M` キー1つで Music と YouTube の間でタイムスタンプ・キュー・A-B ループを引き継げます。
 
@@ -35,13 +35,13 @@ UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouT
 
 要件: Windows 10 または 11、MSVC ツールチェーンの Rust stable、WebView2 ランタイム。
 
-Music 単体ビルド (`rytm.exe` と `UltraFastYT.exe`):
+Music 単体ビルド (`UltraFastYT.exe`):
 
 ```powershell
-cargo build --release --no-default-features -p rytm-app --bin rytm --bin UltraFastYT
+cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT
 ```
 
-両軸フルビルド (`UltraFastYT.exe` / `rytm.exe` / `ryt.exe`):
+両軸フルビルド (`UltraFastYT.exe`):
 
 ```powershell
 cargo build --release --workspace

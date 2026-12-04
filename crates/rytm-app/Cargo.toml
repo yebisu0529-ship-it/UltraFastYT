@@ -10,17 +10,8 @@ rustyoutube = ["rytm-core/rustyoutube", "rytm-innertube/rustyoutube", "rytm-serv
 desktop = ["dep:wry", "dep:tao", "rytm-win/desktop"]
 
 [[bin]]
-name = "rytm"
-path = "src/main.rs"
-
-[[bin]]
 name = "UltraFastYT"
-path = "src/bin/ultrafastyt.rs"
-
-[[bin]]
-name = "ryt"
-path = "src/bin/ryt.rs"
-required-features = ["rustyoutube"]
+path = "src/main.rs"
 
 [dependencies]
 rytm-core.workspace = true

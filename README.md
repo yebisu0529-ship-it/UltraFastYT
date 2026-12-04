@@ -1,6 +1,6 @@
 # UltraFastYT (`YT & YTM UltraFast`)
 
-Lightweight native Windows desktop client for YouTube Music & YouTube Cinema, written in Rust (`UltraFastYT.exe`, `rytm.exe`, `ryt.exe`). Audiophile-grade playback, Zero-Gap Synced HD/4K Cinema, 12 Themes Studio, and a bilingual EN/JA WebView2 shell.
+Lightweight native Windows desktop client for YouTube Music & YouTube Cinema, written in Rust (`UltraFastYT.exe`, plus `rytm.cmd` / `ryt.cmd` CLI shims). Audiophile-grade playback, Zero-Gap Synced HD/4K Cinema, 12 Themes Studio, and a bilingual EN/JA WebView2 shell.
 
 日本語 README: [README.ja.md](README.ja.md)
 
@@ -8,11 +8,11 @@ Lightweight native Windows desktop client for YouTube Music & YouTube Cinema, wr
 
 UltraFastYT (`rytm`) is a native Windows YouTube Music & YouTube Cinema client. The audio pipeline runs in native Rust, and the UI runs in an ultra-light WebView2 shell.
 
-- **Native Windows GUI & single-instance guard**: `UltraFastYT.exe`, `rytm.exe`, and `ryt.exe` build with the Windows GUI subsystem (`windows_subsystem = "windows"` in release) so desktop launches pop zero console windows, while CLI flags (`--help`, `--version`, `--web`, `--print-url`) and subcommands (`play`, `pause`, `next`, `prev`, `status`, `search`, `yt`) attach to the parent console. Re-launching while already running focuses the existing window instead of spawning a duplicate (`--web` servers can run alongside).
+- **Native Windows GUI & single-instance guard**: `UltraFastYT.exe` builds with an embedded multi-resolution icon (`ultrafastyt.ico`) and the Windows GUI subsystem (`windows_subsystem = "windows"` in release) so desktop launches pop zero console windows, while CLI flags (`--help`, `--version`, `--web`, `--print-url`) and subcommands (`play`, `pause`, `next`, `prev`, `status`, `search`, `yt`) attach to the parent console (also callable via `rytm.cmd` and `ryt.cmd`). Re-launching while already running focuses the existing window instead of spawning a duplicate (`--web` servers can run alongside).
 - **Audiophile native audio engine**: `symphonia` + `rusty-opus` SIMD 48 kHz Opus decoding (`1:1` bit-exact pass-through at 48 kHz or `Rubato` FFT64 resampling), 10-band `f64` parametric EQ with 5 Hz DC blocker, BS2B Crossfeed, ITU-R BS.1770-4 Annex 2 48-tap (12x4 polyphase) FIR 4x True-Peak Limiter (`-1.0 dBTP`), Momentary/Short-Term LUFS + True-Peak metering, 60 dB perceptual logarithmic volume curve, live Signal Path inspector, Sleep Timer with smooth fade-out, local audio file drop playback, repeat mode cycling (`off -> all -> one`), and gapless / equal-power crossfade playback.
 - **WASAPI Exclusive + live Device Switcher**: opt-in event-driven Windows WASAPI Exclusive Mode (`IAudioClient`) with automatic fallback to WASAPI Shared Mode, plus live audio output device switching without restarting the app.
 - **Discovery Lab, Explore Charts & Home Playlists**: dedicated Discovery Lab (`Unheard Radar`, `New Artists Only`, `Taste Bridge`, 8 mood pills, 1-click "Dive Into Unknown", Popular Mixes with unheard percentage badges, and 60s TTL feed caching), Explore & Global Charts (`Top Tracks`, trending music videos, and genres), plus Quick Picks, Featured Playlists, and Local/Cloud Playlists.
-- **Fast Synced HD/4K YouTube Cinema**: separate YouTube video cinema axis (`ryt.exe` / `--youtube`) with hover/focus stream prefetching, instant adaptive HD/4K quality & codec switching up to 2160p (H.264 / VP9 / AV1), closed captions (`WEBVTT`), infinite Home Feed paging (`continuation`), `Shift+L` single-video loop, Auto-Resume Progress bars, YouTube Comments drawer, Channel Videos pages, Corner Mini-Cinema PiP while browsing Music, and `SyncedNative` audio mode so pressing `M` hands off Music <-> YouTube on the same media ID with zero audio interruption.
+- **Fast Synced HD/4K YouTube Cinema**: separate YouTube video cinema axis (`ryt` / `UltraFastYT.exe --youtube`) with hover/focus stream prefetching, instant adaptive HD/4K quality & codec switching up to 2160p (H.264 / VP9 / AV1), closed captions (`WEBVTT`), infinite Home Feed paging (`continuation`), `Shift+L` single-video loop, Auto-Resume Progress bars, YouTube Comments drawer, Channel Videos pages, Corner Mini-Cinema PiP while browsing Music, and `SyncedNative` audio mode so pressing `M` hands off Music <-> YouTube on the same media ID with zero audio interruption.
 - **Shorts Default-Off**: YouTube Shorts are filtered out by default (`hide_shorts = true`) across search, Home Feed, related videos, channel pages, and subscriptions, toggleable anytime.
 - **12 WCAG-verified Themes + Custom Wallpaper Studio**: `studio-noir` (default), `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, and `catppuccin-mocha`, paired with `compact | standard | comfortable` UI density (`ui_density`), automatic migration from legacy theme IDs, opt-in `album_art_adaptive_tint`, and a `Custom & Wallpaper` tab (`CustomThemeConfig`) supporting translucent custom wallpapers (up to 15 MiB via `/api/theme/wallpaper` or URL/path), blur, panel opacity, hex color overrides, custom CSS, and JSON export/import.
 - **Official YouTube Music login & Premium filtering**: isolated WebView2 sign-in window (`accounts.google.com` to `music.youtube.com`) with Google `AccountChooser` account switching, Windows DPAPI encrypted session (`session.dpapi`), `SAPISIDHASH` authentication, Cloud Library (`Liked`, `Playlists`, `History`), 2-way like sync, Premium account detection (`is_premium`), and automatic filtering of Premium-only/unplayable items when signed out or on a non-Premium account. External browser cookies are never accessed.
@@ -27,7 +27,7 @@ UltraFastYT (`rytm`) is a native Windows YouTube Music & YouTube Cinema client. 
 
 - Enabled by default via the `rustyoutube` cargo feature (`--features rustyoutube`).
 - Toggleable at runtime with `youtube_axis_enabled`.
-- Launch it directly with `ryt.exe`, or from Music with `UltraFastYT --youtube` / `rytm --youtube`.
+- Launch it directly with `ryt` (`ryt.cmd`), or via `UltraFastYT --youtube` / `rytm --youtube`.
 - Synced native 48 kHz Opus audio alongside up to 4K video (`SyncedNative`), automatic `MuxedBrowser` fallback, codec/quality selector, caption tracks, chapter timeline, SponsorBlock segment skip, Shorts Default-Off filter, and Subscriptions RSS.
 - One press of `M` hands off between Music and YouTube while keeping your timestamp, queue, and A-B loop intact.
 
@@ -35,13 +35,13 @@ UltraFastYT (`rytm`) is a native Windows YouTube Music & YouTube Cinema client. 
 
 Requirements: Windows 10 or 11, Rust stable with the MSVC toolchain, and the WebView2 runtime.
 
-Music only build (`rytm.exe` and `UltraFastYT.exe`):
+Music only build (`UltraFastYT.exe`):
 
 ```powershell
-cargo build --release --no-default-features -p rytm-app --bin rytm --bin UltraFastYT
+cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT
 ```
 
-Full dual axis build (`UltraFastYT.exe`, `rytm.exe`, and `ryt.exe`):
+Full dual axis build (`UltraFastYT.exe`):
 
 ```powershell
 cargo build --release --workspace

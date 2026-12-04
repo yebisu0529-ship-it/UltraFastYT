@@ -27,7 +27,7 @@ const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 )]
 pub struct CliArgs {
     /// Launch directly into the YouTube cinema axis.
-    #[arg(long)]
+    #[arg(long, overrides_with = "youtube")]
     pub youtube: bool,
 
     /// Explicit initial axis (`music` or `youtube`).

@@ -1,0 +1,29 @@
+1 ICON "ultrafastyt.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Yebisu"
+      VALUE "FileDescription", "UltraFastYT - YouTube & YouTube Music"
+      VALUE "FileVersion", "0.1.0.0"
+      VALUE "InternalName", "UltraFastYT"
+      VALUE "OriginalFilename", "UltraFastYT.exe"
+      VALUE "ProductName", "UltraFastYT"
+      VALUE "ProductVersion", "0.1.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 0x04B0
+  END
+END

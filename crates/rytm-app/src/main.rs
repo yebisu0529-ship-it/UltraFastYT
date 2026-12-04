@@ -8,7 +8,7 @@ fn main() {
     rytm_app::attach_parent_console_if_needed();
     let args = CliArgs::parse();
     if let Err(err) = rytm_app::run_app(args, AppAxis::Music) {
-        eprintln!("rytm: {err}");
+        eprintln!("UltraFastYT: {err}");
         std::process::exit(1);
     }
 }

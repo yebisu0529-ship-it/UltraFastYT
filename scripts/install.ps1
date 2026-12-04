@@ -6,11 +6,12 @@
 
 .DESCRIPTION
     Downloads the release ZIP for the requested version, verifies it against
-    SHA256SUMS.txt, and installs the binaries (UltraFastYT.exe, rytm.exe and,
-    in the full build, ryt.exe) to %LOCALAPPDATA%\RustYouTubeMusic\bin.
+    SHA256SUMS.txt, and installs UltraFastYT.exe plus the CLI wrappers
+    (rytm.cmd and, in the full build, ryt.cmd) to %LOCALAPPDATA%\RustYouTubeMusic\bin.
     It stops running UltraFastYT/rytm/ryt processes before replacing binaries,
-    creates UltraFastYT desktop and Start Menu shortcuts, manages the user
-    PATH, and registers UltraFastYT.exe for startup.
+    removes legacy rytm.exe/ryt.exe copies, creates UltraFastYT desktop and
+    Start Menu shortcuts, manages the user PATH, and registers UltraFastYT.exe
+    for startup.
 
     Download and unpack staging lives in a hidden .staging-* folder inside the
     install directory, never in %TEMP%, so no executables are written to
@@ -264,6 +265,13 @@ New-Item -ItemType Directory -Path $destBin -Force | Out-Null
 # Stop running copies first so the exes are not locked while replaced.
 Stop-RunningAppProcesses
 
+foreach ($legacyExe in @('rytm.exe', 'ryt.exe')) {
+    $legacyPath = Join-Path $destBin $legacyExe
+    if (Test-Path -LiteralPath $legacyPath) {
+        Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $maxCopyAttempts = 3
 for ($attempt = 1; $attempt -le $maxCopyAttempts; $attempt++) {
     try {
@@ -302,10 +310,6 @@ if (-not $NoPath) {
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $ultrafastytExe = Join-Path $destBin 'UltraFastYT.exe'
-$rytmExe = Join-Path $destBin 'rytm.exe'
-if (-not (Test-Path -LiteralPath $rytmExe)) {
-    throw "rytm.exe was not found at $rytmExe"
-}
 if (-not (Test-Path -LiteralPath $ultrafastytExe)) {
     throw "UltraFastYT.exe was not found at $ultrafastytExe"
 }

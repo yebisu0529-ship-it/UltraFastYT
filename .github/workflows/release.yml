@@ -55,7 +55,7 @@ jobs:
           $fullArchive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $fullZip).Path)
           try {
             $entries = $fullArchive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
-            foreach ($req in @('bin/UltraFastYT.exe', 'bin/rytm.exe', 'bin/ryt.exe', 'install.ps1', 'uninstall.ps1')) {
+            foreach ($req in @('bin/UltraFastYT.exe', 'bin/rytm.cmd', 'bin/ryt.cmd', 'install.ps1', 'uninstall.ps1')) {
               if ($entries -notcontains $req) { throw "Missing $req in $fullZip" }
             }
           } finally {
@@ -64,7 +64,7 @@ jobs:
           $musicArchive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $musicZip).Path)
           try {
             $entries = $musicArchive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
-            foreach ($req in @('bin/UltraFastYT.exe', 'bin/rytm.exe', 'install.ps1', 'uninstall.ps1')) {
+            foreach ($req in @('bin/UltraFastYT.exe', 'bin/rytm.cmd', 'install.ps1', 'uninstall.ps1')) {
               if ($entries -notcontains $req) { throw "Missing $req in $musicZip" }
             }
           } finally {
