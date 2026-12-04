@@ -291,6 +291,16 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn music_home(&self) -> BoxedFut<'_, BackendResult<MusicHomeData>>;
     /// `GET /api/music/charts?country=..` payload.
     fn music_charts(&self, country: String) -> BoxedFut<'_, BackendResult<MusicChartsData>>;
+    /// `GET /api/music/charts?country=..&genre=..&genre_params=..` payload.
+    fn music_genre_charts(
+        &self,
+        country: String,
+        genre: String,
+        genre_params: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<MusicChartsData>> {
+        let _ = (genre, genre_params);
+        self.music_charts(country)
+    }
     /// `GET /api/music/search?q=..&filter=..` payload.
     fn music_search(&self, query: String, filter: String)
         -> BoxedFut<'_, BackendResult<MusicSearchResults>>;

@@ -33,7 +33,7 @@ pub mod tray;
 pub use error::{WinError, WinResult};
 pub use hotkeys::{HotkeyAction, HotkeyController};
 pub use icon::generate_tray_rgba_icon;
-pub use ipc::{InstanceCommand, InstanceInfo, InstanceReply};
+pub use ipc::{is_process_alive, InstanceCommand, InstanceInfo, InstanceReply};
 pub use smtc::{SmtcAction, SmtcController, SmtcMetadata};
 pub use tray::{TrayAction, TrayController, TrayLocale};
 

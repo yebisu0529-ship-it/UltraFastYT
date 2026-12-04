@@ -782,7 +782,13 @@
 
     // ---- Music Axis ----
     getMusicHome() { return this.request("GET", "/api/music/home"); }
-    getMusicCharts(country = "JP") { return this.request("GET", `/api/music/charts?country=${encodeURIComponent(country)}`); }
+    getMusicCharts(country = "JP", genre = null, genreParams = null) {
+      const qs = new URLSearchParams();
+      qs.set("country", country || "JP");
+      if (genre) qs.set("genre", String(genre));
+      if (genreParams) qs.set("genre_params", String(genreParams));
+      return this.request("GET", `/api/music/charts?${qs.toString()}`);
+    }
     searchMusic(q, filter = "all") { return this.request("GET", `/api/music/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(filter)}`); }
     getMusicRadio(id) { return this.request("GET", `/api/music/radio/${encodeURIComponent(id)}`); }
     getMusicPlaylist(id) { return this.request("GET", `/api/music/playlist/${encodeURIComponent(id)}`); }
@@ -1077,11 +1083,16 @@
         };
       }
       if (pn === "/api/music/charts") {
+        const genre = url.searchParams.get("genre");
+        const genres = ["Jazz Hop", "Ambient Piano", "City Pop", "Acoustic", "Lo-Fi", "Electronic"];
+        const ranked = genre ? p.tracks.slice().reverse() : p.tracks;
         return {
           country: url.searchParams.get("country") || "JP",
-          top_tracks: p.tracks,
+          genre: genre || null,
+          top_tracks: ranked,
           trending_videos: [p.tracks[4], p.tracks[2], p.tracks[0]],
-          genres: ["Jazz Hop", "Ambient Piano", "City Pop", "Acoustic", "Lo-Fi", "Electronic"]
+          genres,
+          genre_items: genres.map((label) => ({ label, params: `preview_${label.toLowerCase().replace(/\s+/g, "_")}` }))
         };
       }
       if (pn === "/api/music/search") {

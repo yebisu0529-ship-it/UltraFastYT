@@ -603,11 +603,22 @@ pub struct MusicHomeData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct MusicGenreChip {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct MusicChartsData {
     pub country: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
     pub top_tracks: Vec<Track>,
     pub trending_videos: Vec<Track>,
     pub genres: Vec<String>,
+    #[serde(default)]
+    pub genre_items: Vec<MusicGenreChip>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

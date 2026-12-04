@@ -4906,3 +4906,42 @@ body.drag-file-active::after {
   .dock-right { display: none; }
   .theme-studio-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.explore-controls-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.explore-sort-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.explore-rank-badge {
+  color: var(--accent-luminous);
+  border-color: color-mix(in srgb, var(--accent-luminous) 35%, transparent);
+  min-width: 32px;
+  text-align: center;
+}
+
+.explore-loading-note {
+  display: inline-block;
+  padding: 4px 0;
+}
+
+.quick-row-skeleton {
+  height: 56px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(90deg, var(--bg-panel) 25%, var(--bg-hover) 50%, var(--bg-panel) 75%);
+  background-size: 200% 100%;
+  animation: rytmSkeletonPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes rytmSkeletonPulse {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}

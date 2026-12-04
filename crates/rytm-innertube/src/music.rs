@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use rytm_core::{
-    AccountStatus, LyricsBundle, LyricLine, MediaSource, MusicChartsData, MusicHomeData,
-    MusicHomeSection, MusicSearchResults, MusicShelfPlaylist, Track,
+    AccountStatus, LyricsBundle, LyricLine, MediaSource, MusicChartsData, MusicGenreChip,
+    MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist, Track,
 };
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
@@ -318,8 +318,11 @@ impl MusicClient {
             trending_pid = trend;
         }
         if let Some(explore) = explore_root.as_ref() {
+            let explore_chips = extract_genre_chips(explore);
             if data.genres.len() < SPARSE_GENRE_LIMIT {
-                merge_explore_genre_chips(&mut data.genres, explore);
+                merge_genre_chips(&mut data.genres, &mut data.genre_items, &explore_chips);
+            } else {
+                enrich_genre_item_params(&mut data.genre_items, &explore_chips);
             }
         }
 
@@ -369,7 +372,7 @@ impl MusicClient {
                 data.top_tracks.push(t);
             }
         }
-        data.top_tracks.truncate(50);
+        data.top_tracks.truncate(60);
 
         let mut seen_trending = HashSet::new();
         data.trending_videos
@@ -379,8 +382,143 @@ impl MusicClient {
                 data.trending_videos.push(t);
             }
         }
-        data.trending_videos.truncate(20);
+        data.trending_videos.truncate(24);
 
+        Ok(data)
+    }
+
+    /// Genre / mood ranking page (`FEmusic_moods_and_genres_category` +
+    /// top playlist hydration and search fallback).
+    pub async fn genre_charts(
+        &self,
+        country: &str,
+        genre: &str,
+        genre_params: Option<&str>,
+    ) -> Result<MusicChartsData> {
+        let cc = country.trim().to_ascii_uppercase();
+        let cc = if cc.is_empty() { "US".to_string() } else { cc };
+        let genre_clean = genre.trim();
+        if genre_clean.is_empty() {
+            return self.charts(&cc).await;
+        }
+
+        let explicit_params = genre_params
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let endpoint = if let Some(p) = explicit_params {
+            Some((
+                genre_clean.to_string(),
+                "FEmusic_moods_and_genres_category".to_string(),
+                Some(p),
+            ))
+        } else {
+            let mut found = None;
+            if let Ok(explore_root) = self
+                .post_with_gl("browse", json!({ "browseId": "FEmusic_explore" }), Some(&cc))
+                .await
+            {
+                let cats = parse_mood_category_endpoints(&explore_root);
+                found = match_genre_category_endpoint(&cats, genre_clean);
+            }
+            if found.is_none() {
+                if let Ok(moods_root) = self
+                    .post_with_gl(
+                        "browse",
+                        json!({ "browseId": "FEmusic_moods_and_genres" }),
+                        Some(&cc),
+                    )
+                    .await
+                {
+                    let cats = parse_mood_category_endpoints(&moods_root);
+                    found = match_genre_category_endpoint(&cats, genre_clean);
+                }
+            }
+            found
+        };
+
+        let mut data = MusicChartsData {
+            country: cc.clone(),
+            genre: Some(genre_clean.to_string()),
+            ..Default::default()
+        };
+        let mut playlist_candidates: Vec<String> = Vec::new();
+        let mut last_err: Option<InnerTubeError> = None;
+
+        if let Some((_, browse_id, params)) = endpoint {
+            let mut body = json!({ "browseId": browse_id });
+            if let Some(p) = params {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("params".to_string(), json!(p));
+                }
+            }
+            match self.post_with_gl("browse", body, Some(&cc)).await {
+                Ok(cat_root) => {
+                    let (mut parsed, pl_ids) =
+                        parse_genre_category_charts(&cat_root, &cc, genre_clean);
+                    if !self.is_premium() {
+                        let locked = locked_video_ids(&cat_root);
+                        parsed.top_tracks.retain(|t| !locked.contains(&t.id));
+                        parsed.trending_videos.retain(|t| !locked.contains(&t.id));
+                    }
+                    data = parsed;
+                    playlist_candidates = pl_ids;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if data.top_tracks.len() < 30 && !playlist_candidates.is_empty() {
+            let mut pl_set: tokio::task::JoinSet<(usize, Vec<Track>)> = tokio::task::JoinSet::new();
+            for (idx, pid) in playlist_candidates.into_iter().take(2).enumerate() {
+                let client = self.clone();
+                pl_set.spawn(async move { (idx, fetch_chart_playlist_tracks(&client, &pid).await) });
+            }
+            let mut batches = Vec::new();
+            while let Some(joined) = pl_set.join_next().await {
+                if let Ok(item) = joined {
+                    batches.push(item);
+                }
+            }
+            batches.sort_by_key(|(idx, _)| *idx);
+            let mut seen = HashSet::new();
+            data.top_tracks.retain(|t| seen.insert(t.id.clone()));
+            for (_, batch) in batches {
+                for tr in batch {
+                    if seen.insert(tr.id.clone()) {
+                        data.top_tracks.push(tr);
+                    }
+                }
+            }
+        }
+
+        if data.top_tracks.is_empty() {
+            match self.search(&format!("{genre_clean} top hits")).await {
+                Ok(search_res) => {
+                    data.top_tracks = search_res.tracks;
+                }
+                Err(e) => {
+                    if last_err.is_some() && data.trending_videos.is_empty() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        let mut seen_top = HashSet::new();
+        data.top_tracks.retain(|t| seen_top.insert(t.id.clone()));
+        data.top_tracks.truncate(60);
+
+        let mut seen_trending = HashSet::new();
+        data.trending_videos
+            .retain(|t| seen_trending.insert(t.id.clone()));
+        data.trending_videos.truncate(24);
+
+        data.country = cc;
+        data.genre = Some(genre_clean.to_string());
         Ok(data)
     }
 
@@ -837,18 +975,163 @@ pub fn parse_charts_response(root: &Value) -> MusicChartsData {
         }
     }
 
-    let mut buttons = Vec::new();
-    collect_by_keys(root, &["musicNavigationButtonRenderer"], &mut buttons);
-    for b in buttons {
-        let t = walk(b, &["buttonText", "runs", "0", "text"])
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if !t.is_empty() && !data.genres.contains(&t) {
-            data.genres.push(t);
+    let chips = extract_genre_chips(root);
+    for chip in chips {
+        if !data.genres.contains(&chip.label) {
+            data.genres.push(chip.label.clone());
+            data.genre_items.push(chip);
         }
     }
     data
+}
+
+/// Extract genre/mood chips (`MusicGenreChip`) from a browse response,
+/// skipping top navigation tabs (`New releases`, `Charts`, etc.) and duplicates.
+pub fn extract_genre_chips(root: &Value) -> Vec<MusicGenreChip> {
+    let mut buttons = Vec::new();
+    collect_by_keys(root, &["musicNavigationButtonRenderer"], &mut buttons);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for button in buttons {
+        let label = button
+            .get("buttonText")
+            .map(runs_text)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if label.is_empty() || is_top_nav_tab(&label) || !seen.insert(label.clone()) {
+            continue;
+        }
+        let params = walk(button, &["clickCommand", "browseEndpoint", "params"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        out.push(MusicGenreChip { label, params });
+    }
+    out
+}
+
+fn merge_genre_chips(
+    genres: &mut Vec<String>,
+    genre_items: &mut Vec<MusicGenreChip>,
+    chips: &[MusicGenreChip],
+) {
+    enrich_genre_item_params(genre_items, chips);
+    for chip in chips {
+        if !genres.contains(&chip.label) {
+            genres.push(chip.label.clone());
+            genre_items.push(chip.clone());
+        }
+    }
+}
+
+fn enrich_genre_item_params(genre_items: &mut [MusicGenreChip], chips: &[MusicGenreChip]) {
+    for existing in genre_items.iter_mut() {
+        if existing.params.is_some() {
+            continue;
+        }
+        if let Some(matched) = chips
+            .iter()
+            .find(|c| c.params.is_some() && c.label.eq_ignore_ascii_case(&existing.label))
+        {
+            existing.params = matched.params.clone();
+        }
+    }
+}
+
+fn match_genre_category_endpoint(
+    categories: &[(String, String, Option<String>)],
+    genre: &str,
+) -> Option<(String, String, Option<String>)> {
+    let target = genre.trim().to_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(exact) = categories
+        .iter()
+        .find(|(label, _, _)| label.trim().to_lowercase() == target)
+    {
+        return Some(exact.clone());
+    }
+    categories
+        .iter()
+        .find(|(label, _, _)| {
+            let lower = label.trim().to_lowercase();
+            lower.contains(&target) || target.contains(&lower)
+        })
+        .cloned()
+}
+
+/// Parse an `FEmusic_moods_and_genres_category` response into inline ranked
+/// tracks/videos plus prioritized playlist browse IDs (`VLRDCLAK` / `VLPL` / `VLOLAK`).
+pub fn parse_genre_category_charts(
+    root: &Value,
+    country: &str,
+    genre: &str,
+) -> (MusicChartsData, Vec<String>) {
+    let mut data = MusicChartsData {
+        country: country.trim().to_ascii_uppercase(),
+        genre: Some(genre.trim().to_string()),
+        ..Default::default()
+    };
+    let mut priority_playlists: Vec<String> = Vec::new();
+    let mut regular_playlists: Vec<String> = Vec::new();
+    let mut seen_pl: HashSet<String> = HashSet::new();
+
+    const PRIORITY_HINTS: [&str; 9] = [
+        "hit",
+        "hotlist",
+        "top",
+        "best",
+        "chart",
+        "ヒット",
+        "トップ",
+        "人気",
+        "ベスト",
+    ];
+
+    let mut shelves = Vec::new();
+    collect_by_keys(
+        root,
+        &["musicShelfRenderer", "musicCarouselShelfRenderer"],
+        &mut shelves,
+    );
+    for shelf in shelves {
+        let title = shelf_title(shelf);
+        let lower = title.to_lowercase();
+        let is_video_shelf = lower.contains("video")
+            || lower.contains("trend")
+            || title.contains("ビデオ")
+            || title.contains("動画")
+            || title.contains("急上昇");
+
+        for item in shelf_items(shelf) {
+            if let Some(track) = track_from_item(item) {
+                if is_video_shelf {
+                    data.trending_videos.push(track);
+                } else {
+                    data.top_tracks.push(track);
+                }
+                continue;
+            }
+            if let Some(pl) = playlist_from_item(item) {
+                if is_playable_mix_id(&pl.id) && seen_pl.insert(pl.id.clone()) {
+                    let pl_lower = pl.title.to_lowercase();
+                    if PRIORITY_HINTS.iter().any(|h| pl_lower.contains(h))
+                        || pl.id.starts_with("VLRDCLAK")
+                    {
+                        priority_playlists.push(pl.id);
+                    } else {
+                        regular_playlists.push(pl.id);
+                    }
+                }
+            }
+        }
+    }
+
+    priority_playlists.extend(regular_playlists);
+    (data, priority_playlists)
 }
 
 /// Genre chips below this count count as sparse, so the `FEmusic_explore`
@@ -875,6 +1158,7 @@ fn is_top_nav_tab(label: &str) -> bool {
 /// Merge the genre chips (`musicNavigationButtonRenderer`) of an
 /// `FEmusic_explore` response into `genres`, skipping top navigation tabs
 /// and labels already present.
+#[cfg(test)]
 fn merge_explore_genre_chips(genres: &mut Vec<String>, explore_root: &Value) {
     let mut buttons = Vec::new();
     collect_by_keys(explore_root, &["musicNavigationButtonRenderer"], &mut buttons);
@@ -3027,5 +3311,97 @@ mod tests {
             .await
             .expect_err("signed-out remove should fail");
         assert!(matches!(remove_err, InnerTubeError::NotConfigured(_)));
+    }
+
+    #[test]
+    fn extracts_genre_chips_with_params_and_parses_category_charts() {
+        let explore = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [
+                { "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                    { "musicCarouselShelfRenderer": { "contents": [
+                        { "musicNavigationButtonRenderer": {
+                            "buttonText": { "runs": [ { "text": "Charts" } ] },
+                            "clickCommand": { "browseEndpoint": { "browseId": "FEmusic_charts" } }
+                        } },
+                        { "musicNavigationButtonRenderer": {
+                            "buttonText": { "runs": [ { "text": "J-Pop" } ] },
+                            "clickCommand": { "browseEndpoint": {
+                                "browseId": "FEmusic_moods_and_genres_category",
+                                "params": "ggMPOg1u_jpop"
+                            } }
+                        } },
+                        { "musicNavigationButtonRenderer": {
+                            "buttonText": { "runs": [ { "text": "J-Pop" } ] },
+                            "clickCommand": { "browseEndpoint": {
+                                "browseId": "FEmusic_moods_and_genres_category",
+                                "params": "dup"
+                            } }
+                        } }
+                    ] } }
+                ] } } } } ] } }
+        });
+        let chips = extract_genre_chips(&explore);
+        assert_eq!(
+            chips,
+            vec![MusicGenreChip {
+                label: "J-Pop".to_string(),
+                params: Some("ggMPOg1u_jpop".to_string()),
+            }]
+        );
+
+        let category_root = json!({
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [
+                { "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                    { "musicCarouselShelfRenderer": {
+                        "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                            "title": { "runs": [ { "text": "曲" } ] }
+                        } },
+                        "contents": [ { "musicResponsiveListItemRenderer": {
+                            "navigationEndpoint": { "watchEndpoint": { "videoId": "song_a_00001" } },
+                            "flexColumns": [
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Midnight Track" } ] } } },
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Artist A" } ] } } }
+                            ]
+                        } } ]
+                    } },
+                    { "musicCarouselShelfRenderer": {
+                        "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                            "title": { "runs": [ { "text": "おすすめの再生リスト" } ] }
+                        } },
+                        "contents": [
+                            { "musicTwoRowItemRenderer": {
+                                "title": { "runs": [ { "text": "Community Chill" } ] },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLcommunity123" } }
+                            } },
+                            { "musicTwoRowItemRenderer": {
+                                "title": { "runs": [ { "text": "J-Hits!" } ] },
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "VLRDCLAK5uy_jhits" } }
+                            } }
+                        ]
+                    } },
+                    { "musicCarouselShelfRenderer": {
+                        "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                            "title": { "runs": [ { "text": "ミュージック ビデオ" } ] }
+                        } },
+                        "contents": [ { "musicTwoRowItemRenderer": {
+                            "title": { "runs": [ { "text": "MV Hit" } ] },
+                            "subtitle": { "runs": [ { "text": "Artist B" } ] },
+                            "navigationEndpoint": { "watchEndpoint": { "videoId": "mv_b_0000002" } }
+                        } } ]
+                    } }
+                ] } } } } ] } }
+        });
+
+        let (parsed, pls) = parse_genre_category_charts(&category_root, "jp", "J-Pop");
+        assert_eq!(parsed.country, "JP");
+        assert_eq!(parsed.genre.as_deref(), Some("J-Pop"));
+        assert_eq!(parsed.top_tracks.len(), 1);
+        assert_eq!(parsed.top_tracks[0].id, "song_a_00001");
+        assert_eq!(parsed.trending_videos.len(), 1);
+        assert_eq!(parsed.trending_videos[0].id, "mv_b_0000002");
+        assert_eq!(
+            pls,
+            vec!["VLRDCLAK5uy_jhits".to_string(), "VLPLcommunity123".to_string()]
+        );
     }
 }

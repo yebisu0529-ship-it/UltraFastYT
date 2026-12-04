@@ -11,11 +11,11 @@ use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, ArtistCount, AudioDeviceInfo,
     CacheSummary, CaptionTrack, ChannelSubscription, ChannelVideosPage, CinemaVideoMode,
     DailyListenCount, DiscoveryFeed, DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle,
-    MediaSource, MusicChartsData, MusicHomeData, MusicHomeSection, MusicSearchResults,
-    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PopularMix, QueueState,
-    RepeatMode, SleepTimerStatus, SponsorSegment, Track, TrackCount, VideoDetails,
-    VideoFormatInfo, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment,
-    YouTubeHomeData, YouTubeSection,
+    MediaSource, MusicChartsData, MusicGenreChip, MusicHomeData, MusicHomeSection,
+    MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist,
+    PopularMix, QueueState, RepeatMode, SleepTimerStatus, SponsorSegment, Track, TrackCount,
+    VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent,
+    YouTubeComment, YouTubeHomeData, YouTubeSection,
 };
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -863,16 +863,39 @@ impl RytmBackend for MockBackend {
     fn music_charts(&self, country: String) -> BoxedFut<'_, BackendResult<MusicChartsData>> {
         Box::pin(async move {
             let seeds = Self::seed_tracks();
+            let genres = vec![
+                "pop".to_string(),
+                "rock".to_string(),
+                "electronic".to_string(),
+            ];
+            let genre_items = genres
+                .iter()
+                .map(|g| MusicGenreChip {
+                    label: g.clone(),
+                    params: Some(format!("mock_{g}")),
+                })
+                .collect();
             Ok(MusicChartsData {
                 country,
+                genre: None,
                 top_tracks: seeds.clone(),
                 trending_videos: seeds,
-                genres: vec![
-                    "pop".to_string(),
-                    "rock".to_string(),
-                    "electronic".to_string(),
-                ],
+                genres,
+                genre_items,
             })
+        })
+    }
+
+    fn music_genre_charts(
+        &self,
+        country: String,
+        genre: String,
+        _genre_params: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<MusicChartsData>> {
+        Box::pin(async move {
+            let mut data = self.music_charts(country).await?;
+            data.genre = Some(genre);
+            Ok(data)
         })
     }
 

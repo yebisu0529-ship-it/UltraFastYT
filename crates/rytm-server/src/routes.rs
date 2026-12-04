@@ -379,6 +379,8 @@ async fn music_cloud_history(
 #[derive(Debug, Deserialize)]
 struct ChartsParams {
     country: Option<String>,
+    genre: Option<String>,
+    genre_params: Option<String>,
 }
 
 async fn music_home(
@@ -392,6 +394,19 @@ async fn music_charts(
     Query(params): Query<ChartsParams>,
 ) -> Result<Json<rytm_core::MusicChartsData>, BackendError> {
     let country = params.country.unwrap_or_else(|| "US".to_string());
+    if let Some(genre) = params
+        .genre
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Json(
+            state
+                .backend
+                .music_genre_charts(country, genre.to_string(), params.genre_params)
+                .await?,
+        ));
+    }
     Ok(Json(state.backend.music_charts(country).await?))
 }
 

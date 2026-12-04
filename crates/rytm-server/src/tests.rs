@@ -1765,3 +1765,29 @@ async fn sleep_timer_and_play_local_file_contract() {
 
     cleanup_dir(&cache_dir);
 }
+
+#[tokio::test]
+async fn music_charts_accepts_genre_query_params() {
+    let cache_dir = test_cache_dir("charts-genre");
+    let app = app_with(Arc::new(MockBackend::new(&cache_dir)));
+
+    let (status, bytes) = call(&app, get_auth("/api/music/charts?country=JP")).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["country"], "JP");
+    assert!(body["genre"].is_null());
+    assert!(!body["genre_items"].as_array().unwrap().is_empty());
+
+    let (status, bytes) = call(
+        &app,
+        get_auth("/api/music/charts?country=JP&genre=rock&genre_params=mock_rock"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["country"], "JP");
+    assert_eq!(body["genre"], "rock");
+    assert!(!body["top_tracks"].as_array().unwrap().is_empty());
+
+    cleanup_dir(&cache_dir);
+}

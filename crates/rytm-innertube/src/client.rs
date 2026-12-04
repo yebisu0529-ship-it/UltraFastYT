@@ -112,6 +112,16 @@ impl InnerTubeClient {
         self.music.charts(country).await
     }
 
+    /// YouTube Music genre/mood ranking page.
+    pub async fn music_genre_charts(
+        &self,
+        country: &str,
+        genre: &str,
+        genre_params: Option<&str>,
+    ) -> Result<MusicChartsData> {
+        self.music.genre_charts(country, genre, genre_params).await
+    }
+
     /// YouTube Music search.
     pub async fn music_search(&self, query: &str) -> Result<MusicSearchResults> {
         self.music.search(query).await

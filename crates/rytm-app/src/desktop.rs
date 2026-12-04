@@ -488,9 +488,10 @@ pub fn run_desktop(
         window_builder = window_builder.with_window_icon(Some(icon));
     }
 
-    let window = window_builder
-        .build(&event_loop)
-        .map_err(|e| format!("failed to create desktop window: {e}"))?;
+    let window = window_builder.build(&event_loop).map_err(|e| {
+        let _ = clear_instance_info(&cfg.data_dir);
+        format!("failed to create desktop window: {e}")
+    })?;
 
     #[cfg(target_os = "windows")]
     let hwnd: Option<isize> = {
@@ -503,6 +504,27 @@ pub fn run_desktop(
     };
     #[cfg(not(target_os = "windows"))]
     let hwnd: Option<isize> = None;
+
+    // Reusable main WebView2 context: pins the user-data folder inside the app data
+    // directory (no `<exe>.WebView2` beside the release binary) and survives hibernation
+    // wakeups so the same environment is reused instead of recreated.
+    let mut main_web_ctx = WebContext::new(Some(cfg.data_dir.join("webview")));
+
+    let mut webview: Option<WebView> = Some(
+        build_webview(
+            &window,
+            &mut main_web_ctx,
+            bound_port,
+            &token,
+            cfg.initial_axis,
+            cfg.initial_mini,
+            proxy.clone(),
+        )
+        .map_err(|e| {
+            let _ = clear_instance_info(&cfg.data_dir);
+            e
+        })?,
+    );
 
     let mut smtc = match SmtcController::new(hwnd) {
         Ok(ctrl) => Some(ctrl),
@@ -533,21 +555,6 @@ pub fn run_desktop(
         }
     };
 
-    // Reusable main WebView2 context: pins the user-data folder inside the app data
-    // directory (no `<exe>.WebView2` beside the release binary) and survives hibernation
-    // wakeups so the same environment is reused instead of recreated.
-    let mut main_web_ctx = WebContext::new(Some(cfg.data_dir.join("webview")));
-
-    let mut webview: Option<WebView> = Some(build_webview(
-        &window,
-        &mut main_web_ctx,
-        bound_port,
-        &token,
-        cfg.initial_axis,
-        cfg.initial_mini,
-        proxy.clone(),
-    )?);
-
     let mut is_mini = cfg.initial_mini;
     let mut is_visible = true;
     let mut saved_normal_size: Option<PhysicalSize<u32>> = None;
@@ -558,7 +565,7 @@ pub fn run_desktop(
     let data_dir = cfg.data_dir;
     let no_tray = cfg.no_tray;
     let auth_data_dir = data_dir.join("webview-auth");
-    let mut auth_web_context = WebContext::new(Some(auth_data_dir.clone()));
+    let mut auth_web_context: Option<WebContext> = None;
     let mut login_window: Option<(Window, WebView, WindowId)> = None;
     let mut last_login_poll = Instant::now();
     // Armed while a "switch account" login window sits on the Google
@@ -570,12 +577,14 @@ pub fn run_desktop(
     let mut switch_seen_away = false;
 
     event_loop.run(move |event, target, control_flow| {
-        let poll_ms = if webview.is_some() || login_window.is_some() {
-            50
-        } else {
-            200
-        };
-        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(poll_ms));
+        if *control_flow != ControlFlow::Exit {
+            let poll_ms = if webview.is_some() || login_window.is_some() {
+                50
+            } else {
+                200
+            };
+            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(poll_ms));
+        }
 
         match event {
             Event::WindowEvent {
@@ -630,6 +639,7 @@ pub fn run_desktop(
                     let _ = open_or_focus_login_window(
                         target,
                         &mut auth_web_context,
+                        &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
                         locale_code,
@@ -641,6 +651,7 @@ pub fn run_desktop(
                     if open_or_focus_login_window(
                         target,
                         &mut auth_web_context,
+                        &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
                         locale_code,
@@ -655,7 +666,7 @@ pub fn run_desktop(
                         let _ = wv.clear_all_browsing_data();
                     }
                     let _ = std::fs::remove_dir_all(&auth_data_dir);
-                    auth_web_context = WebContext::new(Some(auth_data_dir.clone()));
+                    auth_web_context = None;
                     awaiting_account_switch = false;
                     switch_seen_away = false;
                 }
@@ -701,6 +712,7 @@ pub fn run_desktop(
                     let _ = open_or_focus_login_window(
                         target,
                         &mut auth_web_context,
+                        &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
                         locale_code,
@@ -713,6 +725,7 @@ pub fn run_desktop(
                     if open_or_focus_login_window(
                         target,
                         &mut auth_web_context,
+                        &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
                         locale_code,
@@ -1031,7 +1044,8 @@ pub fn run_desktop(
 #[cfg(feature = "desktop")]
 fn open_or_focus_login_window(
     target: &EventLoopWindowTarget<DesktopEvent>,
-    auth_web_context: &mut WebContext,
+    auth_web_context: &mut Option<WebContext>,
+    auth_data_dir: &Path,
     login_window: &mut Option<(Window, WebView, WindowId)>,
     last_login_poll: &mut Instant,
     locale_code: &str,
@@ -1083,7 +1097,8 @@ fn open_or_focus_login_window(
     }
 
     // Keep the native WebView user agent so Google Sign-In never blocks the flow.
-    let builder = WebViewBuilder::new_with_web_context(auth_web_context).with_url(&login_url);
+    let ctx = auth_web_context.get_or_insert_with(|| WebContext::new(Some(auth_data_dir.to_path_buf())));
+    let builder = WebViewBuilder::new_with_web_context(ctx).with_url(&login_url);
     match build_platform_webview(builder, &win)
     {
         Ok(wv) => {
@@ -1199,6 +1214,7 @@ fn build_webview(
 
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(&url)
+        .with_background_color((12, 14, 18, 255))
         .with_initialization_script(&init_script)
         .with_autoplay(true)
         .with_drag_drop_handler(move |event| {

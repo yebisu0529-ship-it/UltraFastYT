@@ -58,6 +58,9 @@ const MAX_CONSECUTIVE_SKIP_FAILURES: u32 = 5;
 const AI_CONFIG_FILE: &str = "ai-config.json";
 const UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
 const OAUTH_FLOW_TIMEOUT: Duration = Duration::from_secs(300);
+const HOME_CACHE_TTL: Duration = Duration::from_secs(60);
+const CHARTS_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_CHARTS_CACHE_ENTRIES: usize = 32;
 
 /// Snapshot synced from [`LiveBackend`] to the main-thread Windows SMTC controller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,6 +154,10 @@ struct LiveInner {
     ai_client: AiClient,
     pending_ui_commands: Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
     oauth_in_flight: Mutex<Option<JoinHandle<()>>>,
+    home_cache: RwLock<Option<(Instant, u64, MusicHomeData)>>,
+    charts_cache: RwLock<HashMap<(String, Option<String>), (Instant, u64, MusicChartsData)>>,
+    feed_cache_gen: AtomicU64,
+    home_fetch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Cloneable handle to the production backend implementation.
@@ -331,6 +338,10 @@ impl LiveBackend {
                 ai_client: AiClient::new(ai_http),
                 pending_ui_commands: Mutex::new(HashMap::new()),
                 oauth_in_flight: Mutex::new(None),
+                home_cache: RwLock::new(None),
+                charts_cache: RwLock::new(HashMap::new()),
+                feed_cache_gen: AtomicU64::new(1),
+                home_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
             }),
         })
     }
@@ -404,6 +415,7 @@ impl LiveBackend {
             self.inner.unplayable_ids.write().clear();
         }
         *self.inner.account_status.write() = acct.clone();
+        self.invalidate_feed_caches();
         self.emit_ws(WsEvent::Auth(acct.clone()));
 
         let display_name = acct
@@ -430,6 +442,139 @@ impl LiveBackend {
         if is_signed_out {
             it_guard.set_premium(false);
         }
+        self.invalidate_feed_caches();
+    }
+
+    fn invalidate_feed_caches(&self) {
+        self.inner.feed_cache_gen.fetch_add(1, Ordering::AcqRel);
+        *self.inner.home_cache.write() = None;
+        self.inner.charts_cache.write().clear();
+    }
+
+    fn prepare_home_data(&self, data: &mut MusicHomeData) {
+        self.filter_unplayable_tracks(&mut data.quick_picks);
+        self.hydrate_tracks(&mut data.quick_picks);
+        for section in &mut data.sections {
+            self.filter_unplayable_tracks(&mut section.items);
+            self.hydrate_tracks(&mut section.items);
+        }
+        data.sections.retain(|s| !s.items.is_empty());
+    }
+
+    fn prepare_charts_data(&self, data: &mut MusicChartsData) {
+        self.filter_unplayable_tracks(&mut data.top_tracks);
+        self.filter_unplayable_tracks(&mut data.trending_videos);
+        self.hydrate_tracks(&mut data.top_tracks);
+        self.hydrate_tracks(&mut data.trending_videos);
+    }
+
+    async fn fetch_music_home_cached(&self) -> BackendResult<MusicHomeData> {
+        let cache_gen = self.inner.feed_cache_gen.load(Ordering::Acquire);
+        if let Some((fetched_at, cached_gen, cached)) = self.inner.home_cache.read().as_ref() {
+            if *cached_gen == cache_gen && fetched_at.elapsed() < HOME_CACHE_TTL {
+                let mut out = cached.clone();
+                self.prepare_home_data(&mut out);
+                return Ok(out);
+            }
+        }
+
+        let _flight = self.inner.home_fetch_lock.lock().await;
+        let cache_gen = self.inner.feed_cache_gen.load(Ordering::Acquire);
+        if let Some((fetched_at, cached_gen, cached)) = self.inner.home_cache.read().as_ref() {
+            if *cached_gen == cache_gen && fetched_at.elapsed() < HOME_CACHE_TTL {
+                let mut out = cached.clone();
+                self.prepare_home_data(&mut out);
+                return Ok(out);
+            }
+        }
+
+        let mut data = self
+            .innertube()
+            .music_home()
+            .await
+            .map_err(map_innertube_err)?;
+        let current_gen = self.inner.feed_cache_gen.load(Ordering::Acquire);
+        if current_gen == cache_gen && (!data.quick_picks.is_empty() || !data.sections.is_empty()) {
+            *self.inner.home_cache.write() = Some((Instant::now(), current_gen, data.clone()));
+        }
+        self.prepare_home_data(&mut data);
+        Ok(data)
+    }
+
+    async fn fetch_charts_cached(
+        &self,
+        country: String,
+        genre: Option<String>,
+        genre_params: Option<String>,
+    ) -> BackendResult<MusicChartsData> {
+        let cc = {
+            let trimmed = country.trim().to_ascii_uppercase();
+            if trimmed.is_empty() {
+                "US".to_string()
+            } else {
+                trimmed
+            }
+        };
+        let genre_key = genre
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let cache_key = (
+            cc.clone(),
+            genre_key.as_deref().map(|g| g.to_ascii_lowercase()),
+        );
+        let cache_gen = self.inner.feed_cache_gen.load(Ordering::Acquire);
+        if let Some((fetched_at, cached_gen, cached)) =
+            self.inner.charts_cache.read().get(&cache_key)
+        {
+            if *cached_gen == cache_gen && fetched_at.elapsed() < CHARTS_CACHE_TTL {
+                let mut out = cached.clone();
+                self.prepare_charts_data(&mut out);
+                return Ok(out);
+            }
+        }
+
+        let mut data = if let Some(ref g) = genre_key {
+            self.innertube()
+                .music_genre_charts(&cc, g, genre_params.as_deref())
+                .await
+                .map_err(map_innertube_err)?
+        } else {
+            self.innertube()
+                .music_charts(&cc)
+                .await
+                .map_err(map_innertube_err)?
+        };
+        if data.country.is_empty() {
+            data.country = cc.clone();
+        }
+        if genre_key.is_some() && data.genre.is_none() {
+            data.genre = genre_key;
+        }
+
+        let current_gen = self.inner.feed_cache_gen.load(Ordering::Acquire);
+        if current_gen == cache_gen
+            && (!data.top_tracks.is_empty() || !data.trending_videos.is_empty())
+        {
+            let mut guard = self.inner.charts_cache.write();
+            if guard.len() >= MAX_CHARTS_CACHE_ENTRIES && !guard.contains_key(&cache_key) {
+                guard.retain(|_, (ts, g, _)| *g == current_gen && ts.elapsed() < CHARTS_CACHE_TTL);
+                if guard.len() >= MAX_CHARTS_CACHE_ENTRIES {
+                    if let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, (ts, _, _))| *ts)
+                        .map(|(k, _)| k.clone())
+                    {
+                        guard.remove(&oldest_key);
+                    }
+                }
+            }
+            guard.insert(cache_key, (Instant::now(), current_gen, data.clone()));
+        }
+
+        self.prepare_charts_data(&mut data);
+        Ok(data)
     }
 
     async fn hydrate_restored_auth(&self) {
@@ -589,6 +734,12 @@ impl LiveBackend {
             let auth_bg = self.clone();
             tokio::spawn(async move {
                 auth_bg.hydrate_restored_auth().await;
+            });
+        }
+        if self.current_axis() == AppAxis::Music {
+            let home_bg = self.clone();
+            tokio::spawn(async move {
+                let _ = home_bg.fetch_music_home_cached().await;
             });
         }
 
@@ -3307,6 +3458,9 @@ impl RytmBackend for LiveBackend {
                 self.inner.player.write().apply_eq(config.eq.clone());
             }
             *self.inner.config.write() = config.clone();
+            if prev.locale != config.locale {
+                self.invalidate_feed_caches();
+            }
 
             if (sync_pref_changed || engine_changed)
                 && self.inner.player.read().snapshot.axis == AppAxis::YouTube
@@ -3571,38 +3725,22 @@ impl RytmBackend for LiveBackend {
     // ---------------------------------------------------------------- music axis
 
     fn music_home(&self) -> BoxedFut<'_, BackendResult<MusicHomeData>> {
-        Box::pin(async move {
-            let mut data = self
-                .innertube()
-                .music_home()
-                .await
-                .map_err(map_innertube_err)?;
-            self.filter_unplayable_tracks(&mut data.quick_picks);
-            self.hydrate_tracks(&mut data.quick_picks);
-            for section in &mut data.sections {
-                self.filter_unplayable_tracks(&mut section.items);
-                self.hydrate_tracks(&mut section.items);
-            }
-            data.sections.retain(|s| !s.items.is_empty());
-            Ok(data)
-        })
+        Box::pin(async move { self.fetch_music_home_cached().await })
     }
 
     fn music_charts(&self, country: String) -> BoxedFut<'_, BackendResult<MusicChartsData>> {
+        Box::pin(async move { self.fetch_charts_cached(country, None, None).await })
+    }
+
+    fn music_genre_charts(
+        &self,
+        country: String,
+        genre: String,
+        genre_params: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<MusicChartsData>> {
         Box::pin(async move {
-            let mut data = self
-                .innertube()
-                .music_charts(&country)
+            self.fetch_charts_cached(country, Some(genre), genre_params)
                 .await
-                .map_err(map_innertube_err)?;
-            if data.country.is_empty() {
-                data.country = country.to_uppercase();
-            }
-            self.filter_unplayable_tracks(&mut data.top_tracks);
-            self.filter_unplayable_tracks(&mut data.trending_videos);
-            self.hydrate_tracks(&mut data.top_tracks);
-            self.hydrate_tracks(&mut data.trending_videos);
-            Ok(data)
         })
     }
 

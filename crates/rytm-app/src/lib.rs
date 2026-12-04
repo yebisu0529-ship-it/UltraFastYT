@@ -16,7 +16,8 @@ use std::sync::Arc;
 use rytm_core::AppAxis;
 use rytm_server::ServerState;
 use rytm_win::ipc::{
-    clear_instance_info, forward_command, write_instance_info, InstanceCommand, InstanceInfo,
+    clear_instance_info, forward_command, is_process_alive, read_instance_info,
+    write_instance_info, InstanceCommand, InstanceInfo,
 };
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::Notify;
@@ -239,9 +240,20 @@ fn run_web_server(
             token: server_state.token.clone(),
             pid: std::process::id(),
         };
-        if let Err(err) = write_instance_info(&data_dir, &info) {
-            tracing::warn!(error = %err, "failed to write instance.json");
-        }
+        let other_live_instance = matches!(
+            read_instance_info(&data_dir),
+            Ok(Some(existing)) if existing.pid != 0 && existing.pid != info.pid && is_process_alive(existing.pid)
+        );
+        let owns_instance_file = if other_live_instance {
+            false
+        } else {
+            if let Err(err) = write_instance_info(&data_dir, &info) {
+                tracing::warn!(error = %err, "failed to write instance.json");
+                false
+            } else {
+                true
+            }
+        };
 
         let url = format!(
             "http://127.0.0.1:{bound_port}/?token={}",
@@ -257,7 +269,9 @@ fn run_web_server(
 
         backend.stop_playback();
         ticker_handle.abort();
-        let _ = clear_instance_info(&data_dir);
+        if owns_instance_file {
+            let _ = clear_instance_info(&data_dir);
+        }
 
         server_result.map_err(|e| format!("web server error: {e}"))
     })

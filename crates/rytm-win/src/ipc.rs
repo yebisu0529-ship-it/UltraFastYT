@@ -37,8 +37,58 @@ use crate::error::{WinError, WinResult};
 const MAX_INSTANCE_INFO_BYTES: u64 = 16 * 1024;
 /// Hard cap on the `/cli` JSON reply body before parsing.
 const MAX_INSTANCE_REPLY_BYTES: usize = 64 * 1024;
+/// Tight connect timeout for loopback IPC so unreachable ports fail fast.
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Overall request timeout for a forwarded `/cli` command.
+const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 static INSTANCE_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when `pid` still refers to a live OS process.
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut core::ffi::c_void;
+            fn GetExitCodeProcess(
+                h_process: *mut core::ffi::c_void,
+                lp_exit_code: *mut u32,
+            ) -> i32;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const STILL_ACTIVE: u32 = 259;
+
+        // SAFETY: Win32 process handle query with null/error checks and guaranteed CloseHandle.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        true
+    }
+}
 
 /// Identity of a running KODAMA instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +258,8 @@ pub async fn send_instance_command(
 ) -> WinResult<InstanceReply> {
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
+        .connect_timeout(IPC_CONNECT_TIMEOUT)
+        .timeout(IPC_REQUEST_TIMEOUT)
         .build()?;
     let request = CliRequest { token, command };
     let mut response = client
@@ -248,6 +299,13 @@ pub async fn forward_command(
             "no running instance found (instance.json missing)".into(),
         ));
     };
+    if info.pid != 0 && !is_process_alive(info.pid) {
+        let _ = clear_instance_info(data_dir);
+        return Err(WinError::Ipc(format!(
+            "instance pid {} is no longer running",
+            info.pid
+        )));
+    }
     match send_instance_command(info.port, &info.token, command).await {
         Ok(reply) => Ok(reply),
         Err(WinError::Http(e)) if e.is_connect() || e.is_timeout() => {
@@ -372,6 +430,62 @@ mod tests {
 
         let err = read_instance_info(&dir).expect_err("oversized instance.json must be rejected");
         assert!(matches!(err, WinError::Ipc(_)), "unexpected error: {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_liveness_distinguishes_self_and_dead_pid() {
+        assert!(is_process_alive(std::process::id()));
+        assert!(!is_process_alive(0));
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(!is_process_alive(u32::MAX - 1));
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn forward_command_clears_stale_dead_pid_without_tcp_stall() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-ipc-stale-pid-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let dead_port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let dead_pid = u32::MAX - 1;
+        assert!(!is_process_alive(dead_pid));
+
+        let info = InstanceInfo {
+            port: dead_port,
+            token: "stale-token".to_string(),
+            pid: dead_pid,
+        };
+        write_instance_info(&dir, &info).expect("write stale instance");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let started = std::time::Instant::now();
+        let res = rt.block_on(forward_command(&dir, &InstanceCommand::Show));
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(res, Err(WinError::Ipc(_))),
+            "expected WinError::Ipc for dead pid, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stale dead-pid forward took too long: {elapsed:?}"
+        );
+        assert!(
+            read_instance_info(&dir).expect("read after cleanup").is_none(),
+            "stale instance.json must be removed"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

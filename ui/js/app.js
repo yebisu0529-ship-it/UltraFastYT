@@ -34,6 +34,15 @@
     axis: "music",
     view: "home",
     chartsCountry: "JP",
+    chartsGenre: null,
+    chartsGenreParams: null,
+    chartsGenreCatalog: [],
+    chartsGenreCatalogCountry: null,
+    chartsSort: "ranking",
+    chartsRollMap: {},
+    chartsLoading: false,
+    chartsReqSeq: 0,
+    homeLoading: false,
     homeData: null,
     chartsData: null,
     likedTracks: [],
@@ -2032,16 +2041,54 @@
   // =========================================================================
   // Music Views Rendering
   // =========================================================================
-  async function loadHomeData() {
-    state.homeData = await RYTM.api.getMusicHome().catch(() => ({ quick_picks: [], sections: [], featured_playlists: [] }));
-    if (state.view === "home") renderHomeView();
+  const HOME_SWR_KEY = "rytm_home_swr_v1";
+  const HOME_SWR_TTL_MS = 24 * 60 * 60 * 1000;
+
+  function readCachedHomeData(locale) {
+    try {
+      const raw = localStorage.getItem(HOME_SWR_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.data || typeof parsed.ts !== "number") return null;
+      if (Date.now() - parsed.ts > HOME_SWR_TTL_MS) return null;
+      if (locale && parsed.locale && parsed.locale !== locale) return null;
+      const d = parsed.data;
+      if (!Array.isArray(d.quick_picks) && !Array.isArray(d.sections)) return null;
+      return d;
+    } catch (_) {
+      return null;
+    }
   }
 
-  async function loadPlaylistsData() {
+  function writeCachedHomeData(locale, data) {
+    try {
+      if (!data) return;
+      const hasContent = (Array.isArray(data.quick_picks) && data.quick_picks.length > 0)
+        || (Array.isArray(data.sections) && data.sections.length > 0);
+      if (!hasContent) return;
+      localStorage.setItem(
+        HOME_SWR_KEY,
+        JSON.stringify({ ts: Date.now(), locale: locale || "auto", data })
+      );
+    } catch (_) {}
+  }
+
+  async function loadHomeData({ render = true } = {}) {
+    state.homeLoading = true;
+    const data = await RYTM.api.getMusicHome().catch(() => null);
+    state.homeLoading = false;
+    state.homeData = data || state.homeData || { quick_picks: [], sections: [], featured_playlists: [] };
+    if (data) {
+      writeCachedHomeData(state.config?.locale || "auto", data);
+    }
+    if (render && state.view === "home" && state.axis === "music") renderHomeView();
+  }
+
+  async function loadPlaylistsData({ render = true } = {}) {
     const res = await RYTM.api.getPlaylists().catch(() => null);
     if (res && Array.isArray(res.playlists)) {
       state.playlists = res.playlists;
-      if (state.view === "home") renderHomeView();
+      if (render && state.view === "home" && state.axis === "music") renderHomeView();
     }
   }
 
@@ -2211,10 +2258,12 @@
       <div>
         <div class="section-bar" style="margin-bottom:12px">
           <h2 class="section-title">${t("quick_picks")}</h2>
-          <span class="section-sub">${home.quick_picks.length} tracks</span>
+          <span class="section-sub">${home.quick_picks.length ? `${home.quick_picks.length} tracks` : (state.homeLoading ? escapeHtml(t("home_loading_picks")) : "0 tracks")}</span>
         </div>
         <div class="quick-list" id="homeQuickGrid">
-          ${home.quick_picks.map((tr) => quickRowHtml(tr)).join("")}
+          ${home.quick_picks.length
+            ? home.quick_picks.map((tr) => quickRowHtml(tr)).join("")
+            : (state.homeLoading ? Array.from({ length: 6 }, () => `<div class="quick-row-skeleton" aria-hidden="true"></div>`).join("") : "")}
         </div>
       </div>
 
@@ -2458,15 +2507,107 @@
     if (artist) artist.textContent = `${tr.artist}${tr.album ? ` · ${tr.album}` : ""}`;
   }
 
-  async function loadAndRenderExplore() {
+  function fisherYatesShuffle(arr) {
+    const copy = arr.slice();
+    const hasCrypto = typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function";
+    for (let i = copy.length - 1; i > 0; i--) {
+      let j;
+      if (hasCrypto) {
+        const buf = new Uint32Array(1);
+        crypto.getRandomValues(buf);
+        j = buf[0] % (i + 1);
+      } else {
+        j = Math.floor(Math.random() * (i + 1));
+      }
+      const tmp = copy[i];
+      copy[i] = copy[j];
+      copy[j] = tmp;
+    }
+    return copy;
+  }
+
+  function exploreRollKey(country, genre, sortMode) {
+    return `${country || "JP"}|${genre || "__all__"}|${sortMode || "ranking"}`;
+  }
+
+  function resolveExploreGenreCatalog(d) {
+    const rawItems = Array.isArray(d?.genre_items) && d.genre_items.length
+      ? d.genre_items.map((g) => ({ label: String(g?.label || "").trim(), params: g?.params || null })).filter((g) => g.label)
+      : (Array.isArray(d?.genres) ? d.genres.map((g) => ({ label: String(g || "").trim(), params: null })).filter((g) => g.label) : []);
+    if (rawItems.length && (state.chartsGenreCatalogCountry !== state.chartsCountry || !state.chartsGenreCatalog.length)) {
+      state.chartsGenreCatalog = rawItems;
+      state.chartsGenreCatalogCountry = state.chartsCountry;
+    }
+    return state.chartsGenreCatalog.length ? state.chartsGenreCatalog : rawItems;
+  }
+
+  function buildExploreDisplayedEntries(tracks, sortMode, rollKey, forceReroll = false) {
+    const source = Array.isArray(tracks) ? tracks : [];
+    const baseEntries = source.map((track, idx) => ({ track, origRank: idx + 1 }));
+    if (sortMode === "ranking" || baseEntries.length <= 1) {
+      return { entries: baseEntries, skip: 0, poolSize: baseEntries.length };
+    }
+
+    const skip = sortMode === "mid_popular_random"
+      ? (baseEntries.length >= 25 ? 10 : (baseEntries.length >= 14 ? 5 : 0))
+      : 0;
+    const pool = baseEntries.slice(skip);
+    const idSig = pool.map((e) => e.track.id).join(",");
+
+    const cached = !forceReroll ? state.chartsRollMap[rollKey] : null;
+    if (cached && cached.idSig === idSig && Array.isArray(cached.entries)) {
+      return { entries: cached.entries, skip, poolSize: pool.length };
+    }
+
+    const shuffled = fisherYatesShuffle(pool);
+    state.chartsRollMap[rollKey] = { idSig, entries: shuffled };
+    return { entries: shuffled, skip, poolSize: pool.length };
+  }
+
+  function renderExploreView({ forceReroll = false } = {}) {
     const el = document.getElementById("view-explore");
     if (!el) return;
     const t = RYTM.i18n.t;
-    state.chartsData = await RYTM.api.getMusicCharts(state.chartsCountry).catch(() => ({
-      country: state.chartsCountry, top_tracks: [], trending_videos: [], genres: []
-    }));
-    const d = state.chartsData;
+    const d = state.chartsData || {
+      country: state.chartsCountry,
+      genre: state.chartsGenre,
+      top_tracks: [],
+      trending_videos: [],
+      genres: [],
+      genre_items: []
+    };
     const countries = ["JP", "US", "GB", "KR", "DE"];
+    const genreChips = resolveExploreGenreCatalog(d);
+    const activeGenre = state.chartsGenre;
+    const sortMode = state.chartsSort || "ranking";
+    const reqCountry = String(state.chartsCountry || "JP").trim().toUpperCase();
+    const dCountry = String(d.country || "").trim().toUpperCase();
+    const reqGenre = activeGenre ? String(activeGenre).trim().toLowerCase() : "";
+    const dGenre = d.genre ? String(d.genre).trim().toLowerCase() : "";
+    const dataMatchesSelection = dCountry === reqCountry && dGenre === reqGenre;
+    const activeCountry = reqCountry || dCountry || "JP";
+    const rawTracks = dataMatchesSelection ? (d.top_tracks || []) : [];
+    const trendingVideos = dataMatchesSelection ? (d.trending_videos || []) : [];
+    const rollKey = exploreRollKey(activeCountry, activeGenre, sortMode);
+    const { entries: displayedEntries, skip, poolSize } = buildExploreDisplayedEntries(
+      rawTracks,
+      sortMode,
+      rollKey,
+      forceReroll
+    );
+    const displayedTracks = displayedEntries.map((e) => e.track);
+    const showOrigRank = sortMode !== "ranking";
+    const sortOptions = [
+      { id: "ranking", label: t("charts_sort_ranking") },
+      { id: "popular_random", label: t("charts_sort_popular_random") },
+      { id: "mid_popular_random", label: t("charts_sort_mid_random") }
+    ];
+
+    const poolHint = sortMode === "popular_random" && poolSize > 0
+      ? t("charts_pool_popular_hint", { count: poolSize })
+      : (sortMode === "mid_popular_random" && poolSize > 0
+        ? t("charts_pool_mid_hint", { from: skip + 1, to: skip + poolSize, skip })
+        : "");
 
     el.innerHTML = `
       <div class="section-bar">
@@ -2476,38 +2617,130 @@
         </div>
       </div>
 
-      ${(d.genres || []).length ? `
-        <div class="chip-row">
-          ${d.genres.map((g) => `<button class="chip" data-genre="${escapeAttr(g)}" type="button">${escapeHtml(g)}</button>`).join("")}
+      ${genreChips.length ? `
+        <div class="chip-row" id="exploreGenreBar">
+          <button class="chip ${!activeGenre ? "active" : ""}" data-explore-genre-all="1" type="button">${escapeHtml(t("charts_all_genres"))}</button>
+          ${genreChips.map((g) => {
+            const isActive = Boolean(activeGenre && g.label.toLowerCase() === activeGenre.toLowerCase());
+            return `<button class="chip ${isActive ? "active" : ""}" data-genre="${escapeAttr(g.label)}" ${g.params ? `data-genre-params="${escapeAttr(g.params)}"` : ""} type="button">${escapeHtml(g.label)}</button>`;
+          }).join("")}
         </div>
       ` : ""}
 
-      <div>
-        <h3 style="font-size:15px;margin-bottom:10px">${t("top_tracks")} (${escapeHtml(d.country)})</h3>
-        <div class="track-list">${d.top_tracks.map((tr, i) => trackRowHtml(tr, i)).join("")}</div>
+      <div class="explore-controls-bar">
+        <div class="explore-sort-group" role="group" aria-label="Ranking sort mode">
+          ${sortOptions.map((opt) => `<button class="chip ${sortMode === opt.id ? "active" : ""}" data-explore-sort="${opt.id}" type="button">${escapeHtml(opt.label)}</button>`).join("")}
+        </div>
+        <div class="chip-row">
+          ${showOrigRank && displayedTracks.length > 1 ? `<button class="btn btn-sm" id="exploreRerollBtn" type="button">↻ ${escapeHtml(t("charts_reroll"))}</button>` : ""}
+          ${displayedTracks.length ? `<button class="btn btn-accent btn-sm" id="explorePlayAllBtn" type="button">▶ ${escapeHtml(t("charts_play_list"))}</button>` : ""}
+        </div>
       </div>
 
-      ${(d.trending_videos || []).length ? `
+      <div>
+        <div class="section-bar" style="margin-bottom:10px">
+          <div>
+            <h3 style="font-size:15px" id="exploreTracksHeading">${t("top_tracks")} (${escapeHtml(activeCountry)}${activeGenre ? ` · ${escapeHtml(activeGenre)}` : ""})</h3>
+            ${poolHint ? `<div class="section-sub" id="explorePoolHint">${escapeHtml(poolHint)}</div>` : ""}
+          </div>
+          <span class="section-sub" id="exploreTrackCount">${state.chartsLoading ? escapeHtml(t("charts_loading_genre")) : `${displayedTracks.length} tracks`}</span>
+        </div>
+        ${state.chartsLoading && !displayedTracks.length
+          ? `<div class="control-card"><span class="section-sub explore-loading-note">${escapeHtml(t("charts_loading_genre"))}</span></div>`
+          : (displayedTracks.length
+            ? `<div class="track-list" id="exploreTrackList">${displayedEntries.map((entry, i) => trackRowHtml(entry.track, i, { rankBadge: showOrigRank ? `#${entry.origRank}` : null })).join("")}</div>`
+            : `<div class="control-card"><span class="section-sub">${escapeHtml(t("charts_empty_genre"))}</span></div>`)}
+      </div>
+
+      ${trendingVideos.length && !state.chartsLoading ? `
         <div>
           <h3 style="font-size:15px;margin-bottom:10px">${t("trending_videos")}</h3>
-          <div class="card-grid">${d.trending_videos.map((tr) => trackCardHtml(tr)).join("")}</div>
+          <div class="card-grid">${trendingVideos.map((tr) => trackCardHtml(tr)).join("")}</div>
         </div>
       ` : ""}
     `;
 
     el.querySelectorAll("[data-country]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.chartsCountry === btn.dataset.country && !state.chartsGenre) return;
         state.chartsCountry = btn.dataset.country;
+        state.chartsGenre = null;
+        state.chartsGenreParams = null;
+        state.chartsGenreCatalog = [];
+        state.chartsGenreCatalogCountry = null;
         loadAndRenderExplore();
       });
     });
 
-    el.querySelectorAll("[data-genre]").forEach((btn) => {
-      btn.addEventListener("click", () => RYTM.commandPalette.open(btn.dataset.genre));
+    el.querySelector("[data-explore-genre-all]")?.addEventListener("click", () => {
+      if (!state.chartsGenre) return;
+      state.chartsGenre = null;
+      state.chartsGenreParams = null;
+      loadAndRenderExplore();
     });
 
-    bindTrackRows(el, d.top_tracks);
-    bindTrackCards(el, d.trending_videos || []);
+    el.querySelectorAll("[data-genre]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextGenre = btn.dataset.genre || null;
+        const nextParams = btn.dataset.genreParams || null;
+        if (state.chartsGenre && nextGenre && state.chartsGenre.toLowerCase() === nextGenre.toLowerCase()) {
+          state.chartsGenre = null;
+          state.chartsGenreParams = null;
+        } else {
+          state.chartsGenre = nextGenre;
+          state.chartsGenreParams = nextParams;
+        }
+        loadAndRenderExplore();
+      });
+    });
+
+    el.querySelectorAll("[data-explore-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextSort = btn.dataset.exploreSort || "ranking";
+        if (state.chartsSort === nextSort) return;
+        state.chartsSort = nextSort;
+        renderExploreView();
+      });
+    });
+
+    el.querySelector("#exploreRerollBtn")?.addEventListener("click", () => {
+      renderExploreView({ forceReroll: true });
+    });
+
+    el.querySelector("#explorePlayAllBtn")?.addEventListener("click", () => {
+      if (displayedTracks.length) {
+        playQueueTracks(displayedTracks, { autoplayRadio: true });
+      }
+    });
+
+    bindTrackRows(el, displayedTracks);
+    if (!state.chartsLoading) {
+      bindTrackCards(el, trendingVideos);
+    }
+  }
+
+  async function loadAndRenderExplore({ forceReroll = false } = {}) {
+    const el = document.getElementById("view-explore");
+    if (!el) return;
+    const seq = ++state.chartsReqSeq;
+    state.chartsLoading = true;
+    renderExploreView();
+
+    const data = await RYTM.api
+      .getMusicCharts(state.chartsCountry, state.chartsGenre, state.chartsGenreParams)
+      .catch(() => ({
+        country: state.chartsCountry,
+        genre: state.chartsGenre,
+        top_tracks: [],
+        trending_videos: [],
+        genres: [],
+        genre_items: []
+      }));
+
+    if (seq !== state.chartsReqSeq) return;
+    state.chartsLoading = false;
+    state.chartsData = data;
+    renderExploreView({ forceReroll });
   }
 
   function renderStageView() {
@@ -4027,7 +4260,7 @@
     `;
   }
 
-  function trackRowHtml(tr, idx, { removeFromPlaylistId = null } = {}) {
+  function trackRowHtml(tr, idx, { removeFromPlaylistId = null, rankBadge = null } = {}) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
     const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
     return `
@@ -4039,6 +4272,7 @@
           <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.album ? ` · ${escapeHtml(tr.album)}` : ""}</div>
         </div>
         <div class="track-row-actions">
+          ${rankBadge ? `<span class="tag-pill explore-rank-badge">${escapeHtml(rankBadge)}</span>` : ""}
           ${tr.is_cached ? `<span class="tag-pill accent">CACHE</span>` : ""}
           <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${liked ? "var(--danger)" : ""}" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}">${liked ? "♥" : "♡"}</button>
           <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}">+</button>
@@ -5012,7 +5246,22 @@
     state.health = initInfo.health || state.health;
     updateRamTelemetryUi(state.health?.ram_mb ?? null);
 
-    const loadedCfg = await RYTM.api.getSettings().catch(() => ({}));
+    const startAxis = RYTM.api.bootstrap.axis || RYTM.api.normalizeAxis(state.health.axis);
+    if (startAxis !== "youtube") {
+      loadHomeData({ render: true });
+    }
+
+    const [loadedCfg, snap, authRes, plRes, likedRes, sleepRes] = await Promise.all([
+      RYTM.api.getSettings().catch(() => ({})),
+      RYTM.api.getPlayerState().catch(() => null),
+      RYTM.api.authStatus().catch(() => null),
+      RYTM.api.getPlaylists().catch(() => null),
+      RYTM.api.getLiked().catch(() => null),
+      typeof RYTM.api?.getSleepTimer === "function"
+        ? RYTM.api.getSleepTimer().catch(() => null)
+        : Promise.resolve(null)
+    ]);
+
     state.config = {
       locale: "auto",
       theme: "studio-noir",
@@ -5046,27 +5295,39 @@
     RYTM.youtubeAxis.setConfig(state.config);
     syncAxisVisibility();
 
-    const snap = await RYTM.api.getPlayerState().catch(() => null);
+    if (plRes && Array.isArray(plRes.playlists)) {
+      state.playlists = plRes.playlists;
+    }
+    if (likedRes && Array.isArray(likedRes.tracks)) {
+      state.likedTracks = likedRes.tracks;
+      const badge = document.getElementById("likedCountBadge");
+      if (badge) badge.textContent = String(state.likedTracks.length);
+    }
+    if (sleepRes) {
+      applySleepTimerState(sleepRes);
+    }
+
     if (snap) applySnapshot(snap);
 
-    const [authRes] = await Promise.all([
-      RYTM.api.authStatus().catch(() => null),
-      loadHomeData(),
-      loadPlaylistsData(),
-      loadAndRenderLiked(),
-      refreshSleepTimer()
-    ]);
     if (authRes) {
       handleAuthUpdate(authRes, { fromWs: false, silent: true });
     } else {
       renderAccountPill();
     }
 
+    if (startAxis !== "youtube") {
+      if (state.homeData) {
+        writeCachedHomeData(state.config.locale || "auto", state.homeData);
+      } else {
+        const cachedHome = readCachedHomeData(state.config.locale || "auto");
+        if (cachedHome) state.homeData = cachedHome;
+      }
+    }
+
     if (RYTM.api.bootstrap.mini) {
       RYTM.miniPlayer.setEnabled(true);
     }
 
-    const startAxis = RYTM.api.bootstrap.axis || RYTM.api.normalizeAxis(state.health.axis);
     if (startAxis === "youtube" && isYoutubeEnabled()) {
       setAxisUI("youtube");
       await RYTM.youtubeAxis.activate(state.snapshot?.current_video?.id || null, state.snapshot?.position_ms || 0);
