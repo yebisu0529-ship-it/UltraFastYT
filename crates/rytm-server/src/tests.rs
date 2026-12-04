@@ -1243,6 +1243,7 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
         inner: MockBackend,
         base_url: String,
         fail_first_403: AtomicBool,
+        reject_pinned_itag: AtomicBool,
         omit_upstream_206_cl: AtomicBool,
         is_hls: AtomicBool,
         resolved_calls: parking_lot::Mutex<Vec<(Option<u32>, Option<u32>)>>,
@@ -1423,7 +1424,8 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
             max_height: Option<u32>,
         ) -> crate::BoxedFut<'_, crate::BackendResult<crate::StreamResolution>> {
             self.resolved_calls.lock().push((itag, max_height));
-            let stale = self.fail_first_403.swap(false, Ordering::SeqCst);
+            let reject_pinned = self.reject_pinned_itag.load(Ordering::SeqCst) && itag.is_some();
+            let stale = reject_pinned || self.fail_first_403.swap(false, Ordering::SeqCst);
             let omit_cl = self.omit_upstream_206_cl.load(Ordering::SeqCst);
             let is_hls = self.is_hls.load(Ordering::SeqCst);
             let url = format!("{}/media/{id}?stale={}&omit_cl={}", self.base_url, stale as u8, omit_cl as u8);
@@ -1437,6 +1439,7 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
                     is_video,
                     itag,
                     is_hls,
+                    user_agent: Some("ProxyHealingTestUA/2.0".to_string()),
                 })
             })
         }
@@ -1462,12 +1465,18 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
         axum::extract::Query(q): axum::extract::Query<UpstreamQuery>,
         headers: HeaderMap,
     ) -> Response {
-        // Proxy must always forward Accept-Encoding: identity.
+        // Proxy must always forward Accept-Encoding: identity and resolved User-Agent.
         assert_eq!(
             headers
                 .get(header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok()),
             Some("identity")
+        );
+        assert_eq!(
+            headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("ProxyHealingTestUA/2.0")
         );
         if q.stale == 1 {
             return StatusCode::FORBIDDEN.into_response();
@@ -1514,6 +1523,7 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
         inner: MockBackend::new(&cache_dir),
         base_url: format!("http://127.0.0.1:{port}"),
         fail_first_403: AtomicBool::new(true),
+        reject_pinned_itag: AtomicBool::new(false),
         omit_upstream_206_cl: AtomicBool::new(false),
         is_hls: AtomicBool::new(false),
         resolved_calls: parking_lot::Mutex::new(Vec::new()),
@@ -1552,7 +1562,25 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
     assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
     assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
 
-    // 3. HLS manifest returns 501 JSON {"error": "hls_manifest_not_direct"}.
+    // 3. Persistent 403 on pinned itag falls back to unpinned default (itag=None).
+    backend.resolved_calls.lock().clear();
+    backend.invalidations.store(0, Ordering::SeqCst);
+    backend.omit_upstream_206_cl.store(false, Ordering::SeqCst);
+    backend.reject_pinned_itag.store(true, Ordering::SeqCst);
+    let resp = call_full(
+        &app,
+        get_auth_range("/api/stream/video/v1?itag=137&quality=1080p", Some("bytes=0-3")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(backend.invalidations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *backend.resolved_calls.lock(),
+        vec![(Some(137), Some(1080)), (Some(137), Some(1080)), (None, Some(1080))]
+    );
+    backend.reject_pinned_itag.store(false, Ordering::SeqCst);
+
+    // 4. HLS manifest returns 501 JSON {"error": "hls_manifest_not_direct"}.
     backend.is_hls.store(true, Ordering::SeqCst);
     let resp = call_full(&app, get_auth("/api/stream/video/v1")).await;
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);

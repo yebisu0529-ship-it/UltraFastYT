@@ -2891,6 +2891,7 @@ fn stream_resolution_from_resolved(resolved: ResolvedStream) -> StreamResolution
         is_video: resolved.is_video,
         itag: resolved.itag,
         is_hls: resolved.is_hls,
+        user_agent: resolved.user_agent,
     }
 }
 

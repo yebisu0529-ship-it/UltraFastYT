@@ -4,7 +4,7 @@
   const STYLE_ID = "rytmAiAgentStyles";
   const DRAWER_ID = "rytmAiDrawer";
 
-  const LEGACY_PROVIDERS = new Set(["openai_oauth", "gemini_api", "anthropic_api"]);
+  const LEGACY_PROVIDERS = new Set(["gemini_api", "anthropic_api"]);
 
   const PROVIDERS = [
     {
@@ -22,6 +22,16 @@
         "o4-mini",
         "gpt-oss:20b"
       ]
+    },
+    {
+      id: "openai_oauth",
+      labelKey: "ai_provider_openai_oauth_label",
+      hintKey: "ai_provider_openai_oauth_hint",
+      defaultModel: "gpt-4.1",
+      defaultBaseUrl: "https://api.openai.com/v1",
+      needsKey: false,
+      needsBaseUrl: false,
+      presetModels: ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"]
     },
     {
       id: "openai_api",
@@ -1058,6 +1068,11 @@
 
               <div class="rytm-ai-hint" id="rytmAiProviderHint"></div>
 
+              <div class="rytm-ai-field hidden" id="rytmAiOAuthClientIdField">
+                <label class="rytm-ai-label" id="rytmAiOAuthClientIdLabel" for="rytmAiOAuthClientIdInput">${escapeHtml(tr("ai_oauth_client_id_label"))}</label>
+                <input class="rytm-ai-input" id="rytmAiOAuthClientIdInput" type="text" autocomplete="off" placeholder="app_...">
+              </div>
+
               <div class="rytm-ai-btn-row" id="rytmAiOAuthRow">
                 <button class="btn btn-accent btn-sm" id="rytmAiOAuthBtn" type="button">${escapeHtml(tr("ai_btn_codex_login"))}</button>
               </div>
@@ -1066,6 +1081,24 @@
                 <span class="rytm-ai-pulse"></span>
                 <span id="rytmAiOAuthWaitingText">${escapeHtml(tr("ai_codex_oauth_waiting"))}</span>
               </div>
+
+              <details class="rytm-ai-details hidden" id="rytmAiOAuthAdvanced">
+                <summary id="rytmAiOAuthAdvancedSummary">${escapeHtml(tr("ai_oauth_advanced_summary"))}</summary>
+                <div class="rytm-ai-details-body">
+                  <div class="rytm-ai-field">
+                    <label class="rytm-ai-label" id="rytmAiOAuthAuthorizeLabel" for="rytmAiOAuthAuthorizeInput">${escapeHtml(tr("ai_oauth_authorize_url_label"))}</label>
+                    <input class="rytm-ai-input" id="rytmAiOAuthAuthorizeInput" type="url" autocomplete="off" placeholder="https://auth.openai.com/oauth/authorize">
+                  </div>
+                  <div class="rytm-ai-field">
+                    <label class="rytm-ai-label" id="rytmAiOAuthTokenLabel" for="rytmAiOAuthTokenInput">${escapeHtml(tr("ai_oauth_token_url_label"))}</label>
+                    <input class="rytm-ai-input" id="rytmAiOAuthTokenInput" type="url" autocomplete="off" placeholder="https://auth.openai.com/oauth/token">
+                  </div>
+                  <div class="rytm-ai-field">
+                    <label class="rytm-ai-label" id="rytmAiOAuthScopesLabel" for="rytmAiOAuthScopesInput">${escapeHtml(tr("ai_oauth_scopes_label"))}</label>
+                    <input class="rytm-ai-input" id="rytmAiOAuthScopesInput" type="text" autocomplete="off" placeholder="openid profile email offline_access">
+                  </div>
+                </div>
+              </details>
 
               <div class="rytm-ai-field" id="rytmAiBaseUrlField">
                 <label class="rytm-ai-label" id="rytmAiBaseUrlLabel" for="rytmAiBaseUrlInput">${escapeHtml(tr("ai_base_url_label"))}</label>
@@ -1303,8 +1336,11 @@
       setText("#rytmAiProviderLabel", tr("ai_provider_label"));
       setText("#rytmAiLegacySwitchBtn", tr("ai_legacy_switch_btn"));
       setText("#rytmAiLegacyClearBtn", tr("ai_btn_clear_auth"));
-      setText("#rytmAiOAuthBtn", tr("ai_btn_openrouter_login"));
-      setText("#rytmAiOAuthWaitingText", tr("ai_oauth_waiting"));
+      setText("#rytmAiOAuthClientIdLabel", tr("ai_oauth_client_id_label"));
+      setText("#rytmAiOAuthAdvancedSummary", tr("ai_oauth_advanced_summary"));
+      setText("#rytmAiOAuthAuthorizeLabel", tr("ai_oauth_authorize_url_label"));
+      setText("#rytmAiOAuthTokenLabel", tr("ai_oauth_token_url_label"));
+      setText("#rytmAiOAuthScopesLabel", tr("ai_oauth_scopes_label"));
       setText("#rytmAiDetectOllamaBtn", tr("ai_btn_detect_ollama"));
       setText("#rytmAiOllamaGuidePrefix", tr("ai_ollama_guide_prefix"));
       setText("#rytmAiOllamaGuideLink", tr("ai_ollama_guide_link"));
@@ -1509,12 +1545,21 @@
         }
       }
 
-      const isOAuthProvider = meta.id === "codex_cli" || meta.id === "openrouter";
+      const oauthClientIdField = this.drawer.querySelector("#rytmAiOAuthClientIdField");
+      const oauthAdvancedDetails = this.drawer.querySelector("#rytmAiOAuthAdvanced");
+      const isOpenAiOAuth = meta.id === "openai_oauth";
+      const isOAuthProvider = meta.id === "codex_cli" || isOpenAiOAuth || meta.id === "openrouter";
+      if (oauthClientIdField) oauthClientIdField.classList.toggle("hidden", !isOpenAiOAuth);
+      if (oauthAdvancedDetails) oauthAdvancedDetails.classList.toggle("hidden", !isOpenAiOAuth);
       if (oauthBtn) {
-        oauthBtn.textContent = meta.id === "codex_cli" ? tr("ai_btn_codex_login") : tr("ai_btn_openrouter_login");
+        oauthBtn.textContent = meta.id === "codex_cli"
+          ? tr("ai_btn_codex_login")
+          : (isOpenAiOAuth ? tr("ai_btn_openai_oauth_login") : tr("ai_btn_openrouter_login"));
       }
       if (oauthWaitingText) {
-        oauthWaitingText.textContent = meta.id === "codex_cli" ? tr("ai_codex_oauth_waiting") : tr("ai_oauth_waiting");
+        oauthWaitingText.textContent = meta.id === "codex_cli"
+          ? tr("ai_codex_oauth_waiting")
+          : (isOpenAiOAuth ? tr("ai_openai_oauth_waiting") : tr("ai_oauth_waiting"));
       }
       if (oauthRow) oauthRow.classList.toggle("hidden", !isOAuthProvider);
       if (waitingBanner) waitingBanner.classList.toggle("hidden", !(isOAuthProvider && this.oauthWaiting));
@@ -1528,7 +1573,7 @@
       if (detectOllamaBtn) detectOllamaBtn.classList.toggle("hidden", meta.id !== "ollama");
       if (ollamaGuide) ollamaGuide.classList.toggle("hidden", !(meta.id === "ollama" && this.ollamaGuideVisible));
 
-      if (apiKeyField) apiKeyField.classList.toggle("hidden", meta.id === "ollama" || meta.id === "codex_cli");
+      if (apiKeyField) apiKeyField.classList.toggle("hidden", meta.id === "ollama" || meta.id === "codex_cli" || isOpenAiOAuth);
       if (apiKeyLabel) {
         apiKeyLabel.textContent = meta.id === "custom_openai_compatible"
           ? tr("ai_api_key_optional_label")
@@ -1668,11 +1713,27 @@
       if (this.drawer) {
         const modelInput = this.drawer.querySelector("#rytmAiModelInput");
         const baseUrlInput = this.drawer.querySelector("#rytmAiBaseUrlInput");
+        const clientIdInput = this.drawer.querySelector("#rytmAiOAuthClientIdInput");
+        const authUrlInput = this.drawer.querySelector("#rytmAiOAuthAuthorizeInput");
+        const tokenUrlInput = this.drawer.querySelector("#rytmAiOAuthTokenInput");
+        const scopesInput = this.drawer.querySelector("#rytmAiOAuthScopesInput");
         if (modelInput && !LEGACY_PROVIDERS.has(rawProvider)) {
           modelInput.value = model;
         }
         if (baseUrlInput && !LEGACY_PROVIDERS.has(rawProvider)) {
           baseUrlInput.value = baseUrl;
+        }
+        if (clientIdInput && cfg.oauth_client_id !== undefined) {
+          clientIdInput.value = cfg.oauth_client_id || "";
+        }
+        if (authUrlInput && cfg.oauth_authorize_url !== undefined) {
+          authUrlInput.value = cfg.oauth_authorize_url || "";
+        }
+        if (tokenUrlInput && cfg.oauth_token_url !== undefined) {
+          tokenUrlInput.value = cfg.oauth_token_url || "";
+        }
+        if (scopesInput && cfg.oauth_scopes !== undefined) {
+          scopesInput.value = cfg.oauth_scopes || "";
         }
       }
 
@@ -1714,22 +1775,37 @@
       const rawModel = (this.drawer?.querySelector("#rytmAiModelInput")?.value || "").trim();
       const rawBaseUrl = (this.drawer?.querySelector("#rytmAiBaseUrlInput")?.value || "").trim();
       const apiKey = (this.drawer?.querySelector("#rytmAiApiKeyInput")?.value || "").trim();
+      const oauthClientId = (this.drawer?.querySelector("#rytmAiOAuthClientIdInput")?.value || "").trim();
+      const oauthAuthorizeUrl = (this.drawer?.querySelector("#rytmAiOAuthAuthorizeInput")?.value || "").trim();
+      const oauthTokenUrl = (this.drawer?.querySelector("#rytmAiOAuthTokenInput")?.value || "").trim();
+      const oauthScopes = (this.drawer?.querySelector("#rytmAiOAuthScopesInput")?.value || "").trim();
       const model = rawModel || meta.defaultModel || "";
       const baseUrl = rawBaseUrl || (meta.needsBaseUrl ? (meta.defaultBaseUrl || "") : "");
       return {
         provider,
         model,
         base_url: baseUrl || null,
-        api_key: apiKey || null
+        api_key: apiKey || null,
+        oauth_client_id: oauthClientId || null,
+        oauth_authorize_url: oauthAuthorizeUrl || null,
+        oauth_token_url: oauthTokenUrl || null,
+        oauth_scopes: oauthScopes || null
       };
     }
 
     buildConfigPayload(formPayload) {
-      return {
+      const body = {
         provider: formPayload.provider,
         model: formPayload.model,
         base_url: formPayload.base_url
       };
+      if (formPayload.provider === "openai_oauth") {
+        body.oauth_client_id = formPayload.oauth_client_id;
+        body.oauth_authorize_url = formPayload.oauth_authorize_url;
+        body.oauth_token_url = formPayload.oauth_token_url;
+        body.oauth_scopes = formPayload.oauth_scopes;
+      }
+      return body;
     }
 
     stopOAuthPolling() {
@@ -1770,7 +1846,11 @@
             this.applyConfig(res, { preview: false });
             this.showProviderFeedback(
               "ok",
-              tr(activeProvider === "codex_cli" ? "ai_codex_oauth_connected" : "ai_oauth_connected")
+              tr(
+                activeProvider === "codex_cli"
+                  ? "ai_codex_oauth_connected"
+                  : (activeProvider === "openai_oauth" ? "ai_openai_oauth_connected" : "ai_oauth_connected")
+              )
             );
           }
         } catch (_) {}
@@ -1780,10 +1860,19 @@
     async startOAuth(providerOverride) {
       const payload = this.readProviderFormPayload();
       const requested = providerOverride || payload.provider || this.selectedProvider || "codex_cli";
-      const targetProvider = requested === "openrouter" ? "openrouter" : "codex_cli";
+      const targetProvider = (requested === "openrouter" || requested === "openai_oauth" || requested === "codex_cli")
+        ? requested
+        : "codex_cli";
       const meta = this.getProviderMeta(targetProvider);
       this.selectedProvider = targetProvider;
       this.legacyProvider = null;
+
+      if (targetProvider === "openai_oauth" && !isPreviewMode() && !payload.oauth_client_id) {
+        this.syncProviderFormFromSelection();
+        this.showProviderFeedback("error", tr("ai_err_need_oauth_client_id"));
+        this.drawer?.querySelector("#rytmAiOAuthClientIdInput")?.focus();
+        return;
+      }
 
       if (isPreviewMode()) {
         this.previewConfig = {
@@ -1791,30 +1880,49 @@
           provider: targetProvider,
           model: (payload.provider === targetProvider && payload.model) || meta.defaultModel,
           base_url: meta.defaultBaseUrl || "",
+          oauth_client_id: targetProvider === "openai_oauth" ? (payload.oauth_client_id || "app_preview") : undefined,
           has_credentials: true,
           connected: true
         };
         this.applyConfig(this.previewConfig, { preview: true });
         this.showProviderFeedback(
           "ok",
-          tr(targetProvider === "codex_cli" ? "ai_preview_codex_oauth" : "ai_preview_oauth")
+          tr(
+            targetProvider === "codex_cli"
+              ? "ai_preview_codex_oauth"
+              : (targetProvider === "openai_oauth" ? "ai_openai_oauth_connected" : "ai_preview_oauth")
+          )
         );
         return;
       }
 
       this.showProviderFeedback(
         "",
-        tr(targetProvider === "codex_cli" ? "ai_codex_oauth_waiting" : "ai_oauth_waiting")
+        tr(
+          targetProvider === "codex_cli"
+            ? "ai_codex_oauth_waiting"
+            : (targetProvider === "openai_oauth" ? "ai_openai_oauth_waiting" : "ai_oauth_waiting")
+        )
       );
       try {
-        const res = await apiCall("POST", "/api/ai/oauth/start", {
+        const startBody = {
           provider: targetProvider,
           model: (payload.provider === targetProvider && payload.model) ? payload.model : undefined
-        });
+        };
+        if (targetProvider === "openai_oauth") {
+          startBody.oauth_client_id = payload.oauth_client_id;
+          if (payload.oauth_authorize_url) startBody.oauth_authorize_url = payload.oauth_authorize_url;
+          if (payload.oauth_token_url) startBody.oauth_token_url = payload.oauth_token_url;
+          if (payload.oauth_scopes) startBody.oauth_scopes = payload.oauth_scopes;
+        }
+        const res = await apiCall("POST", "/api/ai/oauth/start", startBody);
         if (res && (res.already_logged_in || (res.connected && targetProvider === "codex_cli"))) {
           this.stopOAuthPolling();
           await this.refreshConfig({ silent: true });
-          this.showProviderFeedback("ok", tr("ai_codex_oauth_connected"));
+          this.showProviderFeedback(
+            "ok",
+            tr(targetProvider === "openai_oauth" ? "ai_openai_oauth_connected" : "ai_codex_oauth_connected")
+          );
           return;
         }
         const authUrl = res && (res.auth_url || res.url);
@@ -1976,6 +2084,17 @@
         this.startOAuth("codex_cli");
         return;
       }
+      if (action === "openai_oauth") {
+        this.switchTab("providers");
+        this.selectedProvider = "openai_oauth";
+        this.legacyProvider = null;
+        this.syncProviderFormFromSelection({ resetDefaults: true });
+        this.renderLegacyBanner();
+        requestAnimationFrame(() => {
+          this.drawer?.querySelector("#rytmAiOAuthClientIdInput")?.focus();
+        });
+        return;
+      }
       if (action === "openai_api") {
         this.switchTab("providers");
         this.selectedProvider = "openai_api";
@@ -2067,7 +2186,11 @@
       if (step && step.kind === "oauth_connected") {
         this.stopOAuthPolling();
         const resolvedProvider = step.provider || this.config?.provider || this.selectedProvider || "codex_cli";
-        const okMsg = tr(resolvedProvider === "codex_cli" ? "ai_codex_oauth_connected" : "ai_oauth_connected");
+        const okMsg = tr(
+          resolvedProvider === "codex_cli"
+            ? "ai_codex_oauth_connected"
+            : (resolvedProvider === "openai_oauth" ? "ai_openai_oauth_connected" : "ai_oauth_connected")
+        );
         this.showProviderFeedback("ok", okMsg);
         Promise.resolve(this.refreshConfig({ silent: true }))
           .then(() => {
@@ -2242,6 +2365,13 @@
             titleKey: "ai_onboard_codex_title",
             descKey: "ai_onboard_codex_desc",
             btnKey: "ai_onboard_codex_btn"
+          },
+          {
+            id: "openai_oauth",
+            recommended: false,
+            titleKey: "ai_onboard_openai_oauth_title",
+            descKey: "ai_onboard_openai_oauth_desc",
+            btnKey: "ai_onboard_openai_oauth_btn"
           },
           {
             id: "openai_api",

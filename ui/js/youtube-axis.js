@@ -342,6 +342,8 @@
       this.cornerMiniActive = false;
       this.cornerMiniSlot = null;
       this.videoElRef = null;
+      this.companionAudioEl = null;
+      this.companionVideoId = null;
       this.loopSingle = false;
       this.streamPrefetchInflight = new Set();
       this.scrubbing = false;
@@ -516,6 +518,7 @@
       if (!this.cornerMiniActive) {
         this.stopSyncLoop();
         this.stopAudioTap();
+        this.stopCompanionAudio({ clearSrc: false });
       }
       cancelAnimationFrame(this.glowRaf);
       this.glowRaf = null;
@@ -668,6 +671,7 @@
       this.stream.activeFormat = null;
       this.stream.audioOnly = false;
       this.stream.triedGenericFallback = false;
+      this.stopCompanionAudio({ clearSrc: true });
       const resumedMs = (startPositionMs === null || startPositionMs === undefined)
         ? this.getResumeMs(id)
         : null;
@@ -956,7 +960,113 @@
       videoEl.playbackRate = this.playbackRate;
       videoEl.src = url;
       videoEl.load();
+      this.syncCompanionAudioForFormat(videoEl, this.stream.pendingSeekMs || 0);
       this.startSyncLoop();
+    }
+
+    shouldUseCompanionAudio() {
+      return (
+        !RYTM.api.previewMode &&
+        !this.isSyncedNative() &&
+        Boolean(this.currentVideo?.id) &&
+        Boolean(this.stream.activeFormat && this.stream.activeFormat.is_muxed === false)
+      );
+    }
+
+    ensureCompanionAudioEl() {
+      if (this.companionAudioEl && this.companionAudioEl.isConnected) {
+        return this.companionAudioEl;
+      }
+      let audio = document.getElementById("ytCompanionAudio");
+      if (!audio) {
+        audio = document.createElement("audio");
+        audio.id = "ytCompanionAudio";
+        audio.preload = "auto";
+        audio.style.display = "none";
+        document.body.appendChild(audio);
+      }
+      if (!audio.dataset.rytmBound) {
+        audio.dataset.rytmBound = "1";
+        audio.addEventListener("loadedmetadata", () => {
+          const videoEl = this.getVideoEl();
+          const targetSec = videoEl && Number.isFinite(videoEl.currentTime)
+            ? videoEl.currentTime
+            : ((this.stream.pendingSeekMs || 0) / 1000);
+          if (targetSec > 0 && Number.isFinite(audio.duration)) {
+            audio.currentTime = Math.min(audio.duration, targetSec);
+          }
+          if (videoEl) this.syncCompanionAudioState(videoEl);
+        });
+        audio.addEventListener("canplay", () => {
+          const videoEl = this.getVideoEl();
+          if (videoEl) this.syncCompanionAudioState(videoEl);
+        });
+      }
+      this.companionAudioEl = audio;
+      return audio;
+    }
+
+    stopCompanionAudio({ clearSrc = true } = {}) {
+      const audio = this.companionAudioEl || document.getElementById("ytCompanionAudio");
+      if (!audio) return;
+      try { audio.pause(); } catch (_) {}
+      if (clearSrc) {
+        this.companionVideoId = null;
+        try {
+          if (audio.hasAttribute("src")) {
+            audio.removeAttribute("src");
+            audio.load();
+          }
+        } catch (_) {}
+      }
+    }
+
+    syncCompanionAudioForFormat(videoEl, startPositionMs = 0) {
+      if (!this.shouldUseCompanionAudio()) {
+        this.stopCompanionAudio({ clearSrc: true });
+        return;
+      }
+      const audio = this.ensureCompanionAudioEl();
+      const targetUrl = RYTM.api.audioStreamUrl(this.currentVideo.id);
+      const targetId = this.currentVideo.id;
+      const alreadyLoaded = this.companionVideoId === targetId && audio.getAttribute("src") === targetUrl;
+      audio.defaultMuted = false;
+      audio.muted = Boolean(this.volumeState.muted);
+      audio.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
+      audio.playbackRate = this.playbackRate || 1.0;
+      if (!alreadyLoaded) {
+        this.companionVideoId = targetId;
+        audio.src = targetUrl;
+        audio.load();
+      } else if (Number.isFinite(audio.duration) && startPositionMs > 0 && Math.abs((audio.currentTime || 0) - startPositionMs / 1000) > 0.35) {
+        audio.currentTime = Math.min(audio.duration, startPositionMs / 1000);
+      }
+      if (videoEl) this.syncCompanionAudioState(videoEl);
+    }
+
+    syncCompanionAudioState(videoEl) {
+      if (!this.shouldUseCompanionAudio() || !videoEl) return;
+      const audio = this.ensureCompanionAudioEl();
+      if (!audio.getAttribute("src")) return;
+      audio.muted = Boolean(this.volumeState.muted);
+      audio.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
+      audio.playbackRate = this.playbackRate || 1.0;
+      if (
+        Number.isFinite(videoEl.currentTime) &&
+        audio.readyState >= 1 &&
+        Math.abs((audio.currentTime || 0) - videoEl.currentTime) > 0.35
+      ) {
+        const clamped = Number.isFinite(audio.duration)
+          ? Math.min(audio.duration, Math.max(0, videoEl.currentTime))
+          : Math.max(0, videoEl.currentTime);
+        try { audio.currentTime = clamped; } catch (_) {}
+      }
+      const shouldPlay = !videoEl.paused && !videoEl.ended && videoEl.readyState >= 2;
+      if (shouldPlay && audio.paused) {
+        audio.play().catch(() => {});
+      } else if (!shouldPlay && !audio.paused) {
+        try { audio.pause(); } catch (_) {}
+      }
     }
 
     applyAudioOwnershipToElement(videoEl) {
@@ -965,10 +1075,16 @@
         videoEl.defaultMuted = true;
         videoEl.muted = true;
         this.stopAudioTap();
+        this.stopCompanionAudio({ clearSrc: true });
+      } else if (this.shouldUseCompanionAudio()) {
+        videoEl.defaultMuted = true;
+        videoEl.muted = true;
+        this.stopAudioTap();
       } else {
         videoEl.defaultMuted = false;
         videoEl.muted = Boolean(this.volumeState.muted);
         videoEl.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
+        this.stopCompanionAudio({ clearSrc: true });
       }
     }
 
@@ -1086,6 +1202,7 @@
       oldEl.querySelectorAll("track").forEach((t) => stage.appendChild(t));
       stage.querySelectorAll("track").forEach((t) => { if (t.track) t.track.mode = "hidden"; });
       this.applyAudioOwnershipToElement(stage);
+      this.syncCompanionAudioForFormat(stage, this.getCurrentPositionMs());
       this.stream.pendingSeekMs = null;
       if (wasPlaying) this.stream.pendingAutoplay = true;
       try { oldEl.cancelVideoFrameCallback?.(this.sync.rvfcId); } catch (_) {}
@@ -1124,16 +1241,21 @@
         return;
       }
 
-      // If candidates exhausted (or catalog failed), try one unpinned generic progressive fallback before audio-only.
-      if (this.stream.candidates.length > 0 && !this.stream.triedGenericFallback) {
+      // If candidates exhausted (or catalog failed), try one unpinned generic fallback before failing.
+      if (!this.stream.triedGenericFallback) {
         this.stream.triedGenericFallback = true;
-        this.stream.candidates.push({ format: { height: 360, codec: "avc1", is_muxed: true }, capability: { supported: true } });
+        const hasCatalogMuxed = Boolean(this.stream.catalog?.formats?.some((f) => f && f.is_muxed));
+        this.stream.candidates.push({
+          format: { height: 0, codec: "avc1", is_muxed: hasCatalogMuxed },
+          capability: { supported: true }
+        });
         this.bindCandidateAt(this.stream.candidates.length - 1, resumeMs, seq, this.isBackendOrLocalPlaying());
         return;
       }
 
       this.stream.audioOnly = true;
       this.stopSyncLoop();
+      this.stopCompanionAudio({ clearSrc: true });
       const msg = this.isSyncedNative()
         ? tr("yt_audio_only_synced", "Video stream unavailable — Native Rust audio continues playing.")
         : tr("yt_video_error", "Video stream failed to load.");
@@ -1492,8 +1614,14 @@
 
       const videoEl = this.getVideoEl();
       if (videoEl && !RYTM.api.previewMode && !this.isSyncedNative()) {
-        videoEl.muted = Boolean(this.volumeState.muted);
-        videoEl.volume = this.volumeState.volume;
+        if (!this.shouldUseCompanionAudio()) {
+          videoEl.muted = Boolean(this.volumeState.muted);
+          videoEl.volume = this.volumeState.volume;
+        }
+        if (this.companionAudioEl && this.shouldUseCompanionAudio()) {
+          this.companionAudioEl.muted = Boolean(this.volumeState.muted);
+          this.companionAudioEl.volume = this.volumeState.volume;
+        }
       }
       this.syncVolumeUi();
       RYTM.api.setVolume({
@@ -1526,6 +1654,9 @@
       this.playbackRate = next;
       const videoEl = this.getVideoEl();
       if (videoEl) videoEl.playbackRate = next;
+      if (this.companionAudioEl && this.shouldUseCompanionAudio()) {
+        this.companionAudioEl.playbackRate = next;
+      }
       const rateSel = this.root?.querySelector("#ytRateSelect");
       if (rateSel) rateSel.value = String(next);
       RYTM.api.setVolume({ playback_rate: next }).catch(() => {});
@@ -1947,8 +2078,11 @@
                   <select class="tb-pill-btn" id="ytRateSelect" aria-label="Playback Rate" style="cursor:pointer">
                     ${RATES.map((r) => `<option value="${r}">${r.toFixed(2).replace(/\.00$/, "")}×</option>`).join("")}
                   </select>
-                  <button class="btn btn-sm" id="ytAbBtn" type="button"></button>
-                  <button class="btn btn-sm" id="ytLoopBtn" type="button" title="Loop Video (Shift+L)">↻</button>
+                  <div class="yt-ab-group">
+                    <button class="btn btn-sm" id="ytAbBtn" type="button"></button>
+                    <button class="btn btn-sm hidden" id="ytAbCancelBtn" type="button">${escapeHtml(tr("ab_cancel", "Cancel"))}</button>
+                  </div>
+                  <button class="btn btn-sm" id="ytLoopBtn" type="button" title="${escapeAttr(tr("yt_loop_off", "Loop Off"))} (Shift+L)">${escapeHtml(tr("yt_loop_off", "Loop Off"))}</button>
                   <button class="btn btn-sm" id="ytCcBtn" type="button" title="Captions (C)">CC</button>
                   <select class="tb-pill-btn hidden" id="ytCcLangSelect" aria-label="Caption Language" style="cursor:pointer"></select>
                   <button class="btn btn-sm" id="ytPipBtn" type="button" title="Picture-in-Picture">PiP</button>
@@ -2041,12 +2175,7 @@
         wlBtn.textContent = isSaved ? tr("yt_saved", "Saved") : tr("yt_save_later", "Watch Later");
       }
 
-      const abBtn = this.root.querySelector("#ytAbBtn");
-      if (abBtn) {
-        abBtn.textContent = this.abLoop
-          ? tr("yt_ab_clear", "Clear A-B")
-          : (this.pendingA !== null ? tr("yt_ab_set_b", "Set B") : tr("yt_ab_set_a", "Set A"));
-      }
+      this.syncAbLoopUi();
 
       const handoffLbl = this.root.querySelector("#ytHandoffLabel");
       if (handoffLbl) handoffLbl.textContent = tr("yt_handoff_music", "Switch to Music (M)");
@@ -2120,9 +2249,33 @@
       this.syncLoopUi();
     }
 
+    syncAbLoopUi() {
+      const abBtn = this.root?.querySelector("#ytAbBtn");
+      const cancelBtn = this.root?.querySelector("#ytAbCancelBtn");
+      const active = Boolean(this.abLoop);
+      const pending = this.pendingA !== null && !active;
+      if (abBtn) {
+        abBtn.textContent = active
+          ? tr("yt_ab_clear", "Clear A-B")
+          : (pending ? tr("yt_ab_set_b", "Set B") : tr("yt_ab_set_a", "Set A"));
+        abBtn.classList.toggle("active", active || pending);
+        abBtn.classList.toggle("btn-accent", active || pending);
+      }
+      if (cancelBtn) {
+        cancelBtn.textContent = tr("ab_cancel", "Cancel");
+        cancelBtn.classList.toggle("hidden", !pending);
+      }
+    }
+
     syncLoopUi() {
       const loopBtn = this.root?.querySelector("#ytLoopBtn");
-      if (loopBtn) loopBtn.classList.toggle("btn-accent", Boolean(this.loopSingle));
+      if (!loopBtn) return;
+      const active = Boolean(this.loopSingle);
+      loopBtn.classList.toggle("active", active);
+      loopBtn.classList.toggle("btn-accent", active);
+      const label = active ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off");
+      loopBtn.textContent = label;
+      loopBtn.title = `${label} (Shift+L)`;
     }
 
     syncVolumeUi() {
@@ -2200,6 +2353,7 @@
 
       this.root.querySelector("#ytRetryBtn")?.addEventListener("click", () => {
         if (!this.currentVideo) return;
+        STREAM_CATALOG_CACHE.delete(this.currentVideo.id);
         const pos = this.getCurrentPositionMs();
         this.stream.triedGenericFallback = false;
         this.loadVideoById(this.currentVideo.id, pos, { notifyBackend: true, videoHint: this.currentVideo });
@@ -2266,8 +2420,7 @@
         this.setPlaybackRate(Number(e.target.value) || 1.0);
       });
 
-      this.root.querySelector("#ytAbBtn")?.addEventListener("click", async (e) => {
-        const btn = e.currentTarget;
+      this.root.querySelector("#ytAbBtn")?.addEventListener("click", async () => {
         const nowMs = this.getCurrentPositionMs();
         const prevAb = this.abLoop ? [...this.abLoop] : null;
         const prevPendingA = this.pendingA;
@@ -2290,9 +2443,14 @@
           this.pendingA = prevPendingA;
           this.hooks.toast?.("error", err?.message || String(err));
         }
-        btn.textContent = this.abLoop
-          ? tr("yt_ab_clear", "Clear A-B")
-          : (this.pendingA !== null ? tr("yt_ab_set_b", "Set B") : tr("yt_ab_set_a", "Set A"));
+        this.syncAbLoopUi();
+        this.renderScrubMarkers();
+      });
+
+      this.root.querySelector("#ytAbCancelBtn")?.addEventListener("click", () => {
+        if (this.pendingA === null) return;
+        this.pendingA = null;
+        this.syncAbLoopUi();
         this.renderScrubMarkers();
       });
 
@@ -2382,19 +2540,23 @@
       videoEl.addEventListener("canplay", () => {
         this.setOverlayState({ loading: false, error: null });
         this.maybeAutoplayVideo(videoEl);
+        this.syncCompanionAudioState(videoEl);
       });
       videoEl.addEventListener("playing", () => {
         this.setOverlayState({ loading: false, error: null });
         this.syncPlayPauseUi();
         this.ensureAudioTap();
+        this.syncCompanionAudioState(videoEl);
       });
       videoEl.addEventListener("waiting", () => {
         if (!this.stream.audioOnly) this.setOverlayState({ loading: true, error: null });
+        this.syncCompanionAudioState(videoEl);
       });
       videoEl.addEventListener("stalled", () => {
         if (!this.stream.audioOnly && videoEl.readyState < 3) {
           this.setOverlayState({ loading: true, error: null });
         }
+        this.syncCompanionAudioState(videoEl);
       });
       videoEl.addEventListener("progress", () => this.updateBufferedHud());
       videoEl.addEventListener("timeupdate", () => {
@@ -2403,16 +2565,22 @@
         if (this.abLoop && posMs >= this.abLoop[1]) {
           videoEl.currentTime = this.abLoop[0] / 1000;
         }
+        this.syncCompanionAudioState(videoEl);
         this.checkSponsorBlock(posMs);
         this.updateTimelineHud();
       });
+      videoEl.addEventListener("seeking", () => this.syncCompanionAudioState(videoEl));
+      videoEl.addEventListener("seeked", () => this.syncCompanionAudioState(videoEl));
+      videoEl.addEventListener("ratechange", () => this.syncCompanionAudioState(videoEl));
       videoEl.addEventListener("play", () => {
         this.syncPlayPauseUi();
         this.ensureAudioTap();
+        this.syncCompanionAudioState(videoEl);
       });
       videoEl.addEventListener("pause", () => {
         this.syncPlayPauseUi();
         this.stopAudioTap();
+        this.syncCompanionAudioState(videoEl);
         this.saveCurrentProgress(true);
       });
       videoEl.addEventListener("ended", () => {

@@ -271,14 +271,20 @@ impl ServerState {
             return;
         }
         let range = format!("bytes=0-{}", VIDEO_PRIMER_MAX_ENTRY_BYTES - 1);
-        let upstream = match self
+        let mut request = self
             .http
             .get(&resolution.url)
             .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::RANGE, range)
-            .send()
-            .await
+            .header(header::RANGE, range);
+        if let Some(ua) = resolution
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
+            request = request.header(header::USER_AGENT, ua);
+        }
+        let upstream = match request.send().await {
             Ok(upstream) => upstream,
             Err(error) => {
                 tracing::debug!(%id, %error, "video primer fetch failed");

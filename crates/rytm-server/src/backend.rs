@@ -107,6 +107,9 @@ pub struct StreamResolution {
     /// `true` when the resolved URL is an HLS manifest rather than a direct byte stream.
     #[serde(default)]
     pub is_hls: bool,
+    /// Upstream `User-Agent` header required when proxying this stream URL.
+    #[serde(default)]
+    pub user_agent: Option<String>,
 }
 
 /// Current audio output device selection and available hardware endpoints.

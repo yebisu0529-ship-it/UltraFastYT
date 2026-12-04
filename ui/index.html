@@ -100,9 +100,9 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
             <span data-i18n="nav_explore">Explore &amp; Charts</span>
           </button>
-          <button class="nav-item" data-view="stage" type="button" title="Immersive Stage" data-i18n-title="nav_stage">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg>
-            <span data-i18n="nav_stage">Immersive Stage</span>
+          <button class="nav-item" data-view="stage" type="button" title="Lyrics Player" data-i18n-title="nav_stage">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <span data-i18n="nav_stage">Lyrics Player</span>
           </button>
           <button class="nav-item" data-view="eq" type="button" title="10-Band EQ" data-i18n-title="nav_eq">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/></svg>
@@ -265,6 +265,7 @@
         <button class="ctrl-btn" id="dockShuffleBtn" type="button" title="Shuffle" data-i18n-title="dock_shuffle">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
         </button>
+        <span class="dock-divider" aria-hidden="true"></span>
         <button class="ctrl-btn" id="dockPrevBtn" type="button" title="Previous" data-i18n-title="dock_prev">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
         </button>
@@ -274,9 +275,17 @@
         <button class="ctrl-btn" id="dockNextBtn" type="button" title="Next" data-i18n-title="dock_next">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
         </button>
-        <button class="ctrl-btn" id="dockRepeatBtn" type="button" title="Repeat" data-i18n-title="dock_repeat">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
-        </button>
+        <span class="dock-divider" aria-hidden="true"></span>
+        <div class="dock-repeat-anchor" id="dockRepeatAnchor">
+          <button class="ctrl-btn dock-repeat-pill" id="dockRepeatBtn" type="button" title="Repeat" data-i18n-title="dock_repeat" aria-haspopup="dialog" aria-expanded="false" data-repeat="off">
+            <span class="dock-repeat-icon" id="dockRepeatIcon">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+            </span>
+            <span class="dock-repeat-label" id="dockRepeatLabel" data-i18n="repeat_short_off">Off</span>
+            <span class="dock-ab-dot hidden" id="dockAbDot">A-B</span>
+          </button>
+          <div class="repeat-mode-popover" id="repeatModePopover" role="dialog" aria-label="Repeat Settings" data-i18n-aria-label="repeat_menu_title"></div>
+        </div>
       </div>
       <div class="dock-scrub-row">
         <span id="dockCurTime">0:00</span>
@@ -298,7 +307,7 @@
         </button>
         <div class="sleep-timer-popover" id="sleepTimerPopover" role="dialog" aria-label="Sleep Timer" data-i18n-aria-label="sleep_title"></div>
       </div>
-      <button class="ctrl-btn" id="dockStageBtn" type="button" title="Lyrics &amp; Stage (L)" data-i18n-title="dock_stage">
+      <button class="ctrl-btn" id="dockStageBtn" type="button" title="Lyrics Player (L)" data-i18n-title="dock_stage">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h12M4 18h8"/></svg>
       </button>
       <button class="ctrl-btn" id="dockEqBtn" type="button" title="10-Band EQ (E)" data-i18n-title="dock_eq">

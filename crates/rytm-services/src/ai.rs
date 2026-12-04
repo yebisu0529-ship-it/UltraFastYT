@@ -820,7 +820,7 @@ impl OAuthPkceSession {
                     let resp = callback_html_response(
                         "200 OK",
                         "Authorization complete",
-                        "You have signed in successfully. You can close this browser tab and return to KODAMA.",
+                        "You have signed in successfully. You can close this browser tab and return to UltraFastYT.",
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
                     let _ = stream.shutdown().await;
@@ -830,7 +830,7 @@ impl OAuthPkceSession {
                     let resp = callback_html_response(
                         "400 Bad Request",
                         "Authorization failed",
-                        "Authorization did not complete. You can close this browser tab and retry from KODAMA.",
+                        "Authorization did not complete. You can close this browser tab and retry from UltraFastYT.",
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
                     let _ = stream.shutdown().await;

@@ -2254,6 +2254,7 @@ impl RytmBackend for MockBackend {
                 is_video,
                 itag,
                 is_hls: false,
+                user_agent: None,
             })
         })
     }

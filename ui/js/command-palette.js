@@ -325,7 +325,7 @@
             ]
           : []),
         { title: tr("discover_title", "Discovery Lab (Unheard Music & Popular Mixes)"), meta: tr("nav_discover", "Discover"), keywords: "discover unheard mixes radar", run: () => this.hooks.navigate && this.hooks.navigate("discover") },
-        { title: tr("stage_title", "Immersive Stage & Lyrics"), meta: "L", keywords: "stage lyrics", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
+        { title: tr("stage_title", "Lyrics Player"), meta: "L", keywords: "lyrics player stage 歌詞付き再生 歌詞", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
         { title: tr("eq_title", "10-Band Parametric EQ Studio"), meta: "E", keywords: "eq equalizer bass", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
         { title: tr("cmd_toggle_mini", "Toggle Mini-Player (360×112)"), meta: "F", keywords: "mini player compact", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
         {

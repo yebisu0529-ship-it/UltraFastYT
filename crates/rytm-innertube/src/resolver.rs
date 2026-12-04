@@ -67,6 +67,9 @@ pub struct ResolvedStream {
     pub itag: Option<u32>,
     #[serde(default)]
     pub is_hls: bool,
+    /// Upstream User-Agent associated with the resolved client URL.
+    #[serde(default)]
+    pub user_agent: Option<String>,
 }
 
 /// Optional configuration for the resolver.
@@ -841,12 +844,90 @@ impl StreamResolver {
             };
             return Err(InnerTubeError::NoStream(detail));
         }
-        let candidates = candidates_from_player(&root);
+        let candidates = candidates_from_player_with_ua(&root, Some(spec.ua));
         if candidates.is_empty() {
             return Err(InnerTubeError::NoStream(video_id.to_string()));
         }
         let captions = extract_captions_from_player(&root);
         Ok((candidates, captions))
+    }
+
+    async fn probe_url_reachable(&self, url: &str, user_agent: Option<&str>) -> bool {
+        let mut req = self
+            .http
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .timeout(Duration::from_secs(4));
+        if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Probe one direct HTTP(S) candidate before caching a client's catalog so
+    /// 403/broken clients (for instance signed-in endpoints returning stale URLs)
+    /// fall through to the next playable client.
+    async fn probe_stream_reachable(&self, candidates: &[StreamCandidate]) -> bool {
+        let direct_video: Vec<StreamCandidate> = candidates
+            .iter()
+            .filter(|c| {
+                !c.is_hls
+                    && c.has_video
+                    && (c.url.starts_with("http://") || c.url.starts_with("https://"))
+            })
+            .cloned()
+            .collect();
+        let probe_stream = select_video_with_max_height(&direct_video, 1080).or_else(|| {
+            let direct_audio: Vec<StreamCandidate> = candidates
+                .iter()
+                .filter(|c| {
+                    !c.is_hls
+                        && c.has_audio
+                        && (c.url.starts_with("http://") || c.url.starts_with("https://"))
+                })
+                .cloned()
+                .collect();
+            select_best_audio_candidate(&direct_audio).map(|c| to_resolved(c, false))
+        });
+        let Some(stream) = probe_stream else {
+            return false;
+        };
+        self.probe_url_reachable(&stream.url, stream.user_agent.as_deref())
+            .await
+    }
+
+    async fn accept_verified_catalog(
+        &self,
+        client: &str,
+        video_id: &str,
+        candidates: Vec<StreamCandidate>,
+        captions: Vec<CaptionTrack>,
+        hls_fallback: &mut Option<(Vec<StreamCandidate>, Vec<CaptionTrack>)>,
+    ) -> Option<CatalogCacheEntry> {
+        let has_direct = candidates.iter().any(|c| !c.is_hls && !c.url.is_empty());
+        if !has_direct {
+            if hls_fallback.is_none() {
+                *hls_fallback = Some((candidates, captions));
+            }
+            return None;
+        }
+        if self.probe_stream_reachable(&candidates).await {
+            let entry = self.make_catalog_entry(candidates, captions);
+            self.catalog_cache_store(video_id.to_string(), entry.clone());
+            return Some(entry);
+        }
+        tracing::debug!(
+            client,
+            video_id,
+            "innertube client returned unreachable stream URL; trying next client"
+        );
+        None
     }
 
     async fn resolve_innertube_catalog(&self, video_id: &str) -> Result<CatalogCacheEntry> {
@@ -856,11 +937,12 @@ impl StreamResolver {
         // preferred over a generic last error when every client fails.
         let mut premium_err: Option<InnerTubeError> = None;
         let mut last_err: Option<InnerTubeError> = None;
+        let mut hls_fallback: Option<(Vec<StreamCandidate>, Vec<CaptionTrack>)> = None;
 
         if let Some(session) = auth.as_ref() {
             // Signed in: the authenticated TV / visionOS / Music clients
             // first — they are the ones that can play Music-Premium-only
-            // tracks. Stop as soon as playable formats come back.
+            // tracks. Stop as soon as playable direct formats verify reachable.
             for &spec in AUTH_PLAYER_CLIENTS {
                 if !spec.allow_auth {
                     continue;
@@ -878,9 +960,19 @@ impl StreamResolver {
                     .await
                 {
                     Ok((candidates, captions)) => {
-                        let entry = self.make_catalog_entry(candidates, captions);
-                        self.catalog_cache_store(video_id.to_string(), entry.clone());
-                        return Ok(entry);
+                        if let Some(entry) = self
+                            .accept_verified_catalog(
+                                spec.client,
+                                video_id,
+                                candidates,
+                                captions,
+                                &mut hls_fallback,
+                            )
+                            .await
+                        {
+                            return Ok(entry);
+                        }
+                        last_err = Some(InnerTubeError::HttpStatus(403));
                     }
                     Err(e) => {
                         if is_premium_playability_error(&e) {
@@ -906,12 +998,27 @@ impl StreamResolver {
             };
             match self.try_innertube_client(video_id, spec, None, vd).await {
                 Ok((candidates, captions)) => {
-                    let entry = self.make_catalog_entry(candidates, captions);
-                    self.catalog_cache_store(video_id.to_string(), entry.clone());
-                    return Ok(entry);
+                    if let Some(entry) = self
+                        .accept_verified_catalog(
+                            spec.client,
+                            video_id,
+                            candidates,
+                            captions,
+                            &mut hls_fallback,
+                        )
+                        .await
+                    {
+                        return Ok(entry);
+                    }
+                    last_err = Some(InnerTubeError::HttpStatus(403));
                 }
                 Err(e) => last_err = Some(e),
             }
+        }
+        if let Some((candidates, captions)) = hls_fallback {
+            let entry = self.make_catalog_entry(candidates, captions);
+            self.catalog_cache_store(video_id.to_string(), entry.clone());
+            return Ok(entry);
         }
         Err(premium_err
             .or(last_err)
@@ -1443,6 +1550,7 @@ pub(crate) struct StreamCandidate {
     pub sample_rate: Option<u32>,
     pub loudness_lkfs: Option<f32>,
     pub audio_is_default: bool,
+    pub user_agent: Option<String>,
 }
 
 fn value_f32(v: &Value) -> Option<f32> {
@@ -1655,7 +1763,19 @@ pub(crate) fn ensure_vtt_format_url(base_url: &str) -> String {
 ///
 /// Ciphered formats (`signatureCipher` / `cipher` / `s`) are skipped: tier 1
 /// only returns URLs that play without client-side deobfuscation.
+#[cfg(test)]
 pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
+    candidates_from_player_with_ua(root, None)
+}
+
+pub(crate) fn candidates_from_player_with_ua(
+    root: &Value,
+    user_agent: Option<&str>,
+) -> Vec<StreamCandidate> {
+    let ua = user_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let loudness_lkfs = extract_player_loudness_lkfs(root);
     let mut out = Vec::new();
     for key in ["formats", "adaptiveFormats"] {
@@ -1697,6 +1817,7 @@ pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
                 sample_rate: f.get("audioSampleRate").and_then(value_u32),
                 loudness_lkfs,
                 audio_is_default: parse_audio_is_default(f),
+                user_agent: ua.clone(),
             });
         }
     }
@@ -1706,14 +1827,18 @@ pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
 /// Extract candidates from a yt-dlp `-J` JSON dump (formats + top-level +
 /// `requested_formats` for merged selections).
 pub(crate) fn candidates_from_ytdlp(root: &Value) -> Vec<StreamCandidate> {
+    let default_ua = root
+        .get("http_headers")
+        .and_then(|h| h.get("User-Agent"))
+        .and_then(Value::as_str);
     let mut out = Vec::new();
-    if let Some(c) = ytdlp_format_candidate(root) {
+    if let Some(c) = ytdlp_format_candidate(root, default_ua) {
         out.push(c);
     }
     for key in ["requested_formats", "formats"] {
         if let Some(arr) = root.get(key).and_then(Value::as_array) {
             for f in arr {
-                if let Some(c) = ytdlp_format_candidate(f) {
+                if let Some(c) = ytdlp_format_candidate(f, default_ua) {
                     out.push(c);
                 }
             }
@@ -1722,7 +1847,7 @@ pub(crate) fn candidates_from_ytdlp(root: &Value) -> Vec<StreamCandidate> {
     out
 }
 
-fn ytdlp_format_candidate(f: &Value) -> Option<StreamCandidate> {
+fn ytdlp_format_candidate(f: &Value, default_ua: Option<&str>) -> Option<StreamCandidate> {
     let url = f
         .get("url")
         .and_then(Value::as_str)
@@ -1754,6 +1879,14 @@ fn ytdlp_format_candidate(f: &Value) -> Option<StreamCandidate> {
     } else {
         acodec.to_string()
     };
+    let user_agent = f
+        .get("http_headers")
+        .and_then(|h| h.get("User-Agent"))
+        .and_then(Value::as_str)
+        .or(default_ua)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Some(StreamCandidate {
         itag: f
             .get("format_id")
@@ -1777,6 +1910,7 @@ fn ytdlp_format_candidate(f: &Value) -> Option<StreamCandidate> {
         sample_rate: f.get("asr").and_then(value_u32),
         loudness_lkfs: None,
         audio_is_default: true,
+        user_agent,
     })
 }
 
@@ -1852,6 +1986,7 @@ pub(crate) fn candidates_from_invidious(root: &Value) -> Vec<StreamCandidate> {
                 sample_rate: f.get("audioSampleRate").and_then(value_u32),
                 loudness_lkfs: None,
                 audio_is_default: true,
+                user_agent: None,
             });
         }
     }
@@ -2166,6 +2301,7 @@ fn to_resolved(c: &StreamCandidate, is_video: bool) -> ResolvedStream {
         loudness_lkfs: c.loudness_lkfs,
         itag: (c.itag != 0).then_some(c.itag),
         is_hls: c.is_hls,
+        user_agent: c.user_agent.clone(),
     }
 }
 
@@ -2192,6 +2328,7 @@ mod tests {
             loudness_lkfs: None,
             itag: Some(140),
             is_hls: false,
+            user_agent: None,
         }
     }
 
@@ -2262,6 +2399,7 @@ mod tests {
             sample_rate: Some(48_000),
             loudness_lkfs: None,
             audio_is_default: true,
+            user_agent: None,
         };
 
         let opus_774 = cand("https://opus-774", "audio/webm", "opus", 256_000, false);
@@ -2416,6 +2554,7 @@ mod tests {
             sample_rate: None,
             loudness_lkfs: None,
             audio_is_default: true,
+            user_agent: None,
         }];
         assert!(select_stream(&cands, false).is_none());
         assert!(select_stream(&cands, true).is_some());
@@ -2849,6 +2988,7 @@ mod tests {
             sample_rate: Some(48_000),
             loudness_lkfs: None,
             audio_is_default: true,
+            user_agent: None,
         };
 
         // Quiet acoustic track VBR dips: 774 at 185k still beats 141 at 256k;
@@ -2906,6 +3046,7 @@ mod tests {
             sample_rate: None,
             loudness_lkfs: None,
             audio_is_default: true,
+            user_agent: None,
         };
         let hls_audio = StreamCandidate {
             itag: 140,
@@ -2923,8 +3064,94 @@ mod tests {
             sample_rate: Some(44_100),
             loudness_lkfs: None,
             audio_is_default: true,
+            user_agent: None,
         };
         let picked = select_stream(&[video_only, hls_audio], false).expect("hls audio fallback");
         assert_eq!(picked.url, "https://hls-audio");
+    }
+
+    #[test]
+    fn candidates_extract_user_agent_from_player_and_ytdlp() {
+        let player_cands = candidates_from_player_with_ua(&player_fixture(), Some(IOS_UA));
+        assert!(!player_cands.is_empty());
+        assert!(player_cands
+            .iter()
+            .all(|c| c.user_agent.as_deref() == Some(IOS_UA)));
+
+        let yt_root = json!({
+            "http_headers": { "User-Agent": "RootUA/1.0" },
+            "formats": [
+                {
+                    "format_id": "137",
+                    "url": "https://yt-video",
+                    "ext": "mp4",
+                    "vcodec": "avc1.640028",
+                    "acodec": "none",
+                    "height": 1080
+                },
+                {
+                    "format_id": "140",
+                    "url": "https://yt-audio",
+                    "ext": "m4a",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "http_headers": { "User-Agent": "FormatUA/2.0" }
+                }
+            ]
+        });
+        let yt_cands = candidates_from_ytdlp(&yt_root);
+        let c137 = yt_cands.iter().find(|c| c.itag == 137).unwrap();
+        let c140 = yt_cands.iter().find(|c| c.itag == 140).unwrap();
+        assert_eq!(c137.user_agent.as_deref(), Some("RootUA/1.0"));
+        assert_eq!(c140.user_agent.as_deref(), Some("FormatUA/2.0"));
+    }
+
+    #[tokio::test]
+    async fn probe_stream_reachable_forwards_user_agent_and_rejects_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = if req.contains("user-agent: custom-client-ua/9.0") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/10\r\nConnection: close\r\n\r\na"
+                } else {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        let make_cand = |ua: Option<&str>| StreamCandidate {
+            itag: 137,
+            url: format!("http://127.0.0.1:{port}/videoplayback"),
+            mime_type: "video/mp4".into(),
+            codec: "avc1.640028".into(),
+            bitrate: 2_000_000,
+            content_length: Some(10),
+            has_audio: false,
+            has_video: true,
+            height: Some(1080),
+            width: Some(1920),
+            fps: Some(30),
+            is_hls: false,
+            sample_rate: None,
+            loudness_lkfs: None,
+            audio_is_default: true,
+            user_agent: ua.map(str::to_string),
+        };
+
+        assert!(!resolver.probe_stream_reachable(&[make_cand(Some("WrongUA/1.0"))]).await);
+        assert!(resolver.probe_stream_reachable(&[make_cand(Some("custom-client-ua/9.0"))]).await);
+        let _ = server.await;
     }
 }

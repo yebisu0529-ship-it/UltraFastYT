@@ -86,8 +86,12 @@ async fn send_upstream_request(
     url: &str,
     id: &str,
     range_header: Option<&str>,
+    user_agent: Option<&str>,
 ) -> Result<reqwest::Response, BackendError> {
     let mut request = http.get(url).header(header::ACCEPT_ENCODING, "identity");
+    if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        request = request.header(header::USER_AGENT, ua);
+    }
     if let Some(range) = range_header {
         request = request.header(header::RANGE, range);
     }
@@ -160,11 +164,22 @@ async fn stream_media(
         }
     }
 
-    // 3. Resolve and proxy upstream (with one-shot 403/410 self-healing).
-    let mut resolution: StreamResolution = state
+    // 3. Resolve and proxy upstream (with one-shot 403/410 self-healing + itag fallback).
+    let mut resolution: StreamResolution = match state
         .backend
         .resolve_stream_ex(id.to_string(), is_video, itag, max_height)
-        .await?;
+        .await
+    {
+        Ok(res) => res,
+        Err(err) if is_video && itag.is_some() => {
+            tracing::warn!(%id, ?itag, error = %err, "pinned video itag unavailable; falling back to default format");
+            state
+                .backend
+                .resolve_stream_ex(id.to_string(), is_video, None, max_height)
+                .await?
+        }
+        Err(err) => return Err(err),
+    };
     if resolution.is_hls {
         return Ok(hls_not_implemented_response());
     }
@@ -174,6 +189,7 @@ async fn stream_media(
         &resolution.url,
         id,
         range_header.as_deref(),
+        resolution.user_agent.as_deref(),
     )
     .await?;
 
@@ -190,10 +206,21 @@ async fn stream_media(
             .backend
             .invalidate_stream(id.to_string(), is_video)
             .await?;
-        resolution = state
+        resolution = match state
             .backend
             .resolve_stream_ex(id.to_string(), is_video, itag, max_height)
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) if is_video && itag.is_some() => {
+                tracing::warn!(%id, ?itag, error = %err, "pinned video itag missing after invalidation; retrying default format");
+                state
+                    .backend
+                    .resolve_stream_ex(id.to_string(), is_video, None, max_height)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         if resolution.is_hls {
             return Ok(hls_not_implemented_response());
         }
@@ -202,8 +229,38 @@ async fn stream_media(
             &resolution.url,
             id,
             range_header.as_deref(),
+            resolution.user_agent.as_deref(),
         )
         .await?;
+
+        if matches!(
+            upstream.status(),
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::GONE
+        ) && is_video
+            && itag.is_some()
+        {
+            tracing::warn!(
+                %id,
+                ?itag,
+                status = %upstream.status(),
+                "pinned video itag still rejected after invalidation; retrying default format"
+            );
+            resolution = state
+                .backend
+                .resolve_stream_ex(id.to_string(), is_video, None, max_height)
+                .await?;
+            if resolution.is_hls {
+                return Ok(hls_not_implemented_response());
+            }
+            upstream = send_upstream_request(
+                &state.http,
+                &resolution.url,
+                id,
+                range_header.as_deref(),
+                resolution.user_agent.as_deref(),
+            )
+            .await?;
+        }
     }
 
     let mime = format_content_type(&resolution.mime_type, &resolution.codec);
@@ -406,7 +463,13 @@ async fn serve_primer_open(
 
     // Fetch only the missing tail from upstream.
     let tail_range = format!("bytes={}-", cached.bytes.len());
-    let upstream = send_upstream_request(&state.http, &resolution.url, id, Some(&tail_range))
+    let upstream = send_upstream_request(
+        &state.http,
+        &resolution.url,
+        id,
+        Some(&tail_range),
+        resolution.user_agent.as_deref(),
+    )
         .await
         .ok()?;
     if upstream.status() != reqwest::StatusCode::PARTIAL_CONTENT {
