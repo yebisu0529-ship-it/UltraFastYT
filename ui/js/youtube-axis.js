@@ -1545,30 +1545,53 @@
       const entering = !document.fullscreenElement;
       RYTM.api?.ipc?.("fullscreen", { enabled: entering });
       if (!entering) {
-        document.exitFullscreen?.().catch(() => {});
+        document.exitFullscreen?.().catch((err) => {
+          this.hooks.toast?.("warn", err?.message || "Fullscreen exit unavailable");
+        });
       } else if (frame.requestFullscreen) {
-        frame.requestFullscreen().catch(() => {});
+        frame.requestFullscreen().catch((err) => {
+          this.hooks.toast?.("warn", err?.message || (RYTM.i18n?.getLocale?.() === "ja" ? "フルスクリーンに切り替えできません" : "Fullscreen is unavailable here"));
+        });
+      } else {
+        this.hooks.toast?.("info", RYTM.i18n?.getLocale?.() === "ja" ? "フルスクリーンに対応していません" : "Fullscreen API unavailable");
       }
     }
 
     async togglePip() {
+      const isJa = RYTM.i18n?.getLocale?.() === "ja";
       const videoEl = this.getVideoEl();
-      if (!videoEl || RYTM.api.previewMode) return;
+      if (!videoEl || RYTM.api.previewMode) {
+        this.hooks.toast?.("info", isJa ? "プレビューモードではピクチャインピクチャを利用できません" : "Picture-in-Picture is unavailable in preview mode");
+        return;
+      }
       try {
         if (document.pictureInPictureElement) {
           await document.exitPictureInPicture();
-        } else if (document.pictureInPictureEnabled && videoEl.requestPictureInPicture && videoEl.readyState >= 1) {
+        } else if (!document.pictureInPictureEnabled || !videoEl.requestPictureInPicture) {
+          this.hooks.toast?.("info", isJa ? "この環境ではピクチャインピクチャに対応していません" : "Picture-in-Picture is not supported here");
+        } else if (videoEl.readyState < 1) {
+          this.hooks.toast?.("info", isJa ? "動画ストリームを読み込み中です" : "Video stream is still loading");
+        } else {
           await videoEl.requestPictureInPicture();
         }
-      } catch (_) {}
+      } catch (err) {
+        this.hooks.toast?.("warn", err?.message || (isJa ? "ピクチャインピクチャを開けませんでした" : "Could not enter Picture-in-Picture"));
+      }
     }
 
     async toggleCaptions(forceLang = null) {
+      const isJa = RYTM.i18n?.getLocale?.() === "ja";
       if (forceLang !== null) {
         this.captions.activeLang = forceLang;
         this.captions.enabled = true;
       } else {
         this.captions.enabled = !this.captions.enabled;
+      }
+      if (this.captions.enabled && !this.captions.tracks.length) {
+        this.captions.enabled = false;
+        this.syncCaptionControls();
+        this.hooks.toast?.("info", isJa ? "この動画には利用可能な字幕がありません" : "No captions available for this video");
+        return;
       }
       if (this.captions.enabled && !this.captions.activeLang && this.captions.tracks.length) {
         const locale = (RYTM.i18n?.getLocale?.() || "en").slice(0, 2);
@@ -1912,7 +1935,7 @@
                 <div class="yt-controls-group">
                   <button class="btn btn-sm btn-accent" id="ytPlayPauseBtn" type="button">❚❚</button>
                   <span class="mono" id="ytTimeDisplay" style="font-size:11.5px;color:var(--text-secondary)">0:00 / 0:00</span>
-                  <button class="tb-icon-btn" id="ytMuteBtn" type="button" title="Mute (M)">🔊</button>
+                  <button class="tb-icon-btn" id="ytMuteBtn" type="button" title="${escapeAttr(RYTM.i18n?.getLocale?.() === "ja" ? "ミュート (Shift+M)" : "Mute (Shift+M)")}">🔊</button>
                   <input class="vol-slider" id="ytVolumeSlider" type="range" min="0" max="100" value="85" aria-label="Video Volume" style="width:76px">
                   <span class="tag-pill hidden" id="ytSyncBadge"></span>
                 </div>
@@ -2246,18 +2269,26 @@
       this.root.querySelector("#ytAbBtn")?.addEventListener("click", async (e) => {
         const btn = e.currentTarget;
         const nowMs = this.getCurrentPositionMs();
-        if (this.abLoop) {
-          this.abLoop = null;
-          this.pendingA = null;
-          await RYTM.api.setAbLoop({ clear: true }).catch(() => {});
-        } else if (this.pendingA === null) {
-          this.pendingA = nowMs;
-        } else {
-          const a = Math.min(this.pendingA, nowMs);
-          const b = Math.max(this.pendingA + 1000, nowMs);
-          this.abLoop = [a, b];
-          this.pendingA = null;
-          await RYTM.api.setAbLoop({ a_ms: a, b_ms: b }).catch(() => {});
+        const prevAb = this.abLoop ? [...this.abLoop] : null;
+        const prevPendingA = this.pendingA;
+        try {
+          if (this.abLoop) {
+            this.abLoop = null;
+            this.pendingA = null;
+            await RYTM.api.setAbLoop({ clear: true });
+          } else if (this.pendingA === null) {
+            this.pendingA = nowMs;
+          } else {
+            const a = Math.min(this.pendingA, nowMs);
+            const b = Math.max(this.pendingA + 1000, nowMs);
+            this.abLoop = [a, b];
+            this.pendingA = null;
+            await RYTM.api.setAbLoop({ a_ms: a, b_ms: b });
+          }
+        } catch (err) {
+          this.abLoop = prevAb;
+          this.pendingA = prevPendingA;
+          this.hooks.toast?.("error", err?.message || String(err));
         }
         btn.textContent = this.abLoop
           ? tr("yt_ab_clear", "Clear A-B")
@@ -2291,15 +2322,22 @@
       this.root.querySelector("#ytSubBtn")?.addEventListener("click", async (e) => {
         const v = this.currentVideo;
         const cid = v?.channel_id || null;
-        if (!cid) return;
+        if (!cid) {
+          this.hooks.toast?.("info", RYTM.i18n?.getLocale?.() === "ja" ? "チャンネル情報がありません" : "Channel information unavailable");
+          return;
+        }
         const btn = e.currentTarget;
         const exists = this.subscriptions.some((s) => s.channel_id === cid);
-        if (exists) await RYTM.api.unsubscribeChannel(cid).catch(() => {});
-        else await RYTM.api.subscribeChannel({ channel_id: cid, name: v.channel || cid, avatar_url: v.channel_avatar || null }).catch(() => {});
-        await this.loadSubscriptions();
-        const nowSub = this.subscriptions.some((s) => s.channel_id === cid);
-        btn.classList.toggle("btn-accent", nowSub);
-        btn.textContent = nowSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
+        try {
+          if (exists) await RYTM.api.unsubscribeChannel(cid);
+          else await RYTM.api.subscribeChannel({ channel_id: cid, name: v.channel || cid, avatar_url: v.channel_avatar || null });
+          await this.loadSubscriptions();
+          const nowSub = this.subscriptions.some((s) => s.channel_id === cid);
+          btn.classList.toggle("btn-accent", nowSub);
+          btn.textContent = nowSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
+        } catch (err) {
+          this.hooks.toast?.("error", err?.message || String(err));
+        }
       });
 
       this.root.querySelector("#ytWatchLaterBtn")?.addEventListener("click", async (e) => {
@@ -2307,12 +2345,16 @@
         if (!v) return;
         const btn = e.currentTarget;
         const exists = this.watchLater.some((w) => w.id === v.id);
-        if (exists) await RYTM.api.removeWatchLater(v.id).catch(() => {});
-        else await RYTM.api.addWatchLater(v).catch(() => {});
-        await this.loadWatchLater();
-        const nowSaved = this.watchLater.some((w) => w.id === v.id);
-        btn.classList.toggle("btn-accent", nowSaved);
-        btn.textContent = nowSaved ? tr("yt_saved", "Saved") : tr("yt_save_later", "Watch Later");
+        try {
+          if (exists) await RYTM.api.removeWatchLater(v.id);
+          else await RYTM.api.addWatchLater(v);
+          await this.loadWatchLater();
+          const nowSaved = this.watchLater.some((w) => w.id === v.id);
+          btn.classList.toggle("btn-accent", nowSaved);
+          btn.textContent = nowSaved ? tr("yt_saved", "Saved") : tr("yt_save_later", "Watch Later");
+        } catch (err) {
+          this.hooks.toast?.("error", err?.message || String(err));
+        }
       });
     }
 
@@ -2473,7 +2515,7 @@
         const durMs = Number(item.duration_ms);
         const durHtml = isLive
           ? `<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">LIVE</div>`
-          : (durMs > 0 ? `<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">${fmtTime(durMs)}</div>` : "");
+          : (durMs >= 1000 ? `<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">${fmtTime(durMs)}</div>` : "");
         return `
         <div class="yt-related-item" data-rel-id="${escapeAttr(item.id)}">
           <div style="position:relative;overflow:hidden;border-radius:7px">
@@ -2755,12 +2797,16 @@
       mount.querySelector("#ytChannelSubBtn")?.addEventListener("click", async (e) => {
         const btn = e.currentTarget;
         const exists = this.subscriptions.some((s) => s.channel_id === ch.id);
-        if (exists) await RYTM.api.unsubscribeChannel(ch.id).catch(() => {});
-        else await RYTM.api.subscribeChannel({ channel_id: ch.id, name: ch.name || ch.id, avatar_url: null }).catch(() => {});
-        await this.loadSubscriptions();
-        const nowSub = this.subscriptions.some((s) => s.channel_id === ch.id);
-        btn.classList.toggle("btn-accent", nowSub);
-        btn.textContent = nowSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
+        try {
+          if (exists) await RYTM.api.unsubscribeChannel(ch.id);
+          else await RYTM.api.subscribeChannel({ channel_id: ch.id, name: ch.name || ch.id, avatar_url: null });
+          await this.loadSubscriptions();
+          const nowSub = this.subscriptions.some((s) => s.channel_id === ch.id);
+          btn.classList.toggle("btn-accent", nowSub);
+          btn.textContent = nowSub ? tr("yt_subscribed", "Subscribed") : tr("yt_subscribe", "Subscribe");
+        } catch (err) {
+          this.hooks.toast?.("error", err?.message || String(err));
+        }
       });
       this.bindVideoCardEvents(mount, map);
     }
@@ -2811,8 +2857,13 @@
 
     async runSearch(q) {
       this.lastSearchQuery = q;
-      const res = await RYTM.api.searchYoutube(q, this.hideShorts).catch(() => ({ items: [] }));
-      this.searchResults = res.items || [];
+      try {
+        const res = await RYTM.api.searchYoutube(q, this.hideShorts);
+        this.searchResults = res?.items || [];
+      } catch (err) {
+        this.searchResults = [];
+        this.hooks.toast?.("error", err?.message || String(err));
+      }
       this.activeTab = "search";
       this.renderActiveTab();
     }
@@ -3024,7 +3075,7 @@
     const durMs = Number(v.duration_ms);
     const badgeHtml = isLive
       ? `<span class="thumb-badge live">LIVE</span>`
-      : (durMs > 0 ? `<span class="thumb-badge">${fmtTime(durMs)}</span>` : "");
+      : (durMs >= 1000 ? `<span class="thumb-badge">${fmtTime(durMs)}</span>` : "");
     return `
       <div class="media-card" data-vid-id="${escapeAttr(v.id)}">
         <div class="media-thumb-wrap wide">

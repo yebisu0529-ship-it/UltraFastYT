@@ -88,6 +88,7 @@ pub type UrlRefreshFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResamplerKind {
     PassThrough1To1,
+    RubatoSinc64,
     RubatoFft64,
 }
 
@@ -827,12 +828,13 @@ fn ext_hint_from_url(url: &str) -> Option<&'static str> {
 }
 
 /// Streaming stereo audiophile resampler (`from` Hz -> `to` Hz) powered by
-/// `rubato` 64-bit FFT / Windowed-Sinc resampling.
+/// `rubato` 64-bit Windowed-Sinc resampling.
 ///
 /// When `from == to`, operates in bit-exact pass-through mode with zero
 /// latency and zero sample modification. When sample rates differ (e.g.
-/// `44.1 kHz` -> `48 kHz`), uses 64-bit `BlackmanHarris2` FFT resampling
-/// (`rubato::Fft<f64>`) with startup-delay trimming and proper EOF flushing.
+/// `44.1 kHz` -> `48 kHz`), uses 64-bit 256-tap `BlackmanHarris2` Cubic
+/// Windowed-Sinc resampling (`rubato::Async<f64>`) with automatic anti-aliasing
+/// cutoff, startup-delay trimming, non-finite scrubbing, and soft overshoot protection.
 pub(crate) struct HiFiResampler {
     mode: ResamplerMode,
     in_queue: VecDeque<f32>,
@@ -843,6 +845,7 @@ enum ResamplerMode {
     PassThrough,
     Rubato {
         resampler: Box<dyn Resampler<f64>>,
+        kind: ResamplerKind,
         chunk_in: usize,
         in_f64: Vec<f64>,
         out_f64: Vec<f64>,
@@ -854,10 +857,27 @@ enum ResamplerMode {
     },
 }
 
+#[inline]
+fn soft_limit_resampler_sample(x: f64) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f64 = 0.99;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x as f32
+    } else {
+        let u = (ax - KNEE) / (1.0 - KNEE);
+        let shaped = KNEE + (1.0 - KNEE) * u.tanh();
+        (if x < 0.0 { -shaped } else { shaped }) as f32
+    }
+}
+
 impl fmt::Debug for HiFiResampler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HiFiResampler")
             .field("passthrough", &self.is_passthrough())
+            .field("kind", &self.kind())
             .field("in_frames", &(self.in_queue.len() / 2))
             .field("out_frames", &(self.out_queue.len() / 2))
             .finish()
@@ -876,20 +896,20 @@ impl HiFiResampler {
         }
 
         let ratio = f64::from(to) / f64::from(from);
-        let resampler: Box<dyn Resampler<f64>> =
-            match Fft::<f64>::new(from as usize, to as usize, 1024, 2, FixedSync::Input) {
-                Ok(fft) => Box::new(fft),
+        let params = SincInterpolationParameters {
+            sinc_len: 256,
+            f_cutoff: None,
+            interpolation: SincInterpolationType::Cubic,
+            oversampling_factor: 256,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let (resampler, kind): (Box<dyn Resampler<f64>>, ResamplerKind) =
+            match Async::<f64>::new_sinc(ratio, 1.0, &params, 1024, 2, FixedAsync::Input) {
+                Ok(sinc) => (Box::new(sinc), ResamplerKind::RubatoSinc64),
                 Err(_) => {
-                    let params = SincInterpolationParameters {
-                        sinc_len: 256,
-                        f_cutoff: Some(0.95),
-                        interpolation: SincInterpolationType::Cubic,
-                        oversampling_factor: 256,
-                        window: WindowFunction::BlackmanHarris2,
-                    };
-                    let sinc = Async::<f64>::new_sinc(ratio, 1.0, &params, 1024, 2, FixedAsync::Input)
-                        .expect("valid Sinc resampler parameters");
-                    Box::new(sinc)
+                    let fft = Fft::<f64>::new(from as usize, to as usize, 1024, 2, FixedSync::Input)
+                        .expect("valid FFT resampler parameters");
+                    (Box::new(fft), ResamplerKind::RubatoFft64)
                 }
             };
 
@@ -900,6 +920,7 @@ impl HiFiResampler {
         Self {
             mode: ResamplerMode::Rubato {
                 resampler,
+                kind,
                 chunk_in,
                 in_f64: vec![0.0_f64; chunk_in * 2],
                 out_f64: vec![0.0_f64; max_out * 2],
@@ -918,6 +939,13 @@ impl HiFiResampler {
         matches!(self.mode, ResamplerMode::PassThrough)
     }
 
+    pub(crate) fn kind(&self) -> ResamplerKind {
+        match &self.mode {
+            ResamplerMode::PassThrough => ResamplerKind::PassThrough1To1,
+            ResamplerMode::Rubato { kind, .. } => *kind,
+        }
+    }
+
     /// Queue interleaved stereo frames at the input rate.
     pub(crate) fn push(&mut self, stereo: &[f32]) {
         if stereo.is_empty() {
@@ -929,12 +957,20 @@ impl HiFiResampler {
         }
         match &mut self.mode {
             ResamplerMode::PassThrough => {
-                self.out_queue.extend(stereo[..even_samples].iter().copied());
+                self.out_queue.extend(
+                    stereo[..even_samples]
+                        .iter()
+                        .map(|&s| if s.is_finite() { s } else { 0.0 }),
+                );
             }
             ResamplerMode::Rubato {
                 input_frames_total, ..
             } => {
-                self.in_queue.extend(stereo[..even_samples].iter().copied());
+                self.in_queue.extend(
+                    stereo[..even_samples]
+                        .iter()
+                        .map(|&s| if s.is_finite() { s } else { 0.0 }),
+                );
                 *input_frames_total += (even_samples / 2) as u64;
                 self.drain_full_chunks();
             }
@@ -960,8 +996,8 @@ impl HiFiResampler {
             take = take.min(limit.saturating_sub(*emitted_frames_total) as usize);
         }
         for f in skip..(skip + take) {
-            out_queue.push_back(buf_out[f * 2] as f32);
-            out_queue.push_back(buf_out[f * 2 + 1] as f32);
+            out_queue.push_back(soft_limit_resampler_sample(buf_out[f * 2]));
+            out_queue.push_back(soft_limit_resampler_sample(buf_out[f * 2 + 1]));
         }
         *emitted_frames_total += take as u64;
     }
@@ -977,6 +1013,7 @@ impl HiFiResampler {
             input_frames_total,
             emitted_frames_total,
             finished,
+            ..
         } = &mut self.mode
         else {
             return;
@@ -1829,7 +1866,7 @@ fn format_decoded_codec(codec_name: &str, rate: u32, target_rate: u32) -> String
     if rate == target_rate {
         format!("{codec_name} {rate}Hz 2ch (1:1)")
     } else {
-        format!("{codec_name} {rate}Hz 2ch -> {target_rate}Hz (Rubato FFT64)")
+        format!("{codec_name} {rate}Hz 2ch -> {target_rate}Hz (Rubato Sinc64)")
     }
 }
 
@@ -2005,11 +2042,7 @@ impl DecodedSource {
             source_channels: self.source_channels,
             bit_note: self.bit_note.clone(),
             buffered_frames: self.buffered_frames(),
-            resampler_mode: if self.resampler.is_passthrough() {
-                ResamplerKind::PassThrough1To1
-            } else {
-                ResamplerKind::RubatoFft64
-            },
+            resampler_mode: self.resampler.kind(),
         }
     }
 
@@ -2122,29 +2155,76 @@ impl DecodedSource {
     }
 }
 
-/// Map a URL (or bare path) to a local file path when applicable.
-fn local_path_from_url(url: &str) -> Option<PathBuf> {
-    if let Some(rest) = url.strip_prefix("file://") {
-        // file:///C:/foo/bar -> C:/foo/bar on Windows.
-        let rest = if cfg!(windows)
-            && rest.len() > 2
-            && rest.starts_with('/')
-            && rest.as_bytes()[1].is_ascii_alphabetic()
-            && rest.as_bytes()[2] == b':'
-        {
-            &rest[1..]
-        } else {
-            rest
-        };
-        return Some(PathBuf::from(rest));
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
-    if !url.contains("://") {
-        let p = PathBuf::from(url);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_file_scheme(raw: &str) -> Option<&str> {
+    let prefix = raw.get(..7)?;
+    if prefix.eq_ignore_ascii_case("file://") {
+        Some(&raw[7..])
+    } else {
+        None
+    }
+}
+
+fn local_path_from_url_for_os(url: &str, is_windows: bool) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if let Some(after_scheme) = strip_file_scheme(trimmed) {
+        let after_host = if after_scheme
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+        {
+            &after_scheme[9..]
+        } else {
+            after_scheme
+        };
+        let decoded = percent_decode_path(after_host);
+        if decoded.is_empty() {
+            return None;
+        }
+        if is_windows {
+            let b = decoded.as_bytes();
+            if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                return Some(PathBuf::from(&decoded[1..]));
+            }
+            if !decoded.starts_with('/') {
+                return Some(PathBuf::from(format!("//{decoded}")));
+            }
+        } else if !decoded.starts_with('/') {
+            return None;
+        }
+        return Some(PathBuf::from(decoded));
+    }
+    if !trimmed.is_empty() && !trimmed.contains("://") {
+        let p = PathBuf::from(trimmed);
         if p.is_file() {
             return Some(p);
         }
     }
     None
+}
+
+/// Map a URL (or bare local path) to a local file path when applicable.
+fn local_path_from_url(url: &str) -> Option<PathBuf> {
+    local_path_from_url_for_os(url, cfg!(windows))
 }
 
 fn map_symphonia(
@@ -2445,7 +2525,8 @@ mod tests {
 
     #[test]
     fn open_missing_file_reports_error() {
-        let err = DecodedSource::open_file(Path::new("Z:/definitely/not/here.wav"), SR)
+        let missing = std::env::temp_dir().join("rytm-audio-definitely-missing-file.wav");
+        let err = DecodedSource::open_file(&missing, SR)
             .err()
             .expect("missing file must fail");
         assert!(matches!(err, AudioError::Io(_)), "got {err:?}");
@@ -2772,22 +2853,91 @@ mod tests {
     }
 
     #[test]
-    fn local_path_from_url_handles_windows_file_urls() {
-        if cfg!(windows) {
-            assert_eq!(
-                local_path_from_url("file:///C:/Music/song.flac"),
-                Some(PathBuf::from("C:/Music/song.flac"))
-            );
-            assert_eq!(
-                local_path_from_url("file:///d:/audio/track.wav"),
-                Some(PathBuf::from("d:/audio/track.wav"))
-            );
-        } else {
-            assert_eq!(
-                local_path_from_url("file:///tmp/song.flac"),
-                Some(PathBuf::from("/tmp/song.flac"))
+    fn local_path_from_url_handles_windows_and_posix_paths() {
+        // Windows semantics (drive letters, localhost, percent encoding, UNC).
+        assert_eq!(
+            local_path_from_url_for_os("file:///C:/Music/song.flac", true),
+            Some(PathBuf::from("C:/Music/song.flac"))
+        );
+        assert_eq!(
+            local_path_from_url_for_os("file:///d:/audio/my%20track.wav", true),
+            Some(PathBuf::from("d:/audio/my track.wav"))
+        );
+        assert_eq!(
+            local_path_from_url_for_os("file://localhost/C:/Music/track.opus", true),
+            Some(PathBuf::from("C:/Music/track.opus"))
+        );
+        assert_eq!(
+            local_path_from_url_for_os("file://nas/music/track.flac", true),
+            Some(PathBuf::from("//nas/music/track.flac"))
+        );
+
+        // POSIX semantics (/path, localhost, percent-encoded UTF-8).
+        assert_eq!(
+            local_path_from_url_for_os("file:///tmp/song.flac", false),
+            Some(PathBuf::from("/tmp/song.flac"))
+        );
+        assert_eq!(
+            local_path_from_url_for_os("file://localhost/home/user/My%20Song.opus", false),
+            Some(PathBuf::from("/home/user/My Song.opus"))
+        );
+        assert_eq!(local_path_from_url_for_os("file://relative/bad", false), None);
+
+        // Existing local file via bare path works cross-platform.
+        let path = temp_wav("local_path_url_probe.wav");
+        write_sine_wav(&path, 440.0, 48_000, 0.05, 0.25).expect("write wav");
+        assert_eq!(
+            local_path_from_url(&path.to_string_lossy()),
+            Some(path.clone())
+        );
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(local_path_from_url("https://example.com/a.opus"), None);
+    }
+
+    #[test]
+    fn hifi_resampler_sinc_scrubs_nan_prevents_clipping_and_bypasses_exact_rate() {
+        // Exact rate bypasses resampling bit-identically and scrubs non-finite samples.
+        let mut bypass = HiFiResampler::new(48_000, 48_000);
+        assert_eq!(bypass.kind(), ResamplerKind::PassThrough1To1);
+        let exact_in = [0.125_f32, -0.375, f32::NAN, f32::INFINITY];
+        bypass.push(&exact_in);
+        let mut exact_out = [0.0_f32; 4];
+        assert_eq!(bypass.pull(&mut exact_out), 4);
+        assert_eq!(exact_out[0].to_bits(), exact_in[0].to_bits());
+        assert_eq!(exact_out[1].to_bits(), exact_in[1].to_bits());
+        assert_eq!(exact_out[2], 0.0);
+        assert_eq!(exact_out[3], 0.0);
+
+        // Mismatched rate uses 64-bit Sinc, handles downsampling 96k -> 48k,
+        // prevents clipping on full-scale square/step transients, and recovers from NaN/Inf.
+        let mut sinc = HiFiResampler::new(96_000, 48_000);
+        assert_eq!(sinc.kind(), ResamplerKind::RubatoSinc64);
+        let mut bad_and_hot = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0];
+        for i in 0..4_096 {
+            let sq = if (i / 16) % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            bad_and_hot.push(sq);
+            bad_and_hot.push(sq);
+        }
+        sinc.push(&bad_and_hot);
+        sinc.finish();
+
+        let mut out = vec![0.0_f32; 8_192];
+        let mut total = 0;
+        loop {
+            let n = sinc.pull(&mut out[total..]);
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert!(total > 3_800);
+        for &s in &out[..total] {
+            assert!(s.is_finite(), "non-finite sample leaked from Sinc resampler");
+            assert!(
+                (-1.0..=1.0).contains(&s),
+                "Sinc resampler overshoot clipped outside [-1, 1]: {s}"
             );
         }
-        assert_eq!(local_path_from_url("https://example.com/a.opus"), None);
     }
 }

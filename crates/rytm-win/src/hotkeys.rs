@@ -23,9 +23,12 @@
 //! [`HotkeyController`] on the main thread and call
 //! [`HotkeyController::poll`] from the loop's tick.
 
+#[cfg(feature = "desktop")]
 use std::collections::HashMap;
 
+#[cfg(feature = "desktop")]
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+#[cfg(feature = "desktop")]
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::error::{WinError, WinResult};
@@ -53,6 +56,7 @@ impl HotkeyAction {
     ];
 
     /// The global hotkey bound to this action.
+    #[cfg(feature = "desktop")]
     pub fn hotkey(self) -> HotKey {
         let mods = Some(Modifiers::CONTROL | Modifiers::ALT);
         match self {
@@ -75,12 +79,14 @@ impl HotkeyAction {
 }
 
 /// Registers KODAMA's global hotkeys and translates OS events into actions.
+#[cfg(feature = "desktop")]
 pub struct HotkeyController {
     manager: GlobalHotKeyManager,
     by_id: HashMap<u32, HotkeyAction>,
     registered: Vec<(HotKey, HotkeyAction)>,
 }
 
+#[cfg(feature = "desktop")]
 impl HotkeyController {
     /// Creates the manager and registers every default binding.
     ///
@@ -150,11 +156,44 @@ impl HotkeyController {
     }
 }
 
+/// Headless stub controller compiled when `desktop` feature is disabled.
+#[cfg(not(feature = "desktop"))]
+pub struct HotkeyController;
+
+#[cfg(not(feature = "desktop"))]
+impl HotkeyController {
+    /// Returns [`WinError::Hotkey`] because the `desktop` feature is disabled.
+    pub fn new() -> WinResult<Self> {
+        Err(WinError::Hotkey(
+            "global hotkeys are disabled (compiled without the `desktop` feature)".into(),
+        ))
+    }
+
+    /// No bindings are registered in headless builds.
+    pub fn registered(&self) -> Vec<HotkeyAction> {
+        Vec::new()
+    }
+
+    /// Always returns an error in headless builds.
+    pub fn unregister(&mut self, action: HotkeyAction) -> WinResult<()> {
+        Err(WinError::Hotkey(format!(
+            "cannot unregister {} without the `desktop` feature",
+            action.display()
+        )))
+    }
+
+    /// No-op poll returning an empty list.
+    pub fn poll(&self) -> Vec<HotkeyAction> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn bindings_are_stable_and_unique() {
         let mut ids = Vec::new();
         for action in HotkeyAction::ALL {
@@ -172,5 +211,15 @@ mod tests {
         assert_eq!(HotkeyAction::Next.display(), "Ctrl+Alt+Right");
         assert_eq!(HotkeyAction::Prev.display(), "Ctrl+Alt+Left");
         assert_eq!(HotkeyAction::ToggleMini.display(), "Ctrl+Alt+M");
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn headless_stub_behaves_cleanly() {
+        assert!(HotkeyController::new().is_err());
+        let mut ctrl = HotkeyController;
+        assert!(ctrl.registered().is_empty());
+        assert!(ctrl.unregister(HotkeyAction::PlayPause).is_err());
+        assert!(ctrl.poll().is_empty());
     }
 }

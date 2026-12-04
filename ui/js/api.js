@@ -408,9 +408,9 @@
         cloud_pl_citypop: [tracks[4], tracks[2], tracks[0]]
       },
       aiConfig: {
-        provider: "openrouter",
-        model: "anthropic/claude-sonnet-4",
-        base_url: "https://openrouter.ai/api/v1",
+        provider: "codex_cli",
+        model: "auto",
+        base_url: "",
         connected: false,
         has_credentials: false
       }
@@ -704,6 +704,29 @@
       return this.withTokenQuery(bust ? `/api/theme/wallpaper?v=${encodeURIComponent(bust)}` : "/api/theme/wallpaper");
     }
 
+    inferWallpaperMime(file) {
+      const direct = String(file?.type || "").trim();
+      if (direct) return direct;
+      const name = String(file?.name || "").toLowerCase();
+      const dot = name.lastIndexOf(".");
+      const ext = dot >= 0 ? name.slice(dot + 1) : "";
+      switch (ext) {
+        case "png":
+          return "image/png";
+        case "jpg":
+        case "jpeg":
+          return "image/jpeg";
+        case "webp":
+          return "image/webp";
+        case "gif":
+          return "image/gif";
+        case "avif":
+          return "image/avif";
+        default:
+          return "application/octet-stream";
+      }
+    }
+
     async uploadWallpaperFile(file) {
       if (this.previewMode) {
         const dataUrl = await new Promise((resolve, reject) => {
@@ -719,7 +742,7 @@
         }
         return { ok: true, preview: true };
       }
-      const headers = { "Content-Type": file.type || "image/png" };
+      const headers = { "Content-Type": this.inferWallpaperMime(file) };
       if (this.token) headers["X-Rytm-Token"] = this.token;
       const res = await fetch(this.withTokenQuery("/api/theme/wallpaper"), {
         method: "POST",
@@ -1498,7 +1521,13 @@
       if (pn === "/api/library/liked") {
         if (method === "POST" && body && body.track) {
           const tr = p.tracks.find((t) => t.id === body.track.id);
-          const liked = tr ? (tr.is_liked = !tr.is_liked) : true;
+          let liked;
+          if (tr) {
+            liked = tr.is_liked = !tr.is_liked;
+          } else {
+            p.tracks.unshift({ ...body.track, is_liked: true });
+            liked = true;
+          }
           if (snap.current_track && snap.current_track.id === body.track.id) snap.current_track.is_liked = liked;
           return { liked };
         }
@@ -1531,7 +1560,10 @@
         const pid = decodeURIComponent(parts[4] || "");
         const tid = decodeURIComponent(parts[6] || "");
         const pl = p.playlists.find((x) => x.id === pid);
-        if (pl && Array.isArray(pl.tracks)) pl.tracks = pl.tracks.filter((t) => t && t.id !== tid);
+        if (pl && Array.isArray(pl.tracks)) {
+          const idx = pl.tracks.findIndex((t) => t && t.id === tid);
+          if (idx >= 0) pl.tracks.splice(idx, 1);
+        }
         return pl || { ok: true };
       }
       if (pn.startsWith("/api/library/playlists/") && method === "DELETE") {
@@ -1610,9 +1642,10 @@
         }
       }
       if (pn === "/api/ai/oauth/start" && method === "POST") {
+        const targetProvider = (body && body.provider) || "codex_cli";
         p.aiConfig = {
           ...p.aiConfig,
-          provider: (body && body.provider) || "openrouter",
+          provider: targetProvider,
           model: (body && body.model) || p.aiConfig.model,
           has_credentials: true,
           connected: true
@@ -1620,7 +1653,13 @@
         return {
           ok: true,
           mode: "preview",
-          message: "Preview mode: simulated OAuth PKCE flow.",
+          provider: targetProvider,
+          connected: true,
+          already_logged_in: targetProvider === "codex_cli",
+          message:
+            targetProvider === "codex_cli"
+              ? "Preview mode: Codex CLI authenticated."
+              : "Preview mode: simulated OAuth PKCE flow.",
           config: { ...p.aiConfig }
         };
       }
@@ -1639,7 +1678,7 @@
           mode: "preview",
           reachable: true,
           base_url: url.searchParams.get("base_url") || "http://127.0.0.1:11434/v1",
-          models: ["llama3.2", "qwen2.5:7b", "gemma3:4b"]
+          models: ["gpt-oss:20b", "llama3.2", "qwen2.5:7b", "gemma3:4b"]
         };
       }
       if (pn === "/api/ai/run" && method === "POST") {
@@ -1724,24 +1763,4 @@
 
   RYTM.api = new RytmClient();
   RYTM.svgArt = svgArt;
-
-  function bindAiCopilotControls() {
-    const toggleCopilot = () => {
-      window.RYTM?.aiAgent?.mount?.();
-      window.RYTM?.aiAgent?.toggle?.();
-    };
-    document.getElementById("aiCopilotBtn")?.addEventListener("click", toggleCopilot);
-    window.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "j") {
-        e.preventDefault();
-        toggleCopilot();
-      }
-    });
-  }
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", bindAiCopilotControls, { once: true });
-  } else {
-    bindAiCopilotControls();
-  }
 })();

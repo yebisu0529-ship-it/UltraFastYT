@@ -14,7 +14,15 @@
     { id: "matcha-zen", label: "Matcha Zen", allowsAdaptiveTint: false },
     { id: "amber-tape", label: "Amber Tape", allowsAdaptiveTint: false },
     { id: "swiss-gallery", label: "Swiss Gallery", allowsAdaptiveTint: false },
-    { id: "catppuccin-mocha", label: "Catppuccin Mocha", allowsAdaptiveTint: true }
+    { id: "catppuccin-mocha", label: "Catppuccin Mocha", allowsAdaptiveTint: true },
+    { id: "cyber-neon", label: "Cyber Neon", allowsAdaptiveTint: true },
+    { id: "sunset-lofi", label: "Sunset Lo-Fi", allowsAdaptiveTint: true },
+    { id: "emerald-vinyl", label: "Emerald Vinyl", allowsAdaptiveTint: true },
+    { id: "aurora-glass", label: "Aurora Glass", allowsAdaptiveTint: true },
+    { id: "crimson-studio", label: "Crimson Studio", allowsAdaptiveTint: true },
+    { id: "pastel-cream", label: "Pastel Cream", allowsAdaptiveTint: false },
+    { id: "ocean-abyss", label: "Ocean Abyss", allowsAdaptiveTint: true },
+    { id: "monochrome-zen", label: "Monochrome Zen", allowsAdaptiveTint: false }
   ];
 
   const state = {
@@ -205,9 +213,9 @@
     return { ...(raw || {}) };
   }
 
-  function applyCurrentCustomTheme(customCfg = state.config?.custom_theme, wallpaperUrlOverride = undefined) {
+  function applyCurrentCustomTheme(customCfg = state.config?.custom_theme, wallpaperUrlOverride = undefined, { commit = true } = {}) {
     const norm = normalizeCustomThemeCfg(customCfg);
-    if (state.config) state.config.custom_theme = norm;
+    if (commit && state.config) state.config.custom_theme = norm;
     const wpUrl = wallpaperUrlOverride !== undefined
       ? wallpaperUrlOverride
       : getCustomWallpaperUrl(norm);
@@ -216,7 +224,7 @@
   }
 
   function handleCustomThemeChange(nextCustom, { persist = false, source = "" } = {}) {
-    const { norm, wpUrl } = applyCurrentCustomTheme(nextCustom);
+    const { norm, wpUrl } = applyCurrentCustomTheme(nextCustom, undefined, { commit: Boolean(persist) });
     if (source !== "popover") popoverStudioCtrl?.setCustomTheme?.(norm, wpUrl);
     if (source !== "settings") settingsStudioCtrl?.setCustomTheme?.(norm, wpUrl);
     if (persist && state.config) {
@@ -238,7 +246,8 @@
       const nextCustom = normalizeCustomThemeCfg({
         ...base,
         enabled: true,
-        wallpaper_source: "local"
+        wallpaper_source: "local",
+        wallpaper_url: null
       });
       const wpUrl = RYTM.api.wallpaperUrl(state.wallpaperBust);
       applyCurrentCustomTheme(nextCustom, wpUrl);
@@ -247,6 +256,8 @@
       if (state.config) {
         await queueSettingsWrite({ custom_theme: nextCustom });
       }
+      const isJa = RYTM.i18n?.getLocale?.() === "ja";
+      showToast("success", isJa ? "壁紙を適用しました" : "Wallpaper applied");
     } catch (err) {
       showToast("error", err?.message || RYTM.i18n.t("err_upload_wallpaper"));
     }
@@ -263,7 +274,8 @@
     const base = state.config?.custom_theme || {};
     const nextCustom = normalizeCustomThemeCfg({
       ...base,
-      wallpaper_source: null
+      wallpaper_source: null,
+      wallpaper_url: null
     });
     applyCurrentCustomTheme(nextCustom, "");
     popoverStudioCtrl?.setCustomTheme?.(nextCustom, "");
@@ -271,6 +283,8 @@
     if (state.config) {
       await queueSettingsWrite({ custom_theme: nextCustom }).catch(() => {});
     }
+    const isJa = RYTM.i18n?.getLocale?.() === "ja";
+    showToast("info", isJa ? "壁紙をクリアしました" : "Wallpaper cleared");
   }
 
   function getThemeStudioCustomOptions(sourceKey) {
@@ -279,7 +293,8 @@
       customWallpaperUrl: getCustomWallpaperUrl(state.config?.custom_theme),
       onCustomChange: (nextCustom, opts = {}) => handleCustomThemeChange(nextCustom, { ...opts, source: sourceKey }),
       onUploadWallpaper: (fileOrPath) => handleUploadWallpaper(fileOrPath),
-      onClearWallpaper: () => handleClearWallpaper()
+      onClearWallpaper: () => handleClearWallpaper(),
+      onToast: showToast
     };
   }
 
@@ -364,7 +379,7 @@
     }
   }
 
-  function openThemeStudio() {
+  function openThemeStudio(initialMode = "presets") {
     const pop = document.getElementById("themeStudio");
     const btn = document.getElementById("themeQuickBtn");
     if (!pop || !btn) return;
@@ -375,6 +390,7 @@
       popoverStudioCtrl = RYTM.themes.renderThemeStudioGrid(pop, {
         committedId: getCommittedTheme(),
         adaptiveTint: Boolean(state.config?.album_art_adaptive_tint),
+        initialMode: initialMode === "custom" ? "custom" : "presets",
         ...getThemeStudioCustomOptions("popover"),
         onPreview: (id) => previewThemeVisual(id),
         onCommit: (id) => commitTheme(id, { persist: true }),
@@ -451,7 +467,10 @@
     root.removeProperty("--ambient-primary");
     root.removeProperty("--ambient-secondary");
     root.removeProperty("--surface-tint");
-    root.removeProperty("--accent-luminous");
+    const hasCustomAccent = Boolean(state.config?.custom_theme?.enabled && state.config?.custom_theme?.accent_hex);
+    if (!hasCustomAccent) {
+      root.removeProperty("--accent-luminous");
+    }
   }
 
   function applyPalette(palette) {
@@ -463,7 +482,10 @@
     const root = document.documentElement.style;
     // Never override theme surface, canvas, or text/accent tokens.
     root.removeProperty("--surface-tint");
-    root.removeProperty("--accent-luminous");
+    const hasCustomAccent = Boolean(state.config?.custom_theme?.enabled && state.config?.custom_theme?.accent_hex);
+    if (!hasCustomAccent) {
+      root.removeProperty("--accent-luminous");
+    }
 
     if (!allowed || !palette) {
       clearAmbientPaletteVars();
@@ -686,21 +708,30 @@
       playTrack: (tr) => playTrack(tr),
       queueTrack: async (tr) => {
         if (!tr) return;
-        const nextQueue = await RYTM.api.updateQueue({ tracks: [tr] }).catch(() => null);
-        if (nextQueue && state.snapshot) {
-          state.snapshot.queue = nextQueue;
-          syncQueueUI();
+        try {
+          const nextQueue = await RYTM.api.updateQueue({ tracks: [tr] });
+          if (nextQueue && state.snapshot) {
+            state.snapshot.queue = nextQueue;
+            syncQueueUI();
+          }
+          showToast("info", `Queued "${tr.title}"`);
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
-        showToast("info", `Queued "${tr.title}"`);
       },
+      toggleLike: (tr) => toggleLikeTrack(tr),
       startRadio: (tr) => tr && startSmartRadio(tr),
       playTracks: async (tracks) => {
         if (!Array.isArray(tracks) || !tracks.length) return;
-        hideAndDetachCornerMini({ pauseIfPlaying: true });
-        setAxisUI("music");
-        await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true }).catch(() => {});
-        const snap = await RYTM.api.getPlayerState().catch(() => null);
-        if (snap) applySnapshot(snap);
+        try {
+          hideAndDetachCornerMini({ pauseIfPlaying: true });
+          setAxisUI("music");
+          await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true });
+          const snap = await RYTM.api.getPlayerState();
+          if (snap) applySnapshot(snap);
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+        }
       },
       onSnapshot: (snap) => {
         if (snap) applySnapshot(snap);
@@ -969,19 +1000,30 @@
 
   function syncMiniPlayerFromSnapshot(snap) {
     if (!snap || !RYTM.miniPlayer) return;
-    const axis = RYTM.api.normalizeAxis(snap.axis);
-    const vid = snap.current_video;
+    const axis = RYTM.api.normalizeAxis(snap.axis || state.axis);
+    const vid = snap.current_video || (axis === "youtube" ? RYTM.youtubeAxis?.currentVideo : null) || null;
     if (axis === "youtube" && vid) {
+      const liked = Boolean(vid.is_liked || isTrackLiked(vid.id));
       RYTM.miniPlayer.sync({
         ...snap,
+        axis: "youtube",
+        current_video: { ...vid, is_liked: liked },
         current_track: {
           id: vid.id,
           title: vid.title,
           artist: vid.channel || "YouTube",
           duration_ms: vid.duration_ms || snap.duration_ms || 0,
           thumbnail_url: vid.thumbnail_url,
-          is_liked: Boolean(snap.current_track?.id === vid.id && snap.current_track?.is_liked)
+          is_liked: liked
         }
+      });
+      return;
+    }
+    if (snap.current_track) {
+      const liked = Boolean(snap.current_track.is_liked || isTrackLiked(snap.current_track.id));
+      RYTM.miniPlayer.sync({
+        ...snap,
+        current_track: { ...snap.current_track, is_liked: liked }
       });
       return;
     }
@@ -1330,9 +1372,11 @@
 
     const likeBtn = document.getElementById("dockLikeBtn");
     if (likeBtn) {
-      const liked = Boolean(tr && tr.is_liked);
+      const liked = Boolean(tr && (tr.is_liked || isTrackLiked(tr.id)));
       likeBtn.classList.toggle("active", liked);
+      likeBtn.classList.toggle("is-idle", !tr);
       likeBtn.style.color = liked ? "var(--danger)" : "";
+      likeBtn.setAttribute("aria-pressed", liked ? "true" : "false");
     }
 
     const q = snap.queue || {};
@@ -1509,10 +1553,14 @@
         const chosen = presets.find((p) => p.id === btn.dataset.sleepPreset);
         if (!chosen || typeof RYTM.api?.setSleepTimer !== "function") return;
         state.sleepSelectedPreset = chosen.id;
-        const next = await RYTM.api.setSleepTimer(chosen.payload).catch(() => null);
-        if (next) {
-          applySleepTimerState(next);
-          if (state.sleepPopoverOpen) renderSleepTimerPopover();
+        try {
+          const next = await RYTM.api.setSleepTimer(chosen.payload);
+          if (next) {
+            applySleepTimerState(next);
+            if (state.sleepPopoverOpen) renderSleepTimerPopover();
+          }
+        } catch (err) {
+          showToast("error", err?.message || String(err));
         }
       });
     });
@@ -1709,17 +1757,19 @@
         if (dragFromIdx === null || dragFromIdx === idx) return;
         const from = dragFromIdx;
         dragFromIdx = null;
-        const nextQueue = await RYTM.api.reorderQueue(from, idx).catch(() => null);
-        if (nextQueue && state.snapshot) {
-          state.snapshot.queue = nextQueue;
-          syncQueueUI({ force: true });
+        try {
+          const nextQueue = await RYTM.api.reorderQueue(from, idx);
+          if (nextQueue && state.snapshot) {
+            state.snapshot.queue = nextQueue;
+            syncQueueUI({ force: true });
+          }
+        } catch (err) {
+          showToast("error", err?.message || String(err));
         }
       });
-    });
-
-    list.querySelectorAll("[data-qplay]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const tr = q.items[Number(el.dataset.qplay)];
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("[data-qdel]")) return;
+        const tr = q.items[idx];
         if (tr) playTrack(tr);
       });
     });
@@ -1727,10 +1777,14 @@
     list.querySelectorAll("[data-qdel]").forEach((btn) => {
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        const nextQueue = await RYTM.api.removeQueueIndex(Number(btn.dataset.qdel)).catch(() => null);
-        if (nextQueue && state.snapshot) {
-          state.snapshot.queue = nextQueue;
-          syncQueueUI({ force: true });
+        try {
+          const nextQueue = await RYTM.api.removeQueueIndex(Number(btn.dataset.qdel));
+          if (nextQueue && state.snapshot) {
+            state.snapshot.queue = nextQueue;
+            syncQueueUI({ force: true });
+          }
+        } catch (err) {
+          showToast("error", err?.message || String(err));
         }
       });
     });
@@ -1777,6 +1831,7 @@
 
   function quickRowHtml(tr) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
+    const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
     return `
       <div class="quick-row ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}" tabindex="0" role="button">
         <img class="quick-row-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
@@ -1784,7 +1839,10 @@
           <div class="truncate" style="font-size:13px;font-weight:600">${escapeHtml(tr.title)}</div>
           <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.is_cached ? " · CACHE" : ""}</div>
         </div>
-        <span class="mono" style="font-size:11px;color:var(--text-muted)">${fmtTime(tr.duration_ms)}</span>
+        <div class="quick-row-right">
+          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}" style="color:${liked ? "var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
+          <span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>
+        </div>
       </div>
     `;
   }
@@ -2048,27 +2106,31 @@
         const pid = btn.dataset.homePlPlay;
         const kind = btn.dataset.homePlKind;
         let tracks = [];
-        if (kind === "local") {
-          const pl = state.playlists.find((p) => p.id === pid);
-          tracks = pl?.tracks || [];
-        } else {
-          const pl = await RYTM.api.getMusicPlaylist(pid).catch(() => null);
-          tracks = pl?.tracks || [];
-        }
-        if (!tracks.length) {
+        try {
           if (kind === "local") {
-            state.selectedLocalPlaylistId = pid;
-            navigateView("playlists");
+            const pl = state.playlists.find((p) => p.id === pid);
+            tracks = pl?.tracks || [];
           } else {
-            showToast("info", RYTM.i18n.t("empty_queue"));
+            const pl = await RYTM.api.getMusicPlaylist(pid);
+            tracks = pl?.tracks || [];
           }
-          return;
+          if (!tracks.length) {
+            if (kind === "local") {
+              state.selectedLocalPlaylistId = pid;
+              navigateView("playlists");
+            } else {
+              showToast("info", RYTM.i18n.t("empty_queue"));
+            }
+            return;
+          }
+          hideAndDetachCornerMini({ pauseIfPlaying: true });
+          setAxisUI("music");
+          await RYTM.api.updateQueue({ tracks, play_now: true });
+          const snap = await RYTM.api.getPlayerState();
+          if (snap) applySnapshot(snap);
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
-        hideAndDetachCornerMini({ pauseIfPlaying: true });
-        setAxisUI("music");
-        await RYTM.api.updateQueue({ tracks, play_now: true }).catch(() => {});
-        const snap = await RYTM.api.getPlayerState().catch(() => null);
-        if (snap) applySnapshot(snap);
       });
     });
 
@@ -2092,8 +2154,12 @@
         }
         navigateView("cloud-playlists");
       };
-      card.addEventListener("click", openHomePl);
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        openHomePl();
+      });
       card.addEventListener("keydown", (e) => {
+        if (e.target.closest("button, [data-home-pl-play]")) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           openHomePl();
@@ -2115,14 +2181,19 @@
 
     el.querySelectorAll("[data-pl-open]").forEach((card) => {
       const openPl = async () => {
-        const pl = await RYTM.api.getMusicPlaylist(card.dataset.plOpen).catch(() => null);
-        if (pl && pl.tracks && pl.tracks.length) {
-          setAxisUI("music");
-          await RYTM.api.updateQueue({ tracks: pl.tracks, play_now: true }).catch(() => {});
-          const snap = await RYTM.api.getPlayerState().catch(() => null);
-          if (snap) applySnapshot(snap);
-        } else {
-          navigateView("playlists");
+        try {
+          const pl = await RYTM.api.getMusicPlaylist(card.dataset.plOpen);
+          if (pl && pl.tracks && pl.tracks.length) {
+            hideAndDetachCornerMini({ pauseIfPlaying: true });
+            setAxisUI("music");
+            await RYTM.api.updateQueue({ tracks: pl.tracks, play_now: true });
+            const snap = await RYTM.api.getPlayerState();
+            if (snap) applySnapshot(snap);
+          } else {
+            navigateView("playlists");
+          }
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
       };
       card.addEventListener("click", openPl);
@@ -2214,7 +2285,7 @@
     const t = RYTM.i18n.t;
     const tr = state.snapshot?.current_track;
     const playing = isPlayingSnapshot(state.snapshot);
-    const liked = Boolean(tr && tr.is_liked);
+    const liked = Boolean(tr && (tr.is_liked || isTrackLiked(tr.id)));
     const mode = RYTM.visualizer.getMode();
     if (state.stageLyricsFocus === null) {
       state.stageLyricsFocus = Boolean(RYTM.lyrics?.focusMode);
@@ -2257,7 +2328,7 @@
               </div>
             </div>
 
-            <button class="ctrl-btn ${liked ? "active" : ""}" id="stageLikeBtn" type="button" title="Like" style="${liked ? "color:var(--danger)" : ""}">
+            <button class="ctrl-btn ${liked ? "active" : ""} ${tr ? "" : "is-idle"}" id="stageLikeBtn" type="button" title="Like" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
             </button>
           </div>
@@ -2291,15 +2362,23 @@
 
     el.querySelector("#stagePlayBtn")?.addEventListener("click", togglePlayPause);
     el.querySelector("#stagePrevBtn")?.addEventListener("click", async () => {
-      const snap = await RYTM.api.prev().catch(() => null);
-      if (snap) applySnapshot(snap);
+      try {
+        const snap = await RYTM.api.prev();
+        if (snap) applySnapshot(snap);
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      }
     });
     el.querySelector("#stageNextBtn")?.addEventListener("click", async () => {
-      const snap = await RYTM.api.next().catch(() => null);
-      if (snap) applySnapshot(snap);
+      try {
+        const snap = await RYTM.api.next();
+        if (snap) applySnapshot(snap);
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      }
     });
     el.querySelector("#stageLikeBtn")?.addEventListener("click", () => {
-      if (state.snapshot?.current_track) toggleLikeTrack(state.snapshot.current_track);
+      toggleLikeTrack(state.snapshot?.current_track || null);
     });
 
     const stageWf = el.querySelector("#stageScrubWaveform");
@@ -2356,22 +2435,28 @@
 
     el.querySelector("#stageAbBtn")?.addEventListener("click", async () => {
       const now = Math.floor(getInterpolatedPosMs());
-      if (state.snapshot?.ab_loop) {
-        state.abPendingA = null;
-        const snap = await RYTM.api.setAbLoop({ clear: true }).catch(() => null);
-        if (snap) applySnapshot(snap);
-      } else if (state.abPendingA === null) {
-        state.abPendingA = now;
-        showToast("info", RYTM.i18n.t("toast_ab_set_a", { time: fmtTime(now) }));
-      } else {
-        const a = Math.min(state.abPendingA, now);
-        const b = Math.max(state.abPendingA + 1000, now);
-        state.abPendingA = null;
-        const snap = await RYTM.api.setAbLoop({ a_ms: a, b_ms: b }).catch(() => null);
-        if (snap) applySnapshot(snap);
+      const prevPending = state.abPendingA;
+      try {
+        if (state.snapshot?.ab_loop) {
+          state.abPendingA = null;
+          const snap = await RYTM.api.setAbLoop({ clear: true });
+          if (snap) applySnapshot(snap);
+        } else if (state.abPendingA === null) {
+          state.abPendingA = now;
+          showToast("info", RYTM.i18n.t("toast_ab_set_a", { time: fmtTime(now) }));
+        } else {
+          const a = Math.min(state.abPendingA, now);
+          const b = Math.max(state.abPendingA + 1000, now);
+          state.abPendingA = null;
+          const snap = await RYTM.api.setAbLoop({ a_ms: a, b_ms: b });
+          if (snap) applySnapshot(snap);
+        }
+      } catch (err) {
+        state.abPendingA = prevPending;
+        showToast("error", err?.message || String(err));
       }
       renderDockSponsorMarkers();
-      renderStageView();
+      updateStageMeta();
     });
 
     updateStageMeta();
@@ -2402,9 +2487,11 @@
         : '<polygon points="7 4 20 12 7 20 7 4"/>';
     }
     if (likeBtn) {
-      const liked = Boolean(tr && tr.is_liked);
+      const liked = Boolean(tr && (tr.is_liked || isTrackLiked(tr.id)));
       likeBtn.classList.toggle("active", liked);
+      likeBtn.classList.toggle("is-idle", !tr);
       likeBtn.style.color = liked ? "var(--danger)" : "";
+      likeBtn.setAttribute("aria-pressed", liked ? "true" : "false");
     }
     if (abBtn) {
       abBtn.textContent = state.snapshot?.ab_loop
@@ -2419,8 +2506,12 @@
     RYTM.eqStudio.mount(el, {
       eq: state.snapshot?.eq || state.config?.eq,
       onChange: async (nextEq) => {
-        const snap = await RYTM.api.setEq(nextEq).catch(() => null);
-        if (snap) applySnapshot(snap);
+        try {
+          const snap = await RYTM.api.setEq(nextEq);
+          if (snap) applySnapshot(snap);
+        } catch (err) {
+          showToast("error", err?.message || String(err));
+        }
       }
     });
   }
@@ -2445,10 +2536,15 @@
     `;
     bindLibraryScopeSwitch(el);
     el.querySelector("#playAllLikedBtn")?.addEventListener("click", async () => {
-      setAxisUI("music");
-      await RYTM.api.updateQueue({ tracks: state.likedTracks, play_now: true }).catch(() => {});
-      const snap = await RYTM.api.getPlayerState().catch(() => null);
-      if (snap) applySnapshot(snap);
+      try {
+        hideAndDetachCornerMini({ pauseIfPlaying: true });
+        setAxisUI("music");
+        await RYTM.api.updateQueue({ tracks: state.likedTracks, play_now: true });
+        const snap = await RYTM.api.getPlayerState();
+        if (snap) applySnapshot(snap);
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      }
     });
     bindTrackRows(el, state.likedTracks);
   }
@@ -2519,21 +2615,36 @@
     el.querySelectorAll("[data-pl-play]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pl = state.playlists.find((p) => p.id === btn.dataset.plPlay);
-        if (pl && pl.tracks && pl.tracks.length) {
+        if (!pl || !pl.tracks || !pl.tracks.length) {
+          showToast("info", RYTM.i18n.t("empty_queue"));
+          return;
+        }
+        try {
+          hideAndDetachCornerMini({ pauseIfPlaying: true });
           setAxisUI("music");
-          await RYTM.api.updateQueue({ tracks: pl.tracks, play_now: true }).catch(() => {});
-          const snap = await RYTM.api.getPlayerState().catch(() => null);
+          await RYTM.api.updateQueue({ tracks: pl.tracks, play_now: true });
+          const snap = await RYTM.api.getPlayerState();
           if (snap) applySnapshot(snap);
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
       });
     });
 
     el.querySelectorAll("[data-pl-addcur]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!state.snapshot?.current_track) return;
-        await RYTM.api.addPlaylistTrack(btn.dataset.plAddcur, state.snapshot.current_track).catch(() => {});
-        showToast("info", RYTM.i18n.t("toast_added_to_playlist"));
-        loadAndRenderPlaylists();
+        if (!state.snapshot?.current_track) {
+          const isJa = RYTM.i18n?.getLocale?.() === "ja";
+          showToast("info", isJa ? "再生中の曲を選択してください" : "Play or select a track first");
+          return;
+        }
+        try {
+          await RYTM.api.addPlaylistTrack(btn.dataset.plAddcur, state.snapshot.current_track);
+          showToast("info", RYTM.i18n.t("toast_added_to_playlist"));
+          loadAndRenderPlaylists();
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_create_playlist"));
+        }
       });
     });
 
@@ -2551,10 +2662,14 @@
           ? JSON.stringify(pl, null, 2)
           : `#EXTM3U\n${pl.tracks.map((tr) => `#EXTINF:${Math.round(tr.duration_ms / 1000)},${tr.artist} - ${tr.title}\nhttps://music.youtube.com/watch?v=${tr.id}`).join("\n")}`;
         const blob = new Blob([content], { type: fmt === "json" ? "application/json" : "audio/x-mpegurl" });
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
+        a.href = url;
         a.download = `${pl.name.replace(/\W+/g, "_")}.${fmt}`;
+        document.body.appendChild(a);
         a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
     });
 
@@ -2873,22 +2988,34 @@
             ? state.cloudHistory
             : (state.activeCloudPlaylist?.tracks || []);
         if (!tracks.length) return;
-        setAxisUI("music");
-        await RYTM.api.updateQueue({ tracks, play_now: true }).catch(() => {});
-        const snap = await RYTM.api.getPlayerState().catch(() => null);
-        if (snap) applySnapshot(snap);
+        try {
+          hideAndDetachCornerMini({ pauseIfPlaying: true });
+          setAxisUI("music");
+          await RYTM.api.updateQueue({ tracks, play_now: true });
+          const snap = await RYTM.api.getPlayerState();
+          if (snap) applySnapshot(snap);
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+        }
       });
     });
 
     el.querySelectorAll("[data-cloud-pl-play]").forEach((btn) => {
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        const pl = await RYTM.api.getMusicPlaylist(btn.dataset.cloudPlPlay).catch(() => null);
-        if (pl && pl.tracks && pl.tracks.length) {
-          setAxisUI("music");
-          await RYTM.api.updateQueue({ tracks: pl.tracks, play_now: true }).catch(() => {});
-          const snap = await RYTM.api.getPlayerState().catch(() => null);
-          if (snap) applySnapshot(snap);
+        try {
+          const pl = await RYTM.api.getMusicPlaylist(btn.dataset.cloudPlPlay);
+          if (pl && pl.tracks && pl.tracks.length) {
+            hideAndDetachCornerMini({ pauseIfPlaying: true });
+            setAxisUI("music");
+            await RYTM.api.updateQueue({ tracks: pl.tracks, play_now: true });
+            const snap = await RYTM.api.getPlayerState();
+            if (snap) applySnapshot(snap);
+          } else {
+            showToast("info", RYTM.i18n.t("empty_queue"));
+          }
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
       });
     });
@@ -2897,14 +3024,18 @@
       card.addEventListener("click", async () => {
         const pid = card.dataset.cloudPlOpen;
         const meta = state.cloudPlaylists.find((p) => p.id === pid);
-        const full = await RYTM.api.getMusicPlaylist(pid).catch(() => null);
-        if (full) {
-          state.activeCloudPlaylist = {
-            ...full,
-            name: full.name || (meta && meta.title) || "Playlist",
-            cover_url: full.cover_url || (meta && meta.thumbnail_url) || null
-          };
-          renderCloudView("cloud-playlists");
+        try {
+          const full = await RYTM.api.getMusicPlaylist(pid);
+          if (full) {
+            state.activeCloudPlaylist = {
+              ...full,
+              name: full.name || (meta && meta.title) || "Playlist",
+              cover_url: full.cover_url || (meta && meta.thumbnail_url) || null
+            };
+            renderCloudView("cloud-playlists");
+          }
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
       });
     });
@@ -3004,9 +3135,13 @@
     `;
 
     el.querySelector("#purgeCacheBtn")?.addEventListener("click", async () => {
-      state.cache = await RYTM.api.clearCache().catch(() => state.cache);
-      showToast("info", t("cache_cleared"));
-      loadAndRenderCache();
+      try {
+        state.cache = await RYTM.api.clearCache();
+        showToast("info", t("cache_cleared"));
+        loadAndRenderCache();
+      } catch (err) {
+        showToast("error", err?.message || String(err));
+      }
     });
   }
 
@@ -3400,10 +3535,23 @@
   }
 
   async function togglePlayPause() {
-    if (!state.snapshot) return;
-    const playing = isPlayingSnapshot(state.snapshot);
-    const snap = await (playing ? RYTM.api.pause() : RYTM.api.resume()).catch(() => null);
-    if (snap) applySnapshot(snap);
+    if (!state.snapshot || !state.snapshot.current_track) {
+      const lead = state.homeData?.quick_picks?.[0];
+      if (lead) {
+        await playTrack(lead);
+        return;
+      }
+      const isJa = RYTM.i18n?.getLocale?.() === "ja";
+      showToast("info", isJa ? "再生中の曲を選択してください" : "Play or select a track first");
+      return;
+    }
+    try {
+      const playing = isPlayingSnapshot(state.snapshot);
+      const snap = await (playing ? RYTM.api.pause() : RYTM.api.resume());
+      if (snap) applySnapshot(snap);
+    } catch (err) {
+      showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+    }
   }
 
   async function seekTo(ms) {
@@ -3431,18 +3579,137 @@
     showToast("info", RYTM.i18n.t("toast_smart_radio_seeded", { title: track.title }));
   }
 
-  async function toggleLikeTrack(track) {
-    if (!track) return;
-    const res = await RYTM.api.toggleLike(track).catch(() => null);
-    if (res && typeof res.liked === "boolean") {
-      track.is_liked = res.liked;
-      if (state.snapshot?.current_track?.id === track.id) {
-        state.snapshot.current_track.is_liked = res.liked;
-      }
-      syncDockUI();
-      syncMiniPlayerFromSnapshot(state.snapshot);
-      loadAndRenderLiked();
+  function trackDurationLabel(tr) {
+    return Number(tr?.duration_ms) >= 1000 ? fmtTime(tr.duration_ms) : "—";
+  }
+
+  function markTrackListLikedState(list, trackId, liked) {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      const tr = item && item.track ? item.track : item;
+      if (tr && tr.id === trackId) tr.is_liked = liked;
     }
+  }
+
+  function isTrackLiked(trackId) {
+    if (!trackId) return false;
+    if ((state.likedTracks || []).some((t) => t && t.id === trackId)) return true;
+    if (state.snapshot?.current_track?.id === trackId && state.snapshot.current_track.is_liked) return true;
+    if (state.snapshot?.current_video?.id === trackId && state.snapshot.current_video.is_liked) return true;
+    const lists = [
+      state.homeData?.quick_picks,
+      ...(state.homeData?.sections || []).map((s) => s.items),
+      state.chartsData?.top_tracks,
+      state.chartsData?.trending_videos,
+      state.historyTracks
+    ];
+    for (const arr of lists) {
+      if (!Array.isArray(arr)) continue;
+      const found = arr.find((t) => t && t.id === trackId);
+      if (found && found.is_liked) return true;
+    }
+    return false;
+  }
+
+  function syncLikeButtonsForTrack(trackId, liked, trackObj = null) {
+    if (!trackId) return;
+    const flag = Boolean(liked);
+    if (state.snapshot?.current_track?.id === trackId) {
+      state.snapshot.current_track.is_liked = flag;
+    }
+    if (state.snapshot?.current_video?.id === trackId) {
+      state.snapshot.current_video.is_liked = flag;
+    }
+    if (RYTM.youtubeAxis?.currentVideo?.id === trackId) {
+      RYTM.youtubeAxis.currentVideo.is_liked = flag;
+    }
+    markTrackListLikedState(state.snapshot?.queue?.items, trackId, flag);
+    markTrackListLikedState(state.homeData?.quick_picks, trackId, flag);
+    for (const sec of state.homeData?.sections || []) {
+      markTrackListLikedState(sec?.items, trackId, flag);
+    }
+    markTrackListLikedState(state.chartsData?.top_tracks, trackId, flag);
+    markTrackListLikedState(state.chartsData?.trending_videos, trackId, flag);
+    markTrackListLikedState(state.historyTracks, trackId, flag);
+    for (const pl of state.playlists || []) {
+      markTrackListLikedState(pl?.tracks, trackId, flag);
+    }
+    markTrackListLikedState(state.cloudLiked, trackId, flag);
+    markTrackListLikedState(state.cloudHistory, trackId, flag);
+    markTrackListLikedState(state.activeCloudPlaylist?.tracks, trackId, flag);
+    markTrackListLikedState(RYTM.discoverView?.feed?.tracks, trackId, flag);
+    markTrackListLikedState(RYTM.discoverView?.activeMix?.tracks, trackId, flag);
+
+    if (flag) {
+      const existing = (state.likedTracks || []).find((t) => t && t.id === trackId);
+      if (existing) {
+        existing.is_liked = true;
+      } else if (trackObj) {
+        state.likedTracks = [{ ...trackObj, is_liked: true }, ...(state.likedTracks || [])];
+      }
+    } else {
+      state.likedTracks = (state.likedTracks || []).filter((t) => t && t.id !== trackId);
+    }
+
+    const badge = document.getElementById("likedCountBadge");
+    if (badge) badge.textContent = String((state.likedTracks || []).length);
+
+    document.querySelectorAll(`[data-row-like="${CSS.escape(trackId)}"]`).forEach((btn) => {
+      btn.classList.toggle("active", flag);
+      btn.style.color = flag ? "var(--danger)" : "";
+      btn.setAttribute("aria-pressed", flag ? "true" : "false");
+      if (!btn.querySelector("svg")) {
+        btn.textContent = flag ? "♥" : "♡";
+      }
+    });
+
+    syncDockUI();
+    syncMiniPlayerFromSnapshot(state.snapshot);
+    if (state.view === "stage") updateStageMeta();
+    if (state.view === "liked") loadAndRenderLiked();
+  }
+
+  async function toggleLikeTrack(track) {
+    const isJa = RYTM.i18n?.getLocale?.() === "ja";
+    if (!track || !track.id) {
+      showToast("info", isJa ? "再生中の曲を選択してください" : "Play or select a track first");
+      return;
+    }
+    try {
+      const res = await RYTM.api.toggleLike(track);
+      if (res && typeof res.liked === "boolean") {
+        track.is_liked = res.liked;
+        syncLikeButtonsForTrack(track.id, res.liked, track);
+        showToast(
+          res.liked ? "success" : "info",
+          isJa
+            ? (res.liked ? "高評価に追加しました" : "高評価を解除しました")
+            : (res.liked ? "Added to Liked Songs" : "Removed from Liked Songs")
+        );
+      }
+    } catch (err) {
+      showToast("error", err?.message || (isJa ? "高評価の更新に失敗しました" : "Failed to update liked state"));
+    }
+  }
+
+  async function clearQueueAction() {
+    try {
+      const nextQueue = await RYTM.api.clearQueue();
+      if (nextQueue && state.snapshot) {
+        state.snapshot.queue = nextQueue;
+        state.lastQueueFingerprint = null;
+        syncQueueUI({ force: true });
+        syncDockUI();
+      }
+    } catch (err) {
+      showToast("error", err?.message || RYTM.i18n.t("err_clear_queue"));
+    }
+  }
+
+  function triggerHibernate() {
+    const sent = RYTM.api.ipc("hibernate");
+    if (!sent) showToast("info", RYTM.i18n.t("titlebar_hibernate_note"));
+    return sent;
   }
 
   function updateLangButton() {
@@ -3455,11 +3722,13 @@
   // =========================================================================
   function trackCardHtml(tr) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
+    const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
     return `
       <div class="media-card ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}">
         <div class="media-thumb-wrap">
           <img class="media-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
           ${tr.is_cached ? `<span class="thumb-badge">CACHE</span>` : ""}
+          <button class="thumb-like-fab ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}">${liked ? "♥" : "♡"}</button>
           <span class="thumb-play-fab">▶</span>
         </div>
         <div class="media-title truncate">${escapeHtml(tr.title)}</div>
@@ -3470,6 +3739,7 @@
 
   function trackRowHtml(tr, idx, { removeFromPlaylistId = null } = {}) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
+    const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
     return `
       <div class="track-row ${isNow ? "playing" : ""}" data-row-track="${escapeAttr(tr.id)}">
         <span class="track-row-idx">${String(idx + 1).padStart(2, "0")}</span>
@@ -3480,11 +3750,11 @@
         </div>
         <div class="track-row-actions">
           ${tr.is_cached ? `<span class="tag-pill accent">CACHE</span>` : ""}
-          <button class="tb-icon-btn" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${tr.is_liked ? "var(--danger)" : ""}" title="Like">♥</button>
+          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${liked ? "var(--danger)" : ""}" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}">${liked ? "♥" : "♡"}</button>
           <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}">+</button>
           ${removeFromPlaylistId ? `<button class="tb-icon-btn" data-row-pl-remove="${escapeAttr(tr.id)}" data-pl-id="${escapeAttr(removeFromPlaylistId)}" type="button" title="${escapeAttr(RYTM.i18n.t("delete"))}" style="color:var(--danger)">×</button>` : ""}
         </div>
-        <span class="mono" style="font-size:11px;color:var(--text-muted)">${fmtTime(tr.duration_ms)}</span>
+        <span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>
       </div>
     `;
   }
@@ -3622,6 +3892,7 @@
   }
 
   const AUDIO_FILE_EXT_RE = /\.(flac|wav|mp3|opus|m4a|ogg|aac|aiff)$/i;
+  const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
 
   function attachPrefetchHandlers(el, getId, isVideo = false) {
     if (!el || typeof getId !== "function") return;
@@ -3637,12 +3908,19 @@
     ...(RYTM.app || {}),
     attachPrefetchHandlers,
     schedulePrefetch,
-    cancelPrefetch
+    cancelPrefetch,
+    navigateView,
+    toggleLikeTrack,
+    isTrackLiked,
+    showToast,
+    openThemeStudio
   };
 
   function bindTrackCards(container, tracks) {
     const map = new Map(tracks.map((tr) => [tr.id, tr]));
     container.querySelectorAll("[data-track-id]").forEach((el) => {
+      if (el.dataset.trackCardBound === "1") return;
+      el.dataset.trackCardBound = "1";
       const id = el.dataset.trackId;
       attachPrefetchHandlers(el, () => id, false);
       const triggerPlay = () => {
@@ -3650,12 +3928,25 @@
         const tr = map.get(id);
         if (tr) playTrack(tr);
       };
-      el.addEventListener("click", triggerPlay);
+      el.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        triggerPlay();
+      });
       el.addEventListener("keydown", (e) => {
+        if (e.target.closest("button")) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           triggerPlay();
         }
+      });
+    });
+    container.querySelectorAll("[data-track-id] [data-row-like]").forEach((btn) => {
+      if (btn.dataset.likeBound === "1") return;
+      btn.dataset.likeBound = "1";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const tr = map.get(btn.dataset.rowLike);
+        if (tr) toggleLikeTrack(tr);
       });
     });
   }
@@ -3663,33 +3954,52 @@
   function bindTrackRows(container, tracks) {
     const map = new Map(tracks.map((tr) => [tr.id, tr]));
     container.querySelectorAll("[data-row-track]").forEach((row) => {
+      if (row.dataset.trackRowBound === "1") return;
+      row.dataset.trackRowBound = "1";
       const id = row.dataset.rowTrack;
       attachPrefetchHandlers(row, () => id, false);
-      row.addEventListener("click", () => {
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
         markClickedPrefetch(id, false);
         const tr = map.get(id);
         if (tr) playTrack(tr);
       });
     });
-    container.querySelectorAll("[data-row-like]").forEach((btn) => {
+    container.querySelectorAll("[data-row-track] [data-row-like]").forEach((btn) => {
+      if (btn.dataset.likeBound === "1") return;
+      btn.dataset.likeBound = "1";
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const tr = map.get(btn.dataset.rowLike);
         if (tr) toggleLikeTrack(tr);
       });
     });
-    container.querySelectorAll("[data-row-queue]").forEach((btn) => {
+    container.querySelectorAll("[data-row-track] [data-row-queue]").forEach((btn) => {
+      if (btn.dataset.queueBound === "1") return;
+      btn.dataset.queueBound = "1";
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
         const tr = map.get(btn.dataset.rowQueue);
         if (!tr) return;
-        const nextQueue = await RYTM.api.updateQueue({ tracks: [tr] }).catch(() => null);
-        if (nextQueue && state.snapshot) {
-          state.snapshot.queue = nextQueue;
-          syncQueueUI();
-          showToast("info", `Queued "${tr.title}"`);
+        try {
+          const nextQueue = await RYTM.api.updateQueue({ tracks: [tr] });
+          if (nextQueue && state.snapshot) {
+            state.snapshot.queue = nextQueue;
+            syncQueueUI();
+            showToast("info", `Queued "${tr.title}"`);
+          }
+        } catch (err) {
+          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
       });
+    });
+  }
+
+  function isEventInside(e, ...els) {
+    const path = typeof e?.composedPath === "function" ? e.composedPath() : [];
+    return els.some((el) => {
+      if (!el) return false;
+      return path.includes(el) || (e.target instanceof Node && el.contains(e.target));
     });
   }
 
@@ -3697,6 +4007,8 @@
   // Global Event Wiring & Initialization
   // =========================================================================
   function wireGlobalEvents() {
+    document.body.classList.toggle("web-shell", !(window.ipc && typeof window.ipc.postMessage === "function"));
+
     // Native frameless drag region
     document.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
@@ -3719,18 +4031,47 @@
     });
 
     document.addEventListener("click", (e) => {
-      if (state.accountMenuOpen && !e.target.closest("#accountControl")) {
+      if (
+        state.accountMenuOpen
+        && !isEventInside(e, document.getElementById("accountControl"), document.getElementById("accountPopover"))
+      ) {
         setAccountMenuOpen(false);
       }
-      if (state.themeStudioOpen && !e.target.closest("#themeStudioAnchor")) {
+      if (
+        state.themeStudioOpen
+        && !isEventInside(e, document.getElementById("themeStudioAnchor"), document.getElementById("themeStudio"))
+      ) {
         closeThemeStudio({ restoreCommitted: true });
       }
-      if (state.sleepPopoverOpen && !e.target.closest("#dockSleepAnchor")) {
+      if (
+        state.sleepPopoverOpen
+        && !isEventInside(e, document.getElementById("dockSleepAnchor"), document.getElementById("sleepTimerPopover"))
+      ) {
         setSleepPopoverOpen(false);
       }
-      if (state.homeHeroMenuOpen && !e.target.closest("#homeHeroMoreBtn") && !e.target.closest("#homeHeroMenu")) {
+      if (
+        state.homeHeroMenuOpen
+        && !isEventInside(e, document.getElementById("homeHeroMoreBtn"), document.getElementById("homeHeroMenu"))
+      ) {
         setHomeHeroMenuOpen(false);
       }
+    });
+
+    window.addEventListener("rytm:wallpaper", (e) => {
+      const detail = e?.detail || {};
+      const nextCustom = normalizeCustomThemeCfg(detail.custom_theme || {
+        ...(state.config?.custom_theme || {}),
+        enabled: true,
+        wallpaper_source: "local",
+        wallpaper_url: null
+      });
+      state.wallpaperBust = Date.now();
+      const wpUrl = detail.wallpaper_url || getCustomWallpaperUrl(nextCustom);
+      applyCurrentCustomTheme(nextCustom, wpUrl);
+      popoverStudioCtrl?.setCustomTheme?.(nextCustom, wpUrl);
+      settingsStudioCtrl?.setCustomTheme?.(nextCustom, wpUrl);
+      const isJa = RYTM.i18n?.getLocale?.() === "ja";
+      showToast("success", isJa ? "壁紙を適用しました" : "Wallpaper applied");
     });
 
     document.getElementById("dockSleepBtn")?.addEventListener("click", (e) => {
@@ -3801,18 +4142,27 @@
 
       const files = Array.from(dt.files || []);
       const audioFile = files.find((f) => AUDIO_FILE_EXT_RE.test(f.name || ""));
-      if (!audioFile) return;
+      if (audioFile) {
+        if (typeof audioFile.path === "string" && audioFile.path.trim()) {
+          hideAndDetachCornerMini({ pauseIfPlaying: true });
+          setAxisUI("music");
+          const snap = await RYTM.api.playLocalFile(audioFile.path.trim()).catch((err) => {
+            showToast("error", err?.message || RYTM.i18n.t("err_play_local_file"));
+            return null;
+          });
+          if (snap) applySnapshot(snap);
+        } else {
+          showToast("info", `${audioFile.name}: ${RYTM.i18n.t("drop_hint")}`);
+        }
+        return;
+      }
 
-      if (typeof audioFile.path === "string" && audioFile.path.trim()) {
-        hideAndDetachCornerMini({ pauseIfPlaying: true });
-        setAxisUI("music");
-        const snap = await RYTM.api.playLocalFile(audioFile.path.trim()).catch((err) => {
-          showToast("error", err?.message || RYTM.i18n.t("err_play_local_file"));
-          return null;
-        });
-        if (snap) applySnapshot(snap);
-      } else {
-        showToast("info", `${audioFile.name}: ${RYTM.i18n.t("drop_hint")}`);
+      const imageFile = files.find((f) => IMAGE_FILE_EXT_RE.test(f.name || ""));
+      if (imageFile) {
+        const target = (typeof imageFile.path === "string" && imageFile.path.trim())
+          ? imageFile.path.trim()
+          : imageFile;
+        await handleUploadWallpaper(target);
       }
     });
 
@@ -3848,13 +4198,26 @@
       });
     }
 
-    document.getElementById("winMinBtn")?.addEventListener("click", () => RYTM.api.ipc("minimize"));
-    document.getElementById("winMaxBtn")?.addEventListener("click", () => RYTM.api.ipc("maximize"));
-    document.getElementById("winCloseBtn")?.addEventListener("click", () => RYTM.api.ipc("close"));
-    document.getElementById("hibernateBtn")?.addEventListener("click", () => {
-      const sent = RYTM.api.ipc("hibernate");
-      if (!sent) showToast("info", RYTM.i18n.t("titlebar_hibernate_note"));
+    document.getElementById("winMinBtn")?.addEventListener("click", () => {
+      if (!RYTM.api.ipc("minimize")) {
+        showToast("info", RYTM.i18n?.getLocale?.() === "ja" ? "デスクトップ版限定のウィンドウ操作です" : "Window minimize is desktop-only");
+      }
     });
+    document.getElementById("winMaxBtn")?.addEventListener("click", () => {
+      if (!RYTM.api.ipc("maximize")) {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      }
+    });
+    document.getElementById("winCloseBtn")?.addEventListener("click", () => {
+      if (!RYTM.api.ipc("close")) {
+        showToast("info", RYTM.i18n?.getLocale?.() === "ja" ? "ブラウザタブから閉じてください" : "Close this tab from your browser");
+      }
+    });
+    document.getElementById("hibernateBtn")?.addEventListener("click", () => triggerHibernate());
 
     document.getElementById("miniToggleBtn")?.addEventListener("click", () => RYTM.miniPlayer.toggle());
     document.getElementById("cmdOpenBtn")?.addEventListener("click", () => RYTM.commandPalette.open());
@@ -3904,38 +4267,39 @@
     document.getElementById("dockTitle")?.addEventListener("click", () => navigateView("stage"));
     document.getElementById("dockPlayBtn")?.addEventListener("click", togglePlayPause);
     document.getElementById("dockPrevBtn")?.addEventListener("click", async () => {
-      const snap = await RYTM.api.prev().catch(() => null);
-      if (snap) applySnapshot(snap);
+      try {
+        const snap = await RYTM.api.prev();
+        if (snap) applySnapshot(snap);
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      }
     });
     document.getElementById("dockNextBtn")?.addEventListener("click", async () => {
-      const snap = await RYTM.api.next().catch(() => null);
-      if (snap) applySnapshot(snap);
+      try {
+        const snap = await RYTM.api.next();
+        if (snap) applySnapshot(snap);
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      }
     });
     document.getElementById("dockLikeBtn")?.addEventListener("click", () => {
-      if (state.snapshot?.current_track) toggleLikeTrack(state.snapshot.current_track);
+      toggleLikeTrack(state.snapshot?.current_track || null);
     });
     document.getElementById("dockHandoffYtBtn")?.addEventListener("click", () => switchAxis("youtube", { handoff: true }));
     document.getElementById("dockStageBtn")?.addEventListener("click", () => navigateView("stage"));
     document.getElementById("dockEqBtn")?.addEventListener("click", () => navigateView("eq"));
     document.getElementById("dockQueueBtn")?.addEventListener("click", toggleQueueDrawer);
     document.getElementById("queueCloseBtn")?.addEventListener("click", () => setQueueDrawer(false));
-    document.getElementById("queueClearBtn")?.addEventListener("click", async () => {
-      const nextQueue = await RYTM.api.clearQueue().catch((err) => {
-        showToast("error", err?.message || RYTM.i18n.t("err_clear_queue"));
-        return null;
-      });
-      if (nextQueue && state.snapshot) {
-        state.snapshot.queue = nextQueue;
-        state.lastQueueFingerprint = null;
-        syncQueueUI({ force: true });
-        syncDockUI();
-      }
-    });
+    document.getElementById("queueClearBtn")?.addEventListener("click", () => clearQueueAction());
 
     document.getElementById("dockShuffleBtn")?.addEventListener("click", async () => {
       const q = state.snapshot?.queue || { items: [], shuffle: false };
-      const next = await RYTM.api.updateQueue({ tracks: [], shuffle: !q.shuffle }).catch(() => null);
-      if (next && state.snapshot) { state.snapshot.queue = next; syncDockUI(); }
+      try {
+        const next = await RYTM.api.updateQueue({ tracks: [], shuffle: !q.shuffle });
+        if (next && state.snapshot) { state.snapshot.queue = next; syncDockUI(); }
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      }
     });
 
     document.getElementById("dockRepeatBtn")?.addEventListener("click", async () => {
@@ -3950,23 +4314,37 @@
       state.repeatOptimisticUntil = Date.now() + 1200;
       syncDockUI();
       syncFallbackAudio(state.snapshot);
-      const next = await RYTM.api.updateQueue({ tracks: [], repeat: nextRep }).catch(() => null);
-      if (seq !== state.repeatSeq) return;
-      if (next && state.snapshot) {
-        state.snapshot.queue = next;
-        if (next.repeat === nextRep) {
+      try {
+        const next = await RYTM.api.updateQueue({ tracks: [], repeat: nextRep });
+        if (seq !== state.repeatSeq) return;
+        if (next && state.snapshot) {
+          state.snapshot.queue = next;
+          if (next.repeat === nextRep) {
+            state.repeatOptimisticUntil = 0;
+            state.repeatOptimisticValue = null;
+          }
+          syncDockUI();
+          syncFallbackAudio(state.snapshot);
+        }
+      } catch (err) {
+        if (seq === state.repeatSeq && state.snapshot?.queue) {
+          state.snapshot.queue.repeat = cur;
           state.repeatOptimisticUntil = 0;
           state.repeatOptimisticValue = null;
+          syncDockUI();
         }
-        syncDockUI();
-        syncFallbackAudio(state.snapshot);
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
       }
     });
 
     document.getElementById("smartRadioToggle")?.addEventListener("click", async () => {
       const q = state.snapshot?.queue || { items: [], autoplay_radio: true };
-      const next = await RYTM.api.updateQueue({ tracks: [], autoplay_radio: !q.autoplay_radio }).catch(() => null);
-      if (next && state.snapshot) { state.snapshot.queue = next; syncQueueUI(); }
+      try {
+        const next = await RYTM.api.updateQueue({ tracks: [], autoplay_radio: !q.autoplay_radio });
+        if (next && state.snapshot) { state.snapshot.queue = next; syncQueueUI(); }
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      }
     });
 
     const dockWf = document.getElementById("dockWaveform");
@@ -4287,8 +4665,13 @@
         else navigateView(state.view);
       },
       openSettings: openSettingsModal,
-      openThemeStudio: () => openThemeStudio(),
+      openThemeStudio: (mode) => openThemeStudio(mode),
+      openCustomTheme: () => openThemeStudio("custom"),
+      clearQueue: clearQueueAction,
       authSignIn: handleSignIn,
+      switchAccount: () => handleSwitchAccount(),
+      hibernate: () => triggerHibernate(),
+      isYoutubeCinemaActive: () => isYoutubeEnabled() && Boolean(RYTM.youtubeAxis?.currentVideo),
       setTheme: (id) => commitTheme(id, { persist: true })
     });
 
@@ -4317,13 +4700,27 @@
     });
 
     RYTM.miniPlayer.init({
-      prev: () => RYTM.api.prev().then((s) => s && applySnapshot(s)).catch(() => {}),
+      prev: () => RYTM.api.prev().then((s) => s && applySnapshot(s)).catch((err) => showToast("error", err?.message || RYTM.i18n.t("err_playback"))),
       togglePlay: () => {
         if (state.axis === "youtube") RYTM.youtubeAxis.togglePlayPause?.();
         else togglePlayPause();
       },
-      next: () => RYTM.api.next().then((s) => s && applySnapshot(s)).catch(() => {}),
-      toggleLike: () => state.snapshot?.current_track && toggleLikeTrack(state.snapshot.current_track),
+      next: () => RYTM.api.next().then((s) => s && applySnapshot(s)).catch((err) => showToast("error", err?.message || RYTM.i18n.t("err_playback"))),
+      toggleLike: () => {
+        if (state.axis === "youtube" && RYTM.youtubeAxis?.currentVideo) {
+          const v = RYTM.youtubeAxis.currentVideo;
+          toggleLikeTrack({
+            id: v.id,
+            title: v.title || "",
+            artist: v.channel || "",
+            duration_ms: v.duration_ms || 0,
+            thumbnail_url: v.thumbnail_url || "",
+            is_liked: Boolean(v.is_liked || isTrackLiked(v.id))
+          });
+          return;
+        }
+        toggleLikeTrack(state.snapshot?.current_track || null);
+      },
       handoff: () => switchAxis(state.axis === "music" ? "youtube" : "music", { handoff: true }),
       seek: (ms) => {
         if (state.axis === "youtube") RYTM.youtubeAxis.seekToMs(ms);

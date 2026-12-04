@@ -126,6 +126,19 @@ pub fn write_instance_info(data_dir: &Path, info: &InstanceInfo) -> WinResult<()
     let part = data_dir.join(format!("instance.json.{}.{seq}.part", std::process::id()));
     let json = serde_json::to_string_pretty(info)?;
     let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&part)?;
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
+            f
+        };
+        #[cfg(not(unix))]
         let mut file = std::fs::File::create(&part)?;
         file.write_all(json.as_bytes())?;
         file.write_all(b"\n")?;
@@ -312,6 +325,16 @@ mod tests {
             pid: std::process::id(),
         };
         write_instance_info(&dir, &info).expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(instance_info_path(&dir))
+                .expect("instance.json metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "instance.json must enforce 0o600 permissions");
+        }
         let back = read_instance_info(&dir)
             .expect("read")
             .expect("descriptor present");

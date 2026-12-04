@@ -260,9 +260,10 @@ impl LibraryDb {
         Ok(playlist)
     }
 
-    /// Removes every row in the playlist whose stored track has `track.id == track_id`,
-    /// bumps `playlists.updated_at` when at least one row is deleted, and returns the
-    /// hydrated playlist.
+    /// Removes the first row in the playlist whose stored track has
+    /// `track.id == track_id`, normalizes the remaining `position` values
+    /// sequentially (`0..N`), bumps `playlists.updated_at` when a row is
+    /// deleted, and returns the hydrated playlist.
     pub fn remove_playlist_track(&self, playlist_id: &str, track_id: &str) -> Result<Playlist> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -277,33 +278,67 @@ impl LibraryDb {
 
         let rows = {
             let mut stmt = tx.prepare(
-                "SELECT position, track_json
+                "SELECT rowid, position, track_json
                  FROM playlist_tracks
                  WHERE playlist_id = ?1
-                 ORDER BY position ASC",
+                 ORDER BY position ASC, rowid ASC",
             )?;
             let mapped = stmt
                 .query_map(params![playlist_id], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             mapped
         };
 
-        let mut positions_to_delete = Vec::new();
-        for (position, track_json) in rows {
-            let track: Track = serde_json::from_str(&track_json)?;
-            if track.id == track_id {
-                positions_to_delete.push(position);
+        let mut target_rowid: Option<i64> = None;
+        let mut remaining: Vec<(i64, i64, String)> = Vec::with_capacity(rows.len());
+        for (rowid, position, track_json) in rows {
+            if target_rowid.is_none() {
+                let track: Track = serde_json::from_str(&track_json)?;
+                if track.id == track_id {
+                    target_rowid = Some(rowid);
+                    continue;
+                }
             }
+            remaining.push((rowid, position, track_json));
         }
 
-        if !positions_to_delete.is_empty() {
-            for position in positions_to_delete {
-                tx.execute(
-                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
-                    params![playlist_id, position],
-                )?;
+        if let Some(rowid) = target_rowid {
+            tx.execute("DELETE FROM playlist_tracks WHERE rowid = ?1", params![rowid])?;
+            let needs_normalization = remaining
+                .iter()
+                .enumerate()
+                .any(|(idx, (_, pos, _))| *pos != idx as i64);
+            if needs_normalization {
+                let all_non_negative = remaining.iter().all(|(_, pos, _)| *pos >= 0);
+                if all_non_negative {
+                    for (idx, (rem_rowid, pos, _)) in remaining.iter().enumerate() {
+                        let new_pos = idx as i64;
+                        if *pos != new_pos {
+                            tx.execute(
+                                "UPDATE playlist_tracks SET position = ?2 WHERE rowid = ?1",
+                                params![rem_rowid, new_pos],
+                            )?;
+                        }
+                    }
+                } else {
+                    tx.execute(
+                        "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                        params![playlist_id],
+                    )?;
+                    for (idx, (_, _, track_json)) in remaining.into_iter().enumerate() {
+                        tx.execute(
+                            "INSERT INTO playlist_tracks (playlist_id, position, track_json)
+                             VALUES (?1, ?2, ?3)",
+                            params![playlist_id, idx as i64, track_json],
+                        )?;
+                    }
+                }
             }
             tx.execute(
                 "UPDATE playlists SET updated_at = ?2 WHERE id = ?1",
@@ -1235,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_playlist_track_deletes_matches_bumps_updated_at_and_hydrates() -> Result<()> {
+    fn remove_playlist_track_deletes_single_match_bumps_updated_at_and_hydrates() -> Result<()> {
         let db = LibraryDb::open_in_memory()?;
         let t1 = track("t1", "One", "A");
         let t2 = track("t2", "Two", "B");
@@ -1252,9 +1287,9 @@ mod tests {
                 .iter()
                 .map(|t| t.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["t2", "t3"]
+            vec!["t2", "t1", "t3"]
         );
-        assert!(updated.tracks[1].is_liked);
+        assert!(updated.tracks[2].is_liked);
         assert!(!updated.tracks[0].is_liked);
         assert!(updated.updated_at > created.updated_at);
 
@@ -1263,6 +1298,33 @@ mod tests {
 
         let err = db.remove_playlist_track("missing", "t2").unwrap_err();
         assert!(matches!(err, DbError::PlaylistNotFound(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn remove_playlist_track_removes_only_one_duplicate_and_normalizes_positions() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let dup = track("dup", "Duplicate", "Artist");
+        let created = db.create_playlist("Dups", None, Vec::new())?;
+        db.add_track_to_playlist(&created.id, &dup)?;
+        db.add_track_to_playlist(&created.id, &dup)?;
+
+        let after_first = db.remove_playlist_track(&created.id, "dup")?;
+        assert_eq!(after_first.tracks.len(), 1);
+        assert_eq!(after_first.tracks[0].id, "dup");
+
+        // Remaining row position must be normalized back to 0 so appending works cleanly.
+        {
+            let conn = db.conn.lock();
+            let positions: Vec<i64> = conn
+                .prepare("SELECT position FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC")?
+                .query_map(params![created.id], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(positions, vec![0]);
+        }
+
+        let after_second = db.remove_playlist_track(&created.id, "dup")?;
+        assert!(after_second.tracks.is_empty());
         Ok(())
     }
 

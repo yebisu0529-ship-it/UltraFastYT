@@ -169,6 +169,118 @@
       radiusGrammar: "soft",
       allowsAdaptiveTint: true,
       isDefault: false
+    },
+    {
+      id: "cyber-neon",
+      label: "Cyber Neon",
+      title: { en: "Cyber Neon", ja: "サイバー・ネオン" },
+      desc: { en: "Midnight indigo matrix & electric cyan-magenta", ja: "ディープインディゴと電脳シアン・ネオン" },
+      category: "dark",
+      categories: ["dark"],
+      isDark: true,
+      isLight: false,
+      isHardware: false,
+      radiusGrammar: "crisp",
+      allowsAdaptiveTint: true,
+      isDefault: false
+    },
+    {
+      id: "sunset-lofi",
+      label: "Sunset Lofi",
+      title: { en: "Sunset Lofi", ja: "サンセット・ローファイ" },
+      desc: { en: "Warm dusk plum & analog sunset tangerine", ja: "夕暮れプラムと温かなタンジェリン" },
+      category: "dark",
+      categories: ["dark"],
+      isDark: true,
+      isLight: false,
+      isHardware: false,
+      radiusGrammar: "soft",
+      allowsAdaptiveTint: true,
+      isDefault: false
+    },
+    {
+      id: "emerald-vinyl",
+      label: "Emerald Vinyl",
+      title: { en: "Emerald Vinyl", ja: "エメラルド・バイナル" },
+      desc: { en: "Deep British emerald chassis & brushed brass", ja: "深緑のスタジオ筐体とブラスゴールド" },
+      category: "hardware",
+      categories: ["dark", "hardware"],
+      isDark: true,
+      isLight: false,
+      isHardware: true,
+      radiusGrammar: "crisp",
+      allowsAdaptiveTint: false,
+      isDefault: false
+    },
+    {
+      id: "aurora-glass",
+      label: "Aurora Glass",
+      title: { en: "Aurora Glass", ja: "オーロラ・グラス" },
+      desc: { en: "Polar teal night & luminescent aurora mint", ja: "極夜のティールとオーロラミント" },
+      category: "dark",
+      categories: ["dark"],
+      isDark: true,
+      isLight: false,
+      isHardware: false,
+      radiusGrammar: "soft",
+      allowsAdaptiveTint: true,
+      isDefault: false
+    },
+    {
+      id: "crimson-studio",
+      label: "Crimson Studio",
+      title: { en: "Crimson Studio", ja: "クリムゾン・スタジオ" },
+      desc: { en: "Mastering console obsidian & ruby fader accent", ja: "マスタリング卓の黒鉛とルビーレッド" },
+      category: "hardware",
+      categories: ["dark", "hardware"],
+      isDark: true,
+      isLight: false,
+      isHardware: true,
+      radiusGrammar: "sharp",
+      allowsAdaptiveTint: false,
+      isDefault: false
+    },
+    {
+      id: "pastel-cream",
+      label: "Pastel Cream",
+      title: { en: "Pastel Cream", ja: "パステル・クリーム" },
+      desc: { en: "Warm vanilla paper & mulberry rose ink", ja: "バニラペーパーと穏やかなベリーローズ" },
+      category: "light",
+      categories: ["light"],
+      isDark: false,
+      isLight: true,
+      isHardware: false,
+      radiusGrammar: "soft",
+      allowsAdaptiveTint: false,
+      isDefault: false
+    },
+    {
+      id: "ocean-abyss",
+      label: "Ocean Abyss",
+      title: { en: "Ocean Abyss", ja: "オーシャン・アビス" },
+      desc: { en: "Abyssal deep trench blue & bioluminescent aqua", ja: "深海のネイビーと発光アクアブルー" },
+      category: "dark",
+      categories: ["dark"],
+      isDark: true,
+      isLight: false,
+      isHardware: false,
+      radiusGrammar: "crisp",
+      allowsAdaptiveTint: true,
+      isDefault: false
+    },
+    {
+      id: "monochrome-zen",
+      label: "Monochrome Zen",
+      title: { en: "Monochrome Zen", ja: "モノクローム・禅" },
+      desc: { en: "Mineral stone paper & pure sumi charcoal", ja: "石目ペーパーと純粋な墨のモノトーン" },
+      category: "light",
+      categories: ["light"],
+      isDark: false,
+      isLight: true,
+      isHardware: false,
+      radiusGrammar: "sharp",
+      allowsAdaptiveTint: false,
+      isDefault: false
     }
   ];
 
@@ -353,7 +465,7 @@
   const DEFAULT_CUSTOM_THEME = {
     enabled: false,
     wallpaper_source: null,
-    wallpaper_alpha: 0.35,
+    wallpaper_alpha: 0.48,
     wallpaper_blur_px: 0,
     wallpaper_fit: "cover",
     surface_alpha: 0.84,
@@ -362,6 +474,53 @@
     canvas_hex: null,
     custom_css: null
   };
+
+  function stripSurroundingQuotes(raw) {
+    let s = String(raw ?? "").trim();
+    while (
+      (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+      (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+    ) {
+      s = s.slice(1, -1).trim();
+    }
+    return s;
+  }
+
+  function fileUriToLocalPath(uri) {
+    try {
+      const u = new URL(uri);
+      if (u.protocol !== "file:") return null;
+      let p = decodeURIComponent(u.pathname || "");
+      if (u.host && u.host.toLowerCase() !== "localhost") {
+        return `\\\\${u.host}${p.replace(/\//g, "\\")}`;
+      }
+      if (/^\/[a-zA-Z]:[\\/]/.test(p)) {
+        p = p.slice(1);
+      }
+      return p;
+    } catch (_) {
+      const rest = String(uri || "").replace(/^file:\/\//i, "");
+      if (/^\/[a-zA-Z]:[\\/]/.test(rest)) return rest.slice(1);
+      return rest;
+    }
+  }
+
+  function classifyWallpaperInput(raw) {
+    const clean = stripSurroundingQuotes(raw);
+    if (!clean) return { kind: "empty", value: "" };
+    if (/^file:\/\//i.test(clean)) {
+      const localPath = fileUriToLocalPath(clean);
+      if (localPath) return { kind: "local_path", value: localPath };
+    }
+    if (
+      /^[a-zA-Z]:[\\/]/.test(clean) ||
+      /^\\\\[^\\]/.test(clean) ||
+      (/^\/(?!api\/)/.test(clean) && !clean.startsWith("//"))
+    ) {
+      return { kind: "local_path", value: clean };
+    }
+    return { kind: "url", value: clean };
+  }
 
   function clampNumber(value, min, max, fallback) {
     const n = Number(value);
@@ -449,6 +608,7 @@
       layer.setAttribute("aria-hidden", "true");
       (document.body || document.documentElement).prepend(layer);
     }
+    layer.className = "custom-wallpaper-layer";
     return layer;
   }
 
@@ -495,7 +655,7 @@
       root.style.setProperty("--wallpaper-alpha", String(norm.wallpaper_alpha));
       root.style.setProperty("--wallpaper-blur", `${Math.round(norm.wallpaper_blur_px)}px`);
       root.style.setProperty("--wallpaper-fit", WALLPAPER_FIT_CSS[norm.wallpaper_fit] || "cover");
-      const safeUrl = url.replace(/\\/g, "/").replace(/"/g, "%22");
+      const safeUrl = url.replace(/[\r\n]/g, "").replace(/\\/g, "/").replace(/"/g, "%22");
       layer.style.backgroundImage = `url("${safeUrl}")`;
     } else {
       root.removeAttribute("data-has-wallpaper");
@@ -604,6 +764,17 @@
     const onCustomChange = typeof options.onCustomChange === "function" ? options.onCustomChange : null;
     const onUploadWallpaper = typeof options.onUploadWallpaper === "function" ? options.onUploadWallpaper : null;
     const onClearWallpaper = typeof options.onClearWallpaper === "function" ? options.onClearWallpaper : null;
+    const onToast = typeof options.onToast === "function"
+      ? options.onToast
+      : (level, msg) => RYTM.app?.showToast?.(level, msg);
+
+    const isPrimaryPopover = containerEl.id === "themeStudio";
+    const idPrefix = typeof options.idPrefix === "string"
+      ? options.idPrefix
+      : (isPrimaryPopover ? "" : `${containerEl.id || "cfg"}-`);
+    const cid = (base) => `${idPrefix}${base}`;
+    const loc = () => currentLocale();
+    const lt = (en, ja) => (loc() === "ja" ? ja : en);
 
     let studioMode = options.initialMode === "custom" ? "custom" : "presets";
     let customCfg = normalizeCustomTheme(options.customTheme || DEFAULT_CUSTOM_THEME);
@@ -611,7 +782,7 @@
     let committedCustom = { ...customCfg };
     let committedWallpaperUrl = customWallpaperUrl;
 
-    function commitCustom(patch, { persist = false, rerender = false } = {}) {
+    function commitCustom(patch, { persist = false, rerender = false, syncUi = true } = {}) {
       customCfg = normalizeCustomTheme({ ...customCfg, ...patch });
       applyCustomTheme(customCfg, { wallpaperUrl: customWallpaperUrl });
       if (persist) {
@@ -621,7 +792,11 @@
       if (onCustomChange) {
         try { onCustomChange({ ...customCfg }, { persist }); } catch (_) {}
       }
-      if (rerender) render();
+      if (rerender) {
+        render();
+      } else if (syncUi && studioMode === "custom") {
+        syncCustomPanelUi();
+      }
     }
 
     const FILTERS = [
@@ -643,7 +818,7 @@
 
     function renderModeRow() {
       return `
-        <div class="theme-mode-row" role="tablist" aria-label="Theme Studio Mode" style="display:flex;gap:6px;margin-bottom:10px">
+        <div class="theme-mode-row" role="tablist" aria-label="Theme Studio Mode">
           ${STUDIO_MODES.map((m) => `
             <button
               class="chip theme-mode-chip ${studioMode === m.id ? "active" : ""}"
@@ -657,60 +832,166 @@
       `;
     }
 
-    function renderCustomSliderRow(id, label, min, max, step, value, fmt) {
+    function renderCustomSliderRow(role, label, min, max, step, value, fmt) {
+      const inputId = cid(role);
+      const valId = cid(`${role}Val`);
       return `
-        <label class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px">
+        <label class="theme-custom-row theme-range-row" for="${escapeHtml(inputId)}">
           <span>${escapeHtml(label)}</span>
-          <span style="display:flex;align-items:center;gap:8px">
-            <span class="mono" id="${id}Val" style="min-width:44px;text-align:right">${fmt(value)}</span>
-            <input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}" style="width:112px">
-          </span>
+          <span class="mono" id="${escapeHtml(valId)}" data-val-role="${escapeHtml(role)}">${fmt(value)}</span>
+          <input type="range" id="${escapeHtml(inputId)}" data-role="${escapeHtml(role)}" min="${min}" max="${max}" step="${step}" value="${value}">
         </label>
       `;
     }
 
     function renderCustomColorRow(key, label, hex, fallback) {
       return `
-        <div class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px">
+        <div class="theme-custom-row theme-color-row">
           <span>${escapeHtml(label)}</span>
-          <span style="display:flex;align-items:center;gap:6px">
-            <button
-              class="chip"
-              data-custom-color-clear="${key}"
-              type="button"
-              aria-label="${escapeHtml(label)}"
-              ${hex ? "" : "disabled"}
-              style="padding:1px 7px;font-size:11px;line-height:1.4"
-            >&times;</button>
-            <input
-              type="color"
-              data-custom-color="${key}"
-              value="${hex || fallback}"
-              ${hex ? "" : 'style="opacity:0.45"'}
-              aria-label="${escapeHtml(label)}"
-              style="width:32px;height:24px;padding:0;border:0;background:transparent;cursor:pointer"
-            >
-          </span>
+          <button
+            class="chip"
+            data-custom-color-clear="${key}"
+            type="button"
+            aria-label="${escapeHtml(label)}"
+            ${hex ? "" : "disabled"}
+            style="padding:1px 7px;font-size:11px;line-height:1.4"
+          >&times;</button>
+          <input
+            type="color"
+            data-custom-color="${key}"
+            value="${hex || fallback}"
+            aria-label="${escapeHtml(label)}"
+            style="width:34px;height:24px;padding:0 2px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:var(--bg-well);cursor:pointer;${hex ? "" : "opacity:0.45;"}"
+          >
         </div>
       `;
+    }
+
+    function getActivePreviewInfo() {
+      const cfg = customCfg;
+      const resolvedUrl = resolveCustomWallpaperUrl(cfg, customWallpaperUrl);
+      const hasSource = Boolean(cfg.wallpaper_source || customWallpaperUrl);
+      const isLocal = cfg.wallpaper_source === "local" || Boolean(customWallpaperUrl);
+      return {
+        hasSource,
+        url: resolvedUrl,
+        isLocal,
+        enabled: Boolean(cfg.enabled)
+      };
+    }
+
+    function syncCustomPanelUi() {
+      const panel = containerEl.querySelector(".theme-custom-panel");
+      if (!panel) return;
+      const cfg = customCfg;
+      const usingLocal = Boolean(customWallpaperUrl) || cfg.wallpaper_source === "local";
+      const urlValue = cfg.wallpaper_source && cfg.wallpaper_source !== "local" ? cfg.wallpaper_source : "";
+      const alphaPct = Math.round(clampNumber(cfg.wallpaper_alpha, 0, 1, 0.48) * 100);
+      const surfacePct = Math.round(clampNumber(cfg.surface_alpha, 0.35, 1, 0.84) * 100);
+      const blurPx = Math.round(clampNumber(cfg.wallpaper_blur_px, 0, 40, 0));
+
+      const enableSw = panel.querySelector('[data-role="customThemeEnableSwitch"]');
+      if (enableSw) {
+        enableSw.classList.toggle("on", Boolean(cfg.enabled));
+        enableSw.setAttribute("aria-checked", cfg.enabled ? "true" : "false");
+      }
+
+      const chooseBtn = panel.querySelector('[data-role="customWallpaperChooseBtn"]');
+      if (chooseBtn) chooseBtn.classList.toggle("active", usingLocal);
+
+      const clearBtn = panel.querySelector('[data-role="customWallpaperClearBtn"]');
+      if (clearBtn) clearBtn.disabled = !(cfg.wallpaper_source || customWallpaperUrl);
+
+      const urlInput = panel.querySelector('[data-role="customWallpaperUrlInput"]');
+      if (urlInput && document.activeElement !== urlInput) {
+        urlInput.value = urlValue;
+      }
+
+      const previewBox = panel.querySelector('[data-role="customWallpaperPreview"]');
+      const previewImg = panel.querySelector('[data-role="customWallpaperPreviewImg"]');
+      const previewTitle = panel.querySelector('[data-role="customWallpaperPreviewTitle"]');
+      const previewSub = panel.querySelector('[data-role="customWallpaperPreviewSub"]');
+      const info = getActivePreviewInfo();
+      if (previewBox) {
+        previewBox.classList.toggle("hidden", !info.hasSource || !info.url);
+        if (previewImg && info.url) {
+          if (previewImg.getAttribute("src") !== info.url) {
+            previewImg.style.display = "";
+            previewImg.src = info.url;
+          }
+        } else if (previewImg) {
+          previewImg.removeAttribute("src");
+        }
+        if (previewTitle) {
+          previewTitle.textContent = info.enabled
+            ? lt("Wallpaper active", "カスタム壁紙を適用中")
+            : lt("Wallpaper paused (enable switch above)", "壁紙は一時停止中（上のスイッチで有効化）");
+        }
+        if (previewSub) {
+          previewSub.textContent = info.isLocal
+            ? lt("Stored local image", "保存済みローカル画像")
+            : (urlValue || "");
+        }
+      }
+
+      const syncSlider = (role, val, text) => {
+        const sl = panel.querySelector(`[data-role="${role}"]`);
+        const lbl = panel.querySelector(`[data-val-role="${role}"]`);
+        if (sl && document.activeElement !== sl) sl.value = String(val);
+        if (lbl) lbl.textContent = text;
+      };
+      syncSlider("customWallpaperAlpha", alphaPct, `${alphaPct}%`);
+      syncSlider("customSurfaceAlpha", surfacePct, `${surfacePct}%`);
+      syncSlider("customWallpaperBlur", blurPx, `${blurPx}px`);
+
+      const fitSel = panel.querySelector('[data-role="customWallpaperFitSelect"]');
+      if (fitSel && document.activeElement !== fitSel) {
+        fitSel.value = cfg.wallpaper_fit || "cover";
+      }
+
+      const defaults = {
+        accent_hex: "#e5a94c",
+        accent_secondary_hex: "#4cc9a0",
+        canvas_hex: "#0e0f12"
+      };
+      panel.querySelectorAll("[data-custom-color]").forEach((input) => {
+        const key = input.dataset.customColor;
+        const hex = cfg[key] || null;
+        if (document.activeElement !== input) {
+          input.value = hex || defaults[key] || "#e5a94c";
+        }
+        input.style.opacity = hex ? "1" : "0.45";
+      });
+      panel.querySelectorAll("[data-custom-color-clear]").forEach((btn) => {
+        const key = btn.dataset.customColorClear;
+        btn.disabled = !cfg[key];
+      });
+
+      const cssInput = panel.querySelector('[data-role="customCssInput"]');
+      if (cssInput && document.activeElement !== cssInput) {
+        cssInput.value = cfg.custom_css || "";
+      }
     }
 
     function renderCustomMode() {
       const cfg = customCfg;
       const usingLocal = Boolean(customWallpaperUrl) || cfg.wallpaper_source === "local";
       const urlValue = cfg.wallpaper_source && cfg.wallpaper_source !== "local" ? cfg.wallpaper_source : "";
-      const alphaPct = Math.round(clampNumber(cfg.wallpaper_alpha, 0, 1, 0.35) * 100);
+      const alphaPct = Math.round(clampNumber(cfg.wallpaper_alpha, 0, 1, 0.48) * 100);
       const surfacePct = Math.round(clampNumber(cfg.surface_alpha, 0.35, 1, 0.84) * 100);
       const blurPx = Math.round(clampNumber(cfg.wallpaper_blur_px, 0, 40, 0));
+      const previewInfo = getActivePreviewInfo();
+      const applyLabel = lt("Apply", "適用");
 
       containerEl.innerHTML = `
         ${renderModeRow()}
-        <div class="theme-custom-panel" style="display:flex;flex-direction:column;gap:10px;padding:4px 2px 8px">
+        <div class="theme-custom-panel">
           <div class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <span style="font-size:12px;font-weight:650">${escapeHtml(t("wallpaper_enable", "Custom Wallpaper"))}</span>
             <button
               class="switch ${cfg.enabled ? "on" : ""}"
-              id="customThemeEnableSwitch"
+              id="${escapeHtml(cid("customThemeEnableSwitch"))}"
+              data-role="customThemeEnableSwitch"
               type="button"
               role="switch"
               aria-checked="${cfg.enabled ? "true" : "false"}"
@@ -719,27 +1000,43 @@
           </div>
 
           <div class="theme-custom-row" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-            <button class="chip ${usingLocal ? "active" : ""}" id="customWallpaperChooseBtn" type="button">${escapeHtml(t("wallpaper_choose", "Choose Image"))}</button>
-            <button class="chip" id="customWallpaperClearBtn" type="button" ${cfg.wallpaper_source || customWallpaperUrl ? "" : "disabled"}>${escapeHtml(t("wallpaper_clear", "Clear"))}</button>
-            <input type="file" id="customWallpaperFileInput" accept="image/*" style="display:none">
+            <button class="chip ${usingLocal ? "active" : ""}" id="${escapeHtml(cid("customWallpaperChooseBtn"))}" data-role="customWallpaperChooseBtn" type="button">${escapeHtml(t("wallpaper_choose", "Choose Image"))}</button>
+            <button class="chip" id="${escapeHtml(cid("customWallpaperClearBtn"))}" data-role="customWallpaperClearBtn" type="button" ${cfg.wallpaper_source || customWallpaperUrl ? "" : "disabled"}>${escapeHtml(t("wallpaper_clear", "Clear"))}</button>
+            <input type="file" id="${escapeHtml(cid("customWallpaperFileInput"))}" data-role="customWallpaperFileInput" accept=".png,.jpg,.jpeg,.webp,.gif,.avif,image/png,image/jpeg,image/webp,image/gif,image/avif" style="display:none">
           </div>
 
-          <input
-            class="text-input"
-            id="customWallpaperUrlInput"
-            type="text"
-            value="${escapeHtml(urlValue)}"
-            placeholder="${escapeHtml(t("wallpaper_url_placeholder", "Image URL or local path..."))}"
-            style="width:100%;font-size:12px;padding:6px 8px"
-          >
+          <div class="theme-wallpaper-url-row">
+            <input
+              class="text-input"
+              id="${escapeHtml(cid("customWallpaperUrlInput"))}"
+              data-role="customWallpaperUrlInput"
+              type="text"
+              value="${escapeHtml(urlValue)}"
+              placeholder="${escapeHtml(t("wallpaper_url_placeholder", "Image URL or local path..."))}"
+            >
+            <button
+              class="btn btn-sm btn-accent"
+              id="${escapeHtml(cid("customWallpaperApplyBtn"))}"
+              data-role="customWallpaperApplyBtn"
+              type="button"
+            >${escapeHtml(applyLabel)}</button>
+          </div>
+
+          <div class="theme-wallpaper-preview ${previewInfo.hasSource && previewInfo.url ? "" : "hidden"}" id="${escapeHtml(cid("customWallpaperPreview"))}" data-role="customWallpaperPreview">
+            <img class="theme-wallpaper-preview-thumb" data-role="customWallpaperPreviewImg" src="${escapeHtml(previewInfo.url || "")}" alt="">
+            <div class="theme-wallpaper-preview-meta">
+              <strong class="truncate" data-role="customWallpaperPreviewTitle">${escapeHtml(previewInfo.enabled ? lt("Wallpaper active", "カスタム壁紙を適用中") : lt("Wallpaper paused (enable switch above)", "壁紙は一時停止中（上のスイッチで有効化）"))}</strong>
+              <span class="mono truncate" data-role="customWallpaperPreviewSub">${escapeHtml(previewInfo.isLocal ? lt("Stored local image", "保存済みローカル画像") : urlValue)}</span>
+            </div>
+          </div>
 
           ${renderCustomSliderRow("customWallpaperAlpha", t("wallpaper_alpha", "Wallpaper Opacity"), 0, 100, 1, alphaPct, (v) => `${v}%`)}
           ${renderCustomSliderRow("customSurfaceAlpha", t("surface_alpha", "Panel Opacity"), 35, 100, 1, surfacePct, (v) => `${v}%`)}
           ${renderCustomSliderRow("customWallpaperBlur", t("wallpaper_blur", "Blur (px)"), 0, 40, 1, blurPx, (v) => `${v}px`)}
 
-          <label class="theme-custom-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px">
+          <label class="theme-custom-row" for="${escapeHtml(cid("customWallpaperFitSelect"))}" style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:12px">
             <span>${escapeHtml(t("wallpaper_fit", "Image Fit"))}</span>
-            <select class="text-input" id="customWallpaperFitSelect" style="font-size:12px;padding:3px 6px;max-width:140px">
+            <select class="text-input" id="${escapeHtml(cid("customWallpaperFitSelect"))}" data-role="customWallpaperFitSelect" style="font-size:12px;padding:3px 6px;max-width:140px">
               <option value="cover" ${cfg.wallpaper_fit === "cover" ? "selected" : ""}>Cover</option>
               <option value="contain" ${cfg.wallpaper_fit === "contain" ? "selected" : ""}>Contain</option>
               <option value="stretch" ${cfg.wallpaper_fit === "stretch" ? "selected" : ""}>Stretch</option>
@@ -751,10 +1048,11 @@
           ${renderCustomColorRow("accent_secondary_hex", t("custom_secondary", "Secondary Accent"), cfg.accent_secondary_hex, "#4cc9a0")}
           ${renderCustomColorRow("canvas_hex", t("custom_canvas", "Canvas Color"), cfg.canvas_hex, "#0e0f12")}
 
-          <label class="theme-custom-row" for="customCssInput" style="font-size:12px;font-weight:650">${escapeHtml(t("custom_css_label", "Custom CSS"))}</label>
+          <label class="theme-custom-row" for="${escapeHtml(cid("customCssInput"))}" style="font-size:12px;font-weight:650">${escapeHtml(t("custom_css_label", "Custom CSS"))}</label>
           <textarea
             class="text-input mono"
-            id="customCssInput"
+            id="${escapeHtml(cid("customCssInput"))}"
+            data-role="customCssInput"
             rows="4"
             spellcheck="false"
             style="width:100%;font-size:11px;line-height:1.5;resize:vertical"
@@ -762,10 +1060,10 @@
           >${escapeHtml(cfg.custom_css || "")}</textarea>
 
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="chip" id="customThemeResetBtn" type="button">${escapeHtml(t("custom_reset", "Reset"))}</button>
-            <button class="chip" id="customThemeExportBtn" type="button">${escapeHtml(t("custom_export", "Export JSON"))}</button>
-            <button class="chip" id="customThemeImportBtn" type="button">${escapeHtml(t("custom_import", "Import JSON"))}</button>
-            <input type="file" id="customThemeImportInput" accept="application/json,.json" style="display:none">
+            <button class="chip" id="${escapeHtml(cid("customThemeResetBtn"))}" data-role="customThemeResetBtn" type="button">${escapeHtml(t("custom_reset", "Reset"))}</button>
+            <button class="chip" id="${escapeHtml(cid("customThemeExportBtn"))}" data-role="customThemeExportBtn" type="button">${escapeHtml(t("custom_export", "Export JSON"))}</button>
+            <button class="chip" id="${escapeHtml(cid("customThemeImportBtn"))}" data-role="customThemeImportBtn" type="button">${escapeHtml(t("custom_import", "Import JSON"))}</button>
+            <input type="file" id="${escapeHtml(cid("customThemeImportInput"))}" data-role="customThemeImportInput" accept="application/json,.json" style="display:none">
           </div>
         </div>
       `;
@@ -857,7 +1155,8 @@
           </div>
           <button
             class="switch ${adaptiveTint ? "on" : ""}"
-            id="themeStudioTintSwitch"
+            id="${escapeHtml(cid("themeStudioTintSwitch"))}"
+            data-role="themeStudioTintSwitch"
             type="button"
             role="switch"
             aria-checked="${adaptiveTint ? "true" : "false"}"
@@ -881,7 +1180,7 @@
         card.setAttribute("aria-selected", match ? "true" : "false");
       });
       // Keep the tint switch honest when the committed theme changes without a re-render.
-      const tintSwitch = containerEl.querySelector("#themeStudioTintSwitch");
+      const tintSwitch = containerEl.querySelector('[data-role="themeStudioTintSwitch"]');
       if (tintSwitch) {
         const allowed = Boolean(getMeta(committedId).allowsAdaptiveTint);
         tintSwitch.disabled = !allowed;
@@ -912,7 +1211,7 @@
       const panel = containerEl.querySelector(".theme-custom-panel");
       if (!panel) return;
 
-      const enableSwitch = panel.querySelector("#customThemeEnableSwitch");
+      const enableSwitch = panel.querySelector('[data-role="customThemeEnableSwitch"]');
       if (enableSwitch) {
         enableSwitch.addEventListener("click", () => {
           const nextOn = !customCfg.enabled;
@@ -922,8 +1221,8 @@
         });
       }
 
-      const chooseBtn = panel.querySelector("#customWallpaperChooseBtn");
-      const fileInput = panel.querySelector("#customWallpaperFileInput");
+      const chooseBtn = panel.querySelector('[data-role="customWallpaperChooseBtn"]');
+      const fileInput = panel.querySelector('[data-role="customWallpaperFileInput"]');
       if (chooseBtn && fileInput) {
         chooseBtn.addEventListener("click", () => fileInput.click());
         fileInput.addEventListener("change", () => {
@@ -937,69 +1236,128 @@
           const reader = new FileReader();
           reader.addEventListener("load", () => {
             customWallpaperUrl = String(reader.result || "");
-            commitCustom({ wallpaper_source: "local" }, { persist: true, rerender: true });
+            commitCustom({ enabled: true, wallpaper_source: "local" }, { persist: true });
           });
           reader.readAsDataURL(file);
         });
       }
 
-      const clearBtn = panel.querySelector("#customWallpaperClearBtn");
+      const clearBtn = panel.querySelector('[data-role="customWallpaperClearBtn"]');
       if (clearBtn) {
         clearBtn.addEventListener("click", () => {
           customWallpaperUrl = "";
-          commitCustom({ wallpaper_source: null }, { persist: true, rerender: true });
+          commitCustom({ wallpaper_source: null }, { persist: true });
           if (onClearWallpaper) {
             try { onClearWallpaper(); } catch (_) {}
           }
         });
       }
 
-      const urlInput = panel.querySelector("#customWallpaperUrlInput");
-      if (urlInput) {
-        urlInput.addEventListener("change", () => {
-          const val = String(urlInput.value || "").trim();
-          customWallpaperUrl = "";
-          commitCustom({ wallpaper_source: val || null }, { persist: true });
+      const urlInput = panel.querySelector('[data-role="customWallpaperUrlInput"]');
+      const applyBtn = panel.querySelector('[data-role="customWallpaperApplyBtn"]');
+      const previewImg = panel.querySelector('[data-role="customWallpaperPreviewImg"]');
+      const previewSub = panel.querySelector('[data-role="customWallpaperPreviewSub"]');
+      if (previewImg) {
+        previewImg.addEventListener("error", () => {
+          if (!previewImg.getAttribute("src")) return;
+          previewImg.style.display = "none";
+          if (previewSub) {
+            previewSub.textContent = lt("Image failed to load", "画像を読み込めませんでした");
+          }
+        });
+        previewImg.addEventListener("load", () => {
+          previewImg.style.display = "";
         });
       }
 
-      const alphaSlider = panel.querySelector("#customWallpaperAlpha");
+      let suppressBlurChange = false;
+      const applyWallpaperInput = (rawValue) => {
+        const parsed = classifyWallpaperInput(rawValue);
+        if (parsed.kind === "empty") {
+          customWallpaperUrl = "";
+          if (urlInput) urlInput.value = "";
+          commitCustom({ wallpaper_source: null }, { persist: true });
+          return;
+        }
+        if (parsed.kind === "local_path") {
+          if (urlInput) urlInput.value = parsed.value;
+          if (onUploadWallpaper) {
+            try { onUploadWallpaper(parsed.value); } catch (_) {}
+          } else {
+            onToast?.("warn", lt("Local file paths require the desktop or web server.", "ローカルパスの読み込みにはサーバー接続が必要です。"));
+          }
+          return;
+        }
+        customWallpaperUrl = "";
+        if (urlInput) urlInput.value = parsed.value;
+        commitCustom({ enabled: true, wallpaper_source: parsed.value }, { persist: true });
+      };
+
+      if (applyBtn && urlInput) {
+        applyBtn.addEventListener("pointerdown", () => {
+          suppressBlurChange = true;
+          setTimeout(() => { suppressBlurChange = false; }, 250);
+        });
+        applyBtn.addEventListener("click", () => {
+          suppressBlurChange = false;
+          applyWallpaperInput(urlInput.value);
+        });
+      }
+      if (urlInput) {
+        urlInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            suppressBlurChange = true;
+            setTimeout(() => { suppressBlurChange = false; }, 250);
+            applyWallpaperInput(urlInput.value);
+          }
+        });
+        urlInput.addEventListener("change", () => {
+          if (suppressBlurChange) {
+            suppressBlurChange = false;
+            return;
+          }
+          applyWallpaperInput(urlInput.value);
+        });
+      }
+
+      const alphaSlider = panel.querySelector('[data-role="customWallpaperAlpha"]');
       if (alphaSlider) {
         alphaSlider.addEventListener("input", () => {
-          const label = panel.querySelector("#customWallpaperAlphaVal");
+          const label = panel.querySelector('[data-val-role="customWallpaperAlpha"]');
           if (label) label.textContent = `${alphaSlider.value}%`;
-          commitCustom({ wallpaper_alpha: Number(alphaSlider.value) / 100 }, { persist: false });
+          commitCustom({ wallpaper_alpha: Number(alphaSlider.value) / 100 }, { persist: false, syncUi: false });
         });
         alphaSlider.addEventListener("change", () => {
           commitCustom({ wallpaper_alpha: Number(alphaSlider.value) / 100 }, { persist: true });
         });
       }
 
-      const surfaceSlider = panel.querySelector("#customSurfaceAlpha");
+      const surfaceSlider = panel.querySelector('[data-role="customSurfaceAlpha"]');
       if (surfaceSlider) {
         surfaceSlider.addEventListener("input", () => {
-          const label = panel.querySelector("#customSurfaceAlphaVal");
+          const label = panel.querySelector('[data-val-role="customSurfaceAlpha"]');
           if (label) label.textContent = `${surfaceSlider.value}%`;
-          commitCustom({ surface_alpha: Number(surfaceSlider.value) / 100 }, { persist: false });
+          commitCustom({ surface_alpha: Number(surfaceSlider.value) / 100 }, { persist: false, syncUi: false });
         });
         surfaceSlider.addEventListener("change", () => {
           commitCustom({ surface_alpha: Number(surfaceSlider.value) / 100 }, { persist: true });
         });
       }
 
-      const blurSlider = panel.querySelector("#customWallpaperBlur");
+      const blurSlider = panel.querySelector('[data-role="customWallpaperBlur"]');
       if (blurSlider) {
         blurSlider.addEventListener("input", () => {
-          const label = panel.querySelector("#customWallpaperBlurVal");
+          const label = panel.querySelector('[data-val-role="customWallpaperBlur"]');
           if (label) label.textContent = `${blurSlider.value}px`;
-          commitCustom({ wallpaper_blur_px: Number(blurSlider.value) }, { persist: false });
+          commitCustom({ wallpaper_blur_px: Number(blurSlider.value) }, { persist: false, syncUi: false });
         });
         blurSlider.addEventListener("change", () => {
           commitCustom({ wallpaper_blur_px: Number(blurSlider.value) }, { persist: true });
         });
       }
 
-      const fitSelect = panel.querySelector("#customWallpaperFitSelect");
+      const fitSelect = panel.querySelector('[data-role="customWallpaperFitSelect"]');
       if (fitSelect) {
         fitSelect.addEventListener("change", () => {
           commitCustom({ wallpaper_fit: fitSelect.value }, { persist: true });
@@ -1008,36 +1366,52 @@
 
       panel.querySelectorAll("[data-custom-color]").forEach((input) => {
         const key = input.dataset.customColor;
-        input.addEventListener("input", () => commitCustom({ [key]: input.value }, { persist: false }));
-        input.addEventListener("change", () => commitCustom({ [key]: input.value }, { persist: true }));
+        input.addEventListener("input", () => commitCustom({ enabled: true, [key]: input.value }, { persist: false }));
+        input.addEventListener("change", () => commitCustom({ enabled: true, [key]: input.value }, { persist: true }));
       });
       panel.querySelectorAll("[data-custom-color-clear]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          commitCustom({ [btn.dataset.customColorClear]: null }, { persist: true, rerender: true });
+          commitCustom({ [btn.dataset.customColorClear]: null }, { persist: true });
         });
       });
 
-      const cssInput = panel.querySelector("#customCssInput");
+      const cssInput = panel.querySelector('[data-role="customCssInput"]');
       if (cssInput) {
-        cssInput.addEventListener("input", () => commitCustom({ custom_css: cssInput.value || null }, { persist: false }));
-        cssInput.addEventListener("change", () => commitCustom({ custom_css: cssInput.value || null }, { persist: true }));
-      }
-
-      const resetBtn = panel.querySelector("#customThemeResetBtn");
-      if (resetBtn) {
-        resetBtn.addEventListener("click", () => {
-          customWallpaperUrl = "";
-          commitCustom(DEFAULT_CUSTOM_THEME, { persist: true, rerender: true });
+        cssInput.addEventListener("input", () => {
+          const hasCss = Boolean(cssInput.value.trim());
+          commitCustom(
+            hasCss ? { enabled: true, custom_css: cssInput.value } : { custom_css: null },
+            { persist: false }
+          );
+        });
+        cssInput.addEventListener("change", () => {
+          const hasCss = Boolean(cssInput.value.trim());
+          commitCustom(
+            hasCss ? { enabled: true, custom_css: cssInput.value } : { custom_css: null },
+            { persist: true }
+          );
         });
       }
 
-      const exportBtn = panel.querySelector("#customThemeExportBtn");
+      const resetBtn = panel.querySelector('[data-role="customThemeResetBtn"]');
+      if (resetBtn) {
+        resetBtn.addEventListener("click", () => {
+          const hadLocal = customCfg.wallpaper_source === "local" || Boolean(customWallpaperUrl);
+          customWallpaperUrl = "";
+          commitCustom(DEFAULT_CUSTOM_THEME, { persist: true, rerender: true });
+          if (hadLocal && onClearWallpaper) {
+            try { onClearWallpaper(); } catch (_) {}
+          }
+        });
+      }
+
+      const exportBtn = panel.querySelector('[data-role="customThemeExportBtn"]');
       if (exportBtn) {
         exportBtn.addEventListener("click", () => exportCustomThemeJson({ ...customCfg }));
       }
 
-      const importBtn = panel.querySelector("#customThemeImportBtn");
-      const importInput = panel.querySelector("#customThemeImportInput");
+      const importBtn = panel.querySelector('[data-role="customThemeImportBtn"]');
+      const importInput = panel.querySelector('[data-role="customThemeImportInput"]');
       if (importBtn && importInput) {
         importBtn.addEventListener("click", () => importInput.click());
         importInput.addEventListener("change", () => {
@@ -1052,8 +1426,14 @@
             } catch (_) {
               parsed = null;
             }
-            if (!parsed || typeof parsed !== "object") return;
-            commitCustom(normalizeCustomTheme(parsed), { persist: true, rerender: true });
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              onToast?.("error", lt("Invalid custom theme JSON file.", "有効なカスタムテーマJSONファイルではありません。"));
+              return;
+            }
+            const nextNorm = normalizeCustomTheme(parsed);
+            if (nextNorm.wallpaper_source !== "local") customWallpaperUrl = "";
+            commitCustom(nextNorm, { persist: true, rerender: true });
+            onToast?.("info", lt("Imported custom theme JSON.", "カスタムテーマJSONを読み込みました。"));
           });
           reader.readAsText(file);
         });
@@ -1152,7 +1532,7 @@
         });
       }
 
-      const tintSwitch = containerEl.querySelector("#themeStudioTintSwitch");
+      const tintSwitch = containerEl.querySelector('[data-role="themeStudioTintSwitch"]');
       if (tintSwitch) {
         tintSwitch.addEventListener("click", () => {
           if (!getMeta(committedId).allowsAdaptiveTint) return;
@@ -1170,9 +1550,18 @@
       customCfg = { ...committedCustom };
       customWallpaperUrl = committedWallpaperUrl;
       applyCustomTheme(committedCustom, { wallpaperUrl: committedWallpaperUrl });
-      if (studioMode === "custom") render();
+      if (studioMode === "custom") syncCustomPanelUi();
       if (onEscape) onEscape();
     }
+
+    if (containerEl._rytmClickStopHandler) {
+      containerEl.removeEventListener("click", containerEl._rytmClickStopHandler);
+    }
+    const onContainerClick = (e) => {
+      e.stopPropagation();
+    };
+    containerEl._rytmClickStopHandler = onContainerClick;
+    containerEl.addEventListener("click", onContainerClick);
 
     if (containerEl._rytmKeydownHandler) {
       containerEl.removeEventListener("keydown", containerEl._rytmKeydownHandler);
@@ -1196,7 +1585,7 @@
       setAdaptiveTint(flag) {
         adaptiveTint = Boolean(flag);
         setAdaptiveTint(adaptiveTint);
-        const sw = containerEl.querySelector("#themeStudioTintSwitch");
+        const sw = containerEl.querySelector('[data-role="themeStudioTintSwitch"]');
         if (sw) {
           sw.classList.toggle("on", adaptiveTint);
           sw.setAttribute("aria-checked", adaptiveTint ? "true" : "false");
@@ -1211,7 +1600,10 @@
         committedCustom = { ...customCfg };
         committedWallpaperUrl = customWallpaperUrl;
         applyCustomTheme(customCfg, { wallpaperUrl: customWallpaperUrl });
-        if (studioMode === "custom") render();
+        if (studioMode === "custom") {
+          if (containerEl.querySelector(".theme-custom-panel")) syncCustomPanelUi();
+          else render();
+        }
       },
       getCustomTheme() {
         return { ...customCfg };

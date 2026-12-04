@@ -1025,7 +1025,7 @@ mod tests {
         let desc = tap.decoder_desc.read().clone().expect("decoder desc");
         assert_eq!(desc.source_rate, 44_100);
         assert_eq!(desc.target_rate, 48_000);
-        assert_eq!(desc.resampler_mode, crate::decoder::ResamplerKind::RubatoFft64);
+        assert_eq!(desc.resampler_mode, crate::decoder::ResamplerKind::RubatoSinc64);
 
         let _ = std::fs::remove_file(&path);
     }

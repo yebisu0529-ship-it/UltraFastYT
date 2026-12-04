@@ -72,7 +72,16 @@
       this.enabled = Boolean(flag);
       document.body.classList.toggle("mini-mode", this.enabled);
       if (notifyIpc) {
-        RYTM.api.ipc("mini_mode", { enabled: this.enabled });
+        const sent = RYTM.api.ipc("mini_mode", { enabled: this.enabled });
+        if (!sent && this.enabled) {
+          const isJa = RYTM.i18n?.getLocale?.() === "ja";
+          RYTM.app?.showToast?.(
+            "info",
+            isJa
+              ? "ブラウザ内ミニプレイヤーを表示しました（ウィンドウ縮小はデスクトップ版限定）"
+              : "In-page Mini-Player shown (window resizing is desktop-only)"
+          );
+        }
       }
       this.drawWave();
     }
@@ -128,6 +137,7 @@
         const liked = Boolean(media && media.is_liked);
         likeBtn.classList.toggle("active", liked);
         likeBtn.style.color = liked ? "var(--danger)" : "";
+        likeBtn.setAttribute("aria-pressed", liked ? "true" : "false");
       }
       this.drawWave();
     }
@@ -142,7 +152,7 @@
 
     // Canvas fillStyle cannot parse raw custom-property values like
     // color-mix(...); RYTM.themes.getComputedColors() resolves them through a
-    // hidden probe, so all 12 themes render accurately. Falls back to a
+    // hidden probe, so all 20 themes render accurately. Falls back to a
     // computed-style read when the themes module is unavailable.
     readThemeColors() {
       const themesApi = RYTM.themes;

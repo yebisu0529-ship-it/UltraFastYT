@@ -601,13 +601,16 @@ impl StreamResolver {
                             InnerTubeError::NoStream(id.to_string())
                         }
                         Err(e) => {
+                            // `resolve_catalog_entry` already attempted Tier 1, Tier 2
+                            // (yt-dlp), and Tier 3 (Invidious), so return immediately
+                            // rather than duplicating slow fallback invocations.
                             tracing::warn!(
                                 tier = 1,
                                 video_id = id,
                                 error = %e,
                                 "innertube player tier failed"
                             );
-                            e
+                            return Err(e);
                         }
                     };
                     let ytdlp_err = match self.resolve_ytdlp(id, want_video).await {
@@ -1075,6 +1078,7 @@ impl StreamResolver {
         }
         #[cfg(not(windows))]
         if let Ok(home) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(&home).join(".local/bin/yt-dlp"));
             candidates.push(PathBuf::from(home).join(".agent-reach-venv/bin/yt-dlp"));
         }
 
@@ -1150,6 +1154,20 @@ impl TempCookieJar {
             nanos,
             seq
         ));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .ok()?;
+            file.write_all(session.to_netscape_cookies().as_bytes())
+                .ok()?;
+        }
+        #[cfg(not(unix))]
         std::fs::write(&path, session.to_netscape_cookies()).ok()?;
         Some(Self { path })
     }
@@ -1663,7 +1681,11 @@ pub(crate) fn candidates_from_player(root: &Value) -> Vec<StreamCandidate> {
                 url: url.to_string(),
                 mime_type: mime,
                 codec,
-                bitrate: f.get("bitrate").and_then(value_u64).unwrap_or(0),
+                bitrate: f
+                    .get("bitrate")
+                    .and_then(value_u64)
+                    .or_else(|| f.get("averageBitrate").and_then(value_u64))
+                    .unwrap_or(0),
                 content_length: f.get("contentLength").and_then(value_u64),
                 has_audio: is_audio_mime
                     || (is_video_mime && f.get("audioChannels").is_some()),
@@ -1812,7 +1834,11 @@ pub(crate) fn candidates_from_invidious(root: &Value) -> Vec<StreamCandidate> {
                 url: url.to_string(),
                 mime_type: mime,
                 codec,
-                bitrate: f.get("bitrate").and_then(value_u64).unwrap_or(0),
+                bitrate: f
+                    .get("bitrate")
+                    .and_then(value_u64)
+                    .or_else(|| f.get("averageBitrate").and_then(value_u64))
+                    .unwrap_or(0),
                 content_length: f.get("clen").and_then(value_u64),
                 has_audio: is_audio || (progressive && is_video),
                 has_video: is_video,
@@ -1837,7 +1863,7 @@ fn resolution_height(s: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u8, u64) {
+fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u8, u64, u32) {
     let mime = c.mime_type.to_ascii_lowercase();
     let codec = c.codec.to_ascii_lowercase();
     // Normalise kbps-reported yt-dlp `tbr`/`abr` (< 10_000) into bps so ranking
@@ -1847,27 +1873,48 @@ fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u8, u64) {
     } else {
         c.bitrate
     };
-    let is_lossless = mime.contains("flac") || mime.contains("wav");
+    let is_lossless = mime.contains("flac")
+        || mime.contains("wav")
+        || mime.contains("alac")
+        || codec.contains("flac")
+        || codec.contains("alac")
+        || codec.starts_with("pcm");
     let is_opus = codec.contains("opus");
-    let is_aac_lc = (mime.contains("mp4") || mime.contains("aac"))
+    let is_he_aac = codec.contains("mp4a.40.5") || codec.contains("he-aac");
+    let is_aac_lc = !is_he_aac
+        && (mime.contains("mp4") || mime.contains("aac"))
         && (codec.contains("mp4a.40.2") || codec.is_empty() || codec == "aac");
-    let is_standard_compat =
-        is_aac_lc || (mime.contains("ogg") && !is_opus) || mime.contains("mpeg") || mime.contains("mp3");
+    let is_vorbis_or_mp3 = codec.contains("vorbis")
+        || (mime.contains("ogg") && !is_opus)
+        || mime.contains("mpeg")
+        || mime.contains("mp3");
 
-    let (tier, score_bps) = if is_lossless {
-        (5, eff_bps)
-    } else if is_opus && eff_bps >= 200_000 {
-        (4, eff_bps.saturating_add(10_000))
-    } else if is_aac_lc && eff_bps >= 200_000 {
-        (4, eff_bps)
-    } else if is_opus && eff_bps >= 100_000 {
-        (3, eff_bps)
-    } else if is_standard_compat {
-        (2, eff_bps)
+    let tier = if is_lossless {
+        7
+    } else if c.itag == 774 || (is_opus && eff_bps >= 200_000) {
+        6
+    } else if c.itag == 141 || (is_aac_lc && eff_bps >= 200_000) {
+        5
+    } else if c.itag == 251 || (is_opus && eff_bps >= 100_000) {
+        4
+    } else if c.itag == 140
+        || c.itag == 172
+        || c.itag == 171
+        || (is_aac_lc && !matches!(c.itag, 139 | 599) && eff_bps >= 80_000)
+        || is_vorbis_or_mp3
+    {
+        3
+    } else if c.itag == 250 || (is_opus && eff_bps >= 65_000) {
+        2
     } else {
-        (1, eff_bps)
+        1
     };
-    (u8::from(c.audio_is_default), tier, score_bps)
+    (
+        u8::from(c.audio_is_default),
+        tier,
+        eff_bps,
+        c.sample_rate.unwrap_or(0),
+    )
 }
 
 fn codec_is_h264(codec: &str) -> bool {
@@ -1885,33 +1932,42 @@ fn codec_is_vp9_or_av1(codec: &str) -> bool {
     codec_is_vp9(&c) || c.contains("av01") || c.contains("av1")
 }
 
-fn direct_or_hls_pool(candidates: &[StreamCandidate]) -> Vec<&StreamCandidate> {
-    let pool: Vec<&StreamCandidate> = candidates
+fn direct_or_hls_pool<'a>(
+    candidates: &'a [StreamCandidate],
+    predicate: impl Fn(&StreamCandidate) -> bool,
+) -> Vec<&'a StreamCandidate> {
+    let direct: Vec<&StreamCandidate> = candidates
         .iter()
-        .filter(|c| !c.url.is_empty() && !c.is_hls)
+        .filter(|c| !c.url.is_empty() && !c.is_hls && predicate(c))
         .collect();
-    if pool.is_empty() {
-        candidates.iter().filter(|c| !c.url.is_empty()).collect()
+    if direct.is_empty() {
+        candidates
+            .iter()
+            .filter(|c| !c.url.is_empty() && predicate(c))
+            .collect()
     } else {
-        pool
+        direct
     }
 }
 
-fn select_best_audio_candidate(candidates: &[StreamCandidate]) -> Option<&StreamCandidate> {
-    let pool = direct_or_hls_pool(candidates);
-    let mut audio_only: Vec<&StreamCandidate> = pool
-        .iter()
-        .copied()
-        .filter(|c| c.has_audio && !c.has_video)
-        .collect();
-    audio_only.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
-    if let Some(best) = audio_only.first() {
-        return Some(*best);
+fn pick_first_max_audio<'a>(pool: Vec<&'a StreamCandidate>) -> Option<&'a StreamCandidate> {
+    let mut best: Option<(&'a StreamCandidate, (u8, u8, u64, u32))> = None;
+    for c in pool {
+        let s = audio_fidelity_score(c);
+        if best.is_none_or(|(_, bs)| s > bs) {
+            best = Some((c, s));
+        }
     }
-    let mut any_audio: Vec<&StreamCandidate> =
-        pool.iter().copied().filter(|c| c.has_audio).collect();
-    any_audio.sort_by_key(|c| std::cmp::Reverse(audio_fidelity_score(c)));
-    any_audio.first().copied()
+    best.map(|(c, _)| c)
+}
+
+fn select_best_audio_candidate(candidates: &[StreamCandidate]) -> Option<&StreamCandidate> {
+    let audio_only = direct_or_hls_pool(candidates, |c| c.has_audio && !c.has_video);
+    if let Some(best) = pick_first_max_audio(audio_only) {
+        return Some(best);
+    }
+    let any_audio = direct_or_hls_pool(candidates, |c| c.has_audio);
+    pick_first_max_audio(any_audio)
 }
 
 fn find_candidate_by_itag(candidates: &[StreamCandidate], target_itag: u32) -> Option<&StreamCandidate> {
@@ -1925,8 +1981,7 @@ pub(crate) fn select_video_with_max_height(
     candidates: &[StreamCandidate],
     max_height: u32,
 ) -> Option<ResolvedStream> {
-    let mut pool = direct_or_hls_pool(candidates);
-    pool.retain(|c| c.has_video);
+    let pool = direct_or_hls_pool(candidates, |c| c.has_video);
     if pool.is_empty() {
         return None;
     }
@@ -2065,9 +2120,8 @@ pub(crate) fn build_video_stream_catalog(
 /// HE-AAC / low-bitrate Opus. Video prefers highest-bitrate muxed formats,
 /// falling back to the best `<= 1080p` H.264/VP9 stream (or best available).
 pub(crate) fn select_stream(candidates: &[StreamCandidate], want_video: bool) -> Option<ResolvedStream> {
-    let mut pool = direct_or_hls_pool(candidates);
     if want_video {
-        pool.retain(|c| c.has_video);
+        let mut pool = direct_or_hls_pool(candidates, |c| c.has_video);
         if pool.is_empty() {
             return None;
         }
@@ -2775,5 +2829,102 @@ mod tests {
         assert_eq!(AUTH_PLAYER_CLIENTS[2].auth_origin, YT_MUSIC_ORIGIN);
         assert!(AUTH_PLAYER_CLIENTS[2].allow_auth);
         assert!(!AUTH_PLAYER_CLIENTS[2].needs_visitor_data);
+    }
+
+    #[test]
+    fn high_quality_audio_ranks_774_141_251_140_even_with_vbr_variance() {
+        let itag_cand = |itag: u32, mime: &str, codec: &str, bitrate: u64, is_hls: bool| StreamCandidate {
+            itag,
+            url: format!("https://stream/{itag}"),
+            mime_type: mime.into(),
+            codec: codec.into(),
+            bitrate,
+            content_length: None,
+            has_audio: true,
+            has_video: false,
+            height: None,
+            width: None,
+            fps: None,
+            is_hls,
+            sample_rate: Some(48_000),
+            loudness_lkfs: None,
+            audio_is_default: true,
+        };
+
+        // Quiet acoustic track VBR dips: 774 at 185k still beats 141 at 256k;
+        // 251 at 92k still beats 140 at 129k; 140 beats 250/249/139.
+        let c774 = itag_cand(774, "audio/webm", "opus", 185_000, false);
+        let c141 = itag_cand(141, "audio/mp4", "mp4a.40.2", 256_000, false);
+        let c251 = itag_cand(251, "audio/webm", "opus", 92_000, false);
+        let c140 = itag_cand(140, "audio/mp4", "mp4a.40.2", 129_000, false);
+        let c250 = itag_cand(250, "audio/webm", "opus", 70_000, false);
+        let c249 = itag_cand(249, "audio/webm", "opus", 50_000, false);
+        let c139 = itag_cand(139, "audio/mp4", "mp4a.40.5", 48_000, false);
+
+        assert_eq!(
+            select_stream(&[c139.clone(), c140.clone(), c251.clone(), c141.clone(), c774], false)
+                .unwrap()
+                .itag,
+            Some(774)
+        );
+        assert_eq!(
+            select_stream(&[c251.clone(), c140.clone(), c141], false)
+                .unwrap()
+                .itag,
+            Some(141)
+        );
+        assert_eq!(
+            select_stream(&[c249.clone(), c140.clone(), c251], false)
+                .unwrap()
+                .itag,
+            Some(251)
+        );
+        assert_eq!(
+            select_stream(&[c139, c249, c250.clone(), c140], false)
+                .unwrap()
+                .itag,
+            Some(140)
+        );
+        assert_eq!(select_stream(&[c250], false).unwrap().itag, Some(250));
+    }
+
+    #[test]
+    fn audio_selection_keeps_hls_audio_when_direct_video_only_is_present() {
+        let video_only = StreamCandidate {
+            itag: 137,
+            url: "https://direct-video".into(),
+            mime_type: "video/mp4".into(),
+            codec: "avc1.640028".into(),
+            bitrate: 3_000_000,
+            content_length: None,
+            has_audio: false,
+            has_video: true,
+            height: Some(1080),
+            width: Some(1920),
+            fps: Some(30),
+            is_hls: false,
+            sample_rate: None,
+            loudness_lkfs: None,
+            audio_is_default: true,
+        };
+        let hls_audio = StreamCandidate {
+            itag: 140,
+            url: "https://hls-audio".into(),
+            mime_type: "audio/mp4".into(),
+            codec: "mp4a.40.2".into(),
+            bitrate: 128_000,
+            content_length: None,
+            has_audio: true,
+            has_video: false,
+            height: None,
+            width: None,
+            fps: None,
+            is_hls: true,
+            sample_rate: Some(44_100),
+            loudness_lkfs: None,
+            audio_is_default: true,
+        };
+        let picked = select_stream(&[video_only, hls_audio], false).expect("hls audio fallback");
+        assert_eq!(picked.url, "https://hls-audio");
     }
 }

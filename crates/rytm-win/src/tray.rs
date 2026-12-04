@@ -13,10 +13,13 @@
 //! * left click → [`TrayAction::ShowHide`] (window toggle),
 //! * right click → native context menu (EN/JA labels).
 
+#[cfg(feature = "desktop")]
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+#[cfg(feature = "desktop")]
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::error::{WinError, WinResult};
+#[cfg(feature = "desktop")]
 use crate::icon::generate_tray_rgba_icon;
 
 /// Actions the tray can request from the application shell.
@@ -41,15 +44,24 @@ pub enum TrayAction {
 }
 
 /// Stable menu-item ids (`MenuId`) mapped 1:1 to [`TrayAction`]s.
+#[cfg(any(feature = "desktop", test))]
 const ID_SHOW_HIDE: &str = "rytm.showhide";
+#[cfg(any(feature = "desktop", test))]
 const ID_PLAY_PAUSE: &str = "rytm.playpause";
+#[cfg(any(feature = "desktop", test))]
 const ID_NEXT: &str = "rytm.next";
+#[cfg(any(feature = "desktop", test))]
 const ID_PREV: &str = "rytm.prev";
+#[cfg(any(feature = "desktop", test))]
 const ID_SWITCH_AXIS: &str = "rytm.switchaxis";
+#[cfg(any(feature = "desktop", test))]
 const ID_TOGGLE_MINI: &str = "rytm.togglemini";
+#[cfg(any(feature = "desktop", test))]
 const ID_HIBERNATE_UI: &str = "rytm.hibernateui";
+#[cfg(any(feature = "desktop", test))]
 const ID_QUIT: &str = "rytm.quit";
 
+#[cfg(any(feature = "desktop", test))]
 fn menu_id(action: TrayAction) -> &'static str {
     match action {
         TrayAction::ShowHide => ID_SHOW_HIDE,
@@ -63,6 +75,7 @@ fn menu_id(action: TrayAction) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "desktop", test))]
 fn action_from_menu_id(id: &str) -> Option<TrayAction> {
     match id {
         ID_SHOW_HIDE => Some(TrayAction::ShowHide),
@@ -98,6 +111,7 @@ impl TrayLocale {
         }
     }
 
+    #[cfg(feature = "desktop")]
     fn labels(self) -> &'static TrayLabels {
         match self {
             Self::En => &EN_LABELS,
@@ -106,6 +120,7 @@ impl TrayLocale {
     }
 }
 
+#[cfg(feature = "desktop")]
 struct TrayLabels {
     show_hide: &'static str,
     play_pause: &'static str,
@@ -117,6 +132,7 @@ struct TrayLabels {
     quit: &'static str,
 }
 
+#[cfg(feature = "desktop")]
 const EN_LABELS: TrayLabels = TrayLabels {
     show_hide: "Show / Hide UltraFastYT",
     play_pause: "Play / Pause",
@@ -128,6 +144,7 @@ const EN_LABELS: TrayLabels = TrayLabels {
     quit: "Quit UltraFastYT",
 };
 
+#[cfg(feature = "desktop")]
 const JA_LABELS: TrayLabels = TrayLabels {
     show_hide: "UltraFastYT 表示 / 非表示",
     play_pause: "再生 / 一時停止",
@@ -139,6 +156,7 @@ const JA_LABELS: TrayLabels = TrayLabels {
     quit: "UltraFastYT 終了",
 };
 
+#[cfg(feature = "desktop")]
 fn label_of(labels: &TrayLabels, action: TrayAction) -> &'static str {
     match action {
         TrayAction::ShowHide => labels.show_hide,
@@ -152,18 +170,21 @@ fn label_of(labels: &TrayLabels, action: TrayAction) -> &'static str {
     }
 }
 
+#[cfg(feature = "desktop")]
 const TRAY_ICON_ID: &str = "kodama-tray";
 
 /// Owns the tray icon, its context menu, and the id → action mapping.
 ///
 /// Thread-bound by design (muda menus are `Rc`-based): keep the controller
 /// on the thread that created it.
+#[cfg(feature = "desktop")]
 pub struct TrayController {
     tray: TrayIcon,
     items: Vec<(TrayAction, MenuItem)>,
     locale: TrayLocale,
 }
 
+#[cfg(feature = "desktop")]
 impl TrayController {
     /// Builds the tray icon with the default localized tooltip.
     pub fn new(locale: TrayLocale) -> WinResult<Self> {
@@ -265,6 +286,7 @@ impl TrayController {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn append_menu(
     menu: &Menu,
     items: &mut Vec<(TrayAction, MenuItem)>,
@@ -300,6 +322,50 @@ fn append_menu(
     Ok(())
 }
 
+/// Headless stub controller compiled when `desktop` feature is disabled.
+#[cfg(not(feature = "desktop"))]
+pub struct TrayController {
+    locale: TrayLocale,
+}
+
+#[cfg(not(feature = "desktop"))]
+impl TrayController {
+    /// Returns [`WinError::Tray`] because the `desktop` feature is disabled.
+    pub fn new(_locale: TrayLocale) -> WinResult<Self> {
+        Err(WinError::Tray(
+            "system tray is disabled (compiled without the `desktop` feature)".into(),
+        ))
+    }
+
+    /// Returns [`WinError::Tray`] because the `desktop` feature is disabled.
+    pub fn with_tooltip(_locale: TrayLocale, _tooltip: &str) -> WinResult<Self> {
+        Err(WinError::Tray(
+            "system tray is disabled (compiled without the `desktop` feature)".into(),
+        ))
+    }
+
+    /// No-op poll returning an empty list.
+    pub fn poll(&self) -> Vec<TrayAction> {
+        Vec::new()
+    }
+
+    /// Current menu label locale.
+    pub fn locale(&self) -> TrayLocale {
+        self.locale
+    }
+
+    /// Updates the stored locale.
+    pub fn set_locale(&mut self, locale: TrayLocale) {
+        self.locale = locale;
+    }
+
+    /// No-op tooltip update.
+    pub fn set_tooltip(&self, _tooltip: &str) -> WinResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "desktop", test))]
 fn push_dedup(actions: &mut Vec<TrayAction>, action: TrayAction) {
     if actions.last() != Some(&action) {
         actions.push(action);
@@ -344,5 +410,20 @@ mod tests {
         push_dedup(&mut v, TrayAction::PlayPause);
         push_dedup(&mut v, TrayAction::ShowHide);
         assert_eq!(v, vec![TrayAction::ShowHide, TrayAction::PlayPause, TrayAction::ShowHide]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn headless_stub_behaves_cleanly() {
+        assert!(TrayController::new(TrayLocale::Ja).is_err());
+        assert!(TrayController::with_tooltip(TrayLocale::En, "tip").is_err());
+        let mut ctrl = TrayController {
+            locale: TrayLocale::En,
+        };
+        assert_eq!(ctrl.locale(), TrayLocale::En);
+        ctrl.set_locale(TrayLocale::Ja);
+        assert_eq!(ctrl.locale(), TrayLocale::Ja);
+        assert!(ctrl.poll().is_empty());
+        assert!(ctrl.set_tooltip("tip").is_ok());
     }
 }

@@ -25,9 +25,9 @@ use tracing_subscriber::EnvFilter;
 use crate::assets::static_assets_provider;
 use crate::backend::{resolve_config_manager, resolve_data_dir, LiveBackend};
 use crate::cli::CliArgs;
-use crate::desktop::{
-    build_app_router, run_desktop, DesktopConfig, DesktopSignal, DesktopSignalSender,
-};
+use crate::desktop::{build_app_router, DesktopSignal, DesktopSignalSender};
+#[cfg(feature = "desktop")]
+use crate::desktop::{run_desktop, DesktopConfig};
 
 /// Raw argv tokens that always produce console output (help text, version
 /// line, or the server URL) and therefore force the parent-console attach.
@@ -147,6 +147,11 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
             // No reachable instance: continue the normal cold start.
             _ => {}
         }
+        #[cfg(not(feature = "desktop"))]
+        return Err(
+            "native desktop window is disabled in this headless build (compiled without the `desktop` feature). Re-run with `--web` for the HTTP/WebSocket web UI, `mcp` for the MCP stdio server, or `--help` for CLI subcommands."
+                .to_string(),
+        );
     }
 
     let initial_axis = args.resolve_initial_axis(default_axis);
@@ -175,20 +180,27 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
             data_dir,
         )
     } else {
-        run_desktop(
-            runtime,
-            backend,
-            server_state,
-            ticker_handle,
-            DesktopConfig {
-                initial_axis,
-                initial_mini: args.mini,
-                port: args.port,
-                no_tray: args.no_tray,
-                print_url: args.print_url,
-                data_dir,
-            },
-        )
+        #[cfg(feature = "desktop")]
+        {
+            run_desktop(
+                runtime,
+                backend,
+                server_state,
+                ticker_handle,
+                DesktopConfig {
+                    initial_axis,
+                    initial_mini: args.mini,
+                    port: args.port,
+                    no_tray: args.no_tray,
+                    print_url: args.print_url,
+                    data_dir,
+                },
+            )
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            unreachable!("non-web headless invocation returns before LiveBackend initialization")
+        }
     }
 }
 
@@ -240,16 +252,7 @@ fn run_web_server(
 
         let shutdown_wait = shutdown.clone();
         let server_result = axum::serve(listener, router.into_make_service())
-            .with_graceful_shutdown(async move {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        tracing::info!("received Ctrl+C; shutting down rytm web server");
-                    }
-                    _ = shutdown_wait.notified() => {
-                        tracing::info!("received IPC quit; shutting down rytm web server");
-                    }
-                }
-            })
+            .with_graceful_shutdown(wait_for_shutdown_signal(shutdown_wait))
             .await;
 
         backend.stop_playback();
@@ -258,6 +261,39 @@ fn run_web_server(
 
         server_result.map_err(|e| format!("web server error: {e}"))
     })
+}
+
+async fn wait_for_shutdown_signal(shutdown_wait: Arc<Notify>) {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("received Ctrl+C; shutting down rytm web server");
+                    }
+                    _ = sigterm.recv() => {
+                        tracing::info!("received SIGTERM; shutting down rytm web server");
+                    }
+                    _ = shutdown_wait.notified() => {
+                        tracing::info!("received IPC quit; shutting down rytm web server");
+                    }
+                }
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to install SIGTERM handler; falling back to Ctrl+C");
+            }
+        }
+    }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("received Ctrl+C; shutting down rytm web server");
+        }
+        _ = shutdown_wait.notified() => {
+            tracing::info!("received IPC quit; shutting down rytm web server");
+        }
+    }
 }
 
 fn init_tracing() {

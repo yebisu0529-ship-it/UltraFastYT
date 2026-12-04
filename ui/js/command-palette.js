@@ -1,7 +1,7 @@
 (() => {
   const RYTM = (window.RYTM = window.RYTM || {});
 
-  // Safe fallback: the 12 canonical UltraFastYT themes (matches themes.js).
+  // Safe fallback: the 20 canonical UltraFastYT themes (matches themes.js).
   // Only used if window.RYTM.THEMES is not loaded yet; the live list is read
   // dynamically at rebuild time so Theme Studio additions always appear.
   const FALLBACK_THEMES = [
@@ -16,7 +16,15 @@
     { id: "matcha-zen", label: "Matcha Zen", desc: "Stone tea-house paper & deep Uji matcha" },
     { id: "amber-tape", label: "Amber Tape", desc: "Reel-to-reel charcoal & phosphor VU amber" },
     { id: "swiss-gallery", label: "Swiss Gallery", desc: "Gallery white grid & International red" },
-    { id: "catppuccin-mocha", label: "Catppuccin Mocha", desc: "Velvet mocha dark & pastel mauve" }
+    { id: "catppuccin-mocha", label: "Catppuccin Mocha", desc: "Velvet mocha dark & pastel mauve" },
+    { id: "cyber-neon", label: "Cyber Neon", desc: "Deep cyber obsidian & electric cyan magenta" },
+    { id: "sunset-lofi", label: "Sunset Lo-Fi", desc: "Warm dusk plum & analog amber coral" },
+    { id: "emerald-vinyl", label: "Emerald Vinyl", desc: "Spruce lacquer dark & gold sleeve leaf" },
+    { id: "aurora-glass", label: "Aurora Glass", desc: "Northern night indigo & boreal prism green" },
+    { id: "crimson-studio", label: "Crimson Studio", desc: "Velvet booth crimson & warm rose metering" },
+    { id: "pastel-cream", label: "Pastel Cream", desc: "Soft cream stationery & cobaltberry ink" },
+    { id: "ocean-abyss", label: "Ocean Abyss", desc: "Hadal trench cobalt & bioluminescent teal" },
+    { id: "monochrome-zen", label: "Monochrome Zen", desc: "Warm rice stone & sumi charcoal minimalism" }
   ];
 
   function tr(key, fallback, vars) {
@@ -59,7 +67,7 @@
     if (!v) return 0;
     const compound = /^(\d+(?:\.\d+)?h)?(\d+(?:\.\d+)?m)?(\d+(?:\.\d+)?s?)?$/.exec(v);
     let seconds;
-    if (compound) {
+    if (compound && (compound[1] || compound[2] || compound[3])) {
       seconds = (compound[1] ? parseFloat(compound[1]) : 0) * 3600
         + (compound[2] ? parseFloat(compound[2]) : 0) * 60
         + (compound[3] ? parseFloat(compound[3]) : 0);
@@ -303,21 +311,27 @@
         {
           title: tr("cmd_clear_queue", "Clear Queue"),
           meta: tr("cmd_meta_queue", "Queue"),
+          keywords: "clear queue empty reset キュー クリア",
           run: () => {
             if (typeof this.hooks.clearQueue === "function") this.hooks.clearQueue();
             else RYTM.api?.clearQueue?.().catch?.(() => {});
           }
         },
-        { title: tr("cmd_yt_fullscreen", "YouTube Cinema Fullscreen"), meta: `${tr("cmd_meta_cinema", "Cinema")} · F`, run: () => RYTM.youtubeAxis?.toggleFullscreen?.() },
-        { title: tr("cmd_yt_theater", "YouTube Cinema Theater Mode"), meta: `${tr("cmd_meta_cinema", "Cinema")} · T`, run: () => RYTM.youtubeAxis?.toggleTheater?.() },
-        { title: tr("cmd_yt_captions", "Toggle YouTube Cinema Captions"), meta: `${tr("cmd_meta_cinema", "Cinema")} · C`, run: () => RYTM.youtubeAxis?.toggleCaptions?.() },
-        { title: tr("discover_title", "Discovery Lab (Unheard Music & Popular Mixes)"), meta: tr("nav_discover", "Discover"), run: () => this.hooks.navigate && this.hooks.navigate("discover") },
-        { title: tr("stage_title", "Immersive Stage & Lyrics"), meta: "L", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
-        { title: tr("eq_title", "10-Band Parametric EQ Studio"), meta: "E", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
-        { title: tr("cmd_toggle_mini", "Toggle Mini-Player (360×112)"), meta: "F", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
+        ...((ytEnabled && (this.hooks.isYoutubeCinemaActive ? this.hooks.isYoutubeCinemaActive() : Boolean(RYTM.youtubeAxis?.currentVideo)))
+          ? [
+              { title: tr("cmd_yt_fullscreen", "YouTube Cinema Fullscreen"), meta: `${tr("cmd_meta_cinema", "Cinema")} · F`, keywords: "fullscreen cinema youtube", run: () => RYTM.youtubeAxis?.toggleFullscreen?.() },
+              { title: tr("cmd_yt_theater", "YouTube Cinema Theater Mode"), meta: `${tr("cmd_meta_cinema", "Cinema")} · T`, keywords: "theater cinema youtube", run: () => RYTM.youtubeAxis?.toggleTheater?.() },
+              { title: tr("cmd_yt_captions", "Toggle YouTube Cinema Captions"), meta: `${tr("cmd_meta_cinema", "Cinema")} · C`, keywords: "captions subtitles cc cinema youtube", run: () => RYTM.youtubeAxis?.toggleCaptions?.() }
+            ]
+          : []),
+        { title: tr("discover_title", "Discovery Lab (Unheard Music & Popular Mixes)"), meta: tr("nav_discover", "Discover"), keywords: "discover unheard mixes radar", run: () => this.hooks.navigate && this.hooks.navigate("discover") },
+        { title: tr("stage_title", "Immersive Stage & Lyrics"), meta: "L", keywords: "stage lyrics", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
+        { title: tr("eq_title", "10-Band Parametric EQ Studio"), meta: "E", keywords: "eq equalizer bass", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
+        { title: tr("cmd_toggle_mini", "Toggle Mini-Player (360×112)"), meta: "F", keywords: "mini player compact", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
         {
           title: tr("theme_studio_title", "Open Theme Studio"),
           meta: tr("setting_theme", "Theme"),
+          keywords: "theme studio preset colors appearance テーマ",
           run: () => {
             if (typeof this.hooks.openThemeStudio === "function") this.hooks.openThemeStudio();
             else document.getElementById("themeQuickBtn")?.click();
@@ -326,6 +340,7 @@
         {
           title: tr("cmd_open_custom_theme", "Open Custom Wallpaper / Theme Studio"),
           meta: tr("custom_theme_tab", "Custom & Wallpaper"),
+          keywords: "custom wallpaper background image css theme カスタム 壁紙 背景",
           run: () => {
             if (typeof this.hooks.openCustomTheme === "function") {
               this.hooks.openCustomTheme();
@@ -366,7 +381,11 @@
         { title: tr("cloud.playlists", "YT Music Cloud Playlists"), meta: tr("cmd_meta_cloud", "Cloud"), run: () => this.hooks.navigate && this.hooks.navigate("cloud-playlists") },
         { title: tr("cmd_toggle_lang", "Toggle Language (EN / 日本語)"), meta: "i18n", run: () => this.hooks.toggleLang && this.hooks.toggleLang() },
         { title: tr("settings_title", "Open Settings"), meta: tr("cmd_meta_config", "Config"), run: () => this.hooks.openSettings && this.hooks.openSettings() },
-        { title: tr("setting_tray", "Hibernate WebView to Tray (~12MB)"), meta: "IPC", run: () => RYTM.api.ipc("hibernate") }
+        {
+          title: tr("setting_tray", "Hibernate WebView to Tray (~12MB)"),
+          meta: "IPC",
+          run: () => (typeof this.hooks.hibernate === "function" ? this.hooks.hibernate() : RYTM.api.ipc("hibernate"))
+        }
       ];
       if (ytEnabled) {
         actions.unshift({
@@ -375,7 +394,7 @@
           run: () => this.hooks.toggleAxis && this.hooks.toggleAxis()
         });
       }
-      const matchedActions = actions.filter((a) => !ql || `${a.title} ${a.meta}`.toLowerCase().includes(ql));
+      const matchedActions = actions.filter((a) => !ql || `${a.title} ${a.meta} ${a.keywords || ""}`.toLowerCase().includes(ql));
       if (matchedActions.length) groups.push({ label: tr("cmd_group_actions", "Quick Actions"), items: matchedActions });
 
       const matchedThemes = getThemeList().filter((th) => !ql || `${th.searchText} theme`.toLowerCase().includes(ql));
@@ -420,7 +439,8 @@
 
       this.resultsEl.innerHTML = html;
       this.resultsEl.querySelectorAll("[data-pidx]").forEach((el) => {
-        el.addEventListener("click", () => {
+        el.addEventListener("click", (e) => {
+          e.stopPropagation();
           this.selectedIdx = Number(el.dataset.pidx);
           this.executeSelected();
         });
@@ -461,5 +481,5 @@
 
   RYTM.commandPalette = new CommandPalette();
   // RYTM.THEMES intentionally left untouched here: themes.js owns the canonical
-  // 12-theme registry and must never be overwritten by the palette again.
+  // 20-theme registry and must never be overwritten by the palette again.
 })();

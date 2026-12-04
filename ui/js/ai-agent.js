@@ -8,6 +8,52 @@
 
   const PROVIDERS = [
     {
+      id: "codex_cli",
+      labelKey: "ai_provider_codex_cli_label",
+      hintKey: "ai_provider_codex_cli_hint",
+      defaultModel: "auto",
+      defaultBaseUrl: "",
+      needsKey: false,
+      needsBaseUrl: false,
+      presetModels: [
+        "auto",
+        "gpt-5.4",
+        "gpt-5.3-codex",
+        "o4-mini",
+        "gpt-oss:20b"
+      ]
+    },
+    {
+      id: "openai_api",
+      labelKey: "ai_provider_openai_api_label",
+      hintKey: "ai_provider_openai_api_hint",
+      defaultModel: "gpt-4.1",
+      defaultBaseUrl: "https://api.openai.com/v1",
+      needsKey: true,
+      needsBaseUrl: false,
+      presetModels: ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"]
+    },
+    {
+      id: "ollama",
+      labelKey: "ai_provider_ollama_label",
+      hintKey: "ai_provider_ollama_hint",
+      defaultModel: "gpt-oss:20b",
+      defaultBaseUrl: "http://127.0.0.1:11434/v1",
+      needsKey: false,
+      needsBaseUrl: true,
+      presetModels: ["gpt-oss:20b", "llama3.2", "qwen2.5:7b", "gemma3:4b"]
+    },
+    {
+      id: "custom_openai_compatible",
+      labelKey: "ai_provider_custom_label",
+      hintKey: "ai_provider_custom_hint",
+      defaultModel: "gpt-oss-20b",
+      defaultBaseUrl: "http://127.0.0.1:8080/v1",
+      needsKey: false,
+      needsBaseUrl: true,
+      presetModels: ["gpt-oss-20b", "local-model"]
+    },
+    {
       id: "openrouter",
       labelKey: "ai_provider_openrouter_label",
       hintKey: "ai_provider_openrouter_hint",
@@ -21,36 +67,6 @@
         "google/gemini-2.5-flash",
         "deepseek/deepseek-chat-v3-0324"
       ]
-    },
-    {
-      id: "ollama",
-      labelKey: "ai_provider_ollama_label",
-      hintKey: "ai_provider_ollama_hint",
-      defaultModel: "llama3.2",
-      defaultBaseUrl: "http://127.0.0.1:11434/v1",
-      needsKey: false,
-      needsBaseUrl: true,
-      presetModels: ["llama3.2", "qwen2.5:7b", "gemma3:4b"]
-    },
-    {
-      id: "openai_api",
-      labelKey: "ai_provider_openai_api_label",
-      hintKey: "ai_provider_openai_api_hint",
-      defaultModel: "gpt-4.1",
-      defaultBaseUrl: "https://api.openai.com/v1",
-      needsKey: true,
-      needsBaseUrl: false,
-      presetModels: ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"]
-    },
-    {
-      id: "custom_openai_compatible",
-      labelKey: "ai_provider_custom_label",
-      hintKey: "ai_provider_custom_hint",
-      defaultModel: "local-model",
-      defaultBaseUrl: "http://127.0.0.1:8080/v1",
-      needsKey: false,
-      needsBaseUrl: true,
-      presetModels: []
     }
   ];
 
@@ -259,6 +275,13 @@
       .rytm-ai-drawer.open {
         transform: translateX(0);
         visibility: visible;
+      }
+
+      html[data-has-wallpaper="on"] .rytm-ai-drawer,
+      html[data-has-wallpaper="on"] .rytm-ai-header {
+        background: color-mix(in srgb, var(--bg-elevated, #15171c) var(--surface-alpha-pct, 84%), transparent);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
       }
 
       body.mini-mode .rytm-ai-drawer {
@@ -881,7 +904,7 @@
       this.escapeBound = false;
       this.globalBindingsBound = false;
       this.i18nUnsub = null;
-      this.selectedProvider = "openrouter";
+      this.selectedProvider = "codex_cli";
       this.legacyProvider = null;
       this.ollamaModels = [];
       this.ollamaGuideVisible = false;
@@ -889,9 +912,9 @@
       this.oauthPollTimer = null;
       this.lastFeedback = null;
       this.previewConfig = {
-        provider: "openrouter",
-        model: "anthropic/claude-sonnet-4",
-        base_url: "https://openrouter.ai/api/v1",
+        provider: "codex_cli",
+        model: "auto",
+        base_url: "",
         connected: false,
         has_credentials: false
       };
@@ -1036,12 +1059,12 @@
               <div class="rytm-ai-hint" id="rytmAiProviderHint"></div>
 
               <div class="rytm-ai-btn-row" id="rytmAiOAuthRow">
-                <button class="btn btn-accent btn-sm" id="rytmAiOAuthBtn" type="button">${escapeHtml(tr("ai_btn_openrouter_login"))}</button>
+                <button class="btn btn-accent btn-sm" id="rytmAiOAuthBtn" type="button">${escapeHtml(tr("ai_btn_codex_login"))}</button>
               </div>
 
               <div class="rytm-ai-waiting hidden" id="rytmAiOAuthWaitingBanner">
                 <span class="rytm-ai-pulse"></span>
-                <span id="rytmAiOAuthWaitingText">${escapeHtml(tr("ai_oauth_waiting"))}</span>
+                <span id="rytmAiOAuthWaitingText">${escapeHtml(tr("ai_codex_oauth_waiting"))}</span>
               </div>
 
               <div class="rytm-ai-field" id="rytmAiBaseUrlField">
@@ -1171,7 +1194,7 @@
       this.drawer.querySelector("#rytmAiLegacyClearBtn")?.addEventListener("click", () => this.clearCredentials());
       this.drawer.querySelector("#rytmAiLegacySwitchBtn")?.addEventListener("click", () => {
         this.legacyProvider = null;
-        this.selectedProvider = "openrouter";
+        this.selectedProvider = "codex_cli";
         this.syncProviderFormFromSelection({ resetDefaults: true });
         this.renderLegacyBanner();
       });
@@ -1203,6 +1226,8 @@
         this.escapeBound = true;
         document.addEventListener("keydown", (e) => {
           if (e.key === "Escape" && this.isOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
             this.close();
           }
         });
@@ -1397,6 +1422,8 @@
       const meta = this.getProviderMeta(this.selectedProvider);
       const sel = this.drawer.querySelector("#rytmAiProviderSelect");
       const hintEl = this.drawer.querySelector("#rytmAiProviderHint");
+      const oauthBtn = this.drawer.querySelector("#rytmAiOAuthBtn");
+      const oauthWaitingText = this.drawer.querySelector("#rytmAiOAuthWaitingText");
       const oauthRow = this.drawer.querySelector("#rytmAiOAuthRow");
       const waitingBanner = this.drawer.querySelector("#rytmAiOAuthWaitingBanner");
       const manualDetails = this.drawer.querySelector("#rytmAiOpenRouterManual");
@@ -1423,7 +1450,13 @@
       const matchesLoaded = Boolean(this.config && this.config.provider === meta.id);
 
       if (sel && sel.value !== meta.id) sel.value = meta.id;
-      if (hintEl) hintEl.textContent = tr(meta.hintKey);
+      if (hintEl) {
+        if (meta.id === "codex_cli" && !isPreviewMode() && this.config && this.config.codex_installed === false) {
+          hintEl.textContent = tr("ai_codex_not_installed");
+        } else {
+          hintEl.textContent = tr(meta.hintKey);
+        }
+      }
 
       if (modelInput) {
         modelInput.placeholder = meta.defaultModel || tr("ai_model_placeholder");
@@ -1476,8 +1509,15 @@
         }
       }
 
-      if (oauthRow) oauthRow.classList.toggle("hidden", meta.id !== "openrouter");
-      if (waitingBanner) waitingBanner.classList.toggle("hidden", !(meta.id === "openrouter" && this.oauthWaiting));
+      const isOAuthProvider = meta.id === "codex_cli" || meta.id === "openrouter";
+      if (oauthBtn) {
+        oauthBtn.textContent = meta.id === "codex_cli" ? tr("ai_btn_codex_login") : tr("ai_btn_openrouter_login");
+      }
+      if (oauthWaitingText) {
+        oauthWaitingText.textContent = meta.id === "codex_cli" ? tr("ai_codex_oauth_waiting") : tr("ai_oauth_waiting");
+      }
+      if (oauthRow) oauthRow.classList.toggle("hidden", !isOAuthProvider);
+      if (waitingBanner) waitingBanner.classList.toggle("hidden", !(isOAuthProvider && this.oauthWaiting));
 
       if (baseUrlField) baseUrlField.classList.toggle("hidden", !meta.needsBaseUrl);
       if (baseUrlLabel) {
@@ -1488,7 +1528,7 @@
       if (detectOllamaBtn) detectOllamaBtn.classList.toggle("hidden", meta.id !== "ollama");
       if (ollamaGuide) ollamaGuide.classList.toggle("hidden", !(meta.id === "ollama" && this.ollamaGuideVisible));
 
-      if (apiKeyField) apiKeyField.classList.toggle("hidden", meta.id === "ollama");
+      if (apiKeyField) apiKeyField.classList.toggle("hidden", meta.id === "ollama" || meta.id === "codex_cli");
       if (apiKeyLabel) {
         apiKeyLabel.textContent = meta.id === "custom_openai_compatible"
           ? tr("ai_api_key_optional_label")
@@ -1561,7 +1601,7 @@
         return;
       }
       const cfg = this.config;
-      const provider = cfg.provider || cfg.active_provider || "openrouter";
+      const provider = cfg.provider || cfg.active_provider || "codex_cli";
       const model = cfg.model || "";
       if (this.isProviderConnected()) {
         this.updateStatusBadge(
@@ -1595,7 +1635,7 @@
 
       if (preview) {
         const p = this.previewConfig;
-        const safeId = LEGACY_PROVIDERS.has(p.provider) ? "openrouter" : (p.provider || "openrouter");
+        const safeId = LEGACY_PROVIDERS.has(p.provider) ? "codex_cli" : (p.provider || "codex_cli");
         this.legacyProvider = LEGACY_PROVIDERS.has(p.provider) ? p.provider : null;
         this.selectedProvider = safeId;
         const meta = this.getProviderMeta(safeId);
@@ -1612,13 +1652,13 @@
         return;
       }
 
-      const rawProvider = cfg.provider || cfg.active_provider || "openrouter";
+      const rawProvider = cfg.provider || cfg.active_provider || "codex_cli";
       if (LEGACY_PROVIDERS.has(rawProvider)) {
         this.legacyProvider = rawProvider;
-        this.selectedProvider = "openrouter";
+        this.selectedProvider = "codex_cli";
       } else {
         this.legacyProvider = null;
-        this.selectedProvider = PROVIDERS.some((p) => p.id === rawProvider) ? rawProvider : "openrouter";
+        this.selectedProvider = PROVIDERS.some((p) => p.id === rawProvider) ? rawProvider : "codex_cli";
       }
 
       const meta = this.getProviderMeta(this.selectedProvider);
@@ -1725,17 +1765,23 @@
             res && (res.connected || res.authenticated || res.has_credentials || res.oauth_connected)
           );
           if (connected) {
+            const activeProvider = res?.provider || this.selectedProvider;
             this.stopOAuthPolling();
             this.applyConfig(res, { preview: false });
-            this.showProviderFeedback("ok", tr("ai_oauth_connected"));
+            this.showProviderFeedback(
+              "ok",
+              tr(activeProvider === "codex_cli" ? "ai_codex_oauth_connected" : "ai_oauth_connected")
+            );
           }
         } catch (_) {}
       }, 2000);
     }
 
-    async startOAuth() {
+    async startOAuth(providerOverride) {
       const payload = this.readProviderFormPayload();
-      const targetProvider = "openrouter";
+      const requested = providerOverride || payload.provider || this.selectedProvider || "codex_cli";
+      const targetProvider = requested === "openrouter" ? "openrouter" : "codex_cli";
+      const meta = this.getProviderMeta(targetProvider);
       this.selectedProvider = targetProvider;
       this.legacyProvider = null;
 
@@ -1743,22 +1789,34 @@
         this.previewConfig = {
           ...this.previewConfig,
           provider: targetProvider,
-          model: payload.model || this.getProviderMeta(targetProvider).defaultModel,
-          base_url: "https://openrouter.ai/api/v1",
+          model: (payload.provider === targetProvider && payload.model) || meta.defaultModel,
+          base_url: meta.defaultBaseUrl || "",
           has_credentials: true,
           connected: true
         };
         this.applyConfig(this.previewConfig, { preview: true });
-        this.showProviderFeedback("ok", tr("ai_preview_oauth"));
+        this.showProviderFeedback(
+          "ok",
+          tr(targetProvider === "codex_cli" ? "ai_preview_codex_oauth" : "ai_preview_oauth")
+        );
         return;
       }
 
-      this.showProviderFeedback("", tr("ai_oauth_waiting"));
+      this.showProviderFeedback(
+        "",
+        tr(targetProvider === "codex_cli" ? "ai_codex_oauth_waiting" : "ai_oauth_waiting")
+      );
       try {
         const res = await apiCall("POST", "/api/ai/oauth/start", {
           provider: targetProvider,
-          model: payload.model || undefined
+          model: (payload.provider === targetProvider && payload.model) ? payload.model : undefined
         });
+        if (res && (res.already_logged_in || (res.connected && targetProvider === "codex_cli"))) {
+          this.stopOAuthPolling();
+          await this.refreshConfig({ silent: true });
+          this.showProviderFeedback("ok", tr("ai_codex_oauth_connected"));
+          return;
+        }
         const authUrl = res && (res.auth_url || res.url);
         if (authUrl) {
           try { window.open(authUrl, "_blank", "noopener"); } catch (_) {}
@@ -1909,13 +1967,24 @@
     }
 
     handleOnboardingAction(action) {
-      if (action === "openrouter") {
+      if (action === "codex_cli") {
         this.switchTab("providers");
-        this.selectedProvider = "openrouter";
+        this.selectedProvider = "codex_cli";
         this.legacyProvider = null;
         this.syncProviderFormFromSelection({ resetDefaults: true });
         this.renderLegacyBanner();
-        this.startOAuth();
+        this.startOAuth("codex_cli");
+        return;
+      }
+      if (action === "openai_api") {
+        this.switchTab("providers");
+        this.selectedProvider = "openai_api";
+        this.legacyProvider = null;
+        this.syncProviderFormFromSelection({ resetDefaults: true });
+        this.renderLegacyBanner();
+        requestAnimationFrame(() => {
+          this.drawer?.querySelector("#rytmAiApiKeyInput")?.focus();
+        });
         return;
       }
       if (action === "ollama") {
@@ -1927,21 +1996,30 @@
         this.detectOllamaModels();
         return;
       }
-      if (action === "mcp") {
+      if (action === "custom_openai_compatible") {
         this.switchTab("providers");
-        requestAnimationFrame(() => {
-          this.drawer?.querySelector("#rytmAiMcpCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
-        });
-        return;
-      }
-      if (action === "openai_api") {
-        this.switchTab("providers");
-        this.selectedProvider = "openai_api";
+        this.selectedProvider = "custom_openai_compatible";
         this.legacyProvider = null;
         this.syncProviderFormFromSelection({ resetDefaults: true });
         this.renderLegacyBanner();
         requestAnimationFrame(() => {
-          this.drawer?.querySelector("#rytmAiApiKeyInput")?.focus();
+          this.drawer?.querySelector("#rytmAiBaseUrlInput")?.focus();
+        });
+        return;
+      }
+      if (action === "openrouter") {
+        this.switchTab("providers");
+        this.selectedProvider = "openrouter";
+        this.legacyProvider = null;
+        this.syncProviderFormFromSelection({ resetDefaults: true });
+        this.renderLegacyBanner();
+        this.startOAuth("openrouter");
+        return;
+      }
+      if (action === "mcp") {
+        this.switchTab("providers");
+        requestAnimationFrame(() => {
+          this.drawer?.querySelector("#rytmAiMcpCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
         });
       }
     }
@@ -1958,11 +2036,19 @@
     normalizeStep(raw) {
       if (!raw || typeof raw !== "object") return null;
       const tool = raw.tool || raw.name || raw.tool_name || raw.kind || raw.type || "step";
-      const rawStatus = String(raw.status || raw.state || (raw.error ? "error" : "ok")).toLowerCase();
+      const kind = String(raw.kind || "").toLowerCase();
       let status = "running";
-      if (rawStatus === "error" || rawStatus === "failed") status = "error";
-      else if (rawStatus === "ok" || rawStatus === "done" || rawStatus === "completed" || rawStatus === "success") status = "ok";
-      else if (raw.result !== undefined || raw.output !== undefined) status = "ok";
+      if (raw.status || raw.state) {
+        const rawStatus = String(raw.status || raw.state).toLowerCase();
+        if (rawStatus === "error" || rawStatus === "failed") status = "error";
+        else if (rawStatus === "ok" || rawStatus === "done" || rawStatus === "completed" || rawStatus === "success") status = "ok";
+      } else if (raw.error || (raw.detail && (raw.detail.ok === false || raw.detail.error))) {
+        status = "error";
+      } else if (kind === "tool_start" || kind === "thinking") {
+        status = "running";
+      } else if (kind === "tool_result" || kind === "final" || raw.result !== undefined || raw.output !== undefined) {
+        status = "ok";
+      }
       return {
         id: raw.step_id || raw.call_id || raw.id || null,
         tool: String(tool),
@@ -1973,13 +2059,20 @@
 
     onAiStep(step) {
       if (!this.drawer) this.mount();
+      if (step && step.kind === "oauth_error") {
+        this.stopOAuthPolling();
+        this.showProviderFeedback("error", tr("ai_oauth_failed", { msg: step.error || "OAuth error" }));
+        return;
+      }
       if (step && step.kind === "oauth_connected") {
         this.stopOAuthPolling();
-        this.showProviderFeedback("ok", tr("ai_oauth_connected"));
+        const resolvedProvider = step.provider || this.config?.provider || this.selectedProvider || "codex_cli";
+        const okMsg = tr(resolvedProvider === "codex_cli" ? "ai_codex_oauth_connected" : "ai_oauth_connected");
+        this.showProviderFeedback("ok", okMsg);
         Promise.resolve(this.refreshConfig({ silent: true }))
           .then(() => {
-            this.showProviderFeedback("ok", tr("ai_oauth_connected"));
-            const provider = step.provider || this.config?.provider || this.selectedProvider || "openrouter";
+            this.showProviderFeedback("ok", okMsg);
+            const provider = step.provider || this.config?.provider || this.selectedProvider || "codex_cli";
             const model = step.model || this.config?.model || "";
             if (!this.configLoaded || !this.isProviderConnected()) {
               this.updateStatusBadge(
@@ -2144,11 +2237,18 @@
 
         const cards = [
           {
-            id: "openrouter",
+            id: "codex_cli",
             recommended: true,
-            titleKey: "ai_onboard_openrouter_title",
-            descKey: "ai_onboard_openrouter_desc",
-            btnKey: "ai_onboard_openrouter_btn"
+            titleKey: "ai_onboard_codex_title",
+            descKey: "ai_onboard_codex_desc",
+            btnKey: "ai_onboard_codex_btn"
+          },
+          {
+            id: "openai_api",
+            recommended: false,
+            titleKey: "ai_onboard_openai_title",
+            descKey: "ai_onboard_openai_desc",
+            btnKey: "ai_onboard_openai_btn"
           },
           {
             id: "ollama",
@@ -2158,18 +2258,25 @@
             btnKey: "ai_onboard_ollama_btn"
           },
           {
+            id: "custom_openai_compatible",
+            recommended: false,
+            titleKey: "ai_onboard_custom_title",
+            descKey: "ai_onboard_custom_desc",
+            btnKey: "ai_onboard_custom_btn"
+          },
+          {
+            id: "openrouter",
+            recommended: false,
+            titleKey: "ai_onboard_openrouter_title",
+            descKey: "ai_onboard_openrouter_desc",
+            btnKey: "ai_onboard_openrouter_btn"
+          },
+          {
             id: "mcp",
             recommended: false,
             titleKey: "ai_onboard_mcp_title",
             descKey: "ai_onboard_mcp_desc",
             btnKey: "ai_onboard_mcp_btn"
-          },
-          {
-            id: "openai_api",
-            recommended: false,
-            titleKey: "ai_onboard_openai_title",
-            descKey: "ai_onboard_openai_desc",
-            btnKey: "ai_onboard_openai_btn"
           }
         ];
 

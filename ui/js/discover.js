@@ -212,55 +212,88 @@
 
     async playTrack(track) {
       if (!track) return;
-      if (typeof this.hooks.playTrack === "function") {
-        await this.hooks.playTrack(track);
-        return;
-      }
-      const snap = await RYTM.api.play({ track, axis: "music" }).catch(() => null);
-      if (snap && typeof this.hooks.onSnapshot === "function") {
-        this.hooks.onSnapshot(snap);
+      try {
+        if (typeof this.hooks.playTrack === "function") {
+          await this.hooks.playTrack(track);
+          return;
+        }
+        const snap = await RYTM.api.play({ track, axis: "music" });
+        if (snap && typeof this.hooks.onSnapshot === "function") {
+          this.hooks.onSnapshot(snap);
+        }
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || String(err));
       }
     }
 
     async queueTrack(track) {
       if (!track) return;
-      if (typeof this.hooks.queueTrack === "function") {
-        await this.hooks.queueTrack(track);
-        return;
+      try {
+        if (typeof this.hooks.queueTrack === "function") {
+          await this.hooks.queueTrack(track);
+          return;
+        }
+        const nextQueue = await RYTM.api.updateQueue({ tracks: [track] });
+        if (nextQueue && typeof this.hooks.onQueue === "function") {
+          this.hooks.onQueue(nextQueue);
+        }
+        this.hooks.toast?.("info", `Queued "${track.title}"`);
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || String(err));
       }
-      const nextQueue = await RYTM.api.updateQueue({ tracks: [track] }).catch(() => null);
-      if (nextQueue && typeof this.hooks.onQueue === "function") {
-        this.hooks.onQueue(nextQueue);
+    }
+
+    async toggleLikeTrack(track) {
+      if (!track || !track.id) return;
+      try {
+        if (typeof this.hooks.toggleLike === "function") {
+          await this.hooks.toggleLike(track);
+          return;
+        }
+        if (RYTM.app && typeof RYTM.app.toggleLikeTrack === "function") {
+          await RYTM.app.toggleLikeTrack(track);
+          return;
+        }
+        await RYTM.api.toggleLike(track);
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || String(err));
       }
-      this.hooks.toast?.("info", `Queued "${track.title}"`);
     }
 
     async startRadio(track) {
       if (!track) return;
-      if (typeof this.hooks.startRadio === "function") {
-        await this.hooks.startRadio(track);
-        return;
-      }
-      const res = await RYTM.api.getMusicRadio(track.id).catch(() => ({ tracks: [] }));
-      const tracks = [track, ...(res.tracks || []).filter((tr) => tr.id !== track.id)];
-      await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true }).catch(() => {});
-      const snap = await RYTM.api.getPlayerState().catch(() => null);
-      if (snap && typeof this.hooks.onSnapshot === "function") {
-        this.hooks.onSnapshot(snap);
+      try {
+        if (typeof this.hooks.startRadio === "function") {
+          await this.hooks.startRadio(track);
+          return;
+        }
+        const res = await RYTM.api.getMusicRadio(track.id);
+        const tracks = [track, ...(res.tracks || []).filter((tr) => tr.id !== track.id)];
+        await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true });
+        const snap = await RYTM.api.getPlayerState();
+        if (snap && typeof this.hooks.onSnapshot === "function") {
+          this.hooks.onSnapshot(snap);
+        }
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || String(err));
       }
     }
 
     async diveIntoUnknown() {
       const tracks = (this.feed.tracks || []).map((d) => d.track).filter(Boolean);
       if (!tracks.length) return;
-      if (typeof this.hooks.playTracks === "function") {
-        await this.hooks.playTracks(tracks);
-        return;
-      }
-      await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true }).catch(() => {});
-      const snap = await RYTM.api.getPlayerState().catch(() => null);
-      if (snap && typeof this.hooks.onSnapshot === "function") {
-        this.hooks.onSnapshot(snap);
+      try {
+        if (typeof this.hooks.playTracks === "function") {
+          await this.hooks.playTracks(tracks);
+          return;
+        }
+        await RYTM.api.updateQueue({ tracks, play_now: true, autoplay_radio: true });
+        const snap = await RYTM.api.getPlayerState();
+        if (snap && typeof this.hooks.onSnapshot === "function") {
+          this.hooks.onSnapshot(snap);
+        }
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || String(err));
       }
     }
 
@@ -279,14 +312,18 @@
         this.hooks.toast?.("warn", "Mix tracks are not available yet.");
         return;
       }
-      if (typeof this.hooks.playTracks === "function") {
-        await this.hooks.playTracks(tracks);
-        return;
-      }
-      await RYTM.api.updateQueue({ tracks, play_now: true }).catch(() => {});
-      const snap = await RYTM.api.getPlayerState().catch(() => null);
-      if (snap && typeof this.hooks.onSnapshot === "function") {
-        this.hooks.onSnapshot(snap);
+      try {
+        if (typeof this.hooks.playTracks === "function") {
+          await this.hooks.playTracks(tracks);
+          return;
+        }
+        await RYTM.api.updateQueue({ tracks, play_now: true });
+        const snap = await RYTM.api.getPlayerState();
+        if (snap && typeof this.hooks.onSnapshot === "function") {
+          this.hooks.onSnapshot(snap);
+        }
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || String(err));
       }
     }
 
@@ -301,8 +338,10 @@
       const tr = entry && entry.track ? entry.track : entry;
       if (!tr) return "";
       const isNow = this.playingTrackId === tr.id;
+      const liked = Boolean(tr.is_liked || RYTM.app?.isTrackLiked?.(tr.id));
       const reason = entry.reason || "";
       const seed = entry.seed_label ? ` · ${entry.seed_label}` : "";
+      const durText = Number(tr.duration_ms) >= 1000 ? fmtTime(tr.duration_ms) : "—";
       return `
         <div class="quick-row discover-track-row ${isNow ? "playing" : ""}" data-disc-track-id="${escapeAttr(tr.id)}">
           <img class="quick-row-thumb" src="${escapeAttr(tr.thumbnail_url || "")}" alt="">
@@ -315,9 +354,10 @@
             </div>
           </div>
           <div class="discover-track-actions">
+            <button class="icon-btn-sm row-like-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
             <button class="btn btn-sm" data-disc-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("add_to_queue", null, "Queue"))}">+</button>
             <button class="btn btn-sm" data-disc-radio="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("start_radio", null, "Smart Radio"))}">${escapeHtml(t("start_radio", null, "Radio"))}</button>
-            <span class="mono" style="font-size:11px;color:var(--text-muted);min-width:36px;text-align:right">${fmtTime(tr.duration_ms)}</span>
+            <span class="mono" style="font-size:11px;color:var(--text-muted);min-width:36px;text-align:right">${durText}</span>
           </div>
         </div>
       `;
@@ -442,9 +482,17 @@
     bindTrackActions(trackList) {
       const map = new Map(trackList.map((tr) => [tr.id, tr]));
       this.container.querySelectorAll("[data-disc-track-id]").forEach((row) => {
-        row.addEventListener("click", () => {
+        row.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
           const tr = map.get(row.dataset.discTrackId);
           if (tr) this.playTrack(tr);
+        });
+      });
+      this.container.querySelectorAll("[data-row-like]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const tr = map.get(btn.dataset.rowLike);
+          if (tr) this.toggleLikeTrack(tr);
         });
       });
       this.container.querySelectorAll("[data-disc-queue]").forEach((btn) => {
@@ -516,6 +564,7 @@
           if (mix) this.openMix(mix);
         });
         card.addEventListener("keydown", (e) => {
+          if (e.target.closest("[data-disc-mix-play]")) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             const mix = mixMap.get(card.dataset.discMixOpen);

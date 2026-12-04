@@ -16,9 +16,18 @@ use serde::Deserialize;
 use crate::error::{Result, ServiceError};
 
 const LRCLIB_BASE: &str = "https://lrclib.net";
+const LYRICS_OVH_BASE: &str = "https://api.lyrics.ovh";
 const USER_AGENT_VALUE: &str = concat!("UltraFastYT/", env!("CARGO_PKG_VERSION"));
 const GET_TIMEOUT: Duration = Duration::from_secs(6);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
+const LYRICS_OVH_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Response payload from `https://api.lyrics.ovh/v1/{artist}/{title}`.
+#[derive(Debug, Deserialize)]
+struct LyricsOvhResponse {
+    #[serde(default)]
+    lyrics: Option<String>,
+}
 
 /// One LRCLIB hit (used by both `/api/get` and `/api/search`).
 #[derive(Debug, Deserialize)]
@@ -451,13 +460,336 @@ fn find_matching_close(text: &str, open: char, close: char) -> Option<usize> {
     None
 }
 
+/// Normalise `(title, artist)` for lyrics lookups, splitting YouTube-style
+/// `"Artist - Song"` or `"Artist 「Song」"` titles when `artist` is missing or generic.
+fn normalize_metadata_for_lookup(title: &str, artist: &str) -> (String, String) {
+    let mut clean_title = clean_track_title(title);
+    let mut clean_artist = clean_artist_name(artist);
+    if is_generic_artist_name(artist)
+        && let Some((split_artist, split_title)) = split_artist_title_from_youtube(title)
+    {
+        let split_title = clean_track_title(&split_title);
+        let split_artist = clean_artist_name(&split_artist);
+        if !split_title.is_empty() {
+            clean_title = split_title;
+        }
+        if !split_artist.is_empty() {
+            clean_artist = split_artist;
+        }
+    }
+    (clean_title, clean_artist)
+}
+
+/// Parse a `WEBVTT` caption track into chronologically sorted [`LyricLine`]s.
+///
+/// Handles `MM:SS.mmm` and `HH:MM:SS.mmm` timestamps, strips inline `<c>` /
+/// `<00:00:00.000>` / HTML tags, decodes common HTML entities, drops noise cues
+/// (`[Music]`, `[音楽]`, `[拍手]`, `[Applause]`, `[Laughter]`, `♪`-only), and
+/// deduplicates rolling overlapping captions emitted by YouTube ASR.
+pub fn parse_vtt(raw: &str) -> Vec<LyricLine> {
+    let normalized = raw.trim_start_matches('\u{feff}');
+    let mut parsed: Vec<LyricLine> = Vec::new();
+    let mut prev_cue_lines: Vec<String> = Vec::new();
+    let mut active_cue: Option<(u64, u64, Vec<String>)> = None;
+    let mut in_ignored_block = false;
+
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            if let Some((start_ms, end_ms, raw_lines)) = active_cue.take() {
+                push_vtt_cue(
+                    start_ms,
+                    end_ms,
+                    &raw_lines,
+                    &mut prev_cue_lines,
+                    &mut parsed,
+                );
+            }
+            in_ignored_block = false;
+            continue;
+        }
+
+        if let Some((start_ms, end_ms)) = parse_vtt_timing_line(trimmed) {
+            if let Some((prev_start, prev_end, raw_lines)) = active_cue.take() {
+                push_vtt_cue(
+                    prev_start,
+                    prev_end,
+                    &raw_lines,
+                    &mut prev_cue_lines,
+                    &mut parsed,
+                );
+            }
+            in_ignored_block = false;
+            active_cue = Some((start_ms, end_ms, Vec::new()));
+            continue;
+        }
+
+        if let Some((_, _, ref mut lines)) = active_cue {
+            lines.push(trimmed.to_string());
+            continue;
+        }
+
+        if in_ignored_block {
+            continue;
+        }
+
+        let upper = trimmed.to_ascii_uppercase();
+        if upper == "WEBVTT"
+            || upper.starts_with("WEBVTT ")
+            || upper.starts_with("WEBVTT\t")
+            || upper == "NOTE"
+            || upper.starts_with("NOTE ")
+            || upper.starts_with("NOTE\t")
+            || upper == "STYLE"
+            || upper.starts_with("STYLE ")
+            || upper == "REGION"
+            || upper.starts_with("REGION ")
+        {
+            in_ignored_block = true;
+        }
+    }
+
+    if let Some((start_ms, end_ms, raw_lines)) = active_cue.take() {
+        push_vtt_cue(
+            start_ms,
+            end_ms,
+            &raw_lines,
+            &mut prev_cue_lines,
+            &mut parsed,
+        );
+    }
+
+    parsed.sort_by_key(|entry| entry.time_ms);
+    for idx in 0..parsed.len() {
+        if let Some(next_start) = parsed.get(idx + 1).map(|next| next.time_ms)
+            && let Some(end) = parsed[idx].end_ms
+            && end > next_start
+            && next_start >= parsed[idx].time_ms
+        {
+            parsed[idx].end_ms = Some(next_start);
+        }
+    }
+    parsed
+}
+
+fn push_vtt_cue(
+    start_ms: u64,
+    end_ms: u64,
+    raw_lines: &[String],
+    prev_cue_lines: &mut Vec<String>,
+    parsed: &mut Vec<LyricLine>,
+) {
+    let cleaned_lines: Vec<String> = raw_lines
+        .iter()
+        .map(|raw| {
+            let stripped = strip_word_tags(raw);
+            let decoded = decode_html_entities(&stripped);
+            collapse_whitespace(&decoded)
+        })
+        .filter(|line| !line.is_empty() && !is_vtt_noise_cue(line))
+        .collect();
+
+    if cleaned_lines.is_empty() {
+        return;
+    }
+
+    let max_overlap = prev_cue_lines.len().min(cleaned_lines.len());
+    let mut overlap = 0usize;
+    for k in (1..=max_overlap).rev() {
+        let prev_tail = &prev_cue_lines[prev_cue_lines.len() - k..];
+        let cur_head = &cleaned_lines[..k];
+        if prev_tail
+            .iter()
+            .zip(cur_head.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            overlap = k;
+            break;
+        }
+    }
+
+    *prev_cue_lines = cleaned_lines.clone();
+    let fresh_lines = &cleaned_lines[overlap..];
+    if fresh_lines.is_empty() {
+        if let Some(last) = parsed.last_mut() {
+            last.end_ms = Some(last.end_ms.unwrap_or(start_ms).max(end_ms.max(start_ms)));
+        }
+        return;
+    }
+
+    let text = fresh_lines.join(" ");
+    if let Some(last) = parsed.last_mut()
+        && last.text.eq_ignore_ascii_case(&text)
+    {
+        last.end_ms = Some(last.end_ms.unwrap_or(start_ms).max(end_ms.max(start_ms)));
+        return;
+    }
+
+    parsed.push(LyricLine {
+        time_ms: start_ms,
+        end_ms: Some(end_ms.max(start_ms)),
+        text,
+        translation: None,
+    });
+}
+
+fn parse_vtt_timing_line(line: &str) -> Option<(u64, u64)> {
+    let (left, right) = line.split_once("-->")?;
+    let start_token = left.split_whitespace().last()?;
+    let end_token = right.split_whitespace().next()?;
+    let start_ms = parse_vtt_timestamp(start_token)?;
+    let end_ms = parse_vtt_timestamp(end_token)?;
+    Some((start_ms, end_ms))
+}
+
+fn parse_vtt_timestamp(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (hms_part, frac_part) = match trimmed.split_once('.').or_else(|| trimmed.split_once(',')) {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (trimmed, None),
+    };
+    let parts: Vec<&str> = hms_part.split(':').collect();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [mm, ss] => (
+            0u64,
+            parse_ascii_digits(mm)?,
+            parse_ascii_digits(ss)?,
+        ),
+        [hh, mm, ss] => {
+            let h = parse_ascii_digits(hh)?;
+            let m = parse_ascii_digits(mm)?;
+            let s = parse_ascii_digits(ss)?;
+            if m >= 60 {
+                return None;
+            }
+            (h, m, s)
+        }
+        _ => return None,
+    };
+    if seconds >= 60 {
+        return None;
+    }
+
+    let fraction_ms = match frac_part {
+        Some(fraction) => {
+            if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let prefix = &fraction[..fraction.len().min(3)];
+            let value = parse_ascii_digits(prefix)?;
+            let scale = 10u64.pow((3 - prefix.len()) as u32);
+            value * scale
+        }
+        None => 0,
+    };
+
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes.checked_mul(60_000)?)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(fraction_ms)
+}
+
+fn parse_ascii_digits(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse().ok()
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&idx| idx > 0 && idx <= 10) {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_vtt_noise_cue(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let non_note = trimmed
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '♪' | '♫' | '♬' | '♩'));
+    if non_note.is_empty() {
+        return true;
+    }
+    let inner = if (non_note.starts_with('[') && non_note.ends_with(']'))
+        || (non_note.starts_with('(') && non_note.ends_with(')'))
+        || (non_note.starts_with('【') && non_note.ends_with('】'))
+    {
+        let start = non_note.chars().next().map_or(0, char::len_utf8);
+        let end = non_note.len() - non_note.chars().next_back().map_or(0, char::len_utf8);
+        non_note[start..end].trim()
+    } else {
+        return false;
+    };
+    matches!(
+        inner.to_ascii_lowercase().as_str(),
+        "music"
+            | "music playing"
+            | "background music"
+            | "bgm"
+            | "instrumental"
+            | "singing"
+            | "applause"
+            | "laughter"
+            | "cheering"
+            | "silence"
+            | "音楽"
+            | "拍手"
+            | "笑い"
+            | "歓声"
+            | "歌"
+    )
+}
+
 /// HTTP client for LRCLIB: exact `/api/get` lookups (raw metadata first,
 /// then cleaned metadata for noisy YouTube titles), `/api/search` fallbacks
 /// ranked by duration agreement, and a graceful empty bundle when nothing
-/// is found.
+/// is found, plus a `lyrics.ovh` plain-lyrics fallback helper.
 pub struct LyricsClient {
     http: reqwest::Client,
     base_url: String,
+    lyrics_ovh_base_url: String,
 }
 
 impl LyricsClient {
@@ -466,12 +798,19 @@ impl LyricsClient {
         Self {
             http,
             base_url: LRCLIB_BASE.to_string(),
+            lyrics_ovh_base_url: LYRICS_OVH_BASE.to_string(),
         }
     }
 
     /// Point the client at a different LRCLIB deployment (self-hosting, tests).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Point the client at a different Lyrics.ovh deployment (tests).
+    pub fn with_lyrics_ovh_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.lyrics_ovh_base_url = base_url.into().trim_end_matches('/').to_string();
         self
     }
 
@@ -509,20 +848,7 @@ impl LyricsClient {
         //    ("(Official Music Video)", "- Topic") that breaks exact
         //    matching. When the caller has no artist at all, a YouTube-style
         //    "Artist - Song" split fills the gap first.
-        let mut clean_title = clean_track_title(title);
-        let mut clean_artist = clean_artist_name(artist);
-        if is_generic_artist_name(artist)
-            && let Some((split_artist, split_title)) = split_artist_title_from_youtube(title)
-        {
-            let split_title = clean_track_title(&split_title);
-            let split_artist = clean_artist_name(&split_artist);
-            if !split_title.is_empty() {
-                clean_title = split_title;
-            }
-            if !split_artist.is_empty() {
-                clean_artist = split_artist;
-            }
-        }
+        let (clean_title, clean_artist) = normalize_metadata_for_lookup(title, artist);
         if !clean_title.is_empty()
             && (clean_title != title || clean_artist != artist)
             && let Some(hit) = self.get_lookup(&clean_title, &clean_artist, duration_secs).await
@@ -564,6 +890,67 @@ impl LyricsClient {
             lines: Vec::new(),
             plain: None,
         })
+    }
+
+    /// Fetch plain lyrics from `https://api.lyrics.ovh/v1/{artist}/{title}`
+    /// using cleaned metadata (and `"Artist - Song"` split when `artist` is
+    /// empty or generic). Returns `Ok(None)` on 404 or empty lyrics.
+    pub async fn fetch_lyrics_ovh(
+        &self,
+        track_id: &str,
+        title: &str,
+        artist: &str,
+    ) -> Result<Option<LyricsBundle>> {
+        let (clean_title, clean_artist) = normalize_metadata_for_lookup(title, artist);
+        if clean_title.is_empty() || clean_artist.is_empty() {
+            return Ok(None);
+        }
+
+        let url = format!(
+            "{}/v1/{}/{}",
+            self.lyrics_ovh_base_url,
+            urlencoding::encode(&clean_artist),
+            urlencoding::encode(&clean_title)
+        );
+
+        match self
+            .http
+            .get(url)
+            .header(USER_AGENT, USER_AGENT_VALUE)
+            .timeout(LYRICS_OVH_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<LyricsOvhResponse>().await {
+                    Ok(payload) => {
+                        let plain = payload
+                            .lyrics
+                            .map(|raw| raw.replace("\r\n", "\n").trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        Ok(plain.map(|text| LyricsBundle {
+                            track_id: track_id.to_string(),
+                            synced: false,
+                            source: "lyrics.ovh".to_string(),
+                            lines: Vec::new(),
+                            plain: Some(text),
+                        }))
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "lyrics.ovh body was not valid JSON");
+                        Ok(None)
+                    }
+                }
+            }
+            Ok(response) => {
+                tracing::debug!(status = %response.status(), "lyrics.ovh miss");
+                Ok(None)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "lyrics.ovh transport failure");
+                Err(ServiceError::Http(err))
+            }
+        }
     }
 
     /// One `/api/get` lookup. Every miss (non-success status, unparsable
@@ -1149,5 +1536,101 @@ mod tests {
         assert!(!bundle.synced);
         assert!(bundle.lines.is_empty());
         assert_eq!(bundle.source, "lrclib");
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_ovh_parses_plain_lyrics_and_handles_404() {
+        let base = testutil::spawn(vec![
+            (
+                200,
+                serde_json::json!({ "lyrics": "Line 1\r\nLine 2\r\n" }).to_string(),
+            ),
+            (404, String::new()),
+        ]);
+        let cli = LyricsClient::new(reqwest::Client::new()).with_lyrics_ovh_base_url(base);
+
+        let hit = cli
+            .fetch_lyrics_ovh("vid-1", "YOASOBI - 夜に駆ける (Official Video)", "")
+            .await
+            .unwrap()
+            .expect("lyrics.ovh hit");
+        assert!(!hit.synced);
+        assert_eq!(hit.source, "lyrics.ovh");
+        assert_eq!(hit.track_id, "vid-1");
+        assert!(hit.lines.is_empty());
+        assert_eq!(hit.plain.as_deref(), Some("Line 1\nLine 2"));
+
+        let miss = cli
+            .fetch_lyrics_ovh("vid-2", "Missing Song", "Missing Artist")
+            .await
+            .unwrap();
+        assert!(miss.is_none());
+
+        let blank_artist = cli
+            .fetch_lyrics_ovh("vid-3", "Single Title Only", "")
+            .await
+            .unwrap();
+        assert!(blank_artist.is_none());
+    }
+
+    #[test]
+    fn parse_vtt_handles_tags_entities_noise_and_rolling_captions() {
+        let vtt = "\u{feff}WEBVTT\nKind: captions\nLanguage: en\n\n\
+            NOTE ignored comment\n\n\
+            00:01.000 --> 00:03.000 align:start position:0%\n\
+            [Music]\n\n\
+            00:03.000 --> 00:05.500\n\
+            <c>First</c> <00:03.500><c>line &amp; &quot;quoted&quot;</c>\n\n\
+            00:05.500 --> 00:05.510\n\
+            First line &amp; &quot;quoted&quot;\n\n\
+            00:05.510 --> 00:08.000\n\
+            First line &amp; &quot;quoted&quot;\n\
+            Second &lt;line&gt; &#39;here&#39;\n\n\
+            00:08.500 --> 00:10.000\n\
+            ♪ ♪\n\n\
+            00:10.000 --> 00:12.000\n\
+            [拍手]\n\n\
+            01:02:03.450 --> 01:02:06.000\n\
+            [Applause]\n\
+            Final chorus\n";
+
+        let lines = parse_vtt(vtt);
+        assert_eq!(lines.len(), 3);
+
+        assert_eq!(lines[0].time_ms, 3_000);
+        assert_eq!(lines[0].end_ms, Some(5_510));
+        assert_eq!(lines[0].text, "First line & \"quoted\"");
+
+        assert_eq!(lines[1].time_ms, 5_510);
+        assert_eq!(lines[1].end_ms, Some(8_000));
+        assert_eq!(lines[1].text, "Second <line> 'here'");
+
+        assert_eq!(lines[2].time_ms, 3_723_450);
+        assert_eq!(lines[2].end_ms, Some(3_726_000));
+        assert_eq!(lines[2].text, "Final chorus");
+    }
+
+    #[test]
+    fn parse_vtt_timestamp_handles_long_and_malformed_fractions_without_overflow() {
+        assert_eq!(
+            parse_vtt_timestamp("00:01.0000000000000000000000000"),
+            Some(1_000)
+        );
+        assert_eq!(
+            parse_vtt_timestamp("00:01.9876543210987654321098765"),
+            Some(1_987)
+        );
+        assert_eq!(parse_vtt_timestamp("00:01.5"), Some(1_500));
+        assert_eq!(parse_vtt_timestamp("00:01.05"), Some(1_050));
+        assert_eq!(parse_vtt_timestamp("00:01."), None);
+        assert_eq!(parse_vtt_timestamp("00:01.12a"), None);
+        assert_eq!(parse_vtt_timestamp("9999999999999999:00.000"), None);
+
+        let vtt = "WEBVTT\n\n00:01.0000000000000000000000000 --> 00:02.1234567890123456789012345\nSafe cue\n";
+        let lines = parse_vtt(vtt);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].time_ms, 1_000);
+        assert_eq!(lines[0].end_ms, Some(2_123));
+        assert_eq!(lines[0].text, "Safe cue");
     }
 }

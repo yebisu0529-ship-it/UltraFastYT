@@ -4,22 +4,38 @@
 //! running `rytm-server` loopback API (`X-Rytm-Token`) and enforces strict
 //! secret redaction plus UTF-8-safe output truncation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use reqwest::{Client, Method};
-use rytm_core::{AppConfig, EqSettings, MediaSource, PlaybackSnapshot, Track};
+use rytm_core::{AppConfig, CANONICAL_THEMES, EqSettings, MediaSource, PlaybackSnapshot, Track};
 use rytm_services::ai::{
     AiChatMessage, AiClient, AiProviderSettings, AiToolCall, AiToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, Command};
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 12 * 1024;
 const MAX_STEP_DETAIL_BYTES: usize = 2 * 1024;
 const LOCAL_API_TIMEOUT: Duration = Duration::from_secs(30);
 const UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const CODEX_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const CODEX_EXEC_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_MAX_UI_ELEMENTS: u64 = 120;
+
+#[cfg(windows)]
+fn apply_no_window(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn apply_no_window(_cmd: &mut Command) {}
 
 /// Real-time or recorded step emitted while [`run_agent_loop`] executes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -381,11 +397,7 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                 "properties": {
                     "theme": {
                         "type": "string",
-                        "enum": [
-                            "studio-noir", "kyoto-washi", "oled-ink", "braun-atelier",
-                            "mcintosh-blue", "nord-frost", "tokyo-rain", "sakura-dusk",
-                            "matcha-zen", "amber-tape", "swiss-gallery", "catppuccin-mocha"
-                        ],
+                        "enum": CANONICAL_THEMES,
                         "description": "Canonical theme ID."
                     },
                     "ui_density": {
@@ -625,6 +637,692 @@ where
 {
     steps.push(event.clone());
     on_step(event);
+}
+
+/// Login and installation status probed strictly from `codex login status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexCliStatus {
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub logged_in: bool,
+    pub account_label: Option<String>,
+    pub status_text: String,
+}
+
+/// Locate the OpenAI OSS `codex` executable (`codex.exe`/`codex.cmd` on
+/// Windows, `codex` on Unix) via `PATH` and standard package-manager bin dirs.
+pub fn resolve_codex_binary() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    let extra = default_codex_search_dirs();
+    resolve_codex_binary_in(path_var.as_deref(), &extra)
+}
+
+fn default_codex_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            let nodejs_dir = PathBuf::from(&local_appdata).join("nodejs");
+            dirs.push(nodejs_dir.clone());
+            if let Ok(entries) = std::fs::read_dir(&nodejs_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    }
+                }
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let base = PathBuf::from(profile);
+            dirs.push(base.join(".local").join("bin"));
+            dirs.push(base.join(".codex").join("bin"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let base = PathBuf::from(home);
+            dirs.push(base.join(".npm-global").join("bin"));
+            dirs.push(base.join(".local").join("bin"));
+            dirs.push(base.join(".codex").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
+pub fn resolve_codex_binary_in(
+    path_var: Option<&OsStr>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
+            if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+                candidates.push(dir);
+            }
+        }
+    }
+    for dir in extra_dirs {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            candidates.push(dir.clone());
+        }
+    }
+
+    for dir in candidates {
+        if let Some(found) = find_codex_in_dir(&dir) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_codex_in_dir(dir: &Path) -> Option<PathBuf> {
+    let exe = dir.join("codex.exe");
+    if exe.is_file() {
+        return Some(exe);
+    }
+    for wrapper_name in ["codex.cmd", "codex.bat"] {
+        let wrapper = dir.join(wrapper_name);
+        if wrapper.is_file() {
+            if let Some(native) = find_npm_native_codex_exe(dir) {
+                return Some(native);
+            }
+            return Some(wrapper);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_npm_native_codex_exe(bin_dir: &Path) -> Option<PathBuf> {
+    let arch_pkg = if cfg!(target_arch = "aarch64") {
+        ("codex-win32-arm64", "aarch64-pc-windows-msvc")
+    } else {
+        ("codex-win32-x64", "x86_64-pc-windows-msvc")
+    };
+    let candidates = [
+        bin_dir
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("node_modules")
+            .join("@openai")
+            .join(arch_pkg.0)
+            .join("vendor")
+            .join(arch_pkg.1)
+            .join("bin")
+            .join("codex.exe"),
+        bin_dir
+            .join("node_modules")
+            .join("@openai")
+            .join(arch_pkg.0)
+            .join("vendor")
+            .join(arch_pkg.1)
+            .join("bin")
+            .join("codex.exe"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+fn find_codex_in_dir(dir: &Path) -> Option<PathBuf> {
+    let candidate = dir.join("codex");
+    if !candidate.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && (meta.permissions().mode() & 0o111) == 0
+        {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+/// Probe login status strictly by running `codex login status` (never reads `~/.codex/auth.json`).
+pub async fn probe_codex_status() -> CodexCliStatus {
+    let resolved = resolve_codex_binary();
+    probe_codex_status_with_bin(resolved.as_deref()).await
+}
+
+pub async fn probe_codex_status_with_bin(bin: Option<&Path>) -> CodexCliStatus {
+    let Some(bin_path) = bin else {
+        return CodexCliStatus {
+            installed: false,
+            binary_path: None,
+            logged_in: false,
+            account_label: None,
+            status_text: "Codex CLI (@openai/codex) not found in PATH.".to_string(),
+        };
+    };
+
+    let mut cmd = Command::new(bin_path);
+    cmd.args(["login", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window(&mut cmd);
+
+    let binary_str = Some(bin_path.to_string_lossy().into_owned());
+    let Ok(output) = tokio::time::timeout(CODEX_STATUS_TIMEOUT, cmd.output()).await else {
+        return CodexCliStatus {
+            installed: true,
+            binary_path: binary_str,
+            logged_in: false,
+            account_label: None,
+            status_text: "Timed out checking `codex login status`.".to_string(),
+        };
+    };
+
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let (logged_in, account_label, status_text) =
+                parse_codex_login_status_output(out.status.success(), &stdout, &stderr);
+            CodexCliStatus {
+                installed: true,
+                binary_path: binary_str,
+                logged_in,
+                account_label,
+                status_text,
+            }
+        }
+        Err(err) => CodexCliStatus {
+            installed: false,
+            binary_path: binary_str,
+            logged_in: false,
+            account_label: None,
+            status_text: format!("Failed to launch `codex login status`: {err}"),
+        },
+    }
+}
+
+pub fn parse_codex_login_status_output(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> (bool, Option<String>, String) {
+    let combined = format!("{stdout}\n{stderr}");
+    let meaningful_line = combined
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .find(|line| !line.to_ascii_uppercase().starts_with("WARNING:"))
+        .or_else(|| {
+            combined
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+
+    let lower = meaningful_line.to_ascii_lowercase();
+    let explicitly_out = lower.contains("not logged in") || lower.contains("logged out");
+    let logged_in = success && !explicitly_out;
+
+    let account_label = if logged_in {
+        if lower.contains("chatgpt") {
+            Some("ChatGPT".to_string())
+        } else if lower.contains("api key") {
+            Some("API Key".to_string())
+        } else if !meaningful_line.is_empty() {
+            Some(meaningful_line.clone())
+        } else {
+            Some("Codex CLI".to_string())
+        }
+    } else {
+        None
+    };
+
+    let status_text = if !meaningful_line.is_empty() {
+        meaningful_line
+    } else if logged_in {
+        "Logged in".to_string()
+    } else {
+        "Not logged in".to_string()
+    };
+
+    (logged_in, account_label, status_text)
+}
+
+/// Spawn `codex login` with `CREATE_NO_WINDOW` on Windows for interactive browser OAuth.
+pub fn spawn_codex_login_process(bin_path: &Path) -> Result<Child, String> {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("login")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("failed to launch `codex login`: {e}"))
+}
+
+fn toml_quote_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn build_codex_system_prompt() -> String {
+    [
+        "You are the UltraFastYT built-in AI Copilot powered by OpenAI Codex.",
+        "Always operate UltraFastYT using the `ultrafastyt` MCP server tools (search_music, search_youtube, get_charts, get_lyrics, play_music, play_youtube_video, control_playback, get_player_state, list_playlists, create_playlist, add_to_playlist, remove_from_playlist, delete_playlist, set_eq, set_theme, ui_snapshot, ui_act).",
+        "Do NOT run shell commands or edit files when MCP tools can fulfill the user's request.",
+        "Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language.",
+    ]
+    .join("\n")
+}
+
+fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "exec".into(),
+        "--json".into(),
+        "--ephemeral".into(),
+        "--skip-git-repo-check".into(),
+        "--ignore-user-config".into(),
+        "--sandbox".into(),
+        "read-only".into(),
+    ];
+
+    let model = settings.model.trim();
+    if !model.is_empty()
+        && !model.eq_ignore_ascii_case("auto")
+        && !model.eq_ignore_ascii_case("default")
+    {
+        if model.to_ascii_lowercase().starts_with("gpt-oss:") {
+            args.push("--oss".into());
+            args.push("--local-provider".into());
+            args.push("ollama".into());
+        }
+        args.push("-m".into());
+        args.push(model.into());
+    }
+
+    let mcp_cmd_str = mcp_command.to_string_lossy();
+    args.push("-c".into());
+    args.push(format!("mcp_servers.ultrafastyt.command={}", toml_quote_str(&mcp_cmd_str)).into());
+    args.push("-c".into());
+    args.push(r#"mcp_servers.ultrafastyt.args=["mcp"]"#.into());
+    args.push("-c".into());
+    args.push(r#"mcp_servers.ultrafastyt.env_vars=["RYTM_MCP_URL","RYTM_MCP_TOKEN"]"#.into());
+    args.push("-c".into());
+    args.push("mcp_servers.ultrafastyt.required=true".into());
+    args.push("-c".into());
+    args.push("mcp_servers.ultrafastyt.startup_timeout_sec=15".into());
+    args.push("-c".into());
+    args.push("mcp_servers.ultrafastyt.tool_timeout_sec=60".into());
+    args.push("-".into());
+    args
+}
+
+/// Run an AI Copilot turn via the official Apache-2.0 OpenAI OSS `codex` CLI (`codex exec --json`),
+/// wiring UltraFastYT's own stdio MCP server via `RYTM_MCP_URL` / `RYTM_MCP_TOKEN` child env vars
+/// (never on argv) and streaming JSONL progress to `on_step`.
+pub async fn run_codex_oss_turn<F>(
+    settings: &AiProviderSettings,
+    base_url: &str,
+    api_token: &str,
+    user_prompt: &str,
+    on_step: F,
+) -> Result<AiRunResult, String>
+where
+    F: FnMut(AiStepEvent) + Send,
+{
+    let codex_bin = resolve_codex_binary().ok_or_else(|| {
+        "Codex CLI (@openai/codex) was not found. Install it (`npm install -g @openai/codex`) and sign in with `codex login`.".to_string()
+    })?;
+    let mcp_command = std::env::current_exe()
+        .map_err(|e| format!("failed to locate UltraFastYT executable for MCP server: {e}"))?;
+
+    run_codex_oss_turn_with_paths(
+        &codex_bin,
+        &mcp_command,
+        settings,
+        base_url,
+        api_token,
+        user_prompt,
+        CODEX_EXEC_TIMEOUT,
+        on_step,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_codex_oss_turn_with_paths<F>(
+    codex_bin: &Path,
+    mcp_command: &Path,
+    settings: &AiProviderSettings,
+    base_url: &str,
+    api_token: &str,
+    user_prompt: &str,
+    timeout: Duration,
+    mut on_step: F,
+) -> Result<AiRunResult, String>
+where
+    F: FnMut(AiStepEvent) + Send,
+{
+    let trimmed_prompt = user_prompt.trim();
+    if trimmed_prompt.is_empty() {
+        return Err("user prompt cannot be empty".to_string());
+    }
+    let normalized_base = base_url.trim().trim_end_matches('/');
+    if normalized_base.is_empty() {
+        return Err("local server base_url cannot be empty".to_string());
+    }
+
+    let args = build_codex_exec_args(settings, mcp_command);
+    let mut cmd = Command::new(codex_bin);
+    cmd.args(&args)
+        .env("RYTM_MCP_URL", normalized_base)
+        .env("RYTM_MCP_TOKEN", api_token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| redact_secrets(&format!("failed to start Codex CLI: {e}"), None, api_token))?;
+
+    let full_prompt = format!("{}\n\nUser request:\n{}", build_codex_system_prompt(), trimmed_prompt);
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(full_prompt.as_bytes())
+            .await
+            .map_err(|e| redact_secrets(&format!("failed writing prompt to Codex stdin: {e}"), None, api_token))?;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Codex CLI stdout pipe missing".to_string())?;
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(err_pipe) = stderr {
+            let _ = err_pipe.take(32 * 1024).read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let mut steps = Vec::new();
+    let mut active_tool_steps: HashMap<String, usize> = HashMap::new();
+    let mut completed_tool_ids: HashSet<String> = HashSet::new();
+    let mut step_counter = 0usize;
+    let mut tool_calls_executed = 0usize;
+    let mut last_agent_message = String::new();
+    let mut stream_error: Option<String> = None;
+
+    let stream_fut = async {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .map_err(|e| redact_secrets(&format!("failed reading Codex stdout: {e}"), None, api_token))?
+        {
+            let trimmed_line = line.trim();
+            if trimmed_line.is_empty() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(trimmed_line) else {
+                continue;
+            };
+            process_codex_jsonl_event(
+                &event,
+                api_token,
+                &mut step_counter,
+                &mut active_tool_steps,
+                &mut completed_tool_ids,
+                &mut tool_calls_executed,
+                &mut last_agent_message,
+                &mut stream_error,
+                &mut steps,
+                &mut on_step,
+            );
+        }
+        child
+            .wait()
+            .await
+            .map_err(|e| redact_secrets(&format!("failed waiting on Codex CLI: {e}"), None, api_token))
+    };
+
+    let exit_status = match tokio::time::timeout(timeout, stream_fut).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(format!(
+                "Codex CLI timed out after {} seconds.",
+                timeout.as_secs()
+            ));
+        }
+    };
+
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    if !exit_status.success() && last_agent_message.is_empty() {
+        let detail = stream_error
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                stderr_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .last()
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("Codex CLI exited with status {exit_status}"));
+        return Err(redact_secrets(&detail, None, api_token));
+    }
+
+    let reply = if last_agent_message.trim().is_empty() {
+        if let Some(err) = stream_error {
+            return Err(redact_secrets(&err, None, api_token));
+        }
+        "Done.".to_string()
+    } else {
+        redact_secrets(last_agent_message.trim(), None, api_token)
+    };
+
+    step_counter += 1;
+    emit_step(
+        &mut steps,
+        &mut on_step,
+        AiStepEvent {
+            step: step_counter,
+            kind: "final".to_string(),
+            tool_name: None,
+            summary: truncate_tool_output(&reply, 240),
+            detail: None,
+        },
+    );
+
+    Ok(AiRunResult {
+        reply,
+        steps,
+        tool_calls_executed,
+        provider: settings.provider.key().to_string(),
+        model: settings.model.clone(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_codex_jsonl_event<F>(
+    event: &Value,
+    api_token: &str,
+    step_counter: &mut usize,
+    active_tool_steps: &mut HashMap<String, usize>,
+    completed_tool_ids: &mut HashSet<String>,
+    tool_calls_executed: &mut usize,
+    last_agent_message: &mut String,
+    stream_error: &mut Option<String>,
+    steps: &mut Vec<AiStepEvent>,
+    on_step: &mut F,
+) where
+    F: FnMut(AiStepEvent),
+{
+    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+    match event_type {
+        "turn.failed" => {
+            if let Some(msg) = event
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .or_else(|| event.get("message").and_then(Value::as_str))
+            {
+                *stream_error = Some(redact_secrets(msg, None, api_token));
+            }
+        }
+        "error" => {
+            if let Some(msg) = event.get("message").and_then(Value::as_str) {
+                *stream_error = Some(redact_secrets(msg, None, api_token));
+            }
+        }
+        "item.started" | "item.updated" | "item.completed" => {
+            let Some(item) = event.get("item") else {
+                return;
+            };
+            let item_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            match item_type {
+                "agent_message" => {
+                    if event_type == "item.completed"
+                        && let Some(text) = item.get("text").and_then(Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        *last_agent_message = redact_secrets(text.trim(), None, api_token);
+                    }
+                }
+                "mcp_tool_call" => {
+                    let tool_name = item
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mcp_tool")
+                        .to_string();
+                    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                    let is_done = event_type == "item.completed"
+                        || matches!(status, "completed" | "failed");
+                    if !is_done {
+                        if !item_id.is_empty() && active_tool_steps.contains_key(&item_id) {
+                            return;
+                        }
+                        *step_counter += 1;
+                        if !item_id.is_empty() {
+                            active_tool_steps.insert(item_id, *step_counter);
+                        }
+                        let detail = item
+                            .get("arguments")
+                            .map(|args| summarize_detail_value(args, None, api_token));
+                        emit_step(
+                            steps,
+                            on_step,
+                            AiStepEvent {
+                                step: *step_counter,
+                                kind: "tool_start".to_string(),
+                                tool_name: Some(tool_name.clone()),
+                                summary: format!("Running {tool_name}"),
+                                detail,
+                            },
+                        );
+                    } else {
+                        if !item_id.is_empty() && !completed_tool_ids.insert(item_id.clone()) {
+                            return;
+                        }
+                        let step_num = if !item_id.is_empty() {
+                            active_tool_steps.get(&item_id).copied().unwrap_or_else(|| {
+                                *step_counter += 1;
+                                *step_counter
+                            })
+                        } else {
+                            *step_counter += 1;
+                            *step_counter
+                        };
+                        *tool_calls_executed += 1;
+
+                        let err_msg = item
+                            .get("error")
+                            .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                            .filter(|s| !s.trim().is_empty());
+                        if let Some(err) = err_msg {
+                            let clean_err = redact_secrets(err, None, api_token);
+                            emit_step(
+                                steps,
+                                on_step,
+                                AiStepEvent {
+                                    step: step_num,
+                                    kind: "tool_result".to_string(),
+                                    tool_name: Some(tool_name.clone()),
+                                    summary: format!(
+                                        "{tool_name} failed: {}",
+                                        truncate_tool_output(&clean_err, 140)
+                                    ),
+                                    detail: Some(json!({ "ok": false, "error": clean_err })),
+                                },
+                            );
+                        } else {
+                            let detail = item
+                                .get("result")
+                                .map(|res| summarize_detail_value(res, None, api_token));
+                            emit_step(
+                                steps,
+                                on_step,
+                                AiStepEvent {
+                                    step: step_num,
+                                    kind: "tool_result".to_string(),
+                                    tool_name: Some(tool_name.clone()),
+                                    summary: format!("{tool_name} completed"),
+                                    detail,
+                                },
+                            );
+                        }
+                    }
+                }
+                "error" => {
+                    if let Some(msg) = item.get("message").and_then(Value::as_str) {
+                        *stream_error = Some(redact_secrets(msg, None, api_token));
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn execute_tool_call(
@@ -1615,7 +2313,6 @@ fn encode_path_segment(raw: &str) -> String {
 mod tests {
     use super::*;
     use rytm_services::ai::AiProviderKind;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
     #[test]
@@ -1870,5 +2567,173 @@ mod tests {
         let all_json = serde_json::to_string(&result).expect("serialize result");
         assert!(!all_json.contains(auth_secret));
         assert!(!all_json.contains(api_token));
+    }
+
+    #[test]
+    fn resolve_codex_binary_finds_mock_script_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-codex-resolve-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        #[cfg(windows)]
+        let script = dir.join("codex.cmd");
+        #[cfg(not(windows))]
+        let script = dir.join("codex");
+
+        std::fs::write(&script, "echo ok\n").expect("write mock codex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+
+        let joined = std::env::join_paths([&dir]).expect("join paths");
+        let resolved = resolve_codex_binary_in(Some(joined.as_os_str()), &[]);
+        assert_eq!(resolved.as_deref(), Some(script.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_codex_login_status_handles_chatgpt_api_key_and_logged_out() {
+        let (ok, label, text) =
+            parse_codex_login_status_output(true, "Logged in using ChatGPT\n", "");
+        assert!(ok);
+        assert_eq!(label.as_deref(), Some("ChatGPT"));
+        assert_eq!(text, "Logged in using ChatGPT");
+
+        let (ok2, label2, _) = parse_codex_login_status_output(
+            false,
+            "",
+            "WARNING: proceeding\nNot logged in\n",
+        );
+        assert!(!ok2);
+        assert!(label2.is_none());
+
+        let (ok3, label3, _) =
+            parse_codex_login_status_output(true, "Logged in using an API key\n", "");
+        assert!(ok3);
+        assert_eq!(label3.as_deref(), Some("API Key"));
+    }
+
+    #[test]
+    fn build_codex_exec_args_never_embeds_token_and_configures_env_vars() {
+        let settings = AiProviderSettings {
+            provider: AiProviderKind::CodexCli,
+            model: "gpt-oss:20b".to_string(),
+            ..Default::default()
+        };
+        let mcp_exe = Path::new("C:\\Program Files\\UltraFastYT\\UltraFastYT.exe");
+        let args = build_codex_exec_args(&settings, mcp_exe);
+        let joined: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(joined.contains(&"--json".to_string()));
+        assert!(joined.contains(&"--ephemeral".to_string()));
+        assert!(joined.contains(&"--skip-git-repo-check".to_string()));
+        assert!(joined.contains(&"--ignore-user-config".to_string()));
+        assert!(joined.contains(&"--sandbox".to_string()));
+        assert!(joined.contains(&"read-only".to_string()));
+        assert!(joined.contains(&"--oss".to_string()));
+        assert!(joined.contains(&"gpt-oss:20b".to_string()));
+        assert!(joined.iter().any(|a| a.contains("mcp_servers.ultrafastyt.command=")));
+        assert!(joined.iter().any(|a| a.contains("RYTM_MCP_URL")));
+        assert!(joined.iter().any(|a| a.contains("RYTM_MCP_TOKEN")));
+        assert_eq!(joined.last().map(String::as_str), Some("-"));
+    }
+
+    #[tokio::test]
+    async fn run_codex_oss_turn_streams_jsonl_passes_mcp_env_and_redacts_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-codex-exec-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let api_token = "super-secret-rytm-token-42";
+        #[cfg(windows)]
+        let script = {
+            let p = dir.join("codex.cmd");
+            let body = "@echo off\r\n\
+findstr \"^\" > nul\r\n\
+if \"%1\"==\"login\" (\r\n\
+  echo Logged in using ChatGPT\r\n\
+  exit /b 0\r\n\
+)\r\n\
+echo {\"type\":\"thread.started\",\"thread_id\":\"th_1\"}\r\n\
+echo {\"type\":\"item.started\",\"item\":{\"id\":\"call_1\",\"type\":\"mcp_tool_call\",\"server\":\"ultrafastyt\",\"tool\":\"get_player_state\",\"arguments\":{},\"status\":\"in_progress\"}}\r\n\
+echo {\"type\":\"item.completed\",\"item\":{\"id\":\"call_1\",\"type\":\"mcp_tool_call\",\"server\":\"ultrafastyt\",\"tool\":\"get_player_state\",\"arguments\":{},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]},\"status\":\"completed\"}}\r\n\
+echo {\"type\":\"item.completed\",\"item\":{\"id\":\"msg_1\",\"type\":\"agent_message\",\"text\":\"Checked state at %RYTM_MCP_URL% with %RYTM_MCP_TOKEN%.\"}}\r\n\
+echo {\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}\r\n";
+            std::fs::write(&p, body).expect("write mock codex.cmd");
+            p
+        };
+        #[cfg(not(windows))]
+        let script = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = dir.join("codex");
+            let body = "#!/bin/sh\n\
+cat >/dev/null\n\
+if [ \"$1\" = \"login\" ]; then\n\
+  echo \"Logged in using ChatGPT\"\n\
+  exit 0\n\
+fi\n\
+printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"th_1\"}'\n\
+printf '%s\\n' '{\"type\":\"item.started\",\"item\":{\"id\":\"call_1\",\"type\":\"mcp_tool_call\",\"server\":\"ultrafastyt\",\"tool\":\"get_player_state\",\"arguments\":{},\"status\":\"in_progress\"}}'\n\
+printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"call_1\",\"type\":\"mcp_tool_call\",\"server\":\"ultrafastyt\",\"tool\":\"get_player_state\",\"arguments\":{},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]},\"status\":\"completed\"}}'\n\
+printf '%s\\n' \"{\\\"type\\\":\\\"item.completed\\\",\\\"item\\\":{\\\"id\\\":\\\"msg_1\\\",\\\"type\\\":\\\"agent_message\\\",\\\"text\\\":\\\"Checked state at ${RYTM_MCP_URL} with ${RYTM_MCP_TOKEN}.\\\"}}\"\n\
+printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'\n";
+            std::fs::write(&p, body).expect("write mock codex sh");
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let status = probe_codex_status_with_bin(Some(&script)).await;
+        assert!(status.installed);
+        assert!(status.logged_in);
+        assert_eq!(status.account_label.as_deref(), Some("ChatGPT"));
+
+        let settings = AiProviderSettings {
+            provider: AiProviderKind::CodexCli,
+            model: "auto".to_string(),
+            ..Default::default()
+        };
+        let mut streamed = Vec::new();
+        let result = run_codex_oss_turn_with_paths(
+            &script,
+            &script,
+            &settings,
+            "http://127.0.0.1:45678",
+            api_token,
+            "Check player state",
+            Duration::from_secs(10),
+            |ev| streamed.push(ev),
+        )
+        .await
+        .expect("codex turn ok");
+
+        assert_eq!(result.provider, "codex_cli");
+        assert_eq!(result.tool_calls_executed, 1);
+        assert!(result.reply.contains("http://127.0.0.1:45678"));
+        assert!(!result.reply.contains(api_token));
+        assert!(result.reply.contains("[REDACTED]"));
+        assert_eq!(streamed.len(), 3);
+        assert_eq!(streamed[0].kind, "tool_start");
+        assert_eq!(streamed[0].tool_name.as_deref(), Some("get_player_state"));
+        assert_eq!(streamed[1].kind, "tool_result");
+        assert_eq!(streamed[2].kind, "final");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -191,7 +191,7 @@ impl LiveBackend {
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
         let ai_http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(180))
             .build()
             .map_err(|e| format!("failed to build AI HTTP client: {e}"))?;
         let ai_settings = load_ai_settings(&data_dir);
@@ -5598,61 +5598,18 @@ impl RytmBackend for LiveBackend {
                 .or_else(|| fallback.as_ref().map(|t| t.duration_ms))
                 .unwrap_or(0);
 
-            let mut bundle = if title.is_empty() && artist.is_empty() {
-                LyricsBundle {
-                    track_id: id.clone(),
-                    synced: false,
-                    source: "lrclib".to_string(),
-                    lines: Vec::new(),
-                    plain: None,
-                }
-            } else {
-                match self
-                    .inner
-                    .lyrics
-                    .fetch_lyrics(&id, &title, &artist, duration_ms)
-                    .await
-                {
-                    Ok(b) => b,
-                    Err(err) => {
-                        tracing::debug!(track_id = %id, error = %err, "lyrics fetch failed");
-                        LyricsBundle {
-                            track_id: id.clone(),
-                            synced: false,
-                            source: "lrclib".to_string(),
-                            lines: Vec::new(),
-                            plain: None,
-                        }
-                    }
-                }
-            };
+            let innertube = self.innertube();
+            let bundle = resolve_lyrics_cascade(
+                &self.inner.lyrics,
+                Some(innertube.as_ref()),
+                &id,
+                &title,
+                &artist,
+                duration_ms,
+            )
+            .await;
 
-            let has_lrclib = bundle.synced
-                || !bundle.lines.is_empty()
-                || bundle
-                    .plain
-                    .as_deref()
-                    .is_some_and(|p| !p.trim().is_empty());
-            if !has_lrclib && !id.trim().is_empty() && !id.starts_with("local:") {
-                match self.innertube().music_lyrics(&id).await {
-                    Ok(Some(yt_bundle))
-                        if yt_bundle.synced
-                            || !yt_bundle.lines.is_empty()
-                            || yt_bundle
-                                .plain
-                                .as_deref()
-                                .is_some_and(|p| !p.trim().is_empty()) =>
-                    {
-                        bundle = yt_bundle;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::debug!(track_id = %id, error = %err, "ytmusic lyrics fallback failed");
-                    }
-                }
-            }
-
-            if bundle.synced || !bundle.lines.is_empty() || bundle.plain.is_some() {
+            if bundle_has_lyrics(&bundle) {
                 let _ = self.inner.db.put_cached_lyrics(&bundle);
             }
             Ok(bundle)
@@ -5999,7 +5956,12 @@ impl RytmBackend for LiveBackend {
                     AiSecretStore::default()
                 }
             };
-            Ok(sanitized_ai_config_json(&settings, &store))
+            let codex_status = if settings.provider == AiProviderKind::CodexCli {
+                Some(crate::ai_agent::probe_codex_status().await)
+            } else {
+                None
+            };
+            Ok(sanitized_ai_config_json(&settings, &store, codex_status.as_ref()))
         })
     }
 
@@ -6023,7 +5985,12 @@ impl RytmBackend for LiveBackend {
                     AiSecretStore::default()
                 }
             };
-            Ok(sanitized_ai_config_json(&updated, &store))
+            let codex_status = if updated.provider == AiProviderKind::CodexCli {
+                Some(crate::ai_agent::probe_codex_status().await)
+            } else {
+                None
+            };
+            Ok(sanitized_ai_config_json(&updated, &store, codex_status.as_ref()))
         })
     }
 
@@ -6052,7 +6019,12 @@ impl RytmBackend for LiveBackend {
                 save_ai_secret_store(&self.inner.data_dir, &store)?;
             }
 
-            let mut payload = sanitized_ai_config_json(&updated, &store);
+            let codex_status = if updated.provider == AiProviderKind::CodexCli {
+                Some(crate::ai_agent::probe_codex_status().await)
+            } else {
+                None
+            };
+            let mut payload = sanitized_ai_config_json(&updated, &store, codex_status.as_ref());
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("ok".to_string(), serde_json::json!(true));
             }
@@ -6093,7 +6065,12 @@ impl RytmBackend for LiveBackend {
             };
 
             let settings = self.inner.ai_settings.read().clone();
-            let mut payload = sanitized_ai_config_json(&settings, &store);
+            let codex_status = if settings.provider == AiProviderKind::CodexCli {
+                Some(crate::ai_agent::probe_codex_status().await)
+            } else {
+                None
+            };
+            let mut payload = sanitized_ai_config_json(&settings, &store, codex_status.as_ref());
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("ok".to_string(), serde_json::json!(true));
             }
@@ -6118,12 +6095,115 @@ impl RytmBackend for LiveBackend {
                 let mut candidate = guard.clone();
                 apply_ai_settings_patch(&mut candidate, &body)?;
                 if !explicit_provider && !candidate.provider.supports_oauth() {
-                    candidate.provider = AiProviderKind::OpenAiOAuth;
+                    candidate.provider = AiProviderKind::CodexCli;
                 }
                 *guard = candidate.clone();
                 candidate
             };
             save_ai_settings(&self.inner.data_dir, &updated)?;
+
+            if updated.provider == AiProviderKind::CodexCli {
+                let status = crate::ai_agent::probe_codex_status().await;
+                if status.logged_in {
+                    self.emit_ws(WsEvent::AiStep(serde_json::json!({
+                        "kind": "oauth_connected",
+                        "provider": "codex_cli",
+                        "account_label": status.account_label,
+                    })));
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "provider": "codex_cli",
+                        "already_logged_in": true,
+                        "connected": true,
+                        "account_label": status.account_label,
+                        "message": status.status_text,
+                    }));
+                }
+
+                let Some(bin_path) = status.binary_path.as_deref() else {
+                    return Err(BackendError::bad_request(
+                        "Codex CLI (@openai/codex) was not found. Install it (`npm install -g @openai/codex`) and retry.",
+                    ));
+                };
+
+                let child = crate::ai_agent::spawn_codex_login_process(Path::new(bin_path))
+                    .map_err(BackendError::internal)?;
+
+                if let Some(prev) = self.inner.oauth_in_flight.lock().take() {
+                    prev.abort();
+                }
+
+                let bg = self.clone();
+                let handle = tokio::spawn(async move {
+                    let wait_res = tokio::time::timeout(OAUTH_FLOW_TIMEOUT, child.wait_with_output()).await;
+                    match wait_res {
+                        Ok(Ok(out)) if out.status.success() => {
+                            let fresh = crate::ai_agent::probe_codex_status().await;
+                            if fresh.logged_in {
+                                bg.emit_ws(WsEvent::AiStep(serde_json::json!({
+                                    "kind": "oauth_connected",
+                                    "provider": "codex_cli",
+                                    "account_label": fresh.account_label,
+                                })));
+                                bg.emit_ws(WsEvent::Toast {
+                                    level: "info".to_string(),
+                                    message: "Connected OpenAI Codex CLI.".to_string(),
+                                });
+                            } else {
+                                bg.emit_ws(WsEvent::AiStep(serde_json::json!({
+                                    "kind": "oauth_error",
+                                    "provider": "codex_cli",
+                                    "error": fresh.status_text,
+                                })));
+                            }
+                        }
+                        Ok(Ok(out)) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            let detail = stderr
+                                .lines()
+                                .chain(stdout.lines())
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .last()
+                                .unwrap_or("Codex browser sign-in did not complete.")
+                                .to_string();
+                            bg.emit_ws(WsEvent::AiStep(serde_json::json!({
+                                "kind": "oauth_error",
+                                "provider": "codex_cli",
+                                "error": detail.clone(),
+                            })));
+                            bg.emit_ws(WsEvent::Toast {
+                                level: "error".to_string(),
+                                message: format!("Codex sign-in failed: {detail}"),
+                            });
+                        }
+                        Ok(Err(err)) => {
+                            bg.emit_ws(WsEvent::AiStep(serde_json::json!({
+                                "kind": "oauth_error",
+                                "provider": "codex_cli",
+                                "error": err.to_string(),
+                            })));
+                        }
+                        Err(_) => {
+                            bg.emit_ws(WsEvent::AiStep(serde_json::json!({
+                                "kind": "oauth_error",
+                                "provider": "codex_cli",
+                                "error": "Codex login timed out.",
+                            })));
+                        }
+                    }
+                });
+                *self.inner.oauth_in_flight.lock() = Some(handle);
+
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "provider": "codex_cli",
+                    "already_logged_in": false,
+                    "status": "pending",
+                    "message": "Codex browser sign-in started.",
+                }));
+            }
 
             let session = OAuthPkceSession::start(&updated)
                 .await
@@ -6223,6 +6303,34 @@ impl RytmBackend for LiveBackend {
             }
 
             let settings = self.inner.ai_settings.read().clone();
+            let (base_url, api_token) = self
+                .inner
+                .local_endpoint
+                .read()
+                .clone()
+                .ok_or_else(|| {
+                    BackendError::internal("local HTTP endpoint is not bound yet")
+                })?;
+
+            if settings.provider == AiProviderKind::CodexCli {
+                let bg = self.clone();
+                let result = crate::ai_agent::run_codex_oss_turn(
+                    &settings,
+                    &base_url,
+                    &api_token,
+                    trimmed,
+                    move |step| {
+                        if let Ok(val) = serde_json::to_value(&step) {
+                            bg.emit_ws(WsEvent::AiStep(val));
+                        }
+                    },
+                )
+                .await
+                .map_err(BackendError::Upstream)?;
+                return serde_json::to_value(result)
+                    .map_err(|e| BackendError::internal(e.to_string()));
+            }
+
             let mut store = load_ai_secret_store(&self.inner.data_dir)?;
 
             if let Some(token) = store.get_oauth_token(settings.provider).cloned()
@@ -6255,15 +6363,6 @@ impl RytmBackend for LiveBackend {
                 )));
             }
 
-            let (base_url, api_token) = self
-                .inner
-                .local_endpoint
-                .read()
-                .clone()
-                .ok_or_else(|| {
-                    BackendError::internal("local HTTP endpoint is not bound yet")
-                })?;
-
             let bg = self.clone();
             let result = crate::ai_agent::run_agent_loop(
                 &self.inner.ai_client,
@@ -6288,8 +6387,39 @@ impl RytmBackend for LiveBackend {
     fn ai_test_connection(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         Box::pin(async move {
             let settings = self.inner.ai_settings.read().clone();
-            let mut store = load_ai_secret_store(&self.inner.data_dir)?;
             let started = Instant::now();
+
+            if settings.provider == AiProviderKind::CodexCli {
+                let status = crate::ai_agent::probe_codex_status().await;
+                let models = vec![
+                    "auto".to_string(),
+                    "gpt-5.4".to_string(),
+                    "gpt-5.3-codex".to_string(),
+                    "gpt-oss:20b".to_string(),
+                ];
+                let message = if !status.installed {
+                    "Codex CLI (@openai/codex) not found. Install with: npm install -g @openai/codex"
+                        .to_string()
+                } else if !status.logged_in {
+                    format!(
+                        "Codex CLI installed, but not logged in ({}). Click Login with ChatGPT or run `codex login`.",
+                        status.status_text
+                    )
+                } else {
+                    format!("Connected via OpenAI Codex CLI ({}).", status.status_text)
+                };
+                return Ok(build_ai_test_response(
+                    &settings,
+                    started,
+                    status.installed && status.logged_in,
+                    None,
+                    models,
+                    &message,
+                    &[],
+                ));
+            }
+
+            let mut store = load_ai_secret_store(&self.inner.data_dir)?;
 
             let mut extra_refresh_secret: Option<String> = None;
             if let Some(token) = store.get_oauth_token(settings.provider).cloned()
@@ -6327,6 +6457,7 @@ impl RytmBackend for LiveBackend {
                 .filter(|s| !s.is_empty());
 
             match settings.provider {
+                AiProviderKind::CodexCli => unreachable!("handled above"),
                 AiProviderKind::Ollama => {
                     let raw_url = custom_base.unwrap_or(rytm_services::ai::OLLAMA_DEFAULT_BASE_URL);
                     let origin = match parse_loopback_ollama_origin(raw_url) {
@@ -6798,6 +6929,7 @@ fn apply_ai_settings_patch(
     settings: &mut AiProviderSettings,
     body: &serde_json::Value,
 ) -> BackendResult<()> {
+    let prev_provider = settings.provider;
     if let Some(raw_provider) = body.get("provider").and_then(serde_json::Value::as_str) {
         let trimmed = raw_provider.trim();
         if !trimmed.is_empty() {
@@ -6806,11 +6938,17 @@ fn apply_ai_settings_patch(
             })?;
         }
     }
-    if let Some(model) = body.get("model").and_then(serde_json::Value::as_str) {
-        let trimmed = model.trim();
-        if !trimmed.is_empty() {
-            settings.model = trimmed.to_string();
-        }
+    let explicit_model = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(model) = explicit_model {
+        settings.model = model.to_string();
+    } else if settings.provider != prev_provider
+        && (settings.model.trim().is_empty() || settings.model == prev_provider.default_model())
+    {
+        settings.model = settings.provider.default_model().to_string();
     }
     apply_optional_string(body, "base_url", &mut settings.base_url);
     apply_optional_string(body, "oauth_client_id", &mut settings.oauth_client_id);
@@ -6837,8 +6975,10 @@ fn apply_ai_settings_patch(
 fn sanitized_ai_config_json(
     settings: &AiProviderSettings,
     store: &AiSecretStore,
+    codex_status: Option<&crate::ai_agent::CodexCliStatus>,
 ) -> serde_json::Value {
-    const ALL_PROVIDERS: [AiProviderKind; 7] = [
+    const ALL_PROVIDERS: [AiProviderKind; 8] = [
+        AiProviderKind::CodexCli,
         AiProviderKind::OpenAiOAuth,
         AiProviderKind::OpenAiApi,
         AiProviderKind::OpenRouter,
@@ -6850,10 +6990,18 @@ fn sanitized_ai_config_json(
 
     let has_api_key = store.get_api_key(settings.provider).is_some();
     let oauth_token = store.get_oauth_token(settings.provider);
-    let oauth_connected = oauth_token.is_some_and(|t| !t.access_token.trim().is_empty());
-    let has_credentials = store.resolve_secret(settings.provider).is_some();
-    let connected = has_credentials || settings.provider == AiProviderKind::Ollama;
-    let account_label = oauth_token.and_then(|t| t.account_label.clone());
+    let (oauth_connected, has_credentials, connected, account_label) =
+        if settings.provider == AiProviderKind::CodexCli {
+            let logged_in = codex_status.is_some_and(|s| s.logged_in);
+            let label = codex_status.and_then(|s| s.account_label.clone());
+            (logged_in, logged_in, logged_in, label)
+        } else {
+            let oa_ok = oauth_token.is_some_and(|t| !t.access_token.trim().is_empty());
+            let has_creds = store.resolve_secret(settings.provider).is_some();
+            let conn = has_creds || settings.provider == AiProviderKind::Ollama;
+            let label = oauth_token.and_then(|t| t.account_label.clone());
+            (oa_ok, has_creds, conn, label)
+        };
     let providers_configured: Vec<&'static str> = ALL_PROVIDERS
         .into_iter()
         .filter(|kind| {
@@ -6880,8 +7028,113 @@ fn sanitized_ai_config_json(
         "oauth_connected": oauth_connected,
         "connected": connected,
         "account_label": account_label,
+        "codex_installed": codex_status.map(|s| s.installed),
+        "codex_status": codex_status.map(|s| s.status_text.clone()),
         "providers_configured": providers_configured,
     })
+}
+
+fn bundle_has_lyrics(bundle: &LyricsBundle) -> bool {
+    bundle.synced
+        || !bundle.lines.is_empty()
+        || bundle
+            .plain
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+}
+
+async fn resolve_lyrics_cascade(
+    lyrics_client: &LyricsClient,
+    innertube: Option<&InnerTubeClient>,
+    id: &str,
+    title: &str,
+    artist: &str,
+    duration_ms: u64,
+) -> LyricsBundle {
+    let has_meta = !(title.trim().is_empty() && artist.trim().is_empty());
+    let has_yt_id = !id.trim().is_empty() && !id.starts_with("local:");
+
+    // Stage 1: LRCLIB
+    let mut bundle = if !has_meta {
+        LyricsBundle {
+            track_id: id.to_string(),
+            synced: false,
+            source: "lrclib".to_string(),
+            lines: Vec::new(),
+            plain: None,
+        }
+    } else {
+        match lyrics_client
+            .fetch_lyrics(id, title, artist, duration_ms)
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::debug!(track_id = %id, error = %err, "lrclib lyrics fetch failed");
+                LyricsBundle {
+                    track_id: id.to_string(),
+                    synced: false,
+                    source: "lrclib".to_string(),
+                    lines: Vec::new(),
+                    plain: None,
+                }
+            }
+        }
+    };
+
+    // Stage 2: YouTube Music timed/plain lyrics
+    if !bundle_has_lyrics(&bundle) && has_yt_id && let Some(it) = innertube {
+        match it.music_lyrics(id).await {
+            Ok(Some(yt_bundle)) if bundle_has_lyrics(&yt_bundle) => {
+                bundle = yt_bundle;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(track_id = %id, error = %err, "ytmusic lyrics fallback failed");
+            }
+        }
+    }
+
+    // Stage 3: Lyrics.ovh
+    if !bundle_has_lyrics(&bundle) && has_meta {
+        match lyrics_client.fetch_lyrics_ovh(id, title, artist).await {
+            Ok(Some(ovh_bundle)) if bundle_has_lyrics(&ovh_bundle) => {
+                bundle = ovh_bundle;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(track_id = %id, error = %err, "lyrics.ovh fallback failed");
+            }
+        }
+    }
+
+    // Stage 4: YouTube Captions (WEBVTT)
+    if !bundle_has_lyrics(&bundle) && has_yt_id && let Some(it) = innertube {
+        match it.fetch_captions_vtt(id, None).await {
+            Ok(vtt) => {
+                let lines = rytm_services::lyrics::parse_vtt(&vtt);
+                if !lines.is_empty() {
+                    let plain = lines
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    bundle = LyricsBundle {
+                        track_id: id.to_string(),
+                        synced: true,
+                        source: "youtube:captions".to_string(),
+                        lines,
+                        plain: (!plain.is_empty()).then_some(plain),
+                    };
+                }
+            }
+            Err(err) => {
+                tracing::debug!(track_id = %id, error = %err, "youtube captions lyrics fallback failed");
+            }
+        }
+    }
+
+    bundle
 }
 
 const OLLAMA_LOOPBACK_ERROR: &str =
@@ -7138,7 +7391,25 @@ fn open_oauth_browser(url: &str) {
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(all(not(windows), not(test)))]
+fn open_oauth_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let cmd_name = "open";
+    #[cfg(not(target_os = "macos"))]
+    let cmd_name = "xdg-open";
+
+    let res = std::process::Command::new(cmd_name)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(err) = res {
+        tracing::warn!(error = %err, cmd = cmd_name, "failed to launch browser for OAuth URL");
+    }
+}
+
+#[cfg(test)]
 fn open_oauth_browser(_url: &str) {}
 
 /// Resolve the application's data directory (`rytm-portable` next to the binary
@@ -8063,10 +8334,19 @@ mod tests {
                 .expect("construct backend");
 
         let init_cfg = backend.ai_get_config().await.expect("initial ai config");
-        assert_eq!(init_cfg["provider"], "openai_api");
-        assert_eq!(init_cfg["has_credentials"], false);
+        assert_eq!(init_cfg["provider"], "codex_cli");
+        assert_eq!(init_cfg["model"], "auto");
         assert_eq!(init_cfg["has_api_key"], false);
-        assert_eq!(init_cfg["oauth_connected"], false);
+        assert_eq!(init_cfg["has_credentials"], init_cfg["oauth_connected"]);
+
+        let ollama_cfg = backend
+            .ai_update_config(serde_json::json!({
+                "provider": "ollama"
+            }))
+            .await
+            .expect("switch to ollama");
+        assert_eq!(ollama_cfg["provider"], "ollama");
+        assert_eq!(ollama_cfg["model"], "gpt-oss:20b");
 
         let updated = backend
             .ai_update_config(serde_json::json!({
@@ -8441,5 +8721,71 @@ mod tests {
         assert!(!serde_json::to_string(&err_res).unwrap().contains(secret));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lyrics_cascade_falls_back_from_lrclib_to_lyrics_ovh_and_caches() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn spawn_seq_http(routes: Vec<(u16, String)>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock listener");
+            let port = listener.local_addr().expect("local addr").port();
+            tokio::spawn(async move {
+                for (status, body) in routes {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            format!("http://127.0.0.1:{port}")
+        }
+
+        // 1: raw /api/get miss; 2: cleaned /api/search empty -> LRCLIB misses completely.
+        let lrclib_base = spawn_seq_http(vec![
+            (404, String::new()),
+            (200, "[]".to_string()),
+        ])
+        .await;
+        let ovh_base = spawn_seq_http(vec![(
+            200,
+            serde_json::json!({ "lyrics": "Stage 3 OVH lyrics line 1\nLine 2" }).to_string(),
+        )])
+        .await;
+
+        let client = LyricsClient::new(reqwest::Client::new())
+            .with_base_url(lrclib_base)
+            .with_lyrics_ovh_base_url(ovh_base);
+
+        let bundle = resolve_lyrics_cascade(
+            &client,
+            None,
+            "vid-ovh-1",
+            "Song",
+            "Artist",
+            0,
+        )
+        .await;
+        assert!(!bundle.synced);
+        assert_eq!(bundle.source, "lyrics.ovh");
+        assert_eq!(
+            bundle.plain.as_deref(),
+            Some("Stage 3 OVH lyrics line 1\nLine 2")
+        );
+
+        let db = LibraryDb::open_in_memory().expect("open memory db");
+        db.put_cached_lyrics(&bundle).expect("cache ovh bundle");
+        assert_eq!(db.get_cached_lyrics("vid-ovh-1").unwrap(), Some(bundle));
     }
 }

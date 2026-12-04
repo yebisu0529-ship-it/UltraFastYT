@@ -12,10 +12,14 @@
 //! funneled through an owned channel and drained synchronously by
 //! [`SmtcController::poll`] from the application's event-loop tick.
 
+#[cfg(feature = "desktop")]
 use std::ffi::c_void;
+#[cfg(feature = "desktop")]
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+#[cfg(feature = "desktop")]
 use std::time::Duration;
 
+#[cfg(feature = "desktop")]
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
     SeekDirection,
@@ -66,11 +70,13 @@ pub struct SmtcMetadata {
 }
 
 /// Owns the souvlaki media controls and the inbound event queue.
+#[cfg(feature = "desktop")]
 pub struct SmtcController {
     controls: Option<MediaControls>,
     rx: Receiver<SmtcAction>,
 }
 
+#[cfg(feature = "desktop")]
 impl SmtcController {
     /// Creates the media controls bound to the main window.
     ///
@@ -185,6 +191,7 @@ impl SmtcController {
 
 /// Maps a souvlaki event to a player action; platform-only events that the
 /// player cannot act on are dropped with a debug log.
+#[cfg(feature = "desktop")]
 fn map_event(event: MediaControlEvent) -> Option<SmtcAction> {
     use MediaControlEvent as E;
     match event {
@@ -210,11 +217,51 @@ fn map_event(event: MediaControlEvent) -> Option<SmtcAction> {
     }
 }
 
+/// Headless stub controller compiled when `desktop` feature is disabled.
+#[cfg(not(feature = "desktop"))]
+pub struct SmtcController;
+
+#[cfg(not(feature = "desktop"))]
+impl SmtcController {
+    /// Returns [`WinError::Smtc`] because the `desktop` feature is disabled.
+    pub fn new(_hwnd_raw: Option<isize>) -> WinResult<Self> {
+        Err(WinError::Smtc(
+            "OS media controls are disabled (compiled without the `desktop` feature)".into(),
+        ))
+    }
+
+    /// Always `false` in headless builds.
+    pub fn is_active(&self) -> bool {
+        false
+    }
+
+    /// No-op poll returning an empty list.
+    pub fn poll(&self) -> Vec<SmtcAction> {
+        Vec::new()
+    }
+
+    /// No-op metadata update.
+    pub fn set_metadata(&mut self, _metadata: &SmtcMetadata) -> WinResult<()> {
+        Ok(())
+    }
+
+    /// No-op state update.
+    pub fn set_state(&mut self, _playing: bool, _position_ms: u64) -> WinResult<()> {
+        Ok(())
+    }
+
+    /// No-op stopped update.
+    pub fn set_stopped(&mut self) -> WinResult<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn maps_smtc_events() {
         use MediaControlEvent as E;
         assert_eq!(map_event(E::Play), Some(SmtcAction::Play));
@@ -238,5 +285,17 @@ mod tests {
         assert_eq!(map_event(E::Raise), Some(SmtcAction::Raise));
         assert_eq!(map_event(E::Quit), Some(SmtcAction::Quit));
         assert_eq!(map_event(E::SetVolume(0.5)), None);
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn headless_stub_reports_inactive_and_noops() {
+        assert!(SmtcController::new(None).is_err());
+        let mut ctrl = SmtcController;
+        assert!(!ctrl.is_active());
+        assert!(ctrl.poll().is_empty());
+        assert!(ctrl.set_metadata(&SmtcMetadata::default()).is_ok());
+        assert!(ctrl.set_state(true, 1_000).is_ok());
+        assert!(ctrl.set_stopped().is_ok());
     }
 }

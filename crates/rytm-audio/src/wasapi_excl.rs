@@ -22,6 +22,14 @@ impl ExclusiveFormat {
             Self::I16 => "16-bit PCM (WASAPI Exclusive)",
         }
     }
+
+    pub fn bit_depth(self) -> u16 {
+        match self {
+            Self::F32 => 32,
+            Self::I24InI32 => 24,
+            Self::I16 => 16,
+        }
+    }
 }
 
 /// Active WASAPI Exclusive stream handle; dropping stops and joins the render thread cleanly.
@@ -31,17 +39,83 @@ pub struct ExclusiveStreamHandle {
 }
 
 impl ExclusiveStreamHandle {
-    #[cfg(not(windows))]
-    pub fn stop(&mut self) {}
-}
-
-impl Drop for ExclusiveStreamHandle {
-    fn drop(&mut self) {
+    pub fn stop(&mut self) {
         #[cfg(windows)]
         if let Some(mut h) = self.inner.take() {
             h.stop();
         }
     }
+}
+
+impl Drop for ExclusiveStreamHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Zero-seed-safe xorshift64* TPDF (Triangular Probability Density Function)
+/// dither noise strictly within `(-1.0, 1.0)` LSB.
+#[inline]
+pub(crate) fn next_tpdf_lsb(rng: &mut u64) -> f64 {
+    if *rng == 0 {
+        *rng = 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut draw = || {
+        let mut x = *rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *rng = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((v >> 40) as f64) * (1.0 / 16_777_216.0)
+    };
+    draw() - draw()
+}
+
+/// Scrub non-finite samples to `0.0` and clamp finite values to `[-1.0, 1.0]` without dithering.
+#[inline]
+pub(crate) fn sanitize_unit_f32(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Quantize a unit float sample to signed 16-bit PCM with TPDF triangular dithering.
+#[inline]
+pub(crate) fn quantize_i16_tpdf(s: f32, rng: &mut u64) -> i16 {
+    let clamped = f64::from(sanitize_unit_f32(s));
+    (clamped * 32_767.0 + next_tpdf_lsb(rng))
+        .round()
+        .clamp(-32_768.0, 32_767.0) as i16
+}
+
+/// Quantize a unit float sample to unsigned 16-bit PCM with TPDF triangular dithering.
+#[inline]
+pub(crate) fn quantize_u16_tpdf(s: f32, rng: &mut u64) -> u16 {
+    let clamped = f64::from(sanitize_unit_f32(s));
+    ((clamped * 0.5 + 0.5) * 65_535.0 + next_tpdf_lsb(rng))
+        .round()
+        .clamp(0.0, 65_535.0) as u16
+}
+
+/// Quantize a unit float sample to signed 24-bit PCM (`-8_388_608..=8_388_607`) with TPDF dithering.
+#[inline]
+pub(crate) fn quantize_i24_tpdf(s: f32, rng: &mut u64) -> i32 {
+    let clamped = f64::from(sanitize_unit_f32(s));
+    (clamped * 8_388_607.0 + next_tpdf_lsb(rng))
+        .round()
+        .clamp(-8_388_608.0, 8_388_607.0) as i32
+}
+
+/// Quantize a unit float sample to signed 32-bit PCM with TPDF triangular dithering.
+#[inline]
+pub(crate) fn quantize_i32_tpdf(s: f32, rng: &mut u64) -> i32 {
+    let clamped = f64::from(sanitize_unit_f32(s));
+    (clamped * 2_147_483_647.0 + next_tpdf_lsb(rng))
+        .round()
+        .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
 }
 
 /// Callback producing interleaved stereo `f32` frames into a pre-allocated buffer.
@@ -424,29 +498,6 @@ mod win_impl {
     }
 
     #[inline]
-    fn next_tpdf_lsb(rng: &mut u64) -> f64 {
-        let mut draw = || {
-            let mut x = *rng;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            *rng = x;
-            let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-            ((v >> 40) as f64) * (1.0 / 16_777_216.0)
-        };
-        draw() - draw()
-    }
-
-    #[inline]
-    fn sanitize_unit_f32(s: f32) -> f32 {
-        if s.is_finite() {
-            s.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-
-    #[inline]
     unsafe fn write_exclusive_samples(
         dst_ptr: *mut u8,
         stereo_f32: &[f32],
@@ -459,7 +510,7 @@ mod win_impl {
                     std::slice::from_raw_parts_mut(dst_ptr as *mut f32, stereo_f32.len())
                 };
                 for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
-                    *d = sanitize_unit_f32(s);
+                    *d = super::sanitize_unit_f32(s);
                 }
             }
             ExclusiveFormat::I24InI32 => {
@@ -468,11 +519,7 @@ mod win_impl {
                     std::slice::from_raw_parts_mut(dst_ptr as *mut i32, stereo_f32.len())
                 };
                 for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
-                    let clamped = f64::from(sanitize_unit_f32(s));
-                    let s24 = (clamped * 8_388_607.0 + next_tpdf_lsb(rng))
-                        .round()
-                        .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                    *d = s24 << 8;
+                    *d = super::quantize_i24_tpdf(s, rng) << 8;
                 }
             }
             ExclusiveFormat::I16 => {
@@ -480,11 +527,7 @@ mod win_impl {
                     std::slice::from_raw_parts_mut(dst_ptr as *mut i16, stereo_f32.len())
                 };
                 for (d, &s) in out.iter_mut().zip(stereo_f32.iter()) {
-                    let clamped = f64::from(sanitize_unit_f32(s));
-                    let s16 = (clamped * 32_767.0 + next_tpdf_lsb(rng))
-                        .round()
-                        .clamp(-32_768.0, 32_767.0) as i16;
-                    *d = s16;
+                    *d = super::quantize_i16_tpdf(s, rng);
                 }
             }
         }
@@ -737,5 +780,98 @@ mod win_impl {
             assert_eq!(out, [0.0, 0.0, 0.0, 1.0, -1.0, 0.25]);
             assert!(out.iter().all(|s| s.is_finite()));
         }
+
+        #[test]
+        fn i24_exclusive_is_left_justified_with_tpdf_dither() {
+            let input = [0.0_f32, 1.0, -1.0, f32::NAN];
+            let mut out = [0_i32; 4];
+            let mut rng = 42_u64;
+            unsafe {
+                write_exclusive_samples(
+                    out.as_mut_ptr() as *mut u8,
+                    &input,
+                    ExclusiveFormat::I24InI32,
+                    &mut rng,
+                );
+            }
+            // Low 8 bits are always zero (24-bit left-justified in i32).
+            assert!(out.iter().all(|&v| (v & 0xFF) == 0));
+            // Silence stays within +-1 LSB of 24-bit range.
+            assert!((-1..=1).contains(&(out[0] >> 8)));
+            // Full scale remains bounded inside signed 24-bit range.
+            assert!((out[1] >> 8) >= 8_388_606 && (out[1] >> 8) <= 8_388_607);
+            assert!((out[2] >> 8) >= -8_388_608 && (out[2] >> 8) <= -8_388_606);
+            assert!((-1..=1).contains(&(out[3] >> 8)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tpdf_dither_bounds_zero_mean_and_seed_recovery() {
+        let mut rng = 0_u64; // Must recover from zero state instead of getting stuck at 0.
+        let mut sum = 0.0_f64;
+        let mut saw_positive = false;
+        let mut saw_negative = false;
+        let n = 20_000;
+        for _ in 0..n {
+            let d = next_tpdf_lsb(&mut rng);
+            assert!(d.is_finite() && d > -1.0 && d < 1.0, "TPDF sample out of (-1, 1): {d}");
+            if d > 0.1 {
+                saw_positive = true;
+            }
+            if d < -0.1 {
+                saw_negative = true;
+            }
+            sum += d;
+        }
+        assert!(saw_positive && saw_negative, "TPDF RNG did not produce bipolar values");
+        let mean = sum / n as f64;
+        assert!(mean.abs() < 0.02, "TPDF mean drifted from 0: {mean}");
+    }
+
+    #[test]
+    fn integer_pcm_quantizers_dither_while_float_path_stays_undithered() {
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        let mut i16_nonzero = 0;
+        let mut i24_nonzero = 0;
+        for _ in 0..2_000 {
+            let s16 = quantize_i16_tpdf(0.0, &mut rng);
+            assert!((-1..=1).contains(&s16), "16-bit silence dither exceeded +-1 LSB: {s16}");
+            if s16 != 0 {
+                i16_nonzero += 1;
+            }
+            let s24 = quantize_i24_tpdf(0.0, &mut rng);
+            assert!((-1..=1).contains(&s24), "24-bit silence dither exceeded +-1 LSB: {s24}");
+            if s24 != 0 {
+                i24_nonzero += 1;
+            }
+            let u16s = quantize_u16_tpdf(0.0, &mut rng);
+            assert!((32_767..=32_769).contains(&u16s), "u16 center dither out of bounds: {u16s}");
+            let s32 = quantize_i32_tpdf(0.0, &mut rng);
+            assert!((-1..=1).contains(&s32), "32-bit silence dither exceeded +-1 LSB: {s32}");
+        }
+        assert!(i16_nonzero > 100 && i24_nonzero > 100, "TPDF dither must stay active on silence");
+
+        // Extreme / non-finite values clamp safely.
+        assert_eq!(quantize_i16_tpdf(2.0, &mut rng), i16::MAX);
+        assert!(quantize_i16_tpdf(-2.0, &mut rng) <= -32_766);
+        assert!((-1..=1).contains(&quantize_i16_tpdf(f32::NAN, &mut rng)));
+        assert_eq!(quantize_i24_tpdf(2.0, &mut rng), 8_388_607);
+
+        // Float path stays completely un-dithered and bit-exact on finite inputs.
+        for &v in &[0.0_f32, 0.123_456_7, -0.875, 1.0, -1.0] {
+            assert_eq!(sanitize_unit_f32(v).to_bits(), v.to_bits());
+        }
+        assert_eq!(sanitize_unit_f32(f32::NAN), 0.0);
+        assert_eq!(sanitize_unit_f32(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_unit_f32(1.5), 1.0);
+        assert_eq!(sanitize_unit_f32(-1.5), -1.0);
+        assert_eq!(ExclusiveFormat::F32.bit_depth(), 32);
+        assert_eq!(ExclusiveFormat::I24InI32.bit_depth(), 24);
+        assert_eq!(ExclusiveFormat::I16.bit_depth(), 16);
     }
 }

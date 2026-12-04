@@ -524,85 +524,120 @@
       const pathD = buildSmoothPath(points);
       const areaD = `${pathD} L ${points[9].x} ${H - padY} L ${points[0].x} ${H - padY} Z`;
 
-      const dbLines = [12, 6, 0, -6, -12].map((db) => {
-        const y = padY + ((12 - db) / 24) * usableH;
-        const zero = db === 0;
-        return `
-          <line x1="${padX}" y1="${y}" x2="${W - padX}" y2="${y}"
-                stroke="${zero ? "var(--border-strong)" : "var(--border-hairline)"}"
-                stroke-dasharray="${zero ? "" : "4 4"}" stroke-width="${zero ? 1.4 : 1}"/>
-          <text x="6" y="${y + 3}" fill="var(--text-muted)" font-family="monospace" font-size="10">${db > 0 ? `+${db}` : db}</text>
+      // Build the SVG skeleton and band handles once so pointer/dblclick events
+      // never lose their target element mid-gesture during drag updates.
+      if (!svg.querySelector("#eqCurvePath")) {
+        const dbLines = [12, 6, 0, -6, -12].map((db) => {
+          const y = padY + ((12 - db) / 24) * usableH;
+          const zero = db === 0;
+          return `
+            <line x1="${padX}" y1="${y}" x2="${W - padX}" y2="${y}"
+                  stroke="${zero ? "var(--border-strong)" : "var(--border-hairline)"}"
+                  stroke-dasharray="${zero ? "" : "4 4"}" stroke-width="${zero ? 1.4 : 1}"/>
+            <text x="6" y="${y + 3}" fill="var(--text-muted)" font-family="monospace" font-size="10">${db > 0 ? `+${db}` : db}</text>
+          `;
+        }).join("");
+
+        const vLines = points.map((p) => `
+          <line x1="${p.x}" y1="${padY}" x2="${p.x}" y2="${H - padY}" stroke="var(--border-hairline)" stroke-width="1"/>
+        `).join("");
+
+        const nodesSvg = points.map((p, i) => `
+          <g data-band="${i}">
+            <circle cx="${p.x}" cy="${p.y}" r="14" fill="transparent" class="eq-hit" style="cursor:ns-resize"/>
+            <circle cx="${p.x}" cy="${p.y}" r="7" fill="var(--accent-luminous)" stroke="var(--bg-canvas)" stroke-width="2.5" class="eq-node"/>
+          </g>
+        `).join("");
+
+        svg.innerHTML = `
+          <defs>
+            <linearGradient id="eqAreaGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--accent-luminous)" stop-opacity="0.34"/>
+              <stop offset="100%" stop-color="var(--accent-luminous)" stop-opacity="0.02"/>
+            </linearGradient>
+          </defs>
+          ${dbLines}
+          ${vLines}
+          <path id="eqAreaPath" d="${areaD}" fill="url(#eqAreaGrad)"/>
+          <path id="eqCurvePath" d="${pathD}" fill="none" stroke="var(--accent-luminous)" stroke-width="3" stroke-linecap="round"/>
+          ${nodesSvg}
         `;
-      }).join("");
 
-      const vLines = points.map((p) => `
-        <line x1="${p.x}" y1="${padY}" x2="${p.x}" y2="${H - padY}" stroke="var(--border-hairline)" stroke-width="1"/>
-      `).join("");
-
-      const nodesSvg = points.map((p, i) => `
-        <g data-band="${i}">
-          <circle cx="${p.x}" cy="${p.y}" r="14" fill="transparent" class="eq-hit" style="cursor:ns-resize"/>
-          <circle cx="${p.x}" cy="${p.y}" r="7" fill="var(--accent-luminous)" stroke="var(--bg-canvas)" stroke-width="2.5" class="eq-node"/>
-        </g>
-      `).join("");
-
-      svg.innerHTML = `
-        <defs>
-          <linearGradient id="eqAreaGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--accent-luminous)" stop-opacity="0.34"/>
-            <stop offset="100%" stop-color="var(--accent-luminous)" stop-opacity="0.02"/>
-          </linearGradient>
-        </defs>
-        ${dbLines}
-        ${vLines}
-        <path d="${areaD}" fill="url(#eqAreaGrad)"/>
-        <path d="${pathD}" fill="none" stroke="var(--accent-luminous)" stroke-width="3" stroke-linecap="round"/>
-        ${nodesSvg}
-      `;
-
-      readouts.innerHTML = this.eq.bands_db.map((db, i) => `
-        <div class="eq-band-pill">
-          <span class="eq-band-db">${db >= 0 ? "+" : ""}${db.toFixed(1)}</span>
-          <span class="eq-band-hz">${FREQ_LABELS[i]}Hz</span>
-        </div>
-      `).join("");
-
-      svg.querySelectorAll("[data-band]").forEach((g) => {
-        const idx = Number(g.dataset.band);
-        g.addEventListener("dblclick", () => {
-          this.eq.bands_db[idx] = 0;
-          this.eq.preset = "Custom";
-          this.drawCurve();
-          this.emitUpdate(true);
-        });
-        g.addEventListener("pointerdown", (ev) => {
-          ev.preventDefault();
-          this.isDraggingBand = true;
-          const rect = svg.getBoundingClientRect();
-          const updateFromEvent = (e) => {
-            const relY = ((e.clientY - rect.top) / rect.height) * H;
-            const norm = (relY - padY) / usableH;
-            const db = clampDb(12 - norm * 24);
-            this.eq.bands_db[idx] = Math.round(db * 2) / 2;
+        svg.querySelectorAll("[data-band]").forEach((g) => {
+          const idx = Number(g.dataset.band);
+          g.addEventListener("dblclick", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this.eq.bands_db[idx] = 0;
             this.eq.preset = "Custom";
             this.container.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
             this.drawCurve();
-            this.emitUpdate(false);
-          };
-          updateFromEvent(ev);
-          const onMove = (e) => updateFromEvent(e);
-          const onUp = () => {
-            this.isDraggingBand = false;
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onUp);
-            window.removeEventListener("pointercancel", onUp);
             this.emitUpdate(true);
-          };
-          window.addEventListener("pointermove", onMove);
-          window.addEventListener("pointerup", onUp);
-          window.addEventListener("pointercancel", onUp);
+          });
+          g.addEventListener("pointerdown", (ev) => {
+            ev.preventDefault();
+            this.isDraggingBand = true;
+            const rect = svg.getBoundingClientRect();
+            const startY = ev.clientY;
+            let moved = false;
+            const updateFromEvent = (e) => {
+              const relY = ((e.clientY - rect.top) / rect.height) * H;
+              const norm = (relY - padY) / usableH;
+              const db = clampDb(12 - norm * 24);
+              this.eq.bands_db[idx] = Math.round(db * 2) / 2;
+              this.eq.preset = "Custom";
+              this.container.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
+              this.drawCurve();
+              this.emitUpdate(false);
+            };
+            const onMove = (e) => {
+              if (!moved && Math.abs(e.clientY - startY) < 2) return;
+              moved = true;
+              updateFromEvent(e);
+            };
+            const onUp = (e) => {
+              this.isDraggingBand = false;
+              window.removeEventListener("pointermove", onMove);
+              window.removeEventListener("pointerup", onUp);
+              window.removeEventListener("pointercancel", onUp);
+              if (moved) {
+                updateFromEvent(e);
+                this.emitUpdate(true);
+              }
+            };
+            window.addEventListener("pointermove", onMove);
+            window.addEventListener("pointerup", onUp);
+            window.addEventListener("pointercancel", onUp);
+          });
         });
-      });
+      } else {
+        const areaPath = svg.querySelector("#eqAreaPath");
+        const curvePath = svg.querySelector("#eqCurvePath");
+        if (areaPath) areaPath.setAttribute("d", areaD);
+        if (curvePath) curvePath.setAttribute("d", pathD);
+        points.forEach((p, i) => {
+          const g = svg.querySelector(`[data-band="${i}"]`);
+          if (!g) return;
+          g.querySelectorAll("circle").forEach((c) => {
+            c.setAttribute("cx", String(p.x));
+            c.setAttribute("cy", String(p.y));
+          });
+        });
+      }
+
+      if (readouts.children.length !== 10) {
+        readouts.innerHTML = this.eq.bands_db.map((db, i) => `
+          <div class="eq-band-pill">
+            <span class="eq-band-db">${db >= 0 ? "+" : ""}${db.toFixed(1)}</span>
+            <span class="eq-band-hz">${FREQ_LABELS[i]}Hz</span>
+          </div>
+        `).join("");
+      } else {
+        const dbEls = readouts.querySelectorAll(".eq-band-db");
+        this.eq.bands_db.forEach((db, i) => {
+          if (dbEls[i]) dbEls[i].textContent = `${db >= 0 ? "+" : ""}${db.toFixed(1)}`;
+        });
+      }
     }
   }
 

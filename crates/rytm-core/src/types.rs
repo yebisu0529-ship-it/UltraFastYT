@@ -151,7 +151,7 @@ fn default_ui_density() -> String {
 }
 
 fn default_wallpaper_alpha() -> f32 {
-    0.35
+    0.48
 }
 
 fn default_wallpaper_blur_px() -> f32 {
@@ -179,6 +179,14 @@ pub const CANONICAL_THEMES: &[&str] = &[
     "amber-tape",
     "swiss-gallery",
     "catppuccin-mocha",
+    "cyber-neon",
+    "sunset-lofi",
+    "emerald-vinyl",
+    "aurora-glass",
+    "crimson-studio",
+    "pastel-cream",
+    "ocean-abyss",
+    "monochrome-zen",
 ];
 
 /// Map legacy or canonical theme IDs to one of [`CANONICAL_THEMES`].
@@ -197,6 +205,14 @@ pub fn normalize_theme_id(raw: &str) -> &'static str {
         "matcha-zen" => "matcha-zen",
         "swiss-gallery" => "swiss-gallery",
         "catppuccin-mocha" => "catppuccin-mocha",
+        "cyber-neon" => "cyber-neon",
+        "sunset-lofi" => "sunset-lofi",
+        "emerald-vinyl" => "emerald-vinyl",
+        "aurora-glass" => "aurora-glass",
+        "crimson-studio" => "crimson-studio",
+        "pastel-cream" => "pastel-cream",
+        "ocean-abyss" => "ocean-abyss",
+        "monochrome-zen" => "monochrome-zen",
         _ => "studio-noir",
     }
 }
@@ -429,7 +445,7 @@ impl Default for CustomThemeConfig {
         Self {
             enabled: false,
             wallpaper_source: None,
-            wallpaper_alpha: 0.35,
+            wallpaper_alpha: 0.48,
             wallpaper_blur_px: 0.0,
             wallpaper_fit: "cover".to_string(),
             surface_alpha: 0.84,

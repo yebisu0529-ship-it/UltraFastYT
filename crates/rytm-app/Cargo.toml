@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["rustyoutube"]
+default = ["rustyoutube", "desktop"]
 rustyoutube = ["rytm-core/rustyoutube", "rytm-innertube/rustyoutube", "rytm-server/rustyoutube"]
+desktop = ["dep:wry", "dep:tao", "rytm-win/desktop"]
 
 [[bin]]
 name = "rytm"
@@ -27,12 +28,12 @@ rytm-innertube.workspace = true
 rytm-audio.workspace = true
 rytm-db.workspace = true
 rytm-services.workspace = true
-rytm-win.workspace = true
+rytm-win = { workspace = true, default-features = false }
 rytm-server.workspace = true
 tokio.workspace = true
 clap.workspace = true
-wry.workspace = true
-tao.workspace = true
+wry = { workspace = true, optional = true }
+tao = { workspace = true, optional = true }
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true

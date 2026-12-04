@@ -235,8 +235,21 @@ bass_boost = 0.0
         assert_eq!(normalize_theme_id("oled-pure"), "oled-ink");
         assert_eq!(normalize_theme_id("phosphor-studio"), "amber-tape");
         assert_eq!(normalize_theme_id("unknown-theme"), "studio-noir");
-        assert_eq!(CANONICAL_THEMES.len(), 12);
+        assert_eq!(CANONICAL_THEMES.len(), 20);
         for &theme in CANONICAL_THEMES {
+            assert_eq!(normalize_theme_id(theme), theme);
+        }
+        for theme in [
+            "cyber-neon",
+            "sunset-lofi",
+            "emerald-vinyl",
+            "aurora-glass",
+            "crimson-studio",
+            "pastel-cream",
+            "ocean-abyss",
+            "monochrome-zen",
+        ] {
+            assert!(CANONICAL_THEMES.contains(&theme));
             assert_eq!(normalize_theme_id(theme), theme);
         }
         assert!(cfg.hide_shorts);
@@ -251,7 +264,7 @@ bass_boost = 0.0
         assert_eq!(cfg.custom_theme, CustomThemeConfig::default());
         assert!(!cfg.custom_theme.enabled);
         assert_eq!(cfg.custom_theme.wallpaper_source, None);
-        assert_eq!(cfg.custom_theme.wallpaper_alpha, 0.35);
+        assert_eq!(cfg.custom_theme.wallpaper_alpha, 0.48);
         assert_eq!(cfg.custom_theme.wallpaper_blur_px, 0.0);
         assert_eq!(cfg.custom_theme.wallpaper_fit, "cover");
         assert_eq!(cfg.custom_theme.surface_alpha, 0.84);

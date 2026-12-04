@@ -59,11 +59,88 @@ const TRUE_PEAK_CEILING: f64 = 0.891_250_938_133_745_6;
 /// Intra-block lookahead frames for the True-Peak limiter (~1 ms at 48 kHz).
 const TRUE_PEAK_LOOKAHEAD: usize = 48;
 
+/// Maximum frames processed per internal DSP chunk so callback scratch buffers never reallocate.
+const MAX_DSP_BLOCK_FRAMES: usize = 16_384;
+
+/// Default parameter-smoothing ramp duration (10 ms) for zipper-free EQ/gain updates.
+const PARAM_RAMP_SECS: f64 = 0.010;
+
 /// Release time constant for the True-Peak limiter gain recovery (60 ms).
 const TRUE_PEAK_RELEASE_TAU_SECS: f64 = 0.060;
 
 /// Smallest RMS the normalizer will react to.
 const RMS_FLOOR: f64 = 1e-6;
+
+#[inline]
+fn sanitize_sample_rate(sample_rate: f64) -> f64 {
+    if sample_rate.is_finite() && sample_rate >= 8_000.0 {
+        sample_rate
+    } else {
+        48_000.0
+    }
+}
+
+#[inline]
+fn param_ramp_frames(sample_rate: f64) -> usize {
+    ((PARAM_RAMP_SECS * sanitize_sample_rate(sample_rate)).round() as usize).max(1)
+}
+
+/// Per-sample linear parameter ramp preventing zipper noise and clicks on live updates.
+#[derive(Debug, Clone, Copy)]
+struct LinearRamp {
+    current: f64,
+    target: f64,
+    step: f64,
+    remaining: usize,
+}
+
+impl LinearRamp {
+    fn new(initial: f64) -> Self {
+        Self {
+            current: initial,
+            target: initial,
+            step: 0.0,
+            remaining: 0,
+        }
+    }
+
+    fn snap(&mut self, value: f64) {
+        self.current = value;
+        self.target = value;
+        self.step = 0.0;
+        self.remaining = 0;
+    }
+
+    fn ramp_to(&mut self, target: f64, ramp_frames: usize) {
+        if (self.target - target).abs() <= 1e-12 {
+            return;
+        }
+        if ramp_frames <= 1 || (self.current - target).abs() <= 1e-12 {
+            self.snap(target);
+            return;
+        }
+        self.target = target;
+        self.step = (target - self.current) / ramp_frames as f64;
+        self.remaining = ramp_frames;
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.remaining > 0
+    }
+
+    #[inline]
+    fn next(&mut self) -> f64 {
+        if self.remaining > 0 {
+            self.current += self.step;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
+}
 
 /// Coefficients of a normalized (a0 == 1.0) digital biquad filter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,11 +164,12 @@ impl BiquadCoeffs {
 
     /// RBJ Audio EQ Cookbook "peaking EQ" coefficients.
     fn peaking(f0: f64, gain_db: f64, q: f64, sample_rate: f64) -> BiquadCoeffs {
-        if !gain_db.is_finite() || gain_db.abs() < 1e-6 {
+        let sr = sanitize_sample_rate(sample_rate);
+        if !gain_db.is_finite() || gain_db.abs() < 1e-6 || !f0.is_finite() || f0 <= 0.0 || f0 >= sr * 0.49 {
             return BiquadCoeffs::IDENTITY;
         }
         let a = 10f64.powf(gain_db / 40.0);
-        let w0 = std::f64::consts::TAU * f0 / sample_rate;
+        let w0 = std::f64::consts::TAU * f0 / sr;
         let cw = w0.cos();
         let alpha = w0.sin() / (2.0 * q);
         let denom = 1.0 + alpha / a;
@@ -106,11 +184,12 @@ impl BiquadCoeffs {
 
     /// RBJ Audio EQ Cookbook "low shelf" coefficients (shelf slope S = 1).
     fn low_shelf(f0: f64, gain_db: f64, sample_rate: f64) -> BiquadCoeffs {
-        if !gain_db.is_finite() || gain_db.abs() < 1e-6 {
+        let sr = sanitize_sample_rate(sample_rate);
+        if !gain_db.is_finite() || gain_db.abs() < 1e-6 || !f0.is_finite() || f0 <= 0.0 || f0 >= sr * 0.49 {
             return BiquadCoeffs::IDENTITY;
         }
         let a = 10f64.powf(gain_db / 40.0);
-        let w0 = std::f64::consts::TAU * f0 / sample_rate;
+        let w0 = std::f64::consts::TAU * f0 / sr;
         let cw = w0.cos();
         // Cookbook shelf with slope S = 1 collapses to alpha = sin(w0)/2 * sqrt(2).
         let alpha = w0.sin() / 2.0 * std::f64::consts::SQRT_2;
@@ -180,6 +259,10 @@ impl BiquadCoeffs {
 #[derive(Debug, Clone)]
 pub struct BiquadFilter {
     coeffs: BiquadCoeffs,
+    target_coeffs: BiquadCoeffs,
+    delta_coeffs: BiquadCoeffs,
+    ramp_remaining: usize,
+    has_processed: bool,
     x1: f64,
     x2: f64,
     y1: f64,
@@ -197,6 +280,16 @@ impl BiquadFilter {
     pub fn identity() -> Self {
         BiquadFilter {
             coeffs: BiquadCoeffs::IDENTITY,
+            target_coeffs: BiquadCoeffs::IDENTITY,
+            delta_coeffs: BiquadCoeffs {
+                b0: 0.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: 0.0,
+                a2: 0.0,
+            },
+            ramp_remaining: 0,
+            has_processed: false,
             x1: 0.0,
             x2: 0.0,
             y1: 0.0,
@@ -204,26 +297,64 @@ impl BiquadFilter {
         }
     }
 
+    fn from_coeffs(coeffs: BiquadCoeffs) -> Self {
+        BiquadFilter {
+            coeffs,
+            target_coeffs: coeffs,
+            ..Self::identity()
+        }
+    }
+
+    fn snap_coeffs(&mut self, target: BiquadCoeffs) {
+        self.coeffs = target;
+        self.target_coeffs = target;
+        self.ramp_remaining = 0;
+    }
+
+    fn ramp_coeffs(&mut self, target: BiquadCoeffs, sample_rate: f64) {
+        if !self.has_processed {
+            self.snap_coeffs(target);
+            return;
+        }
+        if self.target_coeffs == target {
+            return;
+        }
+        let n = param_ramp_frames(sample_rate);
+        let inv = 1.0 / n as f64;
+        self.target_coeffs = target;
+        self.delta_coeffs = BiquadCoeffs {
+            b0: (target.b0 - self.coeffs.b0) * inv,
+            b1: (target.b1 - self.coeffs.b1) * inv,
+            b2: (target.b2 - self.coeffs.b2) * inv,
+            a1: (target.a1 - self.coeffs.a1) * inv,
+            a2: (target.a2 - self.coeffs.a2) * inv,
+        };
+        self.ramp_remaining = n;
+    }
+
     /// Configure as a peaking EQ at `f0` Hz with `gain_db` (resetting state).
     pub fn set_peaking(&mut self, f0: f64, gain_db: f64, sample_rate: f64) {
-        self.update_peaking(f0, gain_db, sample_rate);
+        self.snap_coeffs(BiquadCoeffs::peaking(f0, gain_db, PEAKING_Q, sample_rate));
         self.reset();
     }
 
-    /// Update peaking EQ coefficients live without clearing filter delay state (click-free).
+    /// Update peaking EQ coefficients smoothly per sample without clearing filter delay state (click-free).
     pub fn update_peaking(&mut self, f0: f64, gain_db: f64, sample_rate: f64) {
-        self.coeffs = BiquadCoeffs::peaking(f0, gain_db, PEAKING_Q, sample_rate);
+        self.ramp_coeffs(
+            BiquadCoeffs::peaking(f0, gain_db, PEAKING_Q, sample_rate),
+            sample_rate,
+        );
     }
 
     /// Configure as a low shelf at `f0` Hz with `gain_db` (resetting state).
     pub fn set_low_shelf(&mut self, f0: f64, gain_db: f64, sample_rate: f64) {
-        self.update_low_shelf(f0, gain_db, sample_rate);
+        self.snap_coeffs(BiquadCoeffs::low_shelf(f0, gain_db, sample_rate));
         self.reset();
     }
 
-    /// Update low-shelf coefficients live without clearing filter delay state (click-free).
+    /// Update low-shelf coefficients smoothly per sample without clearing filter delay state (click-free).
     pub fn update_low_shelf(&mut self, f0: f64, gain_db: f64, sample_rate: f64) {
-        self.coeffs = BiquadCoeffs::low_shelf(f0, gain_db, sample_rate);
+        self.ramp_coeffs(BiquadCoeffs::low_shelf(f0, gain_db, sample_rate), sample_rate);
     }
 
     /// Clear filter state (on seek / restart).
@@ -232,15 +363,38 @@ impl BiquadFilter {
         self.x2 = 0.0;
         self.y1 = 0.0;
         self.y2 = 0.0;
+        self.has_processed = false;
+        self.snap_coeffs(self.target_coeffs);
     }
 
     /// Process one `f64` sample in place without intermediate `f32` quantization.
     #[inline]
     pub fn process_f64(&mut self, xf: f64) -> f64 {
+        let x = if xf.is_finite() { xf } else { 0.0 };
+        if self.ramp_remaining > 0 {
+            self.ramp_remaining -= 1;
+            if self.ramp_remaining == 0 {
+                self.coeffs = self.target_coeffs;
+            } else {
+                self.coeffs.b0 += self.delta_coeffs.b0;
+                self.coeffs.b1 += self.delta_coeffs.b1;
+                self.coeffs.b2 += self.delta_coeffs.b2;
+                self.coeffs.a1 += self.delta_coeffs.a1;
+                self.coeffs.a2 += self.delta_coeffs.a2;
+            }
+        }
+        self.has_processed = true;
         let b = &self.coeffs;
-        let y = b.b0 * xf + b.b1 * self.x1 + b.b2 * self.x2 - b.a1 * self.y1 - b.a2 * self.y2;
+        let y = b.b0 * x + b.b1 * self.x1 + b.b2 * self.x2 - b.a1 * self.y1 - b.a2 * self.y2;
+        if !y.is_finite() {
+            self.x1 = 0.0;
+            self.x2 = 0.0;
+            self.y1 = 0.0;
+            self.y2 = 0.0;
+            return 0.0;
+        }
         self.x2 = self.x1;
-        self.x1 = xf;
+        self.x1 = x;
         self.y2 = self.y1;
         self.y1 = y;
         y
@@ -263,14 +417,8 @@ struct KWeighting {
 impl KWeighting {
     fn new(sample_rate: f64) -> Self {
         KWeighting {
-            shelf: BiquadFilter {
-                coeffs: BiquadCoeffs::k_weight_shelf(sample_rate),
-                ..BiquadFilter::identity()
-            },
-            high_pass: BiquadFilter {
-                coeffs: BiquadCoeffs::k_weight_high_pass(sample_rate),
-                ..BiquadFilter::identity()
-            },
+            shelf: BiquadFilter::from_coeffs(BiquadCoeffs::k_weight_shelf(sample_rate)),
+            high_pass: BiquadFilter::from_coeffs(BiquadCoeffs::k_weight_high_pass(sample_rate)),
         }
     }
 
@@ -297,11 +445,27 @@ enum CrossfeedMode {
 
 impl CrossfeedMode {
     fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" | "bs2b" | "on" => Self::Default,
-            "cmoy" => Self::Cmoy,
-            "jmeier" | "meier" => Self::JMeier,
-            _ => Self::Off,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("default")
+            || trimmed.eq_ignore_ascii_case("bs2b")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            Self::Default
+        } else if trimmed.eq_ignore_ascii_case("cmoy") {
+            Self::Cmoy
+        } else if trimmed.eq_ignore_ascii_case("jmeier") || trimmed.eq_ignore_ascii_case("meier") {
+            Self::JMeier
+        } else {
+            Self::Off
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Default => "default",
+            Self::Cmoy => "cmoy",
+            Self::JMeier => "jmeier",
         }
     }
 
@@ -323,9 +487,10 @@ impl CrossfeedMode {
 #[derive(Debug, Clone)]
 struct Bs2bCrossfeed {
     mode: CrossfeedMode,
-    x: f64,
-    direct_lp_weight: f64,
-    cross_lp_weight: f64,
+    x_ramp: LinearRamp,
+    direct_ramp: LinearRamp,
+    cross_ramp: LinearRamp,
+    has_processed: bool,
     lp_l: f64,
     lp_r: f64,
 }
@@ -334,9 +499,10 @@ impl Bs2bCrossfeed {
     fn new(sample_rate: f64, mode: CrossfeedMode) -> Self {
         let mut out = Bs2bCrossfeed {
             mode,
-            x: 0.0,
-            direct_lp_weight: 0.0,
-            cross_lp_weight: 0.0,
+            x_ramp: LinearRamp::new(0.0),
+            direct_ramp: LinearRamp::new(0.0),
+            cross_ramp: LinearRamp::new(0.0),
+            has_processed: false,
             lp_l: 0.0,
             lp_r: 0.0,
         };
@@ -345,35 +511,58 @@ impl Bs2bCrossfeed {
     }
 
     fn set_mode(&mut self, sample_rate: f64, mode: CrossfeedMode) {
+        let was_off = self.mode == CrossfeedMode::Off;
         self.mode = mode;
-        if let Some((fcut, feed_db)) = mode.params() {
-            self.x = (-std::f64::consts::TAU * fcut / sample_rate).exp();
+        let (tx, td, tc) = if let Some((fcut, feed_db)) = mode.params() {
+            let x = (-std::f64::consts::TAU * fcut / sanitize_sample_rate(sample_rate)).exp();
             let k = 10f64.powf(-feed_db / 20.0);
             let s = 1.0 / (1.0 + k);
-            self.direct_lp_weight = 1.0 - s;
-            self.cross_lp_weight = s * k;
+            (x, 1.0 - s, s * k)
         } else {
-            self.x = 0.0;
-            self.direct_lp_weight = 0.0;
-            self.cross_lp_weight = 0.0;
+            (0.0, 0.0, 0.0)
+        };
+        if !self.has_processed {
+            self.x_ramp.snap(tx);
+            self.direct_ramp.snap(td);
+            self.cross_ramp.snap(tc);
+        } else {
+            let n = param_ramp_frames(sample_rate);
+            if was_off && mode != CrossfeedMode::Off && !self.x_ramp.is_active() {
+                self.x_ramp.snap(tx);
+            } else {
+                self.x_ramp.ramp_to(tx, n);
+            }
+            self.direct_ramp.ramp_to(td, n);
+            self.cross_ramp.ramp_to(tc, n);
         }
     }
 
     fn reset(&mut self) {
         self.lp_l = 0.0;
         self.lp_r = 0.0;
+        self.has_processed = false;
+        self.x_ramp.snap(self.x_ramp.target);
+        self.direct_ramp.snap(self.direct_ramp.target);
+        self.cross_ramp.snap(self.cross_ramp.target);
     }
 
     #[inline]
     fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
-        if self.mode == CrossfeedMode::Off {
+        self.has_processed = true;
+        if self.mode == CrossfeedMode::Off
+            && !self.direct_ramp.is_active()
+            && !self.cross_ramp.is_active()
+        {
             return (l, r);
         }
-        let one_minus_x = 1.0 - self.x;
-        self.lp_l = one_minus_x * l + self.x * self.lp_l;
-        self.lp_r = one_minus_x * r + self.x * self.lp_r;
-        let out_l = l - self.direct_lp_weight * self.lp_l + self.cross_lp_weight * self.lp_r;
-        let out_r = r - self.direct_lp_weight * self.lp_r + self.cross_lp_weight * self.lp_l;
+        let x = self.x_ramp.next();
+        let direct_w = self.direct_ramp.next();
+        let cross_w = self.cross_ramp.next();
+        let one_minus_x = 1.0 - x;
+        self.lp_l = one_minus_x * l + x * self.lp_l;
+        self.lp_r = one_minus_x * r + x * self.lp_r;
+        let out_l = l - direct_w * self.lp_l + cross_w * self.lp_r;
+        let out_r = r - direct_w * self.lp_r + cross_w * self.lp_l;
         (out_l, out_r)
     }
 }
@@ -427,7 +616,7 @@ impl TruePeakLimiter {
             fir: [TruePeak4xFir::new(), TruePeak4xFir::new()],
             gain_env: 1.0,
             release_coef: smoothing_coef(TRUE_PEAK_RELEASE_TAU_SECS, sample_rate),
-            peak_scratch: Vec::with_capacity(8_192),
+            peak_scratch: Vec::with_capacity(MAX_DSP_BLOCK_FRAMES),
         }
     }
 
@@ -439,12 +628,11 @@ impl TruePeakLimiter {
 
     /// Apply −1.0 dBTP true-peak limiting across an interleaved stereo buffer.
     fn process_stereo_f64(&mut self, work: &mut [f64]) {
-        let frames = work.len() / 2;
+        let frames = (work.len() / 2).min(self.peak_scratch.capacity());
         if frames == 0 {
             return;
         }
         self.peak_scratch.clear();
-        self.peak_scratch.reserve(frames);
         for f in 0..frames {
             let l_in = if work[f * 2].is_finite() { work[f * 2] } else { 0.0 };
             let r_in = if work[f * 2 + 1].is_finite() { work[f * 2 + 1] } else { 0.0 };
@@ -590,22 +778,20 @@ pub struct EqProcessor {
     auto_headroom: bool,
     auto_headroom_gain: f64,
     true_peak_limiter: bool,
-    crossfeed_raw: String,
     // Optional per-track YouTube metadata loudness (`trackAbsoluteLoudnessLkfs`).
     track_loudness_lkfs: Option<f32>,
-    // Smooth 10 ms static ReplayGain ramp across gapless seams.
+    // Smooth 10 ms ramps for zipper-free gain, headroom, and loudness transitions.
     has_processed_audio: bool,
-    static_gain_cur: f64,
-    static_gain_target: f64,
-    static_gain_step: f64,
-    static_gain_ramp_left: usize,
+    static_gain: LinearRamp,
+    headroom_ramp: LinearRamp,
+    loudness_mix: LinearRamp,
     // Fallback K-weighted stereo-linked RMS envelope state.
     rms_window: f64,
     gain_attack: f64,
     gain_release: f64,
     rms_env: f64,
     gain_env: f64,
-    // Reusable scratch buffer to avoid heap allocation inside the audio callback.
+    // Pre-allocated scratch buffer (MAX_DSP_BLOCK_FRAMES stereo frames) for zero RT allocation.
     work_f64: Vec<f64>,
 }
 
@@ -632,19 +818,17 @@ impl EqProcessor {
             auto_headroom: true,
             auto_headroom_gain: 1.0,
             true_peak_limiter: true,
-            crossfeed_raw: "off".to_string(),
             track_loudness_lkfs: None,
             has_processed_audio: false,
-            static_gain_cur: 1.0,
-            static_gain_target: 1.0,
-            static_gain_step: 0.0,
-            static_gain_ramp_left: 0,
+            static_gain: LinearRamp::new(1.0),
+            headroom_ramp: LinearRamp::new(1.0),
+            loudness_mix: LinearRamp::new(0.0),
             rms_window: smoothing_coef(RMS_WINDOW_TAU_SECS, sr),
             gain_attack: smoothing_coef(GAIN_ATTACK_TAU_SECS, sr),
             gain_release: smoothing_coef(GAIN_RELEASE_TAU_SECS, sr),
             rms_env: 0.0,
             gain_env: 1.0,
-            work_f64: Vec::with_capacity(8_192),
+            work_f64: Vec::with_capacity(MAX_DSP_BLOCK_FRAMES * 2),
         };
         proc.apply_settings(&EqSettings::default());
         proc
@@ -666,24 +850,16 @@ impl EqProcessor {
                 .powf((TARGET_LUFS - f64::from(v)) / 20.0)
                 .clamp(GAIN_MIN, GAIN_MAX);
             if !self.has_processed_audio {
-                self.static_gain_cur = new_target;
-                self.static_gain_target = new_target;
-                self.static_gain_step = 0.0;
-                self.static_gain_ramp_left = 0;
+                self.static_gain.snap(new_target);
             } else {
-                let ramp_frames = ((0.010 * self.sample_rate).round() as usize).max(1);
-                self.static_gain_target = new_target;
-                self.static_gain_step = (new_target - self.static_gain_cur) / ramp_frames as f64;
-                self.static_gain_ramp_left = ramp_frames;
+                self.static_gain
+                    .ramp_to(new_target, param_ramp_frames(self.sample_rate));
             }
         } else {
             if self.has_processed_audio && was_static {
-                self.gain_env = self.static_gain_cur;
+                self.gain_env = self.static_gain.current;
             }
-            self.static_gain_ramp_left = 0;
-            self.static_gain_step = 0.0;
-            self.static_gain_target = self.gain_env;
-            self.static_gain_cur = self.gain_env;
+            self.static_gain.snap(self.gain_env);
         }
     }
 
@@ -744,7 +920,7 @@ impl EqProcessor {
         if self.crossfeed.mode != CrossfeedMode::Off {
             stages.push(SignalStage {
                 name: "BS2B Crossfeed".to_string(),
-                detail: format!("Profile: {}", self.crossfeed_raw),
+                detail: format!("Profile: {}", self.crossfeed.mode.as_str()),
                 quality_tier: "enhanced".to_string(),
             });
         }
@@ -765,18 +941,24 @@ impl EqProcessor {
         stages
     }
 
-    /// Push new user settings; biquad coefficients update click-free without
-    /// wiping active filter states.
+    /// Push new user settings; biquad coefficients and gains ramp smoothly
+    /// per-sample without wiping active filter states.
     pub fn apply_settings(&mut self, eq: &EqSettings) {
+        let was_bypassed = self.is_bypassed();
         let bands_changed = self.bands_db != eq.bands_db;
         let bass_changed = self.bass_boost != eq.bass_boost;
-        let crossfeed_changed = self.crossfeed_raw != eq.crossfeed;
+        let next_crossfeed = CrossfeedMode::parse(&eq.crossfeed);
+        let crossfeed_changed = self.crossfeed.mode != next_crossfeed;
 
         self.enabled = eq.enabled;
         self.pure_direct = eq.pure_direct;
         self.loudness_norm = eq.loudness_norm;
         self.auto_headroom = eq.auto_headroom;
         self.true_peak_limiter = eq.true_peak_limiter;
+
+        if was_bypassed && !self.is_bypassed() {
+            self.reset_state();
+        }
 
         if bands_changed {
             self.bands_db = eq.bands_db;
@@ -800,9 +982,24 @@ impl EqProcessor {
         if bands_changed || bass_changed {
             self.auto_headroom_gain = compute_auto_headroom_gain(&self.bands_db, self.bass_boost);
         }
+
+        let target_headroom = if self.auto_headroom {
+            self.auto_headroom_gain
+        } else {
+            1.0
+        };
+        let target_loudness_mix = if self.loudness_norm { 1.0 } else { 0.0 };
+        if !self.has_processed_audio {
+            self.headroom_ramp.snap(target_headroom);
+            self.loudness_mix.snap(target_loudness_mix);
+        } else {
+            let n = param_ramp_frames(self.sample_rate);
+            self.headroom_ramp.ramp_to(target_headroom, n);
+            self.loudness_mix.ramp_to(target_loudness_mix, n);
+        }
+
         if crossfeed_changed {
-            self.crossfeed_raw = eq.crossfeed.clone();
-            self.crossfeed.set_mode(self.sample_rate, CrossfeedMode::parse(&eq.crossfeed));
+            self.crossfeed.set_mode(self.sample_rate, next_crossfeed);
         }
     }
 
@@ -826,8 +1023,6 @@ impl EqProcessor {
         self.rms_env = 0.0;
         self.gain_env = 1.0;
         self.has_processed_audio = false;
-        self.static_gain_ramp_left = 0;
-        self.static_gain_step = 0.0;
         let reset_static = self
             .track_loudness_lkfs
             .map(|v| {
@@ -836,8 +1031,15 @@ impl EqProcessor {
                     .clamp(GAIN_MIN, GAIN_MAX)
             })
             .unwrap_or(1.0);
-        self.static_gain_cur = reset_static;
-        self.static_gain_target = reset_static;
+        self.static_gain.snap(reset_static);
+        let target_headroom = if self.auto_headroom {
+            self.auto_headroom_gain
+        } else {
+            1.0
+        };
+        self.headroom_ramp.snap(target_headroom);
+        self.loudness_mix
+            .snap(if self.loudness_norm { 1.0 } else { 0.0 });
     }
 
     /// Process an interleaved stereo buffer in place.
@@ -845,17 +1047,22 @@ impl EqProcessor {
         if self.is_bypassed() {
             return;
         }
-        let frames = interleaved.len() / 2;
-        if frames == 0 {
+        let even_samples = interleaved.len() & !1;
+        if even_samples == 0 {
             return;
         }
 
-        let has_static = self.loudness_norm && self.track_loudness_lkfs.is_some();
-        let headroom = if self.auto_headroom { self.auto_headroom_gain } else { 1.0 };
-
         self.has_processed_audio = true;
+        for chunk in interleaved[..even_samples].chunks_mut(MAX_DSP_BLOCK_FRAMES * 2) {
+            let frames = chunk.len() / 2;
+            self.process_block(chunk, frames);
+        }
+    }
+
+    fn process_block(&mut self, interleaved: &mut [f32], frames: usize) {
+        let has_static = self.track_loudness_lkfs.is_some();
+
         self.work_f64.clear();
-        self.work_f64.reserve(frames * 2);
 
         for f in 0..frames {
             // 0. 5 Hz single-pole DC blocker (bypassed in Pure Direct).
@@ -864,17 +1071,10 @@ impl EqProcessor {
             let mut l = self.dc_blocker[0].process(if in_l.is_finite() { in_l as f64 } else { 0.0 });
             let mut r = self.dc_blocker[1].process(if in_r.is_finite() { in_r as f64 } else { 0.0 });
 
-            // 1. Loudness normalization toward −14 LUFS.
-            if self.loudness_norm {
-                let g = if has_static {
-                    if self.static_gain_ramp_left > 0 {
-                        self.static_gain_cur += self.static_gain_step;
-                        self.static_gain_ramp_left -= 1;
-                        if self.static_gain_ramp_left == 0 {
-                            self.static_gain_cur = self.static_gain_target;
-                        }
-                    }
-                    self.static_gain_cur
+            // 1. Loudness normalization toward −14 LUFS (smoothly ramped on toggle/seam).
+            if self.loudness_norm || self.loudness_mix.is_active() {
+                let raw_gain = if has_static {
+                    self.static_gain.next()
                 } else {
                     let kl = self.k_weight[0].process(l);
                     let kr = self.k_weight[1].process(r);
@@ -885,14 +1085,17 @@ impl EqProcessor {
                     let gcoef =
                         if target_gain > self.gain_env { self.gain_attack } else { self.gain_release };
                     self.gain_env += gcoef * (target_gain - self.gain_env);
-                    self.static_gain_cur = self.gain_env;
+                    self.static_gain.snap(self.gain_env);
                     self.gain_env
                 };
+                let mix = self.loudness_mix.next();
+                let g = 1.0 + mix * (raw_gain - 1.0);
                 l *= g;
                 r *= g;
             }
 
-            // 2. Auto-Headroom preamp + 10-band f64 peaking EQ + Bass shelf.
+            // 2. Smooth Auto-Headroom preamp + 10-band f64 peaking EQ + Bass shelf.
+            let headroom = self.headroom_ramp.next();
             l *= headroom;
             r *= headroom;
             for filter in self.bands[0].iter_mut() {
@@ -1460,5 +1663,56 @@ mod tests {
             adjacent_gain >= floor_gain,
             "adjacent gain {adjacent_gain} fell below -24 dB floor {floor_gain}"
         );
+    }
+
+    #[test]
+    fn large_midstream_eq_and_headroom_jump_ramps_smoothly_without_step_click() {
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.auto_headroom = true;
+        let mut proc = EqProcessor::new(SR);
+        proc.apply_settings(&eq);
+
+        let full = sine(1000.0, 0.4, 0.04, SR);
+        let split = 256 * 2;
+        let mut first = full[..split].to_vec();
+        proc.process(&mut first);
+        let prev_sample = first[first.len() - 2];
+
+        // Jump band 5 by +12 dB + bass +8 dB + crossfeed simultaneously mid-stream.
+        eq.bands_db[5] = 12.0;
+        eq.bass_boost = 8.0;
+        eq.crossfeed = "jmeier".into();
+        proc.apply_settings(&eq);
+
+        let mut second = full[split..].to_vec();
+        proc.process(&mut second);
+
+        // At sample 0 after the jump, output must stay continuous (no sudden -12 dB/+12 dB click).
+        let expected_next = full[split];
+        let step_vs_unboosted = (second[0] - expected_next).abs();
+        assert!(
+            step_vs_unboosted < 0.05,
+            "first post-update sample jumped before ramping: got {}, expected near {expected_next} (prev={prev_sample})",
+            second[0]
+        );
+        // Sample-to-sample derivative across the seam stays bounded (no discontinuity).
+        let seam_delta = (second[0] - prev_sample).abs();
+        let max_sine_step = 2.0 * std::f32::consts::PI * 1000.0 / SR as f32 * 0.4 + 0.04;
+        assert!(
+            seam_delta <= max_sine_step,
+            "seam discontinuity too large: {seam_delta} > {max_sine_step}"
+        );
+        assert!(second.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn low_sample_rate_nyquist_eq_stays_stable() {
+        let mut eq = settings([12.0; 10], 12.0, false);
+        eq.true_peak_limiter = true;
+        let mut proc = EqProcessor::new(8_000);
+        proc.apply_settings(&eq);
+        let mut buf = sine(1_000.0, 0.5, 0.1, 8_000);
+        proc.process(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
     }
 }

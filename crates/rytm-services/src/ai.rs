@@ -26,6 +26,10 @@ pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com
 pub const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com";
 pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 
+pub const CODEX_CLI_DEFAULT_MODEL: &str = "auto";
+pub const OLLAMA_DEFAULT_MODEL: &str = "gpt-oss:20b";
+pub const CUSTOM_OPENAI_DEFAULT_MODEL: &str = "gpt-oss-20b";
+
 pub const OPENAI_OAUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 pub const OPENAI_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 pub const OPENAI_OAUTH_DEFAULT_SCOPES: &str = "openid profile email offline_access";
@@ -35,6 +39,7 @@ pub const OPENROUTER_OAUTH_TOKEN_URL: &str = "https://openrouter.ai/api/v1/auth/
 
 const PKCE_METHOD_S256: &str = "S256";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const ANTHROPIC_MAX_TOKENS: u32 = 4096;
 
 fn invalid_input(msg: impl Into<String>) -> ServiceError {
@@ -259,6 +264,8 @@ impl PkceChallenge {
 /// Supported AI provider backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AiProviderKind {
+    #[serde(rename = "codex_cli", alias = "codex")]
+    CodexCli,
     #[serde(rename = "openai_oauth", alias = "open_ai_o_auth")]
     OpenAiOAuth,
     #[serde(rename = "openai_api", alias = "open_ai_api")]
@@ -281,6 +288,7 @@ pub enum AiProviderKind {
 impl AiProviderKind {
     pub fn key(self) -> &'static str {
         match self {
+            Self::CodexCli => "codex_cli",
             Self::OpenAiOAuth => "openai_oauth",
             Self::OpenAiApi => "openai_api",
             Self::OpenRouter => "openrouter",
@@ -291,10 +299,23 @@ impl AiProviderKind {
         }
     }
 
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::CodexCli => CODEX_CLI_DEFAULT_MODEL,
+            Self::OpenAiOAuth | Self::OpenAiApi => "gpt-4.1-mini",
+            Self::OpenRouter => "anthropic/claude-sonnet-4",
+            Self::GeminiApi => "gemini-2.5-flash",
+            Self::AnthropicApi => "claude-sonnet-4-5",
+            Self::Ollama => OLLAMA_DEFAULT_MODEL,
+            Self::CustomOpenAiCompatible => CUSTOM_OPENAI_DEFAULT_MODEL,
+        }
+    }
+
     /// Parses canonical keys, legacy `snake_case` aliases, and kebab-case variants case-insensitively.
     pub fn parse_loose(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
         match normalized.as_str() {
+            "codex_cli" | "codex" | "codex_oss" | "openai_codex" => Some(Self::CodexCli),
             "openai_oauth" | "open_ai_o_auth" | "openaioauth" => Some(Self::OpenAiOAuth),
             "openai_api" | "open_ai_api" | "openaiapi" => Some(Self::OpenAiApi),
             "openrouter" | "open_router" => Some(Self::OpenRouter),
@@ -309,7 +330,7 @@ impl AiProviderKind {
     }
 
     pub fn supports_oauth(self) -> bool {
-        matches!(self, Self::OpenAiOAuth | Self::OpenRouter)
+        matches!(self, Self::CodexCli | Self::OpenAiOAuth | Self::OpenRouter)
     }
 }
 
@@ -336,8 +357,8 @@ pub struct AiProviderSettings {
 impl Default for AiProviderSettings {
     fn default() -> Self {
         Self {
-            provider: AiProviderKind::OpenAiApi,
-            model: "gpt-4.1-mini".to_string(),
+            provider: AiProviderKind::CodexCli,
+            model: CODEX_CLI_DEFAULT_MODEL.to_string(),
             base_url: None,
             oauth_client_id: None,
             oauth_authorize_url: None,
@@ -973,6 +994,11 @@ impl AiClient {
         messages: &[AiChatMessage],
         tools: &[AiToolSpec],
     ) -> Result<AiTurnResponse> {
+        if settings.provider == AiProviderKind::CodexCli {
+            return Err(invalid_input(
+                "codex_cli provider must be invoked via Codex CLI runner",
+            ));
+        }
         if settings.model.trim().is_empty() {
             return Err(invalid_input("AI model name cannot be empty"));
         }
@@ -990,6 +1016,7 @@ impl AiClient {
             AiProviderKind::AnthropicApi => {
                 self.chat_anthropic(settings, secret, messages, tools).await
             }
+            AiProviderKind::CodexCli => unreachable!("handled above"),
         }
     }
 
@@ -1013,7 +1040,11 @@ impl AiClient {
 
         let url = openai_endpoint_url(settings)?;
         let body = build_openai_payload(settings, messages, tools)?;
-        let mut req = self.http.post(&url).timeout(REQUEST_TIMEOUT).json(&body);
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(request_timeout_for(settings.provider))
+            .json(&body);
         if let Some(token) = secret {
             req = req.bearer_auth(token);
         }
@@ -1090,6 +1121,13 @@ async fn read_success_body(response: reqwest::Response) -> Result<String> {
     Ok(text)
 }
 
+fn request_timeout_for(provider: AiProviderKind) -> Duration {
+    match provider {
+        AiProviderKind::Ollama | AiProviderKind::CustomOpenAiCompatible => LOCAL_REQUEST_TIMEOUT,
+        _ => REQUEST_TIMEOUT,
+    }
+}
+
 fn openai_endpoint_url(settings: &AiProviderSettings) -> Result<String> {
     let custom = non_empty_trimmed(settings.base_url.as_deref());
     let base = match (settings.provider, custom) {
@@ -1102,7 +1140,7 @@ fn openai_endpoint_url(settings: &AiProviderSettings) -> Result<String> {
                 "base_url is required for custom_openai_compatible provider",
             ));
         }
-        (AiProviderKind::GeminiApi | AiProviderKind::AnthropicApi, None) => {
+        (AiProviderKind::CodexCli | AiProviderKind::GeminiApi | AiProviderKind::AnthropicApi, None) => {
             return Err(invalid_input("non-OpenAI provider routed to OpenAI helper"));
         }
     };
@@ -1629,7 +1667,21 @@ mod tests {
     #[test]
     fn settings_and_secret_store_round_trip_json() {
         let mut settings = AiProviderSettings::default();
-        assert_eq!(settings.provider, AiProviderKind::OpenAiApi);
+        assert_eq!(settings.provider, AiProviderKind::CodexCli);
+        assert_eq!(settings.model, CODEX_CLI_DEFAULT_MODEL);
+        assert_eq!(AiProviderKind::Ollama.default_model(), "gpt-oss:20b");
+        assert_eq!(
+            AiProviderKind::CustomOpenAiCompatible.default_model(),
+            "gpt-oss-20b"
+        );
+        assert_eq!(
+            request_timeout_for(AiProviderKind::Ollama),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            request_timeout_for(AiProviderKind::CustomOpenAiCompatible),
+            Duration::from_secs(180)
+        );
         assert_eq!(settings.max_steps, 8);
         assert!(settings.confirm_destructive);
 
@@ -2033,6 +2085,7 @@ mod tests {
     #[test]
     fn provider_kind_serde_matches_key_and_accepts_legacy_aliases() {
         let all = [
+            AiProviderKind::CodexCli,
             AiProviderKind::OpenAiOAuth,
             AiProviderKind::OpenAiApi,
             AiProviderKind::OpenRouter,
@@ -2052,6 +2105,7 @@ mod tests {
         }
 
         let aliases = [
+            ("codex", AiProviderKind::CodexCli),
             ("open_ai_o_auth", AiProviderKind::OpenAiOAuth),
             ("open_ai_api", AiProviderKind::OpenAiApi),
             ("open_router", AiProviderKind::OpenRouter),
@@ -2067,6 +2121,10 @@ mod tests {
             assert_eq!(AiProviderKind::parse_loose(alias), Some(expected));
         }
 
+        assert_eq!(
+            AiProviderKind::parse_loose("  codex-cli "),
+            Some(AiProviderKind::CodexCli)
+        );
         assert_eq!(
             AiProviderKind::parse_loose("  OpenAI-OAuth "),
             Some(AiProviderKind::OpenAiOAuth)

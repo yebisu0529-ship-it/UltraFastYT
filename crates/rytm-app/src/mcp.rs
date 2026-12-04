@@ -135,17 +135,44 @@ impl McpBridgeClient {
 
     /// Build a bridge client that lazily discovers `<data_dir>/instance.json` on
     /// demand, allowing MCP stdio startup even before any GUI/web instance runs.
+    ///
+    /// When explicit `url` or `token` arguments are omitted, falls back to
+    /// `RYTM_MCP_URL` and `RYTM_MCP_TOKEN` from the process environment so
+    /// bearer tokens never need to appear on child process argv.
     pub fn discover_or_lazy(
         data_dir: Option<&Path>,
         url: Option<String>,
         token: Option<String>,
     ) -> Self {
-        let clean_url = url
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty());
-        let clean_token = token
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        Self::discover_or_lazy_with_env(
+            data_dir,
+            url,
+            token,
+            std::env::var("RYTM_MCP_URL").ok(),
+            std::env::var("RYTM_MCP_TOKEN").ok(),
+        )
+    }
+
+    fn discover_or_lazy_with_env(
+        data_dir: Option<&Path>,
+        url: Option<String>,
+        token: Option<String>,
+        env_url: Option<String>,
+        env_token: Option<String>,
+    ) -> Self {
+        let clean_opt = |opt: Option<String>, strip_trailing_slash: bool| -> Option<String> {
+            opt.map(|s| {
+                let trimmed = s.trim();
+                if strip_trailing_slash {
+                    trimmed.trim_end_matches('/').to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .filter(|s| !s.is_empty())
+        };
+        let clean_url = clean_opt(url, true).or_else(|| clean_opt(env_url, true));
+        let clean_token = clean_opt(token, false).or_else(|| clean_opt(env_token, false));
         let dir = data_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(default_data_dir);
@@ -2317,6 +2344,39 @@ mod tests {
         .await
         .expect("late tools/call response");
         assert_eq!(late_resp["result"]["isError"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_client_reads_env_fallback_and_respects_explicit_overrides() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-mcp-env-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let from_env = McpBridgeClient::discover_or_lazy_with_env(
+            Some(&dir),
+            None,
+            None,
+            Some("http://127.0.0.1:41234/".to_string()),
+            Some("  env-secret-token  ".to_string()),
+        );
+        assert_eq!(from_env.base_url(), "http://127.0.0.1:41234");
+        assert_eq!(from_env.token(), "env-secret-token");
+
+        let overridden = McpBridgeClient::discover_or_lazy_with_env(
+            Some(&dir),
+            Some("http://127.0.0.1:50000/".to_string()),
+            Some("cli-token".to_string()),
+            Some("http://127.0.0.1:41234/".to_string()),
+            Some("env-secret-token".to_string()),
+        );
+        assert_eq!(overridden.base_url(), "http://127.0.0.1:50000");
+        assert_eq!(overridden.token(), "cli-token");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

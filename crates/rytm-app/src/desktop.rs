@@ -1,52 +1,78 @@
-//! Native Windows desktop shell (`tao` + `wry` WebView2), system tray, SMTC,
-//! global hotkeys, DWM backdrop, WebView2 hibernation, and the `POST /cli`
-//! single-instance IPC router.
+//! Native desktop shell (`tao` + `wry` WebView2 / WebKitGTK / WKWebView),
+//! system tray, OS media controls, global hotkeys, Windows DWM backdrop,
+//! WebView hibernation, and the `POST /cli` single-instance IPC router.
 
+#[cfg(feature = "desktop")]
 use std::collections::HashSet;
+#[cfg(feature = "desktop")]
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "desktop")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "desktop")]
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use rytm_core::{AppAxis, PlaybackStatus, WsEvent};
+#[cfg(feature = "desktop")]
+use rytm_core::WsEvent;
+use rytm_core::{AppAxis, PlaybackStatus};
+#[cfg(feature = "desktop")]
 use rytm_innertube::{AuthCookie, YouTubeAuthSession};
 use rytm_server::{RytmBackend, ServerState};
-use rytm_win::ipc::{
-    clear_instance_info, write_instance_info, InstanceCommand, InstanceInfo, InstanceReply,
-};
+use rytm_win::ipc::{InstanceCommand, InstanceReply};
+#[cfg(feature = "desktop")]
+use rytm_win::ipc::{clear_instance_info, write_instance_info, InstanceInfo};
+#[cfg(feature = "desktop")]
 use rytm_win::{
     generate_tray_rgba_icon, HotkeyAction, HotkeyController, SmtcAction, SmtcController,
     SmtcMetadata, TrayAction, TrayController, TrayLocale,
 };
 use serde::Deserialize;
+#[cfg(feature = "desktop")]
 use tao::dpi::{LogicalSize, PhysicalSize};
+#[cfg(feature = "desktop")]
 use tao::event::{Event, WindowEvent};
+#[cfg(feature = "desktop")]
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+#[cfg(feature = "desktop")]
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder, WindowId};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
+#[cfg(feature = "desktop")]
 use wry::{WebContext, WebView, WebViewBuilder};
 
-use crate::backend::{LiveBackend, SmtcSyncState};
+#[cfg(feature = "desktop")]
+use crate::backend::SmtcSyncState;
+use crate::backend::LiveBackend;
 
+#[cfg(feature = "desktop")]
 const NORMAL_WIDTH: f64 = 1280.0;
+#[cfg(feature = "desktop")]
 const NORMAL_HEIGHT: f64 = 820.0;
+#[cfg(feature = "desktop")]
 const MINI_WIDTH: f64 = 360.0;
+#[cfg(feature = "desktop")]
 const MINI_HEIGHT: f64 = 112.0;
+#[cfg(feature = "desktop")]
 const LOGIN_WIDTH: f64 = 520.0;
+#[cfg(feature = "desktop")]
 const LOGIN_HEIGHT: f64 = 720.0;
+#[cfg(feature = "desktop")]
 const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(600);
 /// Google AccountChooser used for "Switch Account": it forces the account
 /// picker instead of silently reusing the logged-in session the isolated
 /// webview still holds.
+#[cfg(feature = "desktop")]
 const ACCOUNT_CHOOSER_LOGIN_URL: &str =
     "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fmusic.youtube.com%2F";
 /// File extensions accepted from OS drag-and-drop onto the main webview.
+#[cfg(feature = "desktop")]
 const DROPPED_AUDIO_EXTS: &[&str] = &["flac", "wav", "mp3", "opus", "m4a", "ogg", "aac", "webm"];
+#[cfg(feature = "desktop")]
 const DROPPED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "avif"];
 
 /// Signals sent from the HTTP `/cli` handler or background tasks to the host shell.
@@ -66,6 +92,7 @@ pub enum DesktopSignal {
 pub type DesktopSignalSender = Arc<dyn Fn(DesktopSignal) + Send + Sync>;
 
 /// Typed events delivered to the `tao` main event loop via `EventLoopProxy`.
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone)]
 enum DesktopEvent {
     Signal(DesktopSignal),
@@ -74,6 +101,7 @@ enum DesktopEvent {
     FilesDropped(Vec<PathBuf>),
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum WebIpcCommand {
@@ -383,7 +411,8 @@ pub struct DesktopConfig {
     pub data_dir: PathBuf,
 }
 
-/// Launch the native Windows desktop window, WebView2, tray, SMTC, hotkeys, and local server.
+/// Launch the native desktop window, WebView, tray, media controls, hotkeys, and local server.
+#[cfg(feature = "desktop")]
 pub fn run_desktop(
     runtime: Arc<Runtime>,
     backend: LiveBackend,
@@ -999,6 +1028,7 @@ pub fn run_desktop(
     });
 }
 
+#[cfg(feature = "desktop")]
 fn open_or_focus_login_window(
     target: &EventLoopWindowTarget<DesktopEvent>,
     auth_web_context: &mut WebContext,
@@ -1052,10 +1082,9 @@ fn open_or_focus_login_window(
         }
     }
 
-    // Keep the native WebView2 user agent so Google Sign-In never blocks the flow.
-    match WebViewBuilder::new_with_web_context(auth_web_context)
-        .with_url(&login_url)
-        .build(&win)
+    // Keep the native WebView user agent so Google Sign-In never blocks the flow.
+    let builder = WebViewBuilder::new_with_web_context(auth_web_context).with_url(&login_url);
+    match build_platform_webview(builder, &win)
     {
         Ok(wv) => {
             let win_id = win.id();
@@ -1072,6 +1101,7 @@ fn open_or_focus_login_window(
     }
 }
 
+#[cfg(feature = "desktop")]
 fn build_login_url(locale_code: &str) -> String {
     let hl = if locale_code.eq_ignore_ascii_case("ja") {
         "ja"
@@ -1083,6 +1113,7 @@ fn build_login_url(locale_code: &str) -> String {
     )
 }
 
+#[cfg(feature = "desktop")]
 fn is_music_youtube_url(raw: &str) -> bool {
     reqwest::Url::parse(raw)
         .ok()
@@ -1093,6 +1124,7 @@ fn is_music_youtube_url(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(feature = "desktop")]
 fn collect_auth_session_from_cookies<'a>(
     music_cookies: Vec<wry::cookie::Cookie<'a>>,
     youtube_cookies: Vec<wry::cookie::Cookie<'a>>,
@@ -1140,6 +1172,7 @@ fn collect_auth_session_from_cookies<'a>(
     }
 }
 
+#[cfg(feature = "desktop")]
 fn build_webview(
     window: &Window,
     web_context: &mut WebContext,
@@ -1159,12 +1192,12 @@ fn build_webview(
         },
         "rustyoutube_compiled": cfg!(feature = "rustyoutube"),
         "mini": mini,
-        "platform": "windows",
+        "platform": std::env::consts::OS,
     });
     let init_script = format!("window.__RYTM_BOOTSTRAP__ = {bootstrap_json};");
     let drop_proxy = proxy.clone();
 
-    WebViewBuilder::new_with_web_context(web_context)
+    let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(&url)
         .with_initialization_script(&init_script)
         .with_autoplay(true)
@@ -1187,17 +1220,59 @@ fn build_webview(
                     tracing::debug!(body = %body, error = %err, "ignored unknown webview IPC message");
                 }
             }
-        })
-        .build(window)
-        .map_err(|e| format!("failed to build WebView2 instance: {e}"))
+        });
+    build_platform_webview(builder, window)
+        .map_err(|e| format!("failed to build WebView instance: {e}"))
 }
 
+#[cfg(all(
+    feature = "desktop",
+    any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    )
+))]
+fn build_platform_webview<'a>(
+    builder: WebViewBuilder<'a>,
+    window: &'a Window,
+) -> wry::Result<WebView> {
+    use tao::platform::unix::WindowExtUnix as _;
+    use wry::WebViewBuilderExtUnix as _;
+    if let Some(vbox) = window.default_vbox() {
+        builder.build_gtk(vbox)
+    } else {
+        builder.build_gtk(window.gtk_window())
+    }
+}
+
+#[cfg(all(
+    feature = "desktop",
+    not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))
+))]
+fn build_platform_webview<'a>(
+    builder: WebViewBuilder<'a>,
+    window: &'a Window,
+) -> wry::Result<WebView> {
+    builder.build(window)
+}
+
+#[cfg(feature = "desktop")]
 fn file_ext_lowercase(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|s| s.to_ascii_lowercase())
 }
 
+#[cfg(feature = "desktop")]
 fn dispatch_dropped_files(
     backend: &LiveBackend,
     runtime: &Runtime,
@@ -1300,6 +1375,7 @@ fn dispatch_dropped_files(
     }
 }
 
+#[cfg(feature = "desktop")]
 #[allow(clippy::too_many_arguments)]
 fn show_or_wake_window(
     window: &Window,
@@ -1338,6 +1414,7 @@ fn show_or_wake_window(
     *is_visible = true;
 }
 
+#[cfg(feature = "desktop")]
 #[allow(clippy::too_many_arguments)]
 fn handle_close_request(
     window: &Window,
@@ -1366,6 +1443,7 @@ fn handle_close_request(
 /// While hibernating to the tray the main WebView2 is dropped. Playback carried by
 /// browser HTML5 audio would die with it, so pause the backend for a clean state;
 /// native Rust audio keeps playing through hibernation and must not be paused.
+#[cfg(feature = "desktop")]
 fn hibernate_cleanup_on_tray(backend: &LiveBackend, runtime: &Runtime) {
     let b = backend.clone();
     runtime.spawn(async move {
@@ -1384,6 +1462,7 @@ fn hibernate_cleanup_on_tray(backend: &LiveBackend, runtime: &Runtime) {
     });
 }
 
+#[cfg(feature = "desktop")]
 fn toggle_mini_with_webview(
     window: &Window,
     webview: &Option<WebView>,
@@ -1401,6 +1480,7 @@ fn toggle_mini_with_webview(
     }
 }
 
+#[cfg(feature = "desktop")]
 fn apply_mini_mode(
     window: &Window,
     is_mini: &mut bool,
@@ -1426,6 +1506,23 @@ fn apply_mini_mode(
             window.set_inner_size(LogicalSize::new(NORMAL_WIDTH, NORMAL_HEIGHT));
         }
     }
+}
+
+/// Headless fallback compiled when `desktop` feature is disabled.
+#[cfg(not(feature = "desktop"))]
+pub fn run_desktop(
+    runtime: Arc<Runtime>,
+    backend: LiveBackend,
+    server_state: Arc<ServerState>,
+    ticker_handle: JoinHandle<()>,
+    cfg: DesktopConfig,
+) -> Result<(), String> {
+    let _ = (runtime, backend, server_state, cfg);
+    ticker_handle.abort();
+    Err(
+        "native desktop window is disabled in this headless build (compiled without the `desktop` feature). Re-run with `--web` for the HTTP/WebSocket web UI, `mcp` for the MCP stdio server, or `--help` for CLI subcommands."
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -1516,6 +1613,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn ipc_parses_open_login_and_sign_out() {
         let open: WebIpcCommand =
             serde_json::from_str(r#"{"cmd":"open_login"}"#).expect("open_login ipc");
@@ -1552,6 +1650,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn login_url_and_music_host_detection() {
         let ja_url = build_login_url("ja");
         assert!(ja_url.starts_with("https://accounts.google.com/ServiceLogin?"));
@@ -1568,6 +1667,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn collect_auth_session_dedups_by_name_and_domain() {
         let c1 = wry::cookie::Cookie::build(("SAPISID", "abc123"))
             .domain(".youtube.com")
@@ -1591,5 +1691,43 @@ mod tests {
         assert_eq!(session.cookies.len(), 2);
         assert_eq!(session.cookie_value("SAPISID"), Some("abc123"));
         assert_eq!(session.cookie_value("LOGIN_INFO"), Some("tok"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn headless_run_desktop_returns_web_guidance() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-headless-desk-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let backend = LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+            .expect("backend");
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok"));
+        let ticker = rt.spawn(async {});
+        let err = run_desktop(
+            rt,
+            backend,
+            state,
+            ticker,
+            DesktopConfig {
+                initial_axis: AppAxis::Music,
+                initial_mini: false,
+                port: 0,
+                no_tray: true,
+                print_url: false,
+                data_dir: dir.clone(),
+            },
+        )
+        .expect_err("headless run_desktop must return guidance");
+        assert!(err.contains("--web"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

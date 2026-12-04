@@ -15,11 +15,48 @@ pub fn current_process_ram_mb() -> f32 {
     {
         windows_working_set_mb()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_working_set_mb()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         tracing::debug!("current_process_ram_mb: unsupported on this platform");
         0.0
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_working_set_mb() -> f32 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(mb) = parse_proc_status_vm_rss_mb(&status) {
+            return mb;
+        }
+    }
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+        if let Some(mb) = parse_proc_statm_rss_mb(&statm, 4096) {
+            return mb;
+        }
+    }
+    tracing::debug!("current_process_ram_mb: failed to parse /proc/self/status or /proc/self/statm");
+    0.0
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_vm_rss_mb(contents: &str) -> Option<f32> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb as f32 / 1024.0);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_statm_rss_mb(contents: &str, page_size_bytes: u64) -> Option<f32> {
+    let rss_pages: u64 = contents.split_whitespace().nth(1)?.parse().ok()?;
+    Some((rss_pages.saturating_mul(page_size_bytes)) as f32 / (1024.0 * 1024.0))
 }
 
 #[cfg(windows)]
@@ -77,4 +114,38 @@ unsafe extern "system" {
         counters: *mut ProcessMemoryCounters,
         cb: u32,
     ) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_status_vm_rss() {
+        let sample = "\
+Name:\trytm
+State:\tS (sleeping)
+VmSize:\t  512000 kB
+VmRSS:\t   98304 kB
+Threads:\t8
+";
+        let mb = parse_proc_status_vm_rss_mb(sample).expect("VmRSS should parse");
+        assert!((mb - 96.0).abs() < 0.01, "expected 96.0 MiB, got {mb}");
+        assert!(parse_proc_status_vm_rss_mb("Name:\trytm\n").is_none());
+    }
+
+    #[test]
+    fn parses_proc_statm_rss() {
+        let mb = parse_proc_statm_rss_mb("128000 24576 4096 100 0 8000 0\n", 4096)
+            .expect("statm should parse");
+        assert!((mb - 96.0).abs() < 0.01, "expected 96.0 MiB, got {mb}");
+        assert!(parse_proc_statm_rss_mb("128000\n", 4096).is_none());
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn process_ram_is_reported() {
+        let mb = current_process_ram_mb();
+        assert!(mb > 0.5, "expected positive working set, got {mb} MiB");
+    }
 }

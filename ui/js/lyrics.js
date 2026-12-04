@@ -177,6 +177,23 @@
       this.refreshHeader();
     }
 
+    formatSourceLabel(rawSource) {
+      const s = String(rawSource || "").trim();
+      if (!s || s.toLowerCase() === "none") return "";
+      const low = s.toLowerCase();
+      if (low === "lrclib" || low.startsWith("lrclib:")) return "LRCLIB";
+      if (low === "ytmusic" || low === "yt_music" || low === "youtube_music" || low === "youtube-music") return "YT Music";
+      if (low === "lyrics.ovh" || low === "lyrics_ovh" || low === "lyricsovh") return "Lyrics.ovh";
+      if (low.startsWith("youtube:captions")) {
+        const isJa = RYTM.i18n?.getLocale?.() === "ja";
+        const base = isJa ? "YouTube 字幕" : "YouTube Captions";
+        const parts = s.split(":");
+        const lang = parts[2] ? parts.slice(2).join(":") : "";
+        return lang ? `${base} (${lang})` : base;
+      }
+      return s.toUpperCase();
+    }
+
     formatOffset(ms) {
       const sign = ms > 0 ? "+" : "-";
       return `${sign}${(Math.abs(ms) / 1000).toFixed(2)}s`;
@@ -198,7 +215,7 @@
       const pills = isLoading
         ? ""
         : `<span class="tag-pill ${isSynced ? "accent" : ""}">${escapeHtml(isSynced ? syncedLabel : textLabel)}</span>
-          <span class="tag-pill">${escapeHtml(sourceLabel)}</span>`;
+          ${sourceLabel ? `<span class="tag-pill">${escapeHtml(sourceLabel)}</span>` : ""}`;
       return `
         <div class="lyrics-header">
           <strong style="font-size:14px">${escapeHtml(headerLabel)}</strong>
@@ -222,7 +239,7 @@
       const b = this.bundle;
       const isLoading = this.loading && !b;
       const isSynced = Boolean(b && b.synced && Array.isArray(b.lines) && b.lines.length > 0);
-      const sourceLabel = (b && b.source && b.source !== "none") ? b.source.toUpperCase() : "LRCLIB";
+      const sourceLabel = this.formatSourceLabel(b && b.source);
       const headerLabel = isLoading
         ? RYTM.i18n.t("lyrics_loading")
         : (isSynced ? RYTM.i18n.t("lyrics_title") : RYTM.i18n.t("lyrics_unsynced"));
@@ -277,7 +294,7 @@
       const hasPlain = Boolean(b && b.plain && b.plain.trim().length > 0);
 
       const headerLabel = isLoading ? t("lyrics_loading") : (isSynced ? t("lyrics_title") : t("lyrics_unsynced"));
-      const sourceLabel = (b && b.source && b.source !== "none") ? b.source.toUpperCase() : "LRCLIB";
+      const sourceLabel = this.formatSourceLabel(b && b.source);
 
       this.container.innerHTML = `
         ${this.renderHeaderHtml({ headerLabel, isSynced, sourceLabel, isLoading })}

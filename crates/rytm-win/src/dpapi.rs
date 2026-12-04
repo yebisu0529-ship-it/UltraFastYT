@@ -1,21 +1,21 @@
-//! Windows DPAPI storage for the Official YouTube Music login session.
+//! Windows DPAPI and non-Windows sealed file storage for login sessions and secrets.
 //!
 //! Login tokens and cookies are secrets: they must never rest in plaintext
-//! on disk. This module wraps the session JSON in a DPAPI blob
+//! on disk. On Windows this module wraps the session JSON in a DPAPI blob
 //! (`CryptProtectData`, bound to the current Windows user) plus
 //! app-specific entropy ([`SESSION_ENTROPY`]), and parks it in
 //! `<data_dir>/session.dpapi` through a `.part` file + rename, so a reader
 //! never observes a half-written secret.
 //!
-//! The bindings are declared directly against `crypt32`/`kernel32` (zero
+//! The Windows bindings are declared directly against `crypt32`/`kernel32` (zero
 //! Cargo.toml changes), and every DPAPI-allocated output buffer is released
 //! with `LocalFree` via the RAII `LocalMem` guard, so no path can leak or
 //! double-free a returned `pbData`.
 //!
-//! On non-Windows targets [`protect_bytes`] and [`unprotect_bytes`] — and
-//! therefore every save/load that reaches them — fail cleanly with
-//! [`WinError::Ipc`]; `save_encrypted_session` touches nothing on disk in
-//! that case and `delete_encrypted_session` stays an idempotent no-op.
+//! On non-Windows targets (Unix/Linux/macOS), where Win32 DPAPI is unavailable,
+//! blobs are sealed with a user/host/entropy-bound SHA-256 stream + HMAC-SHA256
+//! envelope and written atomically with strict `0o600` owner-only permissions on
+//! Unix so secrets never sit in plaintext or world-readable files on disk.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,7 @@ const SESSION_ENTROPY: &[u8] = b"rytm-ytm-session-v1";
 /// `CRYPTPROTECT_UI_FORBIDDEN`: DPAPI must never open a prompt. The player
 /// is a single-threaded GUI app; a hidden modal dialog is worse than a
 /// clean login failure.
+#[cfg(windows)]
 const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
 
 #[cfg(windows)]
@@ -263,9 +264,22 @@ fn part_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Writes `cipher` to `part` and flushes it to disk; the file is closed on
-/// return, so the caller may rename it.
+/// Writes `cipher` to `part` (restricting mode to `0o600` on Unix) and
+/// flushes it to disk; the file is closed on return, so the caller may rename it.
 fn write_part_file(part: &Path, cipher: &[u8]) -> WinResult<()> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(part)?;
+        std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o600))?;
+        f
+    };
+    #[cfg(not(unix))]
     let mut file = std::fs::File::create(part)?;
     file.write_all(cipher)?;
     file.sync_all()?;
@@ -325,8 +339,8 @@ fn protect_bytes_with_entropy(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>
 }
 
 #[cfg(not(windows))]
-fn protect_bytes_with_entropy(_plain: &[u8], _entropy: &[u8]) -> WinResult<Vec<u8>> {
-    Err(WinError::Ipc("DPAPI is only available on Windows".into()))
+fn protect_bytes_with_entropy(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
+    sealed_fallback::seal(plain, entropy)
 }
 
 /// Encrypts `plain` with DPAPI, bound to the current Windows user and
@@ -377,8 +391,256 @@ fn unprotect_bytes_with_entropy(cipher: &[u8], entropy: &[u8]) -> WinResult<Vec<
 }
 
 #[cfg(not(windows))]
-fn unprotect_bytes_with_entropy(_cipher: &[u8], _entropy: &[u8]) -> WinResult<Vec<u8>> {
-    Err(WinError::Ipc("DPAPI is only available on Windows".into()))
+fn unprotect_bytes_with_entropy(cipher: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
+    sealed_fallback::unseal(cipher, entropy)
+}
+
+#[cfg(any(not(windows), test))]
+mod sealed_fallback {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::error::{WinError, WinResult};
+
+    const MAGIC: &[u8; 8] = b"RYTMSEC1";
+    const NONCE_LEN: usize = 16;
+    const TAG_LEN: usize = 32;
+    const SHA256_K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    const SHA256_H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn seal(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
+        let (enc_key, mac_key) = derive_keys(entropy);
+        let nonce = random_nonce();
+
+        let header_len = MAGIC.len() + NONCE_LEN;
+        let mut out = Vec::with_capacity(header_len + plain.len() + TAG_LEN);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(plain);
+        apply_keystream(&enc_key, &nonce, &mut out[header_len..]);
+
+        let tag = hmac_sha256(&mac_key, &out);
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    pub(super) fn unseal(blob: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
+        let header_len = MAGIC.len() + NONCE_LEN;
+        if blob.len() < header_len + TAG_LEN || &blob[..MAGIC.len()] != MAGIC {
+            return Err(WinError::Ipc(
+                "unsealing non-Windows secret blob failed: invalid or truncated blob".into(),
+            ));
+        }
+        let (body, tag) = blob.split_at(blob.len() - TAG_LEN);
+        let (enc_key, mac_key) = derive_keys(entropy);
+        let expected_tag = hmac_sha256(&mac_key, body);
+        if !ct_eq(tag, &expected_tag) {
+            return Err(WinError::Ipc(
+                "unsealing non-Windows secret blob failed: blob may be corrupt, from another user/host, or use different entropy".into(),
+            ));
+        }
+
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&body[MAGIC.len()..header_len]);
+        let mut plain = body[header_len..].to_vec();
+        apply_keystream(&enc_key, &nonce, &mut plain);
+        Ok(plain)
+    }
+
+    fn derive_keys(entropy: &[u8]) -> ([u8; 32], [u8; 32]) {
+        let mut context = Vec::new();
+        context.extend_from_slice(b"rytm-unix-seal-v1\0");
+        for var in ["USER", "LOGNAME", "USERNAME"] {
+            if let Ok(val) = std::env::var(var) {
+                if !val.is_empty() {
+                    context.extend_from_slice(var.as_bytes());
+                    context.push(b'=');
+                    context.extend_from_slice(val.as_bytes());
+                    context.push(0);
+                }
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            context.extend_from_slice(home.to_string_lossy().as_bytes());
+            context.push(0);
+        }
+        if let Ok(machine_id) = std::fs::read("/etc/machine-id") {
+            let slice = &machine_id[..machine_id.len().min(64)];
+            context.extend_from_slice(slice);
+            context.push(0);
+        }
+        context.extend_from_slice(&(entropy.len() as u64).to_le_bytes());
+        context.extend_from_slice(entropy);
+
+        let master = sha256(&context);
+        let enc_key = hmac_sha256(&master, b"enc-v1");
+        let mac_key = hmac_sha256(&master, b"mac-v1");
+        (enc_key, mac_key)
+    }
+
+    fn random_nonce() -> [u8; NONCE_LEN] {
+        #[cfg(unix)]
+        {
+            use std::io::Read as _;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let mut buf = [0u8; NONCE_LEN];
+                if f.read_exact(&mut buf).is_ok() {
+                    return buf;
+                }
+            }
+        }
+        let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let stack_addr = (&seq as *const u64) as usize as u64;
+        let mut seed = Vec::with_capacity(40);
+        seed.extend_from_slice(&nanos.to_le_bytes());
+        seed.extend_from_slice(&pid.to_le_bytes());
+        seed.extend_from_slice(&seq.to_le_bytes());
+        seed.extend_from_slice(&stack_addr.to_le_bytes());
+        let digest = sha256(&seed);
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&digest[..NONCE_LEN]);
+        nonce
+    }
+
+    fn apply_keystream(enc_key: &[u8; 32], nonce: &[u8; NONCE_LEN], buf: &mut [u8]) {
+        let mut counter: u32 = 0;
+        let mut input = [0u8; 32 + NONCE_LEN + 4];
+        input[..32].copy_from_slice(enc_key);
+        input[32..32 + NONCE_LEN].copy_from_slice(nonce);
+        for chunk in buf.chunks_mut(32) {
+            input[32 + NONCE_LEN..].copy_from_slice(&counter.to_le_bytes());
+            let block = sha256(&input);
+            for (b, k) in chunk.iter_mut().zip(block.iter()) {
+                *b ^= *k;
+            }
+            counter = counter.wrapping_add(1);
+        }
+    }
+
+    fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut key_block = [0u8; 64];
+        if key.len() > 64 {
+            let hashed = sha256(key);
+            key_block[..32].copy_from_slice(&hashed);
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= key_block[i];
+            opad[i] ^= key_block[i];
+        }
+
+        let mut inner = Vec::with_capacity(64 + data.len());
+        inner.extend_from_slice(&ipad);
+        inner.extend_from_slice(data);
+        let inner_digest = sha256(&inner);
+
+        let mut outer = [0u8; 64 + 32];
+        outer[..64].copy_from_slice(&opad);
+        outer[64..].copy_from_slice(&inner_digest);
+        sha256(&outer)
+    }
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        let mut h = SHA256_H0;
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+
+        let rem = data.len() % 64;
+        let pad_len = if rem < 56 { 56 - rem } else { 120 - rem };
+        let mut padded = Vec::with_capacity(data.len() + pad_len + 8);
+        padded.extend_from_slice(data);
+        padded.push(0x80);
+        padded.resize(padded.len() + pad_len - 1, 0);
+        padded.extend_from_slice(&bit_len.to_be_bytes());
+
+        for block in padded.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                let off = i * 4;
+                w[i] = u32::from_be_bytes([
+                    block[off],
+                    block[off + 1],
+                    block[off + 2],
+                    block[off + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(SHA256_K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            for (acc, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *acc = acc.wrapping_add(delta);
+            }
+        }
+
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
 }
 
 /// Decrypts a blob produced by [`protect_bytes`] on the same Windows user
@@ -486,12 +748,98 @@ mod tests {
 
     #[test]
     #[cfg(not(windows))]
-    fn dpapi_off_windows_returns_clean_error() {
-        let err = protect_bytes(b"secret").expect_err("must fail off Windows");
-        assert!(err.to_string().contains("DPAPI is only available on Windows"));
-        assert!(unprotect_bytes(b"cipher").is_err());
-        // Save must fail before touching the filesystem.
-        assert!(save_encrypted_session(Path::new("unused-dir"), b"x").is_err());
+    fn non_windows_round_trip_and_entropy_isolation() {
+        let plain = b"{\"access_token\":\"ya29.tok\",\"refresh_token\":\"1//ref\"}".to_vec();
+
+        let cipher = protect_bytes(&plain).expect("non-Windows protect must succeed");
+        assert!(!cipher.is_empty());
+        assert_ne!(cipher, plain, "stored bytes must be sealed, not plaintext");
+        assert!(
+            !cipher.windows(b"ya29.tok".len()).any(|w| w == b"ya29.tok"),
+            "plaintext secret must not appear verbatim in sealed blob"
+        );
+
+        let again = protect_bytes(&plain).expect("second protect");
+        assert_ne!(cipher, again, "sealed output must use a fresh nonce");
+
+        let back = unprotect_bytes(&cipher).expect("non-Windows unprotect must succeed");
+        assert_eq!(back, plain);
+
+        let mut tampered = cipher.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xFF;
+        assert!(unprotect_bytes(&tampered).is_err());
+        assert!(unprotect_bytes(&[]).is_err());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn non_windows_session_and_blob_files_use_strict_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-unix-blob-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(load_encrypted_session(&dir).expect("load").is_none());
+
+        let first = br#"{"access_token":"tok-unix-1"}"#;
+        save_encrypted_session(&dir, first).expect("save session");
+        let path = session_file_path(&dir);
+        let on_disk = std::fs::read(&path).expect("session file exists");
+        assert_ne!(on_disk, first);
+        assert!(!on_disk.windows(b"tok-unix-1".len()).any(|w| w == b"tok-unix-1"));
+        assert!(!part_path(&path).exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret session file must be owner read/write only");
+        }
+
+        assert_eq!(
+            load_encrypted_session(&dir).expect("load").expect("present"),
+            first
+        );
+
+        let custom_file = "ai-secrets.dpapi";
+        let payload = br#"{"api_keys":{"openai_api":"sk-unix-test"}}"#;
+        save_encrypted_blob(&dir, custom_file, b"ent-a", payload).expect("save custom blob");
+        assert_eq!(
+            load_encrypted_blob(&dir, custom_file, b"ent-a")
+                .expect("load custom blob")
+                .expect("present"),
+            payload
+        );
+        assert!(
+            load_encrypted_blob(&dir, custom_file, b"ent-b").is_err(),
+            "wrong entropy must fail cleanly"
+        );
+
+        delete_encrypted_blob(&dir, custom_file).expect("delete custom");
+        delete_encrypted_session(&dir).expect("delete session");
+        assert!(load_encrypted_session(&dir).expect("load after delete").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_fallback_round_trip_tamper_and_entropy_isolation() {
+        let plain = br#"{"api_keys":{"openai_api":"sk-fallback-secret"}}"#;
+        let c1 = sealed_fallback::seal(plain, b"ent-1").expect("seal");
+        let c2 = sealed_fallback::seal(plain, b"ent-1").expect("seal again");
+        assert_ne!(c1, c2);
+        assert!(!c1.windows(b"sk-fallback-secret".len()).any(|w| w == b"sk-fallback-secret"));
+        assert_eq!(sealed_fallback::unseal(&c1, b"ent-1").expect("unseal"), plain);
+        assert!(sealed_fallback::unseal(&c1, b"ent-2").is_err());
+
+        let mut flipped = c1.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        assert!(sealed_fallback::unseal(&flipped, b"ent-1").is_err());
+        assert!(sealed_fallback::unseal(b"too-short", b"ent-1").is_err());
     }
 
     #[test]
