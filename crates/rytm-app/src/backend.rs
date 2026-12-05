@@ -9262,7 +9262,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_handle_rpc_lists_18_tools_and_4_resources() {
+    async fn mcp_handle_rpc_lists_19_tools_and_4_resources() {
         let dir = std::env::temp_dir().join(format!(
             "rytm-app-mcp-rpc-test-{}-{}",
             std::process::id(),
@@ -9285,7 +9285,7 @@ mod tests {
             .expect("jsonrpc response");
         assert_eq!(
             tools_resp["result"]["tools"].as_array().map(Vec::len),
-            Some(18)
+            Some(19)
         );
 
         let resources_resp = backend

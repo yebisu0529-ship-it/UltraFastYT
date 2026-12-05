@@ -1,12 +1,14 @@
+<p align="center"><img src="assets/cover.png" alt="UltraFastYT — Rust Native YouTube Music &amp; 4K Cinema Client" width="100%"></p>
+
 # UltraFastYT (`YT & YTM UltraFast`)
 
-Lightweight native Windows desktop client for YouTube Music & YouTube Cinema, written in Rust (`UltraFastYT.exe`, plus `rytm.cmd` / `ryt.cmd` CLI shims). Audiophile-grade playback, Zero-Gap Synced HD/4K Cinema, 12 Themes Studio, and a bilingual EN/JA WebView2 shell.
+Native Rust audio and synced 4K YouTube Cinema for Windows, macOS, and Linux. [App icon](assets/icon-512.png) · [Features](#what-is-ultrafastyt)
 
 日本語 README: [README.ja.md](README.ja.md)
 
 ## What is UltraFastYT?
 
-UltraFastYT (`rytm`) is a native Windows YouTube Music & YouTube Cinema client. The audio pipeline runs in native Rust, and the UI runs in an ultra-light WebView2 shell.
+UltraFastYT (`rytm`) is a desktop client for YouTube Music and YouTube. Its native Rust audio engine uses WSOLA to preserve pitch when you change playback speed. In-Frame YouTube Cinema keeps video, playback controls, and browsing in one view. AI Copilot shows its actions in a compact trace. The three-column Lyrics Stage shows synced lyrics and the queue in playback order. You can also enable Official MV playback.
 
 - **Native Windows GUI & single-instance guard**: `UltraFastYT.exe` builds with an embedded multi-resolution icon (`ultrafastyt.ico`) and the Windows GUI subsystem (`windows_subsystem = "windows"` in release) so desktop launches pop zero console windows, while CLI flags (`--help`, `--version`, `--web`, `--print-url`) and subcommands (`play`, `pause`, `next`, `prev`, `status`, `search`, `yt`) attach to the parent console (also callable via `rytm.cmd` and `ryt.cmd`). Re-launching while already running focuses the existing window instead of spawning a duplicate (`--web` servers can run alongside).
 - **Audiophile native audio engine**: `symphonia` + `rusty-opus` SIMD 48 kHz Opus decoding (`1:1` bit-exact pass-through at 48 kHz or `Rubato` FFT64 resampling), 10-band `f64` parametric EQ with 5 Hz DC blocker, BS2B Crossfeed, ITU-R BS.1770-4 Annex 2 48-tap (12x4 polyphase) FIR 4x True-Peak Limiter (`-1.0 dBTP`), Momentary/Short-Term LUFS + True-Peak metering, 60 dB perceptual logarithmic volume curve, live Signal Path inspector, Sleep Timer with smooth fade-out, local audio file drop playback, repeat mode cycling (`off -> all -> one`), and gapless / equal-power crossfade playback.

@@ -135,9 +135,18 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
 
     if let Some(command) = args.command {
         match command {
-            cli::CliCommand::Mcp { url, token } => {
+            cli::CliCommand::Mcp {
+                url,
+                token,
+                no_ui_tools,
+            } => {
                 let client = mcp::McpBridgeClient::discover_or_lazy(Some(&data_dir), url, token);
-                return runtime.block_on(mcp::run_stdio_server(client));
+                return runtime.block_on(mcp::run_stdio_server_with_options(
+                    client,
+                    mcp::McpServerOptions {
+                        include_ui_tools: !no_ui_tools,
+                    },
+                ));
             }
             cli::CliCommand::Install {
                 install_dir,

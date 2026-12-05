@@ -127,6 +127,9 @@ pub enum CliCommand {
         /// Auth token for the target rytm server (defaults to instance.json).
         #[arg(long)]
         token: Option<String>,
+        /// Disable Browser-Use UI DOM automation tools (`ui_snapshot`, `ui_act`) and `ultrafastyt://ui/tree`.
+        #[arg(long)]
+        no_ui_tools: bool,
     },
     /// Run a natural-language task via the built-in AI assistant.
     Ai {
@@ -1526,8 +1529,16 @@ mod tests {
             Some(CliCommand::Mcp {
                 url: Some("http://127.0.0.1:41234".into()),
                 token: Some("tok-123".into()),
+                no_ui_tools: false,
             })
         );
+
+        let headless = CliArgs::try_parse_from(["rytm", "mcp", "--no-ui-tools"])
+            .expect("headless mcp parses");
+        assert!(matches!(
+            headless.command,
+            Some(CliCommand::Mcp { no_ui_tools: true, .. })
+        ));
 
         let ai_before = CliArgs::try_parse_from([
             "rytm",
@@ -1895,6 +1906,7 @@ mod tests {
             &CliCommand::Mcp {
                 url: None,
                 token: None,
+                no_ui_tools: false,
             },
             false,
         )

@@ -45,7 +45,10 @@
       </nav>
 
       <div class="titlebar-right">
-        <button class="btn btn-sm ai-copilot-btn" id="aiCopilotBtn" type="button" data-i18n="ai_copilot" title="AI Copilot (Ctrl+J)" data-i18n-title="titlebar_ai_copilot" aria-haspopup="dialog" aria-controls="rytmAiDrawer">AI Copilot</button>
+        <button class="btn btn-sm ai-copilot-btn" id="aiCopilotBtn" type="button" title="AI Copilot (Ctrl+J)" data-i18n-title="titlebar_ai_copilot" aria-haspopup="dialog" aria-controls="rytmAiDrawer" aria-expanded="false">
+          <svg class="copilot-sparkle-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2Z"/></svg>
+          <span data-i18n="ai_copilot">AI Copilot</span>
+        </button>
         <div class="theme-studio-anchor" id="themeStudioAnchor">
           <button class="tb-pill-btn theme-quick-btn" id="themeQuickBtn" type="button" title="Theme Studio" data-i18n-title="titlebar_theme_studio" aria-haspopup="dialog" aria-expanded="false">
             <span class="theme-swatch-dot" aria-hidden="true"></span>
@@ -87,6 +90,13 @@
     <!-- Main Workspace -->
     <div class="workspace">
       <aside class="sidebar">
+        <div class="sidebar-copilot-slot">
+          <button class="nav-item nav-item-copilot" id="sidebarAiCopilotBtn" type="button" title="AI Copilot (Ctrl+J)" data-i18n-title="titlebar_ai_copilot" aria-haspopup="dialog" aria-controls="rytmAiDrawer" aria-expanded="false">
+            <svg class="copilot-sparkle-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2Z"/></svg>
+            <span data-i18n="ai_copilot">AI Copilot</span>
+            <span class="nav-badge copilot-kbd-badge">Ctrl+J</span>
+          </button>
+        </div>
         <div class="nav-scroll" id="musicNav">
           <div class="nav-section" data-i18n="nav_discover">Discover</div>
           <button class="nav-item active" data-view="home" type="button" title="Listen Now" data-i18n-title="nav_home">

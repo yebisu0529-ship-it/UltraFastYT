@@ -20,13 +20,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
 
+use crate::mcp::{self, McpBridgeClient, ToolError};
+
 const MAX_TOOL_OUTPUT_BYTES: usize = 12 * 1024;
 const MAX_STEP_DETAIL_BYTES: usize = 2 * 1024;
 const LOCAL_API_TIMEOUT: Duration = Duration::from_secs(30);
-const UI_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_EXEC_TIMEOUT: Duration = Duration::from_secs(180);
-const DEFAULT_MAX_UI_ELEMENTS: u64 = 120;
+const HEADLESS_TOOLS: &str = "Operate headlessly using only direct UltraFastYT tools: search_music, enqueue_tracks, play_music, search_youtube, play_youtube_video, control_playback, get_player_state, get_charts, get_lyrics, list_playlists, create_playlist, add_to_playlist, remove_from_playlist, delete_playlist, set_eq, and set_theme.";
+const QUEUE_GUIDANCE: &str = "Use enqueue_tracks to curate a queue in one call. For a fresh queue that starts immediately, pass clear_first: true and play_now: true. Never open search modals or drive the DOM.";
 
 #[cfg(windows)]
 fn apply_no_window(cmd: &mut Command) {
@@ -139,15 +141,15 @@ pub fn build_system_prompt() -> String {
         "You are the UltraFastYT built-in AI Copilot controlling a dual-axis Rust desktop player (YouTube Music audio axis and YouTube Cinema video axis).",
         "",
         "Core operating rules:",
-        "1. Playlists (YouTube Music cloud & local): When asked to build a playlist from a mood, artist, genre, or topic prompt, first search real tracks with `search_music` or `get_charts`, collect concrete `video_ids`, and call `create_playlist` with those `video_ids`. Use `target: \"youtube_cloud\"` when the user asks for a YouTube / cloud playlist and the account is signed in; if the account is signed out, explain that clearly (or offer/use `target: \"local\"` if appropriate) instead of pretending a cloud playlist was created.",
-        "2. Browser-Use UI control: When asked to inspect or drive the app UI (navigation tabs, visual cards, queue/AI drawers, custom theme studio, etc.), follow the Browser-Use pattern: call `ui_snapshot` to read visible interactive elements and their `ref` IDs, call `ui_act` (`click`, `type`, `select`, `scroll`, `navigate`, `wait`), and verify the resulting UI state.",
-        "3. Playback, EQ & themes: Use `play_music`, `play_youtube_video`, `control_playback`, `get_player_state`, `set_eq`, and `set_theme` directly rather than guessing state.",
-        "4. Accuracy & security: Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language with what was actually executed.",
+        "Playlists (YouTube Music cloud & local): When asked to build a playlist from a mood, artist, genre, or topic prompt, first search real tracks with `search_music` or `get_charts`, collect concrete `video_ids`, and call `create_playlist` with those `video_ids`. Use `target: \"youtube_cloud\"` when the user asks for a YouTube / cloud playlist and the account is signed in; if the account is signed out, explain that clearly (or offer/use `target: \"local\"` if appropriate) instead of pretending a cloud playlist was created.",
+        HEADLESS_TOOLS,
+        QUEUE_GUIDANCE,
+        "Accuracy & security: Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language with what was actually executed.",
     ]
     .join("\n")
 }
 
-/// Focused tool schemas exposed to the AI model across music, cinema, playlists, DSP/theme, and Browser-Use UI.
+/// Headless tool schemas for music, cinema, queues, playlists, EQ, and themes.
 pub fn agent_tool_specs() -> Vec<AiToolSpec> {
     vec![
         AiToolSpec {
@@ -219,6 +221,15 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                     "append_queue": { "type": "boolean", "description": "If true, append to Up Next queue instead of replacing playback." },
                     "position_ms": { "type": "integer", "description": "Optional start position in milliseconds." }
                 }
+            }),
+        },
+        AiToolSpec {
+            name: "enqueue_tracks".to_string(),
+            description: "Add tracks to the playback queue by video ID or YouTube Music search query."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": mcp::enqueue_tracks_properties(),
             }),
         },
         AiToolSpec {
@@ -363,6 +374,17 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
             }),
         },
         AiToolSpec {
+            name: "delete_playlist".to_string(),
+            description: "Delete a local playlist.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "playlist_id": { "type": "string", "description": "Local playlist ID." }
+                },
+                "required": ["playlist_id"]
+            }),
+        },
+        AiToolSpec {
             name: "set_eq".to_string(),
             description: "Update the 10-band equalizer and DSP settings (preset name, bands_db, loudness_norm, bass_boost, crossfeed, pure_direct)."
                 .to_string(),
@@ -414,50 +436,6 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                         "description": "Optional Custom Theme Extension fields (enabled, accent_hex, accent_secondary_hex, canvas_hex, surface_alpha, wallpaper_alpha, wallpaper_blur_px, wallpaper_fit, custom_css)."
                     }
                 }
-            }),
-        },
-        AiToolSpec {
-            name: "ui_snapshot".to_string(),
-            description: "Inspect the live Browser-Use DOM tree of visible interactive controls, active axis/view, and now-playing bar."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "max_elements": {
-                        "type": "integer",
-                        "description": "Maximum interactive elements to return (1..500, default 120)."
-                    }
-                }
-            }),
-        },
-        AiToolSpec {
-            name: "ui_act".to_string(),
-            description: "Execute a Browser-Use action against the live UI DOM (click, type, select, scroll, navigate, wait) and return the updated snapshot."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["click", "type", "select", "scroll", "navigate", "wait"],
-                        "description": "UI action type."
-                    },
-                    "ref": { "type": ["integer", "string"], "description": "Element ref number from ui_snapshot." },
-                    "selector": { "type": "string", "description": "Optional CSS selector fallback." },
-                    "match_text": { "type": "string", "description": "Optional visible text/label match for click." },
-                    "text": { "type": "string", "description": "Text to enter (for type) or match." },
-                    "submit": { "type": "boolean", "description": "Press Enter / submit form after typing." },
-                    "value": { "type": "string", "description": "Option value (for select)." },
-                    "label": { "type": "string", "description": "Option label (for select)." },
-                    "axis": { "type": "string", "enum": ["music", "youtube"], "description": "Target axis (for navigate)." },
-                    "view": { "type": "string", "description": "Target view/tab name (for navigate)." },
-                    "target": { "type": "string", "description": "Scroll container CSS selector (for scroll)." },
-                    "delta_y": { "type": "number", "description": "Vertical scroll delta in px (for scroll)." },
-                    "delta_x": { "type": "number", "description": "Horizontal scroll delta in px (for scroll)." },
-                    "to": { "type": "string", "enum": ["top", "bottom"], "description": "Scroll shortcut (for scroll)." },
-                    "ms": { "type": "integer", "description": "Wait duration in ms (0..5000, for wait)." }
-                },
-                "required": ["action"]
             }),
         },
     ]
@@ -948,8 +926,10 @@ fn toml_quote_str(raw: &str) -> String {
 fn build_codex_system_prompt() -> String {
     [
         "You are the UltraFastYT built-in AI Copilot powered by OpenAI Codex.",
-        "Always operate UltraFastYT using the `ultrafastyt` MCP server tools (search_music, search_youtube, get_charts, get_lyrics, play_music, play_youtube_video, control_playback, get_player_state, list_playlists, create_playlist, add_to_playlist, remove_from_playlist, delete_playlist, set_eq, set_theme, ui_snapshot, ui_act).",
-        "Do NOT run shell commands or edit files when MCP tools can fulfill the user's request.",
+        "Operate UltraFastYT headlessly through the ultrafastyt MCP server.",
+        HEADLESS_TOOLS,
+        QUEUE_GUIDANCE,
+        "Never call run_ai_task recursively. Never run shell commands or edit files when MCP tools can fulfill the user's request.",
         "Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language.",
     ]
     .join("\n")
@@ -984,7 +964,7 @@ fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> V
     args.push("-c".into());
     args.push(format!("mcp_servers.ultrafastyt.command={}", toml_quote_str(&mcp_cmd_str)).into());
     args.push("-c".into());
-    args.push(r#"mcp_servers.ultrafastyt.args=["mcp"]"#.into());
+    args.push(r#"mcp_servers.ultrafastyt.args=["mcp","--no-ui-tools"]"#.into());
     args.push("-c".into());
     args.push(r#"mcp_servers.ultrafastyt.env_vars=["RYTM_MCP_URL","RYTM_MCP_TOKEN"]"#.into());
     args.push("-c".into());
@@ -1439,6 +1419,7 @@ async fn execute_tool_call(
             .await
         }
         "play_music" => execute_play_music(http, base_url, api_token, args).await,
+        "enqueue_tracks" => execute_enqueue_tracks(http, base_url, api_token, args).await,
         "play_youtube_video" => execute_play_youtube(http, base_url, api_token, args).await,
         "control_playback" => execute_control_playback(http, base_url, api_token, args).await,
         "get_player_state" => {
@@ -1459,34 +1440,46 @@ async fn execute_tool_call(
         "remove_from_playlist" => {
             execute_remove_from_playlist(http, base_url, api_token, args).await
         }
-        "set_eq" => execute_set_eq(http, base_url, api_token, args).await,
-        "set_theme" => execute_set_theme(http, base_url, api_token, args).await,
-        "ui_snapshot" => {
-            let max_elements = args
-                .get("max_elements")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_MAX_UI_ELEMENTS)
-                .clamp(1, 500);
-            let body = json!({
-                "action": {
-                    "type": "snapshot",
-                    "maxElements": max_elements,
-                }
-            });
+        "delete_playlist" => {
+            let playlist_id = encode_path_segment(req_str(args, "playlist_id")?);
             local_request(
                 http,
-                Method::POST,
-                &format!("{base_url}/api/ui/command"),
+                Method::DELETE,
+                &format!("{base_url}/api/library/playlists/{playlist_id}"),
                 api_token,
                 &[],
-                Some(body),
-                UI_COMMAND_TIMEOUT,
+                None,
+                LOCAL_API_TIMEOUT,
             )
             .await
         }
-        "ui_act" => execute_ui_act(http, base_url, api_token, args).await,
+        "set_eq" => execute_set_eq(http, base_url, api_token, args).await,
+        "set_theme" => execute_set_theme(http, base_url, api_token, args).await,
+        "ui_snapshot" | "ui_act" => Err(
+            "UI DOM automation is disabled in Copilot; use direct headless playback, queue, search, playlist, EQ, and theme tools instead."
+                .to_string(),
+        ),
         unknown => Err(format!("unknown tool '{unknown}'")),
     }
+}
+
+async fn execute_enqueue_tracks(
+    http: &Client,
+    base_url: &str,
+    api_token: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let args = args
+        .as_object()
+        .ok_or_else(|| "enqueue_tracks arguments must be an object".to_string())?;
+    let bridge = McpBridgeClient::with_http_client(
+        http.clone(),
+        base_url.to_string(),
+        api_token.to_string(),
+    );
+    mcp::tool_enqueue_tracks(args, &bridge)
+        .await
+        .map_err(ToolError::into_message)
 }
 
 async fn execute_play_music(
@@ -2118,43 +2111,6 @@ async fn execute_set_theme(
     .await
 }
 
-async fn execute_ui_act(
-    http: &Client,
-    base_url: &str,
-    api_token: &str,
-    args: &Value,
-) -> Result<Value, String> {
-    let action_type = req_str(args, "action")?;
-    let mut action = serde_json::Map::new();
-    action.insert("type".to_string(), json!(action_type));
-
-    copy_if_present(args, &mut action, "ref", "ref");
-    copy_if_present(args, &mut action, "selector", "selector");
-    copy_if_present(args, &mut action, "match_text", "matchText");
-    copy_if_present(args, &mut action, "text", "text");
-    copy_if_present(args, &mut action, "submit", "submit");
-    copy_if_present(args, &mut action, "value", "value");
-    copy_if_present(args, &mut action, "label", "label");
-    copy_if_present(args, &mut action, "axis", "axis");
-    copy_if_present(args, &mut action, "view", "view");
-    copy_if_present(args, &mut action, "target", "target");
-    copy_if_present(args, &mut action, "delta_y", "deltaY");
-    copy_if_present(args, &mut action, "delta_x", "deltaX");
-    copy_if_present(args, &mut action, "to", "to");
-    copy_if_present(args, &mut action, "ms", "ms");
-
-    local_request(
-        http,
-        Method::POST,
-        &format!("{base_url}/api/ui/command"),
-        api_token,
-        &[],
-        Some(json!({ "action": Value::Object(action) })),
-        UI_COMMAND_TIMEOUT,
-    )
-    .await
-}
-
 async fn search_first_music_track(
     http: &Client,
     base_url: &str,
@@ -2296,19 +2252,6 @@ fn string_array_arg(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn copy_if_present(
-    src: &Value,
-    dst: &mut serde_json::Map<String, Value>,
-    src_key: &str,
-    dst_key: &str,
-) {
-    if let Some(val) = src.get(src_key)
-        && !val.is_null()
-    {
-        dst.insert(dst_key.to_string(), val.clone());
-    }
-}
-
 fn normalize_privacy(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "public" => "public",
@@ -2387,7 +2330,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_tool_specs_have_unique_names_and_valid_schemas() {
+    fn agent_tool_specs_include_expected_tools() {
         let specs = agent_tool_specs();
         let mut names = HashSet::new();
         for spec in &specs {
@@ -2420,6 +2363,7 @@ mod tests {
             "get_charts",
             "get_lyrics",
             "play_music",
+            "enqueue_tracks",
             "play_youtube_video",
             "control_playback",
             "get_player_state",
@@ -2427,13 +2371,15 @@ mod tests {
             "create_playlist",
             "add_to_playlist",
             "remove_from_playlist",
+            "delete_playlist",
             "set_eq",
             "set_theme",
-            "ui_snapshot",
-            "ui_act",
         ] {
             assert!(names.contains(expected), "missing expected tool: {expected}");
         }
+
+        assert!(!names.contains("ui_snapshot"));
+        assert!(!names.contains("ui_act"));
 
         let create_pl = specs
             .iter()
@@ -2444,6 +2390,78 @@ mod tests {
         assert!(props.get("privacy").is_some());
         assert!(props.get("video_ids").is_some());
         assert!(props.get("queries").is_some());
+    }
+
+    #[tokio::test]
+    async fn execute_enqueue_tracks_adds_resolved_tracks_to_queue() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        let http = Client::builder().no_proxy().build().unwrap();
+        let result = execute_tool_call(
+            &http,
+            &base_url,
+            "mock-tok",
+            &AiToolCall {
+                id: "enqueue".to_string(),
+                name: "enqueue_tracks".to_string(),
+                arguments: json!({ "queries": ["Nujabes"], "play_now": true, "clear_first": true }),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result["added_count"], 1);
+        assert_eq!(result["queue"]["items"][0]["id"], "vid_nujabes_1");
+        let calls = state.calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "clear-queue");
+        assert_eq!(calls[1].0, "enqueue");
+        assert_eq!(calls[1].1["play_now"], true);
+    }
+
+    #[tokio::test]
+    async fn execute_enqueue_tracks_preserves_queue_on_search_failure() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        let http = Client::builder().no_proxy().build().unwrap();
+        for (query, expected_error) in [
+            ("missing", "no tracks could be resolved to enqueue"),
+            ("unavailable", "search unavailable"),
+        ] {
+            let error = execute_enqueue_tracks(
+                &http,
+                &base_url,
+                "mock-tok",
+                &json!({ "queries": [query], "clear_first": true }),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains(expected_error), "{error}");
+        }
+        assert!(state.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_tool_rejects_ui_automation() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        let http = Client::builder().no_proxy().build().unwrap();
+        for name in ["ui_snapshot", "ui_act"] {
+            let error = execute_tool_call(
+                &http,
+                &base_url,
+                "mock-tok",
+                &AiToolCall {
+                    id: name.to_string(),
+                    name: name.to_string(),
+                    arguments: json!({ "action": "click" }),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "UI DOM automation is disabled in Copilot; use direct headless playback, queue, search, playlist, EQ, and theme tools instead."
+            );
+        }
+        assert!(state.calls.lock().is_empty());
     }
 
     #[test]
@@ -2465,14 +2483,15 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_includes_playlist_and_browser_use_guidance_without_secrets() {
+    fn system_prompt_includes_headless_tools_without_ui_automation_or_secrets() {
         let prompt = build_system_prompt();
         assert!(prompt.contains("search_music"));
         assert!(prompt.contains("get_charts"));
         assert!(prompt.contains("create_playlist"));
         assert!(prompt.contains("youtube_cloud"));
-        assert!(prompt.contains("ui_snapshot"));
-        assert!(prompt.contains("ui_act"));
+        assert!(prompt.contains("enqueue_tracks"));
+        assert!(!prompt.contains("ui_snapshot"));
+        assert!(!prompt.contains("ui_act"));
         assert!(!prompt.contains("X-Rytm-Token"));
         assert!(!prompt.contains("sk-"));
     }
@@ -2723,7 +2742,15 @@ mod tests {
         assert!(joined
             .iter()
             .any(|a| a == r#"mcp_servers.ultrafastyt.default_tools_approval_mode="approve""#));
+        assert!(joined
+            .iter()
+            .any(|a| a == r#"mcp_servers.ultrafastyt.args=["mcp","--no-ui-tools"]"#));
         assert_eq!(joined.last().map(String::as_str), Some("-"));
+
+        let prompt = build_codex_system_prompt();
+        assert!(prompt.contains("enqueue_tracks"));
+        assert!(!prompt.contains("ui_snapshot"));
+        assert!(!prompt.contains("ui_act"));
     }
 
     #[tokio::test]

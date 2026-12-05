@@ -1,12 +1,14 @@
+<p align="center"><img src="assets/cover.png" alt="UltraFastYT — Rust Native YouTube Music &amp; 4K Cinema Client" width="100%"></p>
+
 # UltraFastYT (`YT & YTM UltraFast`)
 
-Rust製の軽量ネイティブWindows向け YouTube Music & YouTube シネマクライアント (`UltraFastYT.exe` および CLI 用ラッパー `rytm.cmd` / `ryt.cmd`)。オーディオファイル志向の高音質再生、ゼロギャップ同期 HD/4K シネマ、12テーマスタジオ、日英両対応の WebView2 UI を備えます。
+Windows、macOS、Linux 向け。Rust 製のネイティブ音声エンジンと同期 4K YouTube シネマを搭載。 [アイコン](assets/icon-512.png) · [機能](#ultrafastyt-とは)
 
 English README: [README.md](README.md)
 
 ## UltraFastYT とは
 
-UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouTube Music & YouTube シネマクライアントです。音声パイプラインはネイティブ Rust で、UI は軽量な WebView2 シェル上で動作します。
+UltraFastYT (`rytm`) は YouTube Music と YouTube を再生できるデスクトップアプリです。Rust 製の音声エンジンは WSOLA で音程を保ったまま再生速度を変えられます。In-Frame YouTube シネマでは映像、再生操作、ブラウジングを同じ画面で扱えます。AI コパイロットの操作は簡潔な履歴で確認できます。3列の Lyrics Stage では同期歌詞と再生順のキューを表示します。Official MV（公式 MV）は必要に応じて有効にできます。
 
 - **コンソールポップアップ無しのネイティブ GUI & 単一インスタンス制御**: `UltraFastYT.exe` は 256px 対応アイコン (`ultrafastyt.ico`) と Windows GUI サブシステム (`windows_subsystem = "windows"`) を採用し、GUI 起動時に黒いコンソール画面を開きません。`--help` / `--version` / `--web` / `--print-url` やサブコマンド (`play` / `pause` / `next` / `prev` / `status` / `search` / `yt`) 実行時のみ親コンソールへアタッチします（`rytm.cmd` / `ryt.cmd` からも利用可能）。すでに起動中の場合は重複起動せず既存ウィンドウを前面に表示します（`--web` サーバーは併用可能）。
 - **オーディオファイル向けネイティブ音声エンジン**: `symphonia` + `rusty-opus` SIMD による 48 kHz Opus デコード（48 kHz `1:1` パススルーおよび `Rubato` FFT64 リサンプリング）、5 Hz DC ブロッカー付き10バンド `f64` パラメトリック EQ、BS2B クロスフィード、ITU-R BS.1770-4 Annex 2 準拠 48タップ (12x4 ポリフェーズ) FIR 4倍オーバーサンプリング True-Peak リミッター (`-1.0 dBTP`)、Momentary/Short-Term LUFS + True-Peak メーター、60 dB 聴感対数ボリュームカーブ、ライブ Signal Path インスペクター、フェードアウト付きスリープタイマー、ローカル音声ファイルのドラッグ&ドロップ再生、リピート切替 (`off -> all -> one`)、ギャップレス / 等パワー・クロスフェード再生。

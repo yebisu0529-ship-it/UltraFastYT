@@ -242,6 +242,11 @@ else
         mkdir -p -- "$icons/${rel%/*}"
         install -m 644 -- "$png" "$icons/$rel"
     done
+    if [[ $local_mode == 1 && -n $repo && -f $repo/assets/icon-256.png &&
+        ! -f $source_dir/share/icons/hicolor/256x256/apps/ultrafastyt.png ]]; then
+        mkdir -p -- "$icons/256x256/apps"
+        install -m 644 -- "$repo/assets/icon-256.png" "$icons/256x256/apps/ultrafastyt.png"
+    fi
 
     # Exec quoting is parsed after the desktop-entry string escapes.
     desktop_exec=$(printf '%s' "$bin_dir/UltraFastYT" | sed -e 's/\\/\\\\\\\\/g' -e 's/["$\x60]/\\\\&/g' -e 's/%/%%/g')

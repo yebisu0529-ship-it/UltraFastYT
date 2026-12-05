@@ -99,6 +99,8 @@
     repeatOptimisticUntil: 0,
     repeatOptimisticValue: null,
     stageLyricsFocus: null,
+    stageQueueCollapsed: readStagePreference("rytm_stage_queue_collapsed"),
+    stageMvOptIn: readStagePreference("rytm_stage_mv_optin"),
     lastTrackId: null,
     lastPosSyncAt: Date.now(),
     lastSyncedPosMs: 0,
@@ -115,6 +117,11 @@
   let snapshotSeq = 0;
   let seekSeq = 0;
   let lyricsRequest = null;
+  let stageQueueActionPending = false;
+  let stageQueueUserScrollUntil = 0;
+  const stageMvCache = new Map();
+  let stageMvSeq = 0;
+  let stageMv = null;
 
   const browserAudio = {
     session: null,
@@ -593,6 +600,8 @@
     document.getElementById("youtubeAxisRoot")?.classList.toggle("hidden", norm !== "youtube");
     if (norm === "music") {
       RYTM.youtubeAxis.deactivate();
+    } else {
+      teardownStageMv();
     }
   }
 
@@ -753,6 +762,7 @@
   function navigateView(view) {
     closeTrackMenu?.();
     state.view = view;
+    if (view !== "stage") teardownStageMv();
     document.querySelectorAll("#musicNav [data-view]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === view);
     });
@@ -2312,6 +2322,7 @@
       renderMusicProgress("dock", pos, dur, ratio);
       renderMusicProgress("stage", pos, dur, ratio);
       if (state.view === "stage") {
+        syncStageMv(pos);
         RYTM.lyrics.updateTime(pos);
         document.getElementById("lyricsScrollerEl")?.classList.toggle(
           "lyrics-focus-on", RYTM.lyrics.focusMode && RYTM.lyrics.activeIndex >= 0
@@ -2341,6 +2352,7 @@
 
   function syncQueueUI({ force = false } = {}) {
     const q = state.snapshot?.queue || { items: [], current_index: null, autoplay_radio: true };
+    renderStageQueuePanel();
     const list = document.getElementById("queueList");
     const radioSwitch = document.getElementById("smartRadioToggle");
     const sub = document.getElementById("queueSubtitle");
@@ -3268,6 +3280,7 @@
   function renderStageView() {
     const el = document.getElementById("view-stage");
     if (!el) return;
+    teardownStageMv();
     const t = RYTM.i18n.t;
     const tr = state.snapshot?.current_track;
     const playing = isPlayingSnapshot(state.snapshot);
@@ -3278,6 +3291,8 @@
       state.stageLyricsFocus = Boolean(RYTM.lyrics?.focusMode);
     }
     const focusOn = Boolean(state.stageLyricsFocus);
+    const queueCollapsed = state.stageQueueCollapsed;
+    const mvOptIn = state.stageMvOptIn;
     const safeCover = (tr && tr.thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "LYRICS");
     const backdropCss = tr?.thumbnail_url
       ? `background-image:url("${escapeAttr(tr.thumbnail_url)}")`
@@ -3286,16 +3301,22 @@
     const abPending = state.abPendingA !== null && !abActive;
 
     el.innerHTML = `
-      <div class="stage-grid ${focusOn ? "lyrics-focus" : ""}">
+      <div class="stage-grid ${focusOn ? "lyrics-focus" : ""} ${queueCollapsed ? "stage-queue-collapsed" : ""}">
         <div class="stage-left" data-viz-mode="${escapeAttr(mode)}">
           <div class="stage-backdrop" id="stageBackdrop" style="${backdropCss}"></div>
           <canvas class="stage-viz-canvas-full" id="stageVizCanvas"></canvas>
+          <div class="stage-mv-layer" id="stageMvLayer" aria-hidden="true">
+            <video id="stageMvVideo" class="stage-mv-video" muted playsinline preload="metadata" aria-hidden="true"></video>
+            <div class="stage-mv-badge hidden" id="stageMvBadge" role="status"></div>
+          </div>
 
           <div class="stage-left-foreground">
             <div class="stage-viz-topbar" id="stageVizTopbar">
               ${["silk", "bars", "vinyl", "prism", "off"].map((m) => `
                 <button class="chip ${mode === m ? "active" : ""}" data-stage-viz="${m}" type="button">${escapeHtml(t(`viz_${m}`))}</button>
               `).join("")}
+              <button class="chip ${mvOptIn ? "active" : ""}" id="stageMvToggleBtn" data-stage-mv="1" type="button" aria-pressed="${mvOptIn}" title="${escapeAttr(t("stage_mv_tooltip"))}">${escapeHtml(t("stage_mv_btn"))}</button>
+              <button class="chip ${!focusOn && !queueCollapsed ? "active" : ""}" id="stageQueueToggleBtn" type="button" aria-controls="stageQueuePanel" aria-expanded="${!focusOn && !queueCollapsed}">${escapeHtml(t("stage_queue_toggle"))}</button>
             </div>
 
             <div class="stage-hero-center">
@@ -3363,6 +3384,7 @@
         </div>
 
         <div class="stage-lyrics-panel" id="lyricsStageMount"></div>
+        <aside class="stage-queue-panel" id="stageQueuePanel" aria-label="${escapeAttr(t("stage_queue_title"))}" ${focusOn || queueCollapsed ? "hidden" : ""}></aside>
       </div>
     `;
 
@@ -3373,6 +3395,7 @@
       onToggleFocus: (flag) => {
         state.stageLyricsFocus = Boolean(flag);
         el.querySelector(".stage-grid")?.classList.toggle("lyrics-focus", state.stageLyricsFocus);
+        renderStageQueuePanel();
       }
     });
     loadTrackLyrics(tr);
@@ -3386,6 +3409,23 @@
     el.querySelector("#stageLikeBtn")?.addEventListener("click", () => {
       toggleLikeTrack(state.snapshot?.current_track || null);
     });
+    el.querySelector("#stageMvToggleBtn").addEventListener("click", () => {
+      state.stageMvOptIn = !state.stageMvOptIn;
+      writeStagePreference("rytm_stage_mv_optin", state.stageMvOptIn);
+      syncStageMvLabels();
+      updateStageMv(state.snapshot?.current_track);
+    });
+    el.querySelector("#stageQueueToggleBtn").addEventListener("click", () => {
+      state.stageQueueCollapsed = !state.stageQueueCollapsed;
+      writeStagePreference("rytm_stage_queue_collapsed", state.stageQueueCollapsed);
+      renderStageQueuePanel();
+    });
+    el.querySelector(".stage-grid").addEventListener("keydown", (e) => {
+      if (e.key === " " && e.target.closest("#stageQueuePanel button, #stageQueueToggleBtn, #stageMvToggleBtn")) {
+        e.stopPropagation();
+      }
+    });
+    bindStageQueuePanel(el.querySelector("#stageQueuePanel"));
 
     bindMusicWaveform(el.querySelector("#stageWaveform"));
 
@@ -3406,6 +3446,7 @@
     el.querySelector("#stageAbBtn")?.addEventListener("click", () => toggleAbLoopAction());
     el.querySelector("#stageAbCancelBtn")?.addEventListener("click", () => cancelPendingAbLoopAction());
 
+    renderStageQueuePanel();
     updateStageMeta();
     updateProgressTick();
   }
@@ -3471,6 +3512,420 @@
     }
     if (abCancelBtn) {
       abCancelBtn.classList.toggle("hidden", !abPending);
+    }
+    renderStageQueuePanel();
+    updateStageMv(tr);
+  }
+
+  function readStagePreference(key) {
+    try { return localStorage.getItem(key) === "true"; } catch (_) { return false; }
+  }
+
+  function writeStagePreference(key, enabled) {
+    try { localStorage.setItem(key, String(enabled)); } catch (_) {}
+  }
+
+  function renderStageQueuePanel() {
+    if (state.view !== "stage" || state.axis !== "music") return;
+    const panel = document.getElementById("stageQueuePanel");
+    if (!panel) return;
+
+    const t = RYTM.i18n.t;
+    const expanded = !state.stageQueueCollapsed && !state.stageLyricsFocus;
+    const wasHidden = panel.hidden;
+    panel.hidden = !expanded;
+    panel.closest(".stage-grid").classList.toggle("stage-queue-collapsed", state.stageQueueCollapsed);
+    const toggle = document.getElementById("stageQueueToggleBtn");
+    toggle.classList.toggle("active", expanded);
+    toggle.setAttribute("aria-expanded", String(expanded));
+    toggle.textContent = t("stage_queue_toggle");
+    if (!expanded) return;
+
+    const snap = state.snapshot;
+    const q = snap?.queue;
+    const items = q?.items || [];
+    const current = q?.current_index ?? -1;
+    const nextIdx = q?.shuffle && snap.next_track_id && q.repeat !== "one"
+      ? items.findIndex((track, index) => index !== current && track.id === snap.next_track_id)
+      : -1;
+    const activeKey = items[current] ? current + ":" + items[current].id : "";
+    const fp = JSON.stringify([
+      RYTM.i18n.getLocale(), current, nextIdx, q?.repeat, q?.shuffle,
+      items.map((tr) => [tr.id, tr.title, tr.artist, tr.thumbnail_url, withKnownDuration(tr).duration_ms])
+    ]);
+    const activeChanged = activeKey !== panel.dataset.activeTrack;
+    if (!wasHidden && panel.dataset.fingerprint === fp) return;
+
+    const oldList = panel.querySelector(".stage-queue-list");
+    const scrollTop = oldList?.scrollTop || 0;
+    const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    const oldRow = focused?.closest("[data-stage-queue-index]");
+    const fallbackArt = RYTM.svgArt("#4b32b8", "#e59a50", "♪");
+    const played = [];
+    const upcoming = [];
+    let nowPlaying = "";
+
+    const action = (id, label, icon, disabled = false) =>
+      `<button class="stage-queue-act-btn ${id === "remove" ? "danger" : ""}" data-stage-queue-action="${id}" type="button" title="${escapeAttr(label)}" aria-label="${escapeAttr(label)}" ${disabled ? "disabled" : ""}>${icon}</button>`;
+
+    items.forEach((tr, idx) => {
+      const isCurrent = idx === current;
+      const isNext = idx === nextIdx;
+      const isPlayed = idx < current && !isNext;
+      const duration = withKnownDuration(tr).duration_ms;
+      const row = `
+        <div class="stage-queue-item ${isCurrent ? "is-current" : ""} ${isPlayed ? "is-played" : ""} ${isNext ? "is-next" : ""}" data-stage-queue-index="${idx}" data-stage-queue-track="${escapeAttr(tr.id)}">
+          <span class="stage-queue-idx">${idx + 1}</span>
+          <img class="stage-queue-thumb" src="${escapeAttr(tr.thumbnail_url || fallbackArt)}" width="36" height="36" loading="lazy" decoding="async" alt="">
+          <div class="stage-queue-meta">
+            <button class="stage-queue-item-title" data-stage-queue-action="play" type="button" style="padding:0;text-align:start" aria-label="${escapeAttr(trackLabel(tr))}" ${isCurrent ? 'aria-current="true"' : ""}>${escapeHtml(tr.title)}</button>
+            <div class="stage-queue-item-artist">${escapeHtml(tr.artist)}</div>
+            ${isCurrent || isNext ? `<div><span class="stage-queue-pill active">${escapeHtml(t(isCurrent ? "stage_queue_now_playing" : "stage_queue_next"))}</span></div>` : ""}
+          </div>
+          <span class="stage-queue-dur">${duration > 0 ? fmtTime(duration) : "--:--"}</span>
+          <div class="stage-queue-actions">
+            ${action("up", t("queue_move_up"), "↑", idx === 0)}
+            ${action("down", t("queue_move_down"), "↓", idx === items.length - 1)}
+            ${action("remove", t("queue_remove"), "×")}
+          </div>
+        </div>`;
+
+      if (isCurrent) nowPlaying = row;
+      else if (isPlayed) played.push(row);
+      else if (isNext) upcoming.unshift(row);
+      else upcoming.push(row);
+    });
+
+    const section = (key, rows) => rows.length
+      ? `<h3 class="stage-queue-section-label">${escapeHtml(t(key))}</h3>${rows.join("")}`
+      : "";
+    panel.setAttribute("aria-label", t("stage_queue_title"));
+    panel.innerHTML = `
+      <header class="stage-queue-head">
+        <div class="stage-queue-head-main">
+          <h2 class="stage-queue-title">${escapeHtml(t("stage_queue_title"))}</h2>
+          <span class="stage-queue-count">${escapeHtml(trackCount(items.length))}</span>
+        </div>
+        <div class="stage-queue-pills">
+          ${q?.shuffle ? `<span class="stage-queue-pill active">${escapeHtml(t("dock_shuffle"))}</span>` : ""}
+          ${["all", "one"].includes(q?.repeat) ? `<span class="stage-queue-pill active">${escapeHtml(t("repeat_" + q.repeat))}</span>` : ""}
+        </div>
+      </header>
+      ${items.length ? `
+        <div class="stage-queue-list" tabindex="0" aria-label="${escapeAttr(t("stage_queue_title"))}">
+          ${section("stage_queue_played", played)}
+          ${nowPlaying}
+          ${section("stage_queue_up_next", upcoming)}
+        </div>` : `
+        <div class="stage-queue-empty">
+          <p class="stage-queue-empty-desc">${escapeHtml(t("stage_queue_empty"))}</p>
+          <button class="btn btn-sm" data-stage-queue-view="playlists" type="button">${escapeHtml(t("stage_queue_browse_playlists"))}</button>
+          <button class="chip" data-stage-queue-view="home" type="button">${escapeHtml(t("nav_home"))}</button>
+          <button class="chip" data-stage-queue-view="liked" type="button">${escapeHtml(t("nav_liked"))}</button>
+        </div>`}
+    `;
+    panel.dataset.fingerprint = fp;
+    panel.dataset.activeTrack = activeKey;
+    const list = panel.querySelector(".stage-queue-list");
+    if (!list) return;
+    list.scrollTop = scrollTop;
+    if (focused && focused === oldList) {
+      list.focus({ preventScroll: true });
+    } else if (oldRow) {
+      const rowAtIndex = list.querySelector(`[data-stage-queue-index="${oldRow.dataset.stageQueueIndex}"]`);
+      const row = rowAtIndex?.dataset.stageQueueTrack === oldRow.dataset.stageQueueTrack
+        ? rowAtIndex : Array.from(list.querySelectorAll("[data-stage-queue-track]"))
+          .find((el) => el.dataset.stageQueueTrack === oldRow.dataset.stageQueueTrack);
+      (row?.querySelector(`[data-stage-queue-action="${focused.dataset.stageQueueAction}"]:not(:disabled)`)
+        || row?.querySelector('[data-stage-queue-action="play"]') || list).focus({ preventScroll: true });
+    }
+    if ((activeChanged || wasHidden) && Date.now() >= stageQueueUserScrollUntil) {
+      list.querySelector(".is-current")?.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+    }
+  }
+
+  function bindStageQueuePanel(panel) {
+    stageQueueUserScrollUntil = 0;
+    const noteScroll = () => { stageQueueUserScrollUntil = Date.now() + 4000; };
+    panel.addEventListener("wheel", noteScroll, { passive: true });
+    panel.addEventListener("touchmove", noteScroll, { passive: true });
+    panel.addEventListener("pointerdown", (e) => {
+      if (e.target.matches(".stage-queue-list")) noteScroll();
+    });
+    panel.addEventListener("keydown", (e) => {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) {
+        e.stopPropagation();
+        noteScroll();
+      }
+    });
+    panel.addEventListener("click", async (e) => {
+      const view = e.target.closest("[data-stage-queue-view]")?.dataset.stageQueueView;
+      if (view) {
+        navigateView(view);
+        return;
+      }
+      const row = e.target.closest("[data-stage-queue-index]");
+      if (!row || stageQueueActionPending) return;
+      const idx = Number(row.dataset.stageQueueIndex);
+      const q = state.snapshot?.queue;
+      if (q?.items[idx]?.id !== row.dataset.stageQueueTrack) return;
+      const action = e.target.closest("[data-stage-queue-action]")?.dataset.stageQueueAction || "play";
+      stageQueueActionPending = true;
+      try {
+        if (action === "play") {
+          await playTrack(q.items[idx], { openLyrics: false });
+          return;
+        }
+        if (action === "remove" && idx === q.current_index) {
+          const snap = await changeMusicTrack(async () => {
+            await RYTM.api.removeQueueIndex(idx);
+            return RYTM.api.getPlayerState();
+          });
+          if (snap) applySnapshot(snap);
+          return;
+        }
+        const receivedSeq = snapshotSeq;
+        const nextQueue = action === "remove"
+          ? await RYTM.api.removeQueueIndex(idx)
+          : await RYTM.api.reorderQueue(idx, idx + (action === "up" ? -1 : 1));
+        if (nextQueue && state.snapshot && receivedSeq === snapshotSeq) {
+          state.snapshot.queue = nextQueue;
+          syncQueueUI();
+        }
+      } catch (err) {
+        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+      } finally {
+        stageQueueActionPending = false;
+      }
+    });
+  }
+
+  function stageMvDurationMatches(trackMs, videoMs) {
+    return videoMs > 0 && Math.abs(videoMs - trackMs) <= Math.min(25000, 6000 + trackMs * 0.15);
+  }
+
+  async function resolveStageMv(track, duration, signal) {
+    if (stageMvCache.has(track.id)) return stageMvCache.get(track.id);
+
+    const query = [track.title, track.artist, "Official Music Video"].filter(Boolean).join(" ");
+    const result = await RYTM.api.searchYoutube(query, true, { signal });
+    if (signal.aborted) return null;
+
+    const normalize = (str) => String(str || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const song = normalize(track.title).replace(/\s+(official (music video|video|mv|audio)|lyrics?|music video)$/, "");
+    const artist = normalize(track.artist);
+    const unofficial = /\b(live|cover|karaoke|reaction|teaser|shorts|nightcore|sped up|1 hour)\b/;
+    const validId = (id) => /^[\w-]{11}$/.test(id || "");
+    let best = null;
+    let bestScore = 0;
+    for (const item of result?.items || []) {
+      if (!validId(item.id) || item.is_short || item.is_live) continue;
+      if (duration > 0 && item.duration_ms > 0 && !stageMvDurationMatches(duration, item.duration_ms)) continue;
+      const title = normalize(item.title);
+      const channel = normalize(item.channel);
+      if (!song || !title.includes(song)) continue;
+      const credits = artist && (title.includes(artist) || channel.includes(artist));
+      const official = /\bofficial (music video|video|mv)\b/.test(title) || title.includes("公式");
+      const vevo = channel.endsWith("vevo");
+      const artistVideo = artist && channel.includes(artist) && /\b(mv|music video)\b/.test(title);
+      if (!official && !vevo && !artistVideo) continue;
+      const mismatch = duration > 0 && item.duration_ms > 0 ? Math.abs(item.duration_ms - duration) / 1000 : 0;
+      const score = (official ? 45 : 0) + (vevo ? 30 : 0) + (credits ? 22 : 0)
+        + (artistVideo ? 10 : 0) - (unofficial.test(title.replace(song, "")) ? 110 : 0) - mismatch;
+      if (score > bestScore) {
+        best = item;
+        bestScore = score;
+      }
+    }
+
+    if (!best && duration > 0 && validId(track.id)) {
+      const details = await RYTM.api.getYoutubeVideo(track.id).catch(() => null);
+      if (signal.aborted) return null;
+      const video = details?.video;
+      if (video?.id === track.id && !video.is_short && !details.is_live
+          && stageMvDurationMatches(duration, video.duration_ms)) best = video;
+    }
+
+    const resolution = best
+      ? { mvId: best.id, title: best.title, unavailable: false }
+      : { mvId: null, title: "", unavailable: true };
+    if (stageMvCache.size >= 50) stageMvCache.delete(stageMvCache.keys().next().value);
+    stageMvCache.set(track.id, resolution);
+    return resolution;
+  }
+
+  function chooseStageMvFormats(formats, video) {
+    const eligible = (formats || []).filter((format) =>
+      format.itag > 0 && format.height >= 360 && format.height <= 720 && video.canPlayType(format.mime_type)
+    ).sort((a, b) => a.height - b.height || a.bitrate - b.bitrate || a.fps - b.fps);
+    const videoOnly = eligible.find((format) =>
+      !format.is_muxed && format.mime_type.startsWith("video/mp4") && /avc1|h264/i.test(format.codec)
+    );
+    const muxed = eligible.find((format) => format.is_muxed);
+    return [videoOnly, muxed].filter(Boolean);
+  }
+
+  function setStageMvBadge(mv, status) {
+    clearTimeout(mv.badgeTimer);
+    mv.status = status;
+    const mount = status === "active" ? mv.layer : mv.left.querySelector(".stage-left-foreground");
+    if (mv.badge.parentElement !== mount) mount.append(mv.badge);
+    mv.layer.setAttribute("aria-hidden", String(status !== "active"));
+    mv.badge.textContent = RYTM.i18n.t("stage_mv_" + status);
+    mv.badge.classList.remove("hidden");
+    if (status === "unavailable") {
+      mv.badgeTimer = setTimeout(() => {
+        mv.badge.classList.add("hidden");
+      }, 3200);
+    }
+  }
+
+  function setStageMvActive(mv, active) {
+    if (mv.left.classList.contains("is-mv-active") === active) return;
+    mv.left.classList.toggle("is-mv-active", active);
+    if (active) RYTM.visualizer.unregister("stage");
+    else RYTM.visualizer.register("stage", mv.left.querySelector("#stageVizCanvas"));
+  }
+
+  function clearStageMvSource(mv) {
+    const video = mv.video;
+    if (video.hasAttribute("src")) {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+    setStageMvActive(mv, false);
+  }
+
+  function teardownStageMv() {
+    if (!stageMv) return;
+    const mv = stageMv;
+    stageMv = null;
+    stageMvSeq++;
+    mv.controller.abort();
+    clearTimeout(mv.badgeTimer);
+    clearStageMvSource(mv);
+    mv.badge.classList.add("hidden");
+    mv.layer.setAttribute("aria-hidden", "true");
+    mv.layer.append(mv.badge);
+  }
+
+  function mountStageMvSource(mv) {
+    const format = mv.formats.shift();
+    clearStageMvSource(mv);
+    if (!format) {
+      setStageMvBadge(mv, "unavailable");
+      return;
+    }
+    setStageMvBadge(mv, "loading");
+    mv.video.src = RYTM.api.videoStreamUrl(mv.mvId, { itag: format.itag, quality: format.height + "p" });
+  }
+
+  async function loadStageMv(mv, track) {
+    const { signal } = mv.controller;
+    try {
+      const result = await resolveStageMv(track, mv.duration, signal);
+      if (mv.seq !== stageMvSeq) return;
+      if (!result || result.unavailable) {
+        setStageMvBadge(mv, "unavailable");
+        return;
+      }
+      const catalog = await RYTM.api.getYoutubeStreams(result.mvId);
+      if (mv.seq !== stageMvSeq) return;
+      mv.mvId = result.mvId;
+      mv.formats = chooseStageMvFormats(catalog?.formats, mv.video);
+      mv.badge.title = result.title || "";
+      mountStageMvSource(mv);
+    } catch (_) {
+      if (mv.seq === stageMvSeq) setStageMvBadge(mv, "unavailable");
+    }
+  }
+
+  function syncStageMvLabels() {
+    const toggle = document.getElementById("stageMvToggleBtn");
+    if (toggle) {
+      const t = RYTM.i18n.t;
+      toggle.classList.toggle("active", state.stageMvOptIn);
+      toggle.setAttribute("aria-pressed", String(state.stageMvOptIn));
+      toggle.title = t("stage_mv_tooltip");
+      toggle.textContent = t("stage_mv_btn");
+    }
+    if (stageMv) stageMv.badge.textContent = RYTM.i18n.t("stage_mv_" + stageMv.status);
+  }
+
+  function updateStageMv(track) {
+    if (!state.stageMvOptIn || !track?.id || state.view !== "stage" || state.axis !== "music"
+        || RYTM.api.normalizeAxis(state.snapshot?.axis) !== "music" || document.visibilityState === "hidden") {
+      teardownStageMv();
+      return;
+    }
+    if (stageMv?.trackId === track.id) {
+      syncStageMv();
+      return;
+    }
+
+    teardownStageMv();
+    const video = document.getElementById("stageMvVideo");
+    if (!video) return;
+    video.muted = true;
+    video.defaultMuted = true;
+    video.volume = 0;
+    const mv = {
+      seq: ++stageMvSeq,
+      trackId: track.id,
+      duration: withKnownDuration(track).duration_ms || getMusicDurationMs(),
+      controller: new AbortController(),
+      video,
+      layer: document.getElementById("stageMvLayer"),
+      badge: document.getElementById("stageMvBadge"),
+      left: video.closest(".stage-left"),
+      formats: []
+    };
+    stageMv = mv;
+    const options = { signal: mv.controller.signal };
+    video.addEventListener("error", () => {
+      if (video.hasAttribute("src")) mountStageMvSource(mv);
+    }, options);
+    video.addEventListener("loadedmetadata", () => {
+      const duration = getMusicDurationMs() || mv.duration;
+      if (duration > 0 && Number.isFinite(video.duration) && !stageMvDurationMatches(duration, video.duration * 1000)) {
+        clearStageMvSource(mv);
+        setStageMvBadge(mv, "unavailable");
+        return;
+      }
+      syncStageMv();
+    }, options);
+    video.addEventListener("loadeddata", () => syncStageMv(), options);
+    video.addEventListener("seeked", () => syncStageMv(), options);
+    setStageMvBadge(mv, "loading");
+    loadStageMv(mv, track);
+  }
+
+  function syncStageMv(posMs) {
+    const mv = stageMv;
+    if (!mv || mv.status === "unavailable") return;
+    const { video } = mv;
+    if (video.readyState < 1 || !video.hasAttribute("src")) return;
+    const seconds = (posMs ?? getInterpolatedPosMs()) / 1000;
+    const end = Number.isFinite(video.duration) ? video.duration : Infinity;
+    const position = Math.max(0, Math.min(seconds, end - 0.05));
+    const rate = state.snapshot?.playback_rate || 1;
+    if (video.playbackRate !== rate) video.playbackRate = rate;
+    if (!video.seeking && Math.abs(video.currentTime - position) > 0.35) video.currentTime = position;
+    if (mv.status === "loading" && video.readyState >= 2 && !video.seeking) {
+      setStageMvActive(mv, true);
+      setStageMvBadge(mv, "active");
+    }
+    if (!isPlayingSnapshot(state.snapshot) || seconds >= end) {
+      if (!video.paused) video.pause();
+    } else if (video.paused && !mv.playPending) {
+      const source = video.getAttribute("src");
+      mv.playPending = true;
+      video.play().catch((err) => {
+        if (mv.seq === stageMvSeq && video.getAttribute("src") === source && err.name !== "AbortError") {
+          mountStageMvSource(mv);
+        }
+      }).finally(() => { mv.playPending = false; });
     }
   }
 
@@ -5310,6 +5765,10 @@
   // =========================================================================
   function wireGlobalEvents() {
     document.body.classList.toggle("web-shell", !(window.ipc && typeof window.ipc.postMessage === "function"));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") teardownStageMv();
+      else if (state.view === "stage") updateStageMv(state.snapshot?.current_track);
+    });
 
     // Native frameless drag region
     document.addEventListener("pointerdown", (e) => {
@@ -5663,7 +6122,11 @@
       const q = state.snapshot?.queue || { items: [], shuffle: false };
       try {
         const next = await RYTM.api.updateQueue({ tracks: [], shuffle: !q.shuffle });
-        if (next && state.snapshot) { state.snapshot.queue = next; syncDockUI(); }
+        if (next && state.snapshot) {
+          state.snapshot.queue = next;
+          syncDockUI();
+          syncQueueUI();
+        }
       } catch (err) {
         showToast("error", err?.message || RYTM.i18n.t("err_playback"));
       }
@@ -6007,6 +6470,7 @@
       if (codecEl && !state.snapshot?.codec_info) {
         codecEl.textContent = RYTM.i18n.t("status_idle");
       }
+      syncStageMvLabels();
       if (state.view === "stage") updateStageMeta();
       RYTM.themes?.applyThemeVisual?.(state.previewTheme || getCommittedTheme());
       if (state.themeStudioOpen) popoverStudioCtrl?.rerender?.();

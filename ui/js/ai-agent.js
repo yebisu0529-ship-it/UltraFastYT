@@ -97,9 +97,9 @@
       promptKey: "ai_chip_theme_eq_prompt"
     },
     {
-      id: "inspect_ui",
-      labelKey: "ai_chip_inspect_ui_label",
-      promptKey: "ai_chip_inspect_ui_prompt"
+      id: "player_status",
+      labelKey: "ai_chip_status_label",
+      promptKey: "ai_chip_status_prompt"
     }
   ];
 
@@ -1175,6 +1175,7 @@
       const existing = document.getElementById(DRAWER_ID);
       if (existing) {
         this.drawer = existing;
+        this.syncTriggerButtons(this.isOpen());
         return existing;
       }
 
@@ -1194,6 +1195,7 @@
       this.renderMessages();
       this.renderMcpSnippet();
       this.refreshConfig({ silent: true });
+      this.syncTriggerButtons(this.isOpen());
       return drawer;
     }
 
@@ -1514,6 +1516,7 @@
 
     initGlobalBindings() {
       this.subscribeI18n();
+      this.syncTriggerButtons(this.isOpen());
       if (this.globalBindingsBound) return;
       this.globalBindingsBound = true;
 
@@ -1521,7 +1524,10 @@
       document.addEventListener(
         "click",
         (e) => {
-          const btn = e.target && typeof e.target.closest === "function" ? e.target.closest("#aiCopilotBtn") : null;
+          const btn =
+            e.target && typeof e.target.closest === "function"
+              ? e.target.closest("#aiCopilotBtn, #sidebarAiCopilotBtn")
+              : null;
           if (!btn) return;
           e.preventDefault();
           e.stopPropagation();
@@ -1620,6 +1626,17 @@
       this.renderMessages();
     }
 
+    syncTriggerButtons(isOpen) {
+      const open = Boolean(isOpen);
+      const ids = ["aiCopilotBtn", "sidebarAiCopilotBtn"];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.classList.toggle("active", open);
+        el.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+    }
+
     isOpen() {
       return Boolean(this.drawer && this.drawer.classList.contains("open"));
     }
@@ -1636,12 +1653,17 @@
           this.drawer.querySelector("#rytmAiPromptInput")?.focus();
         });
       }
+      this.syncTriggerButtons(true);
     }
 
     close() {
-      if (!this.drawer) return;
+      if (!this.drawer) {
+        this.syncTriggerButtons(false);
+        return;
+      }
       this.drawer.classList.remove("open");
       this.drawer.setAttribute("aria-hidden", "true");
+      this.syncTriggerButtons(false);
     }
 
     toggle() {
@@ -2583,28 +2605,16 @@
       this.activeRun = assistantMsg;
       this.renderMessages({ forceScrollBottom: true });
 
-      const uiSnapshot =
-        RYTM.domBridge && typeof RYTM.domBridge.snapshot === "function"
-          ? RYTM.domBridge.snapshot({ maxElements: 120 })
-          : null;
-
       if (isPreviewMode()) {
         const previewStep = {
           id: `prev_${Date.now()}`,
-          tool: "ui_snapshot",
+          tool: "get_player_state",
           status: "ok",
-          detail: uiSnapshot
-            ? `axis=${uiSnapshot.axis}, view=${uiSnapshot.view}, elements=${uiSnapshot.elements.length}`
-            : "domBridge not loaded"
+          detail: "playback=idle, queue=0, theme=studio-noir, eq=flat"
         };
         assistantMsg.steps.push(previewStep);
         assistantMsg.pending = false;
-        assistantMsg.text = [
-          tr("ai_preview_reply"),
-          uiSnapshot
-            ? `axis: \`${uiSnapshot.axis}\`, view: \`${uiSnapshot.view}\`, ${uiSnapshot.elements.length} controls`
-            : ""
-        ].filter(Boolean).join("\n");
+        assistantMsg.text = tr("ai_preview_reply");
         this.activeRun = null;
         this.activeRunId = null;
         this.activeAbort = null;
@@ -2619,7 +2629,6 @@
         const payload = {
           prompt: clean,
           run_id: runId,
-          snapshot: uiSnapshot,
           provider: effectiveProvider || undefined
         };
         const reqOpts = controller ? { signal: controller.signal } : {};

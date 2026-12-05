@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP) JSON-RPC 2.0 server and HTTP bridge client
 //! for UltraFastYT (`rytm` / `ryt`).
 //!
-//! Exposes 18 playback, search, playlist, EQ, theme, UI-automation, and AI-task
+//! Exposes 19 playback, queue, search, playlist, EQ, theme, UI-automation, and AI-task
 //! tools plus 4 live `ultrafastyt://` resources over newline-delimited stdio
 //! (`"2025-03-26"` with `"2024-11-05"` compatibility), forwarding every action
 //! to the running localhost REST server with `X-Rytm-Token` authentication.
@@ -40,6 +40,23 @@ fn build_local_http_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpServerOptions {
+    pub include_ui_tools: bool,
+}
+
+impl Default for McpServerOptions {
+    fn default() -> Self {
+        Self { include_ui_tools: true }
+    }
+}
+
+const UI_TREE_URI: &str = "ultrafastyt://ui/tree";
+
+fn is_ui_tool(name: &str) -> bool {
+    matches!(name, "ui_snapshot" | "ui_act")
+}
+
 /// HTTP bridge client speaking to a running UltraFastYT localhost instance.
 #[derive(Debug, Clone)]
 pub struct McpBridgeClient {
@@ -55,6 +72,10 @@ pub struct McpBridgeClient {
 impl McpBridgeClient {
     /// Construct a client targeting `base_url` with the `X-Rytm-Token` secret.
     pub fn new(base_url: String, token: String) -> Self {
+        Self::with_http_client(build_local_http_client(), base_url, token)
+    }
+
+    pub(crate) fn with_http_client(http: Client, base_url: String, token: String) -> Self {
         let normalized = base_url.trim().trim_end_matches('/').to_string();
         let resolved_pair = (!normalized.is_empty()).then(|| (normalized.clone(), token.clone()));
         Self {
@@ -64,7 +85,7 @@ impl McpBridgeClient {
             url_override: (!normalized.is_empty()).then_some(normalized),
             token_override: (!token.is_empty()).then_some(token),
             resolved: Arc::new(RwLock::new(resolved_pair)),
-            http: build_local_http_client(),
+            http,
         }
     }
 
@@ -352,10 +373,37 @@ fn tool_def(name: &str, description: &str, properties: Value, required: &[&str])
     })
 }
 
-/// Return all 18 MCP tool descriptors exposed by UltraFastYT.
+pub(crate) fn enqueue_tracks_properties() -> Value {
+    json!({
+        "video_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Track or video IDs to enqueue in order."
+        },
+        "queries": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "YouTube Music song queries resolved in order after the video IDs."
+        },
+        "play_now": {
+            "type": "boolean",
+            "description": "Replace the queue and immediately play the first enqueued track."
+        },
+        "clear_first": {
+            "type": "boolean",
+            "description": "Clear the existing queue before adding the resolved tracks."
+        }
+    })
+}
+
+/// Return all 19 MCP tool descriptors exposed by UltraFastYT.
 pub fn tool_definitions() -> Vec<Value> {
+    tool_definitions_with_options(McpServerOptions::default())
+}
+
+pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
     let themes_hint = CANONICAL_THEMES.join(", ");
-    vec![
+    let mut tools = vec![
         tool_def(
             "get_player_state",
             "Get current playback state, active axis, queue, EQ, and YouTube Music authentication status.",
@@ -435,8 +483,23 @@ pub fn tool_definitions() -> Vec<Value> {
                 "query": {
                     "type": "string",
                     "description": "Track title/artist search query or YouTube URL when video_id is omitted."
+                },
+                "append_queue": {
+                    "type": "boolean",
+                    "description": "Keep the existing queue and append this track."
+                },
+                "position_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Playback start position in milliseconds, overriding a URL timestamp."
                 }
             }),
+            &[],
+        ),
+        tool_def(
+            "enqueue_tracks",
+            "Add tracks to the playback queue by video ID or YouTube Music search query.",
+            enqueue_tracks_properties(),
             &[],
         ),
         tool_def(
@@ -727,12 +790,20 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
             &["prompt"],
         ),
-    ]
+    ];
+    if !opts.include_ui_tools {
+        tools.retain(|tool| !tool["name"].as_str().is_some_and(is_ui_tool));
+    }
+    tools
 }
 
 /// Return all 4 MCP resource descriptors exposed by UltraFastYT.
 pub fn resource_definitions() -> Vec<Value> {
-    vec![
+    resource_definitions_with_options(McpServerOptions::default())
+}
+
+pub fn resource_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
+    let mut resources = vec![
         json!({
             "uri": "ultrafastyt://state",
             "name": "Player State",
@@ -752,12 +823,16 @@ pub fn resource_definitions() -> Vec<Value> {
             "mimeType": "application/json"
         }),
         json!({
-            "uri": "ultrafastyt://ui/tree",
+            "uri": UI_TREE_URI,
             "name": "UI DOM Tree",
             "description": "Live Browser-Use interactive UI element snapshot of the UltraFastYT desktop/web window.",
             "mimeType": "application/json"
         }),
-    ]
+    ];
+    if !opts.include_ui_tools {
+        resources.retain(|resource| resource["uri"] != UI_TREE_URI);
+    }
+    resources
 }
 
 // ---------------------------------------------------------------------------
@@ -799,6 +874,14 @@ fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
 /// Returns `None` for notifications (requests without an `id`) and `Some(response)`
 /// for requests expecting a reply or malformed request envelopes (`-32600`).
 pub async fn handle_jsonrpc_request(req: Value, client: &McpBridgeClient) -> Option<Value> {
+    handle_jsonrpc_request_with_options(req, client, McpServerOptions::default()).await
+}
+
+pub async fn handle_jsonrpc_request_with_options(
+    req: Value,
+    client: &McpBridgeClient,
+    opts: McpServerOptions,
+) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -847,10 +930,13 @@ pub async fn handle_jsonrpc_request(req: Value, client: &McpBridgeClient) -> Opt
         }
         "notifications/initialized" => jsonrpc_result(id, json!({})),
         "ping" => jsonrpc_result(id, json!({})),
-        "tools/list" => jsonrpc_result(id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tools_call(id, params, client).await,
-        "resources/list" => jsonrpc_result(id, json!({ "resources": resource_definitions() })),
-        "resources/read" => handle_resources_read(id, params, client).await,
+        "tools/list" => jsonrpc_result(id, json!({ "tools": tool_definitions_with_options(opts) })),
+        "tools/call" => handle_tools_call(id, params, client, opts).await,
+        "resources/list" => jsonrpc_result(
+            id,
+            json!({ "resources": resource_definitions_with_options(opts) }),
+        ),
+        "resources/read" => handle_resources_read(id, params, client, opts).await,
         _ => jsonrpc_error(
             id,
             JSONRPC_METHOD_NOT_FOUND,
@@ -861,7 +947,12 @@ pub async fn handle_jsonrpc_request(req: Value, client: &McpBridgeClient) -> Opt
     Some(response)
 }
 
-async fn handle_tools_call(id: Value, params: Option<&Value>, client: &McpBridgeClient) -> Value {
+async fn handle_tools_call(
+    id: Value,
+    params: Option<&Value>,
+    client: &McpBridgeClient,
+    opts: McpServerOptions,
+) -> Value {
     let Some(params_obj) = params.and_then(Value::as_object) else {
         return jsonrpc_error(
             id,
@@ -876,6 +967,14 @@ async fn handle_tools_call(id: Value, params: Option<&Value>, client: &McpBridge
             "Invalid params: missing tool 'name'",
         );
     };
+
+    if !opts.include_ui_tools && is_ui_tool(name) {
+        return jsonrpc_error(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            format!("Invalid params: tool '{name}' is disabled in headless (--no-ui-tools) mode"),
+        );
+    }
 
     let args = match params_obj.get("arguments") {
         None | Some(Value::Null) => Map::new(),
@@ -916,6 +1015,7 @@ async fn handle_resources_read(
     id: Value,
     params: Option<&Value>,
     client: &McpBridgeClient,
+    opts: McpServerOptions,
 ) -> Value {
     let Some(uri) = params
         .and_then(Value::as_object)
@@ -936,7 +1036,7 @@ async fn handle_resources_read(
             .await
             .map(|snap| snap.get("queue").cloned().unwrap_or_else(|| json!({}))),
         "ultrafastyt://playlists" => fetch_combined_playlists(client).await,
-        "ultrafastyt://ui/tree" => {
+        UI_TREE_URI if opts.include_ui_tools => {
             let cmd = json!({ "type": "snapshot" });
             client.post_json("/api/ui/command", Some(&cmd)).await
         }
@@ -971,6 +1071,13 @@ async fn handle_resources_read(
 ///
 /// Diagnostics and errors are never written to `stdout`.
 pub async fn run_stdio_server(client: McpBridgeClient) -> Result<(), String> {
+    run_stdio_server_with_options(client, McpServerOptions::default()).await
+}
+
+pub async fn run_stdio_server_with_options(
+    client: McpBridgeClient,
+    opts: McpServerOptions,
+) -> Result<(), String> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -986,7 +1093,7 @@ pub async fn run_stdio_server(client: McpBridgeClient) -> Result<(), String> {
         }
 
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_jsonrpc_request(req, &client).await,
+            Ok(req) => handle_jsonrpc_request_with_options(req, &client, opts).await,
             Err(err) => Some(jsonrpc_error(
                 Value::Null,
                 JSONRPC_PARSE_ERROR,
@@ -1019,9 +1126,17 @@ pub async fn run_stdio_server(client: McpBridgeClient) -> Result<(), String> {
 // Tool execution & argument helpers
 // ---------------------------------------------------------------------------
 
-enum ToolError {
+pub(crate) enum ToolError {
     InvalidParams(String),
     Execution(String),
+}
+
+impl ToolError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::InvalidParams(msg) | Self::Execution(msg) => msg,
+        }
+    }
 }
 
 impl From<String> for ToolError {
@@ -1152,6 +1267,7 @@ async fn dispatch_tool(
         "control_playback" => tool_control_playback(args, client).await,
         "search_music" => tool_search_music(args, client).await,
         "play_music" => tool_play_music(args, client).await,
+        "enqueue_tracks" => tool_enqueue_tracks(args, client).await,
         "search_youtube" => tool_search_youtube(args, client).await,
         "play_youtube_video" => tool_play_youtube_video(args, client).await,
         "get_charts" => tool_get_charts(args, client).await,
@@ -1321,7 +1437,10 @@ async fn tool_play_music(args: &Map<String, Value>, client: &McpBridgeClient) ->
     let video_id = opt_str(args, "video_id")?;
     let query = opt_str(args, "query")?;
 
-    let payload = if let Some(vid) = video_id {
+    let append_queue = opt_bool(args, "append_queue")?;
+    let position_ms = opt_u64(args, "position_ms")?;
+
+    let mut payload = if let Some(vid) = video_id {
         json!({
             "video_id": vid,
             "axis": "music",
@@ -1345,6 +1464,13 @@ async fn tool_play_music(args: &Map<String, Value>, client: &McpBridgeClient) ->
             "Invalid params: either 'video_id' or 'query' is required".to_string(),
         ));
     };
+
+    if let Some(append_queue) = append_queue {
+        payload["append_queue"] = json!(append_queue);
+    }
+    if let Some(position_ms) = position_ms {
+        payload["position_ms"] = json!(position_ms);
+    }
 
     Ok(client.post_json("/api/player/play", Some(&payload)).await?)
 }
@@ -1526,6 +1652,42 @@ async fn resolve_tracks_and_ids(
         video_ids: resolved_ids,
         unresolved_queries,
     })
+}
+
+pub(crate) async fn tool_enqueue_tracks(
+    args: &Map<String, Value>,
+    client: &McpBridgeClient,
+) -> ToolResult {
+    let video_ids = opt_str_vec(args, "video_ids")?;
+    let queries = opt_str_vec(args, "queries")?;
+    if video_ids.is_empty() && queries.is_empty() {
+        return Err(ToolError::InvalidParams(
+            "Invalid params: enqueue_tracks requires non-empty 'video_ids' or 'queries'".to_string(),
+        ));
+    }
+
+    let clear_first = opt_bool(args, "clear_first")?.unwrap_or(false);
+    let play_now = opt_bool(args, "play_now")?.unwrap_or(false);
+    let resolved = resolve_tracks_and_ids(client, &video_ids, &queries, true).await?;
+    let added_count = resolved.tracks.len();
+    if added_count == 0 {
+        return Err(ToolError::Execution(
+            "no tracks could be resolved to enqueue".to_string(),
+        ));
+    }
+
+    if clear_first {
+        client.delete_json("/api/player/queue", None).await?;
+    }
+    let body = json!({ "tracks": resolved.tracks, "play_now": play_now });
+    let queue_resp = client.post_json("/api/player/queue", Some(&body)).await?;
+    Ok(json!({
+        "queue": queue_resp,
+        "added_count": added_count,
+        "cleared_first": clear_first,
+        "play_now": play_now,
+        "unresolved_queries": resolved.unresolved_queries
+    }))
 }
 
 fn parse_playlist_target(args: &Map<String, Value>) -> Result<&'static str, ToolError> {
@@ -1849,11 +2011,11 @@ async fn tool_run_ai_task(args: &Map<String, Value>, client: &McpBridgeClient) -
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
+pub(crate) mod tests {
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
-    use axum::extract::State;
+    use axum::extract::{Query, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{delete, get, post};
     use axum::{Json, Router};
@@ -1904,7 +2066,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_returns_18_valid_tools() {
+    async fn tools_list_returns_19_valid_tools() {
         let client = test_client();
         let req = json!({
             "jsonrpc": "2.0",
@@ -1915,13 +2077,14 @@ mod tests {
             .await
             .expect("tools/list response");
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 19);
 
         let expected: HashSet<&str> = [
             "get_player_state",
             "control_playback",
             "search_music",
             "play_music",
+            "enqueue_tracks",
             "search_youtube",
             "play_youtube_video",
             "get_charts",
@@ -1990,6 +2153,41 @@ mod tests {
                 "ultrafastyt://ui/tree",
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn headless_mode_hides_and_rejects_ui_tools_and_resource() {
+        let client = test_client();
+        let opts = McpServerOptions { include_ui_tools: false };
+        let request = |method, params| {
+            handle_jsonrpc_request_with_options(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+                &client,
+                opts,
+            )
+        };
+
+        let response = request("tools/list", Value::Null).await.unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 17);
+        assert!(tools.iter().any(|tool| tool["name"] == "enqueue_tracks"));
+        for name in ["ui_snapshot", "ui_act"] {
+            assert!(tools.iter().all(|tool| tool["name"] != name));
+            let response = request("tools/call", json!({ "name": name })).await.unwrap();
+            assert_eq!(response["error"]["code"], JSONRPC_INVALID_PARAMS);
+            assert_eq!(
+                response["error"]["message"],
+                format!("Invalid params: tool '{name}' is disabled in headless (--no-ui-tools) mode")
+            );
+        }
+
+        let response = request("resources/list", Value::Null).await.unwrap();
+        let resources = response["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 3);
+        assert!(resources.iter().all(|resource| resource["uri"] != UI_TREE_URI));
+        let response = request("resources/read", json!({ "uri": UI_TREE_URI })).await.unwrap();
+        assert_eq!(response["error"]["code"], MCP_RESOURCE_NOT_FOUND);
+        assert_eq!(response["error"]["message"], "Resource not found: ultrafastyt://ui/tree");
     }
 
     #[tokio::test]
@@ -2078,11 +2276,11 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockServerState {
-        calls: Mutex<Vec<(String, Value)>>,
+    pub(crate) struct MockServerState {
+        pub(crate) calls: Mutex<Vec<(String, Value)>>,
     }
 
-    async fn spawn_mock_server() -> (String, Arc<MockServerState>) {
+    pub(crate) async fn spawn_mock_server() -> (String, Arc<MockServerState>) {
         let state = Arc::new(MockServerState::default());
 
         async fn check_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -2118,8 +2316,16 @@ mod tests {
             )
             .route(
                 "/api/music/search",
-                get(|headers: HeaderMap| async move {
+                get(|headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
                     check_token(&headers).await?;
+                    match params.get("q").map(String::as_str) {
+                        Some("missing") => return Ok(Json(json!({ "tracks": [] }))),
+                        Some("unavailable") => return Err((
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "search unavailable" })),
+                        )),
+                        _ => {}
+                    }
                     Ok::<_, (StatusCode, Json<Value>)>(Json(json!({
                         "query": "Nujabes",
                         "tracks": [{
@@ -2138,6 +2344,30 @@ mod tests {
                         }],
                         "playlists": []
                     })))
+                }),
+            )
+            .route(
+                "/api/player/queue",
+                post(
+                    |State(st): State<Arc<MockServerState>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                        check_token(&headers).await?;
+                        let queue = json!({ "items": body["tracks"] });
+                        st.calls.lock().push(("enqueue".to_string(), body));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(queue))
+                    },
+                )
+                .delete(|State(st): State<Arc<MockServerState>>, headers: HeaderMap| async move {
+                    check_token(&headers).await?;
+                    st.calls.lock().push(("clear-queue".to_string(), Value::Null));
+                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "items": [] })))
+                }),
+            )
+            .route(
+                "/api/player/play",
+                post(|State(st): State<Arc<MockServerState>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    check_token(&headers).await?;
+                    st.calls.lock().push(("play".to_string(), body));
+                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "ok": true })))
                 }),
             )
             .route(
@@ -2191,6 +2421,101 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://127.0.0.1:{port}"), state)
+    }
+
+    async fn call_test_tool(client: &McpBridgeClient, name: &str, arguments: Value) -> Value {
+        handle_jsonrpc_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+            client,
+        )
+        .await
+        .expect("tool response")
+    }
+
+    #[tokio::test]
+    async fn enqueue_tracks_resolves_in_order_and_clears_before_playing() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        let response = call_test_tool(
+            &client,
+            "enqueue_tracks",
+            json!({
+                "video_ids": ["direct-id"],
+                "queries": ["Nujabes", "missing"],
+                "clear_first": true,
+                "play_now": true
+            }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false);
+        let result: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(result["added_count"], 2);
+        assert_eq!(result["cleared_first"], true);
+        assert_eq!(result["play_now"], true);
+        assert_eq!(result["unresolved_queries"], json!(["missing"]));
+        let calls = state.calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "clear-queue");
+        assert_eq!(calls[1].0, "enqueue");
+        assert_eq!(calls[1].1["play_now"], true);
+        assert_eq!(calls[1].1["tracks"][0]["id"], "direct-id");
+        assert_eq!(calls[1].1["tracks"][1]["id"], "vid_nujabes_1");
+        assert_eq!(calls[1].1["tracks"][1]["artist"], "Nujabes");
+        assert_eq!(result["queue"]["items"], calls[1].1["tracks"]);
+    }
+
+    #[tokio::test]
+    async fn enqueue_tracks_preserves_queue_when_no_tracks_resolve() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        let response = call_test_tool(
+            &client,
+            "enqueue_tracks",
+            json!({ "queries": ["missing"], "clear_first": true }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            "no tracks could be resolved to enqueue"
+        );
+
+        let response = call_test_tool(
+            &client,
+            "enqueue_tracks",
+            json!({ "video_ids": [" "], "queries": [], "clear_first": true }),
+        )
+        .await;
+        assert_eq!(response["error"]["code"], JSONRPC_INVALID_PARAMS);
+        assert!(state.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn play_music_forwards_append_queue_and_position_ms() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        let query = "https://youtu.be/dQw4w9WgXcQ?t=12";
+        for (arguments, expected_body) in [
+            (
+                json!({ "query": query }),
+                json!({ "video_id": "dQw4w9WgXcQ", "axis": "music", "position_ms": 12000 }),
+            ),
+            (
+                json!({ "query": query, "append_queue": true, "position_ms": 0 }),
+                json!({ "video_id": "dQw4w9WgXcQ", "axis": "music", "append_queue": true, "position_ms": 0 }),
+            ),
+        ] {
+            let response = call_test_tool(&client, "play_music", arguments).await;
+            assert_eq!(response["result"]["isError"], false);
+            assert_eq!(state.calls.lock().pop().unwrap(), ("play".to_string(), expected_body));
+        }
     }
 
     #[tokio::test]
@@ -2289,7 +2614,7 @@ mod tests {
         .expect("tools/list response");
         assert_eq!(
             tools_resp["result"]["tools"].as_array().map(Vec::len),
-            Some(18)
+            Some(19)
         );
 
         let call_resp = handle_jsonrpc_request(

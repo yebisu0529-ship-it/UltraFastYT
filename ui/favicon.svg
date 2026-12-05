@@ -1,4 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect x="2" y="2" width="28" height="28" rx="6" fill="#0f1218" stroke="#2c3444" stroke-width="2"/>
-  <polygon points="12,9.5 23,16 12,22.5" fill="#e8b24c"/>
+  <defs>
+    <radialGradient id="face" cx="35%" cy="22%" r="82%">
+      <stop stop-color="#34383e"/>
+      <stop offset="1" stop-color="#12171c"/>
+    </radialGradient>
+    <linearGradient id="rim" x2="85%" y2="100%">
+      <stop stop-color="#f5d28d"/>
+      <stop offset=".45" stop-color="#657364"/>
+      <stop offset="1" stop-color="#303f32"/>
+    </linearGradient>
+    <linearGradient id="amber" x2="0" y2="100%">
+      <stop stop-color="#f5c168"/>
+      <stop offset="1" stop-color="#e09124"/>
+    </linearGradient>
+  </defs>
+  <path d="M9 2.25h14c4.09 0 6.75 2.66 6.75 6.75v14c0 4.09-2.66 6.75-6.75 6.75H9c-4.09 0-6.75-2.66-6.75-6.75V9C2.25 4.91 4.91 2.25 9 2.25Z" fill="url(#rim)" stroke="#17221d" stroke-width=".5"/>
+  <rect x="3.5" y="3.5" width="25" height="25" rx="5.4" fill="url(#face)" stroke="#101314" stroke-width=".65"/>
+  <path d="M6.23 11a11 11 0 0 1 19.54 0m0 10a11 11 0 0 1-19.54 0M8.32 10.75a9.3 9.3 0 0 1 15.36 0m0 10.5a9.3 9.3 0 0 1-15.36 0M10.25 10.6a7.9 7.9 0 0 1 11.5 0m0 10.8a7.9 7.9 0 0 1-11.5 0" stroke="#080b0f" stroke-width=".55" stroke-linecap="round"/>
+  <path d="M12.65 11.6c0-.61.62-.92 1.13-.62l6.8 4.4a.72.72 0 0 1 0 1.24l-6.8 4.4c-.51.3-1.13-.01-1.13-.62Z" fill="url(#amber)" stroke="#ffd892" stroke-width=".4"/>
+  <path d="M5.7 15.35v1.3m1.4-2.7v4.1m1.4-5.45v6.8m1.4-4.7v2.6M22.1 14.7v2.6m1.4-4.7v6.8m1.4-5.45v4.1m1.4-2.7v1.3" stroke="#f5c168" stroke-width=".85" stroke-linecap="round"/>
 </svg>

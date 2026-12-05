@@ -78,12 +78,16 @@ if [[ $os == darwin ]]; then
     render="$stage/icon.png"
     iconset="$stage/AppIcon.iconset"
     if command -v sips >/dev/null && command -v iconutil >/dev/null; then
-        if command -v rsvg-convert >/dev/null; then
-            rsvg-convert -w 1024 -h 1024 ui/favicon.svg -o "$render" || rm -f "$render"
-        fi
-        if [[ ! -s $render ]] && command -v qlmanage >/dev/null; then
-            if qlmanage -t -s 1024 -o "$stage" "$root/ui/favicon.svg" >/dev/null 2>&1; then
-                if [[ -s $stage/favicon.svg.png ]]; then mv "$stage/favicon.svg.png" "$render"; fi
+        if [[ -f assets/icon-1024.png ]]; then
+            render="$root/assets/icon-1024.png"
+        else
+            if command -v rsvg-convert >/dev/null; then
+                rsvg-convert -w 1024 -h 1024 ui/favicon.svg -o "$render" || rm -f "$render"
+            fi
+            if [[ ! -s $render ]] && command -v qlmanage >/dev/null; then
+                if qlmanage -t -s 1024 -o "$stage" "$root/ui/favicon.svg" >/dev/null 2>&1; then
+                    if [[ -s $stage/favicon.svg.png ]]; then mv "$stage/favicon.svg.png" "$render"; fi
+                fi
             fi
         fi
         if [[ -s $render ]]; then
@@ -121,6 +125,10 @@ else
     install -m 755 "$binary" "$payload/bin/UltraFastYT"
     mkdir -p "$payload/share/applications" "$payload/share/icons/hicolor/scalable/apps"
     install -m 644 ui/favicon.svg "$payload/share/icons/hicolor/scalable/apps/ultrafastyt.svg"
+    if [[ -f assets/icon-256.png ]]; then
+        mkdir -p "$payload/share/icons/hicolor/256x256/apps"
+        install -m 644 assets/icon-256.png "$payload/share/icons/hicolor/256x256/apps/ultrafastyt.png"
+    fi
     cat > "$payload/share/applications/ultrafastyt.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
