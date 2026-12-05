@@ -18,12 +18,12 @@
     { id: "energy", key: "discover_mood_energy", fallback: "High Energy" }
   ];
 
-  function t(key, vars, fallback) {
+  function t(key, vars, fallback, ja = fallback) {
     if (RYTM.i18n && typeof RYTM.i18n.t === "function") {
       const val = RYTM.i18n.t(key, vars);
       if (val && val !== key) return val;
     }
-    let str = fallback || key;
+    let str = (RYTM.i18n?.getLocale?.() === "ja" ? ja : fallback) || key;
     if (vars) {
       for (const [k, v] of Object.entries(vars)) {
         str = str.replaceAll(`{${k}}`, String(v));
@@ -114,8 +114,8 @@
       }
       const seq = ++this.loadSeq;
       const cacheKey = `${this.mode}:${this.mood}`;
+      const hit = this.feedCache.get(cacheKey);
       if (!force) {
-        const hit = this.feedCache.get(cacheKey);
         if (hit && Date.now() - hit.at < 60_000) {
           this.feed = hit.feed;
           this.extraMixes = hit.extraMixes;
@@ -124,6 +124,13 @@
           this.render();
           return;
         }
+      }
+      if (hit) {
+        this.feed = hit.feed;
+        this.extraMixes = hit.extraMixes;
+      } else {
+        this.feed = { tracks: [], mixes: [] };
+        this.extraMixes = [];
       }
       const controller = typeof AbortController === "function" ? new AbortController() : null;
       this.abortController = controller;
@@ -136,7 +143,7 @@
       const reqOpts = controller ? { signal: controller.signal } : undefined;
 
       try {
-        const [feedRes, mixesRes] = await Promise.all([
+        const [feedResult, mixesResult] = await Promise.allSettled([
           RYTM.api && typeof RYTM.api.getMusicDiscover === "function"
             ? RYTM.api.getMusicDiscover({
                 mode: this.mode,
@@ -146,13 +153,19 @@
               }, reqOpts)
             : Promise.resolve(null),
           RYTM.api && typeof RYTM.api.getMusicMixes === "function"
-            ? RYTM.api.getMusicMixes({ mood: moodParam }, reqOpts).catch(() => null)
+            ? RYTM.api.getMusicMixes({ mood: moodParam }, reqOpts)
             : Promise.resolve(null)
         ]);
 
         if (seq !== this.loadSeq || (controller && controller.signal.aborted)) return;
 
-        const feed = feedRes || {
+        const feedRes = feedResult.value;
+        const mixesRes = mixesResult.value;
+        if (feedResult.status === "rejected" || mixesResult.status === "rejected") {
+          console.warn("Discover could not refresh", feedResult.reason ?? mixesResult.reason);
+          this.lastError = t("discover_load_error", null, "Discover could not be refreshed.", "ディスカバーを更新できませんでした。");
+        }
+        const feed = feedRes || hit?.feed || {
           mode: this.mode,
           mood: moodParam,
           excluded_known_count: 0,
@@ -161,7 +174,7 @@
         };
         const fetchedMixes = Array.isArray(mixesRes)
           ? mixesRes
-          : (mixesRes && Array.isArray(mixesRes.mixes) ? mixesRes.mixes : []);
+          : (mixesRes && Array.isArray(mixesRes.mixes) ? mixesRes.mixes : (hit?.extraMixes || []));
 
         this.feed = {
           mode: feed.mode || this.mode,
@@ -172,7 +185,7 @@
         };
         this.extraMixes = fetchedMixes;
 
-        if (feedRes) {
+        if (!this.lastError && feedRes) {
           if (this.feedCache.size >= 32) {
             const oldestKey = this.feedCache.keys().next().value;
             if (oldestKey !== undefined) this.feedCache.delete(oldestKey);
@@ -187,7 +200,8 @@
         if (seq !== this.loadSeq || (err && err.name === "AbortError") || (controller && controller.signal.aborted)) {
           return;
         }
-        this.lastError = (err && err.message) || t("discover_empty", null, "No unheard tracks matched this mood. Try Reroll or another vibe.");
+        console.warn("Discover could not refresh", err);
+        this.lastError = t("discover_load_error", null, "Discover could not be refreshed.", "ディスカバーを更新できませんでした。");
       } finally {
         if (this.abortController === controller) {
           this.abortController = null;
@@ -237,7 +251,7 @@
         if (nextQueue && typeof this.hooks.onQueue === "function") {
           this.hooks.onQueue(nextQueue);
         }
-        this.hooks.toast?.("info", `Queued "${track.title}"`);
+        this.hooks.toast?.("info", `${t("queue_added_toast", null, "Added to queue", "キューに追加しました")} · ${track.title}`);
       } catch (err) {
         this.hooks.toast?.("error", err?.message || String(err));
       }
@@ -300,19 +314,19 @@
     async resolveMixTracks(mix) {
       if (!mix) return [];
       if (Array.isArray(mix.tracks) && mix.tracks.length) return mix.tracks;
-      const pl = await RYTM.api.getMusicPlaylist(mix.id).catch(() => null);
+      const pl = await RYTM.api.getMusicPlaylist(mix.id);
       const tracks = (pl && Array.isArray(pl.tracks)) ? pl.tracks : [];
       if (tracks.length) mix.tracks = tracks;
       return tracks;
     }
 
     async playMix(mix) {
-      const tracks = await this.resolveMixTracks(mix);
-      if (!tracks.length) {
-        this.hooks.toast?.("warn", "Mix tracks are not available yet.");
-        return;
-      }
       try {
+        const tracks = await this.resolveMixTracks(mix);
+        if (!tracks.length) {
+          this.hooks.toast?.("warn", t("discover_mix_empty", null, "This mix has no available tracks.", "このミックスには再生できる曲がありません。"));
+          return;
+        }
         if (typeof this.hooks.playTracks === "function") {
           await this.hooks.playTracks(tracks);
           return;
@@ -329,9 +343,13 @@
 
     async openMix(mix) {
       if (!mix) return;
-      await this.resolveMixTracks(mix);
-      this.activeMix = mix;
-      this.render();
+      try {
+        await this.resolveMixTracks(mix);
+        this.activeMix = mix;
+        this.render();
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || t("discover_mix_error", null, "Could not load this mix.", "ミックスを読み込めませんでした。"));
+      }
     }
 
     renderTrackRow(entry) {
@@ -354,9 +372,10 @@
             </div>
           </div>
           <div class="discover-track-actions">
-            <button class="icon-btn-sm row-like-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
+            <button class="icon-btn-sm row-like-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-label="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
             <button class="btn btn-sm" data-disc-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("add_to_queue", null, "Queue"))}">+</button>
             <button class="btn btn-sm" data-disc-radio="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("start_radio", null, "Smart Radio"))}">${escapeHtml(t("start_radio", null, "Radio"))}</button>
+            <button class="tb-icon-btn" data-track-more type="button" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeAttr(t("common_more_actions", null, "More actions", "その他の操作"))}">⋮</button>
             <span class="mono" style="font-size:11px;color:var(--text-muted);min-width:36px;text-align:right">${durText}</span>
           </div>
         </div>
@@ -447,6 +466,10 @@
             </div>
           </div>
 
+          ${this.lastError ? `<div class="inline-error-banner" role="alert">
+            <span>${escapeHtml(this.lastError)}</span>
+            <button class="btn btn-sm inline-retry-btn" id="discoverRetryBtn" type="button">${escapeHtml(t("common_retry", null, "Retry", "再試行"))}</button>
+          </div>` : ""}
           <div>
             <div class="section-bar" style="margin-bottom:8px">
               <h3 style="font-size:14.5px;font-weight:650">${escapeHtml(t("discover_unheard_tracks", null, "Unheard Tracks"))}</h3>
@@ -456,11 +479,11 @@
               <div class="discover-track-list">
                 ${tracks.map((entry) => this.renderTrackRow(entry)).join("")}
               </div>
-            ` : `
+            ` : (this.lastError ? "" : `
               <div class="control-card">
-                <span class="section-sub">${escapeHtml(this.loading ? t("cloud.loading", null, "Loading...") : (this.lastError || t("discover_empty", null, "No unheard tracks matched this mood. Try Reroll or another vibe.")))}</span>
+                <span class="section-sub">${escapeHtml(this.loading ? t("cloud.loading", null, "Loading…", "読み込み中…") : t("discover_empty", null, "No unheard tracks matched this mood.", "このムードに一致する未聴の曲がありません。"))}</span>
               </div>
-            `}
+            `)}
           </div>
 
           ${mixes.length ? `
@@ -482,6 +505,10 @@
     bindTrackActions(trackList) {
       const map = new Map(trackList.map((tr) => [tr.id, tr]));
       this.container.querySelectorAll("[data-disc-track-id]").forEach((row) => {
+        row.querySelector("[data-track-more]")?.addEventListener("click", (e) => {
+          e.stopPropagation();
+          RYTM.app?.openTrackMenu?.(e.currentTarget, map.get(row.dataset.discTrackId));
+        });
         row.addEventListener("click", (e) => {
           if (e.target.closest("button")) return;
           const tr = map.get(row.dataset.discTrackId);
@@ -523,6 +550,7 @@
     }
 
     bindEvents(tracks, mixes) {
+      this.container.querySelector("#discoverRetryBtn")?.addEventListener("click", () => this.load({ force: true }));
       this.container.querySelector("#discoverRerollBtn")?.addEventListener("click", () => {
         this.refresh();
       });
