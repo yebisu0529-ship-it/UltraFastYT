@@ -320,9 +320,31 @@
     return Boolean(RYTM.api && RYTM.api.previewMode);
   }
 
-  async function apiCall(method, path, body) {
+  function createRunId() {
+    return `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === "AbortError" || err.code === 20));
+  }
+
+  function isNetworkOrTimeoutError(err) {
+    if (!err) return false;
+    if (err instanceof TypeError) return true;
+    const msg = String(err.message || "").toLowerCase();
+    return (
+      msg.includes("failed to fetch") ||
+      msg.includes("networkerror") ||
+      msg.includes("load failed") ||
+      msg.includes("network request failed") ||
+      msg.includes("timeout") ||
+      msg.includes("timed out")
+    );
+  }
+
+  async function apiCall(method, path, body, options = {}) {
     if (RYTM.api && typeof RYTM.api.request === "function") {
-      return RYTM.api.request(method, path, body);
+      return RYTM.api.request(method, path, body, options);
     }
     const baseUrl = (RYTM.api && RYTM.api.baseUrl) || "";
     const headers = {};
@@ -332,7 +354,8 @@
     const res = await fetch(`${baseUrl}${path}`, {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: options && options.signal
     });
     if (!res.ok) {
       let errData = null;
@@ -1074,6 +1097,20 @@
         border-color: color-mix(in srgb, var(--danger, #f0606d) 35%, transparent);
       }
 
+      .rytm-ai-msg-error-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      #rytmAiSendBtn.is-stop {
+        background: var(--danger, #f0606d);
+        border-color: var(--danger, #f0606d);
+        color: #ffffff;
+      }
+
       .rytm-ai-mcp-tabs {
         display: flex;
         gap: 4px;
@@ -1108,6 +1145,9 @@
       this.activeMcpTab = "claude";
       this.messages = [];
       this.activeRun = null;
+      this.activeRunId = null;
+      this.activeAbort = null;
+      this.cancelledRunIds = new Set();
       this.sending = false;
       this.config = null;
       this.configLoaded = false;
@@ -1394,9 +1434,12 @@
         });
       }
 
-      this.drawer.querySelector("#rytmAiSendBtn")?.addEventListener("click", () => this.submitFromInput());
+      this.drawer.querySelector("#rytmAiSendBtn")?.addEventListener("click", () => {
+        if (this.sending) this.cancelActiveRun();
+        else this.submitFromInput();
+      });
       this.drawer.querySelector("#rytmAiClearChatBtn")?.addEventListener("click", () => {
-        if (this.sending) return;
+        if (this.sending) this.cancelActiveRun();
         this.messages = [];
         this.activeRun = null;
         this.renderMessages();
@@ -1535,7 +1578,7 @@
       setText('label[for="rytmAiPromptInput"]', promptLabel());
       setText("#rytmAiComposerHint", tr("ai_composer_hint"));
       setText("#rytmAiClearChatBtn", tr("ai_clear_chat"));
-      setText("#rytmAiSendBtn", this.sending ? tr("ai_running") : tr("ai_send"));
+      setText("#rytmAiSendBtn", this.sending ? tr("ai_stop") : tr("ai_send"));
 
       setText("#rytmAiProviderCardTitle", tr("ai_provider_card_title"));
       setText("#rytmAiRefreshCfgBtn", tr("ai_refresh"));
@@ -2385,6 +2428,46 @@
       };
     }
 
+    cancelActiveRun() {
+      const runId = this.activeRunId;
+      const controller = this.activeAbort;
+      const msg = this.activeRun;
+      if (!this.sending && !runId && !controller) return;
+
+      if (runId) {
+        this.cancelledRunIds.add(runId);
+        if (this.cancelledRunIds.size > 50) {
+          const oldest = this.cancelledRunIds.values().next().value;
+          this.cancelledRunIds.delete(oldest);
+        }
+      }
+      this.activeAbort = null;
+      this.activeRunId = null;
+
+      if (controller) {
+        try { controller.abort(); } catch (_) {}
+      }
+      if (runId && !isPreviewMode()) {
+        const cancelPromise =
+          RYTM.api && typeof RYTM.api.cancelAiRun === "function"
+            ? RYTM.api.cancelAiRun(runId)
+            : apiCall("POST", "/api/ai/cancel", { run_id: runId });
+        cancelPromise.catch(() => {});
+      }
+
+      if (msg) {
+        msg.pending = false;
+        msg.cancelled = true;
+        if (!msg.text && !msg.error) {
+          msg.error = tr("ai_cancelled");
+        }
+      }
+      this.activeRun = null;
+      this.sending = false;
+      this.updateComposerDisabled(false);
+      this.renderMessages({ preserveScroll: true });
+    }
+
     onAiStep(step) {
       if (!this.drawer) this.mount();
       if (step && step.kind === "oauth_error") {
@@ -2416,13 +2499,43 @@
           .catch(() => {});
         return;
       }
+
+      const stepRunId = step && (step.run_id || step.runId) ? String(step.run_id || step.runId) : null;
+      if (stepRunId && this.cancelledRunIds.has(stepRunId)) {
+        return;
+      }
+      if (stepRunId && this.activeRunId && stepRunId !== this.activeRunId) {
+        return;
+      }
+
+      const kind = String((step && step.kind) || "").toLowerCase();
+      if (kind === "final") {
+        const targetMsg = stepRunId
+          ? (this.activeRun && this.activeRun.runId === stepRunId
+              ? this.activeRun
+              : this.messages.find((m) => m.role === "assistant" && m.runId === stepRunId))
+          : this.activeRun;
+        if (targetMsg) {
+          targetMsg.pending = false;
+          if (this.activeRun === targetMsg && !this.sending) {
+            this.activeRun = null;
+          }
+          this.renderMessages({ preserveScroll: true });
+        }
+        return;
+      }
+
       const norm = this.normalizeStep(step);
       if (!norm) return;
 
       let targetMsg = this.activeRun;
+      if (stepRunId && (!targetMsg || (targetMsg.runId && targetMsg.runId !== stepRunId))) {
+        targetMsg = this.messages.find((m) => m.role === "assistant" && m.runId === stepRunId) || null;
+      }
       if (!targetMsg) {
         targetMsg = {
           id: `run_${Date.now()}`,
+          runId: stepRunId,
           role: "assistant",
           text: "",
           steps: [],
@@ -2432,10 +2545,12 @@
         };
         this.messages.push(targetMsg);
         this.activeRun = targetMsg;
+      } else if (stepRunId && !targetMsg.runId) {
+        targetMsg.runId = stepRunId;
       }
 
       upsertStep(targetMsg.steps, norm);
-      this.renderMessages();
+      this.renderMessages({ preserveScroll: true });
     }
 
     async sendPrompt(prompt) {
@@ -2447,9 +2562,16 @@
       this.sending = true;
       this.updateComposerDisabled(true);
 
+      const runId = createRunId();
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      this.activeRunId = runId;
+      this.activeAbort = controller;
+
       this.messages.push({ id: `u_${Date.now()}`, role: "user", text: clean, steps: [] });
       const assistantMsg = {
         id: `a_${Date.now()}`,
+        runId,
+        promptText: clean,
         role: "assistant",
         text: "",
         steps: [],
@@ -2459,7 +2581,7 @@
       };
       this.messages.push(assistantMsg);
       this.activeRun = assistantMsg;
-      this.renderMessages();
+      this.renderMessages({ forceScrollBottom: true });
 
       const uiSnapshot =
         RYTM.domBridge && typeof RYTM.domBridge.snapshot === "function"
@@ -2484,19 +2606,33 @@
             : ""
         ].filter(Boolean).join("\n");
         this.activeRun = null;
+        this.activeRunId = null;
+        this.activeAbort = null;
         this.sending = false;
         this.updateComposerDisabled(false);
-        this.renderMessages();
+        this.renderMessages({ forceScrollBottom: true });
         return assistantMsg;
       }
 
       try {
         const effectiveProvider = this.legacyProvider || this.selectedProvider;
-        const res = await apiCall("POST", "/api/ai/run", {
+        const payload = {
           prompt: clean,
+          run_id: runId,
           snapshot: uiSnapshot,
           provider: effectiveProvider || undefined
-        });
+        };
+        const reqOpts = controller ? { signal: controller.signal } : {};
+        const res =
+          RYTM.api && typeof RYTM.api.runAi === "function"
+            ? await RYTM.api.runAi(payload, reqOpts)
+            : await apiCall("POST", "/api/ai/run", payload, reqOpts);
+
+        if (this.cancelledRunIds.has(runId)) {
+          assistantMsg.cancelled = true;
+          if (!assistantMsg.error) assistantMsg.error = tr("ai_cancelled");
+          return assistantMsg;
+        }
 
         const returnedSteps = Array.isArray(res && res.steps)
           ? res.steps
@@ -2518,30 +2654,60 @@
             : tr("ai_completed"));
         assistantMsg.text = String(replyText);
       } catch (err) {
-        assistantMsg.error = err && err.message ? err.message : tr("ai_request_failed");
+        if (this.cancelledRunIds.has(runId) || isAbortError(err)) {
+          assistantMsg.cancelled = true;
+          assistantMsg.error = tr("ai_cancelled");
+        } else if (isNetworkOrTimeoutError(err)) {
+          assistantMsg.error = tr("ai_network_error");
+        } else {
+          assistantMsg.error = err && err.message ? err.message : tr("ai_request_failed");
+        }
       } finally {
         assistantMsg.pending = false;
-        if (this.activeRun === assistantMsg) this.activeRun = null;
-        this.sending = false;
-        this.updateComposerDisabled(false);
-        this.renderMessages();
+        if (this.activeRun === assistantMsg || this.activeRunId === runId) {
+          this.activeRun = null;
+          this.activeRunId = null;
+          this.activeAbort = null;
+          this.sending = false;
+          this.updateComposerDisabled(false);
+        }
+        this.renderMessages({ preserveScroll: true });
       }
       return assistantMsg;
     }
 
-    updateComposerDisabled(disabled) {
+    updateComposerDisabled(running) {
       if (!this.drawer) return;
       const sendBtn = this.drawer.querySelector("#rytmAiSendBtn");
       if (sendBtn) {
-        sendBtn.disabled = Boolean(disabled);
-        sendBtn.textContent = disabled ? tr("ai_running") : tr("ai_send");
+        const isRunning = Boolean(running);
+        sendBtn.disabled = false;
+        sendBtn.dataset.mode = isRunning ? "stop" : "send";
+        sendBtn.classList.toggle("is-stop", isRunning);
+        sendBtn.textContent = isRunning ? tr("ai_stop") : tr("ai_send");
       }
     }
 
-    renderMessages() {
+    resolveRetryPrompt(msgId) {
+      const idx = this.messages.findIndex((m) => m.id === msgId);
+      if (idx < 0) return "";
+      const target = this.messages[idx];
+      if (target && target.promptText) return target.promptText;
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if (this.messages[i] && this.messages[i].role === "user" && this.messages[i].text) {
+          return this.messages[i].text;
+        }
+      }
+      return "";
+    }
+
+    renderMessages({ preserveScroll = false, forceScrollBottom = false } = {}) {
       if (!this.drawer) return;
       const feed = this.drawer.querySelector("#rytmAiFeed");
       if (!feed) return;
+
+      const prevScrollTop = feed.scrollTop;
+      const wasNearBottom = (feed.scrollHeight - feed.scrollTop - feed.clientHeight) <= 40;
 
       if (!this.messages.length) {
         const connected = this.isProviderConnected();
@@ -2693,7 +2859,13 @@
             : "";
 
           const bodyHtml = msg.text ? `<div class="rytm-ai-msg-body">${formatRichText(msg.text)}</div>` : "";
-          const errHtml = msg.error ? `<div class="rytm-ai-msg-error">${escapeHtml(msg.error)}</div>` : "";
+          const retryPrompt = msg.error ? this.resolveRetryPrompt(msg.id) : "";
+          const retryBtnHtml = retryPrompt
+            ? `<button type="button" class="btn btn-sm" data-ai-retry="${escapeAttr(msg.id)}">${escapeHtml(tr("common_retry"))}</button>`
+            : "";
+          const errHtml = msg.error
+            ? `<div class="rytm-ai-msg-error"><div class="rytm-ai-msg-error-row"><span>${escapeHtml(msg.error)}</span>${retryBtnHtml}</div></div>`
+            : "";
 
           return `
             <div class="rytm-ai-msg assistant">
@@ -2716,7 +2888,19 @@
         });
       });
 
-      feed.scrollTop = feed.scrollHeight;
+      feed.querySelectorAll("[data-ai-retry]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (this.sending) return;
+          const retryText = this.resolveRetryPrompt(btn.dataset.aiRetry);
+          if (retryText) this.sendPrompt(retryText);
+        });
+      });
+
+      if (forceScrollBottom || (!preserveScroll && wasNearBottom) || (preserveScroll && wasNearBottom)) {
+        feed.scrollTop = feed.scrollHeight;
+      } else {
+        feed.scrollTop = prevScrollTop;
+      }
     }
   }
 
