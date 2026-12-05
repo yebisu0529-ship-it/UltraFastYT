@@ -4199,10 +4199,12 @@
   function handleModalKey(e) {
     const modal = document.querySelector("#settingsModal.open, #shortcutsModal.open");
     if (!modal) return false;
-    if (e.key === "Escape") {
+    const openPalette = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k";
+    if (openPalette || e.key === "Escape") {
       e.preventDefault();
       if (modal.id === "settingsModal") closeSettingsModal();
       else closeShortcutsModal();
+      if (openPalette) RYTM.commandPalette?.open?.();
     } else if (e.key === "Tab") {
       const focusable = Array.from(modal.querySelectorAll("button, input, select, textarea, a[href], summary, [tabindex]"))
         .filter((el) => !el.matches(":disabled") && el.tabIndex >= 0 && el.getClientRects().length
@@ -4214,8 +4216,6 @@
         e.preventDefault();
         (e.shiftKey ? last : first)?.focus();
       }
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
     }
     return true;
   }
