@@ -36,9 +36,8 @@ try {
     # Older runtime, keep the default protocol set.
 }
 
-$Repo = 'yebisu0529-ship-it/RustYouTubeMusic'
+$Repo = 'yebisu0529-ship-it/UltraFastYT'
 $RepoUrl = "https://github.com/$Repo"
-$LatestDownloadBase = "$RepoUrl/releases/latest/download"
 $RunKeyName = 'RustYouTubeMusic'
 $AppNames = @('UltraFastYT', 'rytm', 'ryt')
 
@@ -49,10 +48,19 @@ function Resolve-ReleaseVersion {
         return $Requested.Trim().TrimStart('v', 'V')
     }
 
-    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-    $release = Invoke-RestMethod -Uri $apiUrl -Headers @{ 'User-Agent' = 'RustYouTubeMusic-Installer' }
+    $releasesUrl = "https://api.github.com/repos/$Repo/releases"
+    $headers = @{ 'User-Agent' = 'UltraFastYT-Installer' }
+    try {
+        $release = Invoke-RestMethod -Uri "$releasesUrl/latest" -Headers $headers
+    } catch {
+        $release = $null
+    }
     if (-not $release.tag_name) {
-        throw "Could not read the latest release tag from $apiUrl"
+        $releases = Invoke-RestMethod -Uri "${releasesUrl}?per_page=1" -Headers $headers
+        $release = @($releases)[0]
+    }
+    if (-not $release.tag_name) {
+        throw "Could not read a release tag from $releasesUrl"
     }
     return ([string]$release.tag_name).Trim().TrimStart('v', 'V')
 }
@@ -194,7 +202,8 @@ if ($Uninstall) {
     } else {
         $script = Join-Path ([IO.Path]::GetTempPath()) ('rytm-uninstall-' + [Guid]::NewGuid().ToString('N') + '.ps1')
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri "$LatestDownloadBase/uninstall.ps1" -OutFile $script
+            $Version = Resolve-ReleaseVersion -Requested $Version
+            Invoke-WebRequest -UseBasicParsing -Uri "$RepoUrl/releases/download/v$Version/uninstall.ps1" -OutFile $script
             Unblock-File -LiteralPath $script
             & $script -InstallDir $InstallDir
         } finally {
@@ -237,13 +246,13 @@ try {
     } else {
         if ($Archive) {
             $zipPath = (Resolve-Path -LiteralPath $Archive).ProviderPath
-            if ($Version -eq 'latest' -and [IO.Path]::GetFileName($zipPath) -match '^RustYouTubeMusic-v(.+)-x86_64-pc-windows-msvc(?:-musiconly)?\.zip$') {
+            if ($Version -eq 'latest' -and [IO.Path]::GetFileName($zipPath) -match '^(?:RustYouTubeMusic|UltraFastYT)-v(.+)-(?:windows-x86_64|x86_64-pc-windows-msvc)(?:-musiconly)?\.zip$') {
                 $Version = $Matches[1]
             }
         } else {
             $Version = Resolve-ReleaseVersion -Requested $Version
             $suffix = if ($MusicOnly) { '-musiconly' } else { '' }
-            $zipName = "RustYouTubeMusic-v$Version-x86_64-pc-windows-msvc$suffix.zip"
+            $zipName = "UltraFastYT-v$Version-windows-x86_64$suffix.zip"
             $downloadBase = "$RepoUrl/releases/download/v$Version"
             $zipPath = Join-Path $stage $zipName
             $sumsPath = Join-Path $stage 'SHA256SUMS.txt'

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_url=https://github.com/yebisu0529-ship-it/RustYouTubeMusic
+github_repo=yebisu0529-ship-it/UltraFastYT
+repo_url="https://github.com/$github_repo"
+releases_url="https://api.github.com/repos/$github_repo/releases"
 script_dir=
 if [[ -f $0 ]]; then script_dir=$(cd -- "$(dirname -- "$0")" && pwd); fi
 repo=
@@ -115,18 +117,23 @@ trap 'exit 1' HUP INT TERM
 if [[ $local_mode == 0 ]]; then
     if [[ -z $archive ]]; then
         if [[ $version == latest ]]; then
-            version=$(curl -fsSL https://api.github.com/repos/yebisu0529-ship-it/RustYouTubeMusic/releases/latest |
-                sed -nE 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"v?([^"]+)".*/\1/p')
+            tag_pattern='"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)"'
+            if ! release=$(curl -fsSL -A UltraFastYT-Installer "$releases_url/latest" 2>/dev/null) ||
+                [[ ! $release =~ $tag_pattern ]]; then
+                release=$(curl -fsSL -A UltraFastYT-Installer "$releases_url?per_page=1")
+                [[ $release =~ $tag_pattern ]] || fail 'Could not read a release tag.'
+            fi
+            version=${BASH_REMATCH[1]}
         fi
         version=${version#v}
         [[ $version =~ ^[0-9][A-Za-z0-9.+-]*$ ]] || fail 'Invalid release version.'
         suffix=
         if [[ $music_only == 1 ]]; then suffix=-musiconly; fi
-        name="RustYouTubeMusic-v$version-$target$suffix.tar.gz"
+        name="UltraFastYT-v$version-$target$suffix.tar.gz"
         archive="$stage/$name"
         download="$repo_url/releases/download/v$version"
-        curl -fsSL "$download/$name" -o "$archive"
-        curl -fsSL "$download/SHA256SUMS.txt" -o "$stage/SHA256SUMS.txt"
+        curl -fsSL -A UltraFastYT-Installer "$download/$name" -o "$archive"
+        curl -fsSL -A UltraFastYT-Installer "$download/SHA256SUMS.txt" -o "$stage/SHA256SUMS.txt"
         expected=$(awk -v name="$name" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$stage/SHA256SUMS.txt")
         if command -v shasum >/dev/null; then
             sum=$(shasum -a 256 < "$archive")
@@ -135,8 +142,8 @@ if [[ $local_mode == 0 ]]; then
         fi
         [[ $expected =~ ^[a-f0-9]{64}$ && ${sum%% *} == "$expected" ]] || fail "SHA256 verification failed for $name."
     fi
-    if [[ $version == latest && ${archive##*/} =~ ^RustYouTubeMusic-v(.+)-$target(-musiconly)?\.tar\.gz$ ]]; then
-        version=${BASH_REMATCH[1]}
+    if [[ $version == latest && ${archive##*/} =~ ^(RustYouTubeMusic|UltraFastYT)-v(.+)-$target(-musiconly)?\.tar\.gz$ ]]; then
+        version=${BASH_REMATCH[2]}
     fi
     source_dir="$stage/unpacked"
     mkdir -- "$source_dir"

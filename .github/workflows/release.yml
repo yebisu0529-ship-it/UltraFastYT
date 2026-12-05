@@ -55,7 +55,7 @@ jobs:
         run: |
           ./scripts/package.ps1 -Version $env:RELEASE_TAG
           ./scripts/package.ps1 -Version $env:RELEASE_TAG -MusicOnly
-          $archives = @(Get-ChildItem dist -Filter '*.zip')
+          $archives = @(Get-ChildItem dist -Filter 'UltraFastYT-v*.zip')
           if ($archives.Count -ne 2) { throw 'Expected two Windows archives.' }
           foreach ($zip in $archives) {
             $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
@@ -82,8 +82,8 @@ jobs:
         with:
           name: dist-${{ matrix.target }}
           path: |
-            dist/RustYouTubeMusic-*.zip
-            dist/RustYouTubeMusic-*.tar.gz
+            dist/UltraFastYT-v*.zip
+            dist/UltraFastYT-v*.tar.gz
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -116,9 +116,13 @@ jobs:
           targets=(x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu)
           for target in "${targets[@]}"; do
             extension=tar.gz
-            if [[ $target == *-windows-msvc ]]; then extension=zip; fi
+            platform="$target"
+            if [[ $target == x86_64-pc-windows-msvc ]]; then
+              extension=zip
+              platform=windows-x86_64
+            fi
             folder="artifacts/dist-$target"
-            name="RustYouTubeMusic-v$version-$target"
+            name="UltraFastYT-v$version-$platform"
             (cd "$folder" && sha256sum --strict -c SHA256SUMS.txt)
             for suffix in '' -musiconly; do
               file="$name$suffix.$extension"
@@ -138,5 +142,11 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "RustYouTubeMusic $RELEASE_TAG" --generate-notes
+            title="UltraFastYT $RELEASE_TAG"
+            release_flags=()
+            if [[ $RELEASE_TAG == *-* ]]; then
+              title+=" (Early Alpha)"
+              release_flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "$title" --generate-notes "${release_flags[@]}"
           fi

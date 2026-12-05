@@ -1,16 +1,19 @@
-<p align="center"><img src="assets/cover.png" alt="UltraFastYT — Rust Native YouTube Music &amp; 4K Cinema Client" width="100%"></p>
+<p align="center"><img src="assets/cover.png" alt="UltraFastYT Early Alpha. Lightweight, Hi-Fi YouTube Music &amp; 4K Synced YouTube Cinema" width="100%"></p>
 
-**[Download UltraFastYT from the official site](https://yebisu0529-ship-it.github.io/RustYouTubeMusic/)**
+**[Download UltraFastYT](https://yebisu0529-ship-it.github.io/UltraFastYT/)**
 
 # UltraFastYT (`YT & YTM UltraFast`)
 
-Native Rust audio and synced 4K YouTube Cinema for Windows, macOS, and Linux. [App icon](assets/icon-512.png) · [Features](#what-is-ultrafastyt)
+**Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema** for Windows, macOS, and Linux. [App icon](assets/icon-512.png) · [Features](#what-is-ultrafastyt)
+
+> [!WARNING]
+> **Early Alpha (`v0.1.0-alpha.1`).** This pre-release is under active development. Expect rough edges and breaking changes. Bug reports and feedback are welcome on [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues).
 
 日本語 README: [README.ja.md](README.ja.md)
 
 ## What is UltraFastYT?
 
-UltraFastYT (`rytm`) is a desktop client for YouTube Music and YouTube. Its native Rust audio engine uses WSOLA to preserve pitch when you change playback speed. In-Frame YouTube Cinema keeps video, playback controls, and browsing in one view. AI Copilot shows its actions in a compact trace. The three-column Lyrics Stage shows synced lyrics and the queue in playback order. You can also enable Official MV playback.
+UltraFastYT (`rytm`) is a desktop client for YouTube Music and YouTube. Its native Rust audio engine uses WSOLA to preserve pitch when you change playback speed. YouTube Cinema syncs native audio with up to 4K video and keeps playback controls and browsing in the same view. AI Copilot shows its actions in a compact trace. The three-column Lyrics Stage shows synced lyrics and the queue in playback order. You can also enable Official MV playback.
 
 - **Native Windows GUI & single-instance guard**: `UltraFastYT.exe` builds with an embedded multi-resolution icon (`ultrafastyt.ico`) and the Windows GUI subsystem (`windows_subsystem = "windows"` in release) so desktop launches pop zero console windows, while CLI flags (`--help`, `--version`, `--web`, `--print-url`) and subcommands (`play`, `pause`, `next`, `prev`, `status`, `search`, `yt`) attach to the parent console (also callable via `rytm.cmd` and `ryt.cmd`). Re-launching while already running focuses the existing window instead of spawning a duplicate (`--web` servers can run alongside).
 - **Audiophile native audio engine**: `symphonia` + `rusty-opus` SIMD 48 kHz Opus decoding (`1:1` bit-exact pass-through at 48 kHz or `Rubato` FFT64 resampling), 10-band `f64` parametric EQ with 5 Hz DC blocker, BS2B Crossfeed, ITU-R BS.1770-4 Annex 2 48-tap (12x4 polyphase) FIR 4x True-Peak Limiter (`-1.0 dBTP`), Momentary/Short-Term LUFS + True-Peak metering, 60 dB perceptual logarithmic volume curve, live Signal Path inspector, Sleep Timer with smooth fade-out, local audio file drop playback, repeat mode cycling (`off -> all -> one`), and gapless / equal-power crossfade playback.
@@ -54,12 +57,17 @@ The first command builds both axes. The second builds Music only.
 
 ### Windows
 
-Install from GitHub Releases, or run the repository installer after building locally.
+**One-line installer for Early Alpha**
 
 ```powershell
-irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.ps1 | iex
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.1
+```
+
+You can also install from a local build, a downloaded ZIP, or the standalone executable.
+
+```powershell
 .\install.ps1 -Local
-.\install.ps1 -Archive .\RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip
+.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.1-windows-x86_64.zip
 .\UltraFastYT.exe install
 ```
 
@@ -69,15 +77,22 @@ Uninstall **UltraFastYT** from Windows Installed apps, or run `& "$env:LOCALAPPD
 
 ### macOS and Linux
 
+**One-line installer for Early Alpha**
+
 ```sh
-curl -fsSL https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.1
+```
+
+You can also install from a local build or a downloaded archive.
+
+```sh
 bash install.sh --local
-bash install.sh --archive ./RustYouTubeMusic-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 `--local` uses `target/release` from the repository. You can pass a build or extracted package directory with `--local DIR`. Choose the archive for your system and CPU. The installer verifies downloads against `SHA256SUMS.txt` and also accepts `--version`, `--install-dir`, `--musiconly`, `--no-startup`, and `--no-path`.
 
-On macOS the app appears in `~/Applications`. On Linux the launcher appears in the applications menu. Both install `rytm` and, in the full build, `ryt` in `~/.local/bin` by default.
+On macOS the app appears in `~/Applications`. On Linux the launcher appears in the applications menu. On both platforms, the installer places the `rytm` CLI shim and, in the full build, the `ryt` shim in `~/.local/bin` by default.
 
 Run `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` to uninstall. If you used `--install-dir`, run `bash <DIR>/uninstall.sh`, or pass the same directory to `bash install.sh --uninstall --install-dir <DIR>`. Uninstall keeps your settings and library.
 
@@ -222,6 +237,8 @@ Use `scripts/package.ps1` on Windows or `bash scripts/package-unix.sh` on macOS 
 
 Pushing a `v*` tag builds full and Music-only archives for Windows x64, macOS Apple silicon and Intel, and Linux x64. The release job publishes the archives, the merged checksums, and standalone installer scripts.
 
-## License
+## License, copyright, and unofficial status
 
-MIT. See [LICENSE](LICENSE).
+Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors — MIT License. See [LICENSE](LICENSE).
+
+UltraFastYT is an independent, unofficial client. It is not affiliated with YouTube, YouTube Music, or Google LLC.

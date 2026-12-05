@@ -1,19 +1,22 @@
-<p align="center"><img src="assets/cover.png" alt="UltraFastYT — Rust Native YouTube Music &amp; 4K Cinema Client" width="100%"></p>
+<p align="center"><img src="assets/cover.png" alt="UltraFastYT Early Alpha。軽量で高音質な YouTube Music、4K同期の YouTube Cinema" width="100%"></p>
 
-**[UltraFastYT 公式ダウンロードサイト](https://yebisu0529-ship-it.github.io/RustYouTubeMusic/)**
+**[UltraFastYT のダウンロード](https://yebisu0529-ship-it.github.io/UltraFastYT/)**
 
 # UltraFastYT (`YT & YTM UltraFast`)
 
-Windows、macOS、Linux 向け。Rust 製のネイティブ音声エンジンと同期 4K YouTube シネマを搭載。 [アイコン](assets/icon-512.png) · [機能](#ultrafastyt-とは)
+**軽量で高音質な YouTube Music、4K同期の YouTube Cinema。** Windows、macOS、Linux に対応します。[アイコン](assets/icon-512.png) · [機能](#ultrafastyt-とは)
+
+> [!WARNING]
+> **Early Alpha（`v0.1.0-alpha.1`）** は開発中のプレリリース版です。不具合や互換性を損なう変更が生じることがあります。不具合報告やご意見は [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) へお寄せください。
 
 English README: [README.md](README.md)
 
 ## UltraFastYT とは
 
-UltraFastYT (`rytm`) は YouTube Music と YouTube を再生できるデスクトップアプリです。Rust 製の音声エンジンは WSOLA で音程を保ったまま再生速度を変えられます。In-Frame YouTube シネマでは映像、再生操作、ブラウジングを同じ画面で扱えます。AI Copilotの操作は簡潔な履歴で確認できます。3列の Lyrics Stage では同期歌詞と再生順のキューを表示します。Official MV（公式 MV）は必要に応じて有効にできます。
+UltraFastYT（`rytm`）は YouTube Music と YouTube を再生できるデスクトップアプリです。Rust 製の音声エンジンは WSOLA を使い、音程を保ったまま再生速度を変えられます。YouTube Cinema は最大 4K の映像とネイティブ音声を同期し、同じ画面で再生操作や動画の閲覧ができます。AI Copilot の操作は履歴で確認できます。3 列の Lyrics Stage には、再生に合わせて進む歌詞と再生順のキューが表示されます。Official MV（公式 MV）再生も有効にできます。
 
 - **コンソールポップアップ無しのネイティブ GUI & 単一インスタンス制御**: `UltraFastYT.exe` は 256px 対応アイコン (`ultrafastyt.ico`) と Windows GUI サブシステム (`windows_subsystem = "windows"`) を採用し、GUI 起動時に黒いコンソール画面を開きません。`--help` / `--version` / `--web` / `--print-url` やサブコマンド (`play` / `pause` / `next` / `prev` / `status` / `search` / `yt`) 実行時のみ親コンソールへアタッチします（`rytm.cmd` / `ryt.cmd` からも利用可能）。すでに起動中の場合は重複起動せず既存ウィンドウを前面に表示します（`--web` サーバーは併用可能）。
-- **オーディオファイル向けネイティブ音声エンジン**: `symphonia` + `rusty-opus` SIMD による 48 kHz Opus デコード（48 kHz `1:1` パススルーおよび `Rubato` FFT64 リサンプリング）、5 Hz DC ブロッカー付き10バンド `f64` パラメトリック EQ、BS2B クロスフィード、ITU-R BS.1770-4 Annex 2 準拠 48タップ (12x4 ポリフェーズ) FIR 4倍オーバーサンプリング True-Peak リミッター (`-1.0 dBTP`)、Momentary/Short-Term LUFS + True-Peak メーター、60 dB 聴感対数ボリュームカーブ、ライブ Signal Path インスペクター、フェードアウト付きスリープタイマー、ローカル音声ファイルのドラッグ&ドロップ再生、リピート切替 (`off -> all -> one`)、ギャップレス / 等パワー・クロスフェード再生。
+- **高音質なネイティブ音声エンジン**: `symphonia` + `rusty-opus` SIMD による 48 kHz Opus デコード（48 kHz `1:1` パススルーおよび `Rubato` FFT64 リサンプリング）、5 Hz DC ブロッカー付き10バンド `f64` パラメトリック EQ、BS2B クロスフィード、ITU-R BS.1770-4 Annex 2 準拠 48タップ (12x4 ポリフェーズ) FIR 4倍オーバーサンプリング True-Peak リミッター (`-1.0 dBTP`)、Momentary/Short-Term LUFS + True-Peak メーター、60 dB 聴感対数ボリュームカーブ、ライブ Signal Path インスペクター、フェードアウト付きスリープタイマー、ローカル音声ファイルのドラッグ&ドロップ再生、リピート切替 (`off -> all -> one`)、ギャップレス / 等パワー・クロスフェード再生。
 - **WASAPI Exclusive + ライブ出力デバイス切替**: オプトインのイベント駆動 Windows WASAPI Exclusive モード (`IAudioClient`、非対応・使用中時は WASAPI Shared へ自動フォールバック) と、アプリ再起動不要のリアルタイム出力デバイス切替に対応。
 - **Discovery Lab・Explore チャート・プレイリスト**: 未知の楽曲発掘に特化した Discovery Lab（`Unheard Radar` / `New Artists Only` / `Taste Bridge`、8種のムードピル、ワンクリック「Dive Into Unknown」、未聴率バッジ付き Popular Mixes、60秒 TTL フィードキャッシュ）、Explore & Global Charts（`Top Tracks`・急上昇 MV・ジャンル）、Quick Picks・注目プレイリスト・ローカル/クラウドプレイリストを搭載。
 - **高速同期 HD/4K YouTube シネマ**: 独立した YouTube 動画シネマ軸 (`ryt` / `UltraFastYT.exe --youtube`) を搭載。ホバー/フォーカス時の事前プリフェッチ、最大 2160p (H.264 / VP9 / AV1) の高速画質・コーデック切替、字幕 (`WEBVTT`)、無限スクロール対応ホームフィード (`continuation`)、`Shift+L` 単曲動画ループ、自動レジューム進捗バー、YouTube コメントドロワー、チャンネル動画一覧ページ、Music 閲覧中も動画を止めずに浮かべる Corner Mini-Cinema PiP、`SyncedNative` オーディオ同期により、`M` キー1つで再生位置・キュー・A-B ループを保ったまま Music <-> YouTube を音切れなく引き継げます。
@@ -25,13 +28,13 @@ UltraFastYT (`rytm`) は YouTube Music と YouTube を再生できるデスク�
 - **内蔵 AI Copilot（`Ctrl+J`）**。サイドバーに固定された **AI Copilot** またはタイトルバーの同名ボタンで開けます。検索画面を開かずに選曲やキューの整理ができ、ローカル・クラウドプレイリストの作成や EQ・テーマの切り替えにも対応します。
 - **MCP サーバー & AI フレンドリー CLI (`--json`)**: 改行区切り JSON-RPC 2.0 stdio MCP サーバー (`UltraFastYT.exe mcp`、プロトコル `2025-03-26` / `2024-11-05`) および認証付き HTTP JSON-RPC (`POST /mcp`) を提供し、19種のツールと4種の `ultrafastyt://` リソース (`state` / `queue` / `playlists` / `ui/tree`) を公開。`--json` 対応 CLI (`mcp` / `ai` / `playlist` / `queue` / `axis` / `ui`) からも操作可能。
 
-## YouTube シネマ軸 (`ryt`)
+## YouTube Cinema (`ryt`)
 
-`ryt` (`ryt.cmd`) / `UltraFastYT --youtube` は独立した YouTube 動画シネマ軸を起動します:
+`ryt`（`ryt.cmd`）または `UltraFastYT --youtube` で、動画再生専用の YouTube Cinema を起動できます。
 
 - cargo フィーチャ `rustyoutube` (`--features rustyoutube`) が既定で有効です。
 - 実行時には `youtube_axis_enabled` で切り替えられます。
-- `ryt` (`ryt.cmd`) で直接起動、または `UltraFastYT --youtube` / `rytm --youtube` で開けます。
+- `rytm --youtube` でも開けます。
 - ネイティブ 48 kHz Opus 音声と最大 4K 映像の同期再生 (`SyncedNative`)、`MuxedBrowser` 自動フォールバック、画質・コーデックピッカー、CC 字幕、チャプタータイムライン、SponsorBlock セグメントスキップ、Shorts 既定オフフィルター、サブスクリプション RSS を利用できます。
 - `M` キー1つで Music と YouTube の間でタイムスタンプ・キュー・A-B ループを引き継げます。
 
@@ -54,12 +57,17 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 
 ### Windows
 
-GitHub Releases からインストールできます。手元でビルドした場合は、リポジトリの `install.ps1` を使います。
+**Early Alpha を 1 行でインストール**
 
 ```powershell
-irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.ps1 | iex
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.1
+```
+
+手元でビルドした成果物、ダウンロード済みの ZIP、単体の実行ファイルからもインストールできます。
+
+```powershell
 .\install.ps1 -Local
-.\install.ps1 -Archive .\RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip
+.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.1-windows-x86_64.zip
 .\UltraFastYT.exe install
 ```
 
@@ -69,15 +77,22 @@ Windows の「インストールされているアプリ」から **UltraFastYT*
 
 ### macOS と Linux
 
+**Early Alpha を 1 行でインストール**
+
 ```sh
-curl -fsSL https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.1
+```
+
+手元でビルドした成果物や、ダウンロード済みのアーカイブからもインストールできます。
+
+```sh
 bash install.sh --local
-bash install.sh --archive ./RustYouTubeMusic-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 `--local` はリポジトリの `target/release` を使います。ビルド先や展開済みパッケージは `--local DIR` で指定できます。アーカイブは OS と CPU に合うものを選んでください。ダウンロードしたファイルは `SHA256SUMS.txt` で検証します。`--version`、`--install-dir`、`--musiconly`、`--no-startup`、`--no-path` も指定できます。
 
-macOS では `~/Applications`、Linux ではアプリケーションメニューから起動できます。コマンド `rytm` と、両軸版の `ryt` は既定で `~/.local/bin` に入ります。
+macOS では `~/Applications`、Linux ではアプリケーションメニューから起動できます。どちらの環境でも、CLI の起動用スクリプト `rytm` と、両軸版に付属する `ryt` は、既定で `~/.local/bin` に入ります。
 
 アンインストールは `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` を実行します。`--install-dir` を使った場合は `bash <DIR>/uninstall.sh` を実行するか、`bash install.sh --uninstall --install-dir <DIR>` に同じ場所を渡してください。設定とライブラリは保持されます。
 
@@ -177,7 +192,7 @@ VS Code (`.vscode/mcp.json`) 設定例:
 | --- | --- |
 | `Space` | 再生 / 一時停止（YouTube 軸ではシネマ操作） |
 | `Ctrl+K` または `/` | コマンドパレット |
-| `Ctrl+J` / `Cmd+J` | AI Copilotドロワー切替 |
+| `Ctrl+J` / `Cmd+J` | AI Copilot のドロワーを開閉 |
 | `M` | Music / YouTube シームレス引き継ぎ |
 | `L` | Lyrics Stage (Music) / 10秒進む (シネマ) |
 | `Shift+L` | 単曲動画ループ (シネマ) |
@@ -212,7 +227,7 @@ flowchart LR
 - `rytm-db`: WAL モードの SQLite と LRU オフラインキャッシュ。
 - `rytm-services`: LRCLIB 歌詞、SponsorBlock セグメント、Discord RPC、PKCE S256 OAuth + DPAPI (`ai-secrets.dpapi`) 対応マルチプロバイダー AI クライアント (`ai`)。
 - `rytm-win`: SMTC、トレイ、DWM、グローバルホットキー。
-- `rytm-app`: デスクトップ WebView2 シェル、`LiveBackend`、AI Copilotツール実行ループ (`ai_agent`)、MCP JSON-RPC 2.0 サーバー (`mcp`)、CLI (`cli`)。
+- `rytm-app`: デスクトップ WebView2 シェル、`LiveBackend`、AI Copilot のツール実行ループ (`ai_agent`)、MCP JSON-RPC 2.0 サーバー (`mcp`)、CLI (`cli`)。
 
 CLI と IPC の詳細は [docs/API_CONTRACT.md](docs/API_CONTRACT.md) を参照してください。
 
@@ -222,6 +237,8 @@ Windows では `scripts/package.ps1`、macOS と Linux では `bash scripts/pack
 
 `v*` タグを push すると、Windows x64、macOS の Apple silicon と Intel、Linux x64 向けに両軸版と Music 単体版をビルドします。リリースにはアーカイブ、統合したチェックサム、単体のインストール用スクリプトが公開されます。
 
-## ライセンス
+## ライセンス・著作権・非公式クライアントについて
 
-MIT。詳細は [LICENSE](LICENSE) を参照してください。
+Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors — MIT License。詳細は [LICENSE](LICENSE) を参照してください。
+
+UltraFastYT は独立して開発されている非公式クライアントです。YouTube、YouTube Music、Google LLC との提携関係はありません。

@@ -2,12 +2,12 @@
 
 <#
 .SYNOPSIS
-    Builds and packages RustYouTubeMusic release artifacts.
+    Builds and packages UltraFastYT release artifacts.
 
 .DESCRIPTION
     Builds the release binaries, stages README.md, README.ja.md, LICENSE and
     the install scripts, then creates
-    dist\RustYouTubeMusic-v<Version>-x86_64-pc-windows-msvc.zip and
+    dist\UltraFastYT-v<Version>-windows-x86_64.zip and
     dist\SHA256SUMS.txt.
 
     Install scripts are canonical in scripts\install.ps1 and
@@ -74,7 +74,7 @@ if (-not $SkipBuild) {
 
 $artifactSuffix = ''
 if ($MusicOnly) { $artifactSuffix = '-musiconly' }
-$zipName = "RustYouTubeMusic-v$Version-x86_64-pc-windows-msvc$artifactSuffix.zip"
+$zipName = "UltraFastYT-v$Version-windows-x86_64$artifactSuffix.zip"
 
 New-Item -ItemType Directory -Path $Dist -Force | Out-Null
 New-Item -ItemType Directory -Path $Stage -Force | Out-Null
@@ -127,7 +127,7 @@ try {
 
     $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumsPath = Join-Path $Dist 'SHA256SUMS.txt'
-    $sumLines = Get-ChildItem -LiteralPath $Dist -Filter 'RustYouTubeMusic-*.zip' | ForEach-Object {
+    $sumLines = Get-ChildItem -LiteralPath $Dist -Filter 'UltraFastYT-v*.zip' | ForEach-Object {
         $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$hash  $($_.Name)"
     }

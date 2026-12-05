@@ -15,6 +15,9 @@
   --amber: #e5a93c;
   --amber-hover: #f0bc58;
   --amber-soft: rgba(229, 169, 60, 0.12);
+  --vermilion: #e8634a;
+  --vermilion-soft: rgba(232, 99, 74, 0.14);
+  --border-vermilion: rgba(232, 99, 74, 0.42);
   --emerald: #53c68c;
   --emerald-soft: rgba(83, 198, 140, 0.12);
   --crimson: #e05263;
@@ -130,6 +133,70 @@ pre {
   height: 15px;
 }
 
+/* Early Alpha Caution Strip */
+
+.alpha-banner {
+  background: linear-gradient(90deg, rgba(232, 99, 74, 0.18) 0%, rgba(229, 169, 60, 0.16) 100%);
+  border-bottom: 1px solid var(--border-vermilion);
+  color: var(--text);
+}
+
+.alpha-banner-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 12px;
+  padding-top: 9px;
+  padding-bottom: 9px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.alpha-banner-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--vermilion);
+  color: #0b0d11;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  flex-shrink: 0;
+}
+
+.alpha-banner-text {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.alpha-banner-ver {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--amber-hover);
+  background: rgba(11, 13, 17, 0.55);
+  border: 1px solid var(--border-amber);
+  padding: 1px 6px;
+  border-radius: 4px;
+  margin-right: 4px;
+}
+
+.alpha-banner-link {
+  color: var(--amber-hover);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  margin-inline: 2px;
+}
+
+.alpha-banner-link:hover {
+  color: var(--text);
+}
+
 /* Header */
 
 .site-header {
@@ -188,6 +255,14 @@ pre {
   border: 1px solid var(--border-amber);
   padding: 2px 6px;
   border-radius: 4px;
+  white-space: nowrap;
+}
+
+.brand-tag-alpha {
+  color: #ffb09c;
+  background: var(--vermilion-soft);
+  border-color: var(--border-vermilion);
+  font-weight: 700;
 }
 
 .site-nav {
@@ -355,6 +430,16 @@ pre {
   background: var(--surface-elevated);
 }
 
+.release-badge.is-alpha {
+  border-color: var(--border-vermilion);
+  background: linear-gradient(90deg, rgba(232, 99, 74, 0.12), rgba(229, 169, 60, 0.08));
+}
+
+.release-badge.is-alpha:hover {
+  border-color: var(--vermilion);
+  background: linear-gradient(90deg, rgba(232, 99, 74, 0.18), rgba(229, 169, 60, 0.12));
+}
+
 .status-dot {
   width: 8px;
   height: 8px;
@@ -362,6 +447,11 @@ pre {
   background: var(--emerald);
   box-shadow: 0 0 0 3px var(--emerald-soft);
   flex-shrink: 0;
+}
+
+.status-dot.status-dot-alpha {
+  background: var(--vermilion);
+  box-shadow: 0 0 0 3px var(--vermilion-soft);
 }
 
 .release-version {
@@ -763,6 +853,84 @@ pre {
   margin: 0;
   font-size: 15px;
   color: var(--text-secondary);
+}
+
+/* Early Alpha Status Section */
+
+.section-alpha {
+  background: linear-gradient(180deg, rgba(232, 99, 74, 0.05) 0%, var(--bg-alt) 100%);
+}
+
+.alpha-status-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.alpha-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  min-width: 0;
+}
+
+.alpha-card-caution {
+  border-color: var(--border-vermilion);
+  background: linear-gradient(180deg, rgba(232, 99, 74, 0.07) 0%, var(--surface) 100%);
+}
+
+.alpha-card-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.alpha-card-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.alpha-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  flex: 1 1 auto;
+}
+
+.alpha-list li::marker {
+  color: var(--amber);
+}
+
+.alpha-card-caution .alpha-list li::marker {
+  color: var(--vermilion);
+}
+
+.alpha-issue-link {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--amber-hover);
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  transition: color 140ms ease;
+}
+
+.alpha-issue-link:hover {
+  color: var(--text);
 }
 
 /* Interactive Gallery */
@@ -1421,11 +1589,17 @@ pre {
 /* Footer */
 
 .site-footer {
-  padding: 28px 0 36px;
+  padding: 32px 0 40px;
   background: var(--bg);
 }
 
 .footer-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.footer-top {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1460,13 +1634,35 @@ pre {
 .footer-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 18px;
+  gap: 12px 18px;
   font-size: 13.5px;
   color: var(--text-secondary);
 }
 
 .footer-links a:hover {
   color: var(--amber);
+}
+
+.footer-legal {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.footer-copyright {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.footer-disclaimer {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
 }
 
 /* Responsive Breakpoints (1024px, 768px, 390px) */
@@ -1483,6 +1679,10 @@ pre {
 
   .feature-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .alpha-status-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .verify-grid {
@@ -1508,15 +1708,21 @@ pre {
   .site-nav {
     order: 3;
     width: 100%;
-    justify-content: space-between;
+    flex-wrap: wrap;
+    justify-content: flex-start;
     padding-top: 8px;
     border-top: 1px solid var(--border);
-    gap: 4px;
+    gap: 4px 6px;
   }
 
   .nav-link {
-    padding: 6px 8px;
+    padding: 5px 8px;
     font-size: 13px;
+  }
+
+  .alpha-banner-inner {
+    justify-content: flex-start;
+    font-size: 12.5px;
   }
 
   .hero {
@@ -1583,8 +1789,13 @@ pre {
 }
 
 @media (max-width: 420px) {
+  .brand-name {
+    font-size: 15px;
+  }
+
   .brand-tag {
-    display: none;
+    font-size: 9.5px;
+    padding: 2px 5px;
   }
 
   .header-github span {

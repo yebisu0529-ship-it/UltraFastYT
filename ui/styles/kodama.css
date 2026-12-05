@@ -1065,7 +1065,7 @@ html[data-has-wallpaper="on"] .app-shell {
 }
 
 @container (max-width: 300px) {
-  .brand-wordmark { display: none; }
+  .brand-wordmark, .brand-alpha-badge { display: none; }
 }
 
 @container (max-width: 190px) {
@@ -1089,6 +1089,19 @@ html[data-has-wallpaper="on"] .app-shell {
 .brand-wordmark {
   color: var(--text-primary);
   white-space: nowrap;
+}
+
+.brand-alpha-badge {
+  padding: 2px 4px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--bg-well);
+  color: var(--warn);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.04em;
 }
 
 .brand-disc { display: none; }
@@ -6391,6 +6404,7 @@ body.drag-file-active::after {
   .titlebar-left { gap: 4px; }
   .titlebar-right { gap: 3px; }
   .brand-wordmark,
+  .brand-alpha-badge,
   #aiCopilotBtn,
   #hibernateBtn,
   #themeStudioAnchor,

@@ -875,9 +875,7 @@ fn headless_clock(inner: Arc<Inner>) {
             continue;
         }
         let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1) as f64;
-        let rate = bits_f32(inner.rate_bits.load(Ordering::Relaxed)) as f64;
-        let frames =
-            ((elapsed.as_secs_f64() * output_rate * rate).ceil() as usize).clamp(1, MAX_CB_FRAMES);
+        let frames = ((elapsed.as_secs_f64() * output_rate).ceil() as usize).clamp(1, MAX_CB_FRAMES);
         buf.clear();
         buf.resize(frames * STEREO, 0.0);
         let _ = render_stereo(&inner, &mut buf[..]);

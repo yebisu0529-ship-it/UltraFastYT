@@ -1,15 +1,17 @@
 <!DOCTYPE html>
-<html lang="en" data-lang="en">
+<html lang="ja" data-lang="ja">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d11">
-  <title>UltraFastYT — Dual-Axis Rust YouTube Music &amp; 4K Cinema Player</title>
-  <meta name="description" content="Native Rust YouTube Music audio engine and 4K synced YouTube Cinema desktop player with WSOLA time-stretch, 10-band f64 EQ, WASAPI Exclusive, AI Copilot, and a 19-tool MCP server.">
+  <title>UltraFastYT (Early Alpha) — 軽量で高音質な YouTube Music、4K同期の YouTube Cinema</title>
+  <meta name="description" content="軽量で高音質な YouTube Music と 4K 同期の YouTube Cinema をひとつに。純 Rust ネイティブ再生、同期歌詞、10バンド EQ、AI Copilot、19 ツール対応 MCP ヘッドレス制御を備えた初期アルファ版デスクトッププレイヤー。">
+  <link rel="canonical" href="https://yebisu0529-ship-it.github.io/UltraFastYT/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="UltraFastYT — Dual-Axis Rust YouTube Music &amp; 4K Cinema Player">
-  <meta property="og:description" content="Pure Rust Symphonia + SIMD Opus audio, 4K synced YouTube Cinema, 3-column Lyrics Stage, AI Copilot, and 19-tool MCP server in a single binary.">
+  <meta property="og:url" content="https://yebisu0529-ship-it.github.io/UltraFastYT/">
+  <meta property="og:title" content="UltraFastYT (Early Alpha) — 軽量で高音質な YouTube Music、4K同期の YouTube Cinema">
+  <meta property="og:description" content="ブラウザの重さゼロで、高音質な YouTube Music と 4K 同期 YouTube Cinema を快適再生。同期歌詞・10バンド EQ・19 ツール MCP 制御を単一バイナリに統合（初期アルファ版）。">
   <meta property="og:image" content="assets/cover.png">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <link rel="icon" type="image/png" sizes="256x256" href="assets/icon-256.png">
@@ -20,30 +22,48 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <a class="skip-link" href="#main" data-i18n="skipToMain">Skip to main content</a>
+  <a class="skip-link" href="#main" data-i18n="skipToMain">メインコンテンツへスキップ</a>
+
+  <div class="alpha-banner" role="region" aria-label="初期アルファ版のお知らせ">
+    <div class="container alpha-banner-inner">
+      <span class="alpha-banner-pill">EARLY ALPHA</span>
+      <p class="alpha-banner-text">
+        <code class="alpha-banner-ver" id="alphaBannerVersion">v0.1.0-alpha.1</code>
+        <span data-i18n="alphaBannerCopy">は仕様変更や未修正の不具合が残る開発初期ビルドです。フィードバック・バグ報告は</span>
+        <a
+          class="alpha-banner-link"
+          href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues"
+          target="_blank"
+          rel="noopener noreferrer"
+          data-i18n="alphaBannerLink"
+        >GitHub Issues</a><span data-i18n="alphaBannerSuffix">へお寄せください。</span>
+      </p>
+    </div>
+  </div>
 
   <header class="site-header" id="siteHeader">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="UltraFastYT Home">
+      <a class="brand" href="#top" aria-label="UltraFastYT ホーム">
         <img
           class="brand-icon"
           src="assets/icon-256.png"
-          alt="UltraFastYT icon"
+          alt="UltraFastYT アイコン"
           width="32"
           height="32"
           onerror="this.onerror=null;this.src='assets/cover.png';"
         >
         <span class="brand-wordmark">
           <span class="brand-name">UltraFastYT</span>
-          <span class="brand-tag">RUST</span>
+          <span class="brand-tag brand-tag-alpha">ALPHA</span>
         </span>
       </a>
 
-      <nav class="site-nav" aria-label="Primary navigation">
-        <a class="nav-link" href="#download" data-i18n="navDownload">Download</a>
-        <a class="nav-link" href="#features" data-i18n="navFeatures">Features</a>
-        <a class="nav-link" href="#gallery" data-i18n="navGallery">Gallery</a>
-        <a class="nav-link" href="#mcp-cli" data-i18n="navMcpCli">MCP &amp; CLI</a>
+      <nav class="site-nav" aria-label="主要ナビゲーション">
+        <a class="nav-link" href="#alpha-status" data-i18n="navAlpha">開発状況</a>
+        <a class="nav-link" href="#gallery" data-i18n="navGallery">画面</a>
+        <a class="nav-link" href="#features" data-i18n="navFeatures">機能</a>
+        <a class="nav-link" href="#download" data-i18n="navDownload">ダウンロード</a>
+        <a class="nav-link" href="#mcp-cli" data-i18n="navMcpCli">MCP・CLI</a>
       </nav>
 
       <div class="header-actions">
@@ -51,19 +71,19 @@
           type="button"
           class="lang-toggle"
           id="langToggle"
-          aria-label="Toggle language between English and Japanese"
+          aria-label="日本語と英語を切り替え"
         >
-          <span class="lang-opt" data-lang-opt="en">EN</span>
+          <span class="lang-opt is-active" data-lang-opt="ja">日本語</span>
           <span class="lang-sep" aria-hidden="true">/</span>
-          <span class="lang-opt" data-lang-opt="ja">日本語</span>
+          <span class="lang-opt" data-lang-opt="en">EN</span>
         </button>
 
         <a
           class="btn btn-ghost header-github"
-          href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic"
+          href="https://github.com/yebisu0529-ship-it/UltraFastYT"
           target="_blank"
           rel="noopener noreferrer"
-          aria-label="GitHub Repository"
+          aria-label="GitHub リポジトリ"
         >
           <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
             <path fill="currentColor" d="M12 2C6.477 2 2 6.59 2 12.253c0 4.53 2.865 8.372 6.839 9.728.5.095.682-.222.682-.493 0-.243-.009-.887-.014-1.741-2.782.619-3.369-1.375-3.369-1.375-.455-1.184-1.11-1.5-1.11-1.5-.908-.637.069-.624.069-.624 1.004.072 1.532 1.057 1.532 1.057.892 1.568 2.341 1.115 2.91.853.091-.663.35-1.115.636-1.371-2.221-.259-4.555-1.139-4.555-5.069 0-1.12.39-2.035 1.029-2.752-.103-.259-.446-1.304.098-2.718 0 0 .84-.276 2.75 1.051A9.36 9.36 0 0 1 12 6.844a9.35 9.35 0 0 1 2.504.345c1.909-1.327 2.747-1.051 2.747-1.051.546 1.414.203 2.459.1 2.718.64.717 1.028 1.632 1.028 2.752 0 3.94-2.338 4.807-4.566 5.061.359.317.679.944.679 1.903 0 1.374-.012 2.482-.012 2.819 0 .274.18.594.688.492C19.138 20.62 22 16.78 22 12.253 22 6.59 17.523 2 12 2Z"/>
@@ -80,54 +100,54 @@
         <div class="hero-copy">
           <div class="telemetry-row">
             <a
-              class="release-badge"
+              class="release-badge is-alpha"
               id="releaseBadgeLink"
-              href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases"
+              href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases"
               target="_blank"
               rel="noopener noreferrer"
             >
-              <span class="status-dot" aria-hidden="true"></span>
-              <span class="release-version" id="releaseVersionBadge">v0.1.0</span>
-              <span class="release-divider" aria-hidden="true">|</span>
-              <span class="release-meta" id="releaseMetaText" data-i18n="releaseFallbackMeta">Latest GitHub Release</span>
+              <span class="status-dot status-dot-alpha" id="releaseStatusDot" aria-hidden="true"></span>
+              <span class="release-version" id="releaseVersionBadge">v0.1.0-alpha.1</span>
+              <span class="release-divider" aria-hidden="true">·</span>
+              <span class="release-meta" id="releaseMetaText" data-i18n="releaseFallbackMeta">初期アルファ版 (Pre-release)</span>
             </a>
             <span class="platform-chip">WINDOWS · MACOS · LINUX</span>
           </div>
 
           <h1 class="hero-title" data-i18n="heroTitle">
-            Dual-Axis Rust Audio &amp; <span class="accent-amber">4K Synced Cinema</span>
+            軽量で高音質な YouTube Music、<span class="accent-amber">4K同期の YouTube Cinema。</span>
           </h1>
 
           <p class="hero-subtitle" data-i18n="heroSubtitle">
-            UltraFastYT unites a pure Rust YouTube Music audiophile DSP engine with an instant 4K YouTube Cinema axis, synchronized Lyrics Stage, AI Copilot, and a 19-tool MCP server in a single native binary.
+            重いブラウザを開かずに、軽快なネイティブ動作で高音質な YouTube Music と滑らかな 4K 映像・音声同期再生をひとつに。同期歌詞、10バンド EQ、MCP によるヘッドレス制御まで単一バイナリで試せる初期アルファ版のデスクトッププレイヤーです。
           </p>
 
-          <div class="cta-panel" aria-label="Smart platform download">
+          <div class="cta-panel" aria-label="アルファ版ダウンロード">
             <div class="cta-top-bar">
-              <div class="edition-switch" role="group" aria-label="Build edition">
+              <div class="edition-switch" role="group" aria-label="ビルド種別">
                 <button
                   type="button"
                   class="edition-btn is-active"
                   data-edition="full"
                   aria-pressed="true"
                   data-i18n="editionFull"
-                >Full Dual-Axis</button>
+                >Full（Music + 4K Cinema）</button>
                 <button
                   type="button"
                   class="edition-btn"
                   data-edition="musiconly"
                   aria-pressed="false"
                   data-i18n="editionMusicOnly"
-                >Music-Only</button>
+                >Music 専用版</button>
               </div>
-              <span class="detected-label" id="detectedOsBadge" data-i18n="detectedAuto">Auto-detected</span>
+              <span class="detected-label" id="detectedOsBadge" data-i18n="detectedAuto">OS 自動判定済み</span>
             </div>
 
             <div class="cta-actions">
               <a
                 class="btn btn-primary btn-download"
                 id="primaryDownloadBtn"
-                href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest"
+                href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases"
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -135,17 +155,17 @@
                   <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M4 19h16"/>
                 </svg>
                 <span class="btn-download-text">
-                  <span class="btn-download-label" id="primaryDownloadLabel">Download for Windows (x64)</span>
-                  <span class="btn-download-meta" id="primaryDownloadMeta">RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip</span>
+                  <span class="btn-download-label" id="primaryDownloadLabel">アルファ版をダウンロード · Windows (x64)</span>
+                  <span class="btn-download-meta" id="primaryDownloadMeta">UltraFastYT-v0.1.0-alpha.1-windows-x86_64.zip</span>
                 </span>
               </a>
 
               <a class="btn btn-secondary" href="#download" data-i18n="allBuildsBtn">
-                All Platforms &amp; SHA-256
+                全 OS 一覧・SHA-256
               </a>
             </div>
 
-            <div class="platform-pills" id="platformPills" role="group" aria-label="Select target platform">
+            <div class="platform-pills" id="platformPills" role="group" aria-label="対象プラットフォームを選択">
               <button type="button" class="pill-btn is-active" data-platform="win-x64" aria-pressed="true">Windows x64</button>
               <button type="button" class="pill-btn" data-platform="mac-arm64" aria-pressed="false">macOS Apple Silicon</button>
               <button type="button" class="pill-btn" data-platform="mac-x64" aria-pressed="false">macOS Intel</button>
@@ -153,19 +173,19 @@
             </div>
 
             <p class="edition-note" id="editionNote" data-i18n="editionNoteFull">
-              Full Dual-Axis includes both Music (rytm) and 4K YouTube Cinema (ryt). Switch to Music-Only for an audio-only build without the video axis.
+              Full 版は YouTube Music（rytm）と 4K YouTube Cinema（ryt）の両方を収録しています。動画再生が不要な場合は Music 専用版を選べます。
             </p>
           </div>
         </div>
 
-        <aside class="hero-console" aria-label="Quick install terminal">
+        <aside class="hero-console" aria-label="ワンラインインストール">
           <div class="terminal-card">
             <div class="terminal-header">
               <div class="terminal-title-group">
                 <span class="led-indicator" aria-hidden="true"></span>
-                <span class="terminal-title" data-i18n="quickInstallTitle">QUICK INSTALL</span>
+                <span class="terminal-title" data-i18n="quickInstallTitle">ワンラインインストール（ALPHA）</span>
               </div>
-              <div class="terminal-tabs" role="tablist" aria-label="Install method">
+              <div class="terminal-tabs" role="tablist" aria-label="インストール方法">
                 <button
                   type="button"
                   class="term-tab is-active"
@@ -186,18 +206,19 @@
                   role="tab"
                   aria-selected="false"
                   data-install-tab="source"
-                >Cargo Source</button>
+                  data-i18n="installTabSource"
+                >Cargo ビルド</button>
               </div>
             </div>
 
             <div class="terminal-body">
               <div class="terminal-prompt-row">
                 <span class="prompt-sigil" id="installPromptSigil" aria-hidden="true">PS&gt;</span>
-                <pre class="terminal-code"><code id="installCommandCode">irm https://raw.githubusercontent.com/yebisu0529-ship-it/RustYouTubeMusic/main/install.ps1 | iex</code></pre>
+                <pre class="terminal-code"><code id="installCommandCode">irm https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1 | iex</code></pre>
               </div>
               <div class="terminal-footer">
                 <span class="terminal-hint" id="installHint" data-i18n="installHintWin">
-                  Verifies SHA256SUMS.txt automatically. Add -MusicOnly for audio-only installs.
+                  SHA256SUMS.txt を自動検証して導入します。音楽専用にする場合は -MusicOnly を付けてください。
                 </span>
                 <button
                   type="button"
@@ -209,27 +230,27 @@
                     <rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>
                     <path fill="none" stroke="currentColor" stroke-width="1.8" d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
                   </svg>
-                  <span class="copy-label" data-i18n="copy">Copy</span>
+                  <span class="copy-label" data-i18n="copy">コピー</span>
                 </button>
               </div>
             </div>
           </div>
 
-          <dl class="spec-strip" aria-label="Core technical specifications">
+          <dl class="spec-strip" aria-label="主要スペック">
             <div class="spec-cell">
-              <dt data-i18n="specAudioLabel">AUDIO PATH</dt>
+              <dt data-i18n="specAudioLabel">高音質オーディオ</dt>
               <dd>48 kHz Opus · FFT64</dd>
             </div>
             <div class="spec-cell">
-              <dt data-i18n="specCinemaLabel">VIDEO AXIS</dt>
+              <dt data-i18n="specCinemaLabel">4K 同期シネマ</dt>
               <dd>2160p SyncedNative</dd>
             </div>
             <div class="spec-cell">
-              <dt data-i18n="specMcpLabel">MCP SERVER</dt>
-              <dd>19 Tools · Headless</dd>
+              <dt data-i18n="specMcpLabel">ヘッドレス制御</dt>
+              <dd>19 MCP Tools · CLI</dd>
             </div>
             <div class="spec-cell">
-              <dt data-i18n="specFootprintLabel">HIBERNATED RAM</dt>
+              <dt data-i18n="specFootprintLabel">トレイ休止メモリ</dt>
               <dd>~12 MB Native</dd>
             </div>
           </dl>
@@ -237,43 +258,101 @@
       </div>
     </section>
 
+    <section class="section section-alpha" id="alpha-status">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-eyebrow">01 / EARLY ALPHA STATUS</div>
+          <h2 class="section-title" data-i18n="alphaSectionTitle">現在できること・開発中・既知の注意点</h2>
+          <p class="section-lead" data-i18n="alphaSectionLead">
+            UltraFastYT はまだ開発初期のアルファ版です。すでに使える機能と、これから磨き込む領域・注意点をありのまままとめています。
+          </p>
+        </div>
+
+        <div class="alpha-status-grid">
+          <article class="alpha-card">
+            <div class="alpha-card-head">
+              <span class="feature-badge badge-emerald">AVAILABLE</span>
+              <h3 class="alpha-card-title" data-i18n="alphaNowTitle">現在できること</h3>
+            </div>
+            <ul class="alpha-list">
+              <li data-i18n="alphaNow1">軽量・高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ・WSOLA）</li>
+              <li data-i18n="alphaNow2">4K 同期 YouTube Cinema 視聴（M キーで音楽と映像をシームレス切替、Shorts は既定オフ）</li>
+              <li data-i18n="alphaNow3">AI Copilot と 19 ツール対応 MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI 連携）</li>
+              <li data-i18n="alphaNow4">Windows / macOS / Linux 向けネイティブビルドと省メモリなトレイ休止（約 12 MB）</li>
+            </ul>
+          </article>
+
+          <article class="alpha-card">
+            <div class="alpha-card-head">
+              <span class="feature-badge badge-amber">IN PROGRESS</span>
+              <h3 class="alpha-card-title" data-i18n="alphaWipTitle">開発中・改善中</h3>
+            </div>
+            <ul class="alpha-list">
+              <li data-i18n="alphaWip1">各 OS・DAC・出力デバイス固有のエッジケース検証と再生安定性の底上げ</li>
+              <li data-i18n="alphaWip2">UI レイアウト、ショートカット操作、日本語・英語ローカライズの継続的なブラッシュアップ</li>
+              <li data-i18n="alphaWip3">インストーラー体験、アップデート導線、設定ファイルのマイグレーション整備</li>
+            </ul>
+          </article>
+
+          <article class="alpha-card alpha-card-caution">
+            <div class="alpha-card-head">
+              <span class="feature-badge badge-crimson">CAUTION</span>
+              <h3 class="alpha-card-title" data-i18n="alphaCaveatTitle">既知の注意点（Alpha）</h3>
+            </div>
+            <ul class="alpha-list">
+              <li data-i18n="alphaCaveat1">開発初期ビルドのため、アップデート時に設定・CLI・MCP の仕様変更が入る場合があります</li>
+              <li data-i18n="alphaCaveat2">テスト配布バイナリは未署名・未公証のため、Windows SmartScreen や macOS Gatekeeper の確認が表示されます</li>
+              <li data-i18n="alphaCaveat3">未発見の不具合が残っています。お気づきの点は GitHub Issues へご報告いただけると助かります</li>
+            </ul>
+            <a
+              class="alpha-issue-link"
+              href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-i18n="alphaReportIssueBtn"
+            >GitHub Issues で不具合・要望を報告 →</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <section class="section" id="gallery">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">01 / INTERFACE</div>
-          <h2 class="section-title" data-i18n="gallerySectionTitle">Studio Noir Workspace</h2>
+          <div class="section-eyebrow">02 / INTERFACE</div>
+          <h2 class="section-title" data-i18n="gallerySectionTitle">画面プレビュー</h2>
           <p class="section-lead" data-i18n="gallerySectionLead">
-            Inspect the dual-axis player across its Lyrics Stage, built-in AI Copilot drawer, Discovery Lab, and 10-band audiophile DSP studio.
+            同期歌詞ステージ、AI Copilot ドロワー、ホーム＆楽曲発掘、10バンド EQ の主要画面を切り替えて確認できます。
           </p>
         </div>
 
         <div class="gallery-shell">
-          <div class="gallery-tabs" role="tablist" aria-label="Application showcase views">
+          <div class="gallery-tabs" role="tablist" aria-label="アプリ画面の切り替え">
             <button type="button" class="gallery-tab is-active" role="tab" aria-selected="true" data-gallery-id="stage">
               <span class="gallery-tab-num">01</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galStageTab">3-Column Lyrics Stage &amp; MV</span>
-                <span class="gallery-tab-sub" data-i18n="galStageSub">Synced LRC · Queue · Opt-In MV</span>
+                <span class="gallery-tab-title" data-i18n="galStageTab">3カラム同期歌詞 &amp; 公式 MV</span>
+                <span class="gallery-tab-sub" data-i18n="galStageSub">同期 LRC · 再生キュー · オプトイン MV</span>
               </span>
             </button>
             <button type="button" class="gallery-tab" role="tab" aria-selected="false" data-gallery-id="copilot">
               <span class="gallery-tab-num">02</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galCopilotTab">AI Copilot &amp; Headless MCP</span>
-                <span class="gallery-tab-sub" data-i18n="galCopilotSub">Ctrl+J · 19 Tools · Local &amp; OAuth</span>
+                <span class="gallery-tab-title" data-i18n="galCopilotTab">AI Copilot &amp; MCP ヘッドレス制御</span>
+                <span class="gallery-tab-sub" data-i18n="galCopilotSub">Ctrl+J · 19 ツール · Ollama / OAuth</span>
               </span>
             </button>
             <button type="button" class="gallery-tab" role="tab" aria-selected="false" data-gallery-id="home">
               <span class="gallery-tab-num">03</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galHomeTab">Home &amp; Discovery</span>
-                <span class="gallery-tab-sub" data-i18n="galHomeSub">Discovery Lab · Charts · Quick Picks</span>
+                <span class="gallery-tab-title" data-i18n="galHomeTab">ホーム &amp; Discovery Lab</span>
+                <span class="gallery-tab-sub" data-i18n="galHomeSub">未知楽曲発掘 · チャート · Quick Picks</span>
               </span>
             </button>
             <button type="button" class="gallery-tab" role="tab" aria-selected="false" data-gallery-id="eq">
               <span class="gallery-tab-num">04</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galEqTab">10-Band Audiophile EQ &amp; DSP</span>
+                <span class="gallery-tab-title" data-i18n="galEqTab">10バンド EQ &amp; 音質調整</span>
                 <span class="gallery-tab-sub" data-i18n="galEqSub">f64 PEQ · WSOLA · True-Peak LUFS</span>
               </span>
             </button>
@@ -295,7 +374,7 @@
               <img
                 id="galleryImage"
                 src="assets/screen-stage.png"
-                alt="UltraFastYT 3-Column Lyrics Stage and MV view"
+                alt="UltraFastYT の 3カラム同期歌詞ステージと公式 MV 表示"
                 width="1280"
                 height="720"
                 loading="eager"
@@ -305,9 +384,9 @@
 
             <figcaption class="stage-caption-bar">
               <div class="stage-caption-text">
-                <h3 class="stage-caption-title" id="galleryCaptionTitle">3-Column Lyrics Stage &amp; MV</h3>
+                <h3 class="stage-caption-title" id="galleryCaptionTitle">3カラム同期歌詞 &amp; 公式 MV</h3>
                 <p class="stage-caption-desc" id="galleryCaptionDesc">
-                  Three-column stage displaying artwork or opt-in muted Official MV, synchronized LRCLIB / native lyrics with timing offset, and the live playback queue.
+                  ジャケットやミュート公式 MV、タイミング調整できる同期歌詞（LRCLIB / ネイティブ歌詞）、再生順キューを 3 カラムで見やすく並べて表示します。
                 </p>
               </div>
               <div class="stage-tags" id="galleryTags">
@@ -324,10 +403,10 @@
     <section class="section section-alt" id="features">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">02 / ARCHITECTURE</div>
-          <h2 class="section-title" data-i18n="featuresSectionTitle">Precision Rust Engine, Zero Bloat</h2>
+          <div class="section-eyebrow">03 / HIGHLIGHTS</div>
+          <h2 class="section-title" data-i18n="featuresSectionTitle">軽快さと高音質にこだわったネイティブ設計</h2>
           <p class="section-lead" data-i18n="featuresSectionLead">
-            Every subsystem is built in Rust for deterministic playback, low memory overhead, and direct automation.
+            ブラウザのメモリ消費やもたつきをなくし、高音質な音楽再生・4K 同期視聴・ヘッドレス制御をひとつの軽量アプリにまとめています。
           </p>
         </div>
 
@@ -335,34 +414,34 @@
           <article class="feature-card">
             <div class="feature-top">
               <span class="feature-num">01</span>
-              <span class="feature-badge badge-amber">AUDIO ENGINE</span>
+              <span class="feature-badge badge-amber">HI-FI AUDIO</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat1Title">Pure Rust Symphonia, SIMD Opus &amp; WASAPI Exclusive</h3>
+            <h3 class="feature-title" data-i18n="feat1Title">純 Rust による高音質オーディオ再生</h3>
             <p class="feature-desc" data-i18n="feat1Desc">
-              Decodes 48 kHz Opus streams with rusty-opus SIMD and symphonia for 1:1 bit-exact pass-through, backed by 64-bit Rubato FFT resampling and event-driven Windows WASAPI Exclusive Mode with seamless Shared fallback and live device switching.
+              rusty-opus SIMD と symphonia で 48 kHz Opus をネイティブにデコード。64-bit Rubato FFT リサンプリングと Windows WASAPI Exclusive モード（Shared 自動切替・出力デバイス動的追従）でクリアな鳴りを目指しています。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">symphonia</span>
               <span class="mono-tag">rusty-opus</span>
               <span class="mono-tag">Rubato FFT64</span>
-              <span class="mono-tag">IAudioClient</span>
+              <span class="mono-tag">WASAPI Exclusive</span>
             </div>
           </article>
 
           <article class="feature-card">
             <div class="feature-top">
               <span class="feature-num">02</span>
-              <span class="feature-badge badge-crimson">DUAL-AXIS</span>
+              <span class="feature-badge badge-crimson">4K CINEMA</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat2Title">Music Audio Axis + 4K Synced YouTube Cinema</h3>
+            <h3 class="feature-title" data-i18n="feat2Title">4K 同期の YouTube Cinema をワンキー切替</h3>
             <p class="feature-desc" data-i18n="feat2Desc">
-              Switch between YouTube Music (rytm) and the dedicated 2160p H.264 / VP9 / AV1 YouTube Cinema axis (ryt) with a single press of M. Keeps timestamp, queue, and A-B loop synchronized while filtering Shorts off by default.
+              YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を M キーひとつで行き来。再生位置・キュー・A-B ループを保ったまま滑らかに映像へ移行でき、Shorts は既定で非表示です。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">SyncedNative</span>
               <span class="mono-tag">2160p AV1/VP9</span>
               <span class="mono-tag">Shorts Off</span>
-              <span class="mono-tag">M Handoff</span>
+              <span class="mono-tag">M キー切替</span>
             </div>
           </article>
 
@@ -371,9 +450,9 @@
               <span class="feature-num">03</span>
               <span class="feature-badge badge-amber">LYRICS STAGE</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat3Title">3-Column Lyrics Stage &amp; Opt-In Official MV</h3>
+            <h3 class="feature-title" data-i18n="feat3Title">3カラム同期歌詞 &amp; オプトイン公式 MV</h3>
             <p class="feature-desc" data-i18n="feat3Desc">
-              Follow synchronized LRC lyrics from LRCLIB and native YouTube Music feeds alongside the live playback-order queue and an opt-in muted Official MV viewport, with timing offset, font scaling, Focus mode, and SponsorBlock skipping.
+              LRCLIB と YouTube Music ネイティブ歌詞に対応した同期歌詞、再生順キュー、必要なときだけ開けるミュート公式 MV を 3 列で表示。±0.25 秒のズレ補正、文字サイズ調整、SponsorBlock スキップも備えています。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">LRCLIB</span>
@@ -388,9 +467,9 @@
               <span class="feature-num">04</span>
               <span class="feature-badge badge-emerald">DSP STUDIO</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat4Title">Zero-Alloc Joint-Stereo WSOLA, 10-Band PEQ &amp; EBU R128</h3>
+            <h3 class="feature-title" data-i18n="feat4Title">10バンド EQ・音程維持の速度変更・ラウドネス制御</h3>
             <p class="feature-desc" data-i18n="feat4Desc">
-              Change playback tempo without pitch drift using zero-allocation joint-stereo WSOLA. Shape sound with a 10-band f64 parametric EQ, 5 Hz DC blocker, BS2B crossfeed, real-time EBU R128 LUFS metering, and a 4x FIR True-Peak limiter at -1.0 dBTP.
+              音程を崩さず再生速度を変えられる WSOLA、5 Hz DC ブロッカー付きの 64-bit 10バンド PEQ、ヘッドホン向け BS2B クロスフィード、EBU R128 LUFS メーター、-1.0 dBTP True-Peak リミッターを内蔵しています。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">WSOLA</span>
@@ -405,9 +484,9 @@
               <span class="feature-num">05</span>
               <span class="feature-badge badge-emerald">AI &amp; MCP</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat5Title">Headless AI Copilot &amp; 19-Tool MCP Server</h3>
+            <h3 class="feature-title" data-i18n="feat5Title">AI Copilot &amp; 19 ツール MCP ヘッドレス制御</h3>
             <p class="feature-desc" data-i18n="feat5Desc">
-              Automate playback, cloud playlists, EQ, and search through the Ctrl+J AI Copilot drawer or JSON-RPC 2.0 MCP server (19 tools, 4 resources, --no-ui-tools headless DJ mode). Works with Codex CLI, Ollama, OpenRouter PKCE OAuth, and OpenAI-compatible endpoints.
+              Ctrl+J の AI Copilot ドロワーや JSON-RPC 2.0 MCP サーバー（19 ツール・4 リソース・--no-ui-tools ヘッドレス制御）から再生・検索・プレイリスト・EQ を操作。Codex CLI、Ollama、OpenRouter PKCE OAuth に対応します。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">19 MCP Tools</span>
@@ -420,11 +499,11 @@
           <article class="feature-card">
             <div class="feature-top">
               <span class="feature-num">06</span>
-              <span class="feature-badge badge-amber">FOOTPRINT</span>
+              <span class="feature-badge badge-amber">LIGHTWEIGHT</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat6Title">Lightweight Single Binary Across Desktop OSes</h3>
+            <h3 class="feature-title" data-i18n="feat6Title">驚くほど軽い単一バイナリ（Win / macOS / Linux）</h3>
             <p class="feature-desc" data-i18n="feat6Desc">
-              Ships as a self-contained native binary for Windows, macOS, and Linux. Tray hibernation drops memory usage to ~12 MB while native audio continues uninterrupted, backed by SQLite WAL + LRU stream caching and SMTC / global hotkeys.
+              Windows・macOS・Linux 向けのネイティブ実行ファイルとして動作。トレイ休止時は約 12 MB の省メモリで音楽再生を続けられ、SQLite WAL キャッシュやメディアキー（SMTC）・グローバルホットキーにも対応します。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">~12 MB Hibernated</span>
@@ -440,35 +519,35 @@
     <section class="section" id="download">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">03 / RELEASES</div>
-          <h2 class="section-title" data-i18n="downloadSectionTitle">All-Platform Binaries &amp; SHA-256 Matrix</h2>
+          <div class="section-eyebrow">04 / EARLY ALPHA RELEASES</div>
+          <h2 class="section-title" data-i18n="downloadSectionTitle">全 OS アルファ版バイナリ &amp; SHA-256</h2>
           <p class="section-lead" data-i18n="downloadSectionLead">
-            Prebuilt archives for Full Dual-Axis and Music-Only editions, published with unified SHA-256 checksums on every tagged release.
+            Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、および検証用 SHA256SUMS.txt を GitHub Releases（Pre-release）で公開しています。
           </p>
         </div>
 
         <div class="matrix-toolbar">
           <div class="matrix-release-info">
-            <span class="matrix-label" data-i18n="matrixVersionLabel">RELEASE TAG</span>
-            <span class="matrix-version" id="matrixVersionTag">v0.1.0</span>
-            <span class="matrix-status" id="matrixReleaseStatus" data-i18n="matrixStatusFallback">Links route to GitHub Releases</span>
+            <span class="matrix-label" data-i18n="matrixVersionLabel">アルファタグ</span>
+            <span class="matrix-version" id="matrixVersionTag">v0.1.0-alpha.1</span>
+            <span class="matrix-status" id="matrixReleaseStatus" data-i18n="matrixStatusFallback">GitHub Releases（Pre-release）へリンクします</span>
           </div>
           <div class="matrix-toolbar-links">
             <a
               class="btn btn-secondary btn-sm"
               id="sha256Link"
-              href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/SHA256SUMS.txt"
+              href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases"
               target="_blank"
               rel="noopener noreferrer"
             >SHA256SUMS.txt</a>
             <a
               class="btn btn-ghost btn-sm"
               id="allReleasesLink"
-              href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases"
+              href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases"
               target="_blank"
               rel="noopener noreferrer"
               data-i18n="viewAllReleases"
-            >View All Releases</a>
+            >すべてのリリースを見る</a>
           </div>
         </div>
 
@@ -476,10 +555,10 @@
           <table class="download-table">
             <thead>
               <tr>
-                <th scope="col" data-i18n="colPlatform">Platform</th>
-                <th scope="col" data-i18n="colTarget">Target Triple</th>
-                <th scope="col" data-i18n="colFullArchive">Full Dual-Axis</th>
-                <th scope="col" data-i18n="colMusicOnly">Music-Only</th>
+                <th scope="col" data-i18n="colPlatform">プラットフォーム</th>
+                <th scope="col" data-i18n="colTarget">ターゲット</th>
+                <th scope="col" data-i18n="colFullArchive">Full（Music + 4K Cinema）</th>
+                <th scope="col" data-i18n="colMusicOnly">Music 専用版</th>
               </tr>
             </thead>
             <tbody id="downloadMatrixBody">
@@ -490,15 +569,15 @@
                     <span class="platform-arch">x86_64 · MSVC</span>
                   </div>
                 </td>
-                <td><code class="triple-code">x86_64-pc-windows-msvc.zip</code></td>
+                <td><code class="triple-code">windows-x86_64.zip</code></td>
                 <td>
-                  <a class="table-dl-link" data-dl-platform="win-x64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link" data-dl-platform="win-x64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">Download ZIP</span>
                     <span class="dl-size" data-dl-size="win-x64-full"></span>
                   </a>
                 </td>
                 <td>
-                  <a class="table-dl-link is-muted" data-dl-platform="win-x64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link is-muted" data-dl-platform="win-x64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">-musiconly.zip</span>
                     <span class="dl-size" data-dl-size="win-x64-musiconly"></span>
                   </a>
@@ -513,13 +592,13 @@
                 </td>
                 <td><code class="triple-code">aarch64-apple-darwin.tar.gz</code></td>
                 <td>
-                  <a class="table-dl-link" data-dl-platform="mac-arm64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link" data-dl-platform="mac-arm64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">Download tar.gz</span>
                     <span class="dl-size" data-dl-size="mac-arm64-full"></span>
                   </a>
                 </td>
                 <td>
-                  <a class="table-dl-link is-muted" data-dl-platform="mac-arm64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link is-muted" data-dl-platform="mac-arm64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">-musiconly.tar.gz</span>
                     <span class="dl-size" data-dl-size="mac-arm64-musiconly"></span>
                   </a>
@@ -534,13 +613,13 @@
                 </td>
                 <td><code class="triple-code">x86_64-apple-darwin.tar.gz</code></td>
                 <td>
-                  <a class="table-dl-link" data-dl-platform="mac-x64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link" data-dl-platform="mac-x64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">Download tar.gz</span>
                     <span class="dl-size" data-dl-size="mac-x64-full"></span>
                   </a>
                 </td>
                 <td>
-                  <a class="table-dl-link is-muted" data-dl-platform="mac-x64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link is-muted" data-dl-platform="mac-x64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">-musiconly.tar.gz</span>
                     <span class="dl-size" data-dl-size="mac-x64-musiconly"></span>
                   </a>
@@ -555,13 +634,13 @@
                 </td>
                 <td><code class="triple-code">x86_64-unknown-linux-gnu.tar.gz</code></td>
                 <td>
-                  <a class="table-dl-link" data-dl-platform="linux-x64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link" data-dl-platform="linux-x64" data-dl-edition="full" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">Download tar.gz</span>
                     <span class="dl-size" data-dl-size="linux-x64-full"></span>
                   </a>
                 </td>
                 <td>
-                  <a class="table-dl-link is-muted" data-dl-platform="linux-x64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest" target="_blank" rel="noopener noreferrer">
+                  <a class="table-dl-link is-muted" data-dl-platform="linux-x64" data-dl-edition="musiconly" href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">
                     <span class="dl-name">-musiconly.tar.gz</span>
                     <span class="dl-size" data-dl-size="linux-x64-musiconly"></span>
                   </a>
@@ -576,17 +655,17 @@
             <div class="verify-head">
               <span class="verify-os">Windows PowerShell · SHA-256</span>
               <button type="button" class="copy-btn copy-btn-xs" data-copy-target="verifyWinCode">
-                <span class="copy-label" data-i18n="copy">Copy</span>
+                <span class="copy-label" data-i18n="copy">コピー</span>
               </button>
             </div>
-            <pre class="verify-pre"><code id="verifyWinCode">Get-FileHash .\RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256</code></pre>
+            <pre class="verify-pre"><code id="verifyWinCode">Get-FileHash .\UltraFastYT-v0.1.0-alpha.1-windows-x86_64.zip -Algorithm SHA256</code></pre>
           </div>
 
           <div class="verify-card">
             <div class="verify-head">
               <span class="verify-os">macOS · SHA-256</span>
               <button type="button" class="copy-btn copy-btn-xs" data-copy-target="verifyMacCode">
-                <span class="copy-label" data-i18n="copy">Copy</span>
+                <span class="copy-label" data-i18n="copy">コピー</span>
               </button>
             </div>
             <pre class="verify-pre"><code id="verifyMacCode">shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code></pre>
@@ -596,7 +675,7 @@
             <div class="verify-head">
               <span class="verify-os">Linux · SHA-256</span>
               <button type="button" class="copy-btn copy-btn-xs" data-copy-target="verifyLinuxCode">
-                <span class="copy-label" data-i18n="copy">Copy</span>
+                <span class="copy-label" data-i18n="copy">コピー</span>
               </button>
             </div>
             <pre class="verify-pre"><code id="verifyLinuxCode">sha256sum --ignore-missing -c SHA256SUMS.txt</code></pre>
@@ -608,24 +687,24 @@
     <section class="section section-alt" id="mcp-cli">
       <div class="container">
         <div class="section-head">
-          <div class="section-eyebrow">04 / AUTOMATION</div>
-          <h2 class="section-title" data-i18n="mcpSectionTitle">MCP Server &amp; CLI Integration</h2>
+          <div class="section-eyebrow">05 / AUTOMATION</div>
+          <h2 class="section-title" data-i18n="mcpSectionTitle">MCP サーバー &amp; CLI ヘッドレス制御</h2>
           <p class="section-lead" data-i18n="mcpSectionLead">
-            Connect UltraFastYT directly to Claude Desktop, Cursor, VS Code, Codex CLI, or shell scripts via stdio JSON-RPC 2.0 and --json CLI commands.
+            Claude Desktop、Cursor、VS Code、Codex CLI、シェルスクリプトから stdio JSON-RPC 2.0 や --json 対応 CLI で直接操作できます。
           </p>
         </div>
 
         <div class="mcp-grid">
           <div class="code-console">
             <div class="console-header">
-              <div class="snippet-tabs" role="tablist" aria-label="Automation snippets">
+              <div class="snippet-tabs" role="tablist" aria-label="連携コード例">
                 <button type="button" class="snip-tab is-active" role="tab" aria-selected="true" data-snippet-tab="claude">Claude Desktop / Cursor</button>
                 <button type="button" class="snip-tab" role="tab" aria-selected="false" data-snippet-tab="vscode">VS Code</button>
-                <button type="button" class="snip-tab" role="tab" aria-selected="false" data-snippet-tab="codex">Codex CLI &amp; Headless AI</button>
+                <button type="button" class="snip-tab" role="tab" aria-selected="false" data-snippet-tab="codex" data-i18n="snipTabCodex">Codex CLI &amp; ヘッドレス制御</button>
                 <button type="button" class="snip-tab" role="tab" aria-selected="false" data-snippet-tab="cli">rytm / ryt CLI</button>
               </div>
               <button type="button" class="copy-btn copy-btn-xs" id="snippetCopyBtn" data-copy-target="snippetCodeBlock">
-                <span class="copy-label" data-i18n="copy">Copy</span>
+                <span class="copy-label" data-i18n="copy">コピー</span>
               </button>
             </div>
 
@@ -645,24 +724,24 @@
 
             <div class="console-foot">
               <p class="console-note" id="snippetNote" data-i18n="snippetNoteClaude">
-                Zero-auth local discovery via instance.json. Pass "--no-ui-tools" in args to restrict the agent to headless DJ and library tools.
+                instance.json により設定不要でローカル接続できます。args に "--no-ui-tools" を渡すとヘッドレス制御用の再生・ライブラリ操作のみに限定できます。
               </p>
             </div>
           </div>
 
           <aside class="mcp-spec-card">
-            <h3 class="mcp-spec-title" data-i18n="mcpSpecTitle">Protocol &amp; Tool Surface</h3>
+            <h3 class="mcp-spec-title" data-i18n="mcpSpecTitle">プロトコル &amp; ツール仕様</h3>
             <ul class="mcp-spec-list">
               <li>
                 <span class="spec-key">19 Tools</span>
                 <span class="spec-val" data-i18n="mcpSpecTools">
-                  Playback transport, music &amp; YouTube search, lyrics, charts, local/cloud playlists, 10-band EQ, themes, and optional DOM automation.
+                  再生操作、音楽・YouTube 検索、歌詞、チャート、ローカル／クラウドプレイリスト、10バンド EQ、テーマ切替、オプトイン UI 操作に対応。
                 </span>
               </li>
               <li>
                 <span class="spec-key">--no-ui-tools</span>
                 <span class="spec-val" data-i18n="mcpSpecHeadless">
-                  Headless DJ mode disables UI DOM actions while keeping audio, queue, playlist, and EQ tools active.
+                  ヘッドレス制御モードでは画面 DOM 操作を無効化し、音声・キュー・プレイリスト・EQ 系ツールのみを有効化します。
                 </span>
               </li>
               <li>
@@ -674,17 +753,17 @@
               <li>
                 <span class="spec-key">Transports</span>
                 <span class="spec-val" data-i18n="mcpSpecTransports">
-                  Newline-delimited stdio (2025-03-26 &amp; 2024-11-05) and authenticated HTTP POST /mcp.
+                  改行区切り stdio（2025-03-26 / 2024-11-05）およびトークン認証付き HTTP POST /mcp。
                 </span>
               </li>
             </ul>
             <a
               class="btn btn-secondary btn-full"
-              href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/blob/main/docs/API_CONTRACT.md"
+              href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/docs/API_CONTRACT.md"
               target="_blank"
               rel="noopener noreferrer"
               data-i18n="readApiContract"
-            >Read API &amp; MCP Contract</a>
+            >API &amp; MCP 仕様書を読む</a>
           </aside>
         </div>
       </div>
@@ -693,25 +772,35 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div class="footer-brand">
-        <img
-          class="footer-icon"
-          src="assets/icon-256.png"
-          alt="UltraFastYT icon"
-          width="24"
-          height="24"
-          onerror="this.onerror=null;this.src='assets/cover.png';"
-        >
-        <span class="footer-title">UltraFastYT</span>
-        <span class="footer-sep" aria-hidden="true">·</span>
-        <span class="footer-license">MIT License</span>
+      <div class="footer-top">
+        <div class="footer-brand">
+          <img
+            class="footer-icon"
+            src="assets/icon-256.png"
+            alt="UltraFastYT アイコン"
+            width="24"
+            height="24"
+            onerror="this.onerror=null;this.src='assets/cover.png';"
+          >
+          <span class="footer-title">UltraFastYT</span>
+          <span class="brand-tag brand-tag-alpha">EARLY ALPHA</span>
+        </div>
+
+        <nav class="footer-links" aria-label="フッターリンク">
+          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">LICENSE</a>
+          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer">README.ja.md</a>
+          <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/blob/main/README.md" target="_blank" rel="noopener noreferrer">README.md</a>
+        </nav>
       </div>
 
-      <div class="footer-links">
-        <a href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic" target="_blank" rel="noopener noreferrer">Repository</a>
-        <a href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/blob/main/docs/API_CONTRACT.md" target="_blank" rel="noopener noreferrer">API Contract</a>
-        <a href="https://github.com/yebisu0529-ship-it/RustYouTubeMusic/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer">README (JA)</a>
+      <div class="footer-legal">
+        <p class="footer-copyright">Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors · MIT License</p>
+        <p class="footer-disclaimer" data-i18n="footerDisclaimer">
+          本プロジェクトは非公式クライアントです。YouTube、YouTube Music および Google LLC とは一切関係ありません。
+        </p>
       </div>
     </div>
   </footer>

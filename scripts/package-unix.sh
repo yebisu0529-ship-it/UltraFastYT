@@ -115,8 +115,8 @@ if [[ $os == darwin ]]; then
 <key>CFBundleIdentifier</key><string>com.yebisu.ultrafastyt</string>
 <key>CFBundleName</key><string>UltraFastYT</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>$version</string>
-<key>CFBundleVersion</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>${version%%[-+]*}</string>
+<key>CFBundleVersion</key><string>${version%%[-+]*}</string>
 <key>CFBundleIconFile</key><string>$icon</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -142,15 +142,15 @@ fi
 
 install -m 755 scripts/install.sh scripts/uninstall.sh "$payload/"
 install -m 644 README.md README.ja.md LICENSE "$payload/"
-archive="RustYouTubeMusic-v$version-$target$suffix.tar.gz"
+archive="UltraFastYT-v$version-$target$suffix.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$stage/$archive" -C "$payload" .
 mv -f "$stage/$archive" "dist/$archive"
 (
     cd dist
     if command -v shasum >/dev/null; then
-        shasum -a 256 RustYouTubeMusic-*.tar.gz
+        shasum -a 256 UltraFastYT-v*.tar.gz
     else
-        sha256sum RustYouTubeMusic-*.tar.gz
+        sha256sum UltraFastYT-v*.tar.gz
     fi
 ) > "$stage/SHA256SUMS.txt"
 mv -f "$stage/SHA256SUMS.txt" dist/SHA256SUMS.txt

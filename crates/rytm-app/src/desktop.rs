@@ -738,7 +738,9 @@ pub fn run_desktop(
                     let locale_code = backend.resolved_locale().code();
                     let _ = open_or_focus_login_window(
                         target,
+                        #[cfg(not(target_os = "macos"))]
                         &mut auth_web_context,
+                        #[cfg(not(target_os = "macos"))]
                         &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
@@ -751,7 +753,9 @@ pub fn run_desktop(
                     let locale_code = backend.resolved_locale().code();
                     if open_or_focus_login_window(
                         target,
+                        #[cfg(not(target_os = "macos"))]
                         &mut auth_web_context,
+                        #[cfg(not(target_os = "macos"))]
                         &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
