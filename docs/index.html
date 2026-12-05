@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0b0d11">
-  <title>UltraFastYT (Early Alpha) — 軽量で高音質な YouTube Music、4K同期の YouTube Cinema</title>
+  <title>UltraFastYT (Early Alpha) · 軽量で高音質な YouTube Music、4K同期の YouTube Cinema</title>
   <meta name="description" content="軽量で高音質な YouTube Music と 4K 同期の YouTube Cinema をひとつに。純 Rust ネイティブ再生、同期歌詞、10バンド EQ、AI Copilot、19 ツール対応 MCP ヘッドレス制御を備えた初期アルファ版デスクトッププレイヤー。">
   <link rel="canonical" href="https://yebisu0529-ship-it.github.io/UltraFastYT/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://yebisu0529-ship-it.github.io/UltraFastYT/">
-  <meta property="og:title" content="UltraFastYT (Early Alpha) — 軽量で高音質な YouTube Music、4K同期の YouTube Cinema">
+  <meta property="og:title" content="UltraFastYT (Early Alpha) · 軽量で高音質な YouTube Music、4K同期の YouTube Cinema">
   <meta property="og:description" content="ブラウザの重さゼロで、高音質な YouTube Music と 4K 同期 YouTube Cinema を快適再生。同期歌詞・10バンド EQ・19 ツール MCP 制御を単一バイナリに統合（初期アルファ版）。">
   <meta property="og:image" content="assets/cover.png">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
@@ -29,7 +29,7 @@
       <span class="alpha-banner-pill">EARLY ALPHA</span>
       <p class="alpha-banner-text">
         <code class="alpha-banner-ver" id="alphaBannerVersion">v0.1.0-alpha.1</code>
-        <span data-i18n="alphaBannerCopy">は仕様変更や未修正の不具合が残る開発初期ビルドです。フィードバック・バグ報告は</span>
+        <span data-i18n="alphaBannerCopy">は仕様変更や不具合が残る初期アルファ版です。バグ報告や要望は</span>
         <a
           class="alpha-banner-link"
           href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues"
@@ -115,11 +115,13 @@
           </div>
 
           <h1 class="hero-title" data-i18n="heroTitle">
-            軽量で高音質な YouTube Music、<span class="accent-amber">4K同期の YouTube Cinema。</span>
+            <span class="hero-line">軽量で高音質な <span class="nowrap-phrase">YouTube Music</span>、</span>
+            <span class="hero-line accent-amber">4K同期の <span class="nowrap-phrase">YouTube Cinema</span>。</span>
           </h1>
 
           <p class="hero-subtitle" data-i18n="heroSubtitle">
-            重いブラウザを開かずに、軽快なネイティブ動作で高音質な YouTube Music と滑らかな 4K 映像・音声同期再生をひとつに。同期歌詞、10バンド EQ、MCP によるヘッドレス制御まで単一バイナリで試せる初期アルファ版のデスクトッププレイヤーです。
+            ブラウザを開かず、軽快なネイティブ動作で快適に再生。<br>
+            高音質な音楽再生・4K 同期視聴・同期歌詞・10バンド EQ・MCP 制御をひとつにまとめた初期アルファ版です。
           </p>
 
           <div class="cta-panel" aria-label="アルファ版ダウンロード">
@@ -214,7 +216,7 @@
             <div class="terminal-body">
               <div class="terminal-prompt-row">
                 <span class="prompt-sigil" id="installPromptSigil" aria-hidden="true">PS&gt;</span>
-                <pre class="terminal-code"><code id="installCommandCode">irm https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1 | iex</code></pre>
+                <pre class="terminal-code"><code id="installCommandCode">irm https://raw.githubusercontent.com/<wbr>yebisu0529-ship-it/<wbr>UltraFastYT/<wbr>main/<wbr>install.ps1 | iex</code></pre>
               </div>
               <div class="terminal-footer">
                 <span class="terminal-hint" id="installHint" data-i18n="installHintWin">
@@ -262,9 +264,9 @@
       <div class="container">
         <div class="section-head">
           <div class="section-eyebrow">01 / EARLY ALPHA STATUS</div>
-          <h2 class="section-title" data-i18n="alphaSectionTitle">現在できること・開発中・既知の注意点</h2>
+          <h2 class="section-title" data-i18n="alphaSectionTitle">現在の開発状況と注意点</h2>
           <p class="section-lead" data-i18n="alphaSectionLead">
-            UltraFastYT はまだ開発初期のアルファ版です。すでに使える機能と、これから磨き込む領域・注意点をありのまままとめています。
+            UltraFastYT は開発初期のアルファ版です。現在使える機能と、改善中の領域・注意点をまとめています。
           </p>
         </div>
 
@@ -275,10 +277,10 @@
               <h3 class="alpha-card-title" data-i18n="alphaNowTitle">現在できること</h3>
             </div>
             <ul class="alpha-list">
-              <li data-i18n="alphaNow1">軽量・高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ・WSOLA）</li>
-              <li data-i18n="alphaNow2">4K 同期 YouTube Cinema 視聴（M キーで音楽と映像をシームレス切替、Shorts は既定オフ）</li>
-              <li data-i18n="alphaNow3">AI Copilot と 19 ツール対応 MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI 連携）</li>
-              <li data-i18n="alphaNow4">Windows / macOS / Linux 向けネイティブビルドと省メモリなトレイ休止（約 12 MB）</li>
+              <li data-i18n="alphaNow1">高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ）</li>
+              <li data-i18n="alphaNow2">4K 同期 YouTube Cinema 視聴（M キーで瞬時切替、Shorts は既定オフ）</li>
+              <li data-i18n="alphaNow3">AI Copilot と 19 ツール MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI）</li>
+              <li data-i18n="alphaNow4">Windows / macOS / Linux ネイティブ対応と省メモリなトレイ休止（約 12 MB）</li>
             </ul>
           </article>
 
@@ -288,9 +290,9 @@
               <h3 class="alpha-card-title" data-i18n="alphaWipTitle">開発中・改善中</h3>
             </div>
             <ul class="alpha-list">
-              <li data-i18n="alphaWip1">各 OS・DAC・出力デバイス固有のエッジケース検証と再生安定性の底上げ</li>
-              <li data-i18n="alphaWip2">UI レイアウト、ショートカット操作、日本語・英語ローカライズの継続的なブラッシュアップ</li>
-              <li data-i18n="alphaWip3">インストーラー体験、アップデート導線、設定ファイルのマイグレーション整備</li>
+              <li data-i18n="alphaWip1">各 OS・DAC・出力デバイス固有のエッジケース検証と安定性の向上</li>
+              <li data-i18n="alphaWip2">UI レイアウト、ショートカット操作、日英ローカライズの継続改善</li>
+              <li data-i18n="alphaWip3">インストーラー体験、アップデート導線、設定マイグレーションの整備</li>
             </ul>
           </article>
 
@@ -300,9 +302,9 @@
               <h3 class="alpha-card-title" data-i18n="alphaCaveatTitle">既知の注意点（Alpha）</h3>
             </div>
             <ul class="alpha-list">
-              <li data-i18n="alphaCaveat1">開発初期ビルドのため、アップデート時に設定・CLI・MCP の仕様変更が入る場合があります</li>
-              <li data-i18n="alphaCaveat2">テスト配布バイナリは未署名・未公証のため、Windows SmartScreen や macOS Gatekeeper の確認が表示されます</li>
-              <li data-i18n="alphaCaveat3">未発見の不具合が残っています。お気づきの点は GitHub Issues へご報告いただけると助かります</li>
+              <li data-i18n="alphaCaveat1">初期アルファ版のため、更新時に設定・CLI・MCP の仕様が変わる場合があります</li>
+              <li data-i18n="alphaCaveat2">配布バイナリは未署名のため、SmartScreen や Gatekeeper の確認が表示されます</li>
+              <li data-i18n="alphaCaveat3">未修正の不具合が残っています。再現手順は GitHub Issues へご報告ください</li>
             </ul>
             <a
               class="alpha-issue-link"
@@ -404,9 +406,9 @@
       <div class="container">
         <div class="section-head">
           <div class="section-eyebrow">03 / HIGHLIGHTS</div>
-          <h2 class="section-title" data-i18n="featuresSectionTitle">軽快さと高音質にこだわったネイティブ設計</h2>
+          <h2 class="section-title" data-i18n="featuresSectionTitle">軽快さと高音質にこだわった設計</h2>
           <p class="section-lead" data-i18n="featuresSectionLead">
-            ブラウザのメモリ消費やもたつきをなくし、高音質な音楽再生・4K 同期視聴・ヘッドレス制御をひとつの軽量アプリにまとめています。
+            ブラウザの重さをなくし、高音質な音楽再生・4K 同期視聴・ヘッドレス制御をひとつの軽量アプリに統合しました。
           </p>
         </div>
 
@@ -416,9 +418,9 @@
               <span class="feature-num">01</span>
               <span class="feature-badge badge-amber">HI-FI AUDIO</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat1Title">純 Rust による高音質オーディオ再生</h3>
+            <h3 class="feature-title" data-i18n="feat1Title">純 Rust の高音質オーディオ</h3>
             <p class="feature-desc" data-i18n="feat1Desc">
-              rusty-opus SIMD と symphonia で 48 kHz Opus をネイティブにデコード。64-bit Rubato FFT リサンプリングと Windows WASAPI Exclusive モード（Shared 自動切替・出力デバイス動的追従）でクリアな鳴りを目指しています。
+              rusty-opus SIMD と symphonia で 48 kHz Opus をネイティブにデコードします。64-bit Rubato リサンプリングと WASAPI Exclusive（Shared 自動切替・デバイス追従）でクリアな再生を実現します。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">symphonia</span>
@@ -433,9 +435,9 @@
               <span class="feature-num">02</span>
               <span class="feature-badge badge-crimson">4K CINEMA</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat2Title">4K 同期の YouTube Cinema をワンキー切替</h3>
+            <h3 class="feature-title" data-i18n="feat2Title">4K 同期 YouTube Cinema</h3>
             <p class="feature-desc" data-i18n="feat2Desc">
-              YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を M キーひとつで行き来。再生位置・キュー・A-B ループを保ったまま滑らかに映像へ移行でき、Shorts は既定で非表示です。
+              YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を M キーひとつで切り替えられます。再生位置・キュー・A-B ループを保ったまま移行でき、Shorts は既定で非表示です。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">SyncedNative</span>
@@ -450,9 +452,9 @@
               <span class="feature-num">03</span>
               <span class="feature-badge badge-amber">LYRICS STAGE</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat3Title">3カラム同期歌詞 &amp; オプトイン公式 MV</h3>
+            <h3 class="feature-title" data-i18n="feat3Title">3カラム同期歌詞 &amp; 公式 MV</h3>
             <p class="feature-desc" data-i18n="feat3Desc">
-              LRCLIB と YouTube Music ネイティブ歌詞に対応した同期歌詞、再生順キュー、必要なときだけ開けるミュート公式 MV を 3 列で表示。±0.25 秒のズレ補正、文字サイズ調整、SponsorBlock スキップも備えています。
+              LRCLIB とネイティブ歌詞、再生キュー、ミュート公式 MV を 3 カラムで見やすく並べます。±0.25 秒のタイミング調整、文字サイズ変更、SponsorBlock スキップにも対応します。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">LRCLIB</span>
@@ -467,9 +469,9 @@
               <span class="feature-num">04</span>
               <span class="feature-badge badge-emerald">DSP STUDIO</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat4Title">10バンド EQ・音程維持の速度変更・ラウドネス制御</h3>
+            <h3 class="feature-title" data-i18n="feat4Title">10バンド EQ &amp; 速度・音圧制御</h3>
             <p class="feature-desc" data-i18n="feat4Desc">
-              音程を崩さず再生速度を変えられる WSOLA、5 Hz DC ブロッカー付きの 64-bit 10バンド PEQ、ヘッドホン向け BS2B クロスフィード、EBU R128 LUFS メーター、-1.0 dBTP True-Peak リミッターを内蔵しています。
+              音程を保つ WSOLA 速度変更と、5 Hz DC ブロッカー付きの 64-bit 10バンド PEQ を内蔵しています。BS2B クロスフィード、EBU R128 LUFS メーター、-1.0 dBTP リミッターも備えます。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">WSOLA</span>
@@ -484,9 +486,9 @@
               <span class="feature-num">05</span>
               <span class="feature-badge badge-emerald">AI &amp; MCP</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat5Title">AI Copilot &amp; 19 ツール MCP ヘッドレス制御</h3>
+            <h3 class="feature-title" data-i18n="feat5Title">AI Copilot &amp; MCP ヘッドレス制御</h3>
             <p class="feature-desc" data-i18n="feat5Desc">
-              Ctrl+J の AI Copilot ドロワーや JSON-RPC 2.0 MCP サーバー（19 ツール・4 リソース・--no-ui-tools ヘッドレス制御）から再生・検索・プレイリスト・EQ を操作。Codex CLI、Ollama、OpenRouter PKCE OAuth に対応します。
+              Ctrl+J の AI Copilot や JSON-RPC 2.0 MCP サーバー（19 ツール・4 リソース）から再生・検索・EQ を操作できます。--no-ui-tools ヘッドレス制御に加え、Codex CLI・Ollama・OpenRouter OAuth に対応します。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">19 MCP Tools</span>
@@ -501,9 +503,9 @@
               <span class="feature-num">06</span>
               <span class="feature-badge badge-amber">LIGHTWEIGHT</span>
             </div>
-            <h3 class="feature-title" data-i18n="feat6Title">驚くほど軽い単一バイナリ（Win / macOS / Linux）</h3>
+            <h3 class="feature-title" data-i18n="feat6Title">軽快な単一バイナリ（Win / Mac / Linux）</h3>
             <p class="feature-desc" data-i18n="feat6Desc">
-              Windows・macOS・Linux 向けのネイティブ実行ファイルとして動作。トレイ休止時は約 12 MB の省メモリで音楽再生を続けられ、SQLite WAL キャッシュやメディアキー（SMTC）・グローバルホットキーにも対応します。
+              Windows・macOS・Linux 向けの軽量な単一バイナリとしてネイティブに動作します。トレイ休止時は約 12 MB で再生を続けられ、SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">~12 MB Hibernated</span>
@@ -520,9 +522,9 @@
       <div class="container">
         <div class="section-head">
           <div class="section-eyebrow">04 / EARLY ALPHA RELEASES</div>
-          <h2 class="section-title" data-i18n="downloadSectionTitle">全 OS アルファ版バイナリ &amp; SHA-256</h2>
+          <h2 class="section-title" data-i18n="downloadSectionTitle">全 OS バイナリ &amp; SHA-256</h2>
           <p class="section-lead" data-i18n="downloadSectionLead">
-            Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、および検証用 SHA256SUMS.txt を GitHub Releases（Pre-release）で公開しています。
+            Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、検証用 SHA256SUMS.txt を GitHub Pre-release で公開しています。
           </p>
         </div>
 
@@ -688,7 +690,7 @@
       <div class="container">
         <div class="section-head">
           <div class="section-eyebrow">05 / AUTOMATION</div>
-          <h2 class="section-title" data-i18n="mcpSectionTitle">MCP サーバー &amp; CLI ヘッドレス制御</h2>
+          <h2 class="section-title" data-i18n="mcpSectionTitle">MCP サーバー &amp; CLI 制御</h2>
           <p class="section-lead" data-i18n="mcpSectionLead">
             Claude Desktop、Cursor、VS Code、Codex CLI、シェルスクリプトから stdio JSON-RPC 2.0 や --json 対応 CLI で直接操作できます。
           </p>

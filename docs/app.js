@@ -210,9 +210,9 @@ rytm axis youtube`,
 
   const I18N = Object.freeze({
     ja: {
-      pageTitle: 'UltraFastYT (Early Alpha) — 軽量で高音質な YouTube Music、4K同期の YouTube Cinema',
+      pageTitle: 'UltraFastYT (Early Alpha) · 軽量で高音質な YouTube Music、4K同期の YouTube Cinema',
       skipToMain: 'メインコンテンツへスキップ',
-      alphaBannerCopy: 'は仕様変更や未修正の不具合が残る開発初期ビルドです。フィードバック・バグ報告は',
+      alphaBannerCopy: 'は仕様変更や不具合が残る初期アルファ版です。バグ報告や要望は',
       alphaBannerLink: 'GitHub Issues',
       alphaBannerSuffix: 'へお寄せください。',
       navAlpha: '開発状況',
@@ -223,11 +223,15 @@ rytm axis youtube`,
       releaseFallbackMeta: '初期アルファ版 (Pre-release)',
       releaseAlphaLivePrefix: '初期アルファ版',
       releaseStableLivePrefix: '公開日',
-      heroTitlePrefix: '軽量で高音質な YouTube Music、',
-      heroTitleAccent: '4K同期の YouTube Cinema。',
-      heroTitleSuffix: '',
-      heroSubtitle:
-        '重いブラウザを開かずに、軽快なネイティブ動作で高音質な YouTube Music と滑らかな 4K 映像・音声同期再生をひとつに。同期歌詞、10バンド EQ、MCP によるヘッドレス制御まで単一バイナリで試せる初期アルファ版のデスクトッププレイヤーです。',
+      heroTitleLine1Prefix: '軽量で高音質な ',
+      heroTitleLine1Phrase: 'YouTube Music',
+      heroTitleLine1Suffix: '、',
+      heroTitleLine2Prefix: '4K同期の ',
+      heroTitleLine2Phrase: 'YouTube Cinema',
+      heroTitleLine2Suffix: '。',
+      heroSubtitleLine1: 'ブラウザを開かず、軽快なネイティブ動作で快適に再生。',
+      heroSubtitleLine2:
+        '高音質な音楽再生・4K 同期視聴・同期歌詞・10バンド EQ・MCP 制御をひとつにまとめた初期アルファ版です。',
       editionFull: 'Full（Music + 4K Cinema）',
       editionMusicOnly: 'Music 専用版',
       detectedAuto: 'OS 自動判定済み',
@@ -253,32 +257,32 @@ rytm axis youtube`,
       specCinemaLabel: '4K 同期シネマ',
       specMcpLabel: 'ヘッドレス制御',
       specFootprintLabel: 'トレイ休止メモリ',
-      alphaSectionTitle: '現在できること・開発中・既知の注意点',
+      alphaSectionTitle: '現在の開発状況と注意点',
       alphaSectionLead:
-        'UltraFastYT はまだ開発初期のアルファ版です。すでに使える機能と、これから磨き込む領域・注意点をありのまままとめています。',
+        'UltraFastYT は開発初期のアルファ版です。現在使える機能と、改善中の領域・注意点をまとめています。',
       alphaNowTitle: '現在できること',
       alphaNow1:
-        '軽量・高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ・WSOLA）',
+        '高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ）',
       alphaNow2:
-        '4K 同期 YouTube Cinema 視聴（M キーで音楽と映像をシームレス切替、Shorts は既定オフ）',
+        '4K 同期 YouTube Cinema 視聴（M キーで瞬時切替、Shorts は既定オフ）',
       alphaNow3:
-        'AI Copilot と 19 ツール対応 MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI 連携）',
+        'AI Copilot と 19 ツール MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI）',
       alphaNow4:
-        'Windows / macOS / Linux 向けネイティブビルドと省メモリなトレイ休止（約 12 MB）',
+        'Windows / macOS / Linux ネイティブ対応と省メモリなトレイ休止（約 12 MB）',
       alphaWipTitle: '開発中・改善中',
       alphaWip1:
-        '各 OS・DAC・出力デバイス固有のエッジケース検証と再生安定性の底上げ',
+        '各 OS・DAC・出力デバイス固有のエッジケース検証と安定性の向上',
       alphaWip2:
-        'UI レイアウト、ショートカット操作、日本語・英語ローカライズの継続的なブラッシュアップ',
+        'UI レイアウト、ショートカット操作、日英ローカライズの継続改善',
       alphaWip3:
-        'インストーラー体験、アップデート導線、設定ファイルのマイグレーション整備',
+        'インストーラー体験、アップデート導線、設定マイグレーションの整備',
       alphaCaveatTitle: '既知の注意点（Alpha）',
       alphaCaveat1:
-        '開発初期ビルドのため、アップデート時に設定・CLI・MCP の仕様変更が入る場合があります',
+        '初期アルファ版のため、更新時に設定・CLI・MCP の仕様が変わる場合があります',
       alphaCaveat2:
-        'テスト配布バイナリは未署名・未公証のため、Windows SmartScreen や macOS Gatekeeper の確認が表示されます',
+        '配布バイナリは未署名のため、SmartScreen や Gatekeeper の確認が表示されます',
       alphaCaveat3:
-        '未発見の不具合が残っています。お気づきの点は GitHub Issues へご報告いただけると助かります',
+        '未修正の不具合が残っています。再現手順は GitHub Issues へご報告ください',
       alphaReportIssueBtn: 'GitHub Issues で不具合・要望を報告 →',
       gallerySectionTitle: '画面プレビュー',
       gallerySectionLead:
@@ -291,30 +295,30 @@ rytm axis youtube`,
       galHomeSub: '未知楽曲発掘 · チャート · Quick Picks',
       galEqTab: '10バンド EQ & 音質調整',
       galEqSub: 'f64 PEQ · WSOLA · True-Peak LUFS',
-      featuresSectionTitle: '軽快さと高音質にこだわったネイティブ設計',
+      featuresSectionTitle: '軽快さと高音質にこだわった設計',
       featuresSectionLead:
-        'ブラウザのメモリ消費やもたつきをなくし、高音質な音楽再生・4K 同期視聴・ヘッドレス制御をひとつの軽量アプリにまとめています。',
-      feat1Title: '純 Rust による高音質オーディオ再生',
+        'ブラウザの重さをなくし、高音質な音楽再生・4K 同期視聴・ヘッドレス制御をひとつの軽量アプリに統合しました。',
+      feat1Title: '純 Rust の高音質オーディオ',
       feat1Desc:
-        'rusty-opus SIMD と symphonia で 48 kHz Opus をネイティブにデコード。64-bit Rubato FFT リサンプリングと Windows WASAPI Exclusive モード（Shared 自動切替・出力デバイス動的追従）でクリアな鳴りを目指しています。',
-      feat2Title: '4K 同期の YouTube Cinema をワンキー切替',
+        'rusty-opus SIMD と symphonia で 48 kHz Opus をネイティブにデコードします。64-bit Rubato リサンプリングと WASAPI Exclusive（Shared 自動切替・デバイス追従）でクリアな再生を実現します。',
+      feat2Title: '4K 同期 YouTube Cinema',
       feat2Desc:
-        'YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を M キーひとつで行き来。再生位置・キュー・A-B ループを保ったまま滑らかに映像へ移行でき、Shorts は既定で非表示です。',
-      feat3Title: '3カラム同期歌詞 & オプトイン公式 MV',
+        'YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を M キーひとつで切り替えられます。再生位置・キュー・A-B ループを保ったまま移行でき、Shorts は既定で非表示です。',
+      feat3Title: '3カラム同期歌詞 & 公式 MV',
       feat3Desc:
-        'LRCLIB と YouTube Music ネイティブ歌詞に対応した同期歌詞、再生順キュー、必要なときだけ開けるミュート公式 MV を 3 列で表示。±0.25 秒のズレ補正、文字サイズ調整、SponsorBlock スキップも備えています。',
-      feat4Title: '10バンド EQ・音程維持の速度変更・ラウドネス制御',
+        'LRCLIB とネイティブ歌詞、再生キュー、ミュート公式 MV を 3 カラムで見やすく並べます。±0.25 秒のタイミング調整、文字サイズ変更、SponsorBlock スキップにも対応します。',
+      feat4Title: '10バンド EQ & 速度・音圧制御',
       feat4Desc:
-        '音程を崩さず再生速度を変えられる WSOLA、5 Hz DC ブロッカー付きの 64-bit 10バンド PEQ、ヘッドホン向け BS2B クロスフィード、EBU R128 LUFS メーター、-1.0 dBTP True-Peak リミッターを内蔵しています。',
-      feat5Title: 'AI Copilot & 19 ツール MCP ヘッドレス制御',
+        '音程を保つ WSOLA 速度変更と、5 Hz DC ブロッカー付きの 64-bit 10バンド PEQ を内蔵しています。BS2B クロスフィード、EBU R128 LUFS メーター、-1.0 dBTP リミッターも備えます。',
+      feat5Title: 'AI Copilot & MCP ヘッドレス制御',
       feat5Desc:
-        'Ctrl+J の AI Copilot ドロワーや JSON-RPC 2.0 MCP サーバー（19 ツール・4 リソース・--no-ui-tools ヘッドレス制御）から再生・検索・プレイリスト・EQ を操作。Codex CLI、Ollama、OpenRouter PKCE OAuth に対応します。',
-      feat6Title: '驚くほど軽い単一バイナリ（Win / macOS / Linux）',
+        'Ctrl+J の AI Copilot や JSON-RPC 2.0 MCP サーバー（19 ツール・4 リソース）から再生・検索・EQ を操作できます。--no-ui-tools ヘッドレス制御に加え、Codex CLI・Ollama・OpenRouter OAuth に対応します。',
+      feat6Title: '軽快な単一バイナリ（Win / Mac / Linux）',
       feat6Desc:
-        'Windows・macOS・Linux 向けのネイティブ実行ファイルとして動作。トレイ休止時は約 12 MB の省メモリで音楽再生を続けられ、SQLite WAL キャッシュやメディアキー（SMTC）・グローバルホットキーにも対応します。',
-      downloadSectionTitle: '全 OS アルファ版バイナリ & SHA-256',
+        'Windows・macOS・Linux 向けの軽量な単一バイナリとしてネイティブに動作します。トレイ休止時は約 12 MB で再生を続けられ、SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。',
+      downloadSectionTitle: '全 OS バイナリ & SHA-256',
       downloadSectionLead:
-        'Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、および検証用 SHA256SUMS.txt を GitHub Releases（Pre-release）で公開しています。',
+        'Full 版（Music + 4K Cinema）と Music 専用版のビルド済みアーカイブ、検証用 SHA256SUMS.txt を GitHub Pre-release で公開しています。',
       matrixVersionLabel: 'アルファタグ',
       matrixStatusFallback: 'GitHub Releases（Pre-release）へリンクします',
       matrixStatusLive: 'GitHub Release の直接ダウンロード URL を取得済み',
@@ -323,7 +327,7 @@ rytm axis youtube`,
       colTarget: 'ターゲット',
       colFullArchive: 'Full（Music + 4K Cinema）',
       colMusicOnly: 'Music 専用版',
-      mcpSectionTitle: 'MCP サーバー & CLI ヘッドレス制御',
+      mcpSectionTitle: 'MCP サーバー & CLI 制御',
       mcpSectionLead:
         'Claude Desktop、Cursor、VS Code、Codex CLI、シェルスクリプトから stdio JSON-RPC 2.0 や --json 対応 CLI で直接操作できます。',
       snipTabCodex: 'Codex CLI & ヘッドレス制御',
@@ -347,9 +351,9 @@ rytm axis youtube`,
         '本プロジェクトは非公式クライアントです。YouTube、YouTube Music および Google LLC とは一切関係ありません。',
     },
     en: {
-      pageTitle: 'UltraFastYT (Early Alpha) — Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema',
+      pageTitle: 'UltraFastYT (Early Alpha) · Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema',
       skipToMain: 'Skip to main content',
-      alphaBannerCopy: 'is an early alpha build under active development. Expect breaking changes and rough edges—please report issues on',
+      alphaBannerCopy: 'is an early alpha build with active changes and rough edges. Report issues on',
       alphaBannerLink: 'GitHub Issues',
       alphaBannerSuffix: '.',
       navAlpha: 'Alpha Status',
@@ -360,11 +364,15 @@ rytm axis youtube`,
       releaseFallbackMeta: 'Early Alpha · Pre-release',
       releaseAlphaLivePrefix: 'Early Alpha',
       releaseStableLivePrefix: 'Released',
-      heroTitlePrefix: 'Lightweight, Hi-Fi YouTube Music & ',
-      heroTitleAccent: '4K Synced YouTube Cinema.',
-      heroTitleSuffix: '',
-      heroSubtitle:
-        'Skip heavy browser tabs. UltraFastYT is an early-alpha native Rust desktop player pairing crisp hi-fi YouTube Music playback with silky 4K synced YouTube Cinema, synchronized lyrics, 10-band EQ, and 19-tool MCP headless control in one compact binary.',
+      heroTitleLine1Prefix: 'Lightweight, Hi-Fi ',
+      heroTitleLine1Phrase: 'YouTube Music',
+      heroTitleLine1Suffix: '',
+      heroTitleLine2Prefix: '& 4K Synced ',
+      heroTitleLine2Phrase: 'YouTube Cinema',
+      heroTitleLine2Suffix: '.',
+      heroSubtitleLine1: 'Skip heavy browser tabs with a fast native Rust desktop player.',
+      heroSubtitleLine2:
+        'Hi-fi YouTube Music, 4K synced YouTube Cinema, synced lyrics, 10-band EQ, and 19-tool MCP control in one early-alpha binary.',
       editionFull: 'Full (Music + 4K Cinema)',
       editionMusicOnly: 'Music-Only',
       detectedAuto: 'Auto-detected',
@@ -390,32 +398,32 @@ rytm axis youtube`,
       specCinemaLabel: '4K SYNCED CINEMA',
       specMcpLabel: 'HEADLESS CONTROL',
       specFootprintLabel: 'HIBERNATED RAM',
-      alphaSectionTitle: 'What Works Now, In Progress & Known Caveats',
+      alphaSectionTitle: 'Early Alpha Status & Caveats',
       alphaSectionLead:
-        'UltraFastYT is in early alpha. Here is an honest snapshot of what already runs well, what is still being polished, and what to watch out for.',
+        'UltraFastYT is in early alpha. Here is a clear snapshot of what works today, what is being polished, and current caveats.',
       alphaNowTitle: 'Working Now',
       alphaNow1:
-        'Lightweight, hi-fi native YouTube Music streaming (48 kHz Opus, WASAPI Exclusive, 10-band EQ, WSOLA)',
+        'Hi-fi native YouTube Music playback (48 kHz Opus, WASAPI Exclusive, 10-band EQ)',
       alphaNow2:
-        '4K synced YouTube Cinema playback with single-key M handoff and Shorts filtered off by default',
+        '4K synced YouTube Cinema with single-key M handoff and Shorts hidden by default',
       alphaNow3:
-        'AI Copilot drawer and 19-tool MCP server for headless control (--no-ui-tools and JSON CLI)',
+        'AI Copilot drawer and 19-tool MCP server for headless control (--no-ui-tools, JSON CLI)',
       alphaNow4:
-        'Native Windows, macOS, and Linux builds with ~12 MB tray hibernation footprint',
+        'Native Windows, macOS, and Linux builds with ~12 MB tray hibernation',
       alphaWipTitle: 'In Progress',
       alphaWip1:
-        'Cross-OS DAC, audio endpoint, and long-session edge-case testing for rock-solid playback',
+        'Cross-OS DAC and audio endpoint edge-case testing for steadier playback',
       alphaWip2:
-        'Ongoing UI polish, keyboard ergonomics, and bilingual Japanese/English refinement',
+        'Ongoing UI polish, keyboard ergonomics, and bilingual JA/EN refinement',
       alphaWip3:
-        'Smoother installer flows, self-update ergonomics, and config schema stabilization',
+        'Smoother installer flows, self-update paths, and config schema stability',
       alphaCaveatTitle: 'Known Alpha Caveats',
       alphaCaveat1:
-        'Config formats, CLI flags, and MCP tool schemas may change between early alpha releases',
+        'Config formats, CLI flags, and MCP tool schemas may change between alpha builds',
       alphaCaveat2:
-        'Pre-release builds are unsigned and unnotarized (Windows SmartScreen / macOS Gatekeeper prompts apply)',
+        'Pre-release binaries are unsigned, so Windows SmartScreen or macOS Gatekeeper prompts appear',
       alphaCaveat3:
-        'Unfixed bugs remain across platforms—please file repro steps on GitHub Issues',
+        'Rough edges and bugs remain across platforms. Please file repro steps on GitHub Issues',
       alphaReportIssueBtn: 'Report a bug or idea on GitHub Issues →',
       gallerySectionTitle: 'Interface Preview',
       gallerySectionLead:
@@ -428,30 +436,30 @@ rytm axis youtube`,
       galHomeSub: 'Discovery Lab · Charts · Quick Picks',
       galEqTab: '10-Band EQ & Audio Shaping',
       galEqSub: 'f64 PEQ · WSOLA · True-Peak LUFS',
-      featuresSectionTitle: 'Native Rust Performance, Zero Browser Bloat',
+      featuresSectionTitle: 'Native Speed, Zero Browser Bloat',
       featuresSectionLead:
-        'Built from the ground up for responsive desktop playback, hi-fi audio clarity, 4K synced viewing, and clean headless automation.',
-      feat1Title: 'Hi-Fi Native Rust Audio Engine',
+        'Built from the ground up for responsive playback, hi-fi audio clarity, 4K synced viewing, and clean headless automation.',
+      feat1Title: 'Pure Rust Hi-Fi Audio',
       feat1Desc:
-        'Decodes 48 kHz Opus natively with rusty-opus SIMD and symphonia, paired with 64-bit Rubato FFT resampling and event-driven Windows WASAPI Exclusive Mode with automatic Shared fallback and live device switching.',
-      feat2Title: '4K Synced YouTube Cinema on Demand',
+        'Decodes 48 kHz Opus natively using rusty-opus SIMD and symphonia. Pairs 64-bit Rubato resampling with WASAPI Exclusive mode, automatic Shared fallback, and live device switching.',
+      feat2Title: '4K Synced YouTube Cinema',
       feat2Desc:
-        'Switch between YouTube Music (rytm) and 2160p H.264 / VP9 / AV1 YouTube Cinema (ryt) with a single press of M. Keeps timestamp, queue, and A-B loop in sync while filtering Shorts off by default.',
-      feat3Title: '3-Column Synced Lyrics & Opt-In Official MV',
+        'Switch between YouTube Music (rytm) and 2160p H.264 / VP9 / AV1 YouTube Cinema (ryt) with a single press of M. Playback position, queue, and A-B loops stay synced while Shorts remain hidden by default.',
+      feat3Title: '3-Column Synced Lyrics & MV',
       feat3Desc:
-        'Follow synchronized LRCLIB and native YouTube Music lyrics beside the live playback queue and an opt-in muted Official MV viewport, complete with ±0.25s offset, font scaling, Focus mode, and SponsorBlock.',
-      feat4Title: '10-Band EQ, WSOLA Tempo & Loudness Metering',
+        'Pairs synchronized LRCLIB and native lyrics beside the playback queue and an opt-in muted Official MV. Includes ±0.25s offset tuning, font scaling, Focus mode, and SponsorBlock skipping.',
+      feat4Title: '10-Band EQ, Tempo & Loudness',
       feat4Desc:
-        'Adjust tempo without pitch drift via zero-allocation joint-stereo WSOLA, shape tone with a 64-bit 10-band parametric EQ, 5 Hz DC blocker, BS2B crossfeed, real-time EBU R128 LUFS metering, and a -1.0 dBTP True-Peak limiter.',
-      feat5Title: 'AI Copilot & 19-Tool MCP Headless Control',
+        'Changes playback speed without pitch drift via WSOLA alongside a 64-bit 10-band PEQ and 5 Hz DC blocker. Also includes BS2B crossfeed, EBU R128 LUFS metering, and a -1.0 dBTP True-Peak limiter.',
+      feat5Title: 'AI Copilot & Headless MCP',
       feat5Desc:
-        'Drive playback, search, playlists, and EQ via the Ctrl+J AI Copilot drawer or JSON-RPC 2.0 MCP server (19 tools, 4 resources, --no-ui-tools headless mode). Supports Codex CLI, Ollama, OpenRouter PKCE OAuth, and OpenAI-compatible APIs.',
-      feat6Title: 'Lightweight Single Binary Across Desktop OSes',
+        'Control playback, search, playlists, and EQ from the Ctrl+J AI Copilot or the 19-tool MCP server. Supports --no-ui-tools headless mode alongside Codex CLI, local Ollama, and OpenRouter PKCE OAuth.',
+      feat6Title: 'Lightweight Binary (Win / Mac / Linux)',
       feat6Desc:
-        'Ships as a compact native executable for Windows, macOS, and Linux. Tray hibernation trims memory to ~12 MB while music keeps playing, backed by SQLite WAL caching and SMTC / global hotkeys.',
-      downloadSectionTitle: 'All-Platform Early Alpha Binaries & SHA-256',
+        'Runs as a compact native binary across Windows, macOS, and Linux. Tray hibernation keeps audio playing at ~12 MB RAM with SQLite WAL caching and SMTC / global hotkeys.',
+      downloadSectionTitle: 'All-OS Binaries & SHA-256',
       downloadSectionLead:
-        'Prebuilt Full (Music + 4K Cinema) and Music-Only archives with unified SHA256SUMS.txt checksums published on GitHub Pre-releases.',
+        'Prebuilt Full (Music + 4K Cinema) and Music-Only archives with unified SHA256SUMS.txt checksums on GitHub Pre-releases.',
       matrixVersionLabel: 'ALPHA TAG',
       matrixStatusFallback: 'Links route to GitHub Pre-releases',
       matrixStatusLive: 'Direct GitHub Release assets verified',
@@ -460,7 +468,7 @@ rytm axis youtube`,
       colTarget: 'Target',
       colFullArchive: 'Full (Music + 4K Cinema)',
       colMusicOnly: 'Music-Only',
-      mcpSectionTitle: 'MCP Server & CLI Headless Control',
+      mcpSectionTitle: 'MCP Server & CLI Control',
       mcpSectionLead:
         'Connect UltraFastYT directly to Claude Desktop, Cursor, VS Code, Codex CLI, or shell scripts via stdio JSON-RPC 2.0 and --json CLI commands.',
       snipTabCodex: 'Codex CLI & Headless Control',
@@ -699,6 +707,10 @@ rytm axis youtube`,
         renderHeroTitle(el);
         return;
       }
+      if (key === 'heroSubtitle') {
+        renderHeroSubtitle(el);
+        return;
+      }
       const value = t(key);
       if (value) {
         el.textContent = value;
@@ -712,21 +724,54 @@ rytm axis youtube`,
     renderSnippets();
   }
 
+  function appendHeroLine(container, className, prefix, phrase, suffix) {
+    const line = document.createElement('span');
+    line.className = className;
+    if (prefix) {
+      line.appendChild(document.createTextNode(prefix));
+    }
+    if (phrase) {
+      const nowrap = document.createElement('span');
+      nowrap.className = 'nowrap-phrase';
+      nowrap.textContent = phrase;
+      line.appendChild(nowrap);
+    }
+    if (suffix) {
+      line.appendChild(document.createTextNode(suffix));
+    }
+    container.appendChild(line);
+  }
+
   function renderHeroTitle(container) {
     container.textContent = '';
-    const prefix = t('heroTitlePrefix');
-    const accent = t('heroTitleAccent');
-    const suffix = t('heroTitleSuffix');
+    appendHeroLine(
+      container,
+      'hero-line',
+      t('heroTitleLine1Prefix'),
+      t('heroTitleLine1Phrase'),
+      t('heroTitleLine1Suffix'),
+    );
+    appendHeroLine(
+      container,
+      'hero-line accent-amber',
+      t('heroTitleLine2Prefix'),
+      t('heroTitleLine2Phrase'),
+      t('heroTitleLine2Suffix'),
+    );
+  }
 
-    if (prefix) {
-      container.appendChild(document.createTextNode(prefix));
+  function renderHeroSubtitle(container) {
+    container.textContent = '';
+    const line1 = t('heroSubtitleLine1');
+    const line2 = t('heroSubtitleLine2');
+    if (line1) {
+      container.appendChild(document.createTextNode(line1));
     }
-    const span = document.createElement('span');
-    span.className = 'accent-amber';
-    span.textContent = accent;
-    container.appendChild(span);
-    if (suffix) {
-      container.appendChild(document.createTextNode(suffix));
+    if (line1 && line2) {
+      container.appendChild(document.createElement('br'));
+    }
+    if (line2) {
+      container.appendChild(document.createTextNode(line2));
     }
   }
 
@@ -852,6 +897,20 @@ rytm axis youtube`,
     });
   }
 
+  function renderCommandWithWbr(codeEl, command) {
+    codeEl.textContent = '';
+    const segments = command.split(/(?<!\/)\/(?!\/)/);
+    segments.forEach((seg, idx) => {
+      if (idx > 0) {
+        codeEl.appendChild(document.createTextNode('/'));
+        codeEl.appendChild(document.createElement('wbr'));
+      }
+      if (seg) {
+        codeEl.appendChild(document.createTextNode(seg));
+      }
+    });
+  }
+
   function renderInstallCard() {
     const config = INSTALL_TABS[state.activeInstallTab] || INSTALL_TABS.powershell;
     const sigilEl = document.getElementById('installPromptSigil');
@@ -862,7 +921,7 @@ rytm axis youtube`,
       sigilEl.textContent = config.sigil;
     }
     if (codeEl) {
-      codeEl.textContent = config.command;
+      renderCommandWithWbr(codeEl, config.command);
     }
     if (hintEl) {
       hintEl.textContent = t(config.hintKey);

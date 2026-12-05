@@ -60,6 +60,41 @@ body {
   overflow-x: clip;
 }
 
+html[lang="ja"] body {
+  line-height: 1.8;
+  letter-spacing: 0.01em;
+  font-feature-settings: "palt" 1;
+}
+
+h1,
+h2,
+h3,
+.section-title,
+.alpha-card-title,
+.feature-title,
+.stage-caption-title {
+  word-break: auto-phrase;
+  line-break: strict;
+  text-wrap: balance;
+}
+
+p,
+li,
+.hero-subtitle,
+.section-lead,
+.feature-desc,
+.alpha-list li,
+.edition-note,
+.terminal-hint,
+.console-note,
+.spec-val,
+.footer-disclaimer {
+  word-break: auto-phrase;
+  line-break: strict;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
 img {
   display: block;
   max-width: 100%;
@@ -480,11 +515,23 @@ pre {
 
 .hero-title {
   margin: 0 0 16px;
-  font-size: clamp(30px, 4.1vw, 48px);
+  font-size: clamp(24px, 2.7vw, 38px);
   font-weight: 700;
-  line-height: 1.12;
-  letter-spacing: -0.03em;
+  line-height: 1.24;
+  letter-spacing: -0.02em;
   color: var(--text);
+}
+
+html[lang="en"] .hero-title {
+  font-size: clamp(24px, 2.45vw, 34px);
+}
+
+.hero-line {
+  display: block;
+}
+
+.nowrap-phrase {
+  white-space: nowrap;
 }
 
 .accent-amber {
@@ -493,9 +540,9 @@ pre {
 
 .hero-subtitle {
   margin: 0 0 28px;
-  max-width: 60ch;
+  max-width: 56ch;
   font-size: 16px;
-  line-height: 1.65;
+  line-height: 1.8;
   color: var(--text-secondary);
 }
 
@@ -730,11 +777,13 @@ pre {
   flex: 1 1 auto;
   min-width: 0;
   overflow-x: auto;
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: 12.5px;
+  line-height: 1.6;
   color: var(--text);
   white-space: pre-wrap;
   overflow-wrap: break-word;
+  word-break: normal;
+  scrollbar-width: thin;
 }
 
 .terminal-footer {
@@ -828,7 +877,7 @@ pre {
 }
 
 .section-head {
-  max-width: 68ch;
+  max-width: 74ch;
   margin-bottom: 32px;
 }
 
@@ -1817,6 +1866,12 @@ pre {
   .terminal-footer {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+@media (max-width: 379px) {
+  .nowrap-phrase {
+    white-space: normal;
   }
 }
 

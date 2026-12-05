@@ -2379,7 +2379,7 @@ mod tests {
     }
 
     fn render_until(engine: &AudioEngine, mut done: impl FnMut() -> bool) -> usize {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut rendered = 0;
         let mut output = [0.0; 2_048];
         while !done() {
@@ -2712,38 +2712,40 @@ mod tests {
 
     #[test]
     fn playback_rate_speeds_up_position() {
-        let engine = AudioEngine::new();
-        let path = temp_wav("engine_rate_4s.wav");
-        write_sine_wav(&path, 440.0, SR, 4.0).expect("write wav");
+        let engine = manually_clocked_engine();
+        let path = test_wav(&engine, "engine_rate_4s.wav", 4.0);
         engine
             .play_source(AudioInput::File(path.clone()), 4_000, "test-wav".into())
             .expect("play_source");
-        assert!(
-            wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)),
-            "never reached Playing"
-        );
-        engine.set_playback_rate(1.0);
-        std::thread::sleep(Duration::from_millis(60));
-        let p1 = position_of(&engine);
-        std::thread::sleep(Duration::from_millis(300));
-        let p2 = position_of(&engine);
-        let normal_delta = p2.saturating_sub(p1) as f64;
 
-        engine.set_playback_rate(2.0);
-        std::thread::sleep(Duration::from_millis(60));
-        let p3 = position_of(&engine);
-        std::thread::sleep(Duration::from_millis(300));
-        let p4 = position_of(&engine);
-        let fast_delta = p4.saturating_sub(p3) as f64;
-
-        let ratio = fast_delta / normal_delta.max(1.0);
-        assert!(
-            (1.5..=3.2).contains(&ratio),
-            "rate 2.0 advanced {fast_delta}ms vs {normal_delta}ms at 1.0 (ratio {ratio})"
-        );
-        engine.set_playback_rate(1.0);
+        let measure_advance = |rate| {
+            engine.set_playback_rate(rate);
+            let start = position_of(&engine);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut remaining = engine.output_sample_rate() as usize / 2;
+            let mut output = [0.0; 2_048];
+            while remaining > 0 {
+                assert!(Instant::now() < deadline, "playback stalled at {rate}x");
+                let samples = (remaining * STEREO).min(output.len());
+                let played = render_stereo(&engine.inner, &mut output[..samples]);
+                remaining -= played;
+                if played == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            position_of(&engine).saturating_sub(start) as f64
+        };
+        let normal_delta = measure_advance(1.0);
+        let fast_delta = measure_advance(2.0);
         engine.stop();
         let _ = std::fs::remove_file(&path);
+
+        assert!(normal_delta > 0.0, "position did not advance at 1.0x");
+        let ratio = fast_delta / normal_delta;
+        assert!(
+            (1.6..=2.4).contains(&ratio),
+            "rate 2.0 advanced {fast_delta}ms vs {normal_delta}ms at 1.0 (ratio {ratio})"
+        );
     }
 
     #[test]
@@ -2758,40 +2760,53 @@ mod tests {
 
     #[test]
     fn spectrum_and_loudness_tap_produce_readings() {
-        let engine = AudioEngine::new();
+        let engine = manually_clocked_engine();
+        let sample_rate = engine.output_sample_rate();
         let path = temp_wav("engine_spectrum_1s.wav");
-        write_sine_wav(&path, 4_000.0, SR, 1.0).expect("write wav");
+        write_sine_wav(&path, 4_000.0, sample_rate, 1.0).expect("write wav");
         engine
             .play_source(AudioInput::File(path.clone()), 1_000, "test-wav".into())
             .expect("play_source");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut peak = 0.0_f32;
-        while Instant::now() < deadline {
-            let (bands, p) = engine.spectrum();
-            peak = peak.max(p);
-            if p > 0.2 {
-                let argmax = bands
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .unwrap()
-                    .0;
-                let expected = crate::fft::band_index_for(4_000.0, SR);
-                assert!(
-                    argmax.abs_diff(expected) <= 2,
-                    "spectrum peak at band {argmax}, expected ~{expected}"
-                );
-                let lufs = engine.loudness();
-                assert!(lufs.momentary_lufs > -40.0, "loudness meter silent: {lufs:?}");
-                engine.stop();
-                let _ = std::fs::remove_file(&path);
-                return;
+        assert!(
+            wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)),
+            "never reached Playing"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut buf = [0.0; 2_048];
+        let mut frames = 0;
+        let (mut bands, mut peak) = engine.spectrum();
+        while peak <= 0.2 && frames < 2 * sample_rate as usize {
+            if Instant::now() >= deadline
+                || engine.snapshot_metrics().status != PlaybackStatus::Playing
+            {
+                break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            let played = render_stereo(&engine.inner, &mut buf);
+            frames += played;
+            (bands, peak) = engine.spectrum();
+            if played == 0 {
+                std::thread::yield_now();
+            }
         }
-        panic!(
-            "spectrum never lit up (peak {peak}, headless={})",
-            engine.is_headless()
+        let lufs = engine.loudness();
+        engine.stop();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(peak > 0.2, "spectrum never lit up (peak {peak})");
+        let argmax = bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        let expected = crate::fft::band_index_for(4_000.0, sample_rate);
+        assert!(
+            argmax.abs_diff(expected) <= 2,
+            "spectrum peak at band {argmax}, expected ~{expected}"
+        );
+        assert!(
+            lufs.momentary_lufs > -40.0,
+            "loudness meter silent: {lufs:?}"
         );
     }
 

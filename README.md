@@ -1,46 +1,221 @@
-<p align="center"><img src="assets/cover.png" alt="UltraFastYT Early Alpha. Lightweight, Hi-Fi YouTube Music &amp; 4K Synced YouTube Cinema" width="100%"></p>
+<div align="center">
 
-**[Download UltraFastYT](https://yebisu0529-ship-it.github.io/UltraFastYT/)**
+<img src="assets/cover.png" alt="UltraFastYT Early Alpha" width="100%">
 
-# UltraFastYT (`YT & YTM UltraFast`)
+# UltraFastYT
 
-**Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema** for Windows, macOS, and Linux. [App icon](assets/icon-512.png) · [Features](#what-is-ultrafastyt)
+**Lightweight, Hi-Fi YouTube Music & 4K Synced YouTube Cinema.**
+
+[Download Site](https://yebisu0529-ship-it.github.io/UltraFastYT/) · [Releases](https://github.com/yebisu0529-ship-it/UltraFastYT/releases) · [日本語](README.ja.md) · [Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues) · [App icon](assets/icon-512.png)
+
+</div>
 
 > [!WARNING]
-> **Early Alpha (`v0.1.0-alpha.1`).** This pre-release is under active development. Expect rough edges and breaking changes. Bug reports and feedback are welcome on [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues).
-
-日本語 README: [README.ja.md](README.ja.md)
+> **Early Alpha (`v0.1.0-alpha.1`)** is a pre-release under active development. Expect rough edges and breaking changes. Report bugs or share feedback on [GitHub Issues](https://github.com/yebisu0529-ship-it/UltraFastYT/issues).
 
 ## What is UltraFastYT?
 
-UltraFastYT (`rytm`) is a desktop client for YouTube Music and YouTube. Its native Rust audio engine uses WSOLA to preserve pitch when you change playback speed. YouTube Cinema syncs native audio with up to 4K video and keeps playback controls and browsing in the same view. AI Copilot shows its actions in a compact trace. The three-column Lyrics Stage shows synced lyrics and the queue in playback order. You can also enable Official MV playback.
+UltraFastYT (`YT & YTM UltraFast`) is a desktop client for Windows, macOS, and Linux with a native Rust audio engine (`rytm`) and synced 4K YouTube Cinema (`ryt`).
+The three-column Lyrics Stage puts synced lyrics and the playback queue together.
+Built-in AI Copilot shows its actions in a compact trace, and MCP supports headless control.
 
-- **Native Windows GUI & single-instance guard**: `UltraFastYT.exe` builds with an embedded multi-resolution icon (`ultrafastyt.ico`) and the Windows GUI subsystem (`windows_subsystem = "windows"` in release) so desktop launches pop zero console windows, while CLI flags (`--help`, `--version`, `--web`, `--print-url`) and subcommands (`play`, `pause`, `next`, `prev`, `status`, `search`, `yt`) attach to the parent console (also callable via `rytm.cmd` and `ryt.cmd`). Re-launching while already running focuses the existing window instead of spawning a duplicate (`--web` servers can run alongside).
-- **Audiophile native audio engine**: `symphonia` + `rusty-opus` SIMD 48 kHz Opus decoding (`1:1` bit-exact pass-through at 48 kHz or `Rubato` FFT64 resampling), 10-band `f64` parametric EQ with 5 Hz DC blocker, BS2B Crossfeed, ITU-R BS.1770-4 Annex 2 48-tap (12x4 polyphase) FIR 4x True-Peak Limiter (`-1.0 dBTP`), Momentary/Short-Term LUFS + True-Peak metering, 60 dB perceptual logarithmic volume curve, live Signal Path inspector, Sleep Timer with smooth fade-out, local audio file drop playback, repeat mode cycling (`off -> all -> one`), and gapless / equal-power crossfade playback.
-- **WASAPI Exclusive + live Device Switcher**: opt-in event-driven Windows WASAPI Exclusive Mode (`IAudioClient`) with automatic fallback to WASAPI Shared Mode, plus live audio output device switching without restarting the app.
-- **Discovery Lab, Explore Charts & Home Playlists**: dedicated Discovery Lab (`Unheard Radar`, `New Artists Only`, `Taste Bridge`, 8 mood pills, 1-click "Dive Into Unknown", Popular Mixes with unheard percentage badges, and 60s TTL feed caching), Explore & Global Charts (`Top Tracks`, trending music videos, and genres), plus Quick Picks, Featured Playlists, and Local/Cloud Playlists.
-- **Fast Synced HD/4K YouTube Cinema**: separate YouTube video cinema axis (`ryt` / `UltraFastYT.exe --youtube`) with hover/focus stream prefetching, instant adaptive HD/4K quality & codec switching up to 2160p (H.264 / VP9 / AV1), closed captions (`WEBVTT`), infinite Home Feed paging (`continuation`), `Shift+L` single-video loop, Auto-Resume Progress bars, YouTube Comments drawer, Channel Videos pages, Corner Mini-Cinema PiP while browsing Music, and `SyncedNative` audio mode so pressing `M` hands off Music <-> YouTube on the same media ID with zero audio interruption.
-- **Shorts Default-Off**: YouTube Shorts are filtered out by default (`hide_shorts = true`) across search, Home Feed, related videos, channel pages, and subscriptions, toggleable anytime.
-- **12 WCAG-verified Themes + Custom Wallpaper Studio**: `studio-noir` (default), `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, and `catppuccin-mocha`, paired with `compact | standard | comfortable` UI density (`ui_density`), automatic migration from legacy theme IDs, opt-in `album_art_adaptive_tint`, and a `Custom & Wallpaper` tab (`CustomThemeConfig`) supporting translucent custom wallpapers (up to 15 MiB via `/api/theme/wallpaper` or URL/path), blur, panel opacity, hex color overrides, custom CSS, and JSON export/import.
-- **Official YouTube Music login & Premium filtering**: isolated WebView2 sign-in window (`accounts.google.com` to `music.youtube.com`) with Google `AccountChooser` account switching, Windows DPAPI encrypted session (`session.dpapi`), `SAPISIDHASH` authentication, Cloud Library (`Liked`, `Playlists`, `History`), 2-way like sync, Premium account detection (`is_premium`), and automatic filtering of Premium-only/unplayable items when signed out or on a non-Premium account. External browser cookies are never accessed.
-- **Lyrics Stage & SponsorBlock**: synced/plain LRCLIB lyrics with font-scale, timing offset (`±0.25s`), and Focus mode on the Lyrics Stage, native YouTube Music lyrics (`MPLYt`) parser in `rytm-innertube`, plus automatic SponsorBlock segment skipping.
-- **Offline cache, Command Palette & Windows integration**: SQLite WAL + LRU cache for streams and artwork, `Ctrl+K` / `/` Command Palette (with URL timestamp auto-play, queue/repeat/account/theme actions), SMTC media controls, system tray, global hotkeys, WebView2 tray hibernation, Discord RPC, and a 360x112 Mini-Player.
-- **Built-in AI Copilot (`Ctrl+J`)**. Open it from the pinned sidebar entry or the titlebar button. It can find tracks and curate the queue without opening search popups, create local and cloud playlists, and change EQ and themes.
-- **MCP Server & AI-friendly CLI (`--json`)**: newline-delimited JSON-RPC 2.0 MCP stdio server (`UltraFastYT.exe mcp`) supporting protocols `2025-03-26` & `2024-11-05`, plus authenticated `POST /mcp` HTTP JSON-RPC, exposing 19 tools and 4 `ultrafastyt://` resources (`state`, `queue`, `playlists`, `ui/tree`), alongside `--json`-capable CLI commands (`mcp`, `ai`, `playlist`, `queue`, `axis`, `ui`).
+### At a Glance
 
-## The YouTube cinema axis (`ryt`)
+| Area | Highlights |
+| --- | --- |
+| Audio | Native 48 kHz Opus, pitch-preserving speed, 10-band EQ, WASAPI Exclusive |
+| 4K Cinema | Synced native audio, captions, chapters, seamless Music / YouTube handoff |
+| Lyrics & Discovery | Three-column Lyrics Stage, Discovery Lab, global charts |
+| UI & Integration | 12 themes, custom wallpaper, offline cache, Mini-Player |
+| AI & MCP | Built-in AI Copilot, 19 MCP tools, headless DJ |
 
-`ryt` / `UltraFastYT --youtube` launches the dedicated YouTube video cinema axis:
+### Audio Engine
 
-- Enabled by default via the `rustyoutube` cargo feature (`--features rustyoutube`).
-- Toggleable at runtime with `youtube_axis_enabled`.
-- Launch it directly with `ryt` (`ryt.cmd`), or via `UltraFastYT --youtube` / `rytm --youtube`.
-- Synced native 48 kHz Opus audio alongside up to 4K video (`SyncedNative`), automatic `MuxedBrowser` fallback, codec/quality selector, caption tracks, chapter timeline, SponsorBlock segment skip, Shorts Default-Off filter, and Subscriptions RSS.
-- One press of `M` hands off between Music and YouTube while keeping your timestamp, queue, and A-B loop intact.
+- **Decode and resample** · `symphonia` + `rusty-opus` SIMD 48 kHz Opus decoding, with bit-exact `1:1` pass-through at 48 kHz or `Rubato` FFT64 resampling.
+- **EQ and crossfeed** · 10-band `f64` parametric EQ with a 5 Hz DC blocker, plus BS2B Crossfeed.
+- **Playback speed** · WSOLA preserves pitch as you change speed.
+- **True-Peak Limiter** · ITU-R BS.1770-4 Annex 2, 4x oversampling via a 48-tap (12x4 polyphase) FIR, with a ceiling of `-1.0 dBTP`.
+- **Metering and volume** · Momentary/Short-Term LUFS and True-Peak metering, a 60 dB perceptual logarithmic volume curve, and a live Signal Path inspector.
+- **Playback options** · Sleep Timer with smooth fade-out, drag-and-drop for local audio files, and repeat cycling (`off -> all -> one`).
+- **Track transitions** · Gapless playback and equal-power crossfade.
+- **Windows output** · Opt-in, event-driven WASAPI Exclusive (`IAudioClient`) with automatic WASAPI Shared fallback when unavailable or busy.
+- **Device switcher** · Change the audio output live while the app is running.
+
+### 4K YouTube Cinema (`ryt`)
+
+- **Dedicated video axis** · Launch with `ryt` (`ryt.cmd`), `UltraFastYT --youtube` (`UltraFastYT.exe --youtube` on Windows), or `rytm --youtube`.
+- **Availability** · Enabled by default through the Cargo feature `rustyoutube` (`--features rustyoutube`). Toggle it at runtime with `youtube_axis_enabled`.
+- **Video streams** · Hover or focus to prefetch. Instant adaptive HD/4K quality and codec switching up to 2160p (H.264 / VP9 / AV1), with a quality/codec picker.
+- **Audio sync** · `SyncedNative` pairs native 48 kHz Opus audio with video, with automatic `MuxedBrowser` fallback.
+- **Handoff** · Press `M` to switch Music / YouTube on the same media ID without interrupting audio. Playback position, queue, and A-B loop carry over.
+- **Player controls** · Closed captions (`WEBVTT`), chapter timeline, Auto-Resume Progress bars, `Shift+L` single-video loop, and SponsorBlock skipping.
+- **Browse while watching** · Browse and control playback in the same view, or use Corner Mini-Cinema PiP while browsing Music.
+- **Video discovery** · Infinite Home Feed paging (`continuation`), YouTube Comments drawer, Channel Videos pages, and Subscriptions RSS.
+- **Shorts Default-Off** · `hide_shorts = true` filters search, Home Feed, related videos, channel pages, and subscriptions. Change it anytime in settings.
+
+### Lyrics Stage, Discovery & Account
+
+- **Lyrics Stage** · Synced or plain LRCLIB lyrics alongside the queue in playback order, with font scaling, timing offset (`±0.25s`), and Focus mode.
+- **Music playback** · Native YouTube Music lyrics (`MPLYt`) via `rytm-innertube`, optional Official MV playback, and automatic SponsorBlock segment skipping.
+- **Discovery Lab** · `Unheard Radar`, `New Artists Only`, `Taste Bridge`, 8 mood pills, and one-click **Dive Into Unknown**.
+- **Popular Mixes** · Unheard percentage badges and a 60s TTL feed cache.
+- **Explore & Global Charts** · `Top Tracks`, trending music videos, and genres.
+- **Home and library** · Quick Picks, Featured Playlists, and local/cloud playlists.
+- **Official YouTube Music sign-in** · Isolated WebView2 window from `accounts.google.com` to `music.youtube.com`, with Google `AccountChooser` for switching accounts.
+- **Session and library** · Windows DPAPI stores `session.dpapi`. `SAPISIDHASH` authenticates Cloud Library access (**Liked**, **Playlists**, **History**) and two-way like sync.
+- **Premium filtering** · `is_premium` determines account tier. Signed-out and non-Premium sessions automatically filter Premium-only and unplayable items.
+- **Cookie isolation** · The app uses the dedicated WebView2 session without accessing external browser cookies.
+
+### Themes, Cache & Windows Integration
+
+- **12 WCAG-verified themes** · `studio-noir` (default), `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, `catppuccin-mocha`.
+- **Appearance** · `ui_density` supports `compact`, `standard`, and `comfortable`. Legacy theme IDs migrate automatically. `album_art_adaptive_tint` is opt-in.
+- **Custom & Wallpaper** · `CustomThemeConfig` supports translucent wallpapers via URL/path or upload (up to 15 MiB at `/api/theme/wallpaper`).
+- **Wallpaper controls** · Blur, panel opacity, hex color overrides, custom CSS, and JSON import/export.
+- **Offline cache** · SQLite WAL and LRU caching for streams and artwork.
+- **Command Palette** · Open with `Ctrl+K` or `/` to play from a URL timestamp or manage the queue, repeat, account, and themes.
+- **Windows GUI** · `UltraFastYT.exe` embeds the multi-resolution `ultrafastyt.ico` (including 256px). Release builds use `windows_subsystem = "windows"` for console-free desktop launches.
+- **Console attach** · `--help`, `--version`, `--web`, `--print-url`, and commands such as `play`, `pause`, `next`, `prev`, `status`, `search`, and `yt` attach to the parent console. Shims are `rytm.cmd` and `ryt.cmd`.
+- **Single instance** · Relaunching focuses the existing window. Separate `--web` servers can run alongside it.
+- **Desktop controls** · SMTC media controls, system tray, global hotkeys, Discord RPC, and a 360x112 Mini-Player.
+- **Tray hibernation** · WebView2 hibernation drops the footprint to about 12 MB while native playback continues.
+
+### Built-in AI Copilot (`Ctrl+J`) & 19-Tool MCP Server
+
+- **Open AI Copilot** · Use the pinned sidebar entry, titlebar button, `Ctrl+J` (`Cmd+J` on macOS), or **Open AI Copilot** in the Command Palette (`Ctrl+K`).
+- **Headless DJ** · Search, queue, and play tracks directly. Codex CLI starts `mcp --no-ui-tools` to disable UI automation and keep search popups closed during queue curation.
+- **More actions** · Create local and cloud playlists, switch playback axes, adjust the 10-band EQ, and change the theme.
+
+| Provider | Setup |
+| --- | --- |
+| OpenRouter (`openrouter`) | One-click OAuth PKCE in the browser, with no Client ID setup and an optional manual API key |
+| Local Ollama (`ollama`) | Free, fully offline at `http://127.0.0.1:11434/v1`, with automatic model discovery via `GET /api/ai/ollama/models` |
+| OpenAI (`openai_api`) | Official API key stored in Windows DPAPI-encrypted `ai-secrets.dpapi` |
+| OpenAI-compatible (`custom_openai_compatible`) | Connect to LM Studio, a `llama.cpp` server, vLLM, or another compatible endpoint |
+
+- **Connection test** · Verify the configured provider with `POST /api/ai/test`.
+- **OAuth** · OS CSPRNG, SHA-256 `S256` PKCE, and CSRF `state` with an ephemeral `127.0.0.1` `/callback` listener.
+- **Credential storage** · Windows DPAPI encrypts `ai-secrets.dpapi`. Existing saved configs remain compatible, and setup hides legacy provider key forms. External CLI and browser auth caches stay untouched.
+
+#### MCP connections
+
+Claude Desktop, Cursor, VS Code, and Codex CLI can connect without an AI provider key in UltraFastYT.
+
+- **Stdio** · `UltraFastYT.exe mcp` / `rytm mcp` uses newline-delimited JSON-RPC 2.0 and MCP protocols `2025-03-26` and `2024-11-05`.
+- **Instance discovery** · Stdio reads `instance.json` by default. Use `--url` and `--token` to connect explicitly.
+- **HTTP** · Authenticated JSON-RPC via `POST /mcp` with `X-Rytm-Token` or `?token=`.
+- **CLI automation** · Use the global `--json` flag with subcommands such as `mcp`, `ai`, `playlist`, `queue`, `axis`, and `ui`.
+
+#### 19 MCP tools
+
+| Area | Tools |
+| --- | --- |
+| Playback and queue | `get_player_state`, `control_playback`, `play_music`, `enqueue_tracks` |
+| Search and discovery | `search_music`, `search_youtube`, `play_youtube_video`, `get_charts`, `get_lyrics` |
+| Playlists | `list_playlists`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist` |
+| Settings | `set_eq`, `set_theme` |
+| UI and AI | `ui_snapshot`, `ui_act`, `run_ai_task` |
+
+- Use `enqueue_tracks` to queue multiple tracks in one call.
+- Pass `append_queue: true` to `play_music` to add a track to Up Next without replacing current playback.
+- **4 MCP resources** · `ultrafastyt://state`, `ultrafastyt://queue`, `ultrafastyt://playlists`, `ultrafastyt://ui/tree`.
+
+#### MCP client configuration
+
+**Claude Desktop / Cursor (`mcpServers`)**
+
+```json
+{
+  "mcpServers": {
+    "ultrafastyt": {
+      "command": "UltraFastYT.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**VS Code (`.vscode/mcp.json`)**
+
+```json
+{
+  "servers": {
+    "ultrafastyt": {
+      "type": "stdio",
+      "command": "UltraFastYT.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## Install and uninstall
+
+### Windows
+
+**Install Early Alpha from GitHub**
+
+```powershell
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.1
+```
+
+**Install from a local build, downloaded ZIP, or standalone executable**
+
+```powershell
+.\install.ps1 -Local
+.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.1-windows-x86_64.zip
+.\UltraFastYT.exe install
+```
+
+- `-Local` uses `target\release`. Use `-SourceDir <DIR>` to choose another build folder.
+- Other installer flags include `-MusicOnly`, `-Version`, `-InstallDir`, `-NoPath`, `-NoStartup`, and `-NoDesktop`.
+- The installer verifies release ZIPs against `SHA256SUMS.txt`.
+
+**Uninstall**
+
+- Remove **UltraFastYT** from Windows Installed apps or run the script at `%LOCALAPPDATA%\RustYouTubeMusic\uninstall.ps1`.
+- If you used a custom location, pass `-InstallDir <DIR>` to `uninstall.ps1`.
+- Uninstall keeps your settings and library.
+
+```powershell
+& "$env:LOCALAPPDATA\RustYouTubeMusic\uninstall.ps1"
+```
+
+### macOS / Linux
+
+**Install Early Alpha from GitHub**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.1
+```
+
+**Install from a local build or downloaded archive**
+
+```sh
+bash install.sh --local
+bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
+```
+
+- `--local` uses the repository's `target/release`. Use `--local DIR` for a different build or extracted package directory.
+- Pick an archive for your OS and CPU. The installer verifies downloads against `SHA256SUMS.txt`.
+- Other installer flags include `--version`, `--install-dir`, `--musiconly`, `--no-startup`, and `--no-path`.
+- Open the app from `~/Applications` on macOS or the applications menu on Linux. CLI shims go in `~/.local/bin` by default (`rytm` and, in the full build, `ryt`).
+
+**Uninstall**
+
+```sh
+bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"
+```
+
+- For a custom install directory, run `bash <DIR>/uninstall.sh` or pass the same `--install-dir` value to `bash install.sh --uninstall --install-dir <DIR>`.
+- Uninstall keeps your settings and library.
 
 ## Build
 
-Use stable Rust. Windows 10/11 needs the MSVC toolchain and WebView2. On Debian or Ubuntu, install the desktop and audio development libraries first.
+Use stable Rust on all platforms.
+
+- **Windows 10/11** · Install the MSVC toolchain and WebView2.
+- **Debian / Ubuntu** · Install the desktop and audio development libraries.
 
 ```sh
 sudo apt-get install pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev
@@ -53,64 +228,16 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 
 The first command builds both axes. The second builds Music only.
 
-## Install and uninstall
-
-### Windows
-
-**One-line installer for Early Alpha**
-
-```powershell
-& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.1
-```
-
-You can also install from a local build, a downloaded ZIP, or the standalone executable.
-
-```powershell
-.\install.ps1 -Local
-.\install.ps1 -Archive .\UltraFastYT-v0.1.0-alpha.1-windows-x86_64.zip
-.\UltraFastYT.exe install
-```
-
-`-Local` uses `target\release`. Add `-SourceDir <DIR>` to use another build folder. The standalone executable can install itself with `install`. The PowerShell installer supports `-MusicOnly`, `-Version`, `-InstallDir`, `-NoPath`, `-NoStartup`, and `-NoDesktop`. It verifies release ZIPs against `SHA256SUMS.txt`.
-
-Uninstall **UltraFastYT** from Windows Installed apps, or run `& "$env:LOCALAPPDATA\RustYouTubeMusic\uninstall.ps1"`. For a custom location, pass `-InstallDir <DIR>` to `uninstall.ps1`. Uninstall keeps your settings and library.
-
-### macOS and Linux
-
-**One-line installer for Early Alpha**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.sh | bash -s -- --version v0.1.0-alpha.1
-```
-
-You can also install from a local build or a downloaded archive.
-
-```sh
-bash install.sh --local
-bash install.sh --archive ./UltraFastYT-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz
-```
-
-`--local` uses `target/release` from the repository. You can pass a build or extracted package directory with `--local DIR`. Choose the archive for your system and CPU. The installer verifies downloads against `SHA256SUMS.txt` and also accepts `--version`, `--install-dir`, `--musiconly`, `--no-startup`, and `--no-path`.
-
-On macOS the app appears in `~/Applications`. On Linux the launcher appears in the applications menu. On both platforms, the installer places the `rytm` CLI shim and, in the full build, the `ryt` shim in `~/.local/bin` by default.
-
-Run `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` to uninstall. If you used `--install-dir`, run `bash <DIR>/uninstall.sh`, or pass the same directory to `bash install.sh --uninstall --install-dir <DIR>`. Uninstall keeps your settings and library.
-
 ## CLI
 
-(`UltraFastYT`, `rytm`, and `ryt` share the same CLI flags; `ryt` defaults to the YouTube axis.)
+`UltraFastYT`, `rytm`, and `ryt` share the same CLI flags. `ryt` defaults to the YouTube axis.
 
 | Command | Action |
 | --- | --- |
 | `UltraFastYT` / `rytm` | Open the Music app |
 | `rytm --youtube` | Open the YouTube cinema axis |
-| `rytm --axis <music\|youtube>` | Explicit startup axis (`music` or `youtube`) |
 | `rytm --mini` | Open the 360x112 Mini-Player |
 | `rytm --web [--port <PORT>]` | Serve the headless web UI (`--port <PORT>` defaults to `0`) |
-| `rytm --portable` | Store config/DB/cache in `rytm-portable` next to the binary |
-| `rytm --no-tray` | Disable the system tray icon |
-| `rytm --print-url` | Print the authenticated localhost URL (`http://127.0.0.1:<port>/?token=<token>`) |
-| `rytm --json <SUBCOMMAND>` | Emit machine-readable JSON output for CLI subcommands (global flag) |
 | `rytm play [QUERY_OR_URL]` | Resume playback, or play a search query or URL |
 | `rytm pause` | Pause playback |
 | `rytm next` | Next track |
@@ -120,6 +247,18 @@ Run `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` to un
 | `rytm yt [QUERY_OR_URL]` | Switch to the YouTube axis (optionally searching a query) |
 | `rytm mcp [--url <URL>] [--token <TOKEN>]` | Start the MCP stdio JSON-RPC 2.0 server |
 | `rytm ai <PROMPT>...` | Run a natural-language task via the built-in AI assistant |
+| `ryt [QUERY_OR_URL]` | Launch the YouTube cinema directly |
+
+<details>
+<summary>Extended CLI and automation</summary>
+
+| Command | Action |
+| --- | --- |
+| `rytm --axis <music\|youtube>` | Explicit startup axis (`music` or `youtube`) |
+| `rytm --portable` | Store config/DB/cache in `rytm-portable` next to the binary |
+| `rytm --no-tray` | Disable the system tray icon |
+| `rytm --print-url` | Print the authenticated localhost URL (`http://127.0.0.1:<port>/?token=<token>`) |
+| `rytm --json <SUBCOMMAND>` | Emit machine-readable JSON output for CLI subcommands (global flag) |
 | `rytm playlist list` | List local and YouTube Music cloud playlists |
 | `rytm playlist create <NAME> [--description <TEXT>] [--cloud] [--privacy <private\|unlisted\|public>] [--video-id <ID>] [--query <QUERY>]` | Create a local or YouTube Music cloud playlist |
 | `rytm playlist add <PLAYLIST_ID> [--cloud] [--video-id <ID>] [--query <QUERY>]` | Add tracks by video ID or search query to a playlist |
@@ -134,57 +273,8 @@ Run `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` to un
 | `rytm ui select [--ref <N>] [--selector <CSS>] <VALUE>` | Choose an option in a `<select>` element |
 | `rytm ui scroll [--delta-y <PX>] [--selector <CSS>]` | Scroll the active view or target container vertically |
 | `rytm ui navigate [--view <VIEW>] [--axis <music\|youtube>]` | Navigate to a UI view and/or switch the active axis |
-| `ryt [QUERY_OR_URL]` | Launch the YouTube cinema directly |
 
-## AI Copilot & MCP Server
-
-### Built-in AI Copilot (`Ctrl+J`)
-
-Open the drawer from the pinned **AI Copilot** entry in the sidebar, the **AI Copilot** button in the titlebar, or `Ctrl+J` (`Cmd+J` on macOS). You can also select **Open AI Copilot** from the Command Palette (`Ctrl+K`).
-
-- **Streamlined, safe setup options**:
-  - **OpenRouter One-Click OAuth PKCE (`openrouter`)**: browser login with zero Client ID setup (plus an optional manual API key section).
-  - **Local Ollama (`ollama`)**: free, 100% offline execution at `http://127.0.0.1:11434/v1` with automatic installed-model discovery (`GET /api/ai/ollama/models`).
-  - **Official OpenAI API Key (`openai_api`)**: encrypted locally via Windows DPAPI (`ai-secrets.dpapi`).
-  - **Local / Custom OpenAI-Compatible (`custom_openai_compatible`)**: connect LM Studio, `llama.cpp` server, vLLM, or any OpenAI-compatible endpoint.
-  - **Zero-Auth MCP (`UltraFastYT.exe mcp` / `POST /mcp`)**: connect Claude Desktop, Cursor, VS Code, or Codex CLI without configuring API keys inside the app.
-- **Connection testing & DPAPI security**: verify any configured provider with `POST /api/ai/test`. OAuth flows use OS CSPRNG + SHA-256 `S256` PKCE + CSRF `state` with an ephemeral `127.0.0.1` `/callback` listener. Credentials are persisted locally via Windows DPAPI in `ai-secrets.dpapi` (preserving compatibility with existing saved configs while keeping legacy provider key forms hidden from setup); external CLI or browser auth caches are never accessed.
-- **Headless DJ**. AI Copilot uses direct tools to search, queue, and play tracks. The Codex CLI integration starts MCP with `mcp --no-ui-tools` to disable UI automation and keep search popups closed during queue curation. AI Copilot can also create playlists, switch playback axes, and change the 10-band EQ or theme.
-
-### MCP Server (`UltraFastYT.exe mcp` & `POST /mcp`)
-
-UltraFastYT exposes an MCP JSON-RPC 2.0 server over both newline-delimited stdio (`UltraFastYT.exe mcp` / `rytm mcp`, protocol versions `2025-03-26` and `2024-11-05`) and authenticated HTTP (`POST /mcp` with `X-Rytm-Token` or `?token=`). By default, stdio mode discovers the running instance from `instance.json` (or accepts `--url` and `--token`).
-
-- **19 MCP tools**: `get_player_state`, `control_playback`, `search_music`, `play_music`, `enqueue_tracks`, `search_youtube`, `play_youtube_video`, `get_charts`, `get_lyrics`, `list_playlists`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`, `set_eq`, `set_theme`, `ui_snapshot`, `ui_act`, `run_ai_task`.
-- Use `enqueue_tracks` to queue multiple tracks in one call. Pass `append_queue: true` to `play_music` to add a track to Up Next without replacing the current playback.
-- **4 `ultrafastyt://` resources**: `ultrafastyt://state`, `ultrafastyt://queue`, `ultrafastyt://playlists`, `ultrafastyt://ui/tree`.
-
-Claude Desktop / Cursor (`mcpServers`):
-
-```json
-{
-  "mcpServers": {
-    "ultrafastyt": {
-      "command": "UltraFastYT.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-VS Code (`.vscode/mcp.json`):
-
-```json
-{
-  "servers": {
-    "ultrafastyt": {
-      "type": "stdio",
-      "command": "UltraFastYT.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
+</details>
 
 ## Keyboard shortcuts
 
@@ -239,6 +329,6 @@ Pushing a `v*` tag builds full and Music-only archives for Windows x64, macOS Ap
 
 ## License, copyright, and unofficial status
 
-Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors — MIT License. See [LICENSE](LICENSE).
+Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors · MIT License. See [LICENSE](LICENSE).
 
 UltraFastYT is an independent, unofficial client. It is not affiliated with YouTube, YouTube Music, or Google LLC.

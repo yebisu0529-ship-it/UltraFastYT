@@ -77,7 +77,10 @@ const HTTP_MAX_CACHED_CHUNKS: usize = 16;
 /// Maximum full response size buffered when an HTTP origin ignores `Range`.
 const HTTP_MAX_FULL_BYTES: usize = 64 * 1024 * 1024;
 /// Exponential retry backoff delays (ms) for transient network, 429, and 5xx errors.
+#[cfg(not(test))]
 const RETRY_BACKOFF_MS: [u64; 3] = [100, 400, 1_600];
+#[cfg(test)]
+const RETRY_BACKOFF_MS: [u64; 3] = [10, 20, 40];
 /// User-Agent used for pure-Rust HTTP audio streaming.
 const HTTP_AUDIO_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
