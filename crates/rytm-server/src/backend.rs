@@ -179,6 +179,14 @@ pub struct EnqueueRequest {
     pub autoplay_radio: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SyncPositionRequest {
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub buffered_ms: Option<u64>,
+    pub is_playing: Option<bool>,
+}
+
 /// Playlist export container formats supported by `GET /api/library/playlists/:id/export`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -469,6 +477,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn prev(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// `POST /api/player/seek`.
     fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
+    fn sync_position(&self, request: SyncPositionRequest) -> BoxedFut<'_, BackendResult<()>> {
+        let _ = request;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `POST /api/player/volume` — `None` fields keep their current value.
     fn set_volume(
         &self,
@@ -489,6 +501,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn get_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>>;
     /// `POST /api/player/queue`.
     fn enqueue(&self, request: EnqueueRequest) -> BoxedFut<'_, BackendResult<QueueState>>;
+    fn play_next(&self, track: Track) -> BoxedFut<'_, BackendResult<QueueState>> {
+        let _ = track;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `PUT /api/player/queue` — move the item at `from_index` to `to_index`.
     fn reorder_queue(
         &self,
@@ -700,9 +716,18 @@ pub trait RytmBackend: Send + Sync + 'static {
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `POST /api/ai/run` — run an AI prompt against the current backend/UI.
-    fn ai_run(&self, prompt: String) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
-        let _ = prompt;
+    fn ai_run(
+        &self,
+        prompt: String,
+        run_id: Option<String>,
+        provider: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        let _ = (prompt, run_id, provider);
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    fn ai_cancel(&self, run_id: Option<String>) -> BoxedFut<'_, BackendResult<bool>> {
+        let _ = run_id;
+        Box::pin(async { Ok(false) })
     }
     /// `POST /api/ai/test` — run a non-billing live connection probe for the active AI provider.
     fn ai_test_connection(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {

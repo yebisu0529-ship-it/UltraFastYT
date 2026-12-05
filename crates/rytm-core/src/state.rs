@@ -473,6 +473,28 @@ impl PlayerEngineState {
         index
     }
 
+    /// Insert directly after the current track in both queue and playback order.
+    pub fn enqueue_next(&mut self, track: Track) -> usize {
+        let current = self.snapshot.queue.current_index;
+        let index = current.map_or(0, |i| i + 1);
+        self.snapshot.queue.items.insert(index, track);
+        if !self.snapshot.queue.shuffle {
+            self.rebuild_order();
+            return index;
+        }
+
+        let next_position = current
+            .and_then(|i| self.shuffle_order.iter().position(|&queued| queued == i))
+            .map_or(0, |position| position + 1);
+        for queued in &mut self.shuffle_order {
+            if *queued >= index {
+                *queued += 1;
+            }
+        }
+        self.shuffle_order.insert(next_position, index);
+        index
+    }
+
     /// Move a queue item from `from` to `to` (final position). Keeps the
     /// focused item focused. Out-of-range indices or a no-op move are
     /// rejected with `false`.
@@ -591,6 +613,7 @@ impl PlayerEngineState {
         self.snapshot.queue.items.clear();
         self.snapshot.queue.current_index = None;
         self.shuffle_order.clear();
+        self.snapshot.next_track_id = None;
         self.snapshot.current_track = None;
         self.snapshot.duration_ms = 0;
         self.reset_transport();
@@ -1594,6 +1617,47 @@ mod tests {
         let mut sorted = after.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn play_next_inserts_at_front_without_a_current_track() {
+        let mut state = PlayerEngineState::new(50);
+        state.set_shuffle(true);
+        assert_eq!(state.enqueue_next(track("a", 10_000)), 0);
+        assert_eq!(state.enqueue_next(track("b", 10_000)), 0);
+        assert_eq!(state.shuffle_order(), &[0, 1]);
+        assert_eq!(state.current_index(), None);
+        assert!(state.snapshot.current_track.is_none());
+        assert_eq!(state.peek_next().unwrap().id, "b");
+        assert_eq!(state.next(), Advance::Advanced);
+        assert_eq!(state.snapshot.current_track.unwrap().id, "b");
+    }
+
+    #[test]
+    fn play_next_inserts_after_focus_in_linear_and_shuffled_order() {
+        for shuffle in [false, true] {
+            let mut state = playing_queue(53);
+            state.set_shuffle(shuffle);
+            assert_eq!(state.next(), Advance::Advanced);
+            let current = state.current_index().unwrap();
+            let current_id = state.snapshot.current_track.as_ref().unwrap().id.clone();
+            let former_next = state.peek_next().unwrap().id;
+            let insert_at = state.enqueue_next(track("x", 10_000));
+
+            assert_eq!(insert_at, current + 1);
+            assert_eq!(state.current_index(), Some(current));
+            assert_eq!(state.snapshot.queue.items[insert_at].id, "x");
+            assert_eq!(
+                state.snapshot.current_track.as_ref().unwrap().id,
+                current_id
+            );
+            assert_eq!(state.peek_next().unwrap().id, "x");
+            assert_eq!(state.next(), Advance::Advanced);
+            assert_eq!(state.snapshot.current_track.as_ref().unwrap().id, "x");
+            assert_eq!(state.peek_next().unwrap().id, former_next);
+            assert_eq!(state.prev(), Advance::Advanced);
+            assert_eq!(state.snapshot.current_track.unwrap().id, current_id);
+        }
     }
 
     #[test]

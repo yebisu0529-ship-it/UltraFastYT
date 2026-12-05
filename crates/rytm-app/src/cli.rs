@@ -176,6 +176,9 @@ pub enum CliCommand {
         /// Provide the `rytm` command only, without `ryt`.
         #[arg(long)]
         music_only: bool,
+        /// Show planned changes without applying them.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Remove what `install` created; user settings and library are kept.
     Uninstall {
@@ -185,6 +188,9 @@ pub enum CliCommand {
         /// Remove menu entries and registrations but keep installed files.
         #[arg(long)]
         keep_binaries: bool,
+        /// Show planned changes without applying them.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -593,6 +599,14 @@ async fn play_query_on_instance(
     }
 }
 
+fn format_track_duration(duration_ms: u64) -> String {
+    if duration_ms == 0 {
+        return "--:--".to_string();
+    }
+    let seconds = duration_ms / 1000;
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
 async fn search_on_instance(
     data_dir: &Path,
     query: &str,
@@ -612,14 +626,12 @@ async fn search_on_instance(
 
     let mut lines = Vec::with_capacity(results.tracks.len().min(10));
     for (idx, track) in results.tracks.iter().take(10).enumerate() {
-        let secs = track.duration_ms / 1000;
         lines.push(format!(
-            "{:>2}. {} — {} ({:02}:{:02}) [{}]",
+            "{:>2}. {} — {} ({}) [{}]",
             idx + 1,
             track.title,
             track.artist,
-            secs / 60,
-            secs % 60,
+            format_track_duration(track.duration_ms),
             track.id
         ));
     }
@@ -1101,14 +1113,12 @@ async fn execute_queue_action(
                 } else {
                     " "
                 };
-                let secs = track.duration_ms / 1000;
                 lines.push(format!(
-                    "{marker}{:>2}. {} — {} ({:02}:{:02}) [{}]",
+                    "{marker}{:>2}. {} — {} ({}) [{}]",
                     idx + 1,
                     track.title,
                     track.artist,
-                    secs / 60,
-                    secs % 60,
+                    format_track_duration(track.duration_ms),
                     track.id
                 ));
             }
@@ -1230,6 +1240,13 @@ async fn execute_ui_action(
     let client = LocalInstanceClient::connect(data_dir, UI_HTTP_TIMEOUT)?;
     let response = client.post_json("/api/ui/command", &payload).await?;
 
+    if response.get("ok").and_then(Value::as_bool) == Some(false) {
+        let error = response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("UI command failed");
+        return Err(format!("UI error: {error}"));
+    }
     if json_output {
         return pretty_json(&response);
     }
@@ -1238,15 +1255,7 @@ async fn execute_ui_action(
 }
 
 fn format_ui_command_response(value: &Value) -> String {
-    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
     let mut lines = Vec::new();
-    if !ok {
-        let err = value
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("UI command failed");
-        lines.push(format!("UI error: {err}"));
-    }
 
     if let Some(snap) = value.get("snapshot") {
         let axis = snap
@@ -1813,6 +1822,70 @@ mod tests {
             axis: None,
         })
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn ui_action_fails_on_unsuccessful_json_in_both_output_modes() {
+        use axum::{Json, Router, routing::post};
+
+        let dir = std::env::temp_dir().join(format!("rytm-cli-test-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rytm_win::ipc::write_instance_info(
+            &dir,
+            &InstanceInfo {
+                port: listener.local_addr().unwrap().port(),
+                token: "test".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        let router = Router::new().route(
+            "/api/ui/command",
+            post(|Json(payload): Json<Value>| async move {
+                Json(if payload.get("ref") == Some(&json!(1)) {
+                    json!({ "ok": true })
+                } else {
+                    json!({ "ok": false, "error": "Element not found" })
+                })
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for json in [false, true] {
+            let failure = execute_ui_action(
+                &dir,
+                &UiCliAction::Click {
+                    r#ref: Some(2),
+                    selector: None,
+                },
+                json,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure, "UI error: Element not found");
+            assert!(
+                execute_ui_action(
+                    &dir,
+                    &UiCliAction::Click {
+                        r#ref: Some(1),
+                        selector: None
+                    },
+                    json
+                )
+                .await
+                .is_ok()
+            );
+        }
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn track_duration_distinguishes_unknown_and_elapsed_time() {
+        assert_eq!(format_track_duration(0), "--:--");
+        assert_eq!(format_track_duration(800), "00:00");
+        assert_eq!(format_track_duration(125_000), "02:05");
+        assert_eq!(format_track_duration(6_001_000), "100:01");
     }
 
     #[tokio::test]

@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 pub use backend::{
     AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
-    PlayRequest, RytmBackend, SignInResponse, SpectrumFrame, StreamResolution,
+    PlayRequest, RytmBackend, SignInResponse, SpectrumFrame, StreamResolution, SyncPositionRequest,
 };
 pub use mock::MockBackend;
 pub use ws::{WsBroadcaster, SPECTRUM_INTERVAL};

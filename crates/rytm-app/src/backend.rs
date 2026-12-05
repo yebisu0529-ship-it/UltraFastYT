@@ -15,19 +15,20 @@ use rytm_core::i18n::Locale;
 use rytm_core::palette::extract_palette_from_bytes;
 use rytm_core::state::{Advance, NextOutcome, PlayerEngineState};
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CacheSummary, ChannelSubscription,
-    ChannelVideosPage, CinemaVideoMode, DiscoveryFeed, DiscoveryTrack, EqSettings, HandoffPayload,
-    ListeningStats, LyricsBundle, MediaSource, MusicChartsData, MusicHomeData, MusicSearchResults,
-    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PopularMix, QueueState,
-    SleepTimerStatus, SponsorSegment, Track, VideoDetails, VideoItem, VideoProgressItem,
-    VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData, CANONICAL_THEMES,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CANONICAL_THEMES, CacheSummary,
+    ChannelSubscription, ChannelVideosPage, CinemaVideoMode, DiscoveryFeed, DiscoveryTrack,
+    EqSettings, HandoffPayload, ListeningStats, LyricsBundle, MediaSource, MusicChartsData,
+    MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus,
+    Playlist, PopularMix, QueueState, SignalPath, SignalStage, SleepTimerStatus, SponsorSegment,
+    Track, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment,
+    YouTubeHomeData,
 };
 use rytm_db::{AudioCacheManager, LibraryDb};
 use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
 use rytm_server::backend::SignInResponse;
 use rytm_server::{
     AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
-    PlayRequest, RytmBackend, ServerState, SpectrumFrame, StreamResolution,
+    PlayRequest, RytmBackend, ServerState, SpectrumFrame, StreamResolution, SyncPositionRequest,
 };
 use rytm_services::{
     AI_SECRETS_ENTROPY, AI_SECRETS_FILE, Activity, AiClient, AiProviderKind, AiProviderSettings,
@@ -35,9 +36,11 @@ use rytm_services::{
     refresh_oauth_token,
 };
 use rytm_win::dpapi::{delete_encrypted_blob, load_encrypted_blob, save_encrypted_blob};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::ai_agent::{AiRunResult, AiStepEvent};
 use crate::desktop::{DesktopSignal, DesktopSignalSender};
 
 /// Discord application client id for UltraFastYT Rich Presence (optional best-effort decoration).
@@ -152,12 +155,33 @@ struct LiveInner {
     local_endpoint: RwLock<Option<(String, String)>>,
     ai_settings: RwLock<AiProviderSettings>,
     ai_client: AiClient,
+    ai_runs: Mutex<Vec<ActiveAiRun>>,
     pending_ui_commands: Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
     oauth_in_flight: Mutex<Option<JoinHandle<()>>>,
     home_cache: RwLock<Option<(Instant, u64, MusicHomeData)>>,
     charts_cache: RwLock<HashMap<(String, Option<String>), (Instant, u64, MusicChartsData)>>,
     feed_cache_gen: AtomicU64,
     home_fetch_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct ActiveAiRun {
+    id: String,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+struct AiRunRegistration {
+    backend: LiveBackend,
+    id: String,
+}
+
+impl Drop for AiRunRegistration {
+    fn drop(&mut self) {
+        self.backend
+            .inner
+            .ai_runs
+            .lock()
+            .retain(|run| run.id != self.id);
+    }
 }
 
 /// Cloneable handle to the production backend implementation.
@@ -272,6 +296,7 @@ impl LiveBackend {
                     player.snapshot.queue.current_index = None;
                 }
             }
+            player = PlayerEngineState::from_snapshot(player.snapshot, 0);
         }
 
         let lyrics = LyricsClient::new(http.clone());
@@ -336,6 +361,7 @@ impl LiveBackend {
                 local_endpoint: RwLock::new(None),
                 ai_settings: RwLock::new(ai_settings),
                 ai_client: AiClient::new(ai_http),
+                ai_runs: Mutex::new(Vec::new()),
                 pending_ui_commands: Mutex::new(HashMap::new()),
                 oauth_in_flight: Mutex::new(None),
                 home_cache: RwLock::new(None),
@@ -815,6 +841,9 @@ impl LiveBackend {
                 } else {
                     player.snapshot.current_track.as_ref().map(|t| t.id.clone())
                 };
+                if current_media_id.is_none() && player.snapshot.status == PlaybackStatus::Stopped {
+                    return;
+                }
 
                 if metrics.status == PlaybackStatus::Playing
                     || metrics.status == PlaybackStatus::Loading
@@ -1344,11 +1373,22 @@ impl LiveBackend {
             .flatten();
 
         tokio::spawn(async move {
+            let lock_current_candidate = || {
+                let prepared = bg.inner.gapless_prepared_id.lock();
+                (prepared.as_deref() == Some(next_id.as_str())
+                    && bg.inner.play_generation.load(Ordering::Acquire) == play_gen
+                    && {
+                        let player = bg.inner.player.read();
+                        player.snapshot.ab_loop.is_none()
+                            && player.peek_next().is_some_and(|track| track.id == next_id)
+                    })
+                .then_some(prepared)
+            };
             if let Some(lp) = local_path {
                 let path = PathBuf::from(&lp);
-                let still_valid = bg.inner.play_generation.load(Ordering::Acquire) == play_gen
-                    && bg.inner.player.read().snapshot.ab_loop.is_none();
-                if still_valid && path.is_file() {
+                if path.is_file()
+                    && let Some(_prepared) = lock_current_candidate()
+                {
                     let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -1372,9 +1412,7 @@ impl LiveBackend {
 
             let cached = bg.inner.cache.read().get_cached_file(&next_id);
             if let Some((path, mime)) = cached {
-                let still_valid = bg.inner.play_generation.load(Ordering::Acquire) == play_gen
-                    && bg.inner.player.read().snapshot.ab_loop.is_none();
-                if still_valid {
+                if let Some(_prepared) = lock_current_candidate() {
                     let codec = format!("Cached · {mime}");
                     if let Err(err) = bg.inner.audio.prepare_next_with_id(
                         AudioInput::File(path),
@@ -1393,9 +1431,7 @@ impl LiveBackend {
             let it = bg.innertube();
             match it.resolve_audio(&next_id).await {
                 Ok(stream) => {
-                    let still_valid = bg.inner.play_generation.load(Ordering::Acquire) == play_gen
-                        && bg.inner.player.read().snapshot.ab_loop.is_none();
-                    if still_valid {
+                    if let Some(_prepared) = lock_current_candidate() {
                         let codec_info = format_codec_info(&stream);
                         let input = bg.url_input_with_refresh(&next_id, stream.url);
                         if let Err(err) = bg.inner.audio.prepare_next_with_id(
@@ -1560,7 +1596,12 @@ impl LiveBackend {
     }
 
     fn current_snapshot(&self) -> PlaybackSnapshot {
-        let mut snap = self.inner.player.read().snapshot.clone();
+        let mut snap = {
+            let player = self.inner.player.read();
+            let mut snap = player.snapshot.clone();
+            snap.next_track_id = player.peek_next().map(|track| track.id);
+            snap
+        };
         let native = self.should_use_native_audio();
         let (_dev_id, dev_name, excl_active) = self.inner.audio.active_output_info();
         snap.ram_mb = rytm_win::memory::current_process_ram_mb();
@@ -1580,17 +1621,21 @@ impl LiveBackend {
         } else {
             None
         };
-        snap.signal_path = if native {
-            Some(self.inner.audio.signal_path())
+        snap.signal_path = Some(if native {
+            self.inner.audio.signal_path()
         } else {
-            None
-        };
+            browser_signal_path(&snap)
+        });
         snap.loudness = if native {
             Some(self.inner.audio.loudness())
         } else {
             None
         };
-        snap.output_device = Some(dev_name);
+        snap.output_device = Some(if native {
+            dev_name
+        } else {
+            "Browser Audio Output".to_string()
+        });
         snap.wasapi_exclusive_active = native && excl_active;
         snap
     }
@@ -2095,9 +2140,15 @@ impl LiveBackend {
             *self.inner.audio_media_id.write() = None;
             {
                 let mut player = self.inner.player.write();
+                if self.inner.play_generation.load(Ordering::Acquire) != play_gen
+                    || !player.snapshot.current_track.as_ref().is_some_and(|t| t.id == track.id)
+                {
+                    return;
+                }
                 player.snapshot.position_ms = initial_pos;
                 player.snapshot.cache_hit = track.is_cached;
                 player.snapshot.codec_info = "Browser Stream".to_string();
+                self.bump_sync_epoch();
                 let paused = self
                     .inner
                     .pending_pause_while_loading
@@ -2673,6 +2724,8 @@ impl LiveBackend {
             } else {
                 self.start_music_track(track, Some(0)).await;
             }
+        } else {
+            self.bump_sync_epoch();
         }
     }
 
@@ -3325,6 +3378,146 @@ fn merge_videos_dedup(cloud: Vec<VideoItem>, local: Vec<VideoItem>) -> Vec<Video
         }
     }
     merged
+}
+
+impl LiveBackend {
+    fn emit_ai_step(&self, step: AiStepEvent) {
+        if let Ok(value) = serde_json::to_value(step) {
+            self.emit_ws(WsEvent::AiStep(value));
+        }
+    }
+
+    async fn run_copilot(
+        &self,
+        settings: &AiProviderSettings,
+        prompt: &str,
+        on_step: impl FnMut(AiStepEvent) + Send,
+    ) -> BackendResult<AiRunResult> {
+        let (base_url, api_token) = self
+            .inner
+            .local_endpoint
+            .read()
+            .clone()
+            .ok_or_else(|| BackendError::internal("local HTTP endpoint is not bound yet"))?;
+        if settings.provider == AiProviderKind::CodexCli {
+            return crate::ai_agent::run_codex_oss_turn(
+                settings, &base_url, &api_token, prompt, on_step,
+            )
+            .await
+            .map_err(BackendError::Upstream);
+        }
+
+        let mut store = load_ai_secret_store(&self.inner.data_dir)?;
+
+        if let Some(token) = store.get_oauth_token(settings.provider).cloned()
+            && token.is_expired(Utc::now().timestamp(), 60)
+            && let Some(refresh_tok) = token.refresh_token.as_deref()
+        {
+            let refreshed = refresh_oauth_token(&self.inner.http, settings, refresh_tok)
+                .await
+                .map_err(|err| {
+                    BackendError::Upstream(format!(
+                        "failed to refresh OAuth token for '{}': {err}",
+                        settings.provider.key()
+                    ))
+                })?;
+            store.set_oauth_token(settings.provider, refreshed);
+            save_ai_secret_store(&self.inner.data_dir, &store)?;
+        }
+
+        let auth_secret = store.resolve_secret(settings.provider).map(str::to_string);
+        if auth_secret.is_none()
+            && !matches!(
+                settings.provider,
+                AiProviderKind::Ollama | AiProviderKind::CustomOpenAiCompatible
+            )
+        {
+            return Err(BackendError::bad_request(format!(
+                "No credentials configured for AI provider '{}'. Save an API key or connect OAuth first.",
+                settings.provider.key()
+            )));
+        }
+
+        crate::ai_agent::run_agent_loop(
+            &self.inner.ai_client,
+            settings,
+            auth_secret.as_deref(),
+            &base_url,
+            &api_token,
+            prompt,
+            on_step,
+        )
+        .await
+        .map_err(BackendError::Upstream)
+    }
+}
+
+fn ai_settings_for_run(
+    settings: AiProviderSettings,
+    provider: Option<&str>,
+) -> BackendResult<AiProviderSettings> {
+    let Some(provider) = provider else {
+        return Ok(settings);
+    };
+    let provider = AiProviderKind::parse_loose(provider)
+        .ok_or_else(|| BackendError::bad_request(format!("unknown AI provider: {provider}")))?;
+    if provider == settings.provider {
+        return Ok(settings);
+    }
+    Ok(AiProviderSettings {
+        provider,
+        model: provider.default_model().to_string(),
+        max_steps: settings.max_steps,
+        confirm_destructive: settings.confirm_destructive,
+        ..AiProviderSettings::default()
+    })
+}
+
+fn browser_signal_path(snap: &PlaybackSnapshot) -> SignalPath {
+    let source = match snap.axis {
+        AppAxis::Music => match &snap.current_track {
+            Some(track) if track.source == MediaSource::Local => "Local Audio",
+            Some(_) if snap.cache_hit => "Cached Audio Stream",
+            Some(_) => "Audio Stream Proxy",
+            None => "Idle",
+        },
+        AppAxis::YouTube if snap.current_video.is_some() => "Browser Video Stream",
+        AppAxis::YouTube => "Idle",
+    };
+    let output = "Browser Audio Output";
+    let stage = |name: &str, detail: &str| SignalStage {
+        name: name.to_string(),
+        detail: detail.to_string(),
+        quality_tier: "source".to_string(),
+    };
+    let mut stages = vec![
+        stage("Source", source),
+        stage("Browser HTML5 Audio", "Browser media decoding"),
+    ];
+    if snap.playback_rate != 1.0 {
+        stages.push(stage(
+            "Pitch-Preserved Rate",
+            &format!("{:.2}×", snap.playback_rate),
+        ));
+    }
+    stages.push(stage(output, "System audio mixer"));
+    SignalPath {
+        overall_tier: "source".to_string(),
+        source_summary: source.to_string(),
+        output_summary: output.to_string(),
+        stages,
+    }
+}
+
+fn exclusive_audio_unavailable_message() -> &'static str {
+    #[cfg(windows)]
+    {
+        "WASAPI Exclusive unavailable on this device; using Shared Mode."
+    }
+    #[cfg(not(windows))]
+    {
+        "Exclusive audio output is unavailable on this platform; using the system audio mixer."
+    }
 }
 
 impl RytmBackend for LiveBackend {
@@ -4416,7 +4609,7 @@ impl RytmBackend for LiveBackend {
             if exclusive && !state.exclusive_active && self.should_use_native_audio() {
                 self.emit_ws(WsEvent::Toast {
                     level: "warn".to_string(),
-                    message: "WASAPI Exclusive unavailable on this device; using Shared Mode.".to_string(),
+                    message: exclusive_audio_unavailable_message().to_string(),
                 });
             }
             let snap = self.current_snapshot();
@@ -4835,6 +5028,8 @@ impl RytmBackend for LiveBackend {
                 self.inner.audio.cancel_next();
                 *self.inner.gapless_prepared_id.lock() = None;
                 self.inner.audio.seek_ms(position_ms);
+            } else if axis == AppAxis::Music {
+                self.bump_sync_epoch();
             }
             let snap = self.current_snapshot();
             self.refresh_smtc_state(&snap);
@@ -4849,6 +5044,25 @@ impl RytmBackend for LiveBackend {
             }
             self.emit_ws(WsEvent::State(snap.clone()));
             Ok(snap)
+        })
+    }
+
+    fn sync_position(&self, request: SyncPositionRequest) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            if self.should_use_browser_audio()
+                && self.inner.player.write().snapshot.sync_browser_position(
+                    request.position_ms,
+                    request.duration_ms,
+                    request.buffered_ms,
+                    request.is_playing,
+                )
+            {
+                let snap = self.current_snapshot();
+                self.refresh_smtc_state(&snap);
+                self.maybe_update_discord(&snap);
+                self.emit_ws(WsEvent::State(snap));
+            }
+            Ok(())
         })
     }
 
@@ -5014,6 +5228,23 @@ impl RytmBackend for LiveBackend {
         })
     }
 
+    fn play_next(&self, mut track: Track) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            self.hydrate_tracks(std::slice::from_mut(&mut track));
+            self.inner.player.write().enqueue_next(track);
+            {
+                let mut prepared = self.inner.gapless_prepared_id.lock();
+                self.inner.audio.cancel_next();
+                *prepared = None;
+            }
+            self.persist_queue_best_effort();
+            let snap = self.current_snapshot();
+            let queue = snap.queue.clone();
+            self.emit_ws(WsEvent::State(snap));
+            Ok(queue)
+        })
+    }
+
     fn reorder_queue(
         &self,
         from_index: usize,
@@ -5130,6 +5361,9 @@ impl RytmBackend for LiveBackend {
                 let prev_dur = player.snapshot.duration_ms;
                 let prev_ab = player.snapshot.ab_loop;
                 player.clear_queue();
+                if axis == AppAxis::Music {
+                    self.bump_sync_epoch();
+                }
                 if axis == AppAxis::YouTube && has_video {
                     player.snapshot.status = prev_status;
                     player.snapshot.position_ms = prev_pos;
@@ -6434,92 +6668,111 @@ impl RytmBackend for LiveBackend {
         })
     }
 
-    fn ai_run(&self, prompt: String) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+    fn ai_run(
+        &self,
+        prompt: String,
+        run_id: Option<String>,
+        provider: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         Box::pin(async move {
-            let trimmed = prompt.trim();
-            if trimmed.is_empty() {
+            if prompt.trim().is_empty() {
                 return Err(BackendError::bad_request("prompt must not be empty"));
             }
 
-            let settings = self.inner.ai_settings.read().clone();
-            let (base_url, api_token) = self
-                .inner
-                .local_endpoint
-                .read()
-                .clone()
-                .ok_or_else(|| {
-                    BackendError::internal("local HTTP endpoint is not bound yet")
-                })?;
-
-            if settings.provider == AiProviderKind::CodexCli {
-                let bg = self.clone();
-                let result = crate::ai_agent::run_codex_oss_turn(
-                    &settings,
-                    &base_url,
-                    &api_token,
-                    trimmed,
-                    move |step| {
-                        if let Ok(val) = serde_json::to_value(&step) {
-                            bg.emit_ws(WsEvent::AiStep(val));
-                        }
-                    },
-                )
-                .await
-                .map_err(BackendError::Upstream)?;
-                return serde_json::to_value(result)
-                    .map_err(|e| BackendError::internal(e.to_string()));
-            }
-
-            let mut store = load_ai_secret_store(&self.inner.data_dir)?;
-
-            if let Some(token) = store.get_oauth_token(settings.provider).cloned()
-                && token.is_expired(Utc::now().timestamp(), 60)
-                && let Some(refresh_tok) = token.refresh_token.as_deref()
+            let settings =
+                ai_settings_for_run(self.inner.ai_settings.read().clone(), provider.as_deref())?;
+            let id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let (sender, mut cancel) = oneshot::channel();
             {
-                let refreshed =
-                    refresh_oauth_token(&self.inner.http, &settings, refresh_tok)
-                        .await
-                        .map_err(|err| {
-                            BackendError::Upstream(format!(
-                                "failed to refresh OAuth token for '{}': {err}",
-                                settings.provider.key()
-                            ))
-                        })?;
-                store.set_oauth_token(settings.provider, refreshed);
-                save_ai_secret_store(&self.inner.data_dir, &store)?;
+                let mut runs = self.inner.ai_runs.lock();
+                if runs.iter().any(|run| run.id == id) {
+                    return Err(BackendError::bad_request("AI run ID is already active"));
+                }
+                runs.push(ActiveAiRun {
+                    id: id.clone(),
+                    cancel: Some(sender),
+                });
             }
+            let registration = AiRunRegistration {
+                backend: self.clone(),
+                id,
+            };
 
-            let auth_secret = store.resolve_secret(settings.provider).map(str::to_string);
-            if auth_secret.is_none()
-                && !matches!(
-                    settings.provider,
-                    AiProviderKind::Ollama | AiProviderKind::CustomOpenAiCompatible
-                )
-            {
-                return Err(BackendError::bad_request(format!(
-                    "No credentials configured for AI provider '{}'. Save an API key or connect OAuth first.",
-                    settings.provider.key()
-                )));
-            }
-
-            let bg = self.clone();
-            let result = crate::ai_agent::run_agent_loop(
-                &self.inner.ai_client,
-                &settings,
-                auth_secret.as_deref(),
-                &base_url,
-                &api_token,
-                trimmed,
-                move |step| {
-                    if let Ok(val) = serde_json::to_value(&step) {
-                        bg.emit_ws(WsEvent::AiStep(val));
+            // A client can disconnect before its cancel request reaches the server.
+            tokio::spawn(async move {
+                let backend = &registration.backend;
+                let id = &registration.id;
+                let mut last_step = 0;
+                let on_step = |mut step: AiStepEvent| {
+                    last_step = last_step.max(step.step);
+                    step.run_id = Some(id.clone());
+                    if step.kind != "final" {
+                        backend.emit_ai_step(step);
                     }
-                },
-            )
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancel => None,
+                    outcome = backend.run_copilot(&settings, &prompt, on_step) => Some(outcome),
+                };
+                cancel.close();
+                let result = if cancel.try_recv().is_ok() {
+                    None
+                } else {
+                    result
+                };
+                match result {
+                    Some(Ok(mut result)) => {
+                        for step in &mut result.steps {
+                            step.run_id = Some(id.clone());
+                            if step.kind == "final" {
+                                backend.emit_ai_step(step.clone());
+                            }
+                        }
+                        serde_json::to_value(result)
+                            .map_err(|err| BackendError::internal(err.to_string()))
+                    }
+                    Some(Err(err)) => {
+                        backend.emit_ai_step(AiStepEvent {
+                            run_id: Some(id.clone()),
+                            step: last_step + 1,
+                            call_id: None,
+                            kind: "final".to_string(),
+                            tool_name: None,
+                            summary: err.to_string(),
+                            detail: Some(serde_json::json!({ "ok": false })),
+                        });
+                        Err(err)
+                    }
+                    None => {
+                        backend.emit_ai_step(AiStepEvent {
+                            run_id: Some(id.clone()),
+                            step: last_step + 1,
+                            call_id: None,
+                            kind: "final".to_string(),
+                            tool_name: None,
+                            summary: "AI run cancelled".to_string(),
+                            detail: Some(serde_json::json!({ "cancelled": true })),
+                        });
+                        Ok(serde_json::json!({ "ok": false, "cancelled": true, "run_id": id }))
+                    }
+                }
+            })
             .await
-            .map_err(BackendError::Upstream)?;
+            .map_err(|err| BackendError::internal(format!("AI task failed: {err}")))?
+        })
+    }
 
-            serde_json::to_value(result).map_err(|e| BackendError::internal(e.to_string()))
+    fn ai_cancel(&self, run_id: Option<String>) -> BoxedFut<'_, BackendResult<bool>> {
+        Box::pin(async move {
+            let mut runs = self.inner.ai_runs.lock();
+            let run = match run_id {
+                Some(id) => runs.iter_mut().find(|run| run.id == id),
+                None => runs.iter_mut().rev().find(|run| run.cancel.is_some()),
+            };
+            Ok(run
+                .and_then(|run| run.cancel.take())
+                .is_some_and(|cancel| cancel.send(()).is_ok()))
         })
     }
 
@@ -7742,6 +7995,357 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_position_drives_snapshot_ws_and_smtc_until_queue_clear() {
+        let dir = std::env::temp_dir().join(format!("rytm-browser-test-{}", uuid::Uuid::new_v4()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .unwrap();
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "test"));
+        backend.attach_server_state(&state);
+
+        let idle = backend.snapshot().await.unwrap();
+        assert_eq!(idle.audio_engine, "browser-html5");
+        assert_eq!(idle.signal_path.unwrap().source_summary, "Idle");
+        let mut track = fallback_track("local-test");
+        track.source = MediaSource::Local;
+        track.thumbnail_url.clear();
+        backend
+            .enqueue(EnqueueRequest {
+                tracks: vec![track],
+                play_now: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let started = backend.snapshot().await.unwrap();
+        assert!(started.sync_epoch > idle.sync_epoch);
+        let path = started.signal_path.unwrap();
+        assert_eq!(path.source_summary, "Local Audio");
+        assert_eq!(path.stages[1].name, "Browser HTML5 Audio");
+        assert_eq!(path.stages.len(), 3);
+
+        let at_rate = backend.set_volume(None, None, Some(1.5)).await.unwrap();
+        let path = at_rate.signal_path.unwrap();
+        assert_eq!(path.stages[2].name, "Pitch-Preserved Rate");
+        assert_eq!(path.stages[2].detail, "1.50×");
+        assert_eq!(path.stages[3].name, "Browser Audio Output");
+
+        let mut events = state.ws.subscribe();
+        backend
+            .sync_position(SyncPositionRequest {
+                position_ms: 4_200,
+                duration_ms: Some(12_000),
+                buffered_ms: Some(8_600),
+                is_playing: None,
+            })
+            .await
+            .unwrap();
+        let WsEvent::State(progress) = events.try_recv().unwrap() else {
+            panic!("missing progress snapshot")
+        };
+        assert_eq!(progress.position_ms, 4_200);
+        assert_eq!(progress.buffered_ms, 8_600);
+        assert_eq!(progress.current_track.unwrap().duration_ms, 12_000);
+        assert_eq!(progress.queue.items[0].duration_ms, 12_000);
+        assert_eq!(progress.status, PlaybackStatus::Playing);
+        assert_eq!(progress.sync_epoch, started.sync_epoch);
+        assert_eq!(backend.smtc_state().position_ms, 4_200);
+
+        backend
+            .sync_position(SyncPositionRequest {
+                position_ms: u64::MAX,
+                duration_ms: Some(7_000),
+                buffered_ms: None,
+                is_playing: Some(false),
+            })
+            .await
+            .unwrap();
+        let paused = backend.snapshot().await.unwrap();
+        assert_eq!((paused.position_ms, paused.buffered_ms), (7_000, 7_000));
+        assert_eq!(paused.status, PlaybackStatus::Paused);
+        assert_eq!(backend.smtc_state().status, PlaybackStatus::Paused);
+
+        let seek = backend.seek(0).await.unwrap();
+        let repeated = backend.seek(0).await.unwrap();
+        assert_eq!(repeated.position_ms, 0);
+        assert!(seek.sync_epoch > paused.sync_epoch);
+        assert!(repeated.sync_epoch > seek.sync_epoch);
+        backend
+            .sync_position(SyncPositionRequest {
+                position_ms: 3_000,
+                duration_ms: Some(0),
+                buffered_ms: None,
+                is_playing: Some(true),
+            })
+            .await
+            .unwrap();
+        let resumed = backend.snapshot().await.unwrap();
+        assert_eq!(resumed.status, PlaybackStatus::Playing);
+        assert_eq!((resumed.position_ms, resumed.duration_ms), (3_000, 7_000));
+
+        backend.clear_queue().await.unwrap();
+        backend
+            .sync_position(SyncPositionRequest {
+                position_ms: 3_000,
+                duration_ms: Some(7_000),
+                buffered_ms: Some(5_000),
+                is_playing: Some(true),
+            })
+            .await
+            .unwrap();
+        let cleared = backend.snapshot().await.unwrap();
+        assert_eq!(
+            (
+                cleared.position_ms,
+                cleared.duration_ms,
+                cleared.buffered_ms
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(cleared.status, PlaybackStatus::Stopped);
+        assert!(cleared.current_track.is_none());
+        assert!(cleared.next_track_id.is_none());
+        drop((backend, state));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn play_next_persists_the_queue_and_broadcasts_shuffled_lookahead() {
+        let dir =
+            std::env::temp_dir().join(format!("rytm-play-next-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue = QueueState {
+            items: ["a", "b", "c", "d"].map(fallback_track).to_vec(),
+            current_index: Some(1),
+            shuffle: true,
+            ..QueueState::default()
+        };
+        LibraryDb::open(&dir.join("library.db"))
+            .unwrap()
+            .save_queue(&queue)
+            .unwrap();
+
+        let backend =
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+                .unwrap();
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "test"));
+        backend.attach_server_state(&state);
+        let mut events = state.ws.subscribe();
+        let former_next = backend.snapshot().await.unwrap().next_track_id.unwrap();
+        let queue = backend.play_next(fallback_track("new")).await.unwrap();
+        assert_eq!(queue.current_index, Some(1));
+        assert_eq!(queue.items[2].id, "new");
+        assert_eq!(backend.inner.db.load_queue().unwrap().unwrap(), queue);
+
+        let WsEvent::State(snapshot) = events.try_recv().unwrap() else {
+            panic!("missing queue snapshot")
+        };
+        assert_eq!(snapshot.current_track.unwrap().id, "b");
+        assert_eq!(snapshot.next_track_id.as_deref(), Some("new"));
+        assert_eq!(snapshot.queue, queue);
+        let mut player = backend.inner.player.write();
+        assert_eq!(player.next(), Advance::Advanced);
+        assert_eq!(player.snapshot.current_track.as_ref().unwrap().id, "new");
+        assert_eq!(player.peek_next().unwrap().id, former_next);
+        drop(player);
+        drop((backend, state));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclusive_output_warning_names_wasapi_only_on_windows() {
+        assert_eq!(
+            exclusive_audio_unavailable_message().contains("WASAPI"),
+            cfg!(windows)
+        );
+    }
+
+    #[test]
+    fn copilot_run_provider_override_keeps_provider_specific_settings_isolated() {
+        let settings = AiProviderSettings {
+            provider: AiProviderKind::CustomOpenAiCompatible,
+            model: "custom-model".to_string(),
+            base_url: Some("http://127.0.0.1:18081/v1".to_string()),
+            oauth_client_id: Some("custom-client".to_string()),
+            max_steps: 3,
+            confirm_destructive: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            ai_settings_for_run(settings.clone(), None).unwrap(),
+            settings
+        );
+        assert_eq!(
+            ai_settings_for_run(settings.clone(), Some("custom")).unwrap(),
+            settings
+        );
+        let override_settings = ai_settings_for_run(settings.clone(), Some("openai-api")).unwrap();
+        assert_eq!(override_settings.provider, AiProviderKind::OpenAiApi);
+        assert_eq!(
+            override_settings.model,
+            AiProviderKind::OpenAiApi.default_model()
+        );
+        assert!(override_settings.base_url.is_none());
+        assert!(override_settings.oauth_client_id.is_none());
+        assert_eq!(override_settings.max_steps, 3);
+        assert!(!override_settings.confirm_destructive);
+        assert!(matches!(
+            ai_settings_for_run(settings, Some("invalid")),
+            Err(BackendError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn copilot_emits_tagged_steps_and_cancels_the_selected_active_run() {
+        use axum::{Json, routing::post};
+        use serde_json::{Value, json};
+        use tokio::sync::Semaphore;
+        use tokio::time::timeout;
+
+        let dir = std::env::temp_dir().join(format!("rytm-copilot-test-{}", uuid::Uuid::new_v4()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .unwrap();
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "test"));
+        backend.attach_server_state(&state);
+        let mut events = state.ws.subscribe();
+
+        let request_started = Arc::new(Semaphore::new(0));
+        let router = rytm_server::build_router(state.clone()).route(
+            "/v1/chat/completions",
+            post({
+                let request_started = request_started.clone();
+                move |Json(body): Json<Value>| async move {
+                    let messages = body["messages"].as_array().unwrap();
+                    if messages.iter().any(|msg| msg["content"] == "Wait") {
+                        request_started.add_permits(1);
+                        std::future::pending::<()>().await;
+                    }
+                    let message = if messages.iter().any(|msg| msg["role"] == "tool") {
+                        json!({ "role": "assistant", "content": "Playback inspected." })
+                    } else {
+                        json!({
+                            "role": "assistant", "content": null, "tool_calls": [{
+                                "id": "call-test", "type": "function",
+                                "function": { "name": "get_player_state", "arguments": "{}" }
+                            }]
+                        })
+                    };
+                    Json(json!({ "choices": [{ "message": message }] }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        backend.set_local_endpoint(url.clone(), "test".to_string());
+        *backend.inner.ai_settings.write() = AiProviderSettings {
+            provider: AiProviderKind::CustomOpenAiCompatible,
+            model: "test-model".to_string(),
+            base_url: Some(format!("{url}/v1")),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        for cancel_by_id in [true, false] {
+            let run = tokio::spawn({
+                let bg = backend.clone();
+                async move {
+                    bg.ai_run("Wait".to_string(), Some("slow-run".to_string()), None)
+                        .await
+                }
+            });
+            timeout(Duration::from_secs(5), request_started.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            assert!(
+                !backend
+                    .ai_cancel(Some("different-run".to_string()))
+                    .await
+                    .unwrap()
+            );
+            assert!(matches!(
+                backend
+                    .ai_run("Duplicate".to_string(), Some("slow-run".to_string()), None)
+                    .await,
+                Err(BackendError::BadRequest(_))
+            ));
+            if !cancel_by_id {
+                run.abort();
+            }
+            assert!(
+                backend
+                    .ai_cancel(cancel_by_id.then(|| "slow-run".to_string()))
+                    .await
+                    .unwrap()
+            );
+            if cancel_by_id {
+                let result = timeout(Duration::from_secs(5), run)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["cancelled"], true);
+                assert_eq!(result["run_id"], "slow-run");
+            }
+            let WsEvent::AiStep(final_step) = timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("missing cancelled AI final step")
+            };
+            assert_eq!(final_step["run_id"], "slow-run");
+            assert_eq!(final_step["kind"], "final");
+            assert_eq!(final_step["detail"]["cancelled"], true);
+            assert!(
+                !backend
+                    .ai_cancel(Some("slow-run".to_string()))
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let result = timeout(
+            Duration::from_secs(5),
+            backend.ai_run(
+                "Inspect".to_string(),
+                Some("next-run".to_string()),
+                Some("custom".to_string()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["provider"], "custom_openai_compatible");
+        assert_eq!(result["reply"], "Playback inspected.");
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        for (step, kind) in steps.iter().zip(["tool_start", "tool_result", "final"]) {
+            assert_eq!(step["run_id"], "next-run");
+            assert_eq!(step["kind"], kind);
+            let WsEvent::AiStep(event) = events.try_recv().unwrap() else {
+                panic!("expected AI step")
+            };
+            assert_eq!(event, *step);
+        }
+        assert!(!backend.ai_cancel(None).await.unwrap());
+        server.abort();
+        let _ = server.await;
+        drop((backend, state));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn smtc_and_snapshot_reflect_ultrafastyt_fields() {
         let dir = std::env::temp_dir().join(format!(
             "rytm-app-smtc-test-{}-{}",
@@ -7759,6 +8363,25 @@ mod tests {
         assert!(snap.loudness.is_some());
         assert!(snap.output_device.is_some());
         assert!(snap.sync_epoch >= 1);
+        backend
+            .sync_position(SyncPositionRequest {
+                position_ms: 10_000,
+                duration_ms: Some(20_000),
+                buffered_ms: Some(15_000),
+                is_playing: Some(true),
+            })
+            .await
+            .unwrap();
+        let unchanged = backend.snapshot().await.unwrap();
+        assert_eq!(
+            (
+                unchanged.position_ms,
+                unchanged.duration_ms,
+                unchanged.buffered_ms
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(unchanged.status, PlaybackStatus::Stopped);
 
         let mut video = fallback_video("dQw4w9WgXcQ");
         video.title = "Test Cinema".to_string();

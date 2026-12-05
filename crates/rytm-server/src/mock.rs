@@ -22,7 +22,7 @@ use tokio::sync::broadcast;
 
 use crate::backend::{
     AudioOutputState, BackendError, BackendResult, BoxedFut, EnqueueRequest, ExportFormat,
-    PlayRequest, RytmBackend, SignInResponse, SpectrumFrame, StreamResolution,
+    PlayRequest, RytmBackend, SignInResponse, SpectrumFrame, StreamResolution, SyncPositionRequest,
 };
 
 /// One locally cached audio file tracked by the mock.
@@ -1653,6 +1653,26 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn sync_position(&self, request: SyncPositionRequest) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            let updated = self.with_inner(|inner| {
+                inner
+                    .snapshot
+                    .sync_browser_position(
+                        request.position_ms,
+                        request.duration_ms,
+                        request.buffered_ms,
+                        request.is_playing,
+                    )
+                    .then(|| inner.snapshot.clone())
+            });
+            if let Some(snapshot) = updated {
+                self.emit_state(&snapshot);
+            }
+            Ok(())
+        })
+    }
+
     fn set_volume(
         &self,
         volume: Option<f32>,
@@ -1725,6 +1745,20 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn play_next(&self, track: Track) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                let mut player =
+                    rytm_core::state::PlayerEngineState::from_snapshot(inner.snapshot.clone(), 0);
+                player.enqueue_next(track);
+                inner.snapshot = player.snapshot;
+                inner.snapshot.clone()
+            });
+            self.emit_state(&snapshot);
+            Ok(snapshot.queue)
+        })
+    }
+
     fn reorder_queue(
         &self,
         from_index: usize,
@@ -1760,6 +1794,13 @@ impl RytmBackend for MockBackend {
             let queue = self.with_inner(|inner| {
                 inner.snapshot.queue.items.clear();
                 inner.snapshot.queue.current_index = None;
+                inner.snapshot.current_track = None;
+                if inner.snapshot.axis == AppAxis::Music {
+                    inner.snapshot.status = PlaybackStatus::Stopped;
+                    inner.snapshot.position_ms = 0;
+                    inner.snapshot.duration_ms = 0;
+                    inner.snapshot.buffered_ms = 0;
+                }
                 inner.snapshot.queue.clone()
             });
             self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
@@ -2514,23 +2555,36 @@ impl RytmBackend for MockBackend {
         })
     }
 
-    fn ai_run(&self, prompt: String) -> BoxedFut<'_, BackendResult<Value>> {
+    fn ai_run(
+        &self,
+        prompt: String,
+        run_id: Option<String>,
+        provider: Option<String>,
+    ) -> BoxedFut<'_, BackendResult<Value>> {
         Box::pin(async move {
             let clean = prompt.trim().to_string();
             if clean.is_empty() {
                 return Err(BackendError::bad_request("prompt must not be empty"));
             }
+            let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let provider =
+                provider.unwrap_or_else(|| self.with_inner(|inner| inner.ai.provider.clone()));
             let step = json!({
+                "run_id": run_id,
                 "step_id": format!("step-{}", uuid::Uuid::new_v4()),
                 "tool": "ui_snapshot",
                 "status": "ok",
                 "output": "Mock UI state inspected",
             });
+            let reply = format!("Mock AI reply for: {clean}");
+            let final_step = json!({ "run_id": run_id, "kind": "final", "summary": reply });
             self.emit(WsEvent::AiStep(step.clone()));
+            self.emit(WsEvent::AiStep(final_step.clone()));
             Ok(json!({
                 "ok": true,
-                "reply": format!("Mock AI reply for: {clean}"),
-                "steps": [step],
+                "provider": provider,
+                "reply": reply,
+                "steps": [step, final_step],
             }))
         })
     }
