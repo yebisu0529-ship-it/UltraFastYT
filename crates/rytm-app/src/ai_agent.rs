@@ -40,6 +40,8 @@ fn apply_no_window(_cmd: &mut Command) {}
 /// Real-time or recorded step emitted while [`run_agent_loop`] executes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AiStepEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub step: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
@@ -519,6 +521,7 @@ where
                 &mut steps,
                 &mut on_step,
                 AiStepEvent {
+                    run_id: None,
                     step,
                     call_id: None,
                     kind: "final".to_string(),
@@ -546,6 +549,7 @@ where
                 &mut steps,
                 &mut on_step,
                 AiStepEvent {
+                    run_id: None,
                     step,
                     call_id: Some(call.id.clone()),
                     kind: "tool_start".to_string(),
@@ -590,6 +594,7 @@ where
                 &mut steps,
                 &mut on_step,
                 AiStepEvent {
+                    run_id: None,
                     step,
                     call_id: Some(call.id.clone()),
                     kind: "tool_result".to_string(),
@@ -619,6 +624,7 @@ where
         &mut steps,
         &mut on_step,
         AiStepEvent {
+            run_id: None,
             step: max_steps,
             call_id: None,
             kind: "final".to_string(),
@@ -1050,18 +1056,8 @@ where
 
     let args = build_codex_exec_args(settings, mcp_command);
     let mut cmd = Command::new(codex_bin);
-    cmd.args(&args)
-        .env("RYTM_MCP_URL", normalized_base)
-        .env("RYTM_MCP_TOKEN", api_token)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    apply_no_window(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| redact_secrets(&format!("failed to start Codex CLI: {e}"), None, api_token))?;
+    cmd.args(&args);
+    let mut child = spawn_codex_turn(cmd, normalized_base, api_token)?;
 
     let full_prompt = format!("{}\n\nUser request:\n{}", build_codex_system_prompt(), trimmed_prompt);
     if let Some(mut stdin) = child.stdin.take() {
@@ -1077,13 +1073,15 @@ where
         .take()
         .ok_or_else(|| "Codex CLI stdout pipe missing".to_string())?;
     let stderr = child.stderr.take();
-    let stderr_task = tokio::spawn(async move {
+    let read_stderr = async move {
         let mut buf = Vec::new();
         if let Some(err_pipe) = stderr {
-            let _ = err_pipe.take(32 * 1024).read_to_end(&mut buf).await;
+            let mut bounded = err_pipe.take(32 * 1024);
+            let _ = bounded.read_to_end(&mut buf).await;
+            let _ = tokio::io::copy(&mut bounded.into_inner(), &mut tokio::io::sink()).await;
         }
         String::from_utf8_lossy(&buf).into_owned()
-    });
+    };
 
     let mut steps = Vec::new();
     let mut active_tool_steps: HashMap<String, usize> = HashMap::new();
@@ -1126,20 +1124,21 @@ where
             .map_err(|e| redact_secrets(&format!("failed waiting on Codex CLI: {e}"), None, api_token))
     };
 
-    let exit_status = match tokio::time::timeout(timeout, stream_fut).await {
-        Ok(res) => res?,
+    let (exit_status, stderr_text) = match tokio::time::timeout(timeout, async {
+        tokio::try_join!(stream_fut, async { Ok(read_stderr.await) })
+    })
+    .await
+    {
+        Ok(result) => result?,
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            stderr_task.abort();
             return Err(format!(
                 "Codex CLI timed out after {} seconds.",
                 timeout.as_secs()
             ));
         }
     };
-
-    let stderr_text = stderr_task.await.unwrap_or_default();
     if !exit_status.success() && last_agent_message.is_empty() {
         let detail = stream_error
             .filter(|s| !s.trim().is_empty())
@@ -1169,6 +1168,7 @@ where
         &mut steps,
         &mut on_step,
         AiStepEvent {
+            run_id: None,
             step: step_counter,
             call_id: None,
             kind: "final".to_string(),
@@ -1185,6 +1185,24 @@ where
         provider: settings.provider.key().to_string(),
         model: settings.model.clone(),
     })
+}
+
+fn spawn_codex_turn(
+    mut command: Command,
+    base_url: &str,
+    api_token: &str,
+) -> Result<Child, String> {
+    command
+        .env("RYTM_MCP_URL", base_url)
+        .env("RYTM_MCP_TOKEN", api_token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window(&mut command);
+    command
+        .spawn()
+        .map_err(|err| redact_secrets(&format!("failed to start Codex CLI: {err}"), None, api_token))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1262,6 +1280,7 @@ fn process_codex_jsonl_event<F>(
                             steps,
                             on_step,
                             AiStepEvent {
+                                run_id: None,
                                 step: *step_counter,
                                 call_id: (!item_id.is_empty()).then(|| item_id.clone()),
                                 kind: "tool_start".to_string(),
@@ -1295,6 +1314,7 @@ fn process_codex_jsonl_event<F>(
                                 steps,
                                 on_step,
                                 AiStepEvent {
+                                    run_id: None,
                                     step: step_num,
                                     call_id: (!item_id.is_empty()).then(|| item_id.clone()),
                                     kind: "tool_result".to_string(),
@@ -1314,6 +1334,7 @@ fn process_codex_jsonl_event<F>(
                                 steps,
                                 on_step,
                                 AiStepEvent {
+                                    run_id: None,
                                     step: step_num,
                                     call_id: (!item_id.is_empty()).then(|| item_id.clone()),
                                     kind: "tool_result".to_string(),
@@ -2326,6 +2347,44 @@ mod tests {
     use super::*;
     use rytm_services::ai::AiProviderKind;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    #[cfg(any(unix, windows))]
+    async fn dropping_codex_turn_terminates_its_child_process() {
+        #[cfg(windows)]
+        let mut command = Command::new(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe"),
+        );
+        #[cfg(windows)]
+        command.args(["/d", "/q", "/c", "set /p input="]);
+        #[cfg(unix)]
+        let mut command = Command::new("sh");
+        #[cfg(unix)]
+        command.args(["-c", "read -r input"]);
+
+        let mut child = spawn_codex_turn(command, "http://127.0.0.1:1", "test").unwrap();
+        let pid = child.id().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(child);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rytm_win::ipc::is_process_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("dropping the Copilot task should terminate its child");
+    }
+
+    #[test]
+    fn ai_step_run_id_can_be_absent_in_legacy_json() {
+        let mut event: AiStepEvent = serde_json::from_value(json!({
+            "step": 1, "kind": "final", "summary": "Done", "tool_name": null, "detail": null
+        })).unwrap();
+        assert!(event.run_id.is_none());
+        assert!(serde_json::to_value(&event).unwrap().get("run_id").is_none());
+        event.run_id = Some("run-1".to_string());
+        assert_eq!(serde_json::to_value(event).unwrap()["run_id"], "run-1");
+    }
 
     #[test]
     fn agent_tool_specs_have_unique_names_and_valid_schemas() {

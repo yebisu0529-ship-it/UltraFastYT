@@ -281,6 +281,8 @@ pub struct PlaybackSnapshot {
     pub palette: AdaptivePalette,
     pub eq: EqSettings,
     pub queue: QueueState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_track_id: Option<String>,
     #[serde(default)]
     pub signal_path: Option<SignalPath>,
     #[serde(default)]
@@ -295,6 +297,67 @@ pub struct PlaybackSnapshot {
     pub output_device: Option<String>,
     #[serde(default)]
     pub wasapi_exclusive_active: bool,
+}
+
+impl PlaybackSnapshot {
+    pub fn sync_browser_position(
+        &mut self,
+        position_ms: u64,
+        duration_ms: Option<u64>,
+        buffered_ms: Option<u64>,
+        is_playing: Option<bool>,
+    ) -> bool {
+        let Some(track) = self.current_track.as_mut() else {
+            return false;
+        };
+        if self.axis != AppAxis::Music
+            || matches!(
+                self.status,
+                PlaybackStatus::Stopped | PlaybackStatus::Error(_)
+            )
+        {
+            return false;
+        }
+        let previous = (
+            self.position_ms,
+            self.duration_ms,
+            self.buffered_ms,
+            self.status.clone(),
+        );
+        if let Some(duration) = duration_ms.filter(|duration| *duration > 0) {
+            self.duration_ms = duration;
+            track.duration_ms = duration;
+            if let Some(queued) = self
+                .queue
+                .current_index
+                .and_then(|i| self.queue.items.get_mut(i))
+                && queued.id == track.id
+            {
+                queued.duration_ms = duration;
+            }
+        }
+        let limit = if self.duration_ms > 0 {
+            self.duration_ms
+        } else {
+            u64::MAX
+        };
+        self.position_ms = position_ms.min(limit);
+        self.buffered_ms = buffered_ms.unwrap_or(self.buffered_ms).min(limit);
+        if let Some(playing) = is_playing {
+            self.status = if playing {
+                PlaybackStatus::Playing
+            } else {
+                PlaybackStatus::Paused
+            };
+        }
+        previous
+            != (
+                self.position_ms,
+                self.duration_ms,
+                self.buffered_ms,
+                self.status.clone(),
+            )
+    }
 }
 
 impl Default for PlaybackSnapshot {
@@ -318,6 +381,7 @@ impl Default for PlaybackSnapshot {
             palette: AdaptivePalette::default(),
             eq: EqSettings::default(),
             queue: QueueState::default(),
+            next_track_id: None,
             signal_path: None,
             loudness: None,
             video_mode: None,
@@ -673,6 +737,24 @@ mod tests {
             is_short,
             chapters: Vec::new(),
         }
+    }
+
+    #[test]
+    fn next_track_id_is_optional_in_playback_snapshot_json() {
+        let mut snapshot = PlaybackSnapshot::default();
+        let original = serde_json::to_value(&snapshot).unwrap();
+        assert!(original.get("next_track_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<PlaybackSnapshot>(original).unwrap(),
+            snapshot
+        );
+        snapshot.next_track_id = Some("next".to_string());
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["next_track_id"], "next");
+        assert_eq!(
+            serde_json::from_value::<PlaybackSnapshot>(json).unwrap(),
+            snapshot
+        );
     }
 
     #[test]

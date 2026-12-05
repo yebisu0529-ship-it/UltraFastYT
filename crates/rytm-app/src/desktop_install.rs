@@ -33,6 +33,7 @@ pub struct InstallOptions {
     pub no_path: bool,
     /// Provide `rytm` only, without the `ryt` wrapper.
     pub music_only: bool,
+    pub dry_run: bool,
 }
 
 /// Options for `rytm uninstall`.
@@ -42,6 +43,7 @@ pub struct UninstallOptions {
     pub install_dir: Option<PathBuf>,
     /// Remove the registrations but leave installed files on disk.
     pub keep_binaries: bool,
+    pub dry_run: bool,
 }
 
 /// What an install or uninstall run did.
@@ -49,20 +51,22 @@ pub struct UninstallOptions {
 pub struct DesktopReport {
     /// `install` or `uninstall`.
     pub action: &'static str,
+    pub dry_run: bool,
     /// Install root (the `.app` bundle on macOS).
     pub install_dir: PathBuf,
     /// Executable the menu entry launches, after `install`.
     pub executable: Option<PathBuf>,
-    /// Completed changes, in order.
+    /// Completed or planned changes, in order.
     pub changes: Vec<String>,
     /// Things the user may need to act on.
     pub warnings: Vec<String>,
 }
 
 impl DesktopReport {
-    fn new(action: &'static str, install_dir: &Path) -> Self {
+    fn new(action: &'static str, install_dir: &Path, dry_run: bool) -> Self {
         Self {
             action,
+            dry_run,
             install_dir: install_dir.to_path_buf(),
             executable: None,
             changes: Vec::new(),
@@ -72,6 +76,16 @@ impl DesktopReport {
 
     fn change(&mut self, message: impl Into<String>) {
         self.changes.push(message.into());
+    }
+
+    fn write_file(&mut self, path: &Path, contents: &str) -> Result<(), String> {
+        if self.dry_run {
+            self.change(format!("Write {}", path.display()));
+        } else {
+            write_file(path, contents)?;
+            self.change(format!("Wrote {}", path.display()));
+        }
+        Ok(())
     }
 
     fn warn(&mut self, message: impl Into<String>) {
@@ -85,7 +99,11 @@ impl DesktopReport {
                 .map_err(|e| format!("json serialization error: {e}"));
         }
         let mut lines = vec![
-            format!("UltraFastYT {} complete.", self.action),
+            if self.dry_run {
+                format!("UltraFastYT {} dry run. Planned changes:", self.action)
+            } else {
+                format!("UltraFastYT {} complete.", self.action)
+            },
             format!("  Location: {}", self.install_dir.display()),
         ];
         if let Some(exe) = &self.executable {
@@ -286,6 +304,20 @@ fn write_file(path: &Path, contents: &str) -> Result<(), String> {
 }
 
 fn remove_file_if_present(path: &Path, report: &mut DesktopReport) -> Result<(), String> {
+    if report.dry_run {
+        return match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Err(format!(
+                "cannot remove {}: it is a directory",
+                path.display()
+            )),
+            Ok(_) => {
+                report.change(format!("Remove {}", path.display()));
+                Ok(())
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("cannot inspect {}: {err}", path.display())),
+        };
+    }
     match fs::remove_file(path) {
         Ok(()) => {
             report.change(format!("Removed {}", path.display()));
@@ -311,8 +343,17 @@ fn install_executable(
         return Err(format!("invalid executable path {}", dest.display()));
     };
     let name = name.to_string_lossy();
+    if report.dry_run {
+        remove_stale_copies(folder, &name, report);
+        report.change(format!(
+            "Copy executable from {} to {}",
+            source.display(),
+            dest.display()
+        ));
+        return Ok(());
+    }
     fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
-    remove_stale_copies(folder, &name);
+    remove_stale_copies(folder, &name, report);
 
     let staged = folder.join(format!("{name}.new-{}", std::process::id()));
     fs::copy(source, &staged).map_err(|e| {
@@ -348,7 +389,7 @@ fn install_executable(
     Ok(())
 }
 
-fn remove_stale_copies(folder: &Path, name: &str) {
+fn remove_stale_copies(folder: &Path, name: &str, report: &mut DesktopReport) {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let file = entry.file_name();
         let stale = file
@@ -356,8 +397,12 @@ fn remove_stale_copies(folder: &Path, name: &str) {
             .strip_prefix(name)
             .is_some_and(|rest| rest.starts_with(".new-") || rest.starts_with(".old-"));
         if stale {
-            // Still locked by a running process: the next install retries.
-            let _ = fs::remove_file(entry.path());
+            if report.dry_run {
+                report.change(format!("Remove stale copy {}", entry.path().display()));
+            } else {
+                // Still locked by a running process: the next install retries.
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -578,8 +623,17 @@ mod unix_common {
                     path.display()
                 ));
             } else {
-                write_executable(&path, &posix_shim(exe, youtube)?)?;
-                report.change(format!("Wrote {}", path.display()));
+                let contents = posix_shim(exe, youtube)?;
+                if report.dry_run {
+                    report.change(format!(
+                        "Write executable wrapper {} for {}",
+                        path.display(),
+                        exe.display()
+                    ));
+                } else {
+                    write_executable(&path, &contents)?;
+                    report.change(format!("Wrote {}", path.display()));
+                }
             }
         }
         let on_path = std::env::var_os("PATH").is_some_and(|value| {
@@ -609,7 +663,7 @@ mod platform {
         APP_VERSION, DesktopReport, InstallOptions, UninstallOptions, absolute_dir,
         current_executable, ensure_dedicated_folder, install_executable, is_within,
         removal_blocker, remove_file_if_present, same_location, shared_folder_blocker,
-        user_data_dirs, windows_shim, windows_uninstall_command, write_file,
+        user_data_dirs, windows_shim, windows_uninstall_command,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -625,6 +679,7 @@ try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } c
 $changes = New-Object 'System.Collections.Generic.List[string]'
 $warnings = New-Object 'System.Collections.Generic.List[string]'
 $pathChanged = $false
+$dryRun = $env:RYTM_DRY_RUN -eq '1'
 $hkcu = [Microsoft.Win32.Registry]::CurrentUser
 $runKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Run'
 $appKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\RustYouTubeMusic'
@@ -643,6 +698,7 @@ function Get-DesktopDir {
 
 function Remove-Shortcut([string]$Path) {
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        if ($dryRun) { $changes.Add("Remove shortcut $Path"); return }
         Remove-Item -LiteralPath $Path -Force
         $changes.Add("Removed shortcut $Path")
     }
@@ -651,19 +707,29 @@ function Remove-Shortcut([string]$Path) {
 function Remove-LegacyStartMenu([string]$Programs) {
     $folder = Join-Path $Programs 'RustYouTubeMusic'
     Remove-Shortcut (Join-Path $folder 'UltraFastYT.lnk')
-    if ((Test-Path -LiteralPath $folder -PathType Container) -and @(Get-ChildItem -LiteralPath $folder -Force).Count -eq 0) {
-        Remove-Item -LiteralPath $folder -Force
-        $changes.Add("Removed empty Start Menu folder $folder")
+    if (Test-Path -LiteralPath $folder -PathType Container) {
+        $remaining = @(Get-ChildItem -LiteralPath $folder -Force | Where-Object {
+            $_.PSIsContainer -or $_.Name -ine 'UltraFastYT.lnk'
+        })
+        if ($remaining.Count -eq 0) {
+            if ($dryRun) { $changes.Add("Remove empty Start Menu folder $folder"); return }
+            Remove-Item -LiteralPath $folder -Force
+            $changes.Add("Removed empty Start Menu folder $folder")
+        }
     }
 }
 
 function Remove-StartupEntry {
-    $run = $hkcu.OpenSubKey($runKeyPath, $true)
+    $run = $hkcu.OpenSubKey($runKeyPath, (-not $dryRun))
     if (-not $run) { return }
     try {
         if ($null -ne $run.GetValue($runValueName)) {
-            $run.DeleteValue($runValueName, $false)
-            $changes.Add('Removed the sign-in startup entry')
+            if ($dryRun) {
+                $changes.Add("Remove HKCU\$runKeyPath value $runValueName")
+            } else {
+                $run.DeleteValue($runValueName, $false)
+                $changes.Add('Removed the sign-in startup entry')
+            }
         }
     } finally {
         $run.Close()
@@ -675,7 +741,12 @@ function Get-PathEntryKey([string]$Entry) {
 }
 
 function Update-UserPath([string]$BinDir, [bool]$Wanted) {
-    $key = $hkcu.CreateSubKey($environmentKeyPath)
+    $key = if ($Wanted -and -not $dryRun) {
+        $hkcu.CreateSubKey($environmentKeyPath)
+    } else {
+        $hkcu.OpenSubKey($environmentKeyPath, (-not $dryRun))
+    }
+    if (-not $key) { return $Wanted }
     try {
         $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
         if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
@@ -689,7 +760,7 @@ function Update-UserPath([string]$BinDir, [bool]$Wanted) {
         } else {
             $updated = $others -join ';'
         }
-        $key.SetValue('Path', $updated, $kind)
+        if (-not $dryRun) { $key.SetValue('Path', $updated, $kind) }
         return $true
     } finally {
         $key.Close()
@@ -699,9 +770,10 @@ function Update-UserPath([string]$BinDir, [bool]$Wanted) {
 
     const INSTALL_SCRIPT: &str = r##"
 # Shell.Application, unlike WScript.Shell, accepts paths outside the ANSI code page.
-$shell = New-Object -ComObject Shell.Application
+if (-not $dryRun) { $shell = New-Object -ComObject Shell.Application }
 function New-AppShortcut([string]$Folder) {
     $path = Join-Path $Folder 'UltraFastYT.lnk'
+    if ($dryRun) { $changes.Add("Create shortcut $path targeting $env:RYTM_EXE"); return }
     [System.IO.File]::WriteAllBytes($path, [byte[]]@())
     $link = $shell.NameSpace($Folder).ParseName('UltraFastYT.lnk').GetLink
     $link.Path = $env:RYTM_EXE
@@ -713,7 +785,7 @@ function New-AppShortcut([string]$Folder) {
 }
 
 $programs = Get-ProgramsDir
-$null = [System.IO.Directory]::CreateDirectory($programs)
+if (-not $dryRun) { $null = [System.IO.Directory]::CreateDirectory($programs) }
 New-AppShortcut $programs
 Remove-LegacyStartMenu $programs
 
@@ -724,35 +796,44 @@ if ($env:RYTM_DESKTOP -eq '1') {
 }
 
 if ($env:RYTM_STARTUP -eq '1') {
-    $run = $hkcu.CreateSubKey($runKeyPath)
-    try { $run.SetValue($runValueName, $env:RYTM_RUN_VALUE, [Microsoft.Win32.RegistryValueKind]::String) }
-    finally { $run.Close() }
-    $changes.Add('Registered UltraFastYT to start at sign-in')
+    if ($dryRun) {
+        $changes.Add("Set HKCU\$runKeyPath value $runValueName to $env:RYTM_RUN_VALUE")
+    } else {
+        $run = $hkcu.CreateSubKey($runKeyPath)
+        try { $run.SetValue($runValueName, $env:RYTM_RUN_VALUE, [Microsoft.Win32.RegistryValueKind]::String) }
+        finally { $run.Close() }
+        $changes.Add('Registered UltraFastYT to start at sign-in')
+    }
 } else {
     Remove-StartupEntry
 }
 
 if ($env:RYTM_ADD_PATH -eq '1' -and (Update-UserPath $env:RYTM_BIN_DIR $true)) {
     $pathChanged = $true
-    $changes.Add("Added $env:RYTM_BIN_DIR to the user PATH (open a new terminal to use it)")
+    if ($dryRun) { $changes.Add("Add $env:RYTM_BIN_DIR to HKCU\$environmentKeyPath value Path") }
+    else { $changes.Add("Added $env:RYTM_BIN_DIR to the user PATH (open a new terminal to use it)") }
 }
 
-$app = $hkcu.CreateSubKey($appKeyPath)
-try {
-    $text = [Microsoft.Win32.RegistryValueKind]::String
-    $flag = [Microsoft.Win32.RegistryValueKind]::DWord
-    $app.SetValue('DisplayName', 'UltraFastYT', $text)
-    $app.SetValue('DisplayVersion', $env:RYTM_VERSION, $text)
-    $app.SetValue('Publisher', 'yebisu', $text)
-    $app.SetValue('DisplayIcon', $env:RYTM_DISPLAY_ICON, $text)
-    $app.SetValue('InstallLocation', $env:RYTM_INSTALL_LOCATION, $text)
-    $app.SetValue('UninstallString', $env:RYTM_UNINSTALL_STRING, $text)
-    $app.SetValue('NoModify', 1, $flag)
-    $app.SetValue('NoRepair', 1, $flag)
-} finally {
-    $app.Close()
+if ($dryRun) {
+    $changes.Add("Register UltraFastYT in HKCU\$appKeyPath (InstallLocation: $env:RYTM_INSTALL_LOCATION, UninstallString: $env:RYTM_UNINSTALL_STRING)")
+} else {
+    $app = $hkcu.CreateSubKey($appKeyPath)
+    try {
+        $text = [Microsoft.Win32.RegistryValueKind]::String
+        $flag = [Microsoft.Win32.RegistryValueKind]::DWord
+        $app.SetValue('DisplayName', 'UltraFastYT', $text)
+        $app.SetValue('DisplayVersion', $env:RYTM_VERSION, $text)
+        $app.SetValue('Publisher', 'yebisu', $text)
+        $app.SetValue('DisplayIcon', $env:RYTM_DISPLAY_ICON, $text)
+        $app.SetValue('InstallLocation', $env:RYTM_INSTALL_LOCATION, $text)
+        $app.SetValue('UninstallString', $env:RYTM_UNINSTALL_STRING, $text)
+        $app.SetValue('NoModify', 1, $flag)
+        $app.SetValue('NoRepair', 1, $flag)
+    } finally {
+        $app.Close()
+    }
+    $changes.Add('Registered UltraFastYT in Apps & Features')
 }
-$changes.Add('Registered UltraFastYT in Apps & Features')
 "##;
 
     const UNINSTALL_SCRIPT: &str = r##"
@@ -767,13 +848,17 @@ Remove-StartupEntry
 $app = $hkcu.OpenSubKey($appKeyPath)
 if ($app) {
     $app.Close()
-    $hkcu.DeleteSubKeyTree($appKeyPath, $false)
-    $changes.Add('Removed UltraFastYT from Apps & Features')
+    if ($dryRun) { $changes.Add("Remove HKCU\$appKeyPath (Apps & Features)") }
+    else {
+        $hkcu.DeleteSubKeyTree($appKeyPath, $false)
+        $changes.Add('Removed UltraFastYT from Apps & Features')
+    }
 }
 
 if (Update-UserPath $env:RYTM_BIN_DIR $false) {
     $pathChanged = $true
-    $changes.Add("Removed $env:RYTM_BIN_DIR from the user PATH")
+    if ($dryRun) { $changes.Add("Remove $env:RYTM_BIN_DIR from HKCU\$environmentKeyPath value Path") }
+    else { $changes.Add("Removed $env:RYTM_BIN_DIR from the user PATH") }
 }
 "##;
 
@@ -804,6 +889,7 @@ if (Update-UserPath $env:RYTM_BIN_DIR $false) {
         let output = Command::new(system32().join(r"WindowsPowerShell\v1.0\powershell.exe"))
             .args(["-NoProfile", "-NonInteractive", "-Command", &source])
             .envs(vars.iter().map(|(name, value)| (*name, value)))
+            .env("RYTM_DRY_RUN", if report.dry_run { "1" } else { "0" })
             // An inherited PowerShell 7 module path breaks Windows PowerShell.
             .env_remove("PSModulePath")
             .stdin(Stdio::null())
@@ -827,7 +913,7 @@ if (Update-UserPath $env:RYTM_BIN_DIR $false) {
             serde_json::from_str(line).map_err(|e| format!("unreadable PowerShell result: {e}"))?;
         report.changes.extend(outcome.changes);
         report.warnings.extend(outcome.warnings);
-        if outcome.path_changed {
+        if outcome.path_changed && !report.dry_run {
             broadcast_environment_change();
         }
         Ok(())
@@ -918,8 +1004,7 @@ if (Update-UserPath $env:RYTM_BIN_DIR $false) {
             if youtube && music_only {
                 remove_file_if_present(&path, report)?;
             } else {
-                write_file(&path, &windows_shim(youtube))?;
-                report.change(format!("Wrote {}", path.display()));
+                report.write_file(&path, &windows_shim(youtube))?;
             }
         }
         // `.exe` precedes `.cmd` in PATHEXT, so old copies would shadow the shims.
@@ -943,7 +1028,7 @@ if (Update-UserPath $env:RYTM_BIN_DIR $false) {
         }
         let bin_dir = install_dir.join("bin");
         let current = current_executable()?;
-        let mut report = DesktopReport::new("install", &install_dir);
+        let mut report = DesktopReport::new("install", &install_dir, options.dry_run);
 
         let exe = if options.in_place {
             current
@@ -1025,11 +1110,22 @@ if (Update-UserPath $env:RYTM_BIN_DIR $false) {
             return Ok(());
         }
         if is_within(&current_executable()?, dir) {
+            if report.dry_run {
+                report.change(format!(
+                    "Schedule removal of {} after UltraFastYT exits",
+                    dir.display()
+                ));
+                return Ok(());
+            }
             schedule_removal(dir)?;
             report.change(format!(
                 "Scheduled removal of {} for when this process exits",
                 dir.display()
             ));
+            return Ok(());
+        }
+        if report.dry_run {
+            report.change(format!("Delete {}", dir.display()));
             return Ok(());
         }
         if std::env::current_dir().is_ok_and(|cwd| is_within(&cwd, dir)) {
@@ -1047,7 +1143,7 @@ if (Update-UserPath $env:RYTM_BIN_DIR $false) {
 
     pub(super) fn uninstall(options: &UninstallOptions) -> Result<DesktopReport, String> {
         let install_dir = resolve_install_dir(options.install_dir.as_deref())?;
-        let mut report = DesktopReport::new("uninstall", &install_dir);
+        let mut report = DesktopReport::new("uninstall", &install_dir, options.dry_run);
         let vars = [("RYTM_BIN_DIR", install_dir.join("bin").into_os_string())];
         run_script(UNINSTALL_SCRIPT, &vars, &mut report)?;
         if !options.keep_binaries {
@@ -1066,7 +1162,7 @@ mod platform {
     use super::unix_common::{ensure_location, home_dir, remove_wrappers, write_wrappers};
     use super::{
         DesktopReport, ICON_SVG, InstallOptions, UninstallOptions, absolute_dir,
-        current_executable, desktop_entry, install_executable, remove_file_if_present, write_file,
+        current_executable, desktop_entry, install_executable, remove_file_if_present,
     };
 
     struct Layout {
@@ -1105,7 +1201,18 @@ mod platform {
     }
 
     /// Both tools are optional; desktops also notice the new files on their own.
-    fn refresh_caches(data_home: &Path) {
+    fn refresh_caches(data_home: &Path, report: &mut DesktopReport) {
+        if report.dry_run {
+            report.change(format!(
+                "Run update-desktop-database for {}",
+                data_home.join("applications").display()
+            ));
+            report.change(format!(
+                "Run gtk-update-icon-cache for {}",
+                data_home.join("icons/hicolor").display()
+            ));
+            return;
+        }
         let quietly = |command: &mut Command| {
             let _ = command
                 .stdin(Stdio::null())
@@ -1124,7 +1231,7 @@ mod platform {
     pub(super) fn install(options: &InstallOptions) -> Result<DesktopReport, String> {
         let layout = layout(options.install_dir.as_deref())?;
         let current = current_executable()?;
-        let mut report = DesktopReport::new("install", &layout.root);
+        let mut report = DesktopReport::new("install", &layout.root, options.dry_run);
 
         let exe = if options.in_place {
             current
@@ -1145,17 +1252,16 @@ mod platform {
             files.push((&layout.autostart, desktop_entry(&exe, true)?));
         }
         for (path, contents) in files {
-            write_file(path, &contents)?;
-            report.change(format!("Wrote {}", path.display()));
+            report.write_file(path, &contents)?;
         }
-        refresh_caches(&layout.data_home);
+        refresh_caches(&layout.data_home, &mut report);
         report.executable = Some(exe);
         Ok(report)
     }
 
     pub(super) fn uninstall(options: &UninstallOptions) -> Result<DesktopReport, String> {
         let layout = layout(options.install_dir.as_deref())?;
-        let mut report = DesktopReport::new("uninstall", &layout.root);
+        let mut report = DesktopReport::new("uninstall", &layout.root, options.dry_run);
         for path in [&layout.menu_entry, &layout.icon, &layout.autostart] {
             remove_file_if_present(path, &mut report)?;
         }
@@ -1163,12 +1269,18 @@ mod platform {
             remove_wrappers(&layout.bin_dir, &mut report)?;
             remove_file_if_present(&layout.bin_dir.join("UltraFastYT"), &mut report)?;
             if options.install_dir.is_some() {
-                // `remove_dir` only succeeds on empty folders.
-                let _ = fs::remove_dir(&layout.bin_dir);
-                let _ = fs::remove_dir(&layout.root);
+                for dir in [&layout.bin_dir, &layout.root] {
+                    if report.dry_run {
+                        if dir.is_dir() {
+                            report.change(format!("Remove {} if empty", dir.display()));
+                        }
+                    } else {
+                        let _ = fs::remove_dir(dir);
+                    }
+                }
             }
         }
-        refresh_caches(&layout.data_home);
+        refresh_caches(&layout.data_home, &mut report);
         Ok(report)
     }
 }
@@ -1184,7 +1296,7 @@ mod platform {
     use super::{
         DesktopReport, ICON_SVG, InstallOptions, MAC_BUNDLE_ID, UninstallOptions, absolute_dir,
         current_executable, info_plist, install_executable, launch_agent_plist, mac_bundle_path,
-        posix_shim, remove_file_if_present, same_location, write_file,
+        posix_shim, remove_file_if_present, same_location,
     };
 
     struct Layout {
@@ -1237,26 +1349,39 @@ mod platform {
             ));
         }
         let current = current_executable()?;
-        let mut report = DesktopReport::new("install", &layout.bundle);
+        let mut report = DesktopReport::new("install", &layout.bundle, options.dry_run);
 
         let icns_source = adjacent_icns(&current);
         let icns = layout.resources.join("AppIcon.icns");
         // Written first: it is what lets a re-run adopt a half-built bundle.
-        write_file(
+        report.write_file(
             &layout.info_plist,
             &info_plist(icns_source.is_some() || icns.is_file()),
         )?;
-        write_file(&layout.resources.join("ultrafastyt.svg"), ICON_SVG)?;
+        report.write_file(&layout.resources.join("ultrafastyt.svg"), ICON_SVG)?;
         if let Some(source) = icns_source
             && !(icns.is_file() && same_location(&source, &icns))
         {
-            fs::copy(&source, &icns)
-                .map_err(|e| format!("cannot copy {}: {e}", source.display()))?;
+            if report.dry_run {
+                report.change(format!("Copy {} to {}", source.display(), icns.display()));
+            } else {
+                fs::copy(&source, &icns)
+                    .map_err(|e| format!("cannot copy {}: {e}", source.display()))?;
+            }
         }
 
         let exe = if options.in_place {
             if !(layout.executable.is_file() && same_location(&current, &layout.executable)) {
-                write_executable(&layout.executable, &posix_shim(&current, false)?)?;
+                let contents = posix_shim(&current, false)?;
+                if report.dry_run {
+                    report.change(format!(
+                        "Write executable launcher {} for {}",
+                        layout.executable.display(),
+                        current.display()
+                    ));
+                } else {
+                    write_executable(&layout.executable, &contents)?;
+                }
             }
             current
         } else {
@@ -1269,13 +1394,14 @@ mod platform {
             )?;
             layout.executable.clone()
         };
-        report.change(format!("Created {}", layout.bundle.display()));
+        if !report.dry_run {
+            report.change(format!("Created {}", layout.bundle.display()));
+        }
 
         if options.no_startup {
             remove_file_if_present(&layout.launch_agent, &mut report)?;
         } else {
-            write_file(&layout.launch_agent, &launch_agent_plist(&exe)?)?;
-            report.change(format!("Wrote {}", layout.launch_agent.display()));
+            report.write_file(&layout.launch_agent, &launch_agent_plist(&exe)?)?;
         }
         report.executable = Some(exe);
         Ok(report)
@@ -1283,7 +1409,7 @@ mod platform {
 
     pub(super) fn uninstall(options: &UninstallOptions) -> Result<DesktopReport, String> {
         let layout = layout(options.install_dir.as_deref())?;
-        let mut report = DesktopReport::new("uninstall", &layout.bundle);
+        let mut report = DesktopReport::new("uninstall", &layout.bundle, options.dry_run);
         remove_file_if_present(&layout.launch_agent, &mut report)?;
         if options.keep_binaries {
             return Ok(report);
@@ -1295,9 +1421,13 @@ mod platform {
             remove_file_if_present(&link, &mut report)?;
         }
         if is_our_bundle(&layout) {
-            fs::remove_dir_all(&layout.bundle)
-                .map_err(|e| format!("cannot delete {}: {e}", layout.bundle.display()))?;
-            report.change(format!("Deleted {}", layout.bundle.display()));
+            if report.dry_run {
+                report.change(format!("Delete {}", layout.bundle.display()));
+            } else {
+                fs::remove_dir_all(&layout.bundle)
+                    .map_err(|e| format!("cannot delete {}: {e}", layout.bundle.display()))?;
+                report.change(format!("Deleted {}", layout.bundle.display()));
+            }
         } else if layout.bundle.exists() {
             report.warn(format!(
                 "Kept {}: it is not an UltraFastYT bundle",
@@ -1567,7 +1697,7 @@ mod tests {
         let source = scratch.file("download/UltraFastYT-new", "v2");
         let dest = scratch.file("app/bin/UltraFastYT", "v1");
         let stale = scratch.file("app/bin/UltraFastYT.old-1", "v0");
-        let mut report = DesktopReport::new("install", &scratch.0);
+        let mut report = DesktopReport::new("install", &scratch.0, false);
 
         install_executable(&source, &dest, &mut report).expect("replace");
         assert_eq!(fs::read_to_string(&dest).expect("dest"), "v2");
@@ -1583,8 +1713,82 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_executable_and_file_changes_are_read_only() {
+        let scratch = Scratch::new();
+        let source = scratch.file("download/UltraFastYT-new", "v2");
+        let dest = scratch.file("app/bin/UltraFastYT", "v1");
+        let stale = scratch.file("app/bin/UltraFastYT.old-1", "v0");
+        let mut report = DesktopReport::new("install", &scratch.0, true);
+        let new_file = scratch.0.join("missing/entry");
+        report.write_file(&new_file, "contents").unwrap();
+        install_executable(&source, &dest, &mut report).unwrap();
+        remove_file_if_present(&source, &mut report).unwrap();
+
+        assert!(!new_file.parent().unwrap().exists());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "v1");
+        assert_eq!(fs::read_to_string(&stale).unwrap(), "v0");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "v2");
+        assert!(
+            report
+                .render(false)
+                .unwrap()
+                .contains("dry run. Planned changes:")
+        );
+        let json: serde_json::Value = serde_json::from_str(&report.render(true).unwrap()).unwrap();
+        assert_eq!(json["dry_run"], true);
+        let changes = json["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 4);
+        for (change, path) in changes.iter().zip([new_file, stale, dest, source]) {
+            let actual = change.as_str().unwrap().replace('\\', "/");
+            let expected = path.to_string_lossy().replace('\\', "/");
+            assert!(actual.contains(&expected), "{actual} did not include {expected}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dry_run_reports_shortcuts_registry_path_and_binary_removal() {
+        let scratch = Scratch::new();
+        let empty = scratch.0.join("new");
+        let report = install(&InstallOptions {
+            install_dir: Some(empty.clone()),
+            dry_run: true,
+            ..InstallOptions::default()
+        })
+        .unwrap();
+        let plan = report.changes.join("\n");
+        assert!(plan.contains("Create shortcut"));
+        assert!(plan.contains(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"));
+        assert!(plan.contains(r"HKCU\Environment value Path"));
+        assert!(plan.contains(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustYouTubeMusic"
+        ));
+        assert!(plan.contains(&empty.join(r"bin\rytm.cmd").display().to_string()));
+        assert!(!empty.exists());
+
+        let installed = scratch.file("installed/bin/UltraFastYT.exe", "keep me");
+        let opts = UninstallOptions {
+            install_dir: Some(scratch.0.join("installed")),
+            dry_run: true,
+            ..UninstallOptions::default()
+        };
+        let report = uninstall(&opts).unwrap();
+        let deletion = format!("Delete {}", opts.install_dir.as_ref().unwrap().display());
+        assert!(report.changes.contains(&deletion));
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "keep me");
+
+        let kept = uninstall(&UninstallOptions {
+            keep_binaries: true,
+            ..opts
+        })
+        .unwrap();
+        assert!(!kept.changes.contains(&deletion));
+        assert_eq!(fs::read_to_string(installed).unwrap(), "keep me");
+    }
+
+    #[test]
     fn report_renders_as_text_or_json() {
-        let mut report = DesktopReport::new("install", Path::new("somewhere"));
+        let mut report = DesktopReport::new("install", Path::new("somewhere"), false);
         report.change("Did a thing");
         report.warn("Mind this");
         let text = report.render(false).expect("text");
@@ -1609,6 +1813,7 @@ mod tests {
                 no_startup: false,
                 no_path: false,
                 music_only: false,
+                dry_run: false,
             })
         );
 
@@ -1622,6 +1827,7 @@ mod tests {
             "--no-startup",
             "--no-path",
             "--music-only",
+            "--dry-run",
             "--json",
         ])
         .expect("full install");
@@ -1635,6 +1841,7 @@ mod tests {
                 no_startup: true,
                 no_path: true,
                 music_only: true,
+                dry_run: true,
             })
         );
 
@@ -1644,13 +1851,17 @@ mod tests {
             "--install-dir",
             "apps/tube",
             "--keep-binaries",
+            "--dry-run",
+            "--json",
         ])
         .expect("uninstall");
+        assert!(removal.json);
         assert_eq!(
             removal.command,
             Some(CliCommand::Uninstall {
                 install_dir: Some("apps/tube".into()),
                 keep_binaries: true,
+                dry_run: true,
             })
         );
         assert!(CliArgs::try_parse_from(["rytm", "uninstall", "--in-place"]).is_err());

@@ -146,6 +146,7 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
                 no_startup,
                 no_path,
                 music_only,
+                dry_run,
             } => {
                 let report = desktop_install::install(&desktop_install::InstallOptions {
                     install_dir,
@@ -154,6 +155,7 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
                     no_startup,
                     no_path,
                     music_only,
+                    dry_run,
                 })?;
                 println!("{}", report.render(args.json)?);
                 return Ok(());
@@ -161,23 +163,29 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
             cli::CliCommand::Uninstall {
                 install_dir,
                 keep_binaries,
+                dry_run,
             } => {
-                let instance_pid = read_instance_info(&data_dir)
-                    .ok()
-                    .flatten()
-                    .map(|info| info.pid);
-                if runtime
-                    .block_on(forward_command(&data_dir, &InstanceCommand::Quit))
-                    .is_ok_and(|reply| reply.ok)
-                {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while instance_pid.is_some_and(is_process_alive) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(50));
+                if !dry_run {
+                    let instance_pid = read_instance_info(&data_dir)
+                        .ok()
+                        .flatten()
+                        .map(|info| info.pid);
+                    if runtime
+                        .block_on(forward_command(&data_dir, &InstanceCommand::Quit))
+                        .is_ok_and(|reply| reply.ok)
+                    {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while instance_pid.is_some_and(is_process_alive)
+                            && Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                     }
                 }
                 let report = desktop_install::uninstall(&desktop_install::UninstallOptions {
                     install_dir,
                     keep_binaries,
+                    dry_run,
                 })?;
                 println!("{}", report.render(args.json)?);
                 return Ok(());

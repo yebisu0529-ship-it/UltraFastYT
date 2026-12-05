@@ -107,6 +107,8 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/player/next", post(player_next))
         .route("/api/player/prev", post(player_prev))
         .route("/api/player/seek", post(player_seek))
+        .route("/api/player/sync-position", post(player_sync_position))
+        .route("/api/queue/play-next", post(player_play_next))
         .route("/api/player/volume", post(player_volume))
         .route("/api/player/eq", post(player_eq))
         .route("/api/player/ab-loop", post(player_ab_loop))
@@ -177,6 +179,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         )
         .route("/api/ai/oauth/start", post(ai_start_oauth))
         .route("/api/ai/run", post(ai_run))
+        .route("/api/ai/cancel", post(ai_cancel))
         .route("/api/ai/test", post(ai_test_connection))
         .route("/api/ai/ollama/models", get(ai_list_ollama_models))
         // UI command bridge & MCP
@@ -982,6 +985,26 @@ async fn player_play_file(
     Ok(Json(state.backend.play_local_file(body.path).await?))
 }
 
+async fn player_sync_position(
+    State(state): State<Arc<ServerState>>,
+    Json(request): Json<crate::SyncPositionRequest>,
+) -> Result<Json<Value>, BackendError> {
+    state.backend.sync_position(request).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayNextBody {
+    track: rytm_core::Track,
+}
+
+async fn player_play_next(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<PlayNextBody>,
+) -> Result<Json<QueueState>, BackendError> {
+    Ok(Json(state.backend.play_next(body.track).await?))
+}
+
 async fn player_queue(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<QueueState>, BackendError> {
@@ -1368,6 +1391,8 @@ async fn ai_start_oauth(
 #[derive(Debug, Deserialize)]
 struct AiRunBody {
     prompt: String,
+    run_id: Option<String>,
+    provider: Option<String>,
 }
 
 async fn ai_run(
@@ -1377,7 +1402,25 @@ async fn ai_run(
     if body.prompt.trim().is_empty() {
         return Err(BackendError::bad_request("prompt must not be empty"));
     }
-    Ok(Json(state.backend.ai_run(body.prompt).await?))
+    Ok(Json(
+        state
+            .backend
+            .ai_run(body.prompt, body.run_id, body.provider)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct AiCancelBody {
+    run_id: Option<String>,
+}
+
+async fn ai_cancel(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<AiCancelBody>,
+) -> Result<Json<Value>, BackendError> {
+    let cancelled = state.backend.ai_cancel(body.run_id).await?;
+    Ok(Json(json!({ "ok": true, "cancelled": cancelled })))
 }
 
 async fn ai_test_connection(
@@ -1696,6 +1739,120 @@ mod route_tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn player_routes_accept_play_next_and_sync_position() {
+        let app = app();
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/queue/play-next",
+                &json!({ "track": track_json("t1") }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["items"][0]["id"], "t1");
+        assert!(json_of(&bytes)["current_index"].is_null());
+
+        let (status, _, _) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/player/play",
+                &json!({ "track": track_json("t1") }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for id in ["t2", "t3"] {
+            let (status, _, bytes) = call(
+                &app,
+                json_req(
+                    "POST",
+                    "/api/queue/play-next",
+                    &json!({ "track": track_json(id) }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json_of(&bytes)["current_index"], 0);
+            assert_eq!(json_of(&bytes)["items"][1]["id"], id);
+        }
+
+        let (status, _, _) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/player/sync-position",
+                &json!({ "is_playing": false }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _, bytes) = call(
+            &app, json_req("POST", "/api/player/sync-position", &json!({
+                "position_ms": 8_000, "duration_ms": 10_000, "buffered_ms": 11_000, "is_playing": false,
+            })),
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes), json!({ "ok": true }));
+        let (_, _, bytes) = call(&app, req("GET", "/api/player/state")).await;
+        let snap = json_of(&bytes);
+        assert_eq!(snap["current_track"]["id"], "t1");
+        assert_eq!(snap["position_ms"], 8_000);
+        assert_eq!(snap["buffered_ms"], 10_000);
+        assert_eq!(snap["status"]["state"], "paused");
+
+        let (status, _, _) = call(&app, req("DELETE", "/api/player/queue")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/player/sync-position",
+                &json!({ "position_ms": 9_000 }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, bytes) = call(&app, req("GET", "/api/player/state")).await;
+        let snap = json_of(&bytes);
+        assert!(snap["current_track"].is_null());
+        assert_eq!(snap["position_ms"], 0);
+        assert_eq!(snap["duration_ms"], 0);
+        assert_eq!(snap["buffered_ms"], 0);
+    }
+
+    #[tokio::test]
+    async fn ai_run_and_cancel_routes_forward_the_request_options() {
+        let app = app();
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/ai/run",
+                &json!({
+                    "prompt": "What is playing?", "run_id": "ui-request-1", "provider": "ollama",
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let result = json_of(&bytes);
+        assert_eq!(result["provider"], "ollama");
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(steps.iter().all(|step| step["run_id"] == "ui-request-1"));
+        assert_eq!(steps.last().unwrap()["kind"], "final");
+
+        for body in [json!({ "run_id": "missing" }), json!({})] {
+            let (status, _, bytes) = call(&app, json_req("POST", "/api/ai/cancel", &body)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json_of(&bytes), json!({ "ok": true, "cancelled": false }));
+        }
     }
 
     #[tokio::test]
