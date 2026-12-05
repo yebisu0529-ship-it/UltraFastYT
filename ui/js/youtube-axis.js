@@ -3,6 +3,9 @@
 
   const RATES = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
   const QUALITY_OPTIONS = ["auto", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
+  const MAX_STREAM_RETRIES = 3;
+  const STREAM_STALL_MS = 9000;
+  const CANVAS_CLICK_EXCLUSIONS = "#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytTopBar, #ytStatsOverlay, #ytErrorOverlay, button, select, input, a";
   const SYNC_CFG = {
     deadbandMinMs: 25,
     softMaxMs: 150,
@@ -71,6 +74,74 @@
     return text;
   }
 
+  function parseYouTubeInput(raw) {
+    const text = String(raw || "").trim();
+    const videoId = /^[A-Za-z0-9_-]{11}$/;
+    if (videoId.test(text)) return { id: text, startMs: null };
+
+    let url;
+    try {
+      url = new URL(/^https?:\/\//i.test(text) ? text : 'https://' + text);
+    } catch (_) {
+      return null;
+    }
+    const host = url.hostname.replace(/^www\./, "");
+    const [route, pathId] = url.pathname.split("/").slice(1);
+    let id;
+    if (host === "youtu.be") {
+      id = route;
+    } else if (["youtube.com", "m.youtube.com", "music.youtube.com"].includes(host)) {
+      if (route === "watch") id = url.searchParams.get("v");
+      else if (["shorts", "embed", "live"].includes(route)) id = pathId;
+    }
+    if (!id || !videoId.test(id)) return null;
+
+    const time = url.searchParams.get("t") ?? url.searchParams.get("start")
+      ?? new URLSearchParams(url.hash.slice(1)).get("t");
+    const parts = time?.trim().match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s?)?$/i);
+    if (!parts?.slice(1).some(Boolean)) return { id, startMs: null };
+    const [, hours = 0, minutes = 0, seconds = 0] = parts;
+    const startMs = Math.round((Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds)) * 1000);
+    return { id, startMs: Number.isSafeInteger(startMs) ? startMs : null };
+  }
+
+  function formatPublishedDate(text) {
+    if (!/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(text) || !Number.isFinite(Date.parse(text))) return text;
+    const date = new Date(text.slice(0, 10) + "T00:00:00Z");
+    return new Intl.DateTimeFormat(RYTM.i18n?.getLocale?.(), { dateStyle: "medium", timeZone: "UTC" }).format(date);
+  }
+
+  function uniqueCaptionTracks(tracks) {
+    const byLanguage = new Map();
+    for (const track of tracks) {
+      const lang = track.lang_code.toLowerCase();
+      const previous = byLanguage.get(lang);
+      if (!previous || (previous.is_asr && !track.is_asr)) byLanguage.set(lang, track);
+    }
+    return [...byLanguage.values()];
+  }
+
+  function captionTrackLabel(track) {
+    const name = track.name || track.lang_code;
+    return track.is_asr && !/(自動生成|auto[- ]generated|\(auto\))/i.test(name)
+      ? name + " (Auto)"
+      : name;
+  }
+
+  function abLoopRange(pendingA, position, duration) {
+    let a = Math.min(pendingA, position);
+    let b = Math.max(a + 1000, pendingA, position);
+    if (duration > 0) {
+      b = Math.min(b, duration);
+      a = Math.max(0, Math.min(a, b - Math.min(1000, duration)));
+    }
+    return [a, b];
+  }
+
+  function contextMenuLabel() {
+    return tr("yt_context_menu", RYTM.i18n?.getLocale?.() === "ja" ? "プレーヤーメニュー" : "Player menu");
+  }
+
   function normalizeQuality(raw) {
     const s = String(raw || "1080p").trim().toLowerCase();
     return QUALITY_OPTIONS.includes(s) ? s : "1080p";
@@ -109,6 +180,7 @@
 
   async function probeMediaCapability(fmt) {
     const fam = codecFamily(fmt);
+    const height = Math.max(16, Number(fmt.height) || 1080);
     const defaultMime = fam === "vp9"
       ? 'video/webm; codecs="vp9"'
       : fam === "av01"
@@ -122,10 +194,10 @@
     if (mime && !/codecs\s*=/i.test(mime) && codec) {
       mime = `${mime}; codecs="${codec}"`;
     }
-    const contentType = mime || defaultMime;
+    const vp9 = height > 1080 ? "vp09.00.51.08" : "vp09.00.41.08";
+    const contentType = (mime || defaultMime).replace(/(codecs\s*=\s*["']?(?:[^"';]*,\s*)?)vp9(?=\s*["',;]|$)/i, (_match, prefix) => prefix + vp9);
 
     const width = Math.max(16, Number(fmt.width) || 1920);
-    const height = Math.max(16, Number(fmt.height) || 1080);
     const fps = Math.max(1, Number(fmt.fps) || 30);
     const cacheKey = `${contentType}|${width}x${height}@${fps}`;
     const cached = MEDIA_CAPABILITY_CACHE.get(cacheKey);
@@ -310,6 +382,11 @@
       this.videoMeta = null;
       this.loadingVideoId = null;
       this.loadSeq = 0;
+      this.qualitySeq = 0;
+      this.cancelQualityStage = null;
+      this.searchSeq = 0;
+      this.backendPlay = null;
+      this.recovery = { attempts: 0, retryTimer: null, label: null, stallTimers: new Map() };
 
       this.homeSections = [];
       this.homeLoaded = false;
@@ -341,6 +418,7 @@
         candidates: [],
         candidateIdx: 0,
         activeFormat: null,
+        activeQuality: "1080p",
         preferredQuality: "1080p",
         videoMode: "muxed_browser",
         audioOnly: false,
@@ -363,6 +441,7 @@
         tracks: [],
         enabled: false,
         activeLang: null,
+        requestSeq: 0,
         cues: [],
         vttBlobUrl: null,
         lastText: ""
@@ -388,6 +467,7 @@
       this.videoElRef = null;
       this.companionAudioEl = null;
       this.companionVideoId = null;
+      this.handoffPending = false;
       this.loopSingle = false;
       this.streamPrefetchInflight = new Set();
       this.scrubbing = false;
@@ -406,6 +486,7 @@
       this.pointerInControls = false;
       this.bezelTimer = null;
       this.clickPlayTimer = null;
+      this.suppressNextCanvasClick = false;
       this.sampleCanvas = document.createElement("canvas");
       this.sampleCanvas.width = 24;
       this.sampleCanvas.height = 14;
@@ -432,7 +513,7 @@
         RYTM.api?.ipc?.("fullscreen", { enabled: active });
         const frame = this.root?.querySelector("#ytPlayerFrame");
         if (frame) frame.classList.toggle("is-fullscreen", active);
-        if (active) this.closeContextMenu();
+        this.closeMenus();
         this.wakePlayerControls();
         this.syncFullscreenUi(active);
       };
@@ -440,22 +521,29 @@
       document.addEventListener("webkitfullscreenchange", onFullscreenChange);
 
       document.addEventListener("pointerdown", (e) => {
-        if (this.settingsOpen) {
-          const inMenu = e.target?.closest?.("#ytSettingsMenu, #ytSettingsBtn, #ytRatePill, #ytAbPill");
-          if (!inMenu) this.closeSettingsMenu();
-        }
-        if (this.contextMenuOpen) {
-          const inCtx = e.target?.closest?.("#ytContextMenu");
-          if (!inCtx) this.closeContextMenu();
+        this.suppressNextCanvasClick = false;
+        const settingsDismissed = this.settingsOpen &&
+          !e.target?.closest?.("#ytSettingsMenu, #ytSettingsBtn, #ytRatePill, #ytAbPill");
+        const contextDismissed = this.contextMenuOpen && !e.target?.closest?.("#ytContextMenu");
+        if (settingsDismissed) this.closeSettingsMenu();
+        if (contextDismissed) this.closeContextMenu();
+        const frame = this.root?.querySelector("#ytPlayerFrame");
+        if ((settingsDismissed || contextDismissed) && e.button === 0 && frame?.contains(e.target) &&
+            !e.target?.closest?.(CANVAS_CLICK_EXCLUSIONS)) {
+          this.suppressNextCanvasClick = true;
+          clearTimeout(this.clickPlayTimer);
         }
       }, true);
 
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && (this.settingsOpen || this.contextMenuOpen)) {
-          e.preventDefault();
-          e.stopPropagation();
-          this.closeMenus({ restoreFocus: true });
-        }
+        if (e.key !== "Escape") return;
+        if (this.settingsOpen) this.closeSettingsMenu({ restoreFocus: true });
+        else if (this.contextMenuOpen) this.closeContextMenu();
+        else if (this.statsOpen) this.toggleStatsForNerds(false);
+        else if (this.isPlayerFullscreen()) this.toggleFullscreen();
+        else return;
+        e.preventDefault();
+        e.stopPropagation();
       }, true);
     }
 
@@ -538,6 +626,8 @@
 
     async activate(initialVideoId, startPositionMs = null, opts = {}) {
       if (!this.root) return;
+      if (opts.notifyBackend === false && initialVideoId && this.backendPlay?.seq === this.loadSeq &&
+          initialVideoId !== this.currentVideo?.id) return;
       this.bindApiEventsOnce();
       if (!this.root.querySelector(".yt-axis")) {
         this.renderShell();
@@ -560,7 +650,8 @@
         if (this.currentVideo && this.currentVideo.id === initialVideoId) {
           this.setTab("cinema");
           const videoEl = this.getVideoEl();
-          if (!RYTM.api.previewMode && videoEl && !videoEl.getAttribute("src")) {
+          if (!RYTM.api.previewMode && videoEl && !videoEl.hasAttribute("src") && !this.stream.audioOnly) {
+            this.loadingVideoId = initialVideoId;
             this.resolveAndBindVideo(initialVideoId, startPositionMs, this.loadSeq);
           } else if (typeof startPositionMs === "number" && Math.abs(this.getCurrentPositionMs() - startPositionMs) > 350) {
             this.seekToMs(startPositionMs, { notifyBackend: false });
@@ -585,7 +676,9 @@
     deactivate() {
       this.disconnectHomeObserver();
       this.closeMenus();
-      this.stopStatsLoop();
+      this.toggleStatsForNerds(false);
+      ++this.qualitySeq;
+      this.cancelQualityStage?.();
       clearTimeout(this.idleTimer);
       clearTimeout(this.bezelTimer);
       clearTimeout(this.clickPlayTimer);
@@ -597,6 +690,8 @@
       this.previewPlaying = false;
       clearInterval(this.previewTick);
       if (!this.cornerMiniActive) {
+        if (this.recovery.retryTimer !== null && videoEl) this.releaseMediaSource(videoEl);
+        this.clearStreamRecovery();
         this.stopSyncLoop();
         this.stopAudioTap();
         this.stopCompanionAudio({ clearSrc: false });
@@ -664,7 +759,7 @@
         if (this.sync.anchor && this.sync.anchor.media_id === this.currentVideo?.id) {
           return this.sync.anchor.running;
         }
-        return isPlayingState(this.latestSnapshot);
+        return this.latestSnapshot?.current_video?.id === this.currentVideo?.id && isPlayingState(this.latestSnapshot);
       }
       const videoEl = this.getVideoEl();
       return Boolean(videoEl && !videoEl.paused);
@@ -674,6 +769,7 @@
       if (RYTM.api.previewMode) {
         return Math.floor(this.previewPosMs);
       }
+      if (this.stream.pendingSeekMs !== null) return this.stream.pendingSeekMs;
       if (this.isSyncedNative() && this.sync.anchor && this.sync.anchor.media_id === this.currentVideo?.id) {
         const a = this.sync.anchor;
         if (a.running) {
@@ -693,7 +789,7 @@
 
     getDurationMs() {
       const videoEl = this.getVideoEl();
-      if (!RYTM.api.previewMode && videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      if (!RYTM.api.previewMode && this.isCurrentMedia(videoEl) && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
         return Math.floor(videoEl.duration * 1000);
       }
       return this.currentVideo?.duration_ms || 0;
@@ -735,16 +831,35 @@
     }
 
     async loadVideoById(id, startPositionMs = null, { notifyBackend = true, videoHint = null } = {}) {
-      if (this.currentVideo && this.currentVideo.id !== id) {
-        this.saveCurrentProgress(true);
-      }
+      const previousSeq = this.loadSeq;
       const seq = ++this.loadSeq;
+      ++this.qualitySeq;
+      this.cancelQualityStage?.();
+      if (this.currentVideo?.id !== id) this.saveCurrentProgress(true, previousSeq);
+      this.clearStreamRecovery();
+      this.recovery.attempts = 0;
+      this.stopSyncLoop();
+      const oldEl = this.getVideoEl();
+      if (oldEl) {
+        this.releaseMediaSource(oldEl);
+        delete oldEl.dataset.videoId;
+        oldEl.dataset.loadSeq = String(seq);
+        oldEl.querySelectorAll("track").forEach((track) => track.remove());
+      }
+      this.stopCompanionAudio({ clearSrc: true });
+      if (this.captions.vttBlobUrl) URL.revokeObjectURL(this.captions.vttBlobUrl);
+      this.captions.vttBlobUrl = null;
+      clearInterval(this.previewTick);
+      this.previewPlaying = false;
+      clearTimeout(this.clickPlayTimer);
+      this.suppressNextCanvasClick = false;
       this.loadingVideoId = id;
       this.closeMenus();
       this.skippedUuids.clear();
       this.pendingA = null;
       this.abLoop = null;
       this.sponsorSegments = [];
+      this.sync.anchor = null;
       this.sync.driftStreak = 0;
       this.sync.endedReportedEpoch = null;
       this.stream.catalog = null;
@@ -752,8 +867,7 @@
       this.stream.candidateIdx = 0;
       this.stream.activeFormat = null;
       this.stream.audioOnly = false;
-      this.stream.triedGenericFallback = false;
-      this.stopCompanionAudio({ clearSrc: true });
+      this.lastProgressSaveAt = 0;
       const resumedMs = (startPositionMs === null || startPositionMs === undefined)
         ? this.getResumeMs(id)
         : null;
@@ -776,7 +890,7 @@
         this.prefetchAbort = null;
       }
 
-      const seed = videoHint || this.findKnownVideo(id) || {
+      const seed = (videoHint?.id === id ? videoHint : this.findKnownVideo(id)) || {
         id,
         title: tr("yt_loading_video", "Loading video..."),
         channel: "",
@@ -816,15 +930,15 @@
       this.startGlowLoop();
 
       if (notifyBackend) {
-        RYTM.api.play({
-          video: seed,
-          video_id: id,
-          axis: "youtube",
-          position_ms: Math.round(this.stream.pendingSeekMs)
-        }).then((snap) => {
-          if (seq !== this.loadSeq || !snap) return;
-          this.onBackendState(snap);
-        }).catch(() => {});
+        const command = { video: seed, video_id: id, axis: "youtube", position_ms: Math.round(initialPosMs) };
+        const promise = (this.backendPlay?.promise ?? Promise.resolve()).then(async () => {
+          if (seq !== this.loadSeq) return;
+          const snap = await RYTM.api.play(command);
+          if (seq === this.loadSeq && snap) this.onBackendState(snap);
+        }).catch(() => {}).finally(() => {
+          if (this.backendPlay?.seq === seq) this.backendPlay = null;
+        });
+        this.backendPlay = { seq, promise };
       }
 
       // Launch stream binding, video details, and SponsorBlock concurrently.
@@ -832,6 +946,7 @@
 
       RYTM.api.getYoutubeVideo(id).then((details) => {
         if (seq !== this.loadSeq || !details || !details.video) return;
+        if (details.video.id !== id) return;
         this.currentVideo = details.video;
         this.related = Array.isArray(details.related) ? details.related : [];
         this.videoMeta = {
@@ -840,10 +955,8 @@
           is_live: Boolean(details.is_live || details.video.is_live)
         };
         if (Array.isArray(details.captions) && details.captions.length && !this.captions.tracks.length) {
-          this.captions.tracks = details.captions;
-          this.syncCaptionControls();
+          this.setCaptionTracks(details.captions);
         }
-        this.loadingVideoId = null;
         this.syncCinemaMetaDom();
         this.renderScrubMarkers();
         this.renderDrawerBody();
@@ -851,7 +964,6 @@
         this.prefetchTopRelated();
       }).catch((err) => {
         if (seq !== this.loadSeq) return;
-        this.loadingVideoId = null;
         this.hooks.toast && this.hooks.toast("error", err?.message || "Failed to load video details");
       });
 
@@ -913,67 +1025,37 @@
     }
 
     async resolveAndBindVideo(id, startPositionMs, seq) {
-      if (RYTM.api.previewMode) {
-        try {
-          const catalog = await RYTM.api.getYoutubeStreams(id);
-          if (seq !== this.loadSeq) return;
-          this.stream.catalog = catalog;
-          if (Array.isArray(catalog?.captions) && catalog.captions.length) {
-            this.captions.tracks = catalog.captions;
-            this.syncCaptionControls();
-          }
-          const ranked = await rankStreamCandidates(catalog?.formats, this.stream.preferredQuality, this.stream.videoMode);
-          if (seq !== this.loadSeq) return;
-          this.stream.candidates = ranked;
-          this.stream.activeFormat = ranked[0]?.format || null;
-        } catch (_) {}
-        if (seq !== this.loadSeq) return;
-        this.loadingVideoId = null;
-        this.bindPreviewStream(startPositionMs);
-        return;
-      }
-
-      // Cache hit: bind <video> immediately without a network round-trip.
-      const cachedCatalog = this.getCachedStreamCatalog(id);
-      if (cachedCatalog) {
-        const cachedRanked = await rankStreamCandidates(
-          cachedCatalog?.formats,
-          this.stream.preferredQuality,
-          this.stream.videoMode
-        );
-        if (seq !== this.loadSeq) return;
-        this.stream.catalog = cachedCatalog;
-        if (Array.isArray(cachedCatalog?.captions) && cachedCatalog.captions.length && !this.captions.tracks.length) {
-          this.captions.tracks = cachedCatalog.captions;
-          this.syncCaptionControls();
-        }
-        this.stream.candidates = cachedRanked;
-        this.stream.candidateIdx = 0;
-        this.loadingVideoId = null;
-        this.bindCandidateAt(0, startPositionMs, seq);
-        return;
-      }
-
+      let catalog = this.getCachedStreamCatalog(id);
       let ranked = [];
       try {
-        const catalog = await RYTM.api.getYoutubeStreams(id);
+        if (!catalog) catalog = await RYTM.api.getYoutubeStreams(id);
         if (seq !== this.loadSeq) return;
         this.cacheStreamCatalog(id, catalog);
         this.stream.catalog = catalog;
-        if (Array.isArray(catalog?.captions) && catalog.captions.length) {
-          this.captions.tracks = catalog.captions;
-          this.syncCaptionControls();
-        }
-        ranked = await rankStreamCandidates(catalog?.formats, this.stream.preferredQuality, this.stream.videoMode);
-        if (seq !== this.loadSeq) return;
+        if (catalog?.captions?.length) this.setCaptionTracks(catalog.captions);
+
+        let quality;
+        let mode;
+        do {
+          quality = this.stream.preferredQuality;
+          mode = this.stream.videoMode;
+          ranked = await rankStreamCandidates(catalog?.formats, quality, mode);
+          if (seq !== this.loadSeq) return;
+        } while (quality !== this.stream.preferredQuality || mode !== this.stream.videoMode);
       } catch (_) {
         if (seq !== this.loadSeq) return;
       }
 
       this.stream.candidates = ranked;
-      this.stream.candidateIdx = 0;
+      this.stream.activeQuality = this.stream.preferredQuality;
       this.loadingVideoId = null;
-      this.bindCandidateAt(0, startPositionMs, seq);
+      const position = this.stream.pendingSeekMs ?? startPositionMs;
+      if (RYTM.api.previewMode) {
+        this.stream.activeFormat = ranked[0]?.format || null;
+        this.bindPreviewStream(position);
+      } else {
+        this.bindCandidateAt(0, position, seq);
+      }
     }
 
     bindPreviewStream(startPositionMs) {
@@ -984,7 +1066,9 @@
       clearInterval(this.previewTick);
       this.stopSyncLoop();
       this.stopAudioTap();
-      videoEl.removeAttribute("src");
+      videoEl.dataset.videoId = this.currentVideo.id;
+      videoEl.dataset.loadSeq = String(this.loadSeq);
+      this.stream.pendingSeekMs = null;
       if (previewPoster) previewPoster.classList.remove("hidden");
       this.setOverlayState({ loading: false, error: null });
 
@@ -993,10 +1077,6 @@
       this.syncPlayPauseUi();
       this.syncVolumeUi();
       this.syncQualityUi();
-
-      if (this.captions.enabled) {
-        this.loadActiveCaptions();
-      }
 
       this.previewTick = setInterval(() => {
         if (!this.previewPlaying || !this.currentVideo) return;
@@ -1013,36 +1093,78 @@
       this.updateTimelineHud();
     }
 
+    isCurrentMedia(el, seq = this.loadSeq) {
+      return Boolean(this.currentVideo && el?.dataset.loadSeq === String(seq) &&
+        el.dataset.videoId === this.currentVideo.id &&
+        (el === this.getVideoEl() || el === this.companionAudioEl));
+    }
+
+    releaseMediaSource(el) {
+      el.pause();
+      if (el.hasAttribute("src")) {
+        el.removeAttribute("src");
+        el.load();
+      }
+    }
+
+    replaceVideoElement(oldEl, nextEl, seq, keepTracks = false) {
+      const parent = oldEl.parentNode;
+      if (!parent) return false;
+      this.stopSyncLoop();
+      this.stopAudioTap();
+      this.audioTap.source?.disconnect();
+      this.audioTap.source = null;
+      this.clearStallWatchdog(oldEl);
+      if (keepTracks) {
+        oldEl.querySelectorAll("track").forEach((track) => nextEl.appendChild(track));
+      }
+      nextEl.dataset.loadSeq = String(seq);
+      nextEl.dataset.videoId = this.currentVideo.id;
+      nextEl.id = oldEl.id;
+      parent.replaceChild(nextEl, oldEl);
+      this.videoElRef = nextEl;
+      this.releaseMediaSource(oldEl);
+      nextEl.querySelectorAll("track").forEach((track) => { track.track.mode = "hidden"; });
+      this.bindVideoElementEvents(nextEl);
+      return true;
+    }
+
     bindCandidateAt(idx, startPositionMs, seq, preservePlayState = true) {
       if (seq !== this.loadSeq || !this.currentVideo) return;
-      const videoEl = this.getVideoEl();
-      const previewPoster = this.root?.querySelector("#ytPreviewPoster");
-      if (!videoEl) return;
-      if (previewPoster) previewPoster.classList.add("hidden");
+      const oldEl = this.getVideoEl();
+      if (!oldEl) return;
+      // Separate elements keep queued media events tied to their original source.
+      const videoEl = document.createElement("video");
+      videoEl.className = oldEl.className;
+      videoEl.playsInline = true;
+      videoEl.preload = "auto";
+      if (!this.replaceVideoElement(oldEl, videoEl, seq, true)) return;
+
+      this.root?.querySelector("#ytPreviewPoster")?.classList.add("hidden");
       clearInterval(this.previewTick);
 
       const candidate = this.stream.candidates[idx] || null;
+      const genericQuality = this.recovery.attempts > 0 ? "360p" : this.stream.preferredQuality;
+      const genericHeight = qualityTargetHeight(genericQuality);
       this.stream.candidateIdx = idx;
-      this.stream.activeFormat = candidate?.format || null;
+      this.stream.activeFormat = candidate?.format || (this.stream.catalog?.formats?.length
+        ? { is_muxed: genericHeight <= 360 && this.stream.catalog.formats.some((format) => format.is_muxed && format.height <= genericHeight) }
+        : null);
       this.stream.audioOnly = false;
       this.stream.pendingSeekMs = typeof startPositionMs === "number" ? Math.max(0, startPositionMs) : 0;
       this.stream.pendingAutoplay = preservePlayState;
 
-      const url = this.buildCandidateStreamUrl(candidate);
-
       this.applyAudioOwnershipToElement(videoEl);
-      this.setOverlayState({ loading: true, error: null });
+      this.setOverlayState({ loading: true });
       this.syncQualityUi();
+      this.syncModeBadgeUi();
       this.syncVolumeUi();
 
-      if (this.captions.enabled) {
-        this.loadActiveCaptions();
-      }
-
       setMediaPlaybackRate(videoEl, this.playbackRate);
-      videoEl.src = url;
+      videoEl.src = this.buildCandidateStreamUrl(candidate, genericQuality);
       videoEl.load();
-      this.syncCompanionAudioForFormat(videoEl, this.stream.pendingSeekMs || 0);
+      this.syncCompanionAudioForFormat(videoEl, this.stream.pendingSeekMs);
+      this.seekCompanionAudio(this.stream.pendingSeekMs / 1000);
       this.startSyncLoop();
     }
 
@@ -1055,51 +1177,58 @@
       );
     }
 
-    ensureCompanionAudioEl() {
-      if (this.companionAudioEl && this.companionAudioEl.isConnected) {
-        return this.companionAudioEl;
-      }
-      let audio = document.getElementById("ytCompanionAudio");
-      if (!audio) {
-        audio = document.createElement("audio");
-        audio.id = "ytCompanionAudio";
-        audio.preload = "auto";
-        audio.style.display = "none";
-        document.body.appendChild(audio);
-      }
-      if (!audio.dataset.rytmBound) {
-        audio.dataset.rytmBound = "1";
-        audio.addEventListener("loadedmetadata", () => {
-          const videoEl = this.getVideoEl();
-          const targetSec = videoEl && Number.isFinite(videoEl.currentTime)
-            ? videoEl.currentTime
-            : ((this.stream.pendingSeekMs || 0) / 1000);
-          if (targetSec > 0 && Number.isFinite(audio.duration)) {
-            audio.currentTime = Math.min(audio.duration, targetSec);
-          }
-          if (videoEl) this.syncCompanionAudioState(videoEl);
-        });
-        audio.addEventListener("canplay", () => {
-          const videoEl = this.getVideoEl();
-          if (videoEl) this.syncCompanionAudioState(videoEl);
-        });
-      }
+    ensureCompanionAudioEl(startPositionMs) {
+      if (this.companionAudioEl?.isConnected) return this.companionAudioEl;
+      const audio = document.createElement("audio");
+      audio.id = "ytCompanionAudio";
+      audio.preload = "auto";
+      audio.style.display = "none";
+      audio.dataset.loadSeq = String(this.loadSeq);
+      audio.dataset.videoId = this.currentVideo.id;
+      document.body.appendChild(audio);
       this.companionAudioEl = audio;
+      this.companionVideoId = this.currentVideo.id;
+
+      const on = (event, handler) => audio.addEventListener(event, () => {
+        if (this.isCurrentMedia(audio) && this.companionVideoId === this.currentVideo.id &&
+            !this.stream.audioOnly && this.recovery.retryTimer === null) handler();
+      });
+      on("loadedmetadata", () => {
+        this.seekCompanionAudio(startPositionMs / 1000);
+        this.syncCompanionAudioState(this.getVideoEl());
+      });
+      on("canplay", () => {
+        this.clearStallWatchdog(audio);
+        const videoEl = this.getVideoEl();
+        if (videoEl?.readyState >= 2) this.stream.pendingSeekMs = null;
+        this.maybeAutoplayVideo(videoEl);
+        this.syncCompanionAudioState(videoEl);
+        this.syncBufferingOverlay(videoEl);
+      });
+      on("playing", () => {
+        this.clearStallWatchdog(audio);
+        this.syncBufferingOverlay(this.getVideoEl());
+      });
+      on("waiting", () => this.watchForStall(audio));
+      on("stalled", () => this.watchForStall(audio));
+      on("timeupdate", () => this.noteMediaProgress(audio));
+      on("error", () => this.handleVideoLoadError(audio));
+      audio.addEventListener("pause", () => this.clearStallWatchdog(audio));
+      audio.addEventListener("emptied", () => this.clearStallWatchdog(audio));
       return audio;
     }
 
     stopCompanionAudio({ clearSrc = true } = {}) {
-      const audio = this.companionAudioEl || document.getElementById("ytCompanionAudio");
+      const audio = this.companionAudioEl;
       if (!audio) return;
-      try { audio.pause(); } catch (_) {}
+      this.clearStallWatchdog(audio);
       if (clearSrc) {
         this.companionVideoId = null;
-        try {
-          if (audio.hasAttribute("src")) {
-            audio.removeAttribute("src");
-            audio.load();
-          }
-        } catch (_) {}
+        this.companionAudioEl = null;
+        this.releaseMediaSource(audio);
+        audio.remove();
+      } else {
+        audio.pause();
       }
     }
 
@@ -1108,46 +1237,34 @@
         this.stopCompanionAudio({ clearSrc: true });
         return;
       }
-      const audio = this.ensureCompanionAudioEl();
-      const targetUrl = RYTM.api.audioStreamUrl(this.currentVideo.id);
-      const targetId = this.currentVideo.id;
-      const alreadyLoaded = this.companionVideoId === targetId && audio.getAttribute("src") === targetUrl;
-      audio.defaultMuted = false;
+      const audio = this.ensureCompanionAudioEl(startPositionMs);
       audio.muted = Boolean(this.volumeState.muted);
-      audio.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
-      setMediaPlaybackRate(audio, this.playbackRate || 1.0);
-      if (!alreadyLoaded) {
-        this.companionVideoId = targetId;
-        audio.src = targetUrl;
+      audio.volume = this.volumeState.volume;
+      setMediaPlaybackRate(audio, this.playbackRate);
+      if (!audio.hasAttribute("src")) {
+        audio.src = RYTM.api.audioStreamUrl(this.currentVideo.id);
         audio.load();
-      } else if (Number.isFinite(audio.duration) && startPositionMs > 0 && Math.abs((audio.currentTime || 0) - startPositionMs / 1000) > 0.35) {
-        audio.currentTime = Math.min(audio.duration, startPositionMs / 1000);
       }
-      if (videoEl) this.syncCompanionAudioState(videoEl);
+      this.syncCompanionAudioState(videoEl);
+    }
+
+    seekCompanionAudio(seconds) {
+      const audio = this.companionAudioEl;
+      if (!this.shouldUseCompanionAudio() || !this.isCurrentMedia(audio) || audio.readyState < 1) return;
+      audio.currentTime = Number.isFinite(audio.duration) ? Math.min(audio.duration, seconds) : seconds;
     }
 
     syncCompanionAudioState(videoEl) {
-      if (!this.shouldUseCompanionAudio() || !videoEl) return;
-      const audio = this.ensureCompanionAudioEl();
-      if (!audio.getAttribute("src")) return;
-      audio.muted = Boolean(this.volumeState.muted);
-      audio.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
-      setMediaPlaybackRate(audio, this.playbackRate || 1.0);
-      if (
-        Number.isFinite(videoEl.currentTime) &&
-        audio.readyState >= 1 &&
-        Math.abs((audio.currentTime || 0) - videoEl.currentTime) > 0.35
-      ) {
-        const clamped = Number.isFinite(audio.duration)
-          ? Math.min(audio.duration, Math.max(0, videoEl.currentTime))
-          : Math.max(0, videoEl.currentTime);
-        try { audio.currentTime = clamped; } catch (_) {}
-      }
-      const shouldPlay = !videoEl.paused && !videoEl.ended && videoEl.readyState >= 2;
+      const audio = this.companionAudioEl;
+      if (!videoEl || !this.shouldUseCompanionAudio() || !this.isCurrentMedia(audio)) return;
+      const shouldPlay = this.recovery.retryTimer === null && !this.stream.audioOnly &&
+        !videoEl.paused && !videoEl.ended && videoEl.readyState >= 2;
       if (shouldPlay && audio.paused) {
-        audio.play().catch(() => {});
+        audio.play().catch((err) => {
+          if (err?.name !== "AbortError" && !videoEl.paused) this.handleVideoLoadError(audio);
+        });
       } else if (!shouldPlay && !audio.paused) {
-        try { audio.pause(); } catch (_) {}
+        audio.pause();
       }
     }
 
@@ -1162,6 +1279,12 @@
         videoEl.defaultMuted = true;
         videoEl.muted = true;
         this.stopAudioTap();
+        const audio = this.companionAudioEl;
+        if (this.isCurrentMedia(audio)) {
+          audio.muted = this.volumeState.muted;
+          audio.volume = this.volumeState.volume;
+          setMediaPlaybackRate(audio, this.playbackRate);
+        }
       } else {
         videoEl.defaultMuted = false;
         videoEl.muted = Boolean(this.volumeState.muted);
@@ -1171,55 +1294,40 @@
     }
 
     async changeQuality(nextQuality) {
+      const qualitySeq = ++this.qualitySeq;
+      this.cancelQualityStage?.();
       const normalized = normalizeQuality(nextQuality);
       this.stream.preferredQuality = normalized;
-      if (this.hooks.onQualityChange) {
-        this.hooks.onQualityChange(normalized);
-      }
-      if (!this.currentVideo) return;
+      this.hooks.onQualityChange?.(normalized);
+      if (!this.currentVideo || !this.stream.catalog?.formats?.length) return;
 
-      const exactPosMs = this.getCurrentPositionMs();
-      const wasPlaying = this.isBackendOrLocalPlaying();
       const seq = this.loadSeq;
-      const prevItag = this.stream.activeFormat?.itag ?? null;
+      const candidates = await rankStreamCandidates(this.stream.catalog.formats, normalized, this.stream.videoMode);
+      if (seq !== this.loadSeq || qualitySeq !== this.qualitySeq || !candidates.length) return;
 
-      if (this.stream.catalog?.formats?.length) {
-        const ranked = await rankStreamCandidates(
-          this.stream.catalog.formats,
-          normalized,
-          this.stream.videoMode
-        );
-        if (seq !== this.loadSeq) return;
-        this.stream.candidates = ranked;
-        this.stream.activeFormat = ranked[0]?.format || null;
-      }
-
-      this.syncQualityUi();
-      if (RYTM.api.previewMode) return;
-
-      const desiredCandidate = this.stream.candidates[0] || null;
-      const desired = desiredCandidate?.format || null;
-      if (prevItag && desired?.itag && prevItag === desired.itag) return;
-
-      // Glitch-free switch: stage the new stream on a hidden element while the current
-      // <video> keeps playing, then swap once the staged stream is ready to paint.
-      const liveEl = this.getVideoEl();
-      if (
-        liveEl &&
-        !this.cornerMiniActive &&
-        !this.scrubbing &&
-        liveEl.readyState >= 1 &&
-        liveEl.getAttribute("src")
-      ) {
+      const desired = candidates[0].format;
+      if (RYTM.api.previewMode || desired.itag === this.stream.activeFormat?.itag) {
+        this.stream.candidates = candidates;
         this.stream.candidateIdx = 0;
-        const swapped = await this.stageQualitySwap(desiredCandidate, wasPlaying, seq);
-        if (swapped) return;
+        this.stream.activeQuality = normalized;
+        this.stream.activeFormat = desired;
+        this.syncQualityUi();
+        this.syncModeBadgeUi();
+        return;
       }
 
-      this.bindCandidateAt(0, exactPosMs, seq, wasPlaying);
+      const videoEl = this.getVideoEl();
+      if (!this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null) return;
+      const label = formatQualityLabel(normalized);
+      const ja = RYTM.i18n?.getLocale?.() === "ja";
+      this.showBezel(tr("yt_quality_switching", ja ? "{quality} に切替中..." : "Switching to {quality}...", { quality: label }));
+      const swapped = await this.stageQualitySwap(candidates, normalized, seq, qualitySeq);
+      if (!swapped && seq === this.loadSeq && qualitySeq === this.qualitySeq) {
+        this.showBezel(tr("yt_quality_switch_error", ja ? "画質を切り替えられませんでした" : "Could not switch quality"));
+      }
     }
 
-    buildCandidateStreamUrl(candidate) {
+    buildCandidateStreamUrl(candidate, genericQuality = this.stream.preferredQuality) {
       const fmt = candidate?.format || null;
       if (fmt?.itag) {
         return RYTM.api.videoStreamUrl(this.currentVideo.id, {
@@ -1227,84 +1335,76 @@
           quality: fmt.height ? `${fmt.height}p` : this.stream.preferredQuality
         });
       }
-      return RYTM.api.videoStreamUrl(this.currentVideo.id, { quality: this.stream.preferredQuality });
+      return RYTM.api.videoStreamUrl(this.currentVideo.id, { quality: genericQuality });
     }
 
-    async stageQualitySwap(candidate, wasPlaying, seq) {
+    async stageQualitySwap(candidates, quality, seq, qualitySeq) {
       const oldEl = this.getVideoEl();
-      const frame = this.root?.querySelector("#ytPlayerFrame");
-      if (!oldEl || !frame || !this.currentVideo || !candidate?.format?.itag) return false;
+      const parent = oldEl?.parentNode;
+      const candidate = candidates[0];
+      if (!parent || !candidate?.format?.itag) return false;
 
       const stage = document.createElement("video");
       stage.className = oldEl.className;
       stage.playsInline = true;
       stage.preload = "auto";
-      stage.muted = true; // muted staging sidesteps autoplay policy; ownership re-applied after the swap
-      stage.src = this.buildCandidateStreamUrl(candidate);
-      stage.load();
+      stage.muted = true;
 
+      const usable = () => stage.readyState >= 2 && stage.videoWidth > 0 && !stage.seeking;
       const ready = await new Promise((resolve) => {
-        let settled = false;
-        const finish = (ok) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(ok);
-        };
+        const events = ["loadeddata", "canplay", "seeked"];
+        const onReady = () => { if (usable()) finish(true); };
+        const onError = () => finish(false);
         const onMeta = () => {
-          const targetSec = this.getCurrentPositionMs() / 1000;
-          if (Number.isFinite(stage.duration) && stage.duration > 0) {
-            stage.currentTime = Math.min(stage.duration, Math.max(0, targetSec));
+          if (Number.isFinite(stage.duration)) {
+            stage.currentTime = Math.min(stage.duration, this.getCurrentPositionMs() / 1000);
           }
         };
-        const onData = () => finish(true);
+        const finish = (ok) => {
+          clearTimeout(timer);
+          stage.removeEventListener("loadedmetadata", onMeta);
+          stage.removeEventListener("error", onError);
+          events.forEach((event) => stage.removeEventListener(event, onReady));
+          this.cancelQualityStage = null;
+          if (!ok) this.releaseMediaSource(stage);
+          resolve(ok);
+        };
+        const timer = setTimeout(() => finish(usable()), 4500);
+        this.cancelQualityStage = onError;
         stage.addEventListener("loadedmetadata", onMeta);
-        stage.addEventListener("loadeddata", onData);
-        stage.addEventListener("canplay", onData);
-        stage.addEventListener("error", () => finish(false));
-        const timer = setTimeout(() => finish(stage.readyState >= 2 && stage.videoWidth > 0), 4500);
+        stage.addEventListener("error", onError);
+        events.forEach((event) => stage.addEventListener(event, onReady));
+        stage.src = this.buildCandidateStreamUrl(candidate);
+        stage.load();
       });
 
-      const usable = ready && stage.readyState >= 2 && stage.videoWidth > 0;
-      if (seq !== this.loadSeq || !usable) {
-        try { stage.pause(); } catch (_) {}
-        try { stage.removeAttribute("src"); stage.load(); } catch (_) {}
-        stage.remove();
+      if (!ready || seq !== this.loadSeq || qualitySeq !== this.qualitySeq ||
+          oldEl !== this.getVideoEl() || oldEl.parentNode !== parent || this.scrubbing) {
+        this.releaseMediaSource(stage);
         return false;
       }
 
-      // Re-align accurately to the live position right before the swap.
-      const targetSec = this.getCurrentPositionMs() / 1000;
-      if (Number.isFinite(stage.duration) && stage.duration > 0) {
-        stage.currentTime = Math.min(stage.duration, Math.max(0, targetSec));
-      }
-      setMediaPlaybackRate(stage, this.playbackRate || 1.0);
-      if (wasPlaying || this.stream.pendingAutoplay) stage.play().catch(() => {});
+      const positionMs = this.getCurrentPositionMs();
+      const wasPlaying = !oldEl.paused || (oldEl.readyState < 2 && this.stream.pendingAutoplay);
+      if (Number.isFinite(stage.duration)) stage.currentTime = Math.min(stage.duration, positionMs / 1000);
+      setMediaPlaybackRate(stage, this.playbackRate);
 
-      frame.replaceChild(stage, oldEl);
-      stage.id = "ytVideoEl";
-      this.videoElRef = stage;
-      oldEl.querySelectorAll("track").forEach((t) => stage.appendChild(t));
-      stage.querySelectorAll("track").forEach((t) => { if (t.track) t.track.mode = "hidden"; });
-      this.applyAudioOwnershipToElement(stage);
-      this.syncCompanionAudioForFormat(stage, this.getCurrentPositionMs());
+      if (!this.replaceVideoElement(oldEl, stage, seq, true)) {
+        this.releaseMediaSource(stage);
+        return false;
+      }
+      this.stream.candidates = candidates;
+      this.stream.candidateIdx = 0;
+      this.stream.activeFormat = candidate.format;
+      this.stream.activeQuality = quality;
       this.stream.pendingSeekMs = null;
-      if (wasPlaying) this.stream.pendingAutoplay = true;
-      try { oldEl.cancelVideoFrameCallback?.(this.sync.rvfcId); } catch (_) {}
-      this.bindVideoElementEvents(stage);
+      this.stream.pendingAutoplay = wasPlaying;
+      this.sync.driftStreak = 0;
+      this.applyAudioOwnershipToElement(stage);
+      this.syncCompanionAudioForFormat(stage, positionMs);
       this.startSyncLoop();
-
-      // Release the replaced element and its WebAudio tap.
-      this.stopAudioTap();
-      if (this.audioTap.source) {
-        try { this.audioTap.source.disconnect(); } catch (_) {}
-        this.audioTap.source = null;
-      }
-      try { oldEl.pause(); } catch (_) {}
-      try { oldEl.removeAttribute("src"); oldEl.load(); } catch (_) {}
-      oldEl.remove();
-
-      this.setOverlayState({ loading: false, error: null });
+      this.maybeAutoplayVideo(stage);
+      this.syncBufferingOverlay(stage);
       this.syncQualityUi();
       this.syncVolumeUi();
       this.syncPlayPauseUi();
@@ -1314,41 +1414,108 @@
       return true;
     }
 
-    handleVideoLoadError() {
-      const seq = this.loadSeq;
+    clearStallWatchdog(el) {
+      clearTimeout(this.recovery.stallTimers.get(el)?.timer);
+      this.recovery.stallTimers.delete(el);
+    }
+
+    clearStreamRecovery() {
+      for (const el of this.recovery.stallTimers.keys()) this.clearStallWatchdog(el);
+      clearTimeout(this.recovery.retryTimer);
+      this.recovery.retryTimer = null;
+      this.recovery.label = null;
+    }
+
+    watchForStall(el) {
+      if (el.paused || el.ended || this.recovery.stallTimers.has(el)) return;
+      const position = el.currentTime;
+      const timer = setTimeout(() => {
+        this.clearStallWatchdog(el);
+        if (this.isCurrentMedia(el) && !el.paused && !el.ended && Math.abs(el.currentTime - position) < 0.05) {
+          this.handleVideoLoadError(el, { stalled: true });
+        }
+      }, STREAM_STALL_MS);
+      this.recovery.stallTimers.set(el, { timer, position });
+      if (el.readyState < 3) this.setOverlayState({ loading: true });
+    }
+
+    noteMediaProgress(el) {
+      const stall = this.recovery.stallTimers.get(el);
+      if (!stall || Math.abs(el.currentTime - stall.position) < 0.05) return;
+      this.clearStallWatchdog(el);
+      this.syncBufferingOverlay(this.getVideoEl());
+    }
+
+    syncBufferingOverlay(videoEl) {
+      if (this.stream.audioOnly || this.recovery.retryTimer !== null) return;
+      const audio = this.shouldUseCompanionAudio() ? this.companionAudioEl : null;
+      const loading = videoEl?.readyState < 2 || Boolean(audio && audio.readyState < 2) ||
+        [...this.recovery.stallTimers.keys()].some((el) => el.readyState < 3);
+      if (!loading) this.recovery.label = null;
+      this.setOverlayState({ loading });
+    }
+
+    handleVideoLoadError(el, { stalled = false } = {}) {
       const videoEl = this.getVideoEl();
-      if (!videoEl || !videoEl.getAttribute("src")) return;
+      if (!this.isCurrentMedia(el) || !videoEl || this.stream.audioOnly || this.recovery.retryTimer !== null) return;
 
-      const resumeMs = this.getCurrentPositionMs();
-      const nextIdx = this.stream.candidateIdx + 1;
-      if (nextIdx < this.stream.candidates.length) {
-        this.bindCandidateAt(nextIdx, resumeMs, seq, this.isBackendOrLocalPlaying());
+      const seq = this.loadSeq;
+      const resumeMs = this.stream.pendingSeekMs ?? this.getCurrentPositionMs();
+      const wasPlaying = this.stream.pendingAutoplay || !videoEl.paused;
+      this.clearStreamRecovery();
+      ++this.qualitySeq;
+      this.cancelQualityStage?.();
+      this.stream.pendingSeekMs = resumeMs;
+      this.stream.pendingAutoplay = wasPlaying;
+      videoEl.pause();
+      this.stopCompanionAudio({ clearSrc: false });
+
+      if (this.recovery.attempts >= MAX_STREAM_RETRIES) {
+        this.stream.audioOnly = true;
+        this.stream.pendingAutoplay = false;
+        this.stopSyncLoop();
+        this.releaseMediaSource(videoEl);
+        this.stopCompanionAudio({ clearSrc: true });
+        const msg = this.isSyncedNative()
+          ? tr("yt_audio_only_synced", "Video stream unavailable. Native audio continues playing.")
+          : tr("yt_video_error", "Video stream failed to load.");
+        this.setOverlayState({ error: msg });
+        this.syncPlayPauseUi();
         return;
       }
 
-      // If candidates exhausted (or catalog failed), try one unpinned generic fallback before failing.
-      if (!this.stream.triedGenericFallback) {
-        this.stream.triedGenericFallback = true;
-        const hasCatalogMuxed = Boolean(this.stream.catalog?.formats?.some((f) => f && f.is_muxed));
-        this.stream.candidates.push({
-          format: { height: 0, codec: "avc1", is_muxed: hasCatalogMuxed },
-          capability: { supported: true }
-        });
-        this.bindCandidateAt(this.stream.candidates.length - 1, resumeMs, seq, this.isBackendOrLocalPlaying());
-        return;
-      }
+      const attempt = ++this.recovery.attempts;
+      const ja = RYTM.i18n?.getLocale?.() === "ja";
+      this.recovery.label = tr("yt_retry_progress", ja ? "ストリームを再試行中 ({attempt}/{max})..." : "Retrying stream ({attempt}/{max})...", {
+        attempt, max: MAX_STREAM_RETRIES
+      });
+      this.setOverlayState({ loading: true });
+      const companionFailed = el === this.companionAudioEl;
+      this.recovery.retryTimer = setTimeout(() => {
+        if (seq !== this.loadSeq) return;
+        this.recovery.retryTimer = null;
+        const position = this.stream.pendingSeekMs ?? resumeMs;
+        if (companionFailed) {
+          this.stopCompanionAudio({ clearSrc: true });
+          if (!videoEl.error) {
+            this.syncCompanionAudioForFormat(videoEl, position);
+            return;
+          }
+        }
 
-      this.stream.audioOnly = true;
-      this.stopSyncLoop();
-      this.stopCompanionAudio({ clearSrc: true });
-      const msg = this.isSyncedNative()
-        ? tr("yt_audio_only_synced", "Video stream unavailable — Native Rust audio continues playing.")
-        : tr("yt_video_error", "Video stream failed to load.");
-      this.setOverlayState({ loading: false, error: msg });
+        let idx = this.stream.candidateIdx;
+        if (!stalled && !companionFailed) {
+          if (idx + 1 < this.stream.candidates.length && attempt < MAX_STREAM_RETRIES) idx++;
+          else if (this.stream.candidates[idx]?.format?.itag) idx = this.stream.candidates.length;
+        }
+        this.bindCandidateAt(idx, position, seq, this.stream.pendingAutoplay);
+      }, 250 * (2 ** (attempt - 1)));
     }
 
     onBackendState(snap) {
       if (!snap) return;
+      const axis = RYTM.api.normalizeAxis(snap.axis);
+      if (axis === "youtube" && this.currentVideo && snap.current_video?.id !== this.currentVideo.id) return;
       this.latestSnapshot = snap;
 
       if (typeof snap.volume === "number") {
@@ -1364,8 +1531,7 @@
         this.sync.syncEpoch = snap.sync_epoch;
       }
 
-      const axis = RYTM.api.normalizeAxis(snap.axis);
-      if (axis === "youtube") {
+      if (axis === "youtube" && this.currentVideo) {
         const nextMode = snap.video_mode || this.stream.videoMode || "muxed_browser";
         const modeChanged = nextMode !== this.stream.videoMode;
         this.stream.videoMode = nextMode;
@@ -1385,7 +1551,8 @@
         const videoEl = this.getVideoEl();
         if (videoEl && !RYTM.api.previewMode) {
           this.applyAudioOwnershipToElement(videoEl);
-          if (this.isSyncedNative()) {
+          const canPlay = this.isCurrentMedia(videoEl) && !this.stream.audioOnly && this.recovery.retryTimer === null;
+          if (this.isSyncedNative() && canPlay) {
             const shouldPlay = isPlayingState(snap);
             if (shouldPlay && videoEl.paused) {
               // Latch autoplay so media load events resume as soon as data is available.
@@ -1395,7 +1562,7 @@
               videoEl.pause();
               this.stream.pendingAutoplay = false;
             }
-          } else if (snap.current_video && this.currentVideo && snap.current_video.id === this.currentVideo.id) {
+          } else if (canPlay) {
             const snapState = normalizeSnapState(snap);
             if (snapState && snapState !== this.lastMirroredMuxedState) {
               this.lastMirroredMuxedState = snapState;
@@ -1404,9 +1571,7 @@
                 if (!videoEl.paused) videoEl.pause();
               } else if (isPlayingState(snap)) {
                 this.stream.pendingAutoplay = true;
-                if (videoEl.paused && videoEl.readyState >= 1) {
-                  videoEl.play().catch(() => {});
-                }
+                if (videoEl.readyState >= 2) this.maybeAutoplayVideo(videoEl);
               }
             }
           }
@@ -1418,14 +1583,19 @@
             });
           } else if (modeChanged && this.stream.catalog?.formats?.length && this.currentVideo && nextMode !== "audio_only") {
             const seq = this.loadSeq;
+            const qualitySeq = this.qualitySeq;
             const curItag = this.stream.activeFormat?.itag;
             const resumeMs = this.getCurrentPositionMs();
             const playing = isPlayingState(snap);
             rankStreamCandidates(this.stream.catalog.formats, this.stream.preferredQuality, nextMode).then((ranked) => {
-              if (seq !== this.loadSeq || !ranked.length) return;
+              if (seq !== this.loadSeq || qualitySeq !== this.qualitySeq || !ranked.length ||
+                  !this.isCurrentMedia(videoEl) || this.recovery.retryTimer !== null) return;
               this.stream.candidates = ranked;
               if (ranked[0]?.format?.itag && ranked[0].format.itag !== curItag) {
                 this.bindCandidateAt(0, resumeMs, seq, playing);
+              } else {
+                this.stream.candidateIdx = 0;
+                this.syncCompanionAudioForFormat(videoEl, resumeMs);
               }
             }).catch(() => {});
           }
@@ -1458,7 +1628,7 @@
 
       if (this.isSyncedNative()) {
         const videoEl = this.getVideoEl();
-        if (videoEl) {
+        if (this.isCurrentMedia(videoEl) && !this.stream.audioOnly && this.recovery.retryTimer === null) {
           if (frame.running && videoEl.paused) {
             // Latch autoplay so media load events resume as soon as data is available.
             this.stream.pendingAutoplay = true;
@@ -1476,10 +1646,11 @@
     startSyncLoop() {
       this.stopSyncLoop();
       const videoEl = this.getVideoEl();
-      if (!videoEl || RYTM.api.previewMode) return;
+      if (!this.isCurrentMedia(videoEl) || RYTM.api.previewMode) return;
 
       if (typeof videoEl.requestVideoFrameCallback === "function") {
         const onFrame = () => {
+          if (!this.isCurrentMedia(videoEl)) return;
           this.sync.rvfcId = videoEl.requestVideoFrameCallback(onFrame);
           this.runSyncStep(videoEl);
         };
@@ -1488,8 +1659,7 @@
 
       // Lightweight fallback / paused-state reconciler.
       this.sync.fallbackTimer = setInterval(() => {
-        if (!this.isSyncedNative()) return;
-        if (typeof videoEl.requestVideoFrameCallback !== "function" || videoEl.paused) {
+        if (typeof videoEl.requestVideoFrameCallback !== "function" || (this.isSyncedNative() && videoEl.paused)) {
           this.runSyncStep(videoEl);
         }
       }, 120);
@@ -1506,29 +1676,35 @@
     }
 
     runSyncStep(videoEl) {
-      if (!this.isSyncedNative() || !this.currentVideo || !this.sync.anchor) return;
-      if (this.sync.anchor.media_id !== this.currentVideo.id) return;
-      if (videoEl.readyState < 2 || this.scrubbing) return;
+      if (!this.isCurrentMedia(videoEl) || videoEl.readyState < 2 || videoEl.seeking || this.scrubbing ||
+          this.stream.audioOnly || this.recovery.retryTimer !== null) return;
 
-      const now = performance.now();
+      const native = this.isSyncedNative();
       const anchor = this.sync.anchor;
-      const targetMs = anchor.running
-        ? anchor.media_pts_ms + (now - anchor.receivedPerfMs) * (anchor.rate || this.playbackRate || 1.0)
-        : anchor.media_pts_ms;
-
-      if (this.abLoop && targetMs >= this.abLoop[1]) {
-        this.seekToMs(this.abLoop[0]);
-        return;
+      const audio = this.companionAudioEl;
+      const now = performance.now();
+      let targetMs;
+      if (native) {
+        if (anchor?.media_id !== this.currentVideo.id) return;
+        targetMs = anchor.media_pts_ms;
+        if (anchor.running) targetMs += (now - anchor.receivedPerfMs) * (anchor.rate || this.playbackRate);
+        if (this.abLoop && targetMs >= this.abLoop[1]) {
+          this.seekToMs(this.abLoop[0]);
+          return;
+        }
+        if (this.checkSponsorBlock(targetMs)) return;
+      } else {
+        if (!this.shouldUseCompanionAudio() || !this.isCurrentMedia(audio) ||
+            audio.readyState < 2 || audio.paused || audio.seeking || videoEl.paused) return;
+        targetMs = audio.currentTime * 1000;
       }
-
-      if (this.checkSponsorBlock(targetMs)) return;
 
       const videoMs = (videoEl.currentTime || 0) * 1000;
       const driftMs = targetMs - videoMs;
       const fps = Math.max(15, Number(this.stream.activeFormat?.fps) || 30);
       const deadbandMs = Math.max(SYNC_CFG.deadbandMinMs, 500 / fps);
 
-      if (!anchor.running) {
+      if (native && !anchor.running) {
         if (!videoEl.paused) videoEl.pause();
         if (Math.abs(driftMs) > deadbandMs && now - this.sync.lastHardSeekAt >= SYNC_CFG.hardSeekCooldownMs) {
           videoEl.currentTime = Math.max(0, targetMs / 1000);
@@ -1550,7 +1726,7 @@
         if (Math.abs(videoEl.playbackRate - this.playbackRate) > 0.001) {
           setMediaPlaybackRate(videoEl, this.playbackRate);
         }
-      } else if (Math.abs(driftMs) < SYNC_CFG.softMaxMs) {
+      } else if (Math.abs(driftMs) < (native ? SYNC_CFG.softMaxMs : 200)) {
         this.sync.driftStreak = 0;
         if (now - this.sync.lastNudgeAt >= SYNC_CFG.nudgeIntervalMs) {
           const factor = 1 + Math.max(-SYNC_CFG.nudgeMax, Math.min(SYNC_CFG.nudgeMax, driftMs / 1200));
@@ -1566,11 +1742,11 @@
           this.sync.lastHardSeekAt = now;
         }
       }
-      this.updateTimelineHud();
+      if (native) this.updateTimelineHud();
     }
 
     ensureAudioTap() {
-      if (RYTM.api.previewMode || this.isSyncedNative()) return;
+      if (RYTM.api.previewMode || this.isSyncedNative() || this.shouldUseCompanionAudio()) return;
       const videoEl = this.getVideoEl();
       if (!videoEl || videoEl.paused) return;
 
@@ -1584,11 +1760,11 @@
           this.audioTap.analyser.fftSize = 128;
           this.audioTap.analyser.smoothingTimeConstant = 0.72;
           this.audioTap.bins = new Uint8Array(this.audioTap.analyser.frequencyBinCount);
+          this.audioTap.analyser.connect(this.audioTap.ctx.destination);
         }
         if (!this.audioTap.source) {
           this.audioTap.source = this.audioTap.ctx.createMediaElementSource(videoEl);
           this.audioTap.source.connect(this.audioTap.analyser);
-          this.audioTap.analyser.connect(this.audioTap.ctx.destination);
         }
         if (this.audioTap.ctx.state === "suspended") {
           this.audioTap.ctx.resume().catch(() => {});
@@ -1631,7 +1807,7 @@
     }
 
     togglePlayPause() {
-      if (!this.currentVideo) return;
+      if (!this.currentVideo || this.stream.audioOnly) return;
       if (RYTM.api.previewMode) {
         this.previewPlaying = !this.previewPlaying;
         this.syncPlayPauseUi();
@@ -1639,22 +1815,26 @@
       }
       if (this.isSyncedNative()) {
         const playing = this.isBackendOrLocalPlaying();
+        const seq = this.loadSeq;
+        this.stream.pendingAutoplay = !playing;
         (playing ? RYTM.api.pause() : RYTM.api.resume())
-          .then((snap) => snap && this.onBackendState(snap))
+          .then((snap) => { if (seq === this.loadSeq && snap) this.onBackendState(snap); })
           .catch(() => {});
         const videoEl = this.getVideoEl();
         if (videoEl) {
           if (playing && !videoEl.paused) videoEl.pause();
-          else if (!playing && videoEl.paused) videoEl.play().catch(() => {});
+          else if (!playing && videoEl.paused) this.maybeAutoplayVideo(videoEl);
         }
         return;
       }
       const videoEl = this.getVideoEl();
       if (!videoEl) return;
       if (videoEl.paused) {
-        videoEl.play().catch(() => {});
+        this.stream.pendingAutoplay = true;
+        this.maybeAutoplayVideo(videoEl);
         RYTM.api.resume().catch(() => {});
       } else {
+        this.stream.pendingAutoplay = false;
         videoEl.pause();
         RYTM.api.pause().catch(() => {});
       }
@@ -1665,9 +1845,11 @@
       const clamped = Math.max(0, Math.min(dur, Math.round(ms)));
       const videoEl = this.getVideoEl();
 
-      if (videoEl && !RYTM.api.previewMode && Number.isFinite(videoEl.duration)) {
+      if (this.isCurrentMedia(videoEl) && !RYTM.api.previewMode && Number.isFinite(videoEl.duration)) {
         videoEl.currentTime = clamped / 1000;
+        this.seekCompanionAudio(clamped / 1000);
       }
+      if (this.stream.pendingSeekMs !== null) this.stream.pendingSeekMs = clamped;
       this.previewPosMs = clamped;
 
       if (this.isSyncedNative()) {
@@ -1715,6 +1897,11 @@
 
     toggleMute() {
       this.setVolume(this.volumeState.volume, !this.volumeState.muted);
+      const ja = RYTM.i18n?.getLocale?.() === "ja";
+      this.showBezel(this.volumeState.muted
+        ? tr("yt_muted", ja ? "ミュート" : "Muted")
+        : tr("yt_unmuted", ja ? "ミュート解除" : "Unmuted"));
+      this.wakePlayerControls();
     }
 
     toggleLoopSingle() {
@@ -1778,19 +1965,43 @@
       this.syncTheaterUi();
     }
 
+    isPlayerFullscreen() {
+      const frame = this.root?.querySelector("#ytPlayerFrame");
+      return Boolean(frame && fullscreenElement() === frame);
+    }
+
+    async exitPlayerFullscreen() {
+      if (!this.isPlayerFullscreen()) return true;
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      try {
+        if (!exit) throw new Error("Fullscreen exit unavailable");
+        const result = exit.call(document);
+        if (result?.then) {
+          await result;
+        } else if (this.isPlayerFullscreen()) {
+          await new Promise((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              document.removeEventListener("webkitfullscreenchange", finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 1000);
+            document.addEventListener("webkitfullscreenchange", finish, { once: true });
+          });
+        }
+      } catch (err) {
+        this.hooks.toast?.("warn", err?.message || "Fullscreen exit unavailable");
+      }
+      return !this.isPlayerFullscreen();
+    }
+
     toggleFullscreen() {
       const frame = this.root?.querySelector("#ytPlayerFrame");
       if (!frame) return;
-      const entering = !fullscreenElement();
-      RYTM.api?.ipc?.("fullscreen", { enabled: entering });
+      if (this.isPlayerFullscreen()) return this.exitPlayerFullscreen();
       const request = frame.requestFullscreen || frame.webkitRequestFullscreen;
-      const exit = document.exitFullscreen || document.webkitExitFullscreen;
-      // Prefixed WebKit methods return undefined rather than a promise, so their results cannot be chained directly.
-      if (!entering) {
-        Promise.resolve(exit?.call(document)).catch((err) => {
-          this.hooks.toast?.("warn", err?.message || "Fullscreen exit unavailable");
-        });
-      } else if (request) {
+      if (request) {
+        RYTM.api?.ipc?.("fullscreen", { enabled: true });
         Promise.resolve(request.call(frame)).catch((err) => {
           this.hooks.toast?.("warn", err?.message || (RYTM.i18n?.getLocale?.() === "ja" ? "フルスクリーンに切り替えできません" : "Fullscreen is unavailable here"));
         });
@@ -1821,27 +2032,36 @@
       }
     }
 
-    async toggleCaptions(forceLang = null) {
-      const isJa = RYTM.i18n?.getLocale?.() === "ja";
-      if (forceLang !== null) {
-        this.captions.activeLang = forceLang;
-        this.captions.enabled = true;
-      } else {
-        this.captions.enabled = !this.captions.enabled;
+    setCaptionTracks(tracks) {
+      const previousLang = this.captions.activeLang;
+      this.captions.tracks = uniqueCaptionTracks(tracks);
+      this.selectCaptionLanguage();
+      this.syncCaptionControls();
+      if (this.captions.enabled && (!this.captions.cues.length || this.captions.activeLang !== previousLang)) {
+        this.loadActiveCaptions();
       }
+    }
+
+    selectCaptionLanguage() {
+      const { tracks, activeLang } = this.captions;
+      const locale = (RYTM.i18n?.getLocale?.() || "en").slice(0, 2);
+      const selected = tracks.find((track) => track.lang_code === activeLang)
+        || tracks.find((track) => track.lang_code.startsWith(locale)) || tracks[0];
+      this.captions.activeLang = selected?.lang_code || null;
+    }
+
+    async toggleCaptions(forceLang = null) {
+      this.captions.enabled = forceLang !== null || !this.captions.enabled;
+      if (forceLang !== null) this.captions.activeLang = forceLang;
+      ++this.captions.requestSeq;
       if (this.captions.enabled && !this.captions.tracks.length) {
         this.captions.enabled = false;
-        this.syncCaptionControls();
-        this.hooks.toast?.("info", isJa ? "この動画には利用可能な字幕がありません" : "No captions available for this video");
-        return;
+        const ja = RYTM.i18n?.getLocale?.() === "ja";
+        this.hooks.toast?.("info", ja ? "この動画には利用可能な字幕がありません" : "No captions available for this video");
       }
-      if (this.captions.enabled && !this.captions.activeLang && this.captions.tracks.length) {
-        const locale = (RYTM.i18n?.getLocale?.() || "en").slice(0, 2);
-        const preferred = this.captions.tracks.find((c) => c.lang_code.startsWith(locale)) || this.captions.tracks[0];
-        this.captions.activeLang = preferred.lang_code;
-      }
+      this.selectCaptionLanguage();
       this.syncCaptionControls();
-      if (this.captions.enabled && this.captions.activeLang) {
+      if (this.captions.enabled) {
         await this.loadActiveCaptions();
       } else {
         this.renderCaptionCue(this.getCurrentPositionMs());
@@ -1849,24 +2069,24 @@
     }
 
     async loadActiveCaptions() {
-      const v = this.currentVideo;
+      const id = this.currentVideo?.id;
       const lang = this.captions.activeLang;
-      if (!v || !lang) return;
+      if (!id || !lang) return;
       const seq = this.loadSeq;
+      const requestSeq = ++this.captions.requestSeq;
+      const isCurrent = () => seq === this.loadSeq && requestSeq === this.captions.requestSeq;
+      this.captions.cues = [];
+      this.renderCaptionCue(0);
       try {
         const vtt = await RYTM.api.request(
           "GET",
-          `/api/youtube/captions/${encodeURIComponent(v.id)}?lang=${encodeURIComponent(lang)}`
+          "/api/youtube/captions/" + encodeURIComponent(id) + "?lang=" + encodeURIComponent(lang)
         );
-        if (seq !== this.loadSeq) return;
+        if (!isCurrent()) return;
         this.captions.cues = parseVttCues(vtt);
         this.attachVttTrackToVideo(vtt, lang);
         this.renderCaptionCue(this.getCurrentPositionMs());
-      } catch (_) {
-        if (seq !== this.loadSeq) return;
-        this.captions.cues = [];
-        this.renderCaptionCue(0);
-      }
+      } catch (_) {}
     }
 
     attachVttTrackToVideo(vttText, lang) {
@@ -1929,11 +2149,19 @@
     }
 
     async triggerHandoffToMusic() {
-      if (!this.currentVideo) return;
+      const id = this.currentVideo?.id;
+      if (!id || this.handoffPending) return;
+      const seq = this.loadSeq;
       const posMs = this.getCurrentPositionMs();
-      this.deactivate();
-      if (typeof this.hooks.onHandoffToMusic === "function") {
-        await this.hooks.onHandoffToMusic(this.currentVideo.id, posMs);
+      this.handoffPending = true;
+      try {
+        if (this.isPlayerFullscreen() && !(await this.exitPlayerFullscreen())) return;
+        if (this.backendPlay) await this.backendPlay.promise;
+        if (seq !== this.loadSeq) return;
+        this.deactivate();
+        await this.hooks.onHandoffToMusic?.(id, posMs);
+      } finally {
+        this.handoffPending = false;
       }
     }
 
@@ -2039,9 +2267,13 @@
         bufAhead = `${Math.max(0, end - cur).toFixed(1)} s`;
       }
 
-      const driftText = (this.isSyncedNative() && this.sync.anchor && videoEl)
-        ? `${Math.round((this.getCurrentPositionMs() - (videoEl.currentTime || 0) * 1000))} ms`
-        : "n/a";
+      const audio = this.companionAudioEl;
+      let driftText = "n/a";
+      if (this.shouldUseCompanionAudio() && videoEl && this.isCurrentMedia(audio)) {
+        driftText = Math.round((audio.currentTime - videoEl.currentTime) * 1000) + " ms";
+      } else if (this.isSyncedNative() && this.sync.anchor?.media_id === v.id && videoEl) {
+        driftText = Math.round(this.getCurrentPositionMs() - videoEl.currentTime * 1000) + " ms";
+      }
 
       const rows = [
         ["Video ID", v.id || "-"],
@@ -2118,7 +2350,7 @@
         html = `
           <button class="yt-menu-header" type="button" data-menu-nav="home">${chevronLeft}<span>${escapeHtml(tr("yt_quality", "Quality"))}</span></button>
           ${QUALITY_OPTIONS.map((q) => {
-            const active = this.stream.preferredQuality === q;
+            const active = this.stream.activeQuality === q;
             const suffix = q === "auto" && activeFmt?.height ? ` (${activeFmt.height}p)` : "";
             return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-quality="${q}"><span>${escapeHtml(formatQualityLabel(q) + suffix)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
           }).join("")}
@@ -2130,7 +2362,7 @@
           <button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${!this.captions.enabled}" data-menu-cc="off"><span>${escapeHtml(tr("yt_subtitles_off", "Off"))}</span><span class="yt-menu-val">${!this.captions.enabled ? "✓" : ""}</span></button>
           ${this.captions.tracks.map((c) => {
             const active = this.captions.enabled && activeCode === c.lang_code;
-            const name = `${c.name || c.lang_code}${c.is_asr ? " (Auto)" : ""}`;
+            const name = captionTrackLabel(c);
             return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-cc="${escapeAttr(c.lang_code)}"><span>${escapeHtml(name)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
           }).join("")}
         `;
@@ -2139,16 +2371,16 @@
           ? tr("yt_speed_normal", "Normal")
           : `${Number(this.playbackRate.toFixed(2))}×`;
         const activeFmt = this.stream.activeFormat;
-        const qualVal = this.stream.preferredQuality === "auto" && activeFmt?.height
+        const qualVal = this.stream.activeQuality === "auto" && activeFmt?.height
           ? `${formatQualityLabel("auto")} (${activeFmt.height}p)`
-          : formatQualityLabel(this.stream.preferredQuality);
+          : formatQualityLabel(this.stream.activeQuality);
         const activeTrack = this.captions.tracks.find((c) => c.lang_code === this.captions.activeLang);
         const ccVal = !this.captions.tracks.length
           ? tr("yt_subtitles_none", "Unavailable")
-          : (this.captions.enabled ? (activeTrack?.name || this.captions.activeLang || tr("yt_on", "On")) : tr("yt_subtitles_off", "Off"));
+          : (this.captions.enabled ? (activeTrack ? captionTrackLabel(activeTrack) : tr("yt_on", "On")) : tr("yt_subtitles_off", "Off"));
         const abVal = this.abLoop
           ? `${fmtTime(this.abLoop[0])}-${fmtTime(this.abLoop[1])}`
-          : (this.pendingA !== null ? `A ${fmtTime(this.pendingA)} (${tr("yt_ab_set_b", "Set B")})` : tr("yt_ab_off", "Off"));
+          : (this.pendingA !== null ? `A ${fmtTime(this.pendingA)}` : tr("yt_ab_off", "Off"));
         const abActionLabel = this.abLoop
           ? tr("yt_ab_clear", "Clear A-B")
           : (this.pendingA !== null ? `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_b", "Set B")}` : `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_a", "Set A")}`);
@@ -2315,37 +2547,52 @@
     }
 
     async cycleAbLoop() {
-      const nowMs = this.getCurrentPositionMs();
-      const prevAb = this.abLoop ? [...this.abLoop] : null;
-      const prevPendingA = this.pendingA;
-      try {
-        if (this.abLoop) {
-          this.abLoop = null;
-          this.pendingA = null;
-          await RYTM.api.setAbLoop({ clear: true });
-        } else if (this.pendingA === null) {
-          this.pendingA = nowMs;
-        } else {
-          const a = Math.min(this.pendingA, nowMs);
-          const b = Math.max(this.pendingA + 1000, nowMs);
-          this.abLoop = [a, b];
-          this.pendingA = null;
-          await RYTM.api.setAbLoop({ a_ms: a, b_ms: b });
-        }
-      } catch (err) {
-        this.abLoop = prevAb;
-        this.pendingA = prevPendingA;
-        this.hooks.toast?.("error", err?.message || String(err));
+      const position = this.getCurrentPositionMs();
+      const previousRange = this.abLoop;
+      const previousA = this.pendingA;
+      const seq = this.loadSeq;
+      let command;
+      let label;
+      if (previousRange) {
+        this.abLoop = null;
+        command = { clear: true };
+        label = tr("yt_ab_loop", "A-B Loop") + " " + tr("yt_ab_off", "Off");
+      } else if (previousA === null) {
+        this.pendingA = position;
+        label = "A: " + fmtTime(position);
+      } else {
+        const [a, b] = abLoopRange(previousA, position, this.getDurationMs());
+        if (b <= a) return;
+        this.abLoop = [a, b];
+        this.pendingA = null;
+        command = { a_ms: a, b_ms: b };
+        label = "A-B: " + fmtTime(a) + "–" + fmtTime(b);
       }
+      const nextRange = this.abLoop;
+      this.closeSettingsMenu({ restoreFocus: true });
       this.syncAbLoopUi();
       this.renderScrubMarkers();
+      this.showBezel(label);
+      if (!command) return;
+      try {
+        await RYTM.api.setAbLoop(command);
+      } catch (err) {
+        if (seq !== this.loadSeq || this.abLoop !== nextRange || this.pendingA !== null) return;
+        this.abLoop = previousRange;
+        this.pendingA = previousA;
+        this.syncAbLoopUi();
+        this.renderScrubMarkers();
+        this.hooks.toast?.("error", err?.message || String(err));
+      }
     }
 
     cancelPendingAbLoop() {
       if (this.pendingA === null) return;
       this.pendingA = null;
+      this.closeSettingsMenu({ restoreFocus: true });
       this.syncAbLoopUi();
       this.renderScrubMarkers();
+      this.showBezel(tr("yt_ab_loop", "A-B Loop") + " " + tr("yt_ab_off", "Off"));
     }
 
     handleMediaKey(e) {
@@ -2356,12 +2603,6 @@
 
       const key = e.key;
       const lower = key.toLowerCase();
-
-      if (key === "Escape" && (this.settingsOpen || this.contextMenuOpen)) {
-        e.preventDefault();
-        this.closeMenus({ restoreFocus: true });
-        return true;
-      }
 
       if (key === " " || lower === "k") {
         e.preventDefault();
@@ -2479,7 +2720,7 @@
         this.showBezel(this.captions.enabled ? `${tr("yt_captions", "Captions")}: ${tr("yt_on", "On")}` : `${tr("yt_captions", "Captions")}: ${tr("yt_off", "Off")}`);
         return true;
       }
-      if (lower === "m" && !e.shiftKey) {
+      if (lower === "m" && e.shiftKey) {
         e.preventDefault();
         this.toggleMute();
         return true;
@@ -2690,7 +2931,7 @@
               </div>
 
               <div class="yt-settings-menu hidden" id="ytSettingsMenu" role="menu" aria-label="${escapeAttr(settingsLabel)}"></div>
-              <div class="yt-context-menu hidden" id="ytContextMenu" role="menu" aria-label="${escapeAttr(settingsLabel)}"></div>
+              <div class="yt-context-menu hidden" id="ytContextMenu" role="menu" aria-label="${escapeAttr(contextMenuLabel())}"></div>
 
               <div class="yt-player-controls" id="ytPlayerControls">
                 <div class="yt-scrubber" id="ytScrubber" role="slider" tabindex="0" aria-label="Seek timeline" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -2806,7 +3047,7 @@
       if (subEl) {
         const metaParts = [];
         if (v.view_count_text) metaParts.push(escapeHtml(v.view_count_text));
-        if (v.published_text) metaParts.push(escapeHtml(v.published_text));
+        if (v.published_text) metaParts.push(escapeHtml(formatPublishedDate(v.published_text)));
         if (this.videoMeta?.like_count_text) metaParts.push(`♥ ${escapeHtml(this.videoMeta.like_count_text)}`);
         if (this.videoMeta?.is_live) metaParts.push("LIVE");
         const chanId = v.channel_id || null;
@@ -2885,7 +3126,8 @@
       const retryBtn = this.root.querySelector("#ytRetryBtn");
       if (retryBtn) retryBtn.textContent = tr("yt_retry", "Retry Video");
       const loadLbl = this.root.querySelector("#ytLoadingLabel");
-      if (loadLbl) loadLbl.textContent = tr("yt_buffering", "Buffering stream...");
+      if (loadLbl) loadLbl.textContent = this.recovery.label || tr("yt_buffering", "Buffering stream...");
+      this.root.querySelector("#ytContextMenu")?.setAttribute("aria-label", contextMenuLabel());
 
       const drawerRel = this.root.querySelector('[data-drawer="related"]');
       const drawerCmt = this.root.querySelector('[data-drawer="comments"]');
@@ -2930,6 +3172,8 @@
       const loadEl = this.root?.querySelector("#ytLoadingOverlay");
       const errEl = this.root?.querySelector("#ytErrorOverlay");
       const errMsg = this.root?.querySelector("#ytErrorMsg");
+      const loadLabel = this.root?.querySelector("#ytLoadingLabel");
+      if (loadLabel) loadLabel.textContent = this.recovery.label || tr("yt_buffering", "Buffering stream...");
       if (loadEl) loadEl.classList.toggle("hidden", !loading);
       if (errEl) errEl.classList.toggle("hidden", !error);
       if (errMsg && error) errMsg.textContent = error;
@@ -3095,6 +3339,7 @@
         frame.addEventListener("pointerdown", () => this.wakePlayerControls());
         frame.addEventListener("focusin", () => this.wakePlayerControls());
         frame.addEventListener("mouseleave", () => {
+          this.pointerInControls = false;
           if (this.isBackendOrLocalPlaying() && !this.settingsOpen && !this.contextMenuOpen && !this.scrubbing) {
             clearTimeout(this.idleTimer);
             this.idleTimer = setTimeout(() => this.setControlsIdle(true), 500);
@@ -3103,7 +3348,11 @@
 
         frame.addEventListener("click", (e) => {
           if (e.button !== 0) return;
-          if (e.target.closest("#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytTopBar, #ytStatsOverlay, #ytRetryBtn, #ytErrorOverlay, button, select, input, a")) {
+          if (this.suppressNextCanvasClick) {
+            this.suppressNextCanvasClick = false;
+            return;
+          }
+          if (e.target.closest(CANVAS_CLICK_EXCLUSIONS)) {
             return;
           }
           if (this.settingsOpen || this.contextMenuOpen) {
@@ -3117,11 +3366,11 @@
             this.togglePlayPause();
             this.showBezel(willPlay ? "▶" : "❚❚");
             this.wakePlayerControls();
-          }, 210);
+          }, 250);
         });
 
         frame.addEventListener("dblclick", (e) => {
-          if (e.target.closest("#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytTopBar, #ytStatsOverlay, #ytRetryBtn, #ytErrorOverlay, button, select, input, a")) {
+          if (e.target.closest(CANVAS_CLICK_EXCLUSIONS)) {
             return;
           }
           clearTimeout(this.clickPlayTimer);
@@ -3151,7 +3400,6 @@
         if (!this.currentVideo) return;
         STREAM_CATALOG_CACHE.delete(this.currentVideo.id);
         const pos = this.getCurrentPositionMs();
-        this.stream.triedGenericFallback = false;
         this.loadVideoById(this.currentVideo.id, pos, { notifyBackend: true, videoHint: this.currentVideo });
       });
 
@@ -3219,14 +3467,19 @@
         scrubber.addEventListener("pointercancel", commitScrub);
         scrubber.addEventListener("pointerleave", () => hoverTip && hoverTip.classList.add("hidden"));
         scrubber.addEventListener("keydown", (e) => {
-          if (e.key === "ArrowLeft") { e.preventDefault(); this.seekByMs(-5000); }
-          else if (e.key === "ArrowRight") { e.preventDefault(); this.seekByMs(5000); }
-          else if (e.key === "Home") { e.preventDefault(); this.seekToMs(0); }
-          else if (e.key === "End") {
-            e.preventDefault();
-            const dur = this.getDurationMs();
-            if (dur > 0) this.seekToMs(Math.max(0, dur - 2000));
+          const key = e.key;
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (key === "ArrowLeft" || key === "ArrowRight") {
+            const delta = key === "ArrowLeft" ? -5000 : 5000;
+            this.seekByMs(delta);
+            this.showBezel(delta < 0 ? "-5s" : "+5s");
+          } else {
+            this.seekToMs(key === "Home" ? 0 : Math.max(0, this.getDurationMs() - 2000));
+            this.showBezel(fmtTime(this.getCurrentPositionMs()));
           }
+          this.wakePlayerControls();
         });
       }
 
@@ -3307,104 +3560,93 @@
 
     bindVideoElementEvents(videoEl) {
       if (!videoEl) return;
+      const on = (event, handler) => videoEl.addEventListener(event, () => {
+        if (this.isCurrentMedia(videoEl) && !this.stream.audioOnly && this.recovery.retryTimer === null) handler();
+      });
 
-      videoEl.addEventListener("loadedmetadata", () => {
+      on("loadedmetadata", () => {
         const seekMs = this.stream.pendingSeekMs;
         this.stream.pendingSeekMs = null;
-        if (typeof seekMs === "number" && seekMs > 0 && Number.isFinite(videoEl.duration)) {
+        if (seekMs > 0 && Number.isFinite(videoEl.duration)) {
           videoEl.currentTime = Math.min(videoEl.duration, seekMs / 1000);
         }
-        this.maybeAutoplayVideo(videoEl);
+        this.renderScrubMarkers();
         this.updateBufferedHud();
         this.updateTimelineHud();
       });
-
-      videoEl.addEventListener("loadeddata", () => {
-        // First frame is decodable: stop hiding the stage behind the loading overlay even
-        // while the synced backend still reports "loading".
-        this.setOverlayState({ loading: false, error: null });
+      on("loadeddata", () => {
         this.maybeAutoplayVideo(videoEl);
+        this.syncBufferingOverlay(videoEl);
         this.updateBufferedHud();
       });
-      videoEl.addEventListener("canplay", () => {
-        this.setOverlayState({ loading: false, error: null });
+      on("canplay", () => {
+        this.clearStallWatchdog(videoEl);
         this.maybeAutoplayVideo(videoEl);
         this.syncCompanionAudioState(videoEl);
+        this.syncBufferingOverlay(videoEl);
       });
-      videoEl.addEventListener("playing", () => {
-        this.setOverlayState({ loading: false, error: null });
+      on("playing", () => {
+        this.clearStallWatchdog(videoEl);
         this.syncPlayPauseUi();
         this.ensureAudioTap();
         this.syncCompanionAudioState(videoEl);
+        this.syncBufferingOverlay(videoEl);
       });
-      videoEl.addEventListener("waiting", () => {
-        if (!this.stream.audioOnly) this.setOverlayState({ loading: true, error: null });
-        this.syncCompanionAudioState(videoEl);
-      });
-      videoEl.addEventListener("stalled", () => {
-        if (!this.stream.audioOnly && videoEl.readyState < 3) {
-          this.setOverlayState({ loading: true, error: null });
-        }
-        this.syncCompanionAudioState(videoEl);
-      });
-      videoEl.addEventListener("progress", () => this.updateBufferedHud());
-      videoEl.addEventListener("timeupdate", () => {
+      on("waiting", () => this.watchForStall(videoEl));
+      on("stalled", () => this.watchForStall(videoEl));
+      on("progress", () => this.updateBufferedHud());
+      on("timeupdate", () => {
+        this.noteMediaProgress(videoEl);
         if (this.isSyncedNative()) return;
-        const posMs = Math.floor((videoEl.currentTime || 0) * 1000);
-        if (this.abLoop && posMs >= this.abLoop[1]) {
-          videoEl.currentTime = this.abLoop[0] / 1000;
-        }
-        this.syncCompanionAudioState(videoEl);
-        this.checkSponsorBlock(posMs);
-        this.updateTimelineHud();
-      });
-      videoEl.addEventListener("seeking", () => this.syncCompanionAudioState(videoEl));
-      videoEl.addEventListener("seeked", () => this.syncCompanionAudioState(videoEl));
-      videoEl.addEventListener("ratechange", () => this.syncCompanionAudioState(videoEl));
-      videoEl.addEventListener("play", () => {
-        this.syncPlayPauseUi();
-        this.ensureAudioTap();
-        this.syncCompanionAudioState(videoEl);
-      });
-      videoEl.addEventListener("pause", () => {
-        this.syncPlayPauseUi();
-        this.stopAudioTap();
-        this.syncCompanionAudioState(videoEl);
-        this.saveCurrentProgress(true);
-      });
-      videoEl.addEventListener("ended", () => {
-        this.saveCurrentProgress(true);
-        if (this.abLoop) {
+        const posMs = Math.floor(videoEl.currentTime * 1000);
+        if (this.abLoop && posMs >= this.abLoop[1] && !videoEl.paused) {
           this.seekToMs(this.abLoop[0]);
           return;
         }
-        if (this.loopSingle) {
-          // Single-video loop: restart locally instead of reporting EOF to the backend.
-          this.stream.pendingAutoplay = true;
-          this.seekToMs(0);
-          if (!this.isSyncedNative()) {
-            videoEl.play().catch(() => {});
-            RYTM.api.resume().catch(() => {});
-          } else {
-            this.maybeAutoplayVideo(videoEl);
-            if (!this.isBackendOrLocalPlaying()) {
-              RYTM.api.resume().then((snap) => snap && this.onBackendState(snap)).catch(() => {});
-            }
+        this.checkSponsorBlock(posMs);
+        this.updateTimelineHud();
+      });
+      on("play", () => {
+        this.stream.pendingAutoplay = true;
+        this.syncPlayPauseUi();
+        this.ensureAudioTap();
+        this.syncCompanionAudioState(videoEl);
+      });
+      on("pause", () => {
+        this.clearStallWatchdog(videoEl);
+        this.syncPlayPauseUi();
+        this.stopAudioTap();
+        this.syncCompanionAudioState(videoEl);
+        this.syncBufferingOverlay(videoEl);
+        this.saveCurrentProgress(true);
+      });
+      on("ended", () => {
+        if (this.abLoop || this.loopSingle) {
+          if (!this.stream.pendingAutoplay) return;
+          this.seekToMs(this.abLoop?.[0] ?? 0);
+          const seq = this.loadSeq;
+          this.maybeAutoplayVideo(videoEl);
+          if (!this.isBackendOrLocalPlaying()) {
+            RYTM.api.resume().then((snap) => { if (seq === this.loadSeq && snap) this.onBackendState(snap); }).catch(() => {});
           }
           return;
         }
-        if (this.currentVideo && this.sync.endedReportedEpoch !== this.sync.syncEpoch) {
+        this.saveCurrentProgress(true);
+        if (this.sync.endedReportedEpoch !== this.sync.syncEpoch) {
           this.sync.endedReportedEpoch = this.sync.syncEpoch;
           RYTM.api.videoEnded(this.currentVideo.id, this.sync.syncEpoch).catch(() => {});
         }
       });
-      videoEl.addEventListener("error", () => this.handleVideoLoadError());
+      on("error", () => this.handleVideoLoadError(videoEl));
+      videoEl.addEventListener("emptied", () => this.clearStallWatchdog(videoEl));
     }
 
     maybeAutoplayVideo(videoEl) {
-      if (!videoEl || !this.stream.pendingAutoplay) return;
-      if (!(!this.isSyncedNative() || this.isBackendOrLocalPlaying())) return;
-      if (videoEl.paused) videoEl.play().catch(() => {});
+      if (!this.isCurrentMedia(videoEl) || this.stream.audioOnly || this.recovery.retryTimer !== null ||
+          !this.stream.pendingAutoplay || !videoEl.paused || videoEl.readyState < 2) return;
+      if (this.isSyncedNative() && !this.isBackendOrLocalPlaying()) return;
+      if (this.shouldUseCompanionAudio() && !(this.companionAudioEl?.readyState >= 2)) return;
+      videoEl.play().catch(() => {});
     }
 
     renderScrubMarkers() {
@@ -3431,6 +3673,10 @@
         const left = (this.abLoop[0] / dur) * 100;
         const width = Math.max(0.8, ((this.abLoop[1] - this.abLoop[0]) / dur) * 100);
         html += `<span class="ab-range" style="left:${left}%;width:${width}%"></span>`;
+      }
+      if (this.pendingA !== null) {
+        const left = Math.max(0, Math.min(99.5, (this.pendingA / dur) * 100));
+        html += `<span class="ab-range" role="img" aria-label="A: ${fmtTime(this.pendingA)}" style="left:${left}%;width:0"></span>`;
       }
       container.innerHTML = html;
     }
@@ -3792,9 +4038,11 @@
       return entry.position_ms;
     }
 
-    saveCurrentProgress(force = false) {
+    saveCurrentProgress(force = false, seq = this.loadSeq) {
       const v = this.currentVideo;
-      if (!v || !v.id || !RYTM.api.saveYoutubeProgress) return;
+      const videoEl = this.getVideoEl();
+      if (!RYTM.api.saveYoutubeProgress || !this.isCurrentMedia(videoEl, seq) ||
+          (!RYTM.api.previewMode && videoEl.readyState < 2 && !(force && videoEl.currentTime > 0))) return;
       const now = Date.now();
       if (!force && now - this.lastProgressSaveAt < 5000) return;
       const posMs = this.getCurrentPositionMs();
@@ -3811,11 +4059,21 @@
     }
 
     async runSearch(q) {
+      const searchSeq = ++this.searchSeq;
+      const direct = parseYouTubeInput(q);
+      if (direct) {
+        await this.loadVideoById(direct.id, direct.startMs);
+        return;
+      }
+
+      const loadSeq = this.loadSeq;
       this.lastSearchQuery = q;
       try {
         const res = await RYTM.api.searchYoutube(q, this.hideShorts);
+        if (searchSeq !== this.searchSeq || loadSeq !== this.loadSeq) return;
         this.searchResults = res?.items || [];
       } catch (err) {
+        if (searchSeq !== this.searchSeq || loadSeq !== this.loadSeq) return;
         this.searchResults = [];
         this.hooks.toast?.("error", err?.message || String(err));
       }
