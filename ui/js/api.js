@@ -634,14 +634,6 @@
         this.emit("connection", { mode: "live", reconnected: wasDisconnected });
         if (wasDisconnected) {
           this.emit("ws_reconnected", { mode: "live" });
-          Promise.allSettled([this.getPlayerState(), this.getQueue()]).then(([snapRes, queueRes]) => {
-            if (ws !== this.ws) return;
-            if (snapRes.status === "fulfilled" && snapRes.value) {
-              this.emit("state", snapRes.value);
-            } else if (queueRes.status === "fulfilled" && queueRes.value) {
-              this.emit("queue", queueRes.value);
-            }
-          });
         }
       };
 

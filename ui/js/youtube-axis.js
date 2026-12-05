@@ -1100,6 +1100,7 @@
     }
 
     releaseMediaSource(el) {
+      this.clearStallWatchdog(el);
       el.pause();
       if (el.hasAttribute("src")) {
         el.removeAttribute("src");
@@ -1114,7 +1115,6 @@
       this.stopAudioTap();
       this.audioTap.source?.disconnect();
       this.audioTap.source = null;
-      this.clearStallWatchdog(oldEl);
       if (keepTracks) {
         oldEl.querySelectorAll("track").forEach((track) => nextEl.appendChild(track));
       }
@@ -1163,6 +1163,7 @@
       setMediaPlaybackRate(videoEl, this.playbackRate);
       videoEl.src = this.buildCandidateStreamUrl(candidate, genericQuality);
       videoEl.load();
+      if (this.stream.pendingAutoplay) this.watchForStall(videoEl);
       this.syncCompanionAudioForFormat(videoEl, this.stream.pendingSeekMs);
       this.seekCompanionAudio(this.stream.pendingSeekMs / 1000);
       this.startSyncLoop();
@@ -1194,8 +1195,12 @@
             !this.stream.audioOnly && this.recovery.retryTimer === null) handler();
       });
       on("loadedmetadata", () => {
-        this.seekCompanionAudio(startPositionMs / 1000);
-        this.syncCompanionAudioState(this.getVideoEl());
+        const videoEl = this.getVideoEl();
+        const positionMs = this.stream.pendingSeekMs;
+        const seconds = positionMs != null ? positionMs / 1000
+          : videoEl?.readyState >= 1 ? videoEl.currentTime : startPositionMs / 1000;
+        this.seekCompanionAudio(seconds);
+        this.syncCompanionAudioState(videoEl);
       });
       on("canplay", () => {
         this.clearStallWatchdog(audio);
@@ -1214,7 +1219,6 @@
       on("timeupdate", () => this.noteMediaProgress(audio));
       on("error", () => this.handleVideoLoadError(audio));
       audio.addEventListener("pause", () => this.clearStallWatchdog(audio));
-      audio.addEventListener("emptied", () => this.clearStallWatchdog(audio));
       return audio;
     }
 
@@ -1245,13 +1249,15 @@
         audio.src = RYTM.api.audioStreamUrl(this.currentVideo.id);
         audio.load();
       }
+      if (this.stream.pendingAutoplay && audio.readyState < 3) this.watchForStall(audio);
       this.syncCompanionAudioState(videoEl);
     }
 
     seekCompanionAudio(seconds) {
       const audio = this.companionAudioEl;
-      if (!this.shouldUseCompanionAudio() || !this.isCurrentMedia(audio) || audio.readyState < 1) return;
-      audio.currentTime = Number.isFinite(audio.duration) ? Math.min(audio.duration, seconds) : seconds;
+      if (!this.shouldUseCompanionAudio() || !this.isCurrentMedia(audio) || audio.readyState < 1 ||
+          !Number.isFinite(seconds)) return;
+      audio.currentTime = Math.max(0, Number.isFinite(audio.duration) ? Math.min(audio.duration, seconds) : seconds);
     }
 
     syncCompanionAudioState(videoEl) {
@@ -1427,11 +1433,12 @@
     }
 
     watchForStall(el) {
-      if (el.paused || el.ended || this.recovery.stallTimers.has(el)) return;
+      if ((!this.stream.pendingAutoplay && el.paused) || el.ended || this.recovery.stallTimers.has(el)) return;
       const position = el.currentTime;
       const timer = setTimeout(() => {
         this.clearStallWatchdog(el);
-        if (this.isCurrentMedia(el) && !el.paused && !el.ended && Math.abs(el.currentTime - position) < 0.05) {
+        if (this.isCurrentMedia(el) && (this.stream.pendingAutoplay || !el.paused) && !el.ended &&
+            (el.paused || Math.abs(el.currentTime - position) < 0.05)) {
           this.handleVideoLoadError(el, { stalled: true });
         }
       }, STREAM_STALL_MS);
@@ -1441,7 +1448,7 @@
 
     noteMediaProgress(el) {
       const stall = this.recovery.stallTimers.get(el);
-      if (!stall || Math.abs(el.currentTime - stall.position) < 0.05) return;
+      if (!stall || el.paused || Math.abs(el.currentTime - stall.position) < 0.05) return;
       this.clearStallWatchdog(el);
       this.syncBufferingOverlay(this.getVideoEl());
     }
@@ -1498,6 +1505,7 @@
         if (companionFailed) {
           this.stopCompanionAudio({ clearSrc: true });
           if (!videoEl.error) {
+            if (this.stream.pendingAutoplay && videoEl.readyState < 3) this.watchForStall(videoEl);
             this.syncCompanionAudioForFormat(videoEl, position);
             return;
           }
@@ -3638,7 +3646,6 @@
         }
       });
       on("error", () => this.handleVideoLoadError(videoEl));
-      videoEl.addEventListener("emptied", () => this.clearStallWatchdog(videoEl));
     }
 
     maybeAutoplayVideo(videoEl) {
