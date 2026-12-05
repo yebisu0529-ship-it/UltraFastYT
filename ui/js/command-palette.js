@@ -118,6 +118,17 @@
     }
   }
 
+  function formatMetaParts(...parts) {
+    return parts
+      .map((part) => String(part ?? "").trim())
+      .filter(Boolean)
+      .join(" · ");
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === "AbortError" || err.code === 20));
+  }
+
   class CommandPalette {
     constructor() {
       this.overlay = null;
@@ -126,6 +137,12 @@
       this.items = [];
       this.selectedIdx = 0;
       this.searchTimer = null;
+      this.searchAbort = null;
+      this.searchSeq = 0;
+      this.remoteLoading = false;
+      this.musicError = null;
+      this.youtubeError = null;
+      this.sourceFilter = "all";
       this.remoteMusic = [];
       this.remoteYoutube = [];
       this.hooks = {};
@@ -167,6 +184,7 @@
           this.executeSelected();
         } else if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           this.close();
         }
       });
@@ -176,13 +194,30 @@
       return Boolean(this.overlay && this.overlay.classList.contains("open"));
     }
 
+    closeConflictingModals() {
+      // Close other full-screen modal overlays so Ctrl+K is never occluded by a sibling backdrop.
+      const modalIds = ["settingsModal", "shortcutsModal"];
+      modalIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el && el !== this.overlay) el.classList.remove("open");
+      });
+      document.querySelectorAll(".modal-overlay.open").forEach((el) => {
+        if (el !== this.overlay) el.classList.remove("open");
+      });
+    }
+
     open(prefill = "") {
       if (!this.overlay) return;
+      this.closeConflictingModals();
       this.input.placeholder = tr("cmd_placeholder", "Search Music, Library, YouTube, actions, or paste URL...");
       this.input.value = prefill;
       this.selectedIdx = 0;
+      this.sourceFilter = "all";
       this.remoteMusic = [];
       this.remoteYoutube = [];
+      this.remoteLoading = false;
+      this.musicError = null;
+      this.youtubeError = null;
       this.overlay.classList.add("open");
       this.rebuild();
       requestAnimationFrame(() => this.input.focus());
@@ -193,6 +228,13 @@
       if (!this.overlay) return;
       this.overlay.classList.remove("open");
       clearTimeout(this.searchTimer);
+      this.searchTimer = null;
+      if (this.searchAbort) {
+        try { this.searchAbort.abort(); } catch (_) {}
+        this.searchAbort = null;
+      }
+      this.searchSeq += 1;
+      this.remoteLoading = false;
     }
 
     toggle() {
@@ -200,36 +242,92 @@
       else this.open();
     }
 
-    scheduleRemoteSearch(q) {
+    scheduleRemoteSearch(q, { immediate = false } = {}) {
       clearTimeout(this.searchTimer);
+      this.searchTimer = null;
+      if (this.searchAbort) {
+        try { this.searchAbort.abort(); } catch (_) {}
+        this.searchAbort = null;
+      }
+      const seq = ++this.searchSeq;
       if (!q || q.length < 2 || extractYouTubeUrl(q)) {
         this.remoteMusic = [];
         this.remoteYoutube = [];
+        this.remoteLoading = false;
+        this.musicError = null;
+        this.youtubeError = null;
+        this.rebuild();
         return;
       }
-      this.searchTimer = setTimeout(async () => {
+      this.remoteMusic = [];
+      this.remoteYoutube = [];
+      this.musicError = null;
+      this.youtubeError = null;
+      this.remoteLoading = true;
+      this.rebuild();
+
+      const runSearch = async () => {
+        if (seq !== this.searchSeq || !this.isOpen()) return;
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        this.searchAbort = controller;
+        const reqOpts = controller ? { signal: controller.signal } : {};
         const ytEnabled = Boolean(this.hooks.isYoutubeEnabled && this.hooks.isYoutubeEnabled());
-        const tasks = [
-          RYTM.api.searchMusic(q, "all").then((r) => (r && r.tracks) || []).catch(() => [])
-        ];
-        if (ytEnabled) {
-          const hideShorts = this.hooks.getHideShorts ? this.hooks.getHideShorts() : true;
-          tasks.push(RYTM.api.searchYoutube(q, hideShorts).then((r) => (r && r.items) || []).catch(() => []));
-        } else {
-          tasks.push(Promise.resolve([]));
-        }
-        const [mTracks, ytItems] = await Promise.all(tasks);
+        const hideShorts = this.hooks.getHideShorts ? this.hooks.getHideShorts() : true;
+
+        const musicPromise = RYTM.api.searchMusic(q, "all", reqOpts);
+        const ytPromise = ytEnabled
+          ? RYTM.api.searchYoutube(q, hideShorts, reqOpts)
+          : Promise.resolve({ items: [] });
+
+        const [musicSettled, ytSettled] = await Promise.allSettled([musicPromise, ytPromise]);
+        if (seq !== this.searchSeq || (controller && controller.signal.aborted)) return;
         if (this.input.value.trim() !== q) return;
-        this.remoteMusic = mTracks.slice(0, 6);
-        this.remoteYoutube = ytItems.slice(0, 5);
+
+        if (musicSettled.status === "fulfilled") {
+          const r = musicSettled.value;
+          this.remoteMusic = ((r && r.tracks) || []).slice(0, 6);
+          this.musicError = null;
+        } else if (!isAbortError(musicSettled.reason)) {
+          this.remoteMusic = [];
+          this.musicError = tr("search_load_error", "Search failed. Check your connection and try again.");
+        }
+
+        if (ytEnabled) {
+          if (ytSettled.status === "fulfilled") {
+            const r = ytSettled.value;
+            this.remoteYoutube = ((r && r.items) || []).slice(0, 5);
+            this.youtubeError = null;
+          } else if (!isAbortError(ytSettled.reason)) {
+            this.remoteYoutube = [];
+            this.youtubeError = tr("search_load_error", "Search failed. Check your connection and try again.");
+          }
+        } else {
+          this.remoteYoutube = [];
+          this.youtubeError = null;
+        }
+
+        this.remoteLoading = false;
         this.rebuild();
-      }, 220);
+      };
+
+      if (immediate) {
+        runSearch();
+      } else {
+        this.searchTimer = setTimeout(runSearch, 220);
+      }
     }
 
     rebuild() {
       const q = (this.input.value || "").trim();
       const ql = q.toLowerCase();
       const ytEnabled = Boolean(this.hooks.isYoutubeEnabled && this.hooks.isYoutubeEnabled());
+      if (!ytEnabled && this.sourceFilter === "cinema") {
+        this.sourceFilter = "all";
+      }
+      const filter = this.sourceFilter;
+      const showMusic = filter === "all" || filter === "music";
+      const showCinema = ytEnabled && (filter === "all" || filter === "cinema");
+      const showGeneral = filter === "all";
       const groups = [];
 
       const parsedUrl = extractYouTubeUrl(q);
@@ -259,40 +357,42 @@
         groups.push({ label: tr("cmd_group_url", "URL Auto-Play"), items: urlActions });
       }
 
-      if (this.remoteMusic.length) {
+      if (showMusic && this.remoteMusic.length) {
         groups.push({
           label: tr("cmd_group_music", "YouTube Music"),
           items: this.remoteMusic.map((trItem) => ({
             title: trItem.title,
-            meta: `${trItem.artist} · ${tr("axis_music", "Music")}`,
+            meta: formatMetaParts(trItem.artist, tr("axis_music", "Music")),
             run: () => this.hooks.playTrack && this.hooks.playTrack(trItem)
           }))
         });
       }
 
-      if (ytEnabled && this.remoteYoutube.length) {
+      if (showCinema && this.remoteYoutube.length) {
         groups.push({
           label: tr("cmd_group_youtube", "YouTube Cinema"),
           items: this.remoteYoutube.map((v) => ({
             title: v.title,
-            meta: `${v.channel} · ${tr("cmd_meta_cinema", "Cinema")}`,
+            meta: formatMetaParts(v.channel, tr("cmd_meta_cinema", "Cinema")),
             run: () => this.hooks.playVideo && this.hooks.playVideo(v)
           }))
         });
       }
 
-      const localTracks = (this.hooks.getLocalLibrary ? this.hooks.getLocalLibrary() : [])
-        .filter((trItem) => !ql || `${trItem.title} ${trItem.artist} ${trItem.album || ""}`.toLowerCase().includes(ql))
-        .slice(0, 5);
-      if (localTracks.length) {
-        groups.push({
-          label: tr("cmd_group_library", "Local Library"),
-          items: localTracks.map((trItem) => ({
-            title: trItem.title,
-            meta: `${trItem.artist}${trItem.is_liked ? " · ♥" : ""}`,
-            run: () => this.hooks.playTrack && this.hooks.playTrack(trItem)
-          }))
-        });
+      if (showMusic) {
+        const localTracks = (this.hooks.getLocalLibrary ? this.hooks.getLocalLibrary() : [])
+          .filter((trItem) => !ql || `${trItem.title} ${trItem.artist} ${trItem.album || ""}`.toLowerCase().includes(ql))
+          .slice(0, 5);
+        if (localTracks.length) {
+          groups.push({
+            label: tr("cmd_group_library", "Local Library"),
+            items: localTracks.map((trItem) => ({
+              title: trItem.title,
+              meta: formatMetaParts(trItem.artist, trItem.is_liked ? "♥" : ""),
+              run: () => this.hooks.playTrack && this.hooks.playTrack(trItem)
+            }))
+          });
+        }
       }
 
       const actions = [
@@ -368,10 +468,10 @@
             else if (document.getElementById("view-copilot") && typeof this.hooks.navigate === "function") this.hooks.navigate("copilot");
           }
         },
-        { title: tr("auth.sign_in_cta", "Official YouTube Music Login"), meta: "DPAPI", run: () => this.hooks.authSignIn && this.hooks.authSignIn() },
+        { title: tr("auth.sign_in_cta", "Official YouTube Music Login"), meta: (RYTM.i18n?.platform || "windows") === "windows" ? "DPAPI" : tr("cloud.pill_dpapi", "Encrypted"), run: () => this.hooks.authSignIn && this.hooks.authSignIn() },
         {
           title: tr("auth.switch_account", "Switch Account"),
-          meta: "DPAPI",
+          meta: (RYTM.i18n?.platform || "windows") === "windows" ? "DPAPI" : tr("cloud.pill_dpapi", "Encrypted"),
           run: () => {
             if (typeof this.hooks.switchAccount === "function") this.hooks.switchAccount();
             else if (!RYTM.api?.ipc?.("switch_account") && typeof this.hooks.authSignIn === "function") this.hooks.authSignIn();
@@ -394,19 +494,21 @@
           run: () => this.hooks.toggleAxis && this.hooks.toggleAxis()
         });
       }
-      const matchedActions = actions.filter((a) => !ql || `${a.title} ${a.meta} ${a.keywords || ""}`.toLowerCase().includes(ql));
-      if (matchedActions.length) groups.push({ label: tr("cmd_group_actions", "Quick Actions"), items: matchedActions });
+      if (showGeneral) {
+        const matchedActions = actions.filter((a) => !ql || `${a.title} ${a.meta} ${a.keywords || ""}`.toLowerCase().includes(ql));
+        if (matchedActions.length) groups.push({ label: tr("cmd_group_actions", "Quick Actions"), items: matchedActions });
 
-      const matchedThemes = getThemeList().filter((th) => !ql || `${th.searchText} theme`.toLowerCase().includes(ql));
-      if (matchedThemes.length) {
-        groups.push({
-          label: tr("cmd_group_themes", "UltraFastYT Themes"),
-          items: matchedThemes.map((th) => ({
-            title: th.label,
-            meta: th.desc,
-            run: () => this.hooks.setTheme && this.hooks.setTheme(th.id)
-          }))
-        });
+        const matchedThemes = getThemeList().filter((th) => !ql || `${th.searchText} theme`.toLowerCase().includes(ql));
+        if (matchedThemes.length) {
+          groups.push({
+            label: tr("cmd_group_themes", "UltraFastYT Themes"),
+            items: matchedThemes.map((th) => ({
+              title: th.label,
+              meta: th.desc,
+              run: () => this.hooks.setTheme && this.hooks.setTheme(th.id)
+            }))
+          });
+        }
       }
 
       const nextItems = [];
@@ -418,7 +520,43 @@
         ? Math.max(0, Math.min(this.selectedIdx, nextItems.length - 1))
         : 0;
 
-      let html = "";
+      const filterPills = [
+        { id: "all", label: tr("cmd_filter_all", "All") },
+        { id: "music", label: tr("cmd_filter_music", "Music") }
+      ];
+      if (ytEnabled) {
+        filterPills.push({ id: "cinema", label: tr("cmd_filter_cinema", "Cinema") });
+      }
+
+      let html = `
+        <div class="palette-filter-bar" role="tablist" style="display:flex;align-items:center;gap:6px;padding:4px 8px 8px;border-bottom:1px solid var(--border-hairline);margin-bottom:4px">
+          ${filterPills.map((p) => {
+            const active = this.sourceFilter === p.id;
+            return `<button type="button" class="btn btn-sm ${active ? "btn-accent" : ""}" role="tab" aria-selected="${active ? "true" : "false"}" data-palette-filter="${p.id}" style="padding:3px 10px;font-size:11.5px;border-radius:999px">${escapeHtml(p.label)}</button>`;
+          }).join("")}
+        </div>
+      `;
+
+      if (this.remoteLoading) {
+        html += `<div class="section-sub palette-loading" role="status" aria-live="polite" style="padding:10px 12px;display:flex;align-items:center;gap:8px">${escapeHtml(tr("search_loading", "Searching…"))}</div>`;
+      }
+
+      const activeErrors = [];
+      if (showMusic && this.musicError) {
+        activeErrors.push(`${tr("cmd_group_music", "YouTube Music")}: ${this.musicError}`);
+      }
+      if (showCinema && this.youtubeError) {
+        activeErrors.push(`${tr("cmd_group_youtube", "YouTube Cinema")}: ${this.youtubeError}`);
+      }
+      if (activeErrors.length) {
+        html += `
+          <div class="inline-error-banner" role="alert" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;margin:4px 6px;border-radius:var(--radius-md);border:1px solid color-mix(in srgb, var(--danger, #f0606d) 40%, transparent);background:color-mix(in srgb, var(--danger, #f0606d) 10%, var(--bg-well, transparent));font-size:12px">
+            <span>${escapeHtml(activeErrors.join(" / "))}</span>
+            <button type="button" class="btn btn-sm" data-palette-retry>${escapeHtml(tr("common_retry", "Retry"))}</button>
+          </div>
+        `;
+      }
+
       let idx = 0;
       groups.forEach((g) => {
         html += `<div class="palette-group">${escapeHtml(g.label)}</div>`;
@@ -426,18 +564,31 @@
           html += `
             <div class="palette-item ${idx === this.selectedIdx ? "selected" : ""}" data-pidx="${idx}">
               <span class="truncate" style="font-weight:550">${escapeHtml(item.title)}</span>
-              <span class="kbd-chip">${escapeHtml(item.meta)}</span>
+              ${item.meta ? `<span class="kbd-chip" style="white-space:nowrap;flex-shrink:0;max-width:220px;overflow:hidden;text-overflow:ellipsis">${escapeHtml(item.meta)}</span>` : ""}
             </div>
           `;
           idx += 1;
         });
       });
 
-      if (!this.items.length) {
-        html = `<div class="section-sub" style="padding:18px 12px">${escapeHtml(tr("cmd_empty", "No matching commands or tracks."))}</div>`;
+      if (!this.items.length && !this.remoteLoading && !activeErrors.length) {
+        html += `<div class="section-sub" style="padding:18px 12px">${escapeHtml(tr("cmd_empty", "No matching commands or tracks."))}</div>`;
       }
 
       this.resultsEl.innerHTML = html;
+      this.resultsEl.querySelectorAll("[data-palette-filter]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.sourceFilter = btn.dataset.paletteFilter || "all";
+          this.selectedIdx = 0;
+          this.rebuild();
+          this.input?.focus();
+        });
+      });
+      this.resultsEl.querySelector("[data-palette-retry]")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.scheduleRemoteSearch(this.input.value.trim(), { immediate: true });
+      });
       this.resultsEl.querySelectorAll("[data-pidx]").forEach((el) => {
         el.addEventListener("click", (e) => {
           e.stopPropagation();

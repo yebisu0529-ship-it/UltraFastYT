@@ -228,9 +228,13 @@
       dailyCounts.push({ date: iso, play_count: count, total_ms: count * 240000 });
     }
 
+    const audioPlatform = RYTM.i18n?.platform || (typeof navigator !== "undefined" && /Mac/.test(navigator.platform || navigator.userAgent || "")
+      ? "mac"
+      : (typeof navigator !== "undefined" && /Linux|X11|BSD/.test(navigator.platform || navigator.userAgent || "") ? "linux" : "windows"));
+    const audioStackLabel = audioPlatform === "mac" ? "CoreAudio" : (audioPlatform === "linux" ? "ALSA" : "WASAPI");
     const audioDevices = [
-      { id: "default", name: "System Default Output (WASAPI)", is_default: true, supported_rates: [44100, 48000, 96000, 192000], supports_exclusive: true },
-      { id: "wasapi_usb_dac", name: "USB-C Audiophile DAC (32-bit/384kHz)", is_default: false, supported_rates: [44100, 48000, 88200, 96000, 176400, 192000], supports_exclusive: true },
+      { id: "default", name: `System Default Output (${audioStackLabel})`, is_default: true, supported_rates: [44100, 48000, 96000, 192000], supports_exclusive: audioPlatform === "windows" },
+      { id: "wasapi_usb_dac", name: "USB-C Audiophile DAC (32-bit/384kHz)", is_default: false, supported_rates: [44100, 48000, 88200, 96000, 176400, 192000], supports_exclusive: audioPlatform === "windows" },
       { id: "wasapi_hdmi", name: "DisplayPort Studio Monitor", is_default: false, supported_rates: [48000, 96000], supports_exclusive: false }
     ];
 
@@ -305,12 +309,12 @@
         signal_path: {
           overall_tier: "enhanced",
           source_summary: "OPUS 256k · 48kHz",
-          output_summary: "WASAPI Shared · 48kHz",
+          output_summary: `${audioStackLabel} Shared · 48kHz`,
           stages: [
             { name: "Source", detail: "Opus 256 kbps 48kHz", quality_tier: "high" },
             { name: "Resampler", detail: "PassThrough 1:1", quality_tier: "lossless" },
             { name: "DSP", detail: "f64 Biquad · -14 LUFS · -1.0 dBTP Limiter", quality_tier: "enhanced" },
-            { name: "Output", detail: "WASAPI Shared 48kHz f32", quality_tier: "high" }
+            { name: "Output", detail: `${audioStackLabel} Shared 48kHz f32`, quality_tier: "high" }
           ]
         },
         loudness: {
@@ -446,6 +450,8 @@
       this.ws = null;
       this.wsBackoffMs = 600;
       this.wsTimer = null;
+      this.wsHadConnected = false;
+      this.wsDisconnected = false;
       this.previewTimer = null;
       this.listeners = new Map();
     }
@@ -600,8 +606,16 @@
 
     connectWs() {
       if (this.previewMode) return;
+      clearTimeout(this.wsTimer);
+      this.wsTimer = null;
       if (this.ws) {
-        try { this.ws.close(); } catch (_) {}
+        const prev = this.ws;
+        this.ws = null;
+        prev.onopen = null;
+        prev.onmessage = null;
+        prev.onerror = null;
+        prev.onclose = null;
+        try { prev.close(); } catch (_) {}
       }
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const host = this.baseUrl ? this.baseUrl.replace(/^https?:\/\//, "") : window.location.host;
@@ -610,11 +624,29 @@
       this.ws = ws;
 
       ws.onopen = () => {
+        if (ws !== this.ws) return;
+        clearTimeout(this.wsTimer);
+        this.wsTimer = null;
         this.wsBackoffMs = 600;
-        this.emit("connection", { mode: "live" });
+        const wasDisconnected = this.wsHadConnected && this.wsDisconnected;
+        this.wsHadConnected = true;
+        this.wsDisconnected = false;
+        this.emit("connection", { mode: "live", reconnected: wasDisconnected });
+        if (wasDisconnected) {
+          this.emit("ws_reconnected", { mode: "live" });
+          Promise.allSettled([this.getPlayerState(), this.getQueue()]).then(([snapRes, queueRes]) => {
+            if (ws !== this.ws) return;
+            if (snapRes.status === "fulfilled" && snapRes.value) {
+              this.emit("state", snapRes.value);
+            } else if (queueRes.status === "fulfilled" && queueRes.value) {
+              this.emit("queue", queueRes.value);
+            }
+          });
+        }
       };
 
       ws.onmessage = (ev) => {
+        if (ws !== this.ws) return;
         try {
           const msg = JSON.parse(ev.data);
           if (!msg || !msg.type) return;
@@ -633,11 +665,22 @@
         }
       };
 
+      ws.onerror = () => {
+        if (ws !== this.ws) return;
+      };
+
       ws.onclose = () => {
+        if (ws !== this.ws) return;
+        this.ws = null;
         if (this.previewMode) return;
+        this.wsDisconnected = true;
         this.emit("connection", { mode: "reconnecting" });
+        this.emit("ws_reconnecting", { backoffMs: this.wsBackoffMs });
         clearTimeout(this.wsTimer);
-        this.wsTimer = setTimeout(() => this.connectWs(), this.wsBackoffMs);
+        this.wsTimer = setTimeout(() => {
+          this.wsTimer = null;
+          this.connectWs();
+        }, this.wsBackoffMs);
         this.wsBackoffMs = Math.min(8000, Math.round(this.wsBackoffMs * 1.6));
       };
     }
@@ -785,7 +828,9 @@
       if (genreParams) qs.set("genre_params", String(genreParams));
       return this.request("GET", `/api/music/charts?${qs.toString()}`);
     }
-    searchMusic(q, filter = "all") { return this.request("GET", `/api/music/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(filter)}`); }
+    searchMusic(q, filter = "all", options = {}) {
+      return this.request("GET", `/api/music/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(filter)}`, undefined, options);
+    }
     getMusicRadio(id) { return this.request("GET", `/api/music/radio/${encodeURIComponent(id)}`); }
     getMusicPlaylist(id) { return this.request("GET", `/api/music/playlist/${encodeURIComponent(id)}`); }
     getPalette(id, thumbUrl) {
@@ -821,8 +866,8 @@
       const q = qs.toString();
       return this.request("GET", `/api/youtube/home${q ? `?${q}` : ""}`);
     }
-    searchYoutube(q, hideShorts = true) {
-      return this.request("GET", `/api/youtube/search?q=${encodeURIComponent(q)}&hide_shorts=${hideShorts ? "true" : "false"}`);
+    searchYoutube(q, hideShorts = true, options = {}) {
+      return this.request("GET", `/api/youtube/search?q=${encodeURIComponent(q)}&hide_shorts=${hideShorts ? "true" : "false"}`, undefined, options);
     }
     getYoutubeVideo(id) { return this.request("GET", `/api/youtube/video/${encodeURIComponent(id)}`); }
     getYoutubeStreams(id) { return this.request("GET", `/api/youtube/streams/${encodeURIComponent(id)}`); }
@@ -860,6 +905,7 @@
     next() { return this.request("POST", "/api/player/next"); }
     prev() { return this.request("POST", "/api/player/prev"); }
     seek(position_ms) { return this.request("POST", "/api/player/seek", { position_ms: Math.max(0, Math.round(position_ms)) }); }
+    syncPosition(payload) { return this.request("POST", "/api/player/sync-position", payload || {}); }
     setVolume(payload) { return this.request("POST", "/api/player/volume", payload); }
     setEq(eqSettings) { return this.request("POST", "/api/player/eq", eqSettings); }
     setAbLoop(payload) { return this.request("POST", "/api/player/ab-loop", payload); }
@@ -882,6 +928,10 @@
     playLocalFile(path) { return this.request("POST", "/api/player/play-file", { path }); }
     getQueue() { return this.request("GET", "/api/player/queue"); }
     updateQueue(payload) { return this.request("POST", "/api/player/queue", payload); }
+    playNext(track) {
+      const body = track && typeof track === "object" && "track" in track ? track : { track };
+      return this.request("POST", "/api/queue/play-next", body);
+    }
     clearQueue() { return this.request("DELETE", "/api/player/queue"); }
     reorderQueue(from_index, to_index) { return this.request("PUT", "/api/player/queue", { from_index, to_index }); }
     removeQueueIndex(index) { return this.request("DELETE", `/api/player/queue/${index}`); }
@@ -939,9 +989,28 @@
       const qs = baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : "";
       return this.request("GET", `/api/ai/ollama/models${qs}`);
     }
-    runAi(prompt) {
-      const body = typeof prompt === "string" ? { prompt } : (prompt || {});
-      return this.request("POST", "/api/ai/run", body);
+    runAi(prompt, opts = {}) {
+      const options = opts && typeof opts === "object" ? opts : {};
+      let body;
+      let signal = options.signal;
+      if (typeof prompt === "string") {
+        body = { prompt };
+        if (options.run_id !== undefined) body.run_id = options.run_id;
+        if (options.provider !== undefined) body.provider = options.provider;
+        if (options.snapshot !== undefined) body.snapshot = options.snapshot;
+      } else {
+        const src = prompt && typeof prompt === "object" ? prompt : {};
+        const { signal: promptSignal, ...rest } = src;
+        if (!signal && promptSignal) signal = promptSignal;
+        body = { ...rest };
+        if (options.run_id !== undefined && body.run_id === undefined) body.run_id = options.run_id;
+        if (options.provider !== undefined && body.provider === undefined) body.provider = options.provider;
+        if (options.snapshot !== undefined && body.snapshot === undefined) body.snapshot = options.snapshot;
+      }
+      return this.request("POST", "/api/ai/run", body, signal ? { signal } : {});
+    }
+    cancelAiRun(runId) {
+      return this.request("POST", "/api/ai/cancel", { run_id: runId || null });
     }
     sendUiCommand(action) { return this.request("POST", "/api/ui/command", action); }
     submitUiCommandResult(payload) { return this.request("POST", "/api/ui/command-result", payload); }
@@ -1459,6 +1528,21 @@
         this.emit("state", snap);
         return snap;
       }
+      if (pn === "/api/player/sync-position" && method === "POST") {
+        if (body && typeof body.position_ms === "number") {
+          snap.position_ms = Math.max(0, Math.round(body.position_ms));
+        }
+        return { ok: true, position_ms: snap.position_ms };
+      }
+      if (pn === "/api/queue/play-next" && method === "POST") {
+        const tr = body && (body.track || body);
+        if (tr && tr.id) {
+          const insertAt = Math.min(snap.queue.items.length, (snap.queue.current_index || 0) + 1);
+          snap.queue.items.splice(insertAt, 0, tr);
+          this.emit("state", snap);
+        }
+        return snap.queue;
+      }
       if (pn === "/api/player/queue") {
         if (method === "DELETE") {
           snap.queue.items = [];
@@ -1687,6 +1771,9 @@
           base_url: url.searchParams.get("base_url") || "http://127.0.0.1:11434/v1",
           models: ["gpt-oss:20b", "llama3.2", "qwen2.5:7b", "gemma3:4b"]
         };
+      }
+      if (pn === "/api/ai/cancel" && method === "POST") {
+        return { ok: true, mode: "preview", run_id: body ? (body.run_id ?? null) : null };
       }
       if (pn === "/api/ai/run" && method === "POST") {
         return {
