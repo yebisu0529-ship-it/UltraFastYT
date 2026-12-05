@@ -53,7 +53,7 @@
       .${HIGHLIGHT_CLASS} {
         outline: 2px solid var(--accent-luminous, #4b7be5) !important;
         outline-offset: 2px !important;
-        box-shadow: 0 0 0 4px rgba(75, 123, 229, 0.24), 0 0 18px var(--accent-luminous, #4b7be5) !important;
+        box-shadow: 0 0 0 3px var(--accent-luminous, #4b7be5) !important;
         transition: outline-color 0.18s ease, box-shadow 0.18s ease;
       }
     `;
@@ -250,7 +250,17 @@
       el.removeAttribute("data-ai-ref");
     });
 
-    const candidates = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
+    const wrapped = "[data-track-id], [data-row-track], [data-pl-open], [data-home-pl-open], [data-cloud-pl-open], [data-vid-id]";
+    const snapshotPriority = (el) => {
+      if (el.matches(".lyric-item")) return 2;
+      if (el.matches("[data-track-id], [data-row-track], [data-row-like], [data-row-queue], [data-row-play], [data-vid-id], .media-card-trigger, .track-row-trigger, .thumb-like-fab, .thumb-play-fab")) {
+        return 1;
+      }
+      return 0;
+    };
+    const candidates = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR))
+      .filter((el) => !(el.matches(".media-card-trigger, .track-row-trigger") && el.closest(wrapped)))
+      .sort((a, b) => snapshotPriority(a) - snapshotPriority(b));
     const seen = new Set();
     const elements = [];
 
@@ -353,10 +363,17 @@
     if (el.disabled || el.getAttribute("aria-disabled") === "true") {
       throw new Error("Target element is disabled");
     }
+    let target = el;
+    if (el.matches(".media-card, .quick-row, .track-row, .playlist-home-card, .yt-video-card, [data-track-id], [data-row-track], [data-pl-open], [data-home-pl-open], [data-cloud-pl-open], [data-vid-id]")) {
+      const innerTrigger = el.querySelector(".media-card-trigger, .track-row-trigger");
+      if (innerTrigger && !innerTrigger.disabled && innerTrigger.getAttribute("aria-disabled") !== "true") {
+        target = innerTrigger;
+      }
+    }
     el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
     flashHighlight(el);
-    triggerClick(el);
-    return { clicked: el.tagName.toLowerCase(), id: el.id || null, ref: el.getAttribute("data-ai-ref") || null };
+    triggerClick(target);
+    return { clicked: target.tagName.toLowerCase(), id: target.id || el.id || null, ref: el.getAttribute("data-ai-ref") || null };
   }
 
   async function runType(action) {

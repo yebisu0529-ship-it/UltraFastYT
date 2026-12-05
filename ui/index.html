@@ -23,10 +23,10 @@
             <polygon points="6,4.5 11.5,8 6,11.5" fill="var(--accent-luminous)"/>
           </svg>
           <span class="brand-wordmark" id="appBrandWordmark">UltraFastYT</span>
-          <span class="status-dot" id="connDot" title="Connected" data-i18n-title="status_connected"></span>
+          <span class="status-dot" id="connDot" role="img" title="Connected"></span>
         </div>
         <button class="cmd-trigger" id="cmdOpenBtn" type="button">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <span data-i18n="search_prompt">Search or paste URL...</span>
           <span class="kbd-chip">Ctrl+K</span>
         </button>
@@ -35,11 +35,11 @@
       <!-- Dual-Axis Underlined Tabs (hidden when !youtube_axis_enabled || !rustyoutube_compiled) -->
       <nav class="axis-switcher" id="axisSwitcher" aria-label="Axis Switcher" data-i18n-aria-label="titlebar_axis_switcher_aria">
         <button class="axis-btn active" id="axisMusicBtn" data-axis="music" type="button">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
           <span data-i18n="axis_music">Music</span>
         </button>
         <button class="axis-btn" id="axisYoutubeBtn" data-axis="youtube" type="button">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
           <span data-i18n="axis_youtube">YouTube</span>
         </button>
       </nav>
@@ -57,29 +57,29 @@
         <button class="tb-pill-btn" id="langQuickBtn" type="button" title="Switch Language" data-i18n-title="titlebar_switch_lang">EN</button>
         <div class="account-control" id="accountControl">
           <button class="account-pill signed-out" id="accountPillBtn" type="button" aria-haspopup="menu" aria-expanded="false">
-            <svg class="account-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-3.6 4.5-5.5 8-5.5s6.5 1.9 8 5.5"/></svg>
+            <svg class="account-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-3.6 4.5-5.5 8-5.5s6.5 1.9 8 5.5"/></svg>
             <span data-i18n="auth.sign_in">Sign in</span>
           </button>
           <div class="account-popover" id="accountPopover" role="menu" aria-label="Account Menu" data-i18n-aria-label="titlebar_account_menu_aria"></div>
         </div>
-        <button class="tb-icon-btn" id="miniToggleBtn" type="button" title="Mini-Player (360×112)" data-i18n-title="titlebar_mini_player">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="11" y="12" width="8" height="6" rx="1" fill="currentColor"/></svg>
+        <button class="tb-icon-btn" id="miniToggleBtn" type="button" title="Mini-Player (360×112)" aria-label="Mini-Player (360×112)" data-i18n-title="titlebar_mini_player" data-i18n-aria-label="titlebar_mini_player">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="11" y="12" width="8" height="6" rx="1" fill="currentColor"/></svg>
         </button>
-        <button class="tb-icon-btn" id="hibernateBtn" type="button" title="Hibernate WebView to Tray (~12MB)" data-i18n-title="titlebar_hibernate">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+        <button class="tb-icon-btn" id="hibernateBtn" type="button" title="Hibernate WebView to Tray (~12MB)" aria-label="Hibernate WebView to Tray (~12MB)" data-i18n-title="titlebar_hibernate" data-i18n-aria-label="titlebar_hibernate">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
         </button>
-        <button class="tb-icon-btn" id="settingsBtn" type="button" title="Settings" data-i18n-title="titlebar_settings">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <button class="tb-icon-btn" id="settingsBtn" type="button" title="Settings" aria-label="Settings" data-i18n-title="titlebar_settings" data-i18n-aria-label="titlebar_settings">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         </button>
-        <span class="win-divider"></span>
+        <span class="win-divider" aria-hidden="true"></span>
         <button class="tb-icon-btn" id="winMinBtn" type="button" aria-label="Minimize" title="Minimize" data-i18n-aria-label="titlebar_minimize" data-i18n-title="titlebar_minimize">
-          <svg width="13" height="13" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <svg width="13" height="13" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>
         <button class="tb-icon-btn" id="winMaxBtn" type="button" aria-label="Maximize" title="Maximize" data-i18n-aria-label="titlebar_maximize" data-i18n-title="titlebar_maximize">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
         </button>
         <button class="tb-icon-btn danger" id="winCloseBtn" type="button" aria-label="Close" title="Close" data-i18n-aria-label="titlebar_close" data-i18n-title="titlebar_close">
-          <svg width="13" height="13" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          <svg width="13" height="13" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
         </button>
       </div>
     </header>
@@ -90,64 +90,64 @@
         <div class="nav-scroll" id="musicNav">
           <div class="nav-section" data-i18n="nav_discover">Discover</div>
           <button class="nav-item active" data-view="home" type="button" title="Listen Now" data-i18n-title="nav_home">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 10 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 10 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
             <span data-i18n="nav_home">Listen Now</span>
           </button>
           <button class="nav-item" data-view="discover" type="button" title="Discovery Lab" data-i18n-title="nav_discover_lab">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="m14.8 9.2-2 5.6-5.6 2 2-5.6Z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l1.8 4.6L18.5 9.4l-4.7 1.8L12 16l-1.8-4.8-4.7-1.8 4.7-1.8Z"/><path d="M5 17l.9 2.1L8 20l-2.1.9L5 23l-.9-2.1L2 20l2.1-.9Z"/></svg>
             <span data-i18n="nav_discover_lab">Discovery Lab</span>
           </button>
           <button class="nav-item" data-view="explore" type="button" title="Explore &amp; Charts" data-i18n-title="nav_explore">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
             <span data-i18n="nav_explore">Explore &amp; Charts</span>
           </button>
           <button class="nav-item" data-view="stage" type="button" title="Lyrics Player" data-i18n-title="nav_stage">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
             <span data-i18n="nav_stage">Lyrics Player</span>
           </button>
           <button class="nav-item" data-view="eq" type="button" title="10-Band EQ" data-i18n-title="nav_eq">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="10" r="2"/><circle cx="20" cy="14" r="2"/></svg>
             <span data-i18n="nav_eq">10-Band EQ</span>
           </button>
 
           <div class="nav-section" data-i18n="nav_library">Library</div>
           <button class="nav-item" data-view="liked" type="button" title="Liked Songs" data-i18n-title="nav_liked">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
             <span data-i18n="nav_liked">Liked Songs</span>
             <span class="nav-badge" id="likedCountBadge">0</span>
           </button>
           <button class="nav-item" data-view="playlists" type="button" title="Playlists" data-i18n-title="nav_playlists">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></svg>
             <span data-i18n="nav_playlists">Playlists</span>
           </button>
           <button class="nav-item" data-view="history" type="button" title="History" data-i18n-title="nav_history">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
             <span data-i18n="nav_history">History</span>
           </button>
           <button class="nav-item" data-view="stats" type="button" title="Stats Heatmap" data-i18n-title="nav_stats">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
             <span data-i18n="nav_stats">Stats Heatmap</span>
           </button>
           <button class="nav-item" data-view="cache" type="button" title="LRU Cache" data-i18n-title="nav_cache">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
             <span data-i18n="nav_cache">LRU Cache</span>
           </button>
 
           <div class="nav-section nav-section-cloud">
             <span data-i18n="cloud.nav_section">YT Music Cloud</span>
-            <span class="cloud-status-dot" id="cloudNavDot" title="Not Signed In" data-i18n-title="auth.signed_out"></span>
+            <span class="cloud-status-dot" id="cloudNavDot" role="img" title="Not Signed In" aria-label="Not Signed In" data-i18n-title="auth.signed_out" data-i18n-aria-label="auth.signed_out"></span>
           </div>
           <button class="nav-item" data-view="cloud-liked" type="button" title="Cloud Liked" data-i18n-title="cloud.liked">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
             <span data-i18n="cloud.liked">Cloud Liked</span>
             <span class="nav-badge hidden" id="cloudLikedCountBadge">0</span>
           </button>
           <button class="nav-item" data-view="cloud-playlists" type="button" title="Cloud Playlists" data-i18n-title="cloud.playlists">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="M9 14h6"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="M9 14h6"/></svg>
             <span data-i18n="cloud.playlists">Cloud Playlists</span>
           </button>
           <button class="nav-item" data-view="cloud-history" type="button" title="Cloud History" data-i18n-title="cloud.history">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
             <span data-i18n="cloud.history">Cloud History</span>
           </button>
         </div>
@@ -155,19 +155,19 @@
         <div class="nav-scroll hidden" id="youtubeNav">
           <div class="nav-section">UltraFastYT Cinema</div>
           <button class="nav-item active" data-yt-tab="cinema" type="button" title="Cinema Player" data-i18n-title="yt_cinema">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
             <span data-i18n="yt_cinema">Cinema Player</span>
           </button>
           <button class="nav-item" data-yt-tab="home" type="button" title="YouTube Home" data-i18n-title="yt_home">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 10 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 10 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
             <span data-i18n="yt_home">YouTube Home</span>
           </button>
           <button class="nav-item" data-yt-tab="subscriptions" type="button" title="Subscriptions" data-i18n-title="yt_subs">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             <span data-i18n="yt_subs">Subscriptions</span>
           </button>
           <button class="nav-item" data-yt-tab="watch-later" type="button" title="Watch Later" data-i18n-title="yt_watch_later">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
             <span data-i18n="yt_watch_later">Watch Later</span>
           </button>
         </div>
@@ -188,7 +188,7 @@
             </div>
           </details>
           <button class="nav-item" id="shortcutsOpenBtn" type="button" title="Shortcuts (?)" data-i18n-title="shortcuts_tooltip">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
             <span data-i18n="shortcuts_title">Shortcuts</span>
             <span class="nav-badge">?</span>
           </button>
@@ -220,7 +220,7 @@
   </div>
 
   <!-- Slide-Over Queue Drawer -->
-  <aside class="queue-drawer" id="queueDrawer" aria-label="Playback Queue" data-i18n-aria-label="queue_aria">
+  <aside class="queue-drawer" id="queueDrawer" aria-label="Playback Queue" data-i18n-aria-label="queue_aria" aria-hidden="true" inert>
     <div class="section-bar">
       <div>
         <div style="font-weight:650;font-size:15px" data-i18n="queue_title">Up Next Queue</div>
@@ -229,16 +229,16 @@
       <div class="section-bar-actions">
         <button class="btn btn-sm" id="queueClearBtn" type="button" title="Clear Queue" data-i18n="queue_clear" data-i18n-title="clear_queue_title">Clear</button>
         <button class="tb-icon-btn" id="queueCloseBtn" type="button" aria-label="Close Queue" data-i18n-aria-label="queue_close_aria">
-          <svg width="14" height="14" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
         </button>
       </div>
     </div>
     <div class="settings-row" style="padding:8px 10px">
       <div>
         <div style="font-size:12.5px;font-weight:600" data-i18n="smart_radio">Infinite Smart Radio</div>
-        <div style="font-size:11px;color:var(--text-secondary)" data-i18n="smart_radio_desc">Auto-append similar tracks</div>
+        <div id="smartRadioDesc" style="font-size:11px;color:var(--text-secondary)" data-i18n="smart_radio_desc">Auto-append similar tracks</div>
       </div>
-      <button class="switch on" id="smartRadioToggle" type="button" role="switch" aria-checked="true"></button>
+      <button class="switch on" id="smartRadioToggle" type="button" role="switch" aria-checked="true" aria-label="Infinite Smart Radio" data-i18n-aria-label="smart_radio" aria-describedby="smartRadioDesc"></button>
     </div>
     <div class="queue-list" id="queueList"></div>
   </aside>
@@ -246,41 +246,43 @@
   <!-- Flush 72px Full-Width Playback Bar -->
   <footer class="floating-dock" id="floatingDock">
     <div class="dock-left">
-      <div class="dock-art-wrap">
-        <img class="dock-art" id="dockArt" alt="Album artwork">
-      </div>
-      <div class="dock-meta">
-        <div class="dock-title truncate" id="dockTitle" data-i18n="select_track">Select a track</div>
-        <div class="dock-artist truncate" id="dockArtist" data-i18n="status_ready">Ready</div>
-      </div>
-      <button class="ctrl-btn" id="dockLikeBtn" type="button" title="Like" data-i18n-title="dock_like">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+      <button class="dock-track-btn" id="dockTrackBtn" type="button" title="Open Lyrics Player" data-i18n-title="dock_track_open_stage">
+        <span class="dock-art-wrap">
+          <img class="dock-art" id="dockArt" alt="">
+        </span>
+        <span class="dock-meta">
+          <span class="dock-title truncate" id="dockTitle" data-i18n="select_track">Select a track</span>
+          <span class="dock-artist truncate" id="dockArtist" data-i18n="status_ready">Ready</span>
+        </span>
       </button>
-      <button class="ctrl-btn" id="dockHandoffYtBtn" type="button" title="Watch Video in UltraFastYT Cinema (V)" data-i18n-title="dock_handoff_yt">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
+      <button class="ctrl-btn" id="dockLikeBtn" type="button" title="Like" aria-label="Like" data-i18n-title="dock_like" data-i18n-aria-label="dock_like">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+      </button>
+      <button class="ctrl-btn" id="dockHandoffYtBtn" type="button" title="Watch Video in UltraFastYT Cinema (V)" aria-label="Watch Video in UltraFastYT Cinema (V)" data-i18n-title="dock_handoff_yt" data-i18n-aria-label="dock_handoff_yt">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
       </button>
     </div>
 
     <div class="dock-center">
       <div class="dock-transport">
-        <button class="ctrl-btn" id="dockShuffleBtn" type="button" title="Shuffle" data-i18n-title="dock_shuffle">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+        <button class="ctrl-btn" id="dockShuffleBtn" type="button" title="Shuffle" aria-label="Shuffle" data-i18n-title="dock_shuffle" data-i18n-aria-label="dock_shuffle">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
         </button>
         <span class="dock-divider" aria-hidden="true"></span>
-        <button class="ctrl-btn" id="dockPrevBtn" type="button" title="Previous" data-i18n-title="dock_prev">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
+        <button class="ctrl-btn" id="dockPrevBtn" type="button" title="Previous" aria-label="Previous" data-i18n-title="dock_prev" data-i18n-aria-label="dock_prev">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
         </button>
-        <button class="play-orb" id="dockPlayBtn" type="button" title="Play / Pause (Space)" data-i18n-title="dock_play_pause">
-          <svg id="dockPlayIcon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="7 4 20 12 7 20 7 4"/></svg>
+        <button class="play-orb" id="dockPlayBtn" type="button" title="Play / Pause (Space)" aria-label="Play / Pause (Space)" data-i18n-title="dock_play_pause" data-i18n-aria-label="dock_play_pause">
+          <svg id="dockPlayIcon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"/></svg>
         </button>
-        <button class="ctrl-btn" id="dockNextBtn" type="button" title="Next" data-i18n-title="dock_next">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
+        <button class="ctrl-btn" id="dockNextBtn" type="button" title="Next" aria-label="Next" data-i18n-title="dock_next" data-i18n-aria-label="dock_next">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
         </button>
         <span class="dock-divider" aria-hidden="true"></span>
         <div class="dock-repeat-anchor" id="dockRepeatAnchor">
           <button class="ctrl-btn dock-repeat-pill" id="dockRepeatBtn" type="button" title="Repeat" data-i18n-title="dock_repeat" aria-haspopup="dialog" aria-expanded="false" data-repeat="off">
             <span class="dock-repeat-icon" id="dockRepeatIcon">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
             </span>
             <span class="dock-repeat-label" id="dockRepeatLabel" data-i18n="repeat_short_off">Off</span>
             <span class="dock-ab-dot hidden" id="dockAbDot">A-B</span>
@@ -302,23 +304,23 @@
 
     <div class="dock-right">
       <div class="dock-sleep-anchor" id="dockSleepAnchor">
-        <button class="ctrl-btn dock-sleep-btn" id="dockSleepBtn" type="button" title="Sleep Timer" data-i18n-title="dock_sleep" aria-haspopup="dialog" aria-expanded="false">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M19 3v4"/><path d="M21 5h-4"/></svg>
+        <button class="ctrl-btn dock-sleep-btn" id="dockSleepBtn" type="button" title="Sleep Timer" aria-label="Sleep Timer" data-i18n-title="dock_sleep" data-i18n-aria-label="dock_sleep" aria-haspopup="dialog" aria-expanded="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M19 3v4"/><path d="M21 5h-4"/></svg>
           <span class="dock-sleep-badge hidden" id="dockSleepBadge"></span>
         </button>
         <div class="sleep-timer-popover" id="sleepTimerPopover" role="dialog" aria-label="Sleep Timer" data-i18n-aria-label="sleep_title"></div>
       </div>
-      <button class="ctrl-btn" id="dockStageBtn" type="button" title="Lyrics Player (L)" data-i18n-title="dock_stage">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h12M4 18h8"/></svg>
+      <button class="ctrl-btn" id="dockStageBtn" type="button" title="Lyrics Player (L)" aria-label="Lyrics Player (L)" data-i18n-title="dock_stage" data-i18n-aria-label="dock_stage">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h12M4 18h8"/></svg>
       </button>
-      <button class="ctrl-btn" id="dockEqBtn" type="button" title="10-Band EQ (E)" data-i18n-title="dock_eq">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20V10M10 20V4M16 20v-7M22 20v-11"/></svg>
+      <button class="ctrl-btn" id="dockEqBtn" type="button" title="10-Band EQ (E)" aria-label="10-Band EQ (E)" data-i18n-title="dock_eq" data-i18n-aria-label="dock_eq">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20v-11"/></svg>
       </button>
-      <button class="ctrl-btn" id="dockQueueBtn" type="button" title="Queue (Q)" data-i18n-title="dock_queue">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
+      <button class="ctrl-btn" id="dockQueueBtn" type="button" title="Queue (Q)" aria-label="Queue (Q)" data-i18n-title="dock_queue" data-i18n-aria-label="dock_queue" aria-controls="queueDrawer" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
       </button>
-      <button class="ctrl-btn" id="dockMuteBtn" type="button" title="Mute" data-i18n-title="dock_mute">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+      <button class="ctrl-btn" id="dockMuteBtn" type="button" title="Mute" aria-label="Mute" data-i18n-title="dock_mute" data-i18n-aria-label="dock_mute">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
       </button>
       <input class="vol-slider" id="dockVolume" type="range" min="0" max="100" value="85" aria-label="Volume" data-i18n-aria-label="dock_volume_aria">
     </div>
@@ -326,7 +328,7 @@
 
   <!-- Ultra-Compact 360x112 Mini-Player Mode -->
   <section class="mini-player-shell" id="miniPlayerShell" data-drag-region>
-    <button class="mini-art-btn" id="miniExpandArtBtn" type="button" title="Expand" data-i18n-title="mini_expand">
+    <button class="mini-art-btn" id="miniExpandArtBtn" type="button" title="Expand" aria-label="Expand" data-i18n-title="mini_expand" data-i18n-aria-label="mini_expand">
       <img id="miniArt" alt="Cover">
     </button>
     <div class="mini-center" data-drag-region>
@@ -334,27 +336,27 @@
       <div class="mini-artist truncate" id="miniArtist" data-i18n="status_ready">Ready</div>
       <canvas class="mini-wave-canvas" id="miniWaveCanvas" width="190" height="22"></canvas>
       <div class="mini-transport">
-        <button class="ctrl-btn" id="miniPrevBtn" type="button" style="width:24px;height:24px" title="Previous" data-i18n-title="dock_prev">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
+        <button class="ctrl-btn" id="miniPrevBtn" type="button" style="width:24px;height:24px" title="Previous" aria-label="Previous" data-i18n-title="dock_prev" data-i18n-aria-label="dock_prev">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
         </button>
-        <button class="play-orb" id="miniPlayBtn" type="button" style="width:26px;height:26px" title="Play / Pause (Space)" data-i18n-title="dock_play_pause">
-          <svg id="miniPlayIcon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="7 4 20 12 7 20 7 4"/></svg>
+        <button class="play-orb" id="miniPlayBtn" type="button" style="width:26px;height:26px" title="Play / Pause (Space)" aria-label="Play / Pause (Space)" data-i18n-title="dock_play_pause" data-i18n-aria-label="dock_play_pause">
+          <svg id="miniPlayIcon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"/></svg>
         </button>
-        <button class="ctrl-btn" id="miniNextBtn" type="button" style="width:24px;height:24px" title="Next" data-i18n-title="dock_next">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
+        <button class="ctrl-btn" id="miniNextBtn" type="button" style="width:24px;height:24px" title="Next" aria-label="Next" data-i18n-title="dock_next" data-i18n-aria-label="dock_next">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
         </button>
         <span class="mono" id="miniTime" style="font-size:10px;color:var(--text-muted);margin-left:auto">0:00</span>
       </div>
     </div>
     <div class="mini-right">
-      <button class="tb-icon-btn" id="miniLikeBtn" type="button" style="width:26px;height:26px" title="Like" data-i18n-title="mini_like">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+      <button class="tb-icon-btn" id="miniLikeBtn" type="button" style="width:26px;height:26px" title="Like" aria-label="Like" data-i18n-title="mini_like" data-i18n-aria-label="mini_like">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
       </button>
-      <button class="tb-icon-btn" id="miniHandoffBtn" type="button" style="width:26px;height:26px" title="Switch Axis" data-i18n-title="cmd_switch_axis">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
+      <button class="tb-icon-btn" id="miniHandoffBtn" type="button" style="width:26px;height:26px" title="Switch Axis" aria-label="Switch Axis" data-i18n-title="cmd_switch_axis" data-i18n-aria-label="cmd_switch_axis">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
       </button>
-      <button class="tb-icon-btn" id="miniExpandBtn" type="button" style="width:26px;height:26px" title="Expand Window" data-i18n-title="mini_expand_window">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+      <button class="tb-icon-btn" id="miniExpandBtn" type="button" style="width:26px;height:26px" title="Expand Window" aria-label="Expand Window" data-i18n-title="mini_expand_window" data-i18n-aria-label="mini_expand_window">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
       </button>
     </div>
   </section>
@@ -363,8 +365,8 @@
   <div class="modal-overlay" id="cmdPaletteOverlay" role="dialog" aria-modal="true" aria-label="Command Palette" data-i18n-aria-label="shortcut_cmd_palette">
     <div class="palette-box">
       <div class="palette-input-row">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input class="palette-input" id="cmdPaletteInput" type="text" autocomplete="off" placeholder="Search Music, Library, YouTube, actions, or paste URL..." data-i18n-placeholder="cmd_placeholder">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input class="palette-input" id="cmdPaletteInput" type="text" autocomplete="off" aria-label="Search or paste a URL" data-i18n-aria-label="cmd_palette_input_aria" placeholder="Search Music, Library, YouTube, actions, or paste URL..." data-i18n-placeholder="cmd_placeholder">
         <span class="kbd-chip">ESC</span>
       </div>
       <div class="palette-results" id="cmdPaletteResults"></div>
@@ -377,7 +379,7 @@
       <div class="modal-header">
         <strong style="font-size:16px" data-i18n="settings_title">Settings</strong>
         <button class="tb-icon-btn" id="settingsCloseBtn" type="button" aria-label="Close" data-i18n-aria-label="titlebar_close">
-          <svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
         </button>
       </div>
       <div class="modal-body" id="settingsBody"></div>
@@ -390,7 +392,7 @@
       <div class="modal-header">
         <strong style="font-size:16px" data-i18n="shortcuts_title">Keyboard Shortcuts</strong>
         <button class="tb-icon-btn" id="shortcutsCloseBtn" type="button" aria-label="Close" data-i18n-aria-label="titlebar_close">
-          <svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          <svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
         </button>
       </div>
       <div class="modal-body" id="shortcutsBody"></div>
@@ -402,11 +404,11 @@
     <div class="corner-mini-header">
       <span class="corner-mini-title truncate" id="cornerMiniTitle" data-i18n="corner_mini_title">YouTube Cinema</span>
       <div class="corner-mini-actions">
-        <button class="tb-icon-btn" id="cornerMiniExpandBtn" type="button" title="Return to Cinema" data-i18n-title="corner_mini_expand">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        <button class="tb-icon-btn" id="cornerMiniExpandBtn" type="button" title="Return to Cinema" aria-label="Return to Cinema" data-i18n-title="corner_mini_expand" data-i18n-aria-label="corner_mini_expand">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
         </button>
-        <button class="tb-icon-btn" id="cornerMiniCloseBtn" type="button" title="Close Mini Cinema" data-i18n-title="corner_mini_close">
-          <svg width="13" height="13" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        <button class="tb-icon-btn" id="cornerMiniCloseBtn" type="button" title="Close Mini Cinema" aria-label="Close Mini Cinema" data-i18n-title="corner_mini_close" data-i18n-aria-label="corner_mini_close">
+          <svg width="13" height="13" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
         </button>
       </div>
     </div>

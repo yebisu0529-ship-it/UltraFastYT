@@ -80,6 +80,9 @@
       .lyrics-header .chip.lyric-ctl { font-size: 11px; padding: 2px 7px; line-height: 1.5; }
       .lyrics-loading { animation: rytmLyricsPulse 1.2s ease-in-out infinite; }
       @keyframes rytmLyricsPulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.9; } }
+      @media (prefers-reduced-motion: reduce) {
+        .lyrics-loading { animation: none; }
+      }
     `;
     (document.head || document.documentElement).appendChild(stageStyleEl);
   }
@@ -205,7 +208,12 @@
         return translated && translated !== key ? translated : (fallback ?? key);
       };
       const offsetLabel = t("lyrics_offset");
-      const scaleLabel = t("lyrics_font_size");
+      const ja = RYTM.i18n?.getLocale?.() === "ja";
+      const offsetStep = OFFSET_STEP_MS / 1000;
+      const smallerLabel = t("lyrics_font_decrease", ja ? "歌詞の文字を小さく" : "Decrease lyrics font size");
+      const largerLabel = t("lyrics_font_increase", ja ? "歌詞の文字を大きく" : "Increase lyrics font size");
+      const delayLabel = t("lyrics_delay", ja ? `歌詞を${offsetStep}秒遅らせる` : `Delay lyrics by ${offsetStep} seconds`);
+      const advanceLabel = t("lyrics_advance", ja ? `歌詞を${offsetStep}秒早める` : `Advance lyrics by ${offsetStep} seconds`);
       const focusLabel = t("stage_lyrics_focus");
       const syncedLabel = t("lyrics_badge_synced", "SYNCED");
       const textLabel = t("lyrics_badge_text", "TEXT");
@@ -220,10 +228,10 @@
         <div class="lyrics-header">
           <strong style="font-size:14px">${escapeHtml(headerLabel)}</strong>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
-            <button class="chip lyric-ctl" data-lyric-ctl="scale-down" type="button" aria-label="${escapeHtml(scaleLabel)}">A-</button>
-            <button class="chip lyric-ctl" data-lyric-ctl="scale-up" type="button" aria-label="${escapeHtml(scaleLabel)}">A+</button>
-            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-down" type="button" aria-label="${escapeHtml(offsetLabel)}">-0.25s</button>
-            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-up" type="button" aria-label="${escapeHtml(offsetLabel)}">+0.25s</button>
+            <button class="chip lyric-ctl" data-lyric-ctl="scale-down" type="button" aria-label="${escapeHtml(smallerLabel)}">A-</button>
+            <button class="chip lyric-ctl" data-lyric-ctl="scale-up" type="button" aria-label="${escapeHtml(largerLabel)}">A+</button>
+            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-down" type="button" aria-label="${escapeHtml(delayLabel)}">-${offsetStep}s</button>
+            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-up" type="button" aria-label="${escapeHtml(advanceLabel)}">+${offsetStep}s</button>
             ${offsetBadge}
             <button class="chip lyric-ctl ${this.focusMode ? "active" : ""}" data-lyric-ctl="focus" type="button" aria-pressed="${this.focusMode ? "true" : "false"}">${escapeHtml(focusLabel)}</button>
             ${pills}
@@ -316,7 +324,8 @@
         scroller.appendChild(loading);
       } else if (isSynced) {
         b.lines.forEach((line, idx) => {
-          const item = document.createElement("div");
+          const item = document.createElement("button");
+          item.type = "button";
           item.className = "lyric-item";
           item.dataset.index = String(idx);
           item.innerHTML = `${escapeHtml(line.text || "♪")}${line.translation ? `<span class="lyric-translation">${escapeHtml(line.translation)}</span>` : ""}`;
@@ -337,7 +346,7 @@
         const empty = document.createElement("div");
         empty.className = "section-sub";
         empty.style.padding = "28px 6px";
-        empty.textContent = t("lyrics_empty");
+        empty.textContent = this.currentTrackId ? t("lyrics_empty") : t("lyrics_idle");
         scroller.appendChild(empty);
       }
 
@@ -360,10 +369,14 @@
         el.classList.toggle("past", this.activeIndex >= 0 && i < this.activeIndex);
       });
 
+      const scrollBehavior = (instant || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)
+        ? "instant"
+        : "smooth";
+
       if (this.activeIndex < 0) {
         if (scroller.scrollTop > 2) {
           try {
-            scroller.scrollTo({ top: 0, behavior: instant ? "instant" : "smooth" });
+            scroller.scrollTo({ top: 0, behavior: scrollBehavior });
           } catch (_) {
             scroller.scrollTop = 0;
           }
@@ -377,7 +390,7 @@
       const targetTop = target.getBoundingClientRect().top - scrollerTop + scroller.scrollTop;
       const scrollTop = Math.max(0, targetTop - scroller.clientHeight * 0.36);
       try {
-        scroller.scrollTo({ top: scrollTop, behavior: instant ? "instant" : "smooth" });
+        scroller.scrollTo({ top: scrollTop, behavior: scrollBehavior });
       } catch (_) {
         scroller.scrollTop = scrollTop;
       }

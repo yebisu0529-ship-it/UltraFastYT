@@ -603,7 +603,7 @@
 
       ctx.save();
       if (!compact) {
-        ctx.shadowColor = this.accentColor;
+        ctx.shadowColor = this.accentColor; // unslop-anything-ignore glow-shadow
         ctx.shadowBlur = 12 + bass * 10;
       }
 

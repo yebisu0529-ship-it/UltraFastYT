@@ -60,16 +60,24 @@
       // DOM, otherwise the active pointer drag is interrupted and jumps back.
       const dragging = this.isDraggingBand === true;
       const keepLocalBands = dragging && Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
+      const active = this.container?.contains(document.activeElement) ? document.activeElement : null;
+      const activeBand = active?.closest?.("#eqSvg [data-band]") || null;
+      const activeBandIdx = activeBand ? Number(activeBand.dataset.band) : -1;
+      const bandLockActive = Date.now() < (this.bandKeyboardLockUntil || 0);
+      const keepFocusedBand = !keepLocalBands && bandLockActive && Number.isInteger(activeBandIdx) && activeBandIdx >= 0 && activeBandIdx < 10
+        && Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
       const prev = this.eq;
       const cf = String(eq.crossfeed || "off").toLowerCase();
+      const nextBands = keepLocalBands
+        ? prev.bands_db.slice()
+        : (Array.isArray(eq.bands_db) && eq.bands_db.length === 10
+          ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
+          : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      if (keepFocusedBand) nextBands[activeBandIdx] = prev.bands_db[activeBandIdx];
       const next = {
         enabled: Boolean(eq.enabled),
-        preset: keepLocalBands ? "Custom" : (eq.preset || "Custom"),
-        bands_db: keepLocalBands
-          ? prev.bands_db.slice()
-          : (Array.isArray(eq.bands_db) && eq.bands_db.length === 10
-            ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
-            : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        preset: keepLocalBands ? "Custom" : (keepFocusedBand ? prev.preset : (eq.preset || "Custom")),
+        bands_db: nextBands,
         loudness_norm: Boolean(eq.loudness_norm),
         crossfade_secs: Math.max(0, Math.min(12, Number(eq.crossfade_secs) || 0)),
         bass_boost: Math.max(0, Math.min(12, Number(eq.bass_boost) || 0)),
@@ -79,15 +87,9 @@
         crossfeed: CROSSFEED_MODES.some((m) => m.id === cf) ? cf : "off"
       };
 
-      // Fable P1-5: 500ms State echoes must never interrupt the user. Skip the
-      // full render when the incoming values are identical, or while an
-      // <input>/<select> inside the studio holds focus (active crossfade/bass
-      // slider drags). Only genuinely changed, unfocused state re-renders.
-      const active = this.container?.contains(document.activeElement) ? document.activeElement : null;
-      const focusIsControl = active instanceof HTMLElement && (active.tagName === "INPUT" || active.tagName === "SELECT");
-      if (focusIsControl) {
-        // Keep the field the focused slider governs so the pending pointerup
-        // "change" still emits the user's final value, not the stale echo.
+      const isSliderOrSelect = active instanceof HTMLElement && (active.tagName === "INPUT" || active.tagName === "SELECT");
+      const focusIsControl = Boolean(activeBand || isSliderOrSelect);
+      if (isSliderOrSelect) {
         if (active.id === "eqCrossfadeSlider") next.crossfade_secs = prev.crossfade_secs;
         else if (active.id === "eqBassSlider") next.bass_boost = prev.bass_boost;
       }
@@ -168,14 +170,14 @@
             </div>
             <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
               <button class="btn btn-sm" id="eqResetBtn" type="button">${t("eq_reset")}</button>
-              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600" title="${t("eq_pure_direct_desc")}">
-                <span>${t("eq_pure_direct")}</span>
+              <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600" title="${t("eq_pure_direct_desc")}">
+                <label for="eqPureDirectSwitch">${t("eq_pure_direct")}</label>
                 <button class="switch ${eq.pure_direct ? "on" : ""}" id="eqPureDirectSwitch" type="button" role="switch" aria-checked="${eq.pure_direct}"></button>
-              </label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600">
-                <span>${t("eq_enable")}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600">
+                <label for="eqEnableSwitch">${t("eq_enable")}</label>
                 <button class="switch ${eq.enabled ? "on" : ""}" id="eqEnableSwitch" type="button" role="switch" aria-checked="${eq.enabled}"></button>
-              </label>
+              </div>
             </div>
           </div>
 
@@ -197,7 +199,7 @@
           <div class="eq-controls-grid">
             <div class="control-card">
               <div class="control-card-head">
-                <span>${t("eq_loudness")}</span>
+                <label for="eqLoudnessSwitch">${t("eq_loudness")}</label>
                 <button class="switch ${eq.loudness_norm ? "on" : ""}" id="eqLoudnessSwitch" type="button" role="switch" aria-checked="${eq.loudness_norm}"></button>
               </div>
               <div class="section-sub">${t("eq_loudness_desc")}</div>
@@ -205,7 +207,7 @@
 
             <div class="control-card">
               <div class="control-card-head">
-                <span>${t("eq_auto_headroom")}</span>
+                <label for="eqHeadroomSwitch">${t("eq_auto_headroom")}</label>
                 <button class="switch ${eq.auto_headroom ? "on" : ""}" id="eqHeadroomSwitch" type="button" role="switch" aria-checked="${eq.auto_headroom}"></button>
               </div>
               <div class="section-sub">${t("eq_auto_headroom_desc")}</div>
@@ -213,7 +215,7 @@
 
             <div class="control-card">
               <div class="control-card-head">
-                <span>${t("eq_true_peak")}</span>
+                <label for="eqTruePeakSwitch">${t("eq_true_peak")}</label>
                 <button class="switch ${eq.true_peak_limiter ? "on" : ""}" id="eqTruePeakSwitch" type="button" role="switch" aria-checked="${eq.true_peak_limiter}"></button>
               </div>
               <div class="section-sub">${t("eq_true_peak_desc")}</div>
@@ -234,7 +236,7 @@
 
             <div class="control-card">
               <div class="control-card-head">
-                <span>${t("eq_crossfade")}</span>
+                <label for="eqCrossfadeSlider">${t("eq_crossfade")}</label>
                 <span class="mono" id="eqCrossfadeVal">${eq.crossfade_secs.toFixed(1)}s</span>
               </div>
               <input type="range" id="eqCrossfadeSlider" min="0" max="12" step="0.5" value="${eq.crossfade_secs}">
@@ -242,7 +244,7 @@
 
             <div class="control-card">
               <div class="control-card-head">
-                <span>${t("eq_bass")}</span>
+                <label for="eqBassSlider">${t("eq_bass")}</label>
                 <span class="mono" id="eqBassVal">+${eq.bass_boost.toFixed(1)} dB</span>
               </div>
               <input type="range" id="eqBassSlider" min="0" max="12" step="0.5" value="${eq.bass_boost}">
@@ -543,7 +545,8 @@
         `).join("");
 
         const nodesSvg = points.map((p, i) => `
-          <g data-band="${i}">
+          <g data-band="${i}" tabindex="0" role="slider" aria-label="${FREQ_LABELS[i]} Hz" aria-orientation="vertical"
+             aria-valuemin="-12" aria-valuemax="12" aria-valuenow="${p.db}" aria-valuetext="${p.db} dB">
             <circle cx="${p.x}" cy="${p.y}" r="14" fill="transparent" class="eq-hit" style="cursor:ns-resize"/>
             <circle cx="${p.x}" cy="${p.y}" r="7" fill="var(--accent-luminous)" stroke="var(--bg-canvas)" stroke-width="2.5" class="eq-node"/>
           </g>
@@ -565,14 +568,30 @@
 
         svg.querySelectorAll("[data-band]").forEach((g) => {
           const idx = Number(g.dataset.band);
-          g.addEventListener("dblclick", (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            this.eq.bands_db[idx] = 0;
+          const setBand = (db, flush) => {
+            this.eq.bands_db[idx] = Math.round(clampDb(db) * 2) / 2;
             this.eq.preset = "Custom";
             this.container.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
             this.drawCurve();
-            this.emitUpdate(true);
+            this.emitUpdate(flush);
+          };
+          g.addEventListener("dblclick", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setBand(0, true);
+          });
+          g.addEventListener("keydown", (ev) => {
+            const current = this.eq.bands_db[idx];
+            const values = {
+              ArrowUp: current + 0.5, ArrowRight: current + 0.5,
+              ArrowDown: current - 0.5, ArrowLeft: current - 0.5,
+              Home: -12, End: 12
+            };
+            if (!Object.hasOwn(values, ev.key)) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            this.bandKeyboardLockUntil = Date.now() + 1200;
+            setBand(values[ev.key], true);
           });
           g.addEventListener("pointerdown", (ev) => {
             ev.preventDefault();
@@ -583,12 +602,7 @@
             const updateFromEvent = (e) => {
               const relY = ((e.clientY - rect.top) / rect.height) * H;
               const norm = (relY - padY) / usableH;
-              const db = clampDb(12 - norm * 24);
-              this.eq.bands_db[idx] = Math.round(db * 2) / 2;
-              this.eq.preset = "Custom";
-              this.container.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
-              this.drawCurve();
-              this.emitUpdate(false);
+              setBand(12 - norm * 24, false);
             };
             const onMove = (e) => {
               if (!moved && Math.abs(e.clientY - startY) < 2) return;
@@ -618,6 +632,8 @@
         points.forEach((p, i) => {
           const g = svg.querySelector(`[data-band="${i}"]`);
           if (!g) return;
+          g.setAttribute("aria-valuenow", String(p.db));
+          g.setAttribute("aria-valuetext", `${p.db} dB`);
           g.querySelectorAll("circle").forEach((c) => {
             c.setAttribute("cx", String(p.x));
             c.setAttribute("cy", String(p.y));

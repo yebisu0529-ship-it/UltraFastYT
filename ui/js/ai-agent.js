@@ -145,6 +145,12 @@
     return key;
   }
 
+  function promptLabel() {
+    const label = tr("ai_prompt_label");
+    if (label !== "ai_prompt_label") return label;
+    return RYTM.i18n?.getLocale?.() === "ja" ? "Copilot へのメッセージ" : "Message to Copilot";
+  }
+
   function escapeHtml(s) {
     return String(s ?? "")
       .replaceAll("&", "&amp;")
@@ -586,6 +592,11 @@
         50% { opacity: 1; transform: scale(1.15); }
       }
 
+      @media (prefers-reduced-motion: reduce) {
+        .rytm-ai-pulse { animation: none; }
+        .rytm-ai-drawer { transition: none; }
+      }
+
       .rytm-ai-steps {
         display: flex;
         flex-direction: column;
@@ -676,7 +687,7 @@
         width: 100%;
         min-height: 62px;
         max-height: 148px;
-        resize: vertical;
+        resize: none;
         padding: 8px 10px;
         border-radius: var(--radius-md, 4px);
         border: 1px solid var(--border-subtle, var(--border-hairline, #252832));
@@ -685,11 +696,6 @@
         font-family: inherit;
         font-size: 12.5px;
         line-height: 1.45;
-        outline: none;
-      }
-
-      .rytm-ai-textarea:focus {
-        border-color: var(--accent-luminous, #e5a94c);
       }
 
       .rytm-ai-composer-bar {
@@ -779,12 +785,13 @@
         color: var(--text-primary, #f0f2f5);
         font-family: inherit;
         font-size: 12px;
-        outline: none;
       }
 
-      .rytm-ai-input:focus,
-      .rytm-ai-select:focus {
-        border-color: var(--accent-luminous, #e5a94c);
+      .rytm-ai-textarea:focus-visible,
+      .rytm-ai-input:focus-visible,
+      .rytm-ai-select:focus-visible {
+        outline: 2px solid var(--accent-luminous);
+        outline-offset: 2px;
       }
 
       .rytm-ai-input-row {
@@ -1029,9 +1036,11 @@
           <div class="rytm-ai-chips" id="rytmAiChipsRow">${chipsHtml}</div>
           <div class="rytm-ai-feed" id="rytmAiFeed"></div>
           <div class="rytm-ai-composer">
+            <label class="sr-only" for="rytmAiPromptInput">${escapeHtml(promptLabel())}</label>
             <textarea
               class="rytm-ai-textarea"
               id="rytmAiPromptInput"
+              aria-label="${escapeAttr(promptLabel())}"
               placeholder="${escapeAttr(tr("ai_chat_placeholder"))}"
               rows="2"
             ></textarea>
@@ -1326,7 +1335,11 @@
       });
 
       const promptInput = this.drawer.querySelector("#rytmAiPromptInput");
-      if (promptInput) promptInput.setAttribute("placeholder", tr("ai_chat_placeholder"));
+      if (promptInput) {
+        promptInput.setAttribute("placeholder", tr("ai_chat_placeholder"));
+        promptInput.setAttribute("aria-label", promptLabel());
+      }
+      setText('label[for="rytmAiPromptInput"]', promptLabel());
       setText("#rytmAiComposerHint", tr("ai_composer_hint"));
       setText("#rytmAiClearChatBtn", tr("ai_clear_chat"));
       setText("#rytmAiSendBtn", this.sending ? tr("ai_running") : tr("ai_send"));

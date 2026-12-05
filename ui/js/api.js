@@ -124,7 +124,7 @@
         subscriber_count_text: "180K",
         is_live: false,
         thumbnail_url: svgArt("#37228a", "#d9843b", "4K CINEMA"),
-        description: "Live studio session recorded direct to two-track tape in Shibuya. Switch to Music Axis (M) anytime to keep listening seamlessly with native Rust DSP.",
+        description: "Live studio session recorded direct to two-track tape in Shibuya. Switch to Music Axis (M) to keep your playback position and listen with native Rust DSP.",
         is_short: false,
         chapters: [
           { title: "00:00 Warmup & Tape Hiss", start_ms: 0, end_ms: 38000, thumbnail_url: null },

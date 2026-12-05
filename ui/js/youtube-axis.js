@@ -402,7 +402,10 @@
       );
 
       const hsBtn = this.root?.querySelector("#ytHideShortsBtn");
-      if (hsBtn) hsBtn.classList.toggle("on", this.hideShorts);
+      if (hsBtn) {
+        hsBtn.classList.toggle("on", this.hideShorts);
+        hsBtn.setAttribute("aria-checked", String(this.hideShorts));
+      }
 
       const qSel = this.root?.querySelector("#ytQualitySelect");
       if (qSel && qSel.value !== this.stream.preferredQuality) {
@@ -1915,16 +1918,18 @@
         return;
       }
 
+      const searchLabel = tr("yt_search_placeholder", "Search YouTube videos or paste URL...");
       this.root.innerHTML = `
         <div class="yt-axis">
           <div class="yt-topbar">
             <form class="yt-search-form" id="ytSearchForm">
-              <input class="text-input" id="ytSearchInput" type="text" value="${escapeAttr(this.lastSearchQuery)}" placeholder="${escapeAttr(tr("yt_search_placeholder", "Search YouTube videos or paste URL..."))}">
+              <label class="sr-only" for="ytSearchInput">${escapeHtml(searchLabel)}</label>
+              <input class="text-input" id="ytSearchInput" type="text" value="${escapeAttr(this.lastSearchQuery)}" aria-label="${escapeAttr(searchLabel)}" placeholder="${escapeAttr(searchLabel)}">
               <button class="btn btn-accent btn-sm" id="ytSearchSubmitBtn" type="submit">${escapeHtml(tr("yt_search_btn", "Search"))}</button>
             </form>
             <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-secondary)">
               <span id="ytHideShortsLabel">${escapeHtml(tr("yt_hide_shorts", "Hide Shorts"))}</span>
-              <button class="switch ${this.hideShorts ? "on" : ""}" id="ytHideShortsBtn" type="button" aria-label="Hide Shorts"></button>
+              <button class="switch ${this.hideShorts ? "on" : ""}" id="ytHideShortsBtn" type="button" role="switch" aria-checked="${this.hideShorts}" aria-labelledby="ytHideShortsLabel"></button>
             </label>
             <div class="chip-row" id="ytTopTabRow">
               <button class="chip ${this.activeTab === "home" ? "active" : ""}" data-yt-sub="home" type="button">${escapeHtml(tr("yt_home", "Home"))}</button>
@@ -1952,6 +1957,7 @@
       this.root.querySelector("#ytHideShortsBtn").addEventListener("click", (e) => {
         this.hideShorts = !this.hideShorts;
         e.currentTarget.classList.toggle("on", this.hideShorts);
+        e.currentTarget.setAttribute("aria-checked", String(this.hideShorts));
         if (this.hooks.onHideShortsChange) this.hooks.onHideShortsChange(this.hideShorts);
         this.onHideShortsUpdated();
       });
@@ -1969,7 +1975,12 @@
 
     refreshShellI18n() {
       const searchInput = this.root.querySelector("#ytSearchInput");
-      if (searchInput) searchInput.placeholder = tr("yt_search_placeholder", "Search YouTube videos or paste URL...");
+      const searchLabel = this.root.querySelector('label[for="ytSearchInput"]');
+      if (searchInput && searchLabel) {
+        searchInput.placeholder = tr("yt_search_placeholder", "Search YouTube videos or paste URL...");
+        searchInput.setAttribute("aria-label", searchInput.placeholder);
+        searchLabel.textContent = searchInput.placeholder;
+      }
       const submitBtn = this.root.querySelector("#ytSearchSubmitBtn");
       if (submitBtn) submitBtn.textContent = tr("yt_search_btn", "Search");
       const hsLabel = this.root.querySelector("#ytHideShortsLabel");
@@ -2035,6 +2046,10 @@
       if (!container || !this.currentVideo) return;
       if (container.querySelector("#ytVideoEl")) return;
 
+      const handoffLabel = tr("yt_handoff_music", "Switch to Music Axis (M)");
+      const captionsLabel = `${tr("yt_captions", "Captions")} (C)`;
+      const fullscreenLabel = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
+      const pipLabel = tr("yt_pip", "Picture-in-Picture");
       container.innerHTML = `
         <div class="yt-cinema-grid ${this.drawerOpen ? "" : "drawer-collapsed"} ${this.theater ? "theater" : ""}">
           <div class="yt-stage-card ${this.theater ? "theater" : ""}">
@@ -2067,9 +2082,9 @@
 
               <div class="yt-controls-bar">
                 <div class="yt-controls-group">
-                  <button class="btn btn-sm btn-accent" id="ytPlayPauseBtn" type="button">❚❚</button>
+                  <button class="btn btn-sm btn-accent" id="ytPlayPauseBtn" type="button"></button>
                   <span class="mono" id="ytTimeDisplay" style="font-size:11.5px;color:var(--text-secondary)">0:00 / 0:00</span>
-                  <button class="tb-icon-btn" id="ytMuteBtn" type="button" title="${escapeAttr(RYTM.i18n?.getLocale?.() === "ja" ? "ミュート (Shift+M)" : "Mute (Shift+M)")}">🔊</button>
+                  <button class="tb-icon-btn" id="ytMuteBtn" type="button"></button>
                   <input class="vol-slider" id="ytVolumeSlider" type="range" min="0" max="100" value="85" aria-label="Video Volume" style="width:76px">
                   <span class="tag-pill hidden" id="ytSyncBadge"></span>
                 </div>
@@ -2086,14 +2101,14 @@
                     <button class="btn btn-sm hidden" id="ytAbCancelBtn" type="button">${escapeHtml(tr("ab_cancel", "Cancel"))}</button>
                   </div>
                   <button class="btn btn-sm" id="ytLoopBtn" type="button" title="${escapeAttr(tr("yt_loop_off", "Loop Off"))} (Shift+L)">${escapeHtml(tr("yt_loop_off", "Loop Off"))}</button>
-                  <button class="btn btn-sm" id="ytCcBtn" type="button" title="Captions (C)">CC</button>
+                  <button class="btn btn-sm" id="ytCcBtn" type="button" title="${escapeAttr(captionsLabel)}" aria-label="${escapeAttr(captionsLabel)}">CC</button>
                   <select class="tb-pill-btn hidden" id="ytCcLangSelect" aria-label="Caption Language" style="cursor:pointer"></select>
-                  <button class="btn btn-sm" id="ytPipBtn" type="button" title="Picture-in-Picture">PiP</button>
+                  <button class="btn btn-sm" id="ytPipBtn" type="button" title="${escapeAttr(pipLabel)}" aria-label="${escapeAttr(pipLabel)}">PiP</button>
                   <button class="btn btn-sm" id="ytTheaterBtn" type="button" title="Theater Mode (T)">${escapeHtml(tr("yt_theater", "Theater"))}</button>
-                  <button class="btn btn-sm" id="ytFullscreenBtn" type="button" title="Fullscreen (F)">⛶</button>
-                  <button class="handoff-cta" id="ytHandoffBtn" type="button" title="Seamless Audio Handoff (M)">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-                    <span id="ytHandoffLabel">${escapeHtml(tr("yt_handoff_music", "Switch to Music (M)"))}</span>
+                  <button class="btn btn-sm" id="ytFullscreenBtn" type="button" title="${escapeAttr(fullscreenLabel)}" aria-label="${escapeAttr(fullscreenLabel)}">⛶</button>
+                  <button class="handoff-cta" id="ytHandoffBtn" type="button" title="${escapeAttr(handoffLabel)}" aria-label="${escapeAttr(handoffLabel)}">
+                    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                    <span id="ytHandoffLabel">${escapeHtml(handoffLabel)}</span>
                     <span class="mono" id="ytHandoffStamp" style="opacity:0.85">0:00</span>
                   </button>
                   <button class="btn btn-sm" id="ytDrawerToggleBtn" type="button">${escapeHtml(tr("yt_toggle_drawer", "Drawer"))}</button>
@@ -2128,6 +2143,8 @@
 
       this.videoElRef = container.querySelector("#ytVideoEl");
       this.bindCinemaEvents();
+      this.syncPlayPauseUi();
+      this.syncVolumeUi();
     }
 
     syncCinemaMetaDom() {
@@ -2181,19 +2198,31 @@
       this.syncAbLoopUi();
 
       const handoffLbl = this.root.querySelector("#ytHandoffLabel");
-      if (handoffLbl) handoffLbl.textContent = tr("yt_handoff_music", "Switch to Music (M)");
+      if (handoffLbl) {
+        handoffLbl.textContent = tr("yt_handoff_music", "Switch to Music Axis (M)");
+        const handoffBtn = handoffLbl.closest("button");
+        handoffBtn.title = handoffLbl.textContent;
+        handoffBtn.setAttribute("aria-label", handoffBtn.title);
+      }
       const drawerBtn = this.root.querySelector("#ytDrawerToggleBtn");
       if (drawerBtn) drawerBtn.textContent = tr("yt_toggle_drawer", "Drawer");
       const theaterBtn = this.root.querySelector("#ytTheaterBtn");
       if (theaterBtn) theaterBtn.textContent = tr("yt_theater", "Theater");
       const pipBtn = this.root.querySelector("#ytPipBtn");
       if (pipBtn) {
-        pipBtn.title = tr("yt_pip", "PiP");
+        pipBtn.title = tr("yt_pip", "Picture-in-Picture");
+        pipBtn.setAttribute("aria-label", pipBtn.title);
       }
       const fsBtn = this.root.querySelector("#ytFullscreenBtn");
-      if (fsBtn) fsBtn.title = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
+      if (fsBtn) {
+        fsBtn.title = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
+        fsBtn.setAttribute("aria-label", fsBtn.title);
+      }
       const ccBtn = this.root.querySelector("#ytCcBtn");
-      if (ccBtn) ccBtn.title = `${tr("yt_captions", "Captions")} (C)`;
+      if (ccBtn) {
+        ccBtn.title = `${tr("yt_captions", "Captions")} (C)`;
+        ccBtn.setAttribute("aria-label", ccBtn.title);
+      }
       const qSel = this.root.querySelector("#ytQualitySelect");
       if (qSel) qSel.setAttribute("aria-label", tr("yt_quality", "Quality"));
       const retryBtn = this.root.querySelector("#ytRetryBtn");
@@ -2247,7 +2276,11 @@
     syncPlayPauseUi() {
       const btn = this.root?.querySelector("#ytPlayPauseBtn");
       if (btn) {
-        btn.textContent = this.isBackendOrLocalPlaying() ? "❚❚" : "▶";
+        const playing = this.isBackendOrLocalPlaying();
+        const ja = RYTM.i18n?.getLocale?.() === "ja";
+        btn.textContent = playing ? "❚❚" : "▶";
+        btn.title = playing ? (ja ? "一時停止 (Space)" : "Pause (Space)") : (ja ? "再生 (Space)" : "Play (Space)");
+        btn.setAttribute("aria-label", btn.title);
       }
       this.syncLoopUi();
     }
@@ -2289,8 +2322,12 @@
         slider.value = String(effVol);
       }
       if (muteBtn) {
-        muteBtn.classList.toggle("active", Boolean(this.volumeState.muted || effVol === 0));
-        muteBtn.textContent = (this.volumeState.muted || effVol === 0) ? "🔇" : "🔊";
+        const muted = this.volumeState.muted || effVol === 0;
+        const ja = RYTM.i18n?.getLocale?.() === "ja";
+        muteBtn.classList.toggle("active", muted);
+        muteBtn.textContent = muted ? "🔇" : "🔊";
+        muteBtn.title = muted ? (ja ? "ミュート解除 (Shift+M)" : "Unmute (Shift+M)") : (ja ? "ミュート (Shift+M)" : "Mute (Shift+M)");
+        muteBtn.setAttribute("aria-label", muteBtn.title);
       }
     }
 
@@ -2684,21 +2721,19 @@
         const progPct = progressPercent(prog);
         const isLive = Boolean(item.is_live || item.live);
         const durMs = Number(item.duration_ms);
-        const durHtml = isLive
-          ? `<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">LIVE</div>`
-          : (durMs >= 1000 ? `<div class="mono" style="font-size:10px;color:var(--text-muted);margin-top:2px">${fmtTime(durMs)}</div>` : "");
+        const durHtml = isLive ? "LIVE" : (durMs >= 1000 ? fmtTime(durMs) : "");
         return `
-        <div class="yt-related-item" data-rel-id="${escapeAttr(item.id)}">
-          <div style="position:relative;overflow:hidden;border-radius:7px">
+        <button class="yt-related-item" data-rel-id="${escapeAttr(item.id)}" type="button" style="width:100%;text-align:left">
+          <span style="position:relative;overflow:hidden;border-radius:7px">
             <img class="yt-related-thumb" src="${escapeAttr(item.thumbnail_url)}" alt="">
-            ${progPct > 0 ? `<div class="video-progress-bar"><span style="width:${progPct}%"></span></div>` : ""}
-          </div>
-          <div style="min-width:0">
-            <div style="font-size:12.5px;font-weight:600;line-height:1.3">${escapeHtml(item.title)}</div>
-            <div class="section-sub truncate" style="margin-top:3px">${escapeHtml(item.channel)}</div>
-            ${durHtml}
-          </div>
-        </div>
+            ${progPct > 0 ? `<span class="video-progress-bar"><span style="width:${progPct}%"></span></span>` : ""}
+          </span>
+          <span style="min-width:0">
+            <span style="display:block;font-size:12.5px;font-weight:600;line-height:1.3">${escapeHtml(item.title)}</span>
+            <span class="section-sub truncate" style="display:block;margin-top:3px">${escapeHtml(item.channel)}</span>
+            ${durHtml ? `<span class="mono" style="display:block;font-size:10px;color:var(--text-muted);margin-top:2px">${durHtml}</span>` : ""}
+          </span>
+        </button>
       `;
       }).join("");
 
@@ -2724,9 +2759,9 @@
         const id = el.dataset.vidId;
         RYTM.app?.attachPrefetchHandlers?.(el, () => id, true);
         el.addEventListener("pointerenter", () => this.prefetchVideo(id));
-        el.addEventListener("focus", () => this.prefetchVideo(id));
+        el.addEventListener("focusin", () => this.prefetchVideo(id));
         el.addEventListener("pointerdown", () => this.prefetchVideo(id));
-        el.addEventListener("click", () => {
+        el.querySelector(".media-card-trigger").addEventListener("click", () => {
           this.loadVideoById(id, null, { videoHint: itemMap.get(id) || null });
         });
       });
@@ -3200,7 +3235,9 @@
 
         const glowCanvas = this.root?.querySelector("#ytGlowCanvas");
         const videoEl = this.getVideoEl();
-        if (!glowCanvas || getComputedStyle(glowCanvas).display === "none") return;
+        if (!glowCanvas) return;
+        const style = getComputedStyle(glowCanvas);
+        if (style.display === "none") return;
         const gctx = glowCanvas.getContext("2d");
         if (!gctx) return;
 
@@ -3215,18 +3252,9 @@
           } catch (_) {}
         }
 
-        const t = ts * 0.0005;
-        const grad = gctx.createRadialGradient(
-          glowCanvas.width * (0.35 + Math.sin(t) * 0.15),
-          glowCanvas.height * (0.45 + Math.cos(t * 0.8) * 0.15),
-          10,
-          glowCanvas.width * 0.5,
-          glowCanvas.height * 0.5,
-          glowCanvas.width * 0.7
-        );
-        grad.addColorStop(0, "rgba(130, 96, 255, 0.45)");
-        grad.addColorStop(0.6, "rgba(232, 160, 86, 0.25)");
-        grad.addColorStop(1, "rgba(10, 12, 18, 0)");
+        const grad = gctx.createLinearGradient(0, 0, 0, glowCanvas.height);
+        grad.addColorStop(0, style.getPropertyValue("--bg-panel").trim() || "#202129");
+        grad.addColorStop(1, style.getPropertyValue("--bg-canvas").trim() || "#0e0f12");
         gctx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
         gctx.fillStyle = grad;
         gctx.fillRect(0, 0, glowCanvas.width, glowCanvas.height);
@@ -3254,7 +3282,7 @@
           ${badgeHtml}
           ${progPct > 0 ? `<div class="video-progress-bar"><span style="width:${progPct}%"></span></div>` : ""}
         </div>
-        <div class="media-title truncate">${escapeHtml(v.title)}</div>
+        <button class="media-card-trigger media-title truncate" type="button" aria-label="${escapeAttr(v.channel ? `${v.title} - ${v.channel}` : v.title)}">${escapeHtml(v.title)}</button>
         <div class="media-sub truncate">${escapeHtml(v.channel)}${v.view_count_text ? ` · ${escapeHtml(v.view_count_text)}` : ""}</div>
       </div>
     `;

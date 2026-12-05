@@ -87,6 +87,7 @@
     selectedLocalPlaylistId: null,
     sponsorSegments: [],
     queueOpen: false,
+    queueReturnFocus: null,
     queueDragging: false,
     pendingQueueSync: false,
     lastQueueFingerprint: null,
@@ -831,8 +832,10 @@
     const auth = state.auth;
 
     if (navDot) {
+      const statusText = auth.signed_in ? `${t("auth.signed_in")}: ${authDisplayName(auth)}` : t("auth.signed_out");
       navDot.classList.toggle("online", Boolean(auth.signed_in));
-      navDot.title = auth.signed_in ? `${t("auth.signed_in")}: ${authDisplayName(auth)}` : t("auth.signed_out");
+      navDot.title = statusText;
+      navDot.setAttribute("aria-label", statusText);
     }
 
     if (!btn || !pop) return;
@@ -1963,11 +1966,11 @@
       <div class="queue-item ${i === q.current_index ? "current" : ""}" draggable="true" data-qidx="${i}">
         <span class="mono" style="font-size:10px;color:var(--text-muted)">${String(i + 1).padStart(2, "0")}</span>
         <img class="queue-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
-        <div style="min-width:0" data-qplay="${i}">
-          <div class="truncate" style="font-size:12.5px;font-weight:600">${escapeHtml(tr.title)}</div>
+        <div style="min-width:0;position:relative">
+          <button class="track-row-trigger truncate" data-qplay="${i}" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-size:12.5px;font-weight:600">${escapeHtml(tr.title)}</button>
           <div class="truncate" style="font-size:11px;color:var(--text-secondary)">${escapeHtml(tr.artist)}</div>
         </div>
-        <button class="tb-icon-btn" data-qdel="${i}" type="button" style="width:24px;height:24px" title="${escapeAttr(RYTM.i18n.t("queue_remove"))}">×</button>
+        <button class="tb-icon-btn" data-qdel="${i}" type="button" style="width:24px;height:24px" title="${escapeAttr(RYTM.i18n.t("queue_remove"))}" aria-label="${escapeAttr(RYTM.i18n.t("queue_remove"))}">×</button>
       </div>
     `).join("");
 
@@ -2119,15 +2122,15 @@
     const isNow = state.snapshot?.current_track?.id === tr.id;
     const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
     return `
-      <div class="quick-row ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}" tabindex="0" role="button">
+      <div class="quick-row ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}" style="position:relative;cursor:default">
         <img class="quick-row-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
         <div style="min-width:0">
-          <div class="truncate" style="font-size:13px;font-weight:600">${escapeHtml(tr.title)}</div>
+          <button class="track-row-trigger truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-size:13px;font-weight:600">${escapeHtml(tr.title)}</button>
           <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.is_cached ? " · CACHE" : ""}</div>
         </div>
         <div class="quick-row-right">
-          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}" style="color:${liked ? "var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
-          <span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>
+          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}" style="position:relative;z-index:2;color:${liked ? "var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
+          ${Number(tr?.duration_ms) >= 1000 ? `<span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>` : ""}
         </div>
       </div>
     `;
@@ -2135,12 +2138,12 @@
 
   function featuredPlaylistCardHtml(pl) {
     return `
-      <div class="media-card" data-pl-open="${escapeAttr(pl.id)}" tabindex="0" role="button">
+      <div class="media-card" data-pl-open="${escapeAttr(pl.id)}">
         <div class="media-thumb-wrap">
           <img class="media-thumb" src="${escapeAttr(pl.thumbnail_url)}" alt="">
           <span class="thumb-play-fab" aria-hidden="true">▶</span>
         </div>
-        <div class="media-title truncate" style="text-align:left">${escapeHtml(pl.title)}</div>
+        <button class="media-card-trigger media-title truncate" type="button">${escapeHtml(pl.title)}</button>
         <div class="media-sub truncate" style="text-align:left">${escapeHtml(pl.subtitle || "")}</div>
       </div>
     `;
@@ -2158,13 +2161,14 @@
       const thumb = pl.cover_url || pl.tracks?.[0]?.thumbnail_url || RYTM.svgArt("#4b32b8", "#e59a50", "PL");
       const trackCount = (pl.tracks || []).length;
       const subText = `${trackCount} tracks${pl.description ? ` · ${pl.description}` : ""}`;
+      const playLabel = `${t("play_now")}: ${pl.name}`;
       return `
-        <div class="playlist-home-card" data-home-pl-open="${escapeAttr(pl.id)}" data-home-pl-kind="local" tabindex="0" role="button">
+        <div class="playlist-home-card" data-home-pl-open="${escapeAttr(pl.id)}" data-home-pl-kind="local" style="cursor:default">
           <div class="media-thumb-wrap">
             <img class="media-thumb playlist-home-thumb" src="${escapeAttr(thumb)}" alt="">
-            <button class="thumb-play-fab" data-home-pl-play="${escapeAttr(pl.id)}" data-home-pl-kind="local" type="button" title="${escapeAttr(t("play_now"))}">▶</button>
+            <button class="thumb-play-fab" data-home-pl-play="${escapeAttr(pl.id)}" data-home-pl-kind="local" type="button" title="${escapeAttr(playLabel)}" aria-label="${escapeAttr(playLabel)}" style="z-index:2">▶</button>
           </div>
-          <div class="playlist-home-title truncate">${escapeHtml(pl.name)}</div>
+          <button class="media-card-trigger playlist-home-title truncate" type="button">${escapeHtml(pl.name)}</button>
           <div class="playlist-home-sub truncate">${escapeHtml(subText)}</div>
         </div>
       `;
@@ -2174,13 +2178,14 @@
       const thumb = pl.thumbnail_url || RYTM.svgArt("#23478f", "#7eb7eb", "YTM");
       const title = pl.title || pl.name || "Playlist";
       const subText = pl.subtitle || t("cloud.playlists");
+      const playLabel = `${t("play_now")}: ${title}`;
       return `
-        <div class="playlist-home-card" data-home-pl-open="${escapeAttr(pl.id)}" data-home-pl-kind="cloud" tabindex="0" role="button">
+        <div class="playlist-home-card" data-home-pl-open="${escapeAttr(pl.id)}" data-home-pl-kind="cloud" style="cursor:default">
           <div class="media-thumb-wrap">
             <img class="media-thumb playlist-home-thumb" src="${escapeAttr(thumb)}" alt="">
-            <button class="thumb-play-fab" data-home-pl-play="${escapeAttr(pl.id)}" data-home-pl-kind="cloud" type="button" title="${escapeAttr(t("play_now"))}">▶</button>
+            <button class="thumb-play-fab" data-home-pl-play="${escapeAttr(pl.id)}" data-home-pl-kind="cloud" type="button" title="${escapeAttr(playLabel)}" aria-label="${escapeAttr(playLabel)}" style="z-index:2">▶</button>
           </div>
-          <div class="playlist-home-title truncate">${escapeHtml(title)}</div>
+          <button class="media-card-trigger playlist-home-title truncate" type="button">${escapeHtml(title)}</button>
           <div class="playlist-home-sub truncate">${escapeHtml(subText)}</div>
         </div>
       `;
@@ -2200,7 +2205,8 @@
         </div>
         ${state.homeNewPlaylistOpen ? `
           <form id="homeNewPlaylistForm" class="control-card" style="display:flex;flex-direction:row;align-items:center;gap:8px;margin-bottom:12px;padding:10px 12px">
-            <input class="text-input" id="homeNewPlaylistInput" type="text" placeholder="${escapeAttr(t("playlist_name_placeholder"))}" style="flex:1;min-width:160px">
+            <label class="sr-only" for="homeNewPlaylistInput">${escapeHtml(t("playlist_name_placeholder"))}</label>
+            <input class="text-input" id="homeNewPlaylistInput" type="text" aria-label="${escapeAttr(t("playlist_name_placeholder"))}" placeholder="${escapeAttr(t("playlist_name_placeholder"))}" style="flex:1;min-width:160px">
             <button class="btn btn-accent btn-sm" type="submit">${escapeHtml(t("create_playlist"))}</button>
             <button class="btn btn-sm" id="homeNewPlaylistCancelBtn" type="button">×</button>
           </form>
@@ -2212,7 +2218,7 @@
           </div>
         ` : `
           <div class="control-card">
-            <span class="section-sub">${escapeHtml(state.auth?.signed_in ? t("create_new_playlist") : t("premium_signin_hint"))}</span>
+            <span class="section-sub">${escapeHtml(t("create_new_playlist"))}</span>
           </div>
         `}
       </section>
@@ -2239,7 +2245,7 @@
       <div class="hero-card" id="homeHeroCard">
         <img class="hero-art" id="homeHeroArt" src="${escapeAttr((lead && lead.thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "UF"))}" alt="" style="width:112px;height:112px">
         <div class="hero-info">
-          <span class="hero-kicker">ULTRAFAST ACOUSTIC ENGINE</span>
+          <span class="hero-kicker">UltraFast Acoustic Engine</span>
           <h1 class="hero-title" id="homeHeroTitle" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(lead ? lead.title : "UltraFastYT")}</h1>
           <div class="hero-artist truncate" id="homeHeroArtist">${escapeHtml(lead ? `${lead.artist}${lead.album ? ` · ${lead.album}` : ""}` : "UltraFastYT Audiophile Engine")}</div>
           <div class="hero-actions">
@@ -2290,7 +2296,7 @@
       `).join("")}
 
       <details class="control-card" id="homePlaybackDisclosure" ${state.homePlaybackOpen ? "open" : ""}>
-        <summary class="playback-diag-summary" style="padding:2px 0;font-size:12px">
+        <summary class="playback-diag-summary">
           <span>${escapeHtml(t("playback_info_title"))} · ${escapeHtml(t("signal_path_title"))}</span>
           <span class="mono" id="homeTelemetryRam" style="color:var(--text-secondary)">${escapeHtml(ramText)}</span>
         </summary>
@@ -2299,7 +2305,7 @@
             <span>${escapeHtml(t("viz_spectrum_label"))}</span>
             <div class="chip-row">
               ${["silk", "bars", "vinyl", "prism", "off"].map((m) => `
-                <button class="chip ${mode === m ? "active" : ""}" data-viz-mode="${m}" style="padding:2px 8px;font-size:10.5px" type="button">${t(`viz_${m}`)}</button>
+                <button class="chip ${mode === m ? "active" : ""}" data-viz-mode="${m}" type="button">${t(`viz_${m}`)}</button>
               `).join("")}
             </div>
           </div>
@@ -2438,17 +2444,7 @@
         }
         navigateView("cloud-playlists");
       };
-      card.addEventListener("click", (e) => {
-        if (e.target.closest("button")) return;
-        openHomePl();
-      });
-      card.addEventListener("keydown", (e) => {
-        if (e.target.closest("button, [data-home-pl-play]")) return;
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          openHomePl();
-        }
-      });
+      card.querySelector(".media-card-trigger").addEventListener("click", openHomePl);
     });
 
     el.querySelectorAll("[data-viz-mode]").forEach((btn) => {
@@ -2476,13 +2472,7 @@
           showToast("error", err?.message || RYTM.i18n.t("err_playback"));
         }
       };
-      card.addEventListener("click", openPl);
-      card.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          openPl();
-        }
-      });
+      card.querySelector(".media-card-trigger").addEventListener("click", openPl);
     });
   }
 
@@ -2788,8 +2778,8 @@
                   <div id="stageTrackTitle" class="stage-transport-meta-title truncate">${escapeHtml(tr ? tr.title : t("status_idle"))}</div>
                   <div id="stageTrackArtist" class="stage-transport-meta-sub truncate">${escapeHtml(tr ? tr.artist : t("select_track"))}</div>
                 </div>
-                <button class="ctrl-btn ${liked ? "active" : ""} ${tr ? "" : "is-idle"}" id="stageLikeBtn" type="button" title="${escapeAttr(t("dock_like"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+                <button class="ctrl-btn ${liked ? "active" : ""} ${tr ? "" : "is-idle"}" id="stageLikeBtn" type="button" title="${escapeAttr(t("dock_like"))}" aria-label="${escapeAttr(t("dock_like"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
                 </button>
               </div>
 
@@ -2805,18 +2795,18 @@
 
               <div class="stage-hud-actions">
                 <div class="stage-transport-cluster">
-                  <button class="ctrl-btn" id="stagePrevBtn" type="button" title="${escapeAttr(t("dock_prev"))}">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
+                  <button class="ctrl-btn" id="stagePrevBtn" type="button" title="${escapeAttr(t("dock_prev"))}" aria-label="${escapeAttr(t("dock_prev"))}">
+                    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
                   </button>
-                  <button class="play-orb" id="stagePlayBtn" type="button" title="${escapeAttr(t("dock_play_pause"))}">
-                    <svg id="stagePlayIcon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                  <button class="play-orb" id="stagePlayBtn" type="button" title="${escapeAttr(t("dock_play_pause"))}" aria-label="${escapeAttr(t("dock_play_pause"))}">
+                    <svg id="stagePlayIcon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
                       ${playing
                         ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
                         : '<polygon points="7 4 20 12 7 20 7 4"/>'}
                     </svg>
                   </button>
-                  <button class="ctrl-btn" id="stageNextBtn" type="button" title="${escapeAttr(t("dock_next"))}">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
+                  <button class="ctrl-btn" id="stageNextBtn" type="button" title="${escapeAttr(t("dock_next"))}" aria-label="${escapeAttr(t("dock_next"))}">
+                    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
                   </button>
                 </div>
 
@@ -2976,6 +2966,10 @@
       playIcon.innerHTML = playing
         ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
         : '<polygon points="7 4 20 12 7 20 7 4"/>';
+      const playBtn = playIcon.parentElement;
+      const ja = RYTM.i18n.getLocale() === "ja";
+      playBtn.title = playing ? (ja ? "一時停止 (Space)" : "Pause (Space)") : (ja ? "再生 (Space)" : "Play (Space)");
+      playBtn.setAttribute("aria-label", playBtn.title);
     }
     if (likeBtn) {
       const liked = Boolean(tr && (tr.is_liked || isTrackLiked(tr.id)));
@@ -3057,7 +3051,8 @@
           ${libraryScopeSwitchHtml("local", "cloud-playlists")}
         </div>
         <form id="createPlForm" style="display:flex;gap:8px">
-          <input class="text-input" id="newPlName" type="text" placeholder="${escapeAttr(t("playlist_name_placeholder"))}" style="min-width:210px">
+          <label class="sr-only" for="newPlName">${escapeHtml(t("playlist_name_placeholder"))}</label>
+          <input class="text-input" id="newPlName" type="text" aria-label="${escapeAttr(t("playlist_name_placeholder"))}" placeholder="${escapeAttr(t("playlist_name_placeholder"))}" style="min-width:210px">
           <button class="btn btn-accent btn-sm" type="submit">${t("create_playlist")}</button>
         </form>
       </div>
@@ -3405,9 +3400,9 @@
                 <div class="media-card" data-cloud-pl-open="${escapeAttr(pl.id)}">
                   <div class="media-thumb-wrap">
                     <img class="media-thumb" src="${escapeAttr(pl.thumbnail_url || RYTM.svgArt("#4b32b8", "#e59a50", "CLOUD"))}" alt="">
-                    <button class="thumb-play-fab" data-cloud-pl-play="${escapeAttr(pl.id)}" type="button" title="${escapeAttr(t("play_now"))}">▶</button>
+                    <button class="thumb-play-fab" data-cloud-pl-play="${escapeAttr(pl.id)}" type="button" title="${escapeAttr(`${t("play_now")}: ${pl.title || t("cloud.playlists")}`)}" aria-label="${escapeAttr(`${t("play_now")}: ${pl.title || t("cloud.playlists")}`)}">▶</button>
                   </div>
-                  <div class="media-title truncate">${escapeHtml(pl.title)}</div>
+                  <button class="media-card-trigger media-title truncate" type="button">${escapeHtml(pl.title)}</button>
                   <div class="media-sub truncate">${escapeHtml(pl.subtitle || "")}</div>
                 </div>
               `).join("")}
@@ -3508,7 +3503,7 @@
     });
 
     el.querySelectorAll("[data-cloud-pl-open]").forEach((card) => {
-      card.addEventListener("click", async () => {
+      card.querySelector(".media-card-trigger").addEventListener("click", async () => {
         const pid = card.dataset.cloudPlOpen;
         const meta = state.cloudPlaylists.find((p) => p.id === pid);
         try {
@@ -3659,12 +3654,12 @@
               ${auth.signed_in && subline ? `<div class="truncate" style="font-size:12px;color:var(--text-secondary)">${escapeHtml(subline)}</div>` : ""}
             </div>
           </div>
-          <span class="tag-pill ${auth.signed_in ? "accent" : ""}">${escapeHtml(auth.signed_in ? t("auth.signed_in") : t("auth.signed_out"))}</span>
+          ${auth.signed_in ? `<span class="tag-pill accent">${escapeHtml(t("auth.signed_in"))}</span>` : ""}
         </div>
 
         <div class="settings-account-meta">
           <span class="tag-pill">${escapeHtml(t("auth.account_source"))}: ${escapeHtml(formatAuthSource(auth.auth_source))}</span>
-          <span class="tag-pill mono">${escapeHtml(auth.auth_source || "none")}</span>
+          ${auth.auth_source && auth.auth_source !== "none" ? `<span class="tag-pill mono">${escapeHtml(auth.auth_source)}</span>` : ""}
           ${auth.signed_in ? `<span class="tag-pill ${auth.is_premium ? "accent" : ""}">${escapeHtml(auth.is_premium ? t("auth.premium") : t("auth.standard"))}</span>` : ""}
         </div>
 
@@ -3732,7 +3727,7 @@
       </div>
 
       <div class="settings-row">
-        <span>${escapeHtml(t("density_label"))}</span>
+        <label for="cfgUiDensity">${escapeHtml(t("density_label"))}</label>
         <select class="tb-pill-btn" id="cfgUiDensity">
           <option value="compact" ${densityVal === "compact" ? "selected" : ""}>${escapeHtml(t("density_compact"))}</option>
           <option value="standard" ${densityVal === "standard" ? "selected" : ""}>${escapeHtml(t("density_standard"))}</option>
@@ -3741,7 +3736,7 @@
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_locale")}</span>
+        <label for="cfgLocale">${escapeHtml(t("setting_locale"))}</label>
         <select class="tb-pill-btn" id="cfgLocale">
           <option value="auto" ${c.locale === "auto" ? "selected" : ""}>${escapeHtml(t("settings_lang_auto"))}</option>
           <option value="en" ${c.locale === "en" ? "selected" : ""}>${escapeHtml(t("settings_lang_en"))}</option>
@@ -3750,12 +3745,12 @@
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_youtube_axis")}</span>
+        <label for="cfgYtAxis">${escapeHtml(t("setting_youtube_axis"))}</label>
         <button class="switch ${c.youtube_axis_enabled !== false ? "on" : ""}" id="cfgYtAxis" data-cfg-switch type="button" role="switch" aria-checked="${c.youtube_axis_enabled !== false}"></button>
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_audio_engine")}</span>
+        <label for="cfgEngine">${escapeHtml(t("setting_audio_engine"))}</label>
         <select class="tb-pill-btn" id="cfgEngine">
           <option value="native" ${c.audio_engine === "native" ? "selected" : ""}>${escapeHtml(t("audio_engine_native"))}</option>
           <option value="webview" ${c.audio_engine === "webview" ? "selected" : ""}>${escapeHtml(t("audio_engine_webview"))}</option>
@@ -3763,7 +3758,7 @@
       </div>
 
       <div class="settings-row audio-device-row">
-        <span>${escapeHtml(t("audio_device"))}</span>
+        <label for="cfgAudioDevice">${escapeHtml(t("audio_device"))}</label>
         <select class="tb-pill-btn" id="cfgAudioDevice" style="max-width:260px">
           <option value="">${escapeHtml(c.audio_output_device || t("audio_device_default"))}</option>
         </select>
@@ -3771,14 +3766,14 @@
 
       <div class="settings-row">
         <div style="min-width:0">
-          <div style="font-size:13px">${escapeHtml(t("wasapi_exclusive"))}</div>
+          <label for="cfgWasapiExclusive" style="font-size:13px">${escapeHtml(t("wasapi_exclusive"))}</label>
           <div style="font-size:11px;color:var(--warn);margin-top:2px">${escapeHtml(t("wasapi_exclusive_desc"))}</div>
         </div>
         <button class="switch ${c.wasapi_exclusive ? "on" : ""}" id="cfgWasapiExclusive" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.wasapi_exclusive)}"></button>
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_audio_quality")}</span>
+        <label for="cfgQuality">${escapeHtml(t("setting_audio_quality"))}</label>
         <select class="tb-pill-btn" id="cfgQuality">
           <option value="high" ${c.audio_quality === "high" ? "selected" : ""}>${escapeHtml(t("audio_quality_high"))}</option>
           <option value="medium" ${c.audio_quality === "medium" ? "selected" : ""}>${escapeHtml(t("audio_quality_medium"))}</option>
@@ -3787,7 +3782,7 @@
       </div>
 
       <div class="settings-row">
-        <span>${escapeHtml(t("yt_quality"))}</span>
+        <label for="cfgVideoQuality">${escapeHtml(t("yt_quality"))}</label>
         <select class="tb-pill-btn" id="cfgVideoQuality">
           <option value="auto" ${videoQualityVal === "auto" ? "selected" : ""}>${escapeHtml(t("video_quality_auto"))}</option>
           <option value="2160p" ${videoQualityVal === "2160p" ? "selected" : ""}>${escapeHtml(t("video_quality_2160p"))}</option>
@@ -3798,12 +3793,12 @@
       </div>
 
       <div class="settings-row">
-        <span>${escapeHtml(t("yt_synced_native"))}</span>
+        <label for="cfgVideoSyncNativeAudio">${escapeHtml(t("yt_synced_native"))}</label>
         <button class="switch ${syncNativeVal ? "on" : ""}" id="cfgVideoSyncNativeAudio" data-cfg-switch type="button" role="switch" aria-checked="${syncNativeVal}"></button>
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_sb_music")}</span>
+        <label for="cfgSbMusic">${escapeHtml(t("setting_sb_music"))}</label>
         <button class="switch ${c.sponsorblock_music_skip ? "on" : ""}" id="cfgSbMusic" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.sponsorblock_music_skip)}"></button>
       </div>
 
@@ -3817,42 +3812,42 @@
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_discord")}</span>
+        <label for="cfgDiscord">${escapeHtml(t("setting_discord"))}</label>
         <button class="switch ${c.discord_rpc_enabled ? "on" : ""}" id="cfgDiscord" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.discord_rpc_enabled)}"></button>
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_tray")}</span>
+        <label for="cfgTray">${escapeHtml(t("setting_tray"))}</label>
         <button class="switch ${c.tray_hibernate_webview ? "on" : ""}" id="cfgTray" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.tray_hibernate_webview)}"></button>
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_hide_shorts")}</span>
+        <label for="cfgShorts">${escapeHtml(t("setting_hide_shorts"))}</label>
         <button class="switch ${hideShortsVal ? "on" : ""}" id="cfgShorts" data-cfg-switch type="button" role="switch" aria-checked="${hideShortsVal}"></button>
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_cache_max")}</span>
+        <label for="cfgCacheMax">${escapeHtml(t("setting_cache_max"))}</label>
         <input class="text-input mono" id="cfgCacheMax" type="number" min="128" max="32768" value="${c.cache_max_mb || 2048}" style="max-width:120px">
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_invidious")}</span>
+        <label for="cfgInvidious">${escapeHtml(t("setting_invidious"))}</label>
         <input class="text-input mono" id="cfgInvidious" type="text" value="${escapeAttr(c.invidious_url || "")}" placeholder="https://inv.nadeko.net" style="max-width:260px">
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_ytdlp")}</span>
+        <label for="cfgYtdlp">${escapeHtml(t("setting_ytdlp"))}</label>
         <input class="text-input mono" id="cfgYtdlp" type="text" value="${escapeAttr(c.yt_dlp_path || "")}" placeholder="yt-dlp" style="max-width:260px">
       </div>
 
       <div class="settings-row">
-        <span>${t("setting_cookies")}</span>
+        <label for="cfgCookies">${escapeHtml(t("setting_cookies"))}</label>
         <input class="text-input mono" id="cfgCookies" type="text" value="${escapeAttr(c.cookies_path || "")}" placeholder="cookies.txt" style="max-width:260px">
       </div>
 
       <details class="control-card" id="settingsSignalDisclosure">
-        <summary class="playback-diag-summary" style="padding:2px 0;font-size:12px">
+        <summary class="playback-diag-summary">
           <span>${escapeHtml(t("playback_info_title"))} · ${escapeHtml(t("signal_path_title"))}</span>
         </summary>
         <div id="settingsSignalMount" style="padding-top:8px">
@@ -4243,6 +4238,10 @@
   // =========================================================================
   // Track Templates & Binding
   // =========================================================================
+  function trackLabel(track) {
+    return track.artist ? `${track.title} - ${track.artist}` : track.title;
+  }
+
   function trackCardHtml(tr) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
     const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
@@ -4252,9 +4251,9 @@
           <img class="media-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
           ${tr.is_cached ? `<span class="thumb-badge">CACHE</span>` : ""}
           <button class="thumb-like-fab ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}">${liked ? "♥" : "♡"}</button>
-          <span class="thumb-play-fab">▶</span>
+          <span class="thumb-play-fab" aria-hidden="true">▶</span>
         </div>
-        <div class="media-title truncate">${escapeHtml(tr.title)}</div>
+        <button class="media-card-trigger media-title truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}">${escapeHtml(tr.title)}</button>
         <div class="media-sub truncate">${escapeHtml(tr.artist)}</div>
       </div>
     `;
@@ -4268,15 +4267,15 @@
         <span class="track-row-idx">${String(idx + 1).padStart(2, "0")}</span>
         <img class="track-row-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
         <div style="min-width:0">
-          <div class="truncate" style="font-weight:600;font-size:13px">${escapeHtml(tr.title)}</div>
+          <button class="track-row-trigger truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-weight:600;font-size:13px">${escapeHtml(tr.title)}</button>
           <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.album ? ` · ${escapeHtml(tr.album)}` : ""}</div>
         </div>
         <div class="track-row-actions">
           ${rankBadge ? `<span class="tag-pill explore-rank-badge">${escapeHtml(rankBadge)}</span>` : ""}
           ${tr.is_cached ? `<span class="tag-pill accent">CACHE</span>` : ""}
           <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${liked ? "var(--danger)" : ""}" title="Like" aria-label="Like" aria-pressed="${liked ? "true" : "false"}">${liked ? "♥" : "♡"}</button>
-          <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}">+</button>
-          ${removeFromPlaylistId ? `<button class="tb-icon-btn" data-row-pl-remove="${escapeAttr(tr.id)}" data-pl-id="${escapeAttr(removeFromPlaylistId)}" type="button" title="${escapeAttr(RYTM.i18n.t("delete"))}" style="color:var(--danger)">×</button>` : ""}
+          <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}" aria-label="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}">+</button>
+          ${removeFromPlaylistId ? `<button class="tb-icon-btn" data-row-pl-remove="${escapeAttr(tr.id)}" data-pl-id="${escapeAttr(removeFromPlaylistId)}" type="button" title="${escapeAttr(RYTM.i18n.t("delete"))}" aria-label="${escapeAttr(RYTM.i18n.t("delete"))}" style="color:var(--danger)">×</button>` : ""}
         </div>
         <span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>
       </div>
@@ -4448,21 +4447,10 @@
       el.dataset.trackCardBound = "1";
       const id = el.dataset.trackId;
       attachPrefetchHandlers(el, () => id, false);
-      const triggerPlay = () => {
+      el.querySelector(".media-card-trigger, .track-row-trigger").addEventListener("click", () => {
         markClickedPrefetch(id, false);
         const tr = map.get(id);
         if (tr) playTrack(tr);
-      };
-      el.addEventListener("click", (e) => {
-        if (e.target.closest("button")) return;
-        triggerPlay();
-      });
-      el.addEventListener("keydown", (e) => {
-        if (e.target.closest("button")) return;
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          triggerPlay();
-        }
       });
     });
     container.querySelectorAll("[data-track-id] [data-row-like]").forEach((btn) => {
@@ -4483,8 +4471,7 @@
       row.dataset.trackRowBound = "1";
       const id = row.dataset.rowTrack;
       attachPrefetchHandlers(row, () => id, false);
-      row.addEventListener("click", (e) => {
-        if (e.target.closest("button")) return;
+      row.querySelector(".track-row-trigger").addEventListener("click", () => {
         markClickedPrefetch(id, false);
         const tr = map.get(id);
         if (tr) playTrack(tr);
@@ -4795,8 +4782,14 @@
     });
 
     // Dock controls
-    document.getElementById("dockArt")?.addEventListener("click", () => navigateView("stage"));
-    document.getElementById("dockTitle")?.addEventListener("click", () => navigateView("stage"));
+    const dockTrack = document.getElementById("dockTrackBtn");
+    const openStage = () => navigateView("stage");
+    if (dockTrack) {
+      dockTrack.addEventListener("click", openStage);
+    } else {
+      document.getElementById("dockArt")?.addEventListener("click", openStage);
+      document.getElementById("dockTitle")?.addEventListener("click", openStage);
+    }
     document.getElementById("dockPlayBtn")?.addEventListener("click", togglePlayPause);
     document.getElementById("dockPrevBtn")?.addEventListener("click", async () => {
       try {
@@ -4917,8 +4910,17 @@
     document.getElementById("settingsCloseBtn")?.addEventListener("click", closeSettingsModal);
     document.getElementById("shortcutsCloseBtn")?.addEventListener("click", () => document.getElementById("shortcutsModal")?.classList.remove("open"));
 
+    let lastFocusViaKeyboard = false;
+    window.addEventListener("pointerdown", () => { lastFocusViaKeyboard = false; }, true);
+    window.addEventListener("mousedown", () => { lastFocusViaKeyboard = false; }, true);
+
     // Axis-scoped Keyboard shortcuts (Theme Studio Escape/Arrow prioritized when open)
     window.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        lastFocusViaKeyboard = true;
+      } else if (!["Enter", " ", "Shift", "Home", "End"].includes(e.key) && !e.key.startsWith("Arrow")) {
+        lastFocusViaKeyboard = false;
+      }
       const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
         || Boolean(document.activeElement?.isContentEditable);
 
@@ -4957,6 +4959,7 @@
       if (typing || RYTM.commandPalette.isOpen()) return;
       if (document.getElementById("settingsModal")?.classList.contains("open")) return;
       if (document.getElementById("shortcutsModal")?.classList.contains("open")) return;
+      if (e.key === " " && lastFocusViaKeyboard && e.target?.closest?.("button, summary")) return;
 
       const lower = e.key.toLowerCase();
 
@@ -5035,25 +5038,55 @@
 
   function setQueueDrawer(open) {
     state.queueOpen = Boolean(open);
-    document.getElementById("queueDrawer")?.classList.toggle("open", state.queueOpen);
-    document.getElementById("dockQueueBtn")?.classList.toggle("active", state.queueOpen);
+    const drawer = document.getElementById("queueDrawer");
+    const trigger = document.getElementById("dockQueueBtn");
+    if (!drawer) return;
+    if (state.queueOpen) {
+      state.queueReturnFocus = document.activeElement;
+    } else {
+      if (drawer.contains(document.activeElement)) {
+        state.queueReturnFocus?.focus();
+        if (drawer.contains(document.activeElement)) {
+          const fallback = state.axis === "youtube" ? document.getElementById("axisYoutubeBtn") : trigger;
+          fallback?.focus();
+        }
+      }
+      state.queueReturnFocus = null;
+    }
+    drawer.classList.toggle("open", state.queueOpen);
+    drawer.inert = !state.queueOpen;
+    drawer.setAttribute("aria-hidden", String(!state.queueOpen));
+    trigger?.classList.toggle("active", state.queueOpen);
+    trigger?.setAttribute("aria-expanded", String(state.queueOpen));
+    if (state.queueOpen) document.getElementById("queueCloseBtn")?.focus();
   }
 
   function toggleQueueDrawer() {
     setQueueDrawer(!state.queueOpen);
   }
 
+  function syncConnDotTitle() {
+    const dot = document.getElementById("connDot");
+    if (!dot) return;
+    const mode = state.connectionMode || "live";
+    const label = mode === "preview"
+      ? RYTM.i18n.t("preview_mode_badge")
+      : (mode === "live" ? RYTM.i18n.t("status_connected") : mode);
+    dot.title = label;
+    dot.setAttribute("aria-label", label);
+  }
+
   async function boot() {
     wireGlobalEvents();
+    setQueueDrawer(state.queueOpen);
     buildDockWaveform("ultrafast");
 
     RYTM.api.on("connection", ({ mode }) => {
+      state.connectionMode = mode;
       const dot = document.getElementById("connDot");
       if (!dot) return;
       dot.className = "status-dot" + (mode === "preview" ? " preview" : mode === "live" ? "" : " offline");
-      dot.title = mode === "preview"
-        ? RYTM.i18n.t("preview_mode_badge")
-        : (mode === "live" ? RYTM.i18n.t("status_connected") : mode);
+      syncConnDotTitle();
     });
 
     RYTM.api.on("state", (snap) => applySnapshot(snap));
@@ -5111,6 +5144,7 @@
 
     RYTM.i18n.onChange(() => {
       document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
+      syncConnDotTitle();
       document.title = `${RYTM.i18n.t("app_title")} — ${RYTM.i18n.t("app_subtitle")}`;
       updateLangButton();
       renderAccountPill();
