@@ -1,5 +1,7 @@
 <p align="center"><img src="assets/cover.png" alt="UltraFastYT — Rust Native YouTube Music &amp; 4K Cinema Client" width="100%"></p>
 
+**[UltraFastYT 公式ダウンロードサイト](https://yebisu0529-ship-it.github.io/RustYouTubeMusic/)**
+
 # UltraFastYT (`YT & YTM UltraFast`)
 
 Windows、macOS、Linux 向け。Rust 製のネイティブ音声エンジンと同期 4K YouTube シネマを搭載。 [アイコン](assets/icon-512.png) · [機能](#ultrafastyt-とは)
@@ -8,7 +10,7 @@ English README: [README.md](README.md)
 
 ## UltraFastYT とは
 
-UltraFastYT (`rytm`) は YouTube Music と YouTube を再生できるデスクトップアプリです。Rust 製の音声エンジンは WSOLA で音程を保ったまま再生速度を変えられます。In-Frame YouTube シネマでは映像、再生操作、ブラウジングを同じ画面で扱えます。AI コパイロットの操作は簡潔な履歴で確認できます。3列の Lyrics Stage では同期歌詞と再生順のキューを表示します。Official MV（公式 MV）は必要に応じて有効にできます。
+UltraFastYT (`rytm`) は YouTube Music と YouTube を再生できるデスクトップアプリです。Rust 製の音声エンジンは WSOLA で音程を保ったまま再生速度を変えられます。In-Frame YouTube シネマでは映像、再生操作、ブラウジングを同じ画面で扱えます。AI Copilotの操作は簡潔な履歴で確認できます。3列の Lyrics Stage では同期歌詞と再生順のキューを表示します。Official MV（公式 MV）は必要に応じて有効にできます。
 
 - **コンソールポップアップ無しのネイティブ GUI & 単一インスタンス制御**: `UltraFastYT.exe` は 256px 対応アイコン (`ultrafastyt.ico`) と Windows GUI サブシステム (`windows_subsystem = "windows"`) を採用し、GUI 起動時に黒いコンソール画面を開きません。`--help` / `--version` / `--web` / `--print-url` やサブコマンド (`play` / `pause` / `next` / `prev` / `status` / `search` / `yt`) 実行時のみ親コンソールへアタッチします（`rytm.cmd` / `ryt.cmd` からも利用可能）。すでに起動中の場合は重複起動せず既存ウィンドウを前面に表示します（`--web` サーバーは併用可能）。
 - **オーディオファイル向けネイティブ音声エンジン**: `symphonia` + `rusty-opus` SIMD による 48 kHz Opus デコード（48 kHz `1:1` パススルーおよび `Rubato` FFT64 リサンプリング）、5 Hz DC ブロッカー付き10バンド `f64` パラメトリック EQ、BS2B クロスフィード、ITU-R BS.1770-4 Annex 2 準拠 48タップ (12x4 ポリフェーズ) FIR 4倍オーバーサンプリング True-Peak リミッター (`-1.0 dBTP`)、Momentary/Short-Term LUFS + True-Peak メーター、60 dB 聴感対数ボリュームカーブ、ライブ Signal Path インスペクター、フェードアウト付きスリープタイマー、ローカル音声ファイルのドラッグ&ドロップ再生、リピート切替 (`off -> all -> one`)、ギャップレス / 等パワー・クロスフェード再生。
@@ -20,8 +22,8 @@ UltraFastYT (`rytm`) は YouTube Music と YouTube を再生できるデスク�
 - **YouTube Music 公式ログイン & Premium 判定フィルタ**: 外部ブラウザの Cookie には一切触れず、アプリ専用の分離 WebView2 ウィンドウ (`accounts.google.com` -> `music.youtube.com`) から安全にサインインし、Google `AccountChooser` によるアカウント切替にも対応。セッションは Windows DPAPI でローカル暗号化保存 (`session.dpapi`) し、`SAPISIDHASH` 認証でクラウドライブラリ取得、双方向いいね同期、Premium アカウント判定 (`is_premium`) を行い、未ログイン・非 Premium 時には Premium 限定/再生不可アイテムを自動除外します。
 - **Lyrics Stage & SponsorBlock**: Lyrics Stage での LRCLIB 同期/プレーン歌詞表示（文字サイズ調整・タイミングオフセット `±0.25s`・歌詞フォーカス）、`rytm-innertube` の YouTube Music ネイティブ歌詞 (`MPLYt`) パーサー、SponsorBlock セグメント自動スキップに対応。
 - **オフラインキャッシュ・コマンドパレット・Windows 統合**: SQLite WAL + LRU キャッシュ、`Ctrl+K` / `/` コマンドパレット（URL タイムスタンプ再生、キュー/リピート/アカウント/テーマ操作）、SMTC メディアコントロール、システムトレイ、グローバルホットキー、WebView2 トレイ休止、Discord RPC、360x112 ミニプレイヤーを搭載。
-- **内蔵 AI コパイロット (`Ctrl+J` & ヘッダーピルボタン)**: タイトルバーの `#aiCopilotBtn` または `Ctrl+J` / `Cmd+J` で開くスライドイン式アシスタントドロワー。わかりやすい4つの接続導線（Client ID 不要の **OpenRouter ワンクリック OAuth PKCE**、モデル自動検出対応の **ローカル Ollama**、Windows DPAPI で保護される **OpenAI 公式 API キー**、**ローカル / カスタム互換サーバー**、さらに外部 AI から設定不要で使える **Zero-Auth MCP**）、接続テスト (`POST /api/ai/test`)、Windows DPAPI 暗号化保存 (`ai-secrets.dpapi`、外部 CLI やブラウザの認証キャッシュには非アクセス)、ローカルおよび YouTube Music 公式クラウドプレイリストの自動作成 (`create_playlist` / `add_to_playlist` / `remove_from_playlist`)、キュー選曲、EQ/テーマ切替 (`set_eq` / `set_theme`)、Browser-Use DOM 自動操作 (`RYTM.domBridge` による `data-ai-ref` スナップショットと `.rytm-ai-highlight` ハイライト付きアクション) に対応。
-- **MCP サーバー & AI フレンドリー CLI (`--json`)**: 改行区切り JSON-RPC 2.0 stdio MCP サーバー (`UltraFastYT.exe mcp`、プロトコル `2025-03-26` / `2024-11-05`) および認証付き HTTP JSON-RPC (`POST /mcp`) を提供し、18種のツールと4種の `ultrafastyt://` リソース (`state` / `queue` / `playlists` / `ui/tree`) を公開。`--json` 対応 CLI (`mcp` / `ai` / `playlist` / `queue` / `axis` / `ui`) からも操作可能。
+- **内蔵 AI Copilot（`Ctrl+J`）**。サイドバーに固定された **AI Copilot** またはタイトルバーの同名ボタンで開けます。検索画面を開かずに選曲やキューの整理ができ、ローカル・クラウドプレイリストの作成や EQ・テーマの切り替えにも対応します。
+- **MCP サーバー & AI フレンドリー CLI (`--json`)**: 改行区切り JSON-RPC 2.0 stdio MCP サーバー (`UltraFastYT.exe mcp`、プロトコル `2025-03-26` / `2024-11-05`) および認証付き HTTP JSON-RPC (`POST /mcp`) を提供し、19種のツールと4種の `ultrafastyt://` リソース (`state` / `queue` / `playlists` / `ui/tree`) を公開。`--json` 対応 CLI (`mcp` / `ai` / `playlist` / `queue` / `axis` / `ui`) からも操作可能。
 
 ## YouTube シネマ軸 (`ryt`)
 
@@ -119,11 +121,11 @@ macOS では `~/Applications`、Linux ではアプリケーションメニュー
 | `rytm ui navigate [--view <VIEW>] [--axis <music\|youtube>]` | UI ビュー遷移および/または軸の切替 |
 | `ryt [QUERY_OR_URL]` | YouTube シネマを直接起動 |
 
-## AI コパイロット & MCP サーバー
+## AI Copilot & MCP サーバー
 
-### 内蔵 AI コパイロット (`Ctrl+J`)
+### 内蔵 AI Copilot (`Ctrl+J`)
 
-`Ctrl+J` (`Cmd+J`)、タイトルバーの **AI コパイロット** ボタン (`#aiCopilotBtn`)、またはコマンドパレット (`Ctrl+K`) の **Open AI Copilot** からドロワーを開けます (`ui/js/ai-agent.js`)。
+サイドバーに固定された **AI Copilot**、タイトルバーの **AI Copilot** ボタン、または `Ctrl+J`（macOS は `Cmd+J`）でドロワーを開けます。コマンドパレット（`Ctrl+K`）の **Open AI Copilot** からも開けます。
 
 - **迷わず選べる安全な接続方式**:
   - **OpenRouter ワンクリック OAuth PKCE (`openrouter`)**: Client ID の入力不要でブラウザからログイン（手動の API キー指定にも対応）。
@@ -132,13 +134,14 @@ macOS では `~/Applications`、Linux ではアプリケーションメニュー
   - **ローカル / カスタム互換サーバー (`custom_openai_compatible`)**: LM Studio / `llama.cpp` サーバー / vLLM などの互換エンドポイントに接続。
   - **Zero-Auth MCP (`UltraFastYT.exe mcp` / `POST /mcp`)**: Claude Desktop・Cursor・VS Code・Codex CLI からアプリ内のキー設定なしで直接操作。
 - **接続テスト & DPAPI セキュリティ**: `POST /api/ai/test` で保存済み設定をその場で検証できます。OAuth フローは OS CSPRNG + SHA-256 `S256` PKCE + CSRF `state` と一時的な `127.0.0.1` `/callback` リスナーを使用し、認証情報は Windows DPAPI (`ai-secrets.dpapi`) でローカル暗号化保存されます（バックエンドの既存設定・DPAPI 互換性は維持しつつ、レガシーなキー入力フォームはセットアップ UI から非表示にしています）。外部 CLI やブラウザの認証キャッシュは一切参照しません。
-- **主な機能**: ローカルおよび YouTube Music 公式クラウドプレイリストの自動作成 (`POST /api/library/cloud-playlists`)、キュー選曲、再生/軸操作、10バンド EQ・テーマ切替、Browser-Use DOM 自動操作 (`RYTM.domBridge` の `data-ai-ref` スナップショットおよび `.rytm-ai-highlight` 視覚ハイライト)。
+- **ヘッドレス DJ**。AI Copilot は直接ツールを使って検索、選曲、再生を行います。Codex CLI 連携では MCP を `mcp --no-ui-tools` で起動して UI 自動操作を無効にし、選曲中に検索画面が開くのを防ぎます。プレイリストの作成、再生軸の切り替え、10バンド EQ やテーマの変更にも対応します。
 
 ### MCP サーバー (`UltraFastYT.exe mcp` & `POST /mcp`)
 
 改行区切り JSON-RPC 2.0 over stdio (`UltraFastYT.exe mcp` / `rytm mcp`、プロトコル `2025-03-26` および `2024-11-05`) と認証付き HTTP (`POST /mcp`、`X-Rytm-Token` または `?token=`) の両方で接続できます。stdio モードは `--url` / `--token` 省略時に `instance.json` から起動中インスタンスを自動検出します。
 
-- **18種の MCP ツール**: `get_player_state`、`control_playback`、`search_music`、`play_music`、`search_youtube`、`play_youtube_video`、`get_charts`、`get_lyrics`、`list_playlists`、`create_playlist`、`add_to_playlist`、`remove_from_playlist`、`delete_playlist`、`set_eq`、`set_theme`、`ui_snapshot`、`ui_act`、`run_ai_task`。
+- **19種の MCP ツール**: `get_player_state`、`control_playback`、`search_music`、`play_music`、`enqueue_tracks`、`search_youtube`、`play_youtube_video`、`get_charts`、`get_lyrics`、`list_playlists`、`create_playlist`、`add_to_playlist`、`remove_from_playlist`、`delete_playlist`、`set_eq`、`set_theme`、`ui_snapshot`、`ui_act`、`run_ai_task`。
+- `enqueue_tracks` は複数の曲をまとめてキューに追加します。`play_music` の `append_queue: true` は、再生中の曲を切り替えずに指定した曲をキューへ追加します。
 - **4種の `ultrafastyt://` リソース**: `ultrafastyt://state`、`ultrafastyt://queue`、`ultrafastyt://playlists`、`ultrafastyt://ui/tree`。
 
 Claude Desktop / Cursor (`mcpServers`) 設定例:
@@ -174,7 +177,7 @@ VS Code (`.vscode/mcp.json`) 設定例:
 | --- | --- |
 | `Space` | 再生 / 一時停止（YouTube 軸ではシネマ操作） |
 | `Ctrl+K` または `/` | コマンドパレット |
-| `Ctrl+J` / `Cmd+J` | AI コパイロットドロワー切替 |
+| `Ctrl+J` / `Cmd+J` | AI Copilotドロワー切替 |
 | `M` | Music / YouTube シームレス引き継ぎ |
 | `L` | Lyrics Stage (Music) / 10秒進む (シネマ) |
 | `Shift+L` | 単曲動画ループ (シネマ) |
@@ -209,7 +212,7 @@ flowchart LR
 - `rytm-db`: WAL モードの SQLite と LRU オフラインキャッシュ。
 - `rytm-services`: LRCLIB 歌詞、SponsorBlock セグメント、Discord RPC、PKCE S256 OAuth + DPAPI (`ai-secrets.dpapi`) 対応マルチプロバイダー AI クライアント (`ai`)。
 - `rytm-win`: SMTC、トレイ、DWM、グローバルホットキー。
-- `rytm-app`: デスクトップ WebView2 シェル、`LiveBackend`、AI コパイロットツール実行ループ (`ai_agent`)、MCP JSON-RPC 2.0 サーバー (`mcp`)、CLI (`cli`)。
+- `rytm-app`: デスクトップ WebView2 シェル、`LiveBackend`、AI Copilotツール実行ループ (`ai_agent`)、MCP JSON-RPC 2.0 サーバー (`mcp`)、CLI (`cli`)。
 
 CLI と IPC の詳細は [docs/API_CONTRACT.md](docs/API_CONTRACT.md) を参照してください。
 

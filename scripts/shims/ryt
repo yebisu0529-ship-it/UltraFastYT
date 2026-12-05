@@ -2,6 +2,10 @@
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 BIN="$DIR/UltraFastYT"
 if [ ! -x "$BIN" ]; then
-    BIN="$DIR/UltraFastYT.app/Contents/MacOS/UltraFastYT"
+    if [ -x "$DIR/UltraFastYT.app/Contents/MacOS/UltraFastYT" ]; then
+        BIN="$DIR/UltraFastYT.app/Contents/MacOS/UltraFastYT"
+    else
+        BIN="$DIR/../UltraFastYT.app/Contents/MacOS/UltraFastYT"
+    fi
 fi
 exec "$BIN" --youtube "$@"

@@ -3550,7 +3550,7 @@
       : -1;
     const activeKey = items[current] ? current + ":" + items[current].id : "";
     const fp = JSON.stringify([
-      RYTM.i18n.getLocale(), current, nextIdx, q?.repeat, q?.shuffle,
+      RYTM.i18n.getLocale(), current, nextIdx, q?.repeat, q?.shuffle, Number(snap?.duration_ms) || 0,
       items.map((tr) => [tr.id, tr.title, tr.artist, tr.thumbnail_url, withKnownDuration(tr).duration_ms])
     ]);
     const activeChanged = activeKey !== panel.dataset.activeTrack;
@@ -3573,16 +3573,19 @@
       const isNext = idx === nextIdx;
       const isPlayed = idx < current && !isNext;
       const duration = withKnownDuration(tr).duration_ms;
+      const effectiveDur = isCurrent
+        ? (duration > 0 ? duration : (Number(state.snapshot?.duration_ms) || 0))
+        : duration;
       const row = `
         <div class="stage-queue-item ${isCurrent ? "is-current" : ""} ${isPlayed ? "is-played" : ""} ${isNext ? "is-next" : ""}" data-stage-queue-index="${idx}" data-stage-queue-track="${escapeAttr(tr.id)}">
           <span class="stage-queue-idx">${idx + 1}</span>
           <img class="stage-queue-thumb" src="${escapeAttr(tr.thumbnail_url || fallbackArt)}" width="36" height="36" loading="lazy" decoding="async" alt="">
           <div class="stage-queue-meta">
-            <button class="stage-queue-item-title" data-stage-queue-action="play" type="button" style="padding:0;text-align:start" aria-label="${escapeAttr(trackLabel(tr))}" ${isCurrent ? 'aria-current="true"' : ""}>${escapeHtml(tr.title)}</button>
-            <div class="stage-queue-item-artist">${escapeHtml(tr.artist)}</div>
-            ${isCurrent || isNext ? `<div><span class="stage-queue-pill active">${escapeHtml(t(isCurrent ? "stage_queue_now_playing" : "stage_queue_next"))}</span></div>` : ""}
+            <button class="stage-queue-item-title" data-stage-queue-action="play" type="button" title="${escapeAttr(tr.title)}" aria-label="${escapeAttr(trackLabel(tr))}" ${isCurrent ? 'aria-current="true"' : ""}>${escapeHtml(tr.title)}</button>
+            <div class="stage-queue-item-artist" title="${escapeAttr(tr.artist)}">${escapeHtml(tr.artist)}</div>
+            ${isCurrent || isNext ? `<div class="stage-queue-badge-row"><span class="stage-queue-pill active">${escapeHtml(t(isCurrent ? "stage_queue_now_playing" : "stage_queue_next"))}</span></div>` : ""}
           </div>
-          <span class="stage-queue-dur">${duration > 0 ? fmtTime(duration) : "--:--"}</span>
+          <span class="stage-queue-dur">${effectiveDur > 0 ? fmtTime(effectiveDur) : "--:--"}</span>
           <div class="stage-queue-actions">
             ${action("up", t("queue_move_up"), "↑", idx === 0)}
             ${action("down", t("queue_move_down"), "↓", idx === items.length - 1)}

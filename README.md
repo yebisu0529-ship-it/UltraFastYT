@@ -1,5 +1,7 @@
 <p align="center"><img src="assets/cover.png" alt="UltraFastYT — Rust Native YouTube Music &amp; 4K Cinema Client" width="100%"></p>
 
+**[Download UltraFastYT from the official site](https://yebisu0529-ship-it.github.io/RustYouTubeMusic/)**
+
 # UltraFastYT (`YT & YTM UltraFast`)
 
 Native Rust audio and synced 4K YouTube Cinema for Windows, macOS, and Linux. [App icon](assets/icon-512.png) · [Features](#what-is-ultrafastyt)
@@ -20,8 +22,8 @@ UltraFastYT (`rytm`) is a desktop client for YouTube Music and YouTube. Its nati
 - **Official YouTube Music login & Premium filtering**: isolated WebView2 sign-in window (`accounts.google.com` to `music.youtube.com`) with Google `AccountChooser` account switching, Windows DPAPI encrypted session (`session.dpapi`), `SAPISIDHASH` authentication, Cloud Library (`Liked`, `Playlists`, `History`), 2-way like sync, Premium account detection (`is_premium`), and automatic filtering of Premium-only/unplayable items when signed out or on a non-Premium account. External browser cookies are never accessed.
 - **Lyrics Stage & SponsorBlock**: synced/plain LRCLIB lyrics with font-scale, timing offset (`±0.25s`), and Focus mode on the Lyrics Stage, native YouTube Music lyrics (`MPLYt`) parser in `rytm-innertube`, plus automatic SponsorBlock segment skipping.
 - **Offline cache, Command Palette & Windows integration**: SQLite WAL + LRU cache for streams and artwork, `Ctrl+K` / `/` Command Palette (with URL timestamp auto-play, queue/repeat/account/theme actions), SMTC media controls, system tray, global hotkeys, WebView2 tray hibernation, Discord RPC, and a 360x112 Mini-Player.
-- **Built-in AI Copilot (`Ctrl+J` & header pill button)**: slide-over assistant drawer (`#aiCopilotBtn` / `Ctrl+J` / `Cmd+J`) with a beginner-friendly 4-option onboarding flow (**OpenRouter One-Click OAuth PKCE** without Client IDs, **Local Ollama** with automatic model discovery, **Official OpenAI API Key** encrypted via Windows DPAPI, and **Local / Custom OpenAI-Compatible** endpoints, plus **Zero-Auth MCP** for external AI clients), connection testing (`POST /api/ai/test`), Windows DPAPI secret storage (`ai-secrets.dpapi`, never reading external CLI or browser auth caches), automated local & official YouTube Music cloud playlist creation (`create_playlist`, `add_to_playlist`, `remove_from_playlist`), queue curation, EQ/theme switching (`set_eq`, `set_theme`), and Browser-Use DOM automation (`RYTM.domBridge` `data-ai-ref` snapshot & `.rytm-ai-highlight` visual highlight actions).
-- **MCP Server & AI-friendly CLI (`--json`)**: newline-delimited JSON-RPC 2.0 MCP stdio server (`UltraFastYT.exe mcp`) supporting protocols `2025-03-26` & `2024-11-05`, plus authenticated `POST /mcp` HTTP JSON-RPC, exposing 18 tools and 4 `ultrafastyt://` resources (`state`, `queue`, `playlists`, `ui/tree`), alongside `--json`-capable CLI commands (`mcp`, `ai`, `playlist`, `queue`, `axis`, `ui`).
+- **Built-in AI Copilot (`Ctrl+J`)**. Open it from the pinned sidebar entry or the titlebar button. It can find tracks and curate the queue without opening search popups, create local and cloud playlists, and change EQ and themes.
+- **MCP Server & AI-friendly CLI (`--json`)**: newline-delimited JSON-RPC 2.0 MCP stdio server (`UltraFastYT.exe mcp`) supporting protocols `2025-03-26` & `2024-11-05`, plus authenticated `POST /mcp` HTTP JSON-RPC, exposing 19 tools and 4 `ultrafastyt://` resources (`state`, `queue`, `playlists`, `ui/tree`), alongside `--json`-capable CLI commands (`mcp`, `ai`, `playlist`, `queue`, `axis`, `ui`).
 
 ## The YouTube cinema axis (`ryt`)
 
@@ -123,7 +125,7 @@ Run `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` to un
 
 ### Built-in AI Copilot (`Ctrl+J`)
 
-Press `Ctrl+J` (`Cmd+J`), click the **AI Copilot** pill button (`#aiCopilotBtn`) in the titlebar, or select **Open AI Copilot** from the Command Palette (`Ctrl+K`) to open the slide-over AI Copilot drawer (`ui/js/ai-agent.js`).
+Open the drawer from the pinned **AI Copilot** entry in the sidebar, the **AI Copilot** button in the titlebar, or `Ctrl+J` (`Cmd+J` on macOS). You can also select **Open AI Copilot** from the Command Palette (`Ctrl+K`).
 
 - **Streamlined, safe setup options**:
   - **OpenRouter One-Click OAuth PKCE (`openrouter`)**: browser login with zero Client ID setup (plus an optional manual API key section).
@@ -132,13 +134,14 @@ Press `Ctrl+J` (`Cmd+J`), click the **AI Copilot** pill button (`#aiCopilotBtn`)
   - **Local / Custom OpenAI-Compatible (`custom_openai_compatible`)**: connect LM Studio, `llama.cpp` server, vLLM, or any OpenAI-compatible endpoint.
   - **Zero-Auth MCP (`UltraFastYT.exe mcp` / `POST /mcp`)**: connect Claude Desktop, Cursor, VS Code, or Codex CLI without configuring API keys inside the app.
 - **Connection testing & DPAPI security**: verify any configured provider with `POST /api/ai/test`. OAuth flows use OS CSPRNG + SHA-256 `S256` PKCE + CSRF `state` with an ephemeral `127.0.0.1` `/callback` listener. Credentials are persisted locally via Windows DPAPI in `ai-secrets.dpapi` (preserving compatibility with existing saved configs while keeping legacy provider key forms hidden from setup); external CLI or browser auth caches are never accessed.
-- **Capabilities**: Automated local & official YouTube Music cloud playlist creation (`POST /api/library/cloud-playlists`), queue curation, playback and `Music <-> YouTube` axis control, 10-band EQ & theme switching, and Browser-Use DOM automation (`RYTM.domBridge` `data-ai-ref` snapshots with `.rytm-ai-highlight` visual feedback).
+- **Headless DJ**. AI Copilot uses direct tools to search, queue, and play tracks. The Codex CLI integration starts MCP with `mcp --no-ui-tools` to disable UI automation and keep search popups closed during queue curation. AI Copilot can also create playlists, switch playback axes, and change the 10-band EQ or theme.
 
 ### MCP Server (`UltraFastYT.exe mcp` & `POST /mcp`)
 
 UltraFastYT exposes an MCP JSON-RPC 2.0 server over both newline-delimited stdio (`UltraFastYT.exe mcp` / `rytm mcp`, protocol versions `2025-03-26` and `2024-11-05`) and authenticated HTTP (`POST /mcp` with `X-Rytm-Token` or `?token=`). By default, stdio mode discovers the running instance from `instance.json` (or accepts `--url` and `--token`).
 
-- **18 MCP tools**: `get_player_state`, `control_playback`, `search_music`, `play_music`, `search_youtube`, `play_youtube_video`, `get_charts`, `get_lyrics`, `list_playlists`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`, `set_eq`, `set_theme`, `ui_snapshot`, `ui_act`, `run_ai_task`.
+- **19 MCP tools**: `get_player_state`, `control_playback`, `search_music`, `play_music`, `enqueue_tracks`, `search_youtube`, `play_youtube_video`, `get_charts`, `get_lyrics`, `list_playlists`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`, `set_eq`, `set_theme`, `ui_snapshot`, `ui_act`, `run_ai_task`.
+- Use `enqueue_tracks` to queue multiple tracks in one call. Pass `append_queue: true` to `play_music` to add a track to Up Next without replacing the current playback.
 - **4 `ultrafastyt://` resources**: `ultrafastyt://state`, `ultrafastyt://queue`, `ultrafastyt://playlists`, `ultrafastyt://ui/tree`.
 
 Claude Desktop / Cursor (`mcpServers`):

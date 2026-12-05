@@ -243,6 +243,7 @@ pub struct SourceTap {
     pump: Mutex<()>,
     pump_cv: Condvar,
     active_flag: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl SourceTap {
@@ -272,6 +273,7 @@ impl SourceTap {
             pump: Mutex::new(()),
             pump_cv: Condvar::new(),
             active_flag: AtomicBool::new(is_active),
+            cancelled: AtomicBool::new(false),
         })
     }
 
@@ -291,6 +293,23 @@ impl SourceTap {
 
     pub fn is_active(&self) -> bool {
         self.active_flag.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.ring.close();
+        self.notify_pump();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn should_stop_predecoding(&self, current_gen: &AtomicU64) -> bool {
+        self.is_cancelled()
+            // Promotion can race the first active check and a newer generation.
+            || (!self.is_active() && current_gen.load(Ordering::Acquire) != self.generation)
+                && !self.is_active()
     }
 
     pub fn has_buffered_frames(&self) -> bool {
@@ -351,8 +370,7 @@ impl GaplessController {
 
     pub fn set_active(&mut self, tap: Option<Arc<SourceTap>>) {
         if let Some(old) = self.active.take() {
-            old.ring.close();
-            old.notify_pump();
+            old.cancel();
         }
         self.xfade_active = false;
         self.xfade_pos = 0;
@@ -374,8 +392,7 @@ impl GaplessController {
 
     pub fn set_standby(&mut self, tap: Option<Arc<SourceTap>>) {
         if let Some(old) = self.standby.take() {
-            old.ring.close();
-            old.notify_pump();
+            old.cancel();
         }
         if !self.xfade_active {
             self.xfade_pos = 0;
@@ -392,8 +409,7 @@ impl GaplessController {
             self.xfade_len = 0;
         }
         if let Some(old) = self.standby.take() {
-            old.ring.close();
-            old.notify_pump();
+            old.cancel();
         }
     }
 
@@ -451,8 +467,7 @@ impl GaplessController {
         let next = self.standby.take()?;
         next.set_active(true);
         if let Some(old) = self.active.replace(Arc::clone(&next)) {
-            old.ring.close();
-            old.notify_pump();
+            old.cancel();
         }
         self.active_frames_pulled = frames_already_played;
         self.record_promotion(&next, frames_already_played);
@@ -473,7 +488,7 @@ impl GaplessController {
         if self.xfade_active || desired == 0 {
             return None;
         }
-        if !active.eof.load(Ordering::Acquire) {
+        if !active.eof.load(Ordering::Acquire) || active.failed.load(Ordering::Acquire) {
             return None;
         }
         let sb = self.standby.as_ref()?;
@@ -689,6 +704,7 @@ impl GaplessController {
             if still_active
                 && written_frames < req_frames
                 && active.eof.load(Ordering::Acquire)
+                && !active.failed.load(Ordering::Acquire)
                 && active.ring.len() < STEREO
             {
                 let standby_failed = self
@@ -696,7 +712,7 @@ impl GaplessController {
                     .as_ref()
                     .is_some_and(|sb| sb.failed.load(Ordering::Acquire) && !sb.has_buffered_frames());
                 if standby_failed {
-                    self.standby = None;
+                    self.cancel_next();
                 }
                 let standby_ready = self.standby.as_ref().is_some_and(|sb| {
                     sb.has_buffered_frames()
@@ -734,14 +750,41 @@ impl GaplessController {
     }
 }
 
-/// Spawn a standby pre-decoder thread feeding `tap` from `spec`, stopping
-/// cleanly when `current_gen.load(Acquire) != tap.generation` or `tap.ring`
-/// is closed.
+/// Feed a tap until cancelled or superseded while still on standby.
 pub fn spawn_standby_predecoder(
     tap: Arc<SourceTap>,
     spec: TapSourceSpec,
     output_rate: u32,
     current_gen: Arc<AtomicU64>,
+) -> Result<(), AudioError> {
+    spawn_standby_predecoder_with_error_hook(tap, spec, output_rate, current_gen, None)
+}
+
+pub(crate) type ActiveErrorHook = Arc<dyn Fn(&Arc<SourceTap>, String) + Send + Sync>;
+
+fn fail_predecoder(
+    tap: &Arc<SourceTap>,
+    message: String,
+    on_active_error: Option<&ActiveErrorHook>,
+) {
+    *tap.error.lock() = Some(message.clone());
+    tap.failed.store(true, Ordering::Release);
+    if tap.is_active()
+        && let Some(report) = on_active_error
+    {
+        report(tap, message);
+    }
+    tap.eof.store(true, Ordering::Release);
+    tap.ready.store(true, Ordering::Release);
+    tap.notify_pump();
+}
+
+pub(crate) fn spawn_standby_predecoder_with_error_hook(
+    tap: Arc<SourceTap>,
+    spec: TapSourceSpec,
+    output_rate: u32,
+    current_gen: Arc<AtomicU64>,
+    on_active_error: Option<ActiveErrorHook>,
 ) -> Result<(), AudioError> {
     std::thread::Builder::new()
         .name("rytm-gapless-predecode".into())
@@ -755,11 +798,7 @@ pub fn spawn_standby_predecoder(
             let mut src = match opened {
                 Ok(s) => s,
                 Err(e) => {
-                    *tap.error.lock() = Some(e.to_string());
-                    tap.failed.store(true, Ordering::Release);
-                    tap.eof.store(true, Ordering::Release);
-                    tap.ready.store(true, Ordering::Release);
-                    tap.notify_pump();
+                    fail_predecoder(&tap, e.to_string(), on_active_error.as_ref());
                     return;
                 }
             };
@@ -775,15 +814,17 @@ pub fn spawn_standby_predecoder(
             let mut scratch = vec![0.0_f32; chunk];
 
             loop {
-                if current_gen.load(Ordering::Acquire) != tap.generation {
+                if tap.should_stop_predecoding(&current_gen) {
                     break;
                 }
 
                 // Honor seek requests once promoted to active.
-                if let Some(ms) = tap.seek_req.lock().take() {
+                let seek = tap.seek_req.lock().take();
+                if let Some(ms) = seek {
                     tap.eof.store(false, Ordering::Release);
                     if let Err(e) = src.seek_ms(ms) {
-                        *tap.error.lock() = Some(format!("seek: {e}"));
+                        fail_predecoder(&tap, format!("seek: {e}"), on_active_error.as_ref());
+                        break;
                     }
                 }
 
@@ -799,20 +840,16 @@ pub fn spawn_standby_predecoder(
                 }
 
                 let read = src.read(&mut scratch);
-                if current_gen.load(Ordering::Acquire) != tap.generation {
+                if tap.should_stop_predecoding(&current_gen) {
                     break;
                 }
-                if tap.seek_req.lock().is_some() {
+                let seek_req = tap.seek_req.lock();
+                if seek_req.is_some() {
                     continue;
                 }
                 if let Some(e) = src.take_error() {
-                    *tap.error.lock() = Some(e.to_string());
-                    if !tap.is_active() && !tap.has_buffered_frames() {
-                        tap.failed.store(true, Ordering::Release);
-                    }
-                    tap.eof.store(true, Ordering::Release);
-                    tap.ready.store(true, Ordering::Release);
-                    tap.notify_pump();
+                    drop(seek_req);
+                    fail_predecoder(&tap, e.to_string(), on_active_error.as_ref());
                     break;
                 }
                 if read == 0 {

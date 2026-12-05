@@ -26,8 +26,8 @@ use crate::decoder::{DecodedSource, DecoderDescription, ResamplerKind, UrlRefres
 use crate::dsp::EqProcessor;
 use crate::fft::SpectrumAnalyzer;
 use crate::gapless::{
-    ring_samples_for_crossfade, spawn_standby_predecoder, GaplessController, GaplessPromotion,
-    PullResult, RingBuffer, SourceTap, TapSourceSpec,
+    GaplessController, GaplessPromotion, PullResult, RingBuffer, SourceTap, TapSourceSpec,
+    ring_samples_for_crossfade, spawn_standby_predecoder_with_error_hook,
 };
 use crate::meter::{LoudnessMeter, MeterTelemetry, METER_TAP_LABEL};
 use crate::time_stretch::WsolaTimeStretcher;
@@ -469,6 +469,18 @@ impl Inner {
         *self.error.lock() = Some(msg);
     }
 
+    fn report_active_tap_error(&self, tap: &Arc<SourceTap>, message: String) {
+        let pipe = self.pipeline.lock();
+        if pipe
+            .gapless
+            .active()
+            .is_some_and(|active| Arc::ptr_eq(active, tap))
+        {
+            self.set_error(message);
+            self.status.store(STATUS_STOPPED, Ordering::Release);
+        }
+    }
+
     fn current_position_ms(&self) -> u64 {
         let base = self.seek_base_ms.load(Ordering::Relaxed);
         let rate = self.output_rate.load(Ordering::Relaxed).max(1);
@@ -482,6 +494,17 @@ impl Inner {
     }
 
     fn finalize_at_eof(&self, position_ms: u64, active: Option<&Arc<SourceTap>>) {
+        if let Some(act) = active {
+            let Some(tap_error) = act.error.try_lock() else {
+                return;
+            };
+            if let Some(message) = tap_error.as_ref() {
+                let Some(mut error) = self.error.try_lock() else {
+                    return;
+                };
+                error.get_or_insert_with(|| message.clone());
+            }
+        }
         if self.decoded_duration_ms.load(Ordering::Relaxed) == 0 && position_ms > 0 {
             self.decoded_duration_ms
                 .store(position_ms, Ordering::Relaxed);
@@ -618,7 +641,10 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
             // Check natural EOF once active & standby rings are exhausted.
             if gapless.active_eof()
                 && gapless.active_ring_len() == 0
-                && gapless.standby().is_none()
+                && (gapless.standby().is_none()
+                    || gapless
+                        .active()
+                        .is_some_and(|tap| tap.failed.load(Ordering::Acquire)))
                 && pull_res.frames_written < frames
             {
                 let base = inner.seek_base_ms.load(Ordering::Relaxed);
@@ -884,8 +910,7 @@ fn decoder_thread(inner: Arc<Inner>, tap: Arc<SourceTap>, my_generation: u64, so
         Err(e) => {
             tracing::warn!(error = %e, "failed to open audio source");
             if inner.generation.load(Ordering::Acquire) == my_generation {
-                inner.set_error(e.to_string());
-                inner.status.store(STATUS_STOPPED, Ordering::Release);
+                inner.report_active_tap_error(&tap, e.to_string());
             }
             tap.eof.store(true, Ordering::Release);
             tap.notify_pump();
@@ -937,10 +962,11 @@ fn decoder_thread(inner: Arc<Inner>, tap: Arc<SourceTap>, my_generation: u64, so
     let mut scratch = vec![0.0_f32; chunk];
 
     loop {
-        if inner.generation.load(Ordering::Acquire) != my_generation {
+        if tap.is_cancelled() || inner.generation.load(Ordering::Acquire) != my_generation {
             break;
         }
-        if let Some(ms) = tap.seek_req.lock().take() {
+        let seek = tap.seek_req.lock().take();
+        if let Some(ms) = seek {
             tap.eof.store(false, Ordering::Release);
             if let Err(e) = decoded.seek_ms(ms) {
                 tracing::warn!(error = %e, "seek failed");
@@ -962,16 +988,17 @@ fn decoder_thread(inner: Arc<Inner>, tap: Arc<SourceTap>, my_generation: u64, so
         }
 
         let read = decoded.read(&mut scratch);
-        if inner.generation.load(Ordering::Acquire) != my_generation {
+        if tap.is_cancelled() || inner.generation.load(Ordering::Acquire) != my_generation {
             break;
         }
-        if tap.seek_req.lock().is_some() {
+        let seek_req = tap.seek_req.lock();
+        if seek_req.is_some() {
             continue;
         }
         if let Some(e) = decoded.take_error() {
+            drop(seek_req);
             tracing::error!(error = %e, "decoder failed");
-            inner.set_error(e.to_string());
-            inner.status.store(STATUS_STOPPED, Ordering::Release);
+            inner.report_active_tap_error(&tap, e.to_string());
             tap.eof.store(true, Ordering::Release);
             tap.notify_pump();
             break;
@@ -1197,6 +1224,7 @@ fn format_cpal_shared_label(fmt: cpal::SampleFormat, host_name: &str) -> (u32, S
 fn open_cpal_output_stream(
     device_id: Option<&str>,
     inner: Arc<Inner>,
+    rate_override: Option<u32>,
 ) -> Result<(u32, u16, u32, String, String, String, String, cpal::Stream), AudioError> {
     let host = cpal::default_host();
     let host_name = host.id().name();
@@ -1205,7 +1233,7 @@ fn open_cpal_output_stream(
     let supported = device
         .default_output_config()
         .map_err(|e| AudioError::NoOutputDevice(format!("default output config: {e}")))?;
-    let device_rate: u32 = supported.sample_rate();
+    let device_rate = rate_override.unwrap_or_else(|| supported.sample_rate());
     let default_fmt = supported.sample_format();
 
     let stereo_f32_cfg = cpal::StreamConfig {
@@ -1226,7 +1254,8 @@ fn open_cpal_output_stream(
         }
         Err(first_err) => {
             tracing::warn!(error = %first_err, "stereo f32 stream failed; falling back to device default config");
-            let fallback: cpal::StreamConfig = supported.into();
+            let mut fallback: cpal::StreamConfig = supported.into();
+            fallback.sample_rate = device_rate;
             let channels = fallback.channels;
             let rate = fallback.sample_rate;
             let stream = build_cpal_stream(&device, fallback, default_fmt, Arc::clone(&inner))
@@ -1357,7 +1386,7 @@ impl AudioEngine {
             exclusive_stream: Mutex::new(None),
         });
 
-        match open_cpal_output_stream(None, Arc::clone(&inner)) {
+        match open_cpal_output_stream(None, Arc::clone(&inner), None) {
             Ok((rate, channels, bit_depth, id, name, fmt_label, shared_backend, stream)) => {
                 inner.output_bit_depth.store(bit_depth, Ordering::Relaxed);
                 *inner.active_device_id.write() = Some(id);
@@ -1433,7 +1462,6 @@ impl AudioEngine {
         *self.inner.active_decoder_desc.write() = None;
         *self.inner.codec_info.write() = label;
         *self.inner.error.lock() = None;
-        *self.inner.stream_error.lock() = None;
         self.inner.status.store(STATUS_LOADING, Ordering::Release);
         tap.notify_pump();
 
@@ -1467,7 +1495,6 @@ impl AudioEngine {
         media_id: Option<String>,
     ) -> Result<(), AudioError> {
         source.validate()?;
-        let sb_gen = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let output_rate = self.inner.output_rate.load(Ordering::Relaxed).max(1);
         let crossfade_secs = self.inner.eq.read().crossfade_secs;
         let ring_samples = ring_samples_for_crossfade(crossfade_secs, output_rate).max(4_096);
@@ -1476,6 +1503,8 @@ impl AudioEngine {
         } else {
             codec_info
         };
+        let mut pipe = self.inner.pipeline.lock();
+        let sb_gen = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let tap = SourceTap::new(
             ring_samples,
             duration_hint_ms,
@@ -1485,19 +1514,30 @@ impl AudioEngine {
             sb_gen,
             false,
         );
-        self.inner.pipeline.lock().gapless.set_standby(Some(Arc::clone(&tap)));
-        spawn_standby_predecoder(
+        pipe.gapless.set_standby(Some(Arc::clone(&tap)));
+        let inner = Arc::downgrade(&self.inner);
+        let result = spawn_standby_predecoder_with_error_hook(
             tap,
             source.to_tap_spec(),
             output_rate,
             Arc::clone(&self.inner.standby_generation),
-        )
+            Some(Arc::new(move |tap, message| {
+                if let Some(inner) = inner.upgrade() {
+                    inner.report_active_tap_error(tap, message);
+                }
+            })),
+        );
+        if result.is_err() {
+            pipe.gapless.cancel_next();
+        }
+        result
     }
 
     /// Cancel any standby pre-decoded track safely.
     pub fn cancel_next(&self) {
+        let mut pipe = self.inner.pipeline.lock();
         let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
-        self.inner.pipeline.lock().gapless.cancel_next();
+        pipe.gapless.cancel_next();
     }
 
     /// Drain gapless track promotions recorded on the realtime audio thread and
@@ -1582,6 +1622,7 @@ impl AudioEngine {
         *self.inner.active_media_id.write() = None;
         *self.inner.active_decoder_desc.write() = None;
         *self.inner.codec_info.write() = "Idle".to_string();
+        *self.inner.error.lock() = None;
         self.inner.status.store(STATUS_STOPPED, Ordering::Release);
         self.inner.refresh_eq_stages_snapshot();
     }
@@ -1591,24 +1632,25 @@ impl AudioEngine {
         if self.inner.status.load(Ordering::Acquire) == STATUS_STOPPED {
             return;
         }
-        let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
         {
             let mut pipe = self.inner.pipeline.lock();
+            let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
             pipe.adapter.reset();
+            let tap = pipe.gapless.active().cloned();
+            let mut seek_req = tap.as_ref().map(|act| act.seek_req.lock());
             pipe.gapless.on_seek();
-            if let Some(act) = pipe.gapless.active() {
-                *act.seek_req.lock() = Some(pos_ms);
-                act.notify_pump();
+            if let Some(req) = seek_req.as_deref_mut() {
+                *req = Some(pos_ms);
             }
+            self.inner.seek_base_ms.store(pos_ms, Ordering::Relaxed);
+            self.inner
+                .src_frames_bits
+                .store(0.0_f64.to_bits(), Ordering::Relaxed);
         }
         self.inner.eq_proc.lock().reset_state();
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
-        self.inner.seek_base_ms.store(pos_ms, Ordering::Relaxed);
-        self.inner
-            .src_frames_bits
-            .store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1971,6 +2013,60 @@ impl AudioEngine {
         self.inner.stream_error.lock().take()
     }
 
+    /// Whether the active tap already has PCM available for output.
+    pub fn has_buffered_frames(&self) -> bool {
+        self.inner.pipeline.lock().gapless.active_ring_len() >= STEREO
+    }
+
+    /// Reopen shared output while preserving the active PCM pipeline.
+    pub fn recover_output_stream(&self) -> Result<(), AudioError> {
+        let mut stream_guard = self.inner.stream.lock();
+        if self.inner.wasapi_exclusive_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let preferred_id = self.inner.active_device_id.read().clone();
+        *stream_guard = None;
+        *self.inner.stream_error.lock() = None;
+        let clock_was_enabled = self.inner.clock_enabled.swap(false, Ordering::AcqRel);
+        // Buffered PCM and its playback clock already use this sample rate.
+        let rate_override = (self.inner.status.load(Ordering::Acquire) != STATUS_STOPPED)
+            .then(|| self.output_sample_rate());
+        let opened = open_cpal_output_stream(
+            preferred_id.as_deref(),
+            Arc::clone(&self.inner),
+            rate_override,
+        )
+        .or_else(|error| {
+            if preferred_id.is_some() {
+                open_cpal_output_stream(None, Arc::clone(&self.inner), rate_override)
+            } else {
+                Err(error)
+            }
+        });
+
+        let (rate, _ch, bit_depth, id, name, format, backend, stream) = match opened {
+            Ok(output) => output,
+            Err(error) => {
+                self.inner
+                    .clock_enabled
+                    .store(clock_was_enabled, Ordering::Release);
+                return Err(error);
+            }
+        };
+        *stream_guard = Some(stream);
+        self.inner
+            .output_bit_depth
+            .store(bit_depth, Ordering::Relaxed);
+        *self.inner.active_device_id.write() = Some(id);
+        *self.inner.active_device_name.write() = name.clone();
+        *self.inner.output_format_label.write() = format;
+        *self.inner.shared_backend_label.write() = backend;
+        self.inner.headless.store(false, Ordering::Release);
+        tracing::info!(rate, device = %name, "shared audio output recovered");
+        Ok(())
+    }
+
     /// Active output endpoint `(device_id, device_name, wasapi_exclusive_active)`.
     pub fn active_output_info(&self) -> (Option<String>, String, bool) {
         (
@@ -1988,6 +2084,7 @@ impl AudioEngine {
         device_id: Option<String>,
         exclusive: bool,
     ) -> Result<(String, bool), AudioError> {
+        let mut stream_guard = self.inner.stream.lock();
         let pos_before = self.inner.current_position_ms();
         let old_rate = self.inner.output_rate.load(Ordering::Relaxed);
         let was_playing_or_paused = self.inner.status.load(Ordering::Acquire) != STATUS_STOPPED;
@@ -1995,7 +2092,7 @@ impl AudioEngine {
         // Tear down active output before opening the new endpoint so exclusive
         // mode never races with an open shared client on the same device.
         self.inner.clock_enabled.store(false, Ordering::Release);
-        *self.inner.stream.lock() = None;
+        *stream_guard = None;
         *self.inner.exclusive_stream.lock() = None;
 
         let target_id = device_id
@@ -2072,10 +2169,10 @@ impl AudioEngine {
             .wasapi_exclusive_active
             .store(false, Ordering::Release);
 
-        let shared_res = open_cpal_output_stream(target_id, Arc::clone(&self.inner)).or_else(|e| {
+        let shared_res = open_cpal_output_stream(target_id, Arc::clone(&self.inner), None).or_else(|e| {
             if target_id.is_some() {
                 tracing::warn!(error = %e, "requested output device unavailable; falling back to default device");
-                open_cpal_output_stream(None, Arc::clone(&self.inner))
+                open_cpal_output_stream(None, Arc::clone(&self.inner), None)
             } else {
                 Err(e)
             }
@@ -2092,7 +2189,7 @@ impl AudioEngine {
                 *self.inner.shared_backend_label.write() = shared_backend;
                 self.inner.headless.store(false, Ordering::Release);
                 *self.inner.stream_error.lock() = None;
-                *self.inner.stream.lock() = Some(stream);
+                *stream_guard = Some(stream);
                 if was_playing_or_paused && new_rate != old_rate {
                     self.seek_ms(pos_before);
                 }
@@ -2244,6 +2341,194 @@ mod tests {
 
     fn position_of(engine: &AudioEngine) -> u64 {
         engine.snapshot_metrics().position_ms
+    }
+
+    fn manually_clocked_engine() -> AudioEngine {
+        let engine = AudioEngine::new();
+        engine.inner.clock_enabled.store(false, Ordering::Release);
+        *engine.inner.stream.lock() = None;
+        engine
+    }
+
+    fn test_wav(engine: &AudioEngine, name: &str, seconds: f32) -> PathBuf {
+        let path = temp_wav(name);
+        write_sine_wav(&path, 440.0, engine.output_sample_rate(), seconds).unwrap();
+        path
+    }
+
+    fn stage_gapless_tracks(engine: &AudioEngine, first: &Path, second: AudioInput) {
+        engine
+            .play_source(AudioInput::File(first.to_owned()), 0, String::new())
+            .unwrap();
+        engine
+            .prepare_next_with_id(second, 0, String::new(), None, Some("second".into()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if engine
+                .inner
+                .pipeline
+                .lock()
+                .gapless
+                .standby()
+                .is_some_and(|tap| tap.ready.load(Ordering::Acquire) && tap.has_buffered_frames())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "second track never buffered");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn render_until(engine: &AudioEngine, mut done: impl FnMut() -> bool) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut rendered = 0;
+        let mut output = [0.0; 2_048];
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "playback stalled: {:?}",
+                engine.snapshot_metrics()
+            );
+            let frames = render_stereo(&engine.inner, &mut output);
+            rendered += frames;
+            if frames == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        rendered
+    }
+
+    #[test]
+    fn gapless_promoted_track_survives_prepare_next_for_track_3() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "prepare3_first.wav", 0.25);
+        let second = test_wav(&engine, "prepare3_second.wav", 4.0);
+        let third = test_wav(&engine, "prepare3_third.wav", 0.25);
+        stage_gapless_tracks(&engine, &first, AudioInput::File(second.clone()));
+
+        let mut frames = render_until(&engine, || {
+            engine
+                .drain_promotions()
+                .iter()
+                .any(|p| p.media_id.as_deref() == Some("second"))
+        });
+        assert!(!engine.inner.pipeline.lock().gapless.active_eof());
+        engine
+            .prepare_next_with_id(
+                AudioInput::File(third.clone()),
+                0,
+                String::new(),
+                None,
+                Some("third".into()),
+            )
+            .unwrap();
+        frames += render_until(&engine, || {
+            engine
+                .drain_promotions()
+                .iter()
+                .any(|p| p.media_id.as_deref() == Some("third"))
+        });
+        frames += render_until(&engine, || {
+            engine.snapshot_metrics().status == PlaybackStatus::Stopped
+        });
+        assert_eq!(frames, engine.output_sample_rate() as usize * 9 / 2);
+
+        engine.stop();
+        for path in [first, second, third] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn gapless_promoted_track_survives_seek_and_cancel_next() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "promoted_seek_first.wav", 0.25);
+        let second = test_wav(&engine, "promoted_seek_second.wav", 4.0);
+        stage_gapless_tracks(&engine, &first, AudioInput::File(second.clone()));
+        render_until(&engine, || !engine.drain_promotions().is_empty());
+
+        engine
+            .prepare_next(AudioInput::File(first.clone()), 0, String::new(), None)
+            .unwrap();
+        engine.cancel_next();
+        engine.seek_ms(100);
+        render_until(&engine, || {
+            engine.snapshot_metrics().status == PlaybackStatus::Stopped
+        });
+        assert!(position_of(&engine) >= 3_950, "seeked track stopped early");
+        assert!(engine.drain_promotions().is_empty());
+
+        engine.stop();
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+
+    #[test]
+    fn gapless_promoted_track_propagates_midstream_error_to_engine() {
+        use crate::decoder::tests::RangeWavServer;
+
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "promoted_error_first.wav", 0.25);
+        let network_wav = temp_wav("promoted_error_stream.wav");
+        write_sine_wav(&network_wav, 440.0, SR, 13.0).unwrap();
+        let server = RangeWavServer::new(std::fs::read(&network_wav).unwrap());
+        std::fs::remove_file(network_wav).unwrap();
+        stage_gapless_tracks(&engine, &first, AudioInput::Url(server.url("broken")));
+        render_until(&engine, || !engine.drain_promotions().is_empty());
+
+        engine
+            .prepare_next(AudioInput::File(first.clone()), 0, String::new(), None)
+            .unwrap();
+        render_until(&engine, || {
+            engine.snapshot_metrics().status != PlaybackStatus::Playing
+        });
+        let metrics = engine.snapshot_metrics();
+        assert!(
+            matches!(metrics.status, PlaybackStatus::Error(msg) if msg.contains("HTTP chunk truncated"))
+        );
+        assert!(metrics.position_ms >= 9_000);
+        assert!(
+            engine.drain_promotions().is_empty(),
+            "promoted past an active decoder error"
+        );
+        engine.stop();
+        let _ = std::fs::remove_file(first);
+    }
+
+    #[test]
+    fn shared_output_recovery_preserves_active_playback() {
+        let engine = manually_clocked_engine();
+        let wav = test_wav(&engine, "recover_output.wav", 4.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 0, String::new())
+            .unwrap();
+        render_until(&engine, || position_of(&engine) >= 100);
+        engine.pause();
+        let before = engine.snapshot_metrics();
+        let tap = Arc::clone(engine.inner.pipeline.lock().gapless.active().unwrap());
+        let rate = engine.output_sample_rate();
+        *engine.inner.active_device_id.write() = Some("disconnected-test-device".into());
+        *engine.inner.stream_error.lock() = Some("test output failure".into());
+
+        if engine.recover_output_stream().is_ok() {
+            assert!(!engine.is_headless());
+            assert!(engine.inner.stream.lock().is_some());
+            assert_ne!(
+                engine.active_output_info().0.as_deref(),
+                Some("disconnected-test-device")
+            );
+            assert!(engine.take_stream_error().is_none());
+        }
+        assert_eq!(engine.snapshot_metrics(), before);
+        assert_eq!(engine.output_sample_rate(), rate);
+        assert!(Arc::ptr_eq(
+            engine.inner.pipeline.lock().gapless.active().unwrap(),
+            &tap
+        ));
+
+        engine.stop();
+        let _ = std::fs::remove_file(wav);
     }
 
     #[test]

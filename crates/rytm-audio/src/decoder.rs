@@ -71,6 +71,7 @@ const FFMPEG_BLOCK_FRAMES: usize = 2_048;
 const FFMPEG_STDERR_CAP: usize = 4_096;
 /// HTTP Range fetch chunk size (2 MiB).
 const HTTP_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const HTTP_RANGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum cached HTTP Range chunks (16 * 2 MiB = 32 MiB).
 const HTTP_MAX_CACHED_CHUNKS: usize = 16;
 /// Maximum full response size buffered when an HTTP origin ignores `Range`.
@@ -184,13 +185,33 @@ fn parse_content_range_bounds(header: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((start, end, total))
 }
 
+fn check_refreshed_length(shared: &HttpSharedState, total_len: Option<u64>) -> std::io::Result<()> {
+    if let (Some(prev_len), Some(new_len)) = (shared.cache.lock().total_len, total_len)
+        && prev_len != new_len
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("HTTP stream length changed after URL refresh ({prev_len} -> {new_len})"),
+        ));
+    }
+    Ok(())
+}
+
+fn http_body_error(error: std::io::Error) -> std::io::Error {
+    if error.kind() == ErrorKind::UnexpectedEof {
+        std::io::Error::new(ErrorKind::BrokenPipe, error)
+    } else {
+        error
+    }
+}
+
 fn fetch_range_with_retry(
     shared: &HttpSharedState,
     start: u64,
     end: u64,
 ) -> std::io::Result<RangeOutcome> {
     let range_header = format!("bytes={start}-{end}");
-    let mut refreshed_once = false;
+    let mut refreshed_url = None;
     let mut last_err: Option<std::io::Error>;
     let mut retry_idx = 0usize;
 
@@ -202,10 +223,13 @@ fn fetch_range_with_retry(
             ));
         }
 
-        let url = shared.url_state.lock().url.clone();
+        let url = refreshed_url
+            .clone()
+            .unwrap_or_else(|| shared.url_state.lock().url.clone());
         let resp_res = shared
             .client
             .get(&url)
+            .timeout(HTTP_RANGE_TIMEOUT)
             .header(reqwest::header::RANGE, &range_header)
             .send();
 
@@ -235,14 +259,13 @@ fn fetch_range_with_retry(
             .to_ascii_lowercase();
 
         if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
-            if !refreshed_once {
+            if refreshed_url.is_none() {
                 let cb_opt = shared.url_state.lock().refresh_cb.clone();
                 if let Some(cb) = cb_opt {
                     if let Some(new_url) = cb() {
                         let trimmed = new_url.trim().to_string();
                         if !trimmed.is_empty() {
-                            shared.url_state.lock().url = trimmed;
-                            refreshed_once = true;
+                            refreshed_url = Some(trimmed);
                             continue;
                         }
                     }
@@ -273,6 +296,15 @@ fn fetch_range_with_retry(
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_total);
+            if refreshed_url.is_some() {
+                check_refreshed_length(shared, total_len)?;
+            }
+            if shared.cache.lock().total_len.is_some_and(|len| start < len) {
+                return Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("HTTP 416 unexpected for range {range_header} before EOF"),
+                ));
+            }
             return Ok(RangeOutcome::NotSatisfiable { total_len });
         }
 
@@ -296,6 +328,9 @@ fn fetch_range_with_retry(
                 .and_then(|(_, _, t)| t)
                 .or_else(|| content_range_hdr.as_deref().and_then(parse_content_range_total));
 
+            if refreshed_url.is_some() {
+                check_refreshed_length(shared, total_len)?;
+            }
             let mut data = Vec::with_capacity(HTTP_CHUNK_SIZE);
             match resp.read_to_end(&mut data) {
                 Ok(_) => {
@@ -304,7 +339,7 @@ fn fetch_range_with_retry(
                     if let Some(exp) = expected_by_header {
                         if data.len() < exp {
                             last_err = Some(std::io::Error::new(
-                                ErrorKind::UnexpectedEof,
+                                ErrorKind::BrokenPipe,
                                 format!(
                                     "HTTP chunk truncated mid-stream ({} < {} bytes)",
                                     data.len(),
@@ -319,6 +354,9 @@ fn fetch_range_with_retry(
                             break;
                         }
                     }
+                    if let Some(url) = refreshed_url {
+                        shared.url_state.lock().url = url;
+                    }
                     let truncated_hint = data.len() < HTTP_CHUNK_SIZE && total_len.is_none();
                     return Ok(RangeOutcome::Chunk {
                         data,
@@ -328,7 +366,7 @@ fn fetch_range_with_retry(
                     });
                 }
                 Err(e) => {
-                    last_err = Some(e);
+                    last_err = Some(http_body_error(e));
                     if retry_idx < RETRY_BACKOFF_MS.len() {
                         sleep_interruptible(RETRY_BACKOFF_MS[retry_idx], &shared.stop_flag);
                         retry_idx += 1;
@@ -339,6 +377,9 @@ fn fetch_range_with_retry(
             }
         } else {
             // Origin returned 200 OK instead of 206 Partial Content: buffer bounded response.
+            if refreshed_url.is_some() {
+                check_refreshed_length(shared, resp.content_length())?;
+            }
             let mut body = Vec::new();
             match resp
                 .take((HTTP_MAX_FULL_BYTES + 1) as u64)
@@ -351,10 +392,14 @@ fn fetch_range_with_retry(
                             "HTTP audio stream without Range support exceeds 64 MiB limit",
                         ));
                     }
+                    if let Some(url) = refreshed_url {
+                        check_refreshed_length(shared, Some(body.len() as u64))?;
+                        shared.url_state.lock().url = url;
+                    }
                     return Ok(RangeOutcome::FullBody { body, content_type });
                 }
                 Err(e) => {
-                    last_err = Some(e);
+                    last_err = Some(http_body_error(e));
                     if retry_idx < RETRY_BACKOFF_MS.len() {
                         sleep_interruptible(RETRY_BACKOFF_MS[retry_idx], &shared.stop_flag);
                         retry_idx += 1;
@@ -505,6 +550,7 @@ impl HttpRangeMediaSource {
     fn open_with_refresh(url: &str, refresh_cb: Option<UrlRefreshFn>) -> Result<Self, AudioError> {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .timeout(HTTP_RANGE_TIMEOUT)
             .tcp_keepalive(Duration::from_secs(15))
             .user_agent(HTTP_AUDIO_UA)
             .build()
@@ -664,7 +710,7 @@ impl HttpRangeMediaSource {
                     Ok(())
                 } else {
                     Err(std::io::Error::new(
-                        ErrorKind::UnexpectedEof,
+                        ErrorKind::BrokenPipe,
                         format!("HTTP 416 unexpected at pos {}", self.pos),
                     ))
                 }
@@ -711,7 +757,7 @@ impl Read for HttpRangeMediaSource {
             }
             let Some(chunk) = cache.chunks.get(&chunk_idx) else {
                 return Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
+                    ErrorKind::BrokenPipe,
                     format!(
                         "HTTP chunk {chunk_idx} unavailable before EOF at offset {}",
                         self.pos
@@ -720,7 +766,7 @@ impl Read for HttpRangeMediaSource {
             };
             if offset >= chunk.len() {
                 return Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
+                    ErrorKind::BrokenPipe,
                     format!(
                         "HTTP chunk {chunk_idx} truncated ({} <= offset {}) at pos {}",
                         chunk.len(),
@@ -2254,7 +2300,7 @@ fn map_symphonia(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -2661,208 +2707,240 @@ mod tests {
         let _ = server.join();
     }
 
+    pub(crate) struct RangeWavServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RangeWavServer {
+        pub(crate) fn new(wav: Vec<u8>) -> Self {
+            use std::io::BufRead;
+            use std::net::TcpListener;
+
+            assert!(wav.len() > HTTP_CHUNK_SIZE + 64);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = Arc::clone(&stop);
+
+            let worker = std::thread::spawn(move || {
+                let mut sent_503 = false;
+                while !worker_stop.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(e) => panic!("test server accept: {e}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut range = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((key, value)) = line.split_once(':')
+                            && key.eq_ignore_ascii_case("range")
+                        {
+                            range = value.trim().strip_prefix("bytes=").and_then(|s| {
+                                let (first, last) = s.split_once('-')?;
+                                Some((first.parse::<usize>().ok()?, last.parse::<usize>().ok()?))
+                            });
+                        }
+                    }
+                    let Some((start, end)) = range else { continue };
+                    let total = wav.len();
+                    let status = if request.contains("/expired") && !sent_503 {
+                        sent_503 = true;
+                        Some("503 Service Unavailable")
+                    } else if request.contains("/expired") && start > 0 {
+                        Some("403 Forbidden")
+                    } else if request.contains("/unexpected-416") && start > 0 {
+                        Some("416 Range Not Satisfiable")
+                    } else {
+                        None
+                    };
+                    if let Some(status) = status {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Range: bytes */{start}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    let end = end.min(total - 1);
+                    let advertised_total = if request.contains("/different") {
+                        total * 2
+                    } else {
+                        total
+                    };
+                    let body = if request.contains("/broken") && start > 0 {
+                        &wav[start..start + 64]
+                    } else {
+                        &wav[start..=end]
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{advertised_total}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(body);
+                }
+            });
+
+            Self {
+                addr,
+                stop,
+                worker: Some(worker),
+            }
+        }
+
+        pub(crate) fn url(&self, route: &str) -> String {
+            format!("http://{}/{route}.wav", self.addr)
+        }
+    }
+
+    impl Drop for RangeWavServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    fn range_wav_server(name: &str) -> RangeWavServer {
+        let path = temp_wav(name);
+        write_sine_wav(&path, 440.0, SR, 13.0, 0.5).expect("write WAV spanning two ranges");
+        let bytes = std::fs::read(&path).expect("read WAV");
+        std::fs::remove_file(path).unwrap();
+        RangeWavServer::new(bytes)
+    }
+
+    #[test]
+    fn http_range_midstream_truncation_returns_non_eof_error_not_silent_eof() {
+        let server = range_wav_server("range_truncated.wav");
+        let url = server.url("broken");
+        let mut media =
+            HttpRangeMediaSource::open_with_refresh(&url, None).expect("open range source");
+        media.seek(SeekFrom::Start(HTTP_CHUNK_SIZE as u64)).unwrap();
+        let error = media
+            .read(&mut [0; 128])
+            .expect_err("short range must fail");
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+
+        let mut decoded = DecodedSource::open_url(&url, SR).expect("open WAV");
+        let mut output = [0.0; 8_192];
+        let mut samples = 0;
+        loop {
+            let read = decoded.read(&mut output);
+            samples += read;
+            if let Some(error) = decoded.take_error() {
+                assert!(error.to_string().contains("HTTP chunk truncated"));
+                break;
+            }
+            assert!(read > 0, "decode reported clean end of stream");
+        }
+        assert!(samples > 0);
+        assert!(!decoded.is_eof());
+    }
+
+    #[test]
+    fn http_range_url_refresh_length_mismatch_returns_error() {
+        let server = range_wav_server("range_refresh_mismatch.wav");
+        let fresh_url = server.url("different");
+        let mut source = HttpRangeMediaSource::open_with_refresh(
+            &server.url("expired"),
+            Some(Arc::new(move || Some(fresh_url.clone()))),
+        )
+        .expect("open before URL expiration");
+        source
+            .seek(SeekFrom::Start(HTTP_CHUNK_SIZE as u64))
+            .unwrap();
+        for _ in 0..2 {
+            let err = source
+                .read(&mut [0; 128])
+                .expect_err("changed total must fail");
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert!(err.to_string().contains("length changed after URL refresh"));
+        }
+    }
+
+    #[test]
+    fn http_range_rejects_416_before_known_eof() {
+        let server = range_wav_server("range_416.wav");
+        let mut source =
+            HttpRangeMediaSource::open_with_refresh(&server.url("unexpected-416"), None)
+                .expect("open first range");
+        source
+            .seek(SeekFrom::Start(HTTP_CHUNK_SIZE as u64))
+            .unwrap();
+        let error = source
+            .read(&mut [0; 128])
+            .expect_err("416 must not shorten a known stream");
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    }
+
     #[test]
     fn http_range_returns_error_on_midstream_failure_and_heals_on_403_refresh() {
-        use std::io::BufRead;
-        use std::net::TcpListener;
         use std::sync::atomic::AtomicUsize;
 
-        // Build > 2 MiB WAV so chunk 1 is required after chunk 0.
-        let path = temp_wav("http_refresh_3s.wav");
-        // 13 seconds @ 48 kHz stereo 16-bit = ~2.5 MB (> HTTP_CHUNK_SIZE 2 MiB).
-        write_sine_wav(&path, 440.0, 48_000, 13.0, 0.5).expect("write wav");
-        let wav_bytes = std::fs::read(&path).expect("read wav");
-        let _ = std::fs::remove_file(&path);
-        assert!(wav_bytes.len() > HTTP_CHUNK_SIZE);
+        let server = range_wav_server("range_refresh_same_length.wav");
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind http test server");
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-        let chunk0_503_once = Arc::new(AtomicUsize::new(0));
-        let chunk0_503_srv = Arc::clone(&chunk0_503_once);
-        let wav_srv = wav_bytes.clone();
-
-        let server = std::thread::spawn(move || {
-            let _ = listener.set_nonblocking(true);
-            while !stop_srv.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let mut reader = BufReader::new(stream.try_clone().expect("clone tcp"));
-                        let mut req_line = String::new();
-                        let _ = reader.read_line(&mut req_line);
-                        let mut range_hdr: Option<String> = None;
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                                break;
-                            }
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("range") {
-                                    range_hdr = Some(v.trim().to_string());
-                                }
-                            }
-                        }
-
-                        // Fail mid-stream without refresh on /broken after chunk 0.
-                        if req_line.contains("/broken") {
-                            let total = wav_srv.len();
-                            if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
-                                let (s, e) = rh.split_once('-').unwrap();
-                                let start: usize = s.parse().unwrap_or(0);
-                                let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
-                                if start > 0 {
-                                    // Truncate chunk 1 violently before promised end.
-                                    let hdr = format!(
-                                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                                        end - start + 1,
-                                        start,
-                                        end,
-                                        total
-                                    );
-                                    let _ = stream.write_all(hdr.as_bytes());
-                                    let _ = stream.write_all(&wav_srv[start..start + 64]);
-                                    continue;
-                                }
-                                let slice = &wav_srv[start..=end];
-                                let hdr = format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                                    slice.len(),
-                                    start,
-                                    end,
-                                    total
-                                );
-                                let _ = stream.write_all(hdr.as_bytes());
-                                let _ = stream.write_all(slice);
-                            }
-                            continue;
-                        }
-
-                        // First request on /expired returns 503 once (verifying retry on open),
-                        // then chunk 0 succeeds, and chunk 1 returns 403 until refreshed to /fresh.
-                        if req_line.contains("/expired") {
-                            if chunk0_503_srv.fetch_add(1, Ordering::AcqRel) == 0 {
-                                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = stream.write_all(resp.as_bytes());
-                                continue;
-                            }
-                            if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
-                                let total = wav_srv.len();
-                                let (s, e) = rh.split_once('-').unwrap();
-                                let start: usize = s.parse().unwrap_or(0);
-                                let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
-                                if start > 0 {
-                                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                    let _ = stream.write_all(resp.as_bytes());
-                                    continue;
-                                }
-                                let slice = &wav_srv[start..=end];
-                                let hdr = format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                                    slice.len(),
-                                    start,
-                                    end,
-                                    total
-                                );
-                                let _ = stream.write_all(hdr.as_bytes());
-                                let _ = stream.write_all(slice);
-                            }
-                            continue;
-                        }
-
-                        // /fresh serves everything cleanly.
-                        let total = wav_srv.len();
-                        if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
-                            let (s, e) = rh.split_once('-').unwrap();
-                            let start: usize = s.parse().unwrap_or(0);
-                            let end: usize = e.parse().unwrap_or(total - 1).min(total - 1);
-                            let slice = &wav_srv[start..=end];
-                            let hdr = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                                slice.len(),
-                                start,
-                                end,
-                                total
-                            );
-                            let _ = stream.write_all(hdr.as_bytes());
-                            let _ = stream.write_all(slice);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        // 1. Direct HttpRangeMediaSource mid-stream failure must return io::Error, NOT Ok(0).
-        {
-            let broken_url = format!("http://127.0.0.1:{port}/broken.wav");
-            let mut src = HttpRangeMediaSource::open_with_refresh(&broken_url, None).expect("open broken");
-            src.seek(SeekFrom::Start(HTTP_CHUNK_SIZE as u64)).expect("seek to chunk 1");
-            let mut small = [0u8; 128];
-            let err = src.read(&mut small).expect_err("truncated mid-stream chunk must error");
+        let fresh = HttpRangeMediaSource::open_with_refresh(&server.url("fresh"), None)
+            .expect("open fresh stream");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !fresh.shared.cache.lock().chunks.contains_key(&1) {
             assert!(
-                matches!(err.kind(), ErrorKind::UnexpectedEof | ErrorKind::Other),
-                "unexpected error kind: {err:?}"
+                std::time::Instant::now() < deadline,
+                "lookahead never cached chunk 1"
             );
+            std::thread::sleep(Duration::from_millis(10));
         }
 
-        // 2. Background 1-chunk lookahead prefetch populates chunk 1 automatically.
-        {
-            let fresh_url = format!("http://127.0.0.1:{port}/fresh.wav");
-            let http_src =
-                HttpRangeMediaSource::open_with_refresh(&fresh_url, None).expect("open fresh");
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < deadline {
-                if http_src.shared.cache.lock().chunks.contains_key(&1) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(
-                http_src.shared.cache.lock().chunks.contains_key(&1),
-                "expected 1-chunk lookahead prefetch to cache chunk 1"
-            );
-        }
-
-        // 2. DecodedSource with refresh callback survives initial 503 + mid-stream 403 seamlessly.
-        let fresh_url = format!("http://127.0.0.1:{port}/fresh.wav");
+        let fresh_url = server.url("fresh");
         let refresh_calls = Arc::new(AtomicUsize::new(0));
-        let refresh_calls_cb = Arc::clone(&refresh_calls);
+        let calls = Arc::clone(&refresh_calls);
         let refresh_cb: UrlRefreshFn = Arc::new(move || {
-            refresh_calls_cb.fetch_add(1, Ordering::AcqRel);
+            calls.fetch_add(1, Ordering::AcqRel);
             Some(fresh_url.clone())
         });
-        let exp_url = format!("http://127.0.0.1:{port}/expired.wav");
-        let mut src = DecodedSource::open_url_with_refresh(&exp_url, SR, Some(refresh_cb))
-            .expect("open url with 503 retry + 403 refresh");
-        let desc = src.describe();
+        let mut source =
+            DecodedSource::open_url_with_refresh(&server.url("expired"), SR, Some(refresh_cb))
+                .expect("open URL after retrying 503");
+        let desc = source.describe();
         assert_eq!(desc.codec, "pcm_s16le");
         assert_eq!(desc.source_rate, SR);
         assert_eq!(desc.source_channels, 2);
         assert_eq!(desc.resampler_mode, ResamplerKind::PassThrough1To1);
 
-        let mut total_samples = 0usize;
-        let mut buf = vec![0.0_f32; 8_192];
+        let mut buffer = [0.0; 8_192];
+        let mut total_samples = 0;
         loop {
-            let n = src.read(&mut buf);
-            if n == 0 {
-                assert!(src.take_error().is_none(), "unexpected decode error after refresh");
+            let read = source.read(&mut buffer);
+            assert!(source.take_error().is_none(), "decode error after refresh");
+            if read == 0 {
                 break;
             }
-            total_samples += n;
+            total_samples += read;
         }
+        assert_eq!(total_samples, SR as usize * 2 * 13);
         assert!(
-            total_samples >= SR as usize * 2 * 12,
-            "expected full 13s decoded, got {total_samples} samples"
+            refresh_calls.load(Ordering::Acquire) > 0,
+            "403 did not trigger refresh"
         );
-        assert!(refresh_calls.load(Ordering::Acquire) >= 1, "expected 403 refresh to fire");
-
-        stop.store(true, Ordering::Release);
-        let _ = server.join();
     }
 
     #[test]
