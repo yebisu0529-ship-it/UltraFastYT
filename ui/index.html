@@ -292,7 +292,7 @@
       </div>
       <div class="dock-scrub-row">
         <span id="dockCurTime">0:00</span>
-        <div class="dock-waveform" id="dockWaveform" role="slider" aria-label="Seek timeline" data-i18n-aria-label="dock_seek_aria">
+        <div class="dock-waveform" id="dockWaveform" role="slider" tabindex="0" aria-label="Seek timeline" data-i18n-aria-label="dock_seek_aria" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
           <div class="dock-scrub-track">
             <div class="dock-scrub-fill" id="dockScrubFill"></div>
           </div>
@@ -303,6 +303,17 @@
     </div>
 
     <div class="dock-right">
+      <div class="dock-speed-wrap" id="dockSpeedWrap">
+        <button class="ctrl-btn dock-speed-btn" id="dockSpeedBtn" type="button" title="Playback Speed" aria-label="Playback Speed" data-i18n-title="dock_speed" data-i18n-aria-label="dock_speed" aria-haspopup="menu" aria-expanded="false" aria-controls="dockSpeedMenu">1x</button>
+        <div class="dock-speed-menu" id="dockSpeedMenu" role="menu" aria-label="Playback Speed" data-i18n-aria-label="dock_speed">
+          <button class="dock-speed-opt" type="button" role="menuitemradio" aria-checked="false" data-dock-speed="0.5">0.5x</button>
+          <button class="dock-speed-opt" type="button" role="menuitemradio" aria-checked="false" data-dock-speed="0.75">0.75x</button>
+          <button class="dock-speed-opt active" type="button" role="menuitemradio" aria-checked="true" data-dock-speed="1">1x</button>
+          <button class="dock-speed-opt" type="button" role="menuitemradio" aria-checked="false" data-dock-speed="1.25">1.25x</button>
+          <button class="dock-speed-opt" type="button" role="menuitemradio" aria-checked="false" data-dock-speed="1.5">1.5x</button>
+          <button class="dock-speed-opt" type="button" role="menuitemradio" aria-checked="false" data-dock-speed="2">2x</button>
+        </div>
+      </div>
       <div class="dock-sleep-anchor" id="dockSleepAnchor">
         <button class="ctrl-btn dock-sleep-btn" id="dockSleepBtn" type="button" title="Sleep Timer" aria-label="Sleep Timer" data-i18n-title="dock_sleep" data-i18n-aria-label="dock_sleep" aria-haspopup="dialog" aria-expanded="false">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M19 3v4"/><path d="M21 5h-4"/></svg>
@@ -334,28 +345,28 @@
     <div class="mini-center" data-drag-region>
       <div class="mini-title truncate" id="miniTitle" data-i18n="select_track">Select a track</div>
       <div class="mini-artist truncate" id="miniArtist" data-i18n="status_ready">Ready</div>
-      <canvas class="mini-wave-canvas" id="miniWaveCanvas" width="190" height="22"></canvas>
+      <canvas class="mini-wave-canvas" id="miniWaveCanvas" width="190" height="22" role="slider" tabindex="0" aria-label="Seek timeline" data-i18n-aria-label="dock_seek_aria" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
       <div class="mini-transport">
-        <button class="ctrl-btn" id="miniPrevBtn" type="button" style="width:24px;height:24px" title="Previous" aria-label="Previous" data-i18n-title="dock_prev" data-i18n-aria-label="dock_prev">
+        <button class="ctrl-btn" id="miniPrevBtn" type="button" style="width:28px;height:28px" title="Previous" aria-label="Previous" data-i18n-title="dock_prev" data-i18n-aria-label="dock_prev">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
         </button>
-        <button class="play-orb" id="miniPlayBtn" type="button" style="width:26px;height:26px" title="Play / Pause (Space)" aria-label="Play / Pause (Space)" data-i18n-title="dock_play_pause" data-i18n-aria-label="dock_play_pause">
+        <button class="play-orb" id="miniPlayBtn" type="button" style="width:30px;height:30px" title="Play / Pause (Space)" aria-label="Play / Pause (Space)" data-i18n-title="dock_play_pause" data-i18n-aria-label="dock_play_pause">
           <svg id="miniPlayIcon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"/></svg>
         </button>
-        <button class="ctrl-btn" id="miniNextBtn" type="button" style="width:24px;height:24px" title="Next" aria-label="Next" data-i18n-title="dock_next" data-i18n-aria-label="dock_next">
+        <button class="ctrl-btn" id="miniNextBtn" type="button" style="width:28px;height:28px" title="Next" aria-label="Next" data-i18n-title="dock_next" data-i18n-aria-label="dock_next">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
         </button>
         <span class="mono" id="miniTime" style="font-size:10px;color:var(--text-muted);margin-left:auto">0:00</span>
       </div>
     </div>
     <div class="mini-right">
-      <button class="tb-icon-btn" id="miniLikeBtn" type="button" style="width:26px;height:26px" title="Like" aria-label="Like" data-i18n-title="mini_like" data-i18n-aria-label="mini_like">
+      <button class="tb-icon-btn" id="miniLikeBtn" type="button" style="width:28px;height:28px" title="Like" aria-label="Like" data-i18n-title="mini_like" data-i18n-aria-label="mini_like">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
       </button>
-      <button class="tb-icon-btn" id="miniHandoffBtn" type="button" style="width:26px;height:26px" title="Switch Axis" aria-label="Switch Axis" data-i18n-title="cmd_switch_axis" data-i18n-aria-label="cmd_switch_axis">
+      <button class="tb-icon-btn" id="miniHandoffBtn" type="button" style="width:28px;height:28px" title="Switch Axis" aria-label="Switch Axis" data-i18n-title="cmd_switch_axis" data-i18n-aria-label="cmd_switch_axis">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><polygon points="10 9 15 12 10 15" fill="currentColor" stroke="none"/></svg>
       </button>
-      <button class="tb-icon-btn" id="miniExpandBtn" type="button" style="width:26px;height:26px" title="Expand Window" aria-label="Expand Window" data-i18n-title="mini_expand_window" data-i18n-aria-label="mini_expand_window">
+      <button class="tb-icon-btn" id="miniExpandBtn" type="button" style="width:28px;height:28px" title="Expand Window" aria-label="Expand Window" data-i18n-title="mini_expand_window" data-i18n-aria-label="mini_expand_window">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
       </button>
     </div>

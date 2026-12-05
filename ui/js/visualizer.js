@@ -11,9 +11,47 @@
     return n < 0 ? 0 : n > 1 ? 1 : n;
   }
 
-  function parseRgbComponents(color) {
-    const raw = String(color || "").trim();
-    if (!raw) return [232, 182, 108];
+  let colorResolverCtx = null;
+
+  function resolveColorViaCanvas(raw) {
+    if (typeof document === "undefined") return null;
+    try {
+      if (!colorResolverCtx) {
+        const c = document.createElement("canvas");
+        c.width = 1;
+        c.height = 1;
+        colorResolverCtx = c.getContext("2d", { willReadFrequently: true });
+      }
+      if (!colorResolverCtx) return null;
+      colorResolverCtx.clearRect(0, 0, 1, 1);
+      colorResolverCtx.fillStyle = "rgba(0, 0, 0, 0)";
+      colorResolverCtx.fillStyle = raw;
+      colorResolverCtx.fillRect(0, 0, 1, 1);
+      const px = colorResolverCtx.getImageData(0, 0, 1, 1).data;
+      if (px && px[3] > 0) {
+        return [px[0], px[1], px[2]];
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function resolveColorViaDom(raw) {
+    if (typeof document === "undefined" || !document.body) return null;
+    try {
+      const el = document.createElement("span");
+      el.style.display = "none";
+      el.style.color = raw;
+      document.body.appendChild(el);
+      const computed = getComputedStyle(el).color;
+      el.remove();
+      if (computed && computed !== raw) {
+        return parseRgbDirect(computed);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function parseRgbDirect(raw) {
     if (raw.startsWith("#")) {
       const hex = raw.slice(1);
       if (hex.length === 3 || hex.length === 4) {
@@ -31,15 +69,79 @@
         ];
       }
     }
-    const m = /rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(raw);
-    if (m) {
+    const rgbMatch = /rgba?\(\s*([\d.]+)(%?)\s*[\s,]\s*([\d.]+)(%?)\s*[\s,]\s*([\d.]+)(%?)/i.exec(raw);
+    if (rgbMatch) {
+      const toByte = (val, pct) => {
+        const n = Number(val) || 0;
+        const scaled = pct === "%" ? (n / 100) * 255 : n;
+        return Math.max(0, Math.min(255, Math.round(scaled)));
+      };
       return [
-        Math.max(0, Math.min(255, Math.round(Number(m[1]) || 0))),
-        Math.max(0, Math.min(255, Math.round(Number(m[2]) || 0))),
-        Math.max(0, Math.min(255, Math.round(Number(m[3]) || 0)))
+        toByte(rgbMatch[1], rgbMatch[2]),
+        toByte(rgbMatch[3], rgbMatch[4]),
+        toByte(rgbMatch[5], rgbMatch[6])
       ];
     }
+    const srgbMatch = /color\(\s*srgb\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)/i.exec(raw);
+    if (srgbMatch) {
+      return [
+        Math.max(0, Math.min(255, Math.round((Number(srgbMatch[1]) || 0) * 255))),
+        Math.max(0, Math.min(255, Math.round((Number(srgbMatch[2]) || 0) * 255))),
+        Math.max(0, Math.min(255, Math.round((Number(srgbMatch[3]) || 0) * 255)))
+      ];
+    }
+    return null;
+  }
+
+  function parseRgbComponents(color) {
+    const raw = String(color || "").trim();
+    if (!raw) return [232, 182, 108];
+    const direct = parseRgbDirect(raw);
+    if (direct) return direct;
+    const fromCanvas = resolveColorViaCanvas(raw);
+    if (fromCanvas) return fromCanvas;
+    const fromDom = resolveColorViaDom(raw);
+    if (fromDom) return fromDom;
     return [232, 182, 108];
+  }
+
+  function rgbLuminance(rgb) {
+    return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+  }
+
+  function ensureStageLuminousRgb(rgb, minLum, fallbackRgb) {
+    const lum = rgbLuminance(rgb);
+    if (lum >= minLum) return rgb;
+    if (fallbackRgb) return fallbackRgb.slice();
+    const t = Math.min(0.75, (minLum - lum) / Math.max(0.1, 1 - lum));
+    return [
+      Math.round(rgb[0] + (243 - rgb[0]) * t),
+      Math.round(rgb[1] + (245 - rgb[1]) * t),
+      Math.round(rgb[2] + (249 - rgb[2]) * t)
+    ];
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, radii) {
+    if (typeof ctx.roundRect === "function") {
+      ctx.roundRect(x, y, w, h, radii);
+      return;
+    }
+    const rArr = Array.isArray(radii) ? radii : [radii || 0, radii || 0, radii || 0, radii || 0];
+    const maxR = Math.max(0, Math.min(w, h) / 2);
+    const tl = Math.min(maxR, Math.max(0, Number(rArr[0]) || 0));
+    const tr = Math.min(maxR, Math.max(0, Number(rArr[1] ?? tl) || 0));
+    const br = Math.min(maxR, Math.max(0, Number(rArr[2] ?? tl) || 0));
+    const bl = Math.min(maxR, Math.max(0, Number(rArr[3] ?? tr) || 0));
+    ctx.moveTo(x + tl, y);
+    ctx.lineTo(x + w - tr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + tr);
+    ctx.lineTo(x + w, y + h - br);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
+    ctx.lineTo(x + bl, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - bl);
+    ctx.lineTo(x, y + tl);
+    ctx.quadraticCurveTo(x, y, x + tl, y);
+    ctx.closePath();
   }
 
   function rgbaFromRgb(rgb, alpha) {
@@ -73,6 +175,7 @@
       this.secondaryRgb = parseRgbComponents(this.secondaryColor);
       this.inkRgb = parseRgbComponents(this.inkColor);
       this.themeRefreshQueued = false;
+      this.consecutiveErrors = 0;
       this.particles = Array.from({ length: MAX_PARTICLES }, (_, idx) => ({
         x: (idx * 0.6180339) % 1,
         y: (idx * 0.381966) % 1,
@@ -128,8 +231,22 @@
       this.themeRefreshQueued = true;
       requestAnimationFrame(() => {
         this.themeRefreshQueued = false;
+      this.consecutiveErrors = 0;
         this.refreshThemeColors();
       });
+    }
+
+    applyResolvedPalette() {
+      const rawAccent = parseRgbComponents(this.accentColor);
+      const rawSecondary = parseRgbComponents(this.secondaryColor);
+      const rawInk = parseRgbComponents(this.inkColor);
+      // .stage-left is always dark (#080a10); keep additive glow colors luminous on light themes.
+      this.accentRgb = ensureStageLuminousRgb(rawAccent, 0.28, null);
+      this.secondaryRgb = ensureStageLuminousRgb(rawSecondary, 0.28, null);
+      this.inkRgb = ensureStageLuminousRgb(rawInk, 0.45, [243, 245, 249]);
+      this.accentColor = `rgb(${this.accentRgb[0]},${this.accentRgb[1]},${this.accentRgb[2]})`;
+      this.secondaryColor = `rgb(${this.secondaryRgb[0]},${this.secondaryRgb[1]},${this.secondaryRgb[2]})`;
+      this.inkColor = `rgb(${this.inkRgb[0]},${this.inkRgb[1]},${this.inkRgb[2]})`;
     }
 
     refreshThemeColors() {
@@ -141,9 +258,7 @@
           this.secondaryColor = c.accentSecondary || c.secondary || this.secondaryColor;
           this.inkColor = c.textPrimary || c.text || this.inkColor;
           this.grooveColor = c.borderStrong || c.border || this.grooveColor;
-          this.accentRgb = parseRgbComponents(this.accentColor);
-          this.secondaryRgb = parseRgbComponents(this.secondaryColor);
-          this.inkRgb = parseRgbComponents(this.inkColor);
+          this.applyResolvedPalette();
           return;
         } catch (_) {}
       }
@@ -160,9 +275,7 @@
       probe.style.color = "var(--border-strong)";
       this.grooveColor = getComputedStyle(probe).color || "rgba(255,255,255,0.16)";
       probe.remove();
-      this.accentRgb = parseRgbComponents(this.accentColor);
-      this.secondaryRgb = parseRgbComponents(this.secondaryColor);
-      this.inkRgb = parseRgbComponents(this.inkColor);
+      this.applyResolvedPalette();
     }
 
     setMode(mode) {
@@ -271,6 +384,7 @@
 
     ensureRunning() {
       if (this.running || (typeof document !== "undefined" && document.hidden) || !this.hasActiveVisualMode()) return;
+      this.consecutiveErrors = 0;
       this.running = true;
       this.raf = requestAnimationFrame(this.tick);
       this.rafId = this.raf;
@@ -417,14 +531,12 @@
         return;
       }
 
-      this.raf = requestAnimationFrame(this.tick);
-      this.rafId = this.raf;
-
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       this.updateAudioState(now);
 
-      visibleEntries.forEach(({ canvas, activeMode, rect }) => {
-        if (rect.width < 8 || rect.height < 8) return;
+      let frameHadError = false;
+      for (const { canvas, activeMode, rect } of visibleEntries) {
+        if (rect.width < 8 || rect.height < 8) continue;
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const w = Math.round(rect.width * dpr);
@@ -435,18 +547,37 @@
         }
 
         const ctx = canvas.getContext("2d");
-        if (!ctx) return;
+        if (!ctx) continue;
         const compact = rect.height < 150;
         ctx.save();
-        ctx.scale(dpr, dpr);
-        ctx.clearRect(0, 0, rect.width, rect.height);
+        try {
+          ctx.scale(dpr, dpr);
+          ctx.clearRect(0, 0, rect.width, rect.height);
 
-        if (activeMode === "silk") this.drawAurora(ctx, rect.width, rect.height, compact);
-        else if (activeMode === "bars") this.drawNeonBars(ctx, rect.width, rect.height, compact);
-        else if (activeMode === "vinyl") this.drawRadialCorona(ctx, rect.width, rect.height, compact);
-        else if (activeMode === "prism") this.drawPrism(ctx, rect.width, rect.height, compact);
-        ctx.restore();
-      });
+          if (activeMode === "silk") this.drawAurora(ctx, rect.width, rect.height, compact);
+          else if (activeMode === "bars") this.drawNeonBars(ctx, rect.width, rect.height, compact);
+          else if (activeMode === "vinyl") this.drawRadialCorona(ctx, rect.width, rect.height, compact);
+          else if (activeMode === "prism") this.drawPrism(ctx, rect.width, rect.height, compact);
+        } catch (err) {
+          frameHadError = true;
+          this.consecutiveErrors += 1;
+          if (this.consecutiveErrors >= 3) {
+            this.stopLoop();
+            return;
+          }
+        } finally {
+          ctx.restore();
+        }
+      }
+
+      if (!frameHadError) {
+        this.consecutiveErrors = 0;
+      }
+
+      if (this.running) {
+        this.raf = requestAnimationFrame(this.tick);
+        this.rafId = this.raf;
+      }
     }
 
     drawAmbientGlowOrb(ctx, cx, cy, r, rgb, alpha) {
@@ -619,7 +750,7 @@
         ctx.fillStyle = barGrad;
         ctx.globalAlpha = 0.86;
         ctx.beginPath();
-        ctx.roundRect(x, y, barW, barH, [4, 4, 2, 2]);
+        drawRoundedRect(ctx, x, y, barW, barH, [4, 4, 2, 2]);
         ctx.fill();
 
         const capY = Math.max(4, horizonY - peak * maxBarH - 4);
@@ -642,7 +773,7 @@
           const rH = Math.min(reflHMax, val * maxBarH * 0.42);
           const x = padX + i * (barW + gap);
           ctx.beginPath();
-          ctx.roundRect(x, horizonY + 3, barW, Math.max(2, rH), [1, 1, 3, 3]);
+          drawRoundedRect(ctx, x, horizonY + 3, barW, Math.max(2, rH), [1, 1, 3, 3]);
           ctx.fill();
         }
         ctx.strokeStyle = rgbaFromRgb(this.inkRgb, 0.18 + bass * 0.24);
