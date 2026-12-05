@@ -1164,7 +1164,7 @@ impl StreamResolver {
             .await
     }
 
-    /// Discover yt-dlp: configured path → `PATH` → agent-reach venv.
+    /// Discover yt-dlp via the configured path, PATH, or common install locations.
     async fn discover_ytdlp(&self) -> Result<PathBuf> {
         if let Some(found) = self.ytdlp_exe.read().clone() {
             return Ok(found);
@@ -1183,10 +1183,17 @@ impl StreamResolver {
                     .join("yt-dlp.exe"),
             );
         }
-        #[cfg(not(windows))]
-        if let Ok(home) = std::env::var("HOME") {
-            candidates.push(PathBuf::from(&home).join(".local/bin/yt-dlp"));
-            candidates.push(PathBuf::from(home).join(".agent-reach-venv/bin/yt-dlp"));
+        #[cfg(unix)]
+        {
+            candidates.extend(["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"].map(PathBuf::from));
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            if let Some(home) = &home {
+                candidates.push(home.join(".local/bin/yt-dlp"));
+            }
+            candidates.push(PathBuf::from("/usr/bin/yt-dlp"));
+            if let Some(home) = home {
+                candidates.push(home.join(".agent-reach-venv/bin/yt-dlp"));
+            }
         }
 
         for cand in candidates {
@@ -1200,7 +1207,7 @@ impl StreamResolver {
             }
         }
         Err(InnerTubeError::YtDlpNotFound(
-            "checked configured path, PATH and ~/.agent-reach-venv".into(),
+            "checked configured path, PATH and common install locations".into(),
         ))
     }
 

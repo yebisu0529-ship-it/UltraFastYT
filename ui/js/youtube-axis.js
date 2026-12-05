@@ -1,7 +1,7 @@
 (() => {
   const RYTM = (window.RYTM = window.RYTM || {});
 
-  const RATES = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
+  const RATES = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
   const QUALITY_OPTIONS = ["auto", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
   const SYNC_CFG = {
     deadbandMinMs: 25,
@@ -11,6 +11,50 @@
     hardSeekFrames: 3,
     hardSeekCooldownMs: 500
   };
+
+  function setMediaPlaybackRate(el, rate) {
+    if (!el) return;
+    if ("preservesPitch" in el) el.preservesPitch = true;
+    if ("mozPreservesPitch" in el) el.mozPreservesPitch = true;
+    if ("webkitPreservesPitch" in el) el.webkitPreservesPitch = true;
+    el.playbackRate = rate;
+  }
+
+  function svgPlayIcon() {
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
+  }
+
+  function svgPauseIcon() {
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>';
+  }
+
+  function svgVolumeIcon(muted, volume) {
+    if (muted || volume === 0) {
+      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>';
+    }
+    if (volume < 0.5) {
+      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>';
+    }
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9.5 9.5 0 0 1 0 14"/></svg>';
+  }
+
+  function svgFullscreenIcon(active) {
+    if (active) {
+      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>';
+    }
+    return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4"/></svg>';
+  }
+
+  function fullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  // Plain M is the global Music Axis shortcut, so mute is advertised as Shift+M.
+  function muteButtonLabel(muted) {
+    const ja = RYTM.i18n?.getLocale?.() === "ja";
+    if (muted) return ja ? "ミュート解除 (Shift+M)" : "Unmute (Shift+M)";
+    return ja ? "ミュート (Shift+M)" : "Mute (Shift+M)";
+  }
 
   function tr(key, fallback, vars) {
     const fn = RYTM.i18n && RYTM.i18n.t;
@@ -352,6 +396,16 @@
       this.previewTick = null;
       this.glowRaf = null;
       this.lastGlowAt = 0;
+      this.settingsOpen = false;
+      this.settingsPage = "home";
+      this.contextMenuOpen = false;
+      this.statsOpen = false;
+      this.statsTimer = null;
+      this.idleTimer = null;
+      this.controlsIdle = false;
+      this.pointerInControls = false;
+      this.bezelTimer = null;
+      this.clickPlayTimer = null;
       this.sampleCanvas = document.createElement("canvas");
       this.sampleCanvas.width = 24;
       this.sampleCanvas.height = 14;
@@ -373,14 +427,36 @@
         RYTM.api.on("video_sync", (frame) => this.onVideoSyncFrame(frame));
       }
 
-      document.addEventListener("fullscreenchange", () => {
-        const active = Boolean(document.fullscreenElement);
+      const onFullscreenChange = () => {
+        const active = Boolean(fullscreenElement());
         RYTM.api?.ipc?.("fullscreen", { enabled: active });
-        const fsBtn = this.root?.querySelector("#ytFullscreenBtn");
-        if (fsBtn) {
-          fsBtn.classList.toggle("active", active);
+        const frame = this.root?.querySelector("#ytPlayerFrame");
+        if (frame) frame.classList.toggle("is-fullscreen", active);
+        if (active) this.closeContextMenu();
+        this.wakePlayerControls();
+        this.syncFullscreenUi(active);
+      };
+      document.addEventListener("fullscreenchange", onFullscreenChange);
+      document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+
+      document.addEventListener("pointerdown", (e) => {
+        if (this.settingsOpen) {
+          const inMenu = e.target?.closest?.("#ytSettingsMenu, #ytSettingsBtn, #ytRatePill, #ytAbPill");
+          if (!inMenu) this.closeSettingsMenu();
         }
-      });
+        if (this.contextMenuOpen) {
+          const inCtx = e.target?.closest?.("#ytContextMenu");
+          if (!inCtx) this.closeContextMenu();
+        }
+      }, true);
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && (this.settingsOpen || this.contextMenuOpen)) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeMenus({ restoreFocus: true });
+        }
+      }, true);
     }
 
     setConfig(cfg) {
@@ -407,10 +483,7 @@
         hsBtn.setAttribute("aria-checked", String(this.hideShorts));
       }
 
-      const qSel = this.root?.querySelector("#ytQualitySelect");
-      if (qSel && qSel.value !== this.stream.preferredQuality) {
-        qSel.value = this.stream.preferredQuality;
-      }
+      this.syncQualityUi();
 
       if (prevHideShorts !== this.hideShorts) {
         this.onHideShortsUpdated();
@@ -511,6 +584,11 @@
 
     deactivate() {
       this.disconnectHomeObserver();
+      this.closeMenus();
+      this.stopStatsLoop();
+      clearTimeout(this.idleTimer);
+      clearTimeout(this.bezelTimer);
+      clearTimeout(this.clickPlayTimer);
       this.saveCurrentProgress(true);
       const videoEl = this.getVideoEl();
       if (videoEl && !videoEl.paused && !this.cornerMiniActive) {
@@ -662,6 +740,7 @@
       }
       const seq = ++this.loadSeq;
       this.loadingVideoId = id;
+      this.closeMenus();
       this.skippedUuids.clear();
       this.pendingA = null;
       this.abLoop = null;
@@ -960,7 +1039,7 @@
         this.loadActiveCaptions();
       }
 
-      videoEl.playbackRate = this.playbackRate;
+      setMediaPlaybackRate(videoEl, this.playbackRate);
       videoEl.src = url;
       videoEl.load();
       this.syncCompanionAudioForFormat(videoEl, this.stream.pendingSeekMs || 0);
@@ -1036,7 +1115,7 @@
       audio.defaultMuted = false;
       audio.muted = Boolean(this.volumeState.muted);
       audio.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
-      audio.playbackRate = this.playbackRate || 1.0;
+      setMediaPlaybackRate(audio, this.playbackRate || 1.0);
       if (!alreadyLoaded) {
         this.companionVideoId = targetId;
         audio.src = targetUrl;
@@ -1053,7 +1132,7 @@
       if (!audio.getAttribute("src")) return;
       audio.muted = Boolean(this.volumeState.muted);
       audio.volume = Math.max(0, Math.min(1, Number(this.volumeState.volume ?? 0.85)));
-      audio.playbackRate = this.playbackRate || 1.0;
+      setMediaPlaybackRate(audio, this.playbackRate || 1.0);
       if (
         Number.isFinite(videoEl.currentTime) &&
         audio.readyState >= 1 &&
@@ -1199,7 +1278,7 @@
       if (Number.isFinite(stage.duration) && stage.duration > 0) {
         stage.currentTime = Math.min(stage.duration, Math.max(0, targetSec));
       }
-      stage.playbackRate = this.playbackRate || 1.0;
+      setMediaPlaybackRate(stage, this.playbackRate || 1.0);
       if (wasPlaying || this.stream.pendingAutoplay) stage.play().catch(() => {});
 
       frame.replaceChild(stage, oldEl);
@@ -1357,10 +1436,8 @@
         this.syncVolumeUi();
         this.syncPlayPauseUi();
         this.syncModeBadgeUi();
-        const rateSel = this.root?.querySelector("#ytRateSelect");
-        if (rateSel && document.activeElement !== rateSel) {
-          rateSel.value = String(this.playbackRate);
-        }
+        this.syncRateUi();
+        this.syncStatsHud();
       }
     }
 
@@ -1458,7 +1535,7 @@
           this.sync.lastHardSeekAt = now;
         }
         if (Math.abs(videoEl.playbackRate - this.playbackRate) > 0.001) {
-          videoEl.playbackRate = this.playbackRate;
+          setMediaPlaybackRate(videoEl, this.playbackRate);
         }
         this.sync.driftStreak = 0;
         return;
@@ -1471,20 +1548,20 @@
       if (Math.abs(driftMs) <= deadbandMs) {
         this.sync.driftStreak = 0;
         if (Math.abs(videoEl.playbackRate - this.playbackRate) > 0.001) {
-          videoEl.playbackRate = this.playbackRate;
+          setMediaPlaybackRate(videoEl, this.playbackRate);
         }
       } else if (Math.abs(driftMs) < SYNC_CFG.softMaxMs) {
         this.sync.driftStreak = 0;
         if (now - this.sync.lastNudgeAt >= SYNC_CFG.nudgeIntervalMs) {
           const factor = 1 + Math.max(-SYNC_CFG.nudgeMax, Math.min(SYNC_CFG.nudgeMax, driftMs / 1200));
-          videoEl.playbackRate = Number((this.playbackRate * factor).toFixed(4));
+          setMediaPlaybackRate(videoEl, Number((this.playbackRate * factor).toFixed(4)));
           this.sync.lastNudgeAt = now;
         }
       } else {
         this.sync.driftStreak++;
         if (this.sync.driftStreak >= SYNC_CFG.hardSeekFrames && now - this.sync.lastHardSeekAt >= SYNC_CFG.hardSeekCooldownMs) {
           videoEl.currentTime = Math.max(0, targetMs / 1000);
-          videoEl.playbackRate = this.playbackRate;
+          setMediaPlaybackRate(videoEl, this.playbackRate);
           this.sync.driftStreak = 0;
           this.sync.lastHardSeekAt = now;
         }
@@ -1659,13 +1736,38 @@
       const next = Math.max(0.25, Math.min(4.0, Number(rate) || 1.0));
       this.playbackRate = next;
       const videoEl = this.getVideoEl();
-      if (videoEl) videoEl.playbackRate = next;
+      if (videoEl) setMediaPlaybackRate(videoEl, next);
       if (this.companionAudioEl && this.shouldUseCompanionAudio()) {
-        this.companionAudioEl.playbackRate = next;
+        setMediaPlaybackRate(this.companionAudioEl, next);
       }
-      const rateSel = this.root?.querySelector("#ytRateSelect");
-      if (rateSel) rateSel.value = String(next);
+      this.syncRateUi();
+      this.syncQualityUi();
+      this.syncStatsHud();
       RYTM.api.setVolume({ playback_rate: next }).catch(() => {});
+    }
+
+    stepPlaybackRate(dir) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      RATES.forEach((r, idx) => {
+        const d = Math.abs(r - this.playbackRate);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      });
+      const nextIdx = Math.max(0, Math.min(RATES.length - 1, bestIdx + dir));
+      const nextRate = RATES[nextIdx];
+      this.setPlaybackRate(nextRate);
+      const label = Math.abs(nextRate - 1.0) <= 0.001 ? tr("yt_speed_normal", "Normal") : `${nextRate}×`;
+      this.showBezel(label);
+    }
+
+    playNextRelated() {
+      const next = this.nextVideoHint();
+      if (!next || !next.id) return false;
+      this.loadVideoById(next.id, null, { videoHint: next });
+      return true;
     }
 
     toggleTheater() {
@@ -1673,20 +1775,23 @@
       this.root?.querySelector(".yt-cinema-grid")?.classList.toggle("theater", this.theater);
       this.root?.querySelector(".yt-stage-card")?.classList.toggle("theater", this.theater);
       this.root?.querySelector("#ytPlayerFrame")?.classList.toggle("theater", this.theater);
-      this.root?.querySelector("#ytTheaterBtn")?.classList.toggle("active", this.theater);
+      this.syncTheaterUi();
     }
 
     toggleFullscreen() {
       const frame = this.root?.querySelector("#ytPlayerFrame");
       if (!frame) return;
-      const entering = !document.fullscreenElement;
+      const entering = !fullscreenElement();
       RYTM.api?.ipc?.("fullscreen", { enabled: entering });
+      const request = frame.requestFullscreen || frame.webkitRequestFullscreen;
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      // Prefixed WebKit methods return undefined rather than a promise, so their results cannot be chained directly.
       if (!entering) {
-        document.exitFullscreen?.().catch((err) => {
+        Promise.resolve(exit?.call(document)).catch((err) => {
           this.hooks.toast?.("warn", err?.message || "Fullscreen exit unavailable");
         });
-      } else if (frame.requestFullscreen) {
-        frame.requestFullscreen().catch((err) => {
+      } else if (request) {
+        Promise.resolve(request.call(frame)).catch((err) => {
           this.hooks.toast?.("warn", err?.message || (RYTM.i18n?.getLocale?.() === "ja" ? "フルスクリーンに切り替えできません" : "Fullscreen is unavailable here"));
         });
       } else {
@@ -1832,6 +1937,417 @@
       }
     }
 
+    setControlsIdle(idle) {
+      const next = Boolean(
+        idle &&
+        this.isBackendOrLocalPlaying() &&
+        !this.scrubbing &&
+        !this.settingsOpen &&
+        !this.contextMenuOpen &&
+        !this.pointerInControls
+      );
+      this.controlsIdle = next;
+      this.root?.querySelector("#ytPlayerFrame")?.classList.toggle("yt-controls-hidden", next);
+    }
+
+    wakePlayerControls(hideDelayMs = 2600) {
+      clearTimeout(this.idleTimer);
+      this.setControlsIdle(false);
+      if (
+        this.activeTab === "cinema" &&
+        this.currentVideo &&
+        this.isBackendOrLocalPlaying() &&
+        !this.settingsOpen &&
+        !this.contextMenuOpen &&
+        !this.scrubbing &&
+        !this.pointerInControls
+      ) {
+        this.idleTimer = setTimeout(() => this.setControlsIdle(true), hideDelayMs);
+      }
+    }
+
+    showBezel(label) {
+      const bezel = this.root?.querySelector("#ytBezel");
+      if (!bezel || !label) return;
+      clearTimeout(this.bezelTimer);
+      bezel.textContent = label;
+      bezel.classList.remove("hidden");
+      this.bezelTimer = setTimeout(() => {
+        bezel.classList.add("hidden");
+      }, 650);
+    }
+
+    toggleStatsForNerds(force = undefined) {
+      this.statsOpen = typeof force === "boolean" ? force : !this.statsOpen;
+      const overlay = this.root?.querySelector("#ytStatsOverlay");
+      if (overlay) overlay.classList.toggle("hidden", !this.statsOpen);
+      if (this.statsOpen) {
+        this.syncStatsHud();
+        this.startStatsLoop();
+      } else {
+        this.stopStatsLoop();
+      }
+      this.renderSettingsMenuIfOpen();
+    }
+
+    startStatsLoop() {
+      this.stopStatsLoop();
+      this.statsTimer = setInterval(() => {
+        if (!this.statsOpen || this.activeTab !== "cinema") {
+          this.stopStatsLoop();
+          return;
+        }
+        this.syncStatsHud();
+      }, 500);
+    }
+
+    stopStatsLoop() {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+
+    syncStatsHud() {
+      const body = this.root?.querySelector("#ytStatsBody");
+      const v = this.currentVideo;
+      if (!body || !this.statsOpen || !v) return;
+      const videoEl = this.getVideoEl();
+      const fmt = this.stream.activeFormat;
+      const resText = videoEl && videoEl.videoWidth > 0
+        ? `${videoEl.videoWidth}x${videoEl.videoHeight}${fmt?.fps ? `@${Math.round(fmt.fps)}` : ""}`
+        : (fmt?.height ? `${fmt.height}p` : "auto");
+      const modeText = this.isSyncedNative()
+        ? "Synced Native Rust (WSOLA)"
+        : (this.shouldUseCompanionAudio() ? "Dual Companion" : "Browser Muxed");
+      const volPct = this.volumeState.muted ? "Muted" : `${Math.round((this.volumeState.volume ?? 0.85) * 100)}%`;
+      const speedText = Math.abs(this.playbackRate - 1.0) <= 0.001
+        ? tr("yt_speed_normal", "Normal")
+        : `${Number(this.playbackRate.toFixed(2))}x`;
+
+      let bufAhead = "0.0 s";
+      if (videoEl && videoEl.buffered && videoEl.buffered.length) {
+        const cur = videoEl.currentTime || 0;
+        let end = cur;
+        for (let i = 0; i < videoEl.buffered.length; i++) {
+          const s = videoEl.buffered.start(i);
+          const e = videoEl.buffered.end(i);
+          if (cur >= s - 0.5 && cur <= e + 0.5) {
+            end = e;
+            break;
+          }
+          if (e > end) end = e;
+        }
+        bufAhead = `${Math.max(0, end - cur).toFixed(1)} s`;
+      }
+
+      const driftText = (this.isSyncedNative() && this.sync.anchor && videoEl)
+        ? `${Math.round((this.getCurrentPositionMs() - (videoEl.currentTime || 0) * 1000))} ms`
+        : "n/a";
+
+      const rows = [
+        ["Video ID", v.id || "-"],
+        ["Viewport / Resolution", resText],
+        ["Audio Pipeline", modeText],
+        ["Speed", speedText],
+        ["Volume", volPct],
+        ["Buffer Ahead", bufAhead],
+        ["A/V Sync Drift", driftText]
+      ];
+      body.innerHTML = rows.map(([k, val]) => (
+        `<span class="yt-stats-k">${escapeHtml(k)}</span><span class="yt-stats-v">${escapeHtml(val)}</span>`
+      )).join("");
+    }
+
+    openSettingsMenu(page = "home") {
+      this.closeContextMenu();
+      this.settingsPage = page || "home";
+      this.settingsOpen = true;
+      this.renderSettingsMenu();
+      this.wakePlayerControls();
+      const btn = this.root?.querySelector("#ytSettingsBtn");
+      if (btn) btn.setAttribute("aria-expanded", "true");
+      requestAnimationFrame(() => {
+        this.root?.querySelector("#ytSettingsMenu button")?.focus();
+      });
+    }
+
+    closeSettingsMenu({ restoreFocus = false } = {}) {
+      if (!this.settingsOpen) return;
+      this.settingsOpen = false;
+      const menu = this.root?.querySelector("#ytSettingsMenu");
+      if (menu) menu.classList.add("hidden");
+      const btn = this.root?.querySelector("#ytSettingsBtn");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        if (restoreFocus) btn.focus();
+      }
+      this.wakePlayerControls();
+    }
+
+    toggleSettingsMenu() {
+      if (this.settingsOpen) this.closeSettingsMenu({ restoreFocus: true });
+      else this.openSettingsMenu("home");
+    }
+
+    renderSettingsMenuIfOpen() {
+      if (this.settingsOpen) this.renderSettingsMenu();
+    }
+
+    renderSettingsMenu() {
+      const menu = this.root?.querySelector("#ytSettingsMenu");
+      if (!menu) return;
+      if (!this.settingsOpen) {
+        menu.classList.add("hidden");
+        return;
+      }
+
+      const chevronRight = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>';
+      const chevronLeft = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>';
+
+      let html = "";
+      if (this.settingsPage === "speed") {
+        html = `
+          <button class="yt-menu-header" type="button" data-menu-nav="home">${chevronLeft}<span>${escapeHtml(tr("yt_playback_speed", "Playback speed"))}</span></button>
+          ${RATES.map((r) => {
+            const active = Math.abs(r - this.playbackRate) <= 0.001;
+            const lbl = Math.abs(r - 1.0) <= 0.001 ? tr("yt_speed_normal", "Normal") : `${r}×`;
+            return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-rate="${r}"><span>${escapeHtml(lbl)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
+          }).join("")}
+        `;
+      } else if (this.settingsPage === "quality") {
+        const activeFmt = this.stream.activeFormat;
+        html = `
+          <button class="yt-menu-header" type="button" data-menu-nav="home">${chevronLeft}<span>${escapeHtml(tr("yt_quality", "Quality"))}</span></button>
+          ${QUALITY_OPTIONS.map((q) => {
+            const active = this.stream.preferredQuality === q;
+            const suffix = q === "auto" && activeFmt?.height ? ` (${activeFmt.height}p)` : "";
+            return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-quality="${q}"><span>${escapeHtml(formatQualityLabel(q) + suffix)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
+          }).join("")}
+        `;
+      } else if (this.settingsPage === "captions") {
+        const activeCode = this.captions.enabled ? this.captions.activeLang : null;
+        html = `
+          <button class="yt-menu-header" type="button" data-menu-nav="home">${chevronLeft}<span>${escapeHtml(tr("yt_captions", "Captions"))}</span></button>
+          <button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${!this.captions.enabled}" data-menu-cc="off"><span>${escapeHtml(tr("yt_subtitles_off", "Off"))}</span><span class="yt-menu-val">${!this.captions.enabled ? "✓" : ""}</span></button>
+          ${this.captions.tracks.map((c) => {
+            const active = this.captions.enabled && activeCode === c.lang_code;
+            const name = `${c.name || c.lang_code}${c.is_asr ? " (Auto)" : ""}`;
+            return `<button class="yt-menu-item" type="button" role="menuitemradio" aria-checked="${active}" data-menu-cc="${escapeAttr(c.lang_code)}"><span>${escapeHtml(name)}</span><span class="yt-menu-val">${active ? "✓" : ""}</span></button>`;
+          }).join("")}
+        `;
+      } else {
+        const speedVal = Math.abs(this.playbackRate - 1.0) <= 0.001
+          ? tr("yt_speed_normal", "Normal")
+          : `${Number(this.playbackRate.toFixed(2))}×`;
+        const activeFmt = this.stream.activeFormat;
+        const qualVal = this.stream.preferredQuality === "auto" && activeFmt?.height
+          ? `${formatQualityLabel("auto")} (${activeFmt.height}p)`
+          : formatQualityLabel(this.stream.preferredQuality);
+        const activeTrack = this.captions.tracks.find((c) => c.lang_code === this.captions.activeLang);
+        const ccVal = !this.captions.tracks.length
+          ? tr("yt_subtitles_none", "Unavailable")
+          : (this.captions.enabled ? (activeTrack?.name || this.captions.activeLang || tr("yt_on", "On")) : tr("yt_subtitles_off", "Off"));
+        const abVal = this.abLoop
+          ? `${fmtTime(this.abLoop[0])}-${fmtTime(this.abLoop[1])}`
+          : (this.pendingA !== null ? `A ${fmtTime(this.pendingA)} (${tr("yt_ab_set_b", "Set B")})` : tr("yt_ab_off", "Off"));
+        const abActionLabel = this.abLoop
+          ? tr("yt_ab_clear", "Clear A-B")
+          : (this.pendingA !== null ? `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_b", "Set B")}` : `${tr("yt_ab_loop", "A-B Loop")} · ${tr("yt_ab_set_a", "Set A")}`);
+
+        html = `
+          <button class="yt-menu-item" type="button" role="menuitem" data-menu-nav="speed"><span>${escapeHtml(tr("yt_playback_speed", "Playback speed"))}</span><span class="yt-menu-val">${escapeHtml(speedVal)} ${chevronRight}</span></button>
+          <button class="yt-menu-item" type="button" role="menuitem" data-menu-nav="quality"><span>${escapeHtml(tr("yt_quality", "Quality"))}</span><span class="yt-menu-val">${escapeHtml(qualVal)} ${chevronRight}</span></button>
+          <button class="yt-menu-item" type="button" role="menuitem" data-menu-nav="captions" ${!this.captions.tracks.length ? "disabled" : ""}><span>${escapeHtml(tr("yt_captions", "Captions"))}</span><span class="yt-menu-val">${escapeHtml(ccVal)} ${this.captions.tracks.length ? chevronRight : ""}</span></button>
+          <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.loopSingle)}" data-menu-action="loop"><span>${escapeHtml(tr("yt_loop", "Loop"))}</span><span class="yt-menu-val">${escapeHtml(this.loopSingle ? tr("yt_on", "On") : tr("yt_off", "Off"))}</span></button>
+          <button class="yt-menu-item" type="button" role="menuitem" data-menu-action="ab"><span>${escapeHtml(abActionLabel)}</span><span class="yt-menu-val">${escapeHtml(abVal)}</span></button>
+          ${this.pendingA !== null ? `<button class="yt-menu-item" type="button" role="menuitem" data-menu-action="ab-cancel"><span>${escapeHtml(tr("ab_cancel", "Cancel A"))}</span></button>` : ""}
+          <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.statsOpen)}" data-menu-action="stats"><span>${escapeHtml(tr("yt_stats_for_nerds", "Stats for nerds"))}</span><span class="yt-menu-val">${escapeHtml(this.statsOpen ? tr("yt_on", "On") : tr("yt_off", "Off"))}</span></button>
+        `;
+      }
+
+      menu.innerHTML = html;
+      menu.classList.remove("hidden");
+
+      menu.querySelectorAll("[data-menu-nav]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.settingsPage = btn.dataset.menuNav || "home";
+          this.renderSettingsMenu();
+          requestAnimationFrame(() => menu.querySelector("button:not(:disabled)")?.focus());
+        });
+      });
+
+      menu.querySelectorAll("[data-menu-rate]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const next = Number(btn.dataset.menuRate) || 1.0;
+          this.setPlaybackRate(next);
+          this.showBezel(Math.abs(next - 1.0) <= 0.001 ? tr("yt_speed_normal", "Normal") : `${next}×`);
+          this.settingsPage = "home";
+          this.closeSettingsMenu({ restoreFocus: true });
+        });
+      });
+
+      menu.querySelectorAll("[data-menu-quality]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const q = btn.dataset.menuQuality || "auto";
+          this.changeQuality(q);
+          this.settingsPage = "home";
+          this.closeSettingsMenu({ restoreFocus: true });
+        });
+      });
+
+      menu.querySelectorAll("[data-menu-cc]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cc = btn.dataset.menuCc;
+          if (cc === "off") {
+            if (this.captions.enabled) this.toggleCaptions();
+          } else {
+            this.toggleCaptions(cc);
+          }
+          this.settingsPage = "home";
+          this.closeSettingsMenu({ restoreFocus: true });
+        });
+      });
+
+      menu.querySelectorAll("[data-menu-action]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const act = btn.dataset.menuAction;
+          if (act === "loop") {
+            this.toggleLoopSingle();
+            this.showBezel(this.loopSingle ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off"));
+          } else if (act === "ab") {
+            this.cycleAbLoop();
+          } else if (act === "ab-cancel") {
+            this.cancelPendingAbLoop();
+          } else if (act === "stats") {
+            this.toggleStatsForNerds();
+            this.closeSettingsMenu({ restoreFocus: true });
+          }
+        });
+      });
+    }
+
+    openContextMenu(clientX, clientY) {
+      const frame = this.root?.querySelector("#ytPlayerFrame");
+      const menu = this.root?.querySelector("#ytContextMenu");
+      if (!frame || !menu || !this.currentVideo) return;
+      this.closeSettingsMenu();
+      this.contextMenuOpen = true;
+
+      menu.innerHTML = `
+        <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.loopSingle)}" data-ctx-action="loop"><span>${escapeHtml(tr("yt_loop", "Loop"))}</span><span class="yt-menu-val">${this.loopSingle ? "✓" : ""}</span></button>
+        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="copy-url"><span>${escapeHtml(tr("yt_copy_url", "Copy video URL"))}</span></button>
+        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="copy-url-time"><span>${escapeHtml(tr("yt_copy_url_time", "Copy video URL at current time"))}</span></button>
+        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="pip"><span>${escapeHtml(tr("yt_pip", "Picture-in-Picture"))}</span></button>
+        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="handoff"><span>${escapeHtml(tr("yt_handoff_music", "Switch to Music Axis (M)"))}</span></button>
+        <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.statsOpen)}" data-ctx-action="stats"><span>${escapeHtml(tr("yt_stats_for_nerds", "Stats for nerds"))}</span><span class="yt-menu-val">${this.statsOpen ? "✓" : ""}</span></button>
+      `;
+
+      menu.style.left = "12px";
+      menu.style.top = "12px";
+      menu.classList.remove("hidden");
+      this.wakePlayerControls();
+
+      const frameRect = frame.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const maxX = Math.max(8, frameRect.width - menuRect.width - 8);
+      const maxY = Math.max(8, frameRect.height - menuRect.height - 8);
+      const relX = Math.max(8, Math.min(maxX, clientX - frameRect.left));
+      const relY = Math.max(8, Math.min(maxY, clientY - frameRect.top));
+      menu.style.left = `${Math.round(relX)}px`;
+      menu.style.top = `${Math.round(relY)}px`;
+
+      menu.querySelectorAll("[data-ctx-action]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const act = btn.dataset.ctxAction;
+          const vId = this.currentVideo?.id;
+          this.closeContextMenu();
+          if (act === "loop") {
+            this.toggleLoopSingle();
+            this.showBezel(this.loopSingle ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off"));
+          } else if (act === "copy-url" && vId) {
+            await this.copyShareUrl(`https://youtu.be/${vId}`);
+          } else if (act === "copy-url-time" && vId) {
+            const sec = Math.max(0, Math.floor(this.getCurrentPositionMs() / 1000));
+            await this.copyShareUrl(`https://youtu.be/${vId}?t=${sec}`);
+          } else if (act === "pip") {
+            this.togglePip();
+          } else if (act === "handoff") {
+            this.triggerHandoffToMusic();
+          } else if (act === "stats") {
+            this.toggleStatsForNerds();
+          }
+        });
+      });
+
+      requestAnimationFrame(() => menu.querySelector("button")?.focus());
+    }
+
+    async copyShareUrl(url) {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(url);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = url;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        this.showBezel(tr("yt_copied", "Copied to clipboard"));
+        this.hooks.toast?.("info", tr("yt_copied", "Copied to clipboard"));
+      } catch (_) {}
+    }
+
+    closeContextMenu() {
+      if (!this.contextMenuOpen) return;
+      this.contextMenuOpen = false;
+      const menu = this.root?.querySelector("#ytContextMenu");
+      if (menu) menu.classList.add("hidden");
+      this.wakePlayerControls();
+    }
+
+    closeMenus({ restoreFocus = false } = {}) {
+      this.closeSettingsMenu({ restoreFocus });
+      this.closeContextMenu();
+    }
+
+    async cycleAbLoop() {
+      const nowMs = this.getCurrentPositionMs();
+      const prevAb = this.abLoop ? [...this.abLoop] : null;
+      const prevPendingA = this.pendingA;
+      try {
+        if (this.abLoop) {
+          this.abLoop = null;
+          this.pendingA = null;
+          await RYTM.api.setAbLoop({ clear: true });
+        } else if (this.pendingA === null) {
+          this.pendingA = nowMs;
+        } else {
+          const a = Math.min(this.pendingA, nowMs);
+          const b = Math.max(this.pendingA + 1000, nowMs);
+          this.abLoop = [a, b];
+          this.pendingA = null;
+          await RYTM.api.setAbLoop({ a_ms: a, b_ms: b });
+        }
+      } catch (err) {
+        this.abLoop = prevAb;
+        this.pendingA = prevPendingA;
+        this.hooks.toast?.("error", err?.message || String(err));
+      }
+      this.syncAbLoopUi();
+      this.renderScrubMarkers();
+    }
+
+    cancelPendingAbLoop() {
+      if (this.pendingA === null) return;
+      this.pendingA = null;
+      this.syncAbLoopUi();
+      this.renderScrubMarkers();
+    }
+
     handleMediaKey(e) {
       if (!e || e.ctrlKey || e.metaKey || e.altKey) return false;
       const activeTag = document.activeElement?.tagName;
@@ -1841,44 +2357,110 @@
       const key = e.key;
       const lower = key.toLowerCase();
 
+      if (key === "Escape" && (this.settingsOpen || this.contextMenuOpen)) {
+        e.preventDefault();
+        this.closeMenus({ restoreFocus: true });
+        return true;
+      }
+
       if (key === " " || lower === "k") {
         e.preventDefault();
+        const willPlay = !this.isBackendOrLocalPlaying();
         this.togglePlayPause();
+        this.showBezel(willPlay ? "▶" : "❚❚");
+        this.wakePlayerControls();
         return true;
       }
       if (lower === "j") {
         e.preventDefault();
         this.seekByMs(-10000);
+        this.showBezel("-10s");
+        this.wakePlayerControls();
         return true;
       }
       if (lower === "l" && e.shiftKey) {
         e.preventDefault();
         this.toggleLoopSingle();
+        this.showBezel(this.loopSingle ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off"));
         return true;
       }
       if (lower === "l") {
         e.preventDefault();
         this.seekByMs(10000);
+        this.showBezel("+10s");
+        this.wakePlayerControls();
         return true;
       }
       if (key === "ArrowLeft") {
         e.preventDefault();
         this.seekByMs(-5000);
+        this.showBezel("-5s");
+        this.wakePlayerControls();
         return true;
       }
       if (key === "ArrowRight") {
         e.preventDefault();
         this.seekByMs(5000);
+        this.showBezel("+5s");
+        this.wakePlayerControls();
         return true;
       }
       if (key === "ArrowUp") {
         e.preventDefault();
         this.setVolume(this.volumeState.volume + 0.05);
+        this.showBezel(`${Math.round(this.volumeState.volume * 100)}%`);
         return true;
       }
       if (key === "ArrowDown") {
         e.preventDefault();
         this.setVolume(this.volumeState.volume - 0.05);
+        this.showBezel(`${Math.round(this.volumeState.volume * 100)}%`);
+        return true;
+      }
+      if (key === ">" || (key === "." && e.shiftKey)) {
+        e.preventDefault();
+        this.stepPlaybackRate(1);
+        return true;
+      }
+      if (key === "<" || (key === "," && e.shiftKey)) {
+        e.preventDefault();
+        this.stepPlaybackRate(-1);
+        return true;
+      }
+      if (key === "." && !e.shiftKey && !this.isBackendOrLocalPlaying()) {
+        e.preventDefault();
+        this.seekByMs(33);
+        this.showBezel("+1 frame");
+        return true;
+      }
+      if (key === "," && !e.shiftKey && !this.isBackendOrLocalPlaying()) {
+        e.preventDefault();
+        this.seekByMs(-33);
+        this.showBezel("-1 frame");
+        return true;
+      }
+      if (lower === "n" && e.shiftKey) {
+        e.preventDefault();
+        this.playNextRelated();
+        return true;
+      }
+      if (lower === "i" && !e.shiftKey) {
+        e.preventDefault();
+        this.togglePip();
+        return true;
+      }
+      if (key === "Home") {
+        e.preventDefault();
+        this.seekToMs(0);
+        this.showBezel("0:00");
+        this.wakePlayerControls();
+        return true;
+      }
+      if (key === "End") {
+        e.preventDefault();
+        const dur = this.getDurationMs();
+        if (dur > 0) this.seekToMs(Math.max(0, dur - 2000));
+        this.wakePlayerControls();
         return true;
       }
       if (lower === "f") {
@@ -1894,6 +2476,7 @@
       if (lower === "c") {
         e.preventDefault();
         this.toggleCaptions();
+        this.showBezel(this.captions.enabled ? `${tr("yt_captions", "Captions")}: ${tr("yt_on", "On")}` : `${tr("yt_captions", "Captions")}: ${tr("yt_off", "Off")}`);
         return true;
       }
       if (lower === "m" && !e.shiftKey) {
@@ -1904,7 +2487,12 @@
       if (key >= "0" && key <= "9") {
         e.preventDefault();
         const dur = this.getDurationMs();
-        if (dur > 0) this.seekToMs((Number(key) / 10) * dur);
+        if (dur > 0) {
+          const target = (Number(key) / 10) * dur;
+          this.seekToMs(target);
+          this.showBezel(fmtTime(target));
+          this.wakePlayerControls();
+        }
         return true;
       }
       return false;
@@ -2049,18 +2637,48 @@
       const handoffLabel = tr("yt_handoff_music", "Switch to Music Axis (M)");
       const captionsLabel = `${tr("yt_captions", "Captions")} (C)`;
       const fullscreenLabel = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
-      const pipLabel = tr("yt_pip", "Picture-in-Picture");
+      const pipLabel = `${tr("yt_pip", "Picture-in-Picture")} (I)`;
+      const theaterLabel = `${this.theater ? tr("yt_theater_exit", "Default view") : tr("yt_theater", "Theater")} (T)`;
+      const settingsLabel = tr("yt_settings", "Settings");
+      const nextLabel = tr("yt_next_video", "Next (Shift+N)");
+      const muteLabel = muteButtonLabel(Boolean(this.volumeState.muted));
+      const statsTitle = tr("yt_stats_for_nerds", "Stats for nerds");
+      const closeLabel = tr("ai_close_title", "Close");
       container.innerHTML = `
         <div class="yt-cinema-grid ${this.drawerOpen ? "" : "drawer-collapsed"} ${this.theater ? "theater" : ""}">
           <div class="yt-stage-card ${this.theater ? "theater" : ""}">
             <canvas class="yt-glow-canvas" id="ytGlowCanvas" width="320" height="180"></canvas>
-            <div class="yt-player-frame ${this.theater ? "theater" : ""}" id="ytPlayerFrame">
+            <div class="yt-player-frame ${this.theater ? "theater" : ""} ${fullscreenElement() ? "is-fullscreen" : ""}" id="ytPlayerFrame">
               <video class="yt-video" id="ytVideoEl" playsinline preload="auto"></video>
               <div class="yt-preview-poster hidden" id="ytPreviewPoster">
                 <img id="ytPosterImg" src="" alt="" style="width:160px;border-radius:12px;border:1px solid var(--border-strong)">
                 <div id="ytPosterTitle" style="font-weight:650;font-size:15px"></div>
                 <div id="ytPosterSub" class="mono" style="font-size:11px;color:var(--accent-secondary)"></div>
               </div>
+
+              <div class="yt-top-bar" id="ytTopBar">
+                <div class="yt-top-meta">
+                  <div class="yt-fs-title truncate" id="ytFsTitle"></div>
+                  <div class="yt-fs-channel truncate" id="ytFsChannel"></div>
+                </div>
+                <button class="yt-top-handoff" id="ytFsHandoffBtn" type="button" title="${escapeAttr(handoffLabel)}" aria-label="${escapeAttr(handoffLabel)}">
+                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                  <span id="ytFsHandoffLabel">${escapeHtml(handoffLabel)}</span>
+                </button>
+              </div>
+
+              <div class="yt-bezel-feedback hidden" id="ytBezel" aria-live="polite"></div>
+
+              <div class="yt-stats-overlay hidden" id="ytStatsOverlay" role="region" aria-label="${escapeAttr(statsTitle)}">
+                <div class="yt-stats-head">
+                  <span id="ytStatsTitle">${escapeHtml(statsTitle)}</span>
+                  <button class="yt-stats-close" id="ytStatsCloseBtn" type="button" aria-label="${escapeAttr(closeLabel)}" title="${escapeAttr(closeLabel)}">
+                    <svg width="12" height="12" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+                  </button>
+                </div>
+                <div class="yt-stats-body" id="ytStatsBody"></div>
+              </div>
+
               <div class="yt-caption-overlay hidden" id="ytCaptionOverlay" aria-live="polite"></div>
               <div class="yt-loading-overlay hidden" id="ytLoadingOverlay">
                 <div class="yt-spinner" aria-hidden="true"></div>
@@ -2070,61 +2688,77 @@
                 <div id="ytErrorMsg" style="font-size:13px;font-weight:600"></div>
                 <button class="btn btn-accent btn-sm" id="ytRetryBtn" type="button">${escapeHtml(tr("yt_retry", "Retry Video"))}</button>
               </div>
-            </div>
 
-            <div class="yt-hud">
-              <div class="yt-scrubber" id="ytScrubber">
-                <div class="yt-scrub-buf" id="ytScrubBuf" style="width:0%"></div>
-                <div class="yt-scrub-fill" id="ytScrubFill" style="width:0%"></div>
-                <div id="ytScrubMarkers"></div>
-                <div class="yt-hover-preview hidden" id="ytHoverPreview">0:00</div>
-              </div>
+              <div class="yt-settings-menu hidden" id="ytSettingsMenu" role="menu" aria-label="${escapeAttr(settingsLabel)}"></div>
+              <div class="yt-context-menu hidden" id="ytContextMenu" role="menu" aria-label="${escapeAttr(settingsLabel)}"></div>
 
-              <div class="yt-controls-bar">
-                <div class="yt-controls-group">
-                  <button class="btn btn-sm btn-accent" id="ytPlayPauseBtn" type="button"></button>
-                  <span class="mono" id="ytTimeDisplay" style="font-size:11.5px;color:var(--text-secondary)">0:00 / 0:00</span>
-                  <button class="tb-icon-btn" id="ytMuteBtn" type="button"></button>
-                  <input class="vol-slider" id="ytVolumeSlider" type="range" min="0" max="100" value="85" aria-label="Video Volume" style="width:76px">
-                  <span class="tag-pill hidden" id="ytSyncBadge"></span>
+              <div class="yt-player-controls" id="ytPlayerControls">
+                <div class="yt-scrubber" id="ytScrubber" role="slider" tabindex="0" aria-label="Seek timeline" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div class="yt-scrub-track">
+                    <div class="yt-scrub-buf" id="ytScrubBuf" style="width:0%"></div>
+                    <div class="yt-scrub-fill" id="ytScrubFill" style="width:0%"></div>
+                    <div id="ytScrubMarkers"></div>
+                  </div>
+                  <div class="yt-scrub-thumb" id="ytScrubThumb" style="left:0%"></div>
+                  <div class="yt-hover-preview hidden" id="ytHoverPreview">0:00</div>
                 </div>
 
-                <div class="yt-controls-group">
-                  <select class="tb-pill-btn" id="ytQualitySelect" aria-label="Video Quality" style="cursor:pointer">
-                    ${QUALITY_OPTIONS.map((q) => `<option value="${q}">${escapeHtml(formatQualityLabel(q))}</option>`).join("")}
-                  </select>
-                  <select class="tb-pill-btn" id="ytRateSelect" aria-label="Playback Rate" style="cursor:pointer">
-                    ${RATES.map((r) => `<option value="${r}">${r.toFixed(2).replace(/\.00$/, "")}×</option>`).join("")}
-                  </select>
-                  <div class="yt-ab-group">
-                    <button class="btn btn-sm" id="ytAbBtn" type="button"></button>
-                    <button class="btn btn-sm hidden" id="ytAbCancelBtn" type="button">${escapeHtml(tr("ab_cancel", "Cancel"))}</button>
+                <div class="yt-player-bar">
+                  <div class="yt-controls-group">
+                    <button class="yt-ctrl-btn" id="ytPlayPauseBtn" type="button"></button>
+                    <button class="yt-ctrl-btn" id="ytNextBtn" type="button" title="${escapeAttr(nextLabel)}" aria-label="${escapeAttr(nextLabel)}">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 4l10 8-10 8V4zm12 0h2v16h-2V4z"/></svg>
+                    </button>
+                    <div class="yt-vol-group">
+                      <button class="yt-ctrl-btn" id="ytMuteBtn" type="button" title="${escapeAttr(muteLabel)}" aria-label="${escapeAttr(muteLabel)}"></button>
+                      <input class="vol-slider yt-vol-slider" id="ytVolumeSlider" type="range" min="0" max="100" value="85" aria-label="Video Volume">
+                    </div>
+                    <span class="yt-time-display mono" id="ytTimeDisplay">0:00 / 0:00</span>
+                    <span class="yt-current-chapter truncate hidden" id="ytCurrentChapter"></span>
+                    <button class="yt-status-chip hidden" id="ytRatePill" type="button"></button>
+                    <button class="yt-status-chip hidden" id="ytAbPill" type="button"></button>
                   </div>
-                  <button class="btn btn-sm" id="ytLoopBtn" type="button" title="${escapeAttr(tr("yt_loop_off", "Loop Off"))} (Shift+L)">${escapeHtml(tr("yt_loop_off", "Loop Off"))}</button>
-                  <button class="btn btn-sm" id="ytCcBtn" type="button" title="${escapeAttr(captionsLabel)}" aria-label="${escapeAttr(captionsLabel)}">CC</button>
-                  <select class="tb-pill-btn hidden" id="ytCcLangSelect" aria-label="Caption Language" style="cursor:pointer"></select>
-                  <button class="btn btn-sm" id="ytPipBtn" type="button" title="${escapeAttr(pipLabel)}" aria-label="${escapeAttr(pipLabel)}">PiP</button>
-                  <button class="btn btn-sm" id="ytTheaterBtn" type="button" title="Theater Mode (T)">${escapeHtml(tr("yt_theater", "Theater"))}</button>
-                  <button class="btn btn-sm" id="ytFullscreenBtn" type="button" title="${escapeAttr(fullscreenLabel)}" aria-label="${escapeAttr(fullscreenLabel)}">⛶</button>
+
+                  <div class="yt-controls-group">
+                    <button class="yt-ctrl-btn yt-cc-btn" id="ytCcBtn" type="button" aria-pressed="false" title="${escapeAttr(captionsLabel)}" aria-label="${escapeAttr(captionsLabel)}">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 10.2a2.2 2.2 0 1 0 0 3.6M16.5 10.2a2.2 2.2 0 1 0 0 3.6" stroke-linecap="round"/></svg>
+                    </button>
+                    <button class="yt-ctrl-btn yt-settings-btn" id="ytSettingsBtn" type="button" title="${escapeAttr(settingsLabel)}" aria-label="${escapeAttr(settingsLabel)}" aria-haspopup="menu" aria-expanded="false">
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                      <span class="yt-settings-badge hidden" id="ytSettingsBadge"></span>
+                    </button>
+                    <button class="yt-ctrl-btn" id="ytPipBtn" type="button" title="${escapeAttr(pipLabel)}" aria-label="${escapeAttr(pipLabel)}">
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+                    </button>
+                    <button class="yt-ctrl-btn" id="ytTheaterBtn" type="button" aria-pressed="${this.theater}" title="${escapeAttr(theaterLabel)}" aria-label="${escapeAttr(theaterLabel)}">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="1.5"/></svg>
+                    </button>
+                    <button class="yt-ctrl-btn" id="ytFullscreenBtn" type="button" title="${escapeAttr(fullscreenLabel)}" aria-label="${escapeAttr(fullscreenLabel)}"></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="yt-watch-meta">
+              <div class="chapter-rail hidden" id="ytChapterRail"></div>
+
+              <div class="section-bar" style="padding-top:6px;border-top:1px solid var(--border-hairline)">
+                <div style="min-width:0">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <div id="ytTitleText" style="font-size:16px;font-weight:650"></div>
+                    <span class="tag-pill hidden" id="ytSyncBadge"></span>
+                  </div>
+                  <div class="section-sub" id="ytMetaSubText"></div>
+                </div>
+                <div class="yt-controls-group">
+                  <button class="btn btn-sm" id="ytSubBtn" type="button"></button>
+                  <button class="btn btn-sm" id="ytWatchLaterBtn" type="button"></button>
                   <button class="handoff-cta" id="ytHandoffBtn" type="button" title="${escapeAttr(handoffLabel)}" aria-label="${escapeAttr(handoffLabel)}">
                     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
                     <span id="ytHandoffLabel">${escapeHtml(handoffLabel)}</span>
                     <span class="mono" id="ytHandoffStamp" style="opacity:0.85">0:00</span>
                   </button>
                   <button class="btn btn-sm" id="ytDrawerToggleBtn" type="button">${escapeHtml(tr("yt_toggle_drawer", "Drawer"))}</button>
-                </div>
-              </div>
-
-              <div class="chapter-rail hidden" id="ytChapterRail"></div>
-
-              <div class="section-bar" style="padding-top:6px;border-top:1px solid var(--border-hairline)">
-                <div style="min-width:0">
-                  <div id="ytTitleText" style="font-size:16px;font-weight:650"></div>
-                  <div class="section-sub" id="ytMetaSubText"></div>
-                </div>
-                <div class="yt-controls-group">
-                  <button class="btn btn-sm" id="ytSubBtn" type="button"></button>
-                  <button class="btn btn-sm" id="ytWatchLaterBtn" type="button"></button>
                 </div>
               </div>
             </div>
@@ -2145,6 +2779,9 @@
       this.bindCinemaEvents();
       this.syncPlayPauseUi();
       this.syncVolumeUi();
+      this.syncTheaterUi();
+      this.syncFullscreenUi();
+      this.syncRateUi();
     }
 
     syncCinemaMetaDom() {
@@ -2157,6 +2794,11 @@
       if (posterImg && v.thumbnail_url) posterImg.src = v.thumbnail_url;
       if (posterTitle) posterTitle.textContent = v.title || "";
       if (posterSub) posterSub.textContent = `ULTRAFASTYT CINEMA PREVIEW · /api/stream/video/${v.id}`;
+
+      const fsTitle = this.root.querySelector("#ytFsTitle");
+      const fsChannel = this.root.querySelector("#ytFsChannel");
+      if (fsTitle) fsTitle.textContent = v.title || "";
+      if (fsChannel) fsChannel.textContent = v.channel || "";
 
       const titleEl = this.root.querySelector("#ytTitleText");
       const subEl = this.root.querySelector("#ytMetaSubText");
@@ -2195,8 +2837,6 @@
         wlBtn.textContent = isSaved ? tr("yt_saved", "Saved") : tr("yt_save_later", "Watch Later");
       }
 
-      this.syncAbLoopUi();
-
       const handoffLbl = this.root.querySelector("#ytHandoffLabel");
       if (handoffLbl) {
         handoffLbl.textContent = tr("yt_handoff_music", "Switch to Music Axis (M)");
@@ -2204,27 +2844,44 @@
         handoffBtn.title = handoffLbl.textContent;
         handoffBtn.setAttribute("aria-label", handoffBtn.title);
       }
+      const fsHandoffBtn = this.root.querySelector("#ytFsHandoffBtn");
+      const fsHandoffLbl = this.root.querySelector("#ytFsHandoffLabel");
+      if (fsHandoffBtn && fsHandoffLbl) {
+        const hl = tr("yt_handoff_music", "Switch to Music Axis (M)");
+        fsHandoffLbl.textContent = hl;
+        fsHandoffBtn.title = hl;
+        fsHandoffBtn.setAttribute("aria-label", hl);
+      }
+
       const drawerBtn = this.root.querySelector("#ytDrawerToggleBtn");
       if (drawerBtn) drawerBtn.textContent = tr("yt_toggle_drawer", "Drawer");
-      const theaterBtn = this.root.querySelector("#ytTheaterBtn");
-      if (theaterBtn) theaterBtn.textContent = tr("yt_theater", "Theater");
+      const nextBtn = this.root.querySelector("#ytNextBtn");
+      if (nextBtn) {
+        const hasNext = Boolean(this.nextVideoHint()?.id);
+        nextBtn.disabled = !hasNext;
+        const nl = tr("yt_next_video", "Next (Shift+N)");
+        nextBtn.title = nl;
+        nextBtn.setAttribute("aria-label", nl);
+      }
       const pipBtn = this.root.querySelector("#ytPipBtn");
       if (pipBtn) {
-        pipBtn.title = tr("yt_pip", "Picture-in-Picture");
-        pipBtn.setAttribute("aria-label", pipBtn.title);
-      }
-      const fsBtn = this.root.querySelector("#ytFullscreenBtn");
-      if (fsBtn) {
-        fsBtn.title = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
-        fsBtn.setAttribute("aria-label", fsBtn.title);
+        const pl = `${tr("yt_pip", "Picture-in-Picture")} (I)`;
+        pipBtn.title = pl;
+        pipBtn.setAttribute("aria-label", pl);
       }
       const ccBtn = this.root.querySelector("#ytCcBtn");
       if (ccBtn) {
         ccBtn.title = `${tr("yt_captions", "Captions")} (C)`;
         ccBtn.setAttribute("aria-label", ccBtn.title);
       }
-      const qSel = this.root.querySelector("#ytQualitySelect");
-      if (qSel) qSel.setAttribute("aria-label", tr("yt_quality", "Quality"));
+      const settingsBtn = this.root.querySelector("#ytSettingsBtn");
+      if (settingsBtn) {
+        const sl = tr("yt_settings", "Settings");
+        settingsBtn.title = sl;
+        settingsBtn.setAttribute("aria-label", sl);
+      }
+      const statsTitle = this.root.querySelector("#ytStatsTitle");
+      if (statsTitle) statsTitle.textContent = tr("yt_stats_for_nerds", "Stats for nerds");
       const retryBtn = this.root.querySelector("#ytRetryBtn");
       if (retryBtn) retryBtn.textContent = tr("yt_retry", "Retry Video");
       const loadLbl = this.root.querySelector("#ytLoadingLabel");
@@ -2257,11 +2914,16 @@
         }
       }
 
+      this.syncAbLoopUi();
       this.syncQualityUi();
+      this.syncRateUi();
       this.syncVolumeUi();
       this.syncPlayPauseUi();
+      this.syncTheaterUi();
+      this.syncFullscreenUi();
       this.syncModeBadgeUi();
       this.syncCaptionControls();
+      this.syncStatsHud();
     }
 
     setOverlayState({ loading = false, error = null } = {}) {
@@ -2275,43 +2937,73 @@
 
     syncPlayPauseUi() {
       const btn = this.root?.querySelector("#ytPlayPauseBtn");
+      const playing = this.isBackendOrLocalPlaying();
       if (btn) {
-        const playing = this.isBackendOrLocalPlaying();
         const ja = RYTM.i18n?.getLocale?.() === "ja";
-        btn.textContent = playing ? "❚❚" : "▶";
-        btn.title = playing ? (ja ? "一時停止 (Space)" : "Pause (Space)") : (ja ? "再生 (Space)" : "Play (Space)");
+        btn.innerHTML = playing ? svgPauseIcon() : svgPlayIcon();
+        btn.title = playing ? (ja ? "一時停止 (Space / K)" : "Pause (Space / K)") : (ja ? "再生 (Space / K)" : "Play (Space / K)");
         btn.setAttribute("aria-label", btn.title);
       }
+      if (!playing) this.setControlsIdle(false);
+      else this.wakePlayerControls();
       this.syncLoopUi();
     }
 
     syncAbLoopUi() {
-      const abBtn = this.root?.querySelector("#ytAbBtn");
-      const cancelBtn = this.root?.querySelector("#ytAbCancelBtn");
-      const active = Boolean(this.abLoop);
-      const pending = this.pendingA !== null && !active;
-      if (abBtn) {
-        abBtn.textContent = active
-          ? tr("yt_ab_clear", "Clear A-B")
-          : (pending ? tr("yt_ab_set_b", "Set B") : tr("yt_ab_set_a", "Set A"));
-        abBtn.classList.toggle("active", active || pending);
-        abBtn.classList.toggle("btn-accent", active || pending);
+      const pill = this.root?.querySelector("#ytAbPill");
+      if (pill) {
+        const active = Boolean(this.abLoop);
+        const pending = this.pendingA !== null && !active;
+        pill.classList.toggle("hidden", !active && !pending);
+        if (active) {
+          pill.textContent = `A-B ${fmtTime(this.abLoop[0])}-${fmtTime(this.abLoop[1])}`;
+          pill.setAttribute("aria-label", pill.textContent);
+        } else if (pending) {
+          pill.textContent = `A ${fmtTime(this.pendingA)}`;
+          pill.setAttribute("aria-label", pill.textContent);
+        }
       }
-      if (cancelBtn) {
-        cancelBtn.textContent = tr("ab_cancel", "Cancel");
-        cancelBtn.classList.toggle("hidden", !pending);
-      }
+      this.renderSettingsMenuIfOpen();
     }
 
     syncLoopUi() {
-      const loopBtn = this.root?.querySelector("#ytLoopBtn");
-      if (!loopBtn) return;
-      const active = Boolean(this.loopSingle);
-      loopBtn.classList.toggle("active", active);
-      loopBtn.classList.toggle("btn-accent", active);
-      const label = active ? tr("yt_loop_on", "Loop On") : tr("yt_loop_off", "Loop Off");
-      loopBtn.textContent = label;
-      loopBtn.title = `${label} (Shift+L)`;
+      this.renderSettingsMenuIfOpen();
+    }
+
+    syncTheaterUi() {
+      const btn = this.root?.querySelector("#ytTheaterBtn");
+      if (!btn) return;
+      btn.classList.toggle("active", this.theater);
+      btn.setAttribute("aria-pressed", String(this.theater));
+      const lbl = `${this.theater ? tr("yt_theater_exit", "Default view") : tr("yt_theater", "Theater")} (T)`;
+      btn.title = lbl;
+      btn.setAttribute("aria-label", lbl);
+    }
+
+    syncFullscreenUi(active = Boolean(fullscreenElement())) {
+      const btn = this.root?.querySelector("#ytFullscreenBtn");
+      if (!btn) return;
+      btn.classList.toggle("active", active);
+      btn.innerHTML = svgFullscreenIcon(active);
+      const lbl = `${active ? tr("yt_exit_fullscreen", "Exit Fullscreen") : tr("yt_fullscreen", "Fullscreen")} (F)`;
+      btn.title = lbl;
+      btn.setAttribute("aria-label", lbl);
+    }
+
+    syncRateUi() {
+      const pill = this.root?.querySelector("#ytRatePill");
+      if (pill) {
+        const isNormal = Math.abs(this.playbackRate - 1.0) <= 0.001;
+        pill.classList.toggle("hidden", isNormal);
+        if (!isNormal) {
+          const text = `${Number(this.playbackRate.toFixed(2))}×`;
+          pill.textContent = text;
+          const lbl = `${tr("yt_playback_speed", "Playback speed")} ${text}`;
+          pill.title = lbl;
+          pill.setAttribute("aria-label", lbl);
+        }
+      }
+      this.renderSettingsMenuIfOpen();
     }
 
     syncVolumeUi() {
@@ -2323,26 +3015,35 @@
       }
       if (muteBtn) {
         const muted = this.volumeState.muted || effVol === 0;
-        const ja = RYTM.i18n?.getLocale?.() === "ja";
         muteBtn.classList.toggle("active", muted);
-        muteBtn.textContent = muted ? "🔇" : "🔊";
-        muteBtn.title = muted ? (ja ? "ミュート解除 (Shift+M)" : "Unmute (Shift+M)") : (ja ? "ミュート (Shift+M)" : "Mute (Shift+M)");
+        muteBtn.innerHTML = svgVolumeIcon(muted, this.volumeState.volume ?? 0.85);
+        muteBtn.title = muteButtonLabel(muted);
         muteBtn.setAttribute("aria-label", muteBtn.title);
       }
     }
 
     syncQualityUi() {
-      const sel = this.root?.querySelector("#ytQualitySelect");
-      if (!sel) return;
-      if (document.activeElement !== sel) {
-        sel.value = this.stream.preferredQuality;
-      }
+      const badge = this.root?.querySelector("#ytSettingsBadge");
       const activeFmt = this.stream.activeFormat;
-      const autoOpt = sel.querySelector('option[value="auto"]');
-      if (autoOpt) {
-        const suffix = activeFmt && activeFmt.height ? ` (${activeFmt.height}p)` : "";
-        autoOpt.textContent = `${tr("yt_quality_auto", "Auto")}${suffix}`;
+      if (badge) {
+        const h = activeFmt?.height || 0;
+        if (h >= 2160) {
+          badge.textContent = "4K";
+          badge.classList.remove("hidden");
+        } else if (h >= 1440) {
+          badge.textContent = "QHD";
+          badge.classList.remove("hidden");
+        } else if (h >= 720) {
+          badge.textContent = "HD";
+          badge.classList.remove("hidden");
+        } else if (Math.abs(this.playbackRate - 1.0) > 0.001) {
+          badge.textContent = `${Number(this.playbackRate.toFixed(2))}×`;
+          badge.classList.remove("hidden");
+        } else {
+          badge.classList.add("hidden");
+        }
       }
+      this.renderSettingsMenuIfOpen();
     }
 
     syncModeBadgeUi() {
@@ -2362,34 +3063,89 @@
 
     syncCaptionControls() {
       const ccBtn = this.root?.querySelector("#ytCcBtn");
-      const langSel = this.root?.querySelector("#ytCcLangSelect");
-      if (ccBtn) ccBtn.classList.toggle("btn-accent", Boolean(this.captions.enabled));
-      if (!langSel) return;
-
-      if (!this.captions.tracks.length) {
-        langSel.classList.add("hidden");
-        langSel.innerHTML = "";
-        return;
+      if (ccBtn) {
+        const enabled = Boolean(this.captions.enabled);
+        ccBtn.classList.toggle("active", enabled);
+        ccBtn.setAttribute("aria-pressed", String(enabled));
       }
-      langSel.classList.remove("hidden");
-      langSel.innerHTML = this.captions.tracks.map((c) => `
-        <option value="${escapeAttr(c.lang_code)}" ${c.lang_code === this.captions.activeLang ? "selected" : ""}>
-          ${escapeHtml(c.name || c.lang_code)}${c.is_asr ? " (Auto)" : ""}
-        </option>
-      `).join("");
+      this.renderSettingsMenuIfOpen();
     }
 
     bindCinemaEvents() {
       const videoEl = this.getVideoEl();
       const frame = this.root.querySelector("#ytPlayerFrame");
+      const controls = this.root.querySelector("#ytPlayerControls");
       const scrubber = this.root.querySelector("#ytScrubber");
 
       this.bindVideoElementEvents(videoEl);
 
-      frame?.addEventListener("dblclick", (e) => {
-        if (e.target.closest("button, select, input")) return;
-        this.toggleFullscreen();
-      });
+      if (controls) {
+        controls.addEventListener("pointerenter", () => {
+          this.pointerInControls = true;
+          this.wakePlayerControls();
+        });
+        controls.addEventListener("pointerleave", () => {
+          this.pointerInControls = false;
+          this.wakePlayerControls();
+        });
+      }
+
+      if (frame) {
+        frame.addEventListener("pointermove", () => this.wakePlayerControls());
+        frame.addEventListener("pointerdown", () => this.wakePlayerControls());
+        frame.addEventListener("focusin", () => this.wakePlayerControls());
+        frame.addEventListener("mouseleave", () => {
+          if (this.isBackendOrLocalPlaying() && !this.settingsOpen && !this.contextMenuOpen && !this.scrubbing) {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = setTimeout(() => this.setControlsIdle(true), 500);
+          }
+        });
+
+        frame.addEventListener("click", (e) => {
+          if (e.button !== 0) return;
+          if (e.target.closest("#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytTopBar, #ytStatsOverlay, #ytRetryBtn, #ytErrorOverlay, button, select, input, a")) {
+            return;
+          }
+          if (this.settingsOpen || this.contextMenuOpen) {
+            this.closeMenus();
+            return;
+          }
+          clearTimeout(this.clickPlayTimer);
+          this.clickPlayTimer = setTimeout(() => {
+            this.clickPlayTimer = null;
+            const willPlay = !this.isBackendOrLocalPlaying();
+            this.togglePlayPause();
+            this.showBezel(willPlay ? "▶" : "❚❚");
+            this.wakePlayerControls();
+          }, 210);
+        });
+
+        frame.addEventListener("dblclick", (e) => {
+          if (e.target.closest("#ytPlayerControls, #ytSettingsMenu, #ytContextMenu, #ytTopBar, #ytStatsOverlay, #ytRetryBtn, #ytErrorOverlay, button, select, input, a")) {
+            return;
+          }
+          clearTimeout(this.clickPlayTimer);
+          this.clickPlayTimer = null;
+          const rect = frame.getBoundingClientRect();
+          const relX = rect.width ? (e.clientX - rect.left) / rect.width : 0.5;
+          if (relX < 0.3) {
+            this.seekByMs(-10000);
+            this.showBezel("-10s");
+          } else if (relX > 0.7) {
+            this.seekByMs(10000);
+            this.showBezel("+10s");
+          } else {
+            this.toggleFullscreen();
+          }
+          this.wakePlayerControls();
+        });
+
+        frame.addEventListener("contextmenu", (e) => {
+          if (e.target.closest("input, textarea, select")) return;
+          e.preventDefault();
+          this.openContextMenu(e.clientX, e.clientY);
+        });
+      }
 
       this.root.querySelector("#ytRetryBtn")?.addEventListener("click", () => {
         if (!this.currentVideo) return;
@@ -2399,7 +3155,13 @@
         this.loadVideoById(this.currentVideo.id, pos, { notifyBackend: true, videoHint: this.currentVideo });
       });
 
-      this.root.querySelector("#ytPlayPauseBtn")?.addEventListener("click", () => this.togglePlayPause());
+      this.root.querySelector("#ytPlayPauseBtn")?.addEventListener("click", () => {
+        const willPlay = !this.isBackendOrLocalPlaying();
+        this.togglePlayPause();
+        this.showBezel(willPlay ? "▶" : "❚❚");
+        this.wakePlayerControls();
+      });
+      this.root.querySelector("#ytNextBtn")?.addEventListener("click", () => this.playNextRelated());
       this.root.querySelector("#ytMuteBtn")?.addEventListener("click", () => this.toggleMute());
       this.root.querySelector("#ytVolumeSlider")?.addEventListener("input", (e) => {
         this.setVolume(Number(e.target.value) / 100);
@@ -2428,14 +3190,18 @@
           }
           if (this.scrubbing && dur > 0) {
             const fill = this.root.querySelector("#ytScrubFill");
+            const thumb = this.root.querySelector("#ytScrubThumb");
             const timeEl = this.root.querySelector("#ytTimeDisplay");
             if (fill) fill.style.width = `${ratio * 100}%`;
+            if (thumb) thumb.style.left = `${ratio * 100}%`;
             if (timeEl) timeEl.textContent = `${fmtTime(targetMs)} / ${fmtTime(dur)}`;
           }
         };
 
         scrubber.addEventListener("pointerdown", (e) => {
           this.scrubbing = true;
+          scrubber.classList.add("dragging");
+          this.wakePlayerControls();
           try { scrubber.setPointerCapture(e.pointerId); } catch (_) {}
           updateHover(e.clientX);
         });
@@ -2443,65 +3209,48 @@
         const commitScrub = (e) => {
           if (!this.scrubbing) return;
           this.scrubbing = false;
+          scrubber.classList.remove("dragging");
           try { scrubber.releasePointerCapture(e.pointerId); } catch (_) {}
           const dur = this.getDurationMs();
           if (dur > 0) this.seekToMs(computeRatio(e.clientX) * dur);
+          this.wakePlayerControls();
         };
         scrubber.addEventListener("pointerup", commitScrub);
         scrubber.addEventListener("pointercancel", commitScrub);
         scrubber.addEventListener("pointerleave", () => hoverTip && hoverTip.classList.add("hidden"));
+        scrubber.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowLeft") { e.preventDefault(); this.seekByMs(-5000); }
+          else if (e.key === "ArrowRight") { e.preventDefault(); this.seekByMs(5000); }
+          else if (e.key === "Home") { e.preventDefault(); this.seekToMs(0); }
+          else if (e.key === "End") {
+            e.preventDefault();
+            const dur = this.getDurationMs();
+            if (dur > 0) this.seekToMs(Math.max(0, dur - 2000));
+          }
+        });
       }
 
-      this.root.querySelector("#ytQualitySelect")?.addEventListener("change", (e) => {
-        this.changeQuality(e.target.value);
+      this.root.querySelector("#ytCcBtn")?.addEventListener("click", () => {
+        this.toggleCaptions();
+        this.wakePlayerControls();
       });
-
-      this.root.querySelector("#ytRateSelect")?.addEventListener("change", (e) => {
-        this.setPlaybackRate(Number(e.target.value) || 1.0);
+      this.root.querySelector("#ytSettingsBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleSettingsMenu();
       });
-
-      this.root.querySelector("#ytAbBtn")?.addEventListener("click", async () => {
-        const nowMs = this.getCurrentPositionMs();
-        const prevAb = this.abLoop ? [...this.abLoop] : null;
-        const prevPendingA = this.pendingA;
-        try {
-          if (this.abLoop) {
-            this.abLoop = null;
-            this.pendingA = null;
-            await RYTM.api.setAbLoop({ clear: true });
-          } else if (this.pendingA === null) {
-            this.pendingA = nowMs;
-          } else {
-            const a = Math.min(this.pendingA, nowMs);
-            const b = Math.max(this.pendingA + 1000, nowMs);
-            this.abLoop = [a, b];
-            this.pendingA = null;
-            await RYTM.api.setAbLoop({ a_ms: a, b_ms: b });
-          }
-        } catch (err) {
-          this.abLoop = prevAb;
-          this.pendingA = prevPendingA;
-          this.hooks.toast?.("error", err?.message || String(err));
-        }
-        this.syncAbLoopUi();
-        this.renderScrubMarkers();
+      this.root.querySelector("#ytRatePill")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.openSettingsMenu("speed");
       });
-
-      this.root.querySelector("#ytAbCancelBtn")?.addEventListener("click", () => {
-        if (this.pendingA === null) return;
-        this.pendingA = null;
-        this.syncAbLoopUi();
-        this.renderScrubMarkers();
+      this.root.querySelector("#ytAbPill")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.openSettingsMenu("home");
       });
-
-      this.root.querySelector("#ytLoopBtn")?.addEventListener("click", () => this.toggleLoopSingle());
-      this.root.querySelector("#ytCcBtn")?.addEventListener("click", () => this.toggleCaptions());
-      this.root.querySelector("#ytCcLangSelect")?.addEventListener("change", (e) => {
-        this.toggleCaptions(e.target.value);
-      });
+      this.root.querySelector("#ytStatsCloseBtn")?.addEventListener("click", () => this.toggleStatsForNerds(false));
       this.root.querySelector("#ytPipBtn")?.addEventListener("click", () => this.togglePip());
       this.root.querySelector("#ytTheaterBtn")?.addEventListener("click", () => this.toggleTheater());
       this.root.querySelector("#ytFullscreenBtn")?.addEventListener("click", () => this.toggleFullscreen());
+      this.root.querySelector("#ytFsHandoffBtn")?.addEventListener("click", () => this.triggerHandoffToMusic());
       this.root.querySelector("#ytHandoffBtn")?.addEventListener("click", () => this.triggerHandoffToMusic());
       this.root.querySelector("#ytDrawerToggleBtn")?.addEventListener("click", () => {
         this.drawerOpen = !this.drawerOpen;
@@ -3205,8 +3954,15 @@
 
       if (!this.scrubbing) {
         const fill = this.root?.querySelector("#ytScrubFill");
+        const thumb = this.root?.querySelector("#ytScrubThumb");
+        const scrubber = this.root?.querySelector("#ytScrubber");
         const timeEl = this.root?.querySelector("#ytTimeDisplay");
         if (fill) fill.style.width = `${pct}%`;
+        if (thumb) thumb.style.left = `${pct}%`;
+        if (scrubber) {
+          scrubber.setAttribute("aria-valuenow", String(Math.round(pct)));
+          scrubber.setAttribute("aria-valuetext", `${fmtTime(posMs)} / ${fmtTime(dur)}`);
+        }
         if (timeEl) timeEl.textContent = `${fmtTime(posMs)} / ${fmtTime(dur)}`;
       }
 
@@ -3217,6 +3973,16 @@
       let activeIdx = -1;
       for (let i = 0; i < chapters.length; i++) {
         if (posMs >= chapters[i].start_ms) activeIdx = i;
+      }
+      const chBadge = this.root?.querySelector("#ytCurrentChapter");
+      if (chBadge) {
+        if (activeIdx >= 0 && chapters[activeIdx]?.title) {
+          chBadge.textContent = `· ${chapters[activeIdx].title}`;
+          chBadge.classList.remove("hidden");
+        } else {
+          chBadge.textContent = "";
+          chBadge.classList.add("hidden");
+        }
       }
       this.root?.querySelectorAll("#ytChapterRail .chapter-pill").forEach((pill, i) => {
         pill.classList.toggle("active", i === activeIdx);

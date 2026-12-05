@@ -2,51 +2,25 @@
 
 <#
 .SYNOPSIS
-    Installs RustYouTubeMusic / UltraFastYT from GitHub Releases.
-
-.DESCRIPTION
-    Downloads the release ZIP for the requested version, verifies it against
-    SHA256SUMS.txt, and installs UltraFastYT.exe plus the CLI wrappers
-    (rytm.cmd and, in the full build, ryt.cmd) to %LOCALAPPDATA%\RustYouTubeMusic\bin.
-    It stops running UltraFastYT/rytm/ryt processes before replacing binaries,
-    removes legacy rytm.exe/ryt.exe copies, creates UltraFastYT desktop and
-    Start Menu shortcuts, manages the user PATH, and registers UltraFastYT.exe
-    for startup.
-
-    Download and unpack staging lives in a hidden .staging-* folder inside the
-    install directory, never in %TEMP%, so no executables are written to
-    %TEMP%. This script never uses -WindowStyle Hidden and never launches the
-    app minimized or hidden.
-
-.PARAMETER NoStartup
-    Do not create the startup registry entry.
-
-.PARAMETER NoPath
-    Do not add the install bin folder to the user PATH.
-
-.PARAMETER MusicOnly
-    Install the music only ZIP instead of the full dual axis ZIP.
-
-.PARAMETER InstallDir
-    Installation root. Default: %LOCALAPPDATA%\RustYouTubeMusic.
-
-.PARAMETER Version
-    Release version, for example 0.1.0. Default: latest release.
-
-.PARAMETER Uninstall
-    Run the uninstaller instead of installing.
-
-.EXAMPLE
-    irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.ps1 | iex
-
-.EXAMPLE
-    .\install.ps1 -MusicOnly -NoStartup
+    Installs UltraFastYT from GitHub Releases, a local build, or a local ZIP.
+.PARAMETER Local
+    Use target\release or SourceDir without contacting GitHub.
+.PARAMETER SourceDir
+    Local directory containing UltraFastYT.exe directly or under bin.
+.PARAMETER Archive
+    Local release ZIP.
+.PARAMETER NoDesktop
+    Skip creation of the Desktop shortcut.
 #>
 
 [CmdletBinding()]
 param(
     [switch]$NoStartup,
     [switch]$NoPath,
+    [switch]$NoDesktop,
+    [switch]$Local,
+    [string]$SourceDir,
+    [string]$Archive,
     [switch]$MusicOnly,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'RustYouTubeMusic'),
     [string]$Version = 'latest',
@@ -152,10 +126,17 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     }
 }
 
+function Get-InstalledAppProcesses {
+    $installedExecutables = $AppNames | ForEach-Object { Join-Path $InstallDir "bin\$_.exe" }
+    Get-Process -Name $AppNames -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -in $installedExecutables
+    }
+}
+
 function Stop-RunningAppProcesses {
     # Graceful close first, then force, so binaries are never replaced or
     # deleted while a running UltraFastYT/rytm/ryt keeps them locked.
-    $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+    $running = @(Get-InstalledAppProcesses)
     if ($running.Count -eq 0) { return }
 
     $seen = @($running | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
@@ -172,7 +153,7 @@ function Stop-RunningAppProcesses {
     $deadline = (Get-Date).AddSeconds(5)
     do {
         Start-Sleep -Milliseconds 250
-        $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+        $running = @(Get-InstalledAppProcesses)
     } until ($running.Count -eq 0 -or (Get-Date) -ge $deadline)
 
     if ($running.Count -gt 0) {
@@ -195,101 +176,165 @@ function New-AppShortcut {
     Write-Host "Shortcut created: $ShortcutPath"
 }
 
-if ($Uninstall) {
-    # Safety net for the branded binary: uninstall.ps1 stops rytm/ryt itself,
-    # UltraFastYT is stopped here so the bin folder is never locked.
-    Stop-RunningAppProcesses
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+if ($InstallDir -eq ([IO.Path]::GetPathRoot("$InstallDir\")).TrimEnd('\')) {
+    throw "Choose an installation directory below the drive or share root: $InstallDir"
+}
 
-    $localUninstaller = $null
-    if ($PSScriptRoot) {
-        $candidate = Join-Path $PSScriptRoot 'uninstall.ps1'
-        if (Test-Path -LiteralPath $candidate) { $localUninstaller = $candidate }
+if ($Uninstall) {
+    $script = Join-Path $InstallDir 'uninstall.ps1'
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf) -and $PSScriptRoot) {
+        $script = Join-Path $PSScriptRoot 'uninstall.ps1'
     }
-    if ($localUninstaller) {
-        & $localUninstaller -InstallDir $InstallDir
+    if (Test-Path -LiteralPath $script -PathType Leaf) {
+        & $script -InstallDir $InstallDir
+    } elseif ($Local -or $SourceDir -or $Archive) {
+        throw 'A local uninstall.ps1 could not be found.'
     } else {
-        $tempUninstaller = Join-Path ([System.IO.Path]::GetTempPath()) ('rytm-uninstall-' + [Guid]::NewGuid().ToString('N') + '.ps1')
-        Write-Host "Downloading uninstall.ps1 from $LatestDownloadBase ..."
-        Invoke-WebRequest -UseBasicParsing -Uri "$LatestDownloadBase/uninstall.ps1" -OutFile $tempUninstaller
-        Unblock-File -LiteralPath $tempUninstaller -ErrorAction SilentlyContinue
+        $script = Join-Path ([IO.Path]::GetTempPath()) ('rytm-uninstall-' + [Guid]::NewGuid().ToString('N') + '.ps1')
         try {
-            & $tempUninstaller -InstallDir $InstallDir
+            Invoke-WebRequest -UseBasicParsing -Uri "$LatestDownloadBase/uninstall.ps1" -OutFile $script
+            Unblock-File -LiteralPath $script
+            & $script -InstallDir $InstallDir
         } finally {
-            Remove-Item -LiteralPath $tempUninstaller -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
         }
     }
     return
 }
 
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$Version = Resolve-ReleaseVersion -Requested $Version
-$artifactSuffix = ''
-if ($MusicOnly) { $artifactSuffix = '-musiconly' }
-$zipName = "RustYouTubeMusic-v$Version-x86_64-pc-windows-msvc$artifactSuffix.zip"
-$tag = "v$Version"
-$downloadBase = "$RepoUrl/releases/download/$tag"
+$localMode = $Local -or $SourceDir
+$useRepoBuild = $Local -and -not $SourceDir
+if ($Archive -and $localMode) { throw 'Use either -Archive or -Local/-SourceDir.' }
+$repoRoot = $null
+$repoCandidates = @((Get-Location).ProviderPath)
+if ($PSScriptRoot) { $repoCandidates = @($PSScriptRoot, (Split-Path -Parent $PSScriptRoot)) + $repoCandidates }
+if ($SourceDir) {
+    $SourceDir = (Resolve-Path -LiteralPath $SourceDir).ProviderPath
+    $repoCandidates = @($SourceDir) + $repoCandidates
+}
+foreach ($candidate in $repoCandidates) {
+    if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'Cargo.toml') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $candidate 'scripts\shims\rytm.cmd') -PathType Leaf)) {
+        $repoRoot = $candidate
+        break
+    }
+}
 
-# Stage the download and the unpack inside the install tree, never in %TEMP%:
-# the ZIP contains executables and must not be unpacked into %TEMP%.
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 $stage = Join-Path $InstallDir ('.staging-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $stage -Force | Out-Null
-
-Write-Host "Downloading $zipName from $downloadBase ..."
-$zipPath = Join-Path $stage $zipName
-$sumsPath = Join-Path $stage 'SHA256SUMS.txt'
-Invoke-WebRequest -UseBasicParsing -Uri "$downloadBase/$zipName" -OutFile $zipPath
-Invoke-WebRequest -UseBasicParsing -Uri "$downloadBase/SHA256SUMS.txt" -OutFile $sumsPath
-
-Test-Sha256Sum -FilePath $zipPath -SumsFilePath $sumsPath
-Write-Host 'SHA256 verified.'
-
-$unpacked = Join-Path $stage 'unpacked'
-Expand-Archive -LiteralPath $zipPath -DestinationPath $unpacked -Force
-
-$srcBin = Join-Path $unpacked 'bin'
-if (-not (Test-Path -LiteralPath $srcBin)) {
-    $nested = Get-ChildItem -LiteralPath $unpacked -Directory |
-        ForEach-Object { Join-Path $_.FullName 'bin' } |
-        Where-Object { Test-Path -LiteralPath $_ } |
-        Select-Object -First 1
-    if ($nested) { $srcBin = $nested }
-}
-if (-not (Test-Path -LiteralPath $srcBin)) {
-    throw 'The downloaded archive does not contain a bin folder'
-}
-
+New-Item -ItemType Directory -Path $stage | Out-Null
 $destBin = Join-Path $InstallDir 'bin'
-New-Item -ItemType Directory -Path $destBin -Force | Out-Null
 
-# Stop running copies first so the exes are not locked while replaced.
-Stop-RunningAppProcesses
-
-foreach ($legacyExe in @('rytm.exe', 'ryt.exe')) {
-    $legacyPath = Join-Path $destBin $legacyExe
-    if (Test-Path -LiteralPath $legacyPath) {
-        Remove-Item -LiteralPath $legacyPath -Force -ErrorAction SilentlyContinue
+try {
+    if ($localMode) {
+        if (-not $SourceDir) {
+            if (-not $repoRoot) { throw 'Run -Local from the repository or specify -SourceDir.' }
+            $SourceDir = Join-Path $repoRoot 'target\release'
+        }
+        $payload = $SourceDir
+    } else {
+        if ($Archive) {
+            $zipPath = (Resolve-Path -LiteralPath $Archive).ProviderPath
+            if ($Version -eq 'latest' -and [IO.Path]::GetFileName($zipPath) -match '^RustYouTubeMusic-v(.+)-x86_64-pc-windows-msvc(?:-musiconly)?\.zip$') {
+                $Version = $Matches[1]
+            }
+        } else {
+            $Version = Resolve-ReleaseVersion -Requested $Version
+            $suffix = if ($MusicOnly) { '-musiconly' } else { '' }
+            $zipName = "RustYouTubeMusic-v$Version-x86_64-pc-windows-msvc$suffix.zip"
+            $downloadBase = "$RepoUrl/releases/download/v$Version"
+            $zipPath = Join-Path $stage $zipName
+            $sumsPath = Join-Path $stage 'SHA256SUMS.txt'
+            Invoke-WebRequest -UseBasicParsing -Uri "$downloadBase/$zipName" -OutFile $zipPath
+            Invoke-WebRequest -UseBasicParsing -Uri "$downloadBase/SHA256SUMS.txt" -OutFile $sumsPath
+            Test-Sha256Sum -FilePath $zipPath -SumsFilePath $sumsPath
+            Write-Host 'SHA256 verified.'
+        }
+        $payload = Join-Path $stage 'unpacked'
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $payload
+        if (-not (Test-Path -LiteralPath (Join-Path $payload 'bin\UltraFastYT.exe') -PathType Leaf)) {
+            $nested = Get-ChildItem -LiteralPath $payload -Directory | Where-Object {
+                Test-Path -LiteralPath (Join-Path $_.FullName 'bin\UltraFastYT.exe') -PathType Leaf
+            } | Select-Object -First 1
+            if ($nested) { $payload = $nested.FullName }
+        }
     }
-}
 
-$maxCopyAttempts = 3
-for ($attempt = 1; $attempt -le $maxCopyAttempts; $attempt++) {
-    try {
-        Copy-Item -Path (Join-Path $srcBin '*') -Destination $destBin -Force -ErrorAction Stop
-        break
-    } catch {
-        if ($attempt -eq $maxCopyAttempts) { throw }
-        Write-Host 'Copy failed, retrying after stopping running processes ...'
-        Stop-RunningAppProcesses
-        Start-Sleep -Milliseconds 750
+    $srcBin = $payload
+    if (Test-Path -LiteralPath (Join-Path $payload 'bin\UltraFastYT.exe') -PathType Leaf) {
+        $srcBin = Join-Path $payload 'bin'
     }
-}
+    $srcExe = Join-Path $srcBin 'UltraFastYT.exe'
+    if (-not (Test-Path -LiteralPath $srcExe -PathType Leaf)) { throw "UltraFastYT.exe was not found at $srcExe" }
 
-foreach ($docName in @('README.md', 'README.ja.md', 'LICENSE')) {
-    $docPath = Join-Path $unpacked $docName
-    if (Test-Path -LiteralPath $docPath) {
-        Copy-Item -LiteralPath $docPath -Destination $InstallDir -Force
+    if ($Version -eq 'latest' -and $localMode -and $repoRoot) {
+        $manifest = Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') -Raw
+        if ($manifest -match '(?m)^\[workspace\.package\][^\S\r\n]*\r?\n[^\[]*?^version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        }
     }
+    if ($Version -eq 'latest') {
+        $Version = (Get-Item -LiteralPath $srcExe).VersionInfo.ProductVersion
+        if (-not $Version) { $Version = 'unknown' }
+    }
+    $Version = $Version.Trim().TrimStart('v', 'V')
+
+    $stagedBin = Join-Path $stage 'bin'
+    New-Item -ItemType Directory -Path $stagedBin | Out-Null
+    Copy-Item -LiteralPath $srcExe -Destination $stagedBin
+    foreach ($shim in @('rytm.cmd', 'ryt.cmd')) {
+        if ($MusicOnly -and $shim -eq 'ryt.cmd') { continue }
+        $source = Join-Path $srcBin $shim
+        if ($repoRoot -and $localMode -and ($useRepoBuild -or -not (Test-Path -LiteralPath $source -PathType Leaf))) {
+            $source = Join-Path $repoRoot "scripts\shims\$shim"
+        }
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            Copy-Item -LiteralPath $source -Destination $stagedBin
+        } elseif ($shim -eq 'rytm.cmd') {
+            throw 'The payload does not contain rytm.cmd.'
+        }
+    }
+
+    foreach ($file in @('uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE')) {
+        $source = Join-Path $payload $file
+        if ($repoRoot -and -not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            $source = if ($file -eq 'uninstall.ps1') { Join-Path $repoRoot "scripts\$file" } else { Join-Path $repoRoot $file }
+        }
+        if ($file -eq 'uninstall.ps1' -and $PSScriptRoot -and -not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            $source = Join-Path $PSScriptRoot $file
+        }
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            Copy-Item -LiteralPath $source -Destination $stage
+        } elseif ($file -eq 'uninstall.ps1') {
+            throw 'uninstall.ps1 was not found in the package or repository.'
+        }
+    }
+
+    New-Item -ItemType Directory -Path $destBin -Force | Out-Null
+    Stop-RunningAppProcesses
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            Copy-Item -Path (Join-Path $stagedBin '*') -Destination $destBin -Force
+            break
+        } catch {
+            if ($attempt -eq 3) { throw }
+            Stop-RunningAppProcesses
+            Start-Sleep -Milliseconds 750
+        }
+    }
+    foreach ($legacy in @('rytm.exe', 'ryt.exe', 'ryt.cmd')) {
+        $old = Join-Path $destBin $legacy
+        if ((Test-Path -LiteralPath $old -PathType Leaf) -and -not (Test-Path -LiteralPath (Join-Path $stagedBin $legacy))) {
+            Remove-Item -LiteralPath $old -Force
+        }
+    }
+    Get-ChildItem -LiteralPath $stage -File | Where-Object {
+        $_.Name -in @('uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE')
+    } | Copy-Item -Destination $InstallDir -Force
+} finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if (-not $NoPath) {
@@ -315,34 +360,50 @@ if (-not (Test-Path -LiteralPath $ultrafastytExe)) {
 }
 
 if (-not $NoStartup) {
-    New-Item -Path $runKey -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
     Set-ItemProperty -Path $runKey -Name $RunKeyName -Value ('"{0}"' -f $ultrafastytExe)
     Write-Host 'Startup registry entry created for UltraFastYT.exe.'
 } else {
-    Write-Host 'Skipping the startup registry entry (-NoStartup).'
+    Remove-ItemProperty -LiteralPath $runKey -Name $RunKeyName -ErrorAction SilentlyContinue
 }
 
 $desktopDir = [Environment]::GetFolderPath('Desktop')
-if ($desktopDir) {
+if ($desktopDir -and -not $NoDesktop) {
     New-AppShortcut -ShortcutPath (Join-Path $desktopDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
-} else {
+} elseif (-not $NoDesktop) {
     Write-Warning 'Desktop folder could not be resolved, desktop shortcut skipped.'
 }
 
 $programsDir = [Environment]::GetFolderPath('Programs')
+if (-not $programsDir -and $env:APPDATA) {
+    $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+}
 if ($programsDir) {
-    $startMenuDir = Join-Path $programsDir 'RustYouTubeMusic'
-    New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
-    New-AppShortcut -ShortcutPath (Join-Path $startMenuDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
-} else {
-    Write-Warning 'Start Menu Programs folder could not be resolved, Start Menu shortcut skipped.'
+    New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+    New-AppShortcut -ShortcutPath (Join-Path $programsDir 'UltraFastYT.lnk') -TargetPath $ultrafastytExe -WorkingDirectory $destBin
+    $legacyDir = Join-Path $programsDir 'RustYouTubeMusic'
+    Remove-Item -LiteralPath (Join-Path $legacyDir 'UltraFastYT.lnk') -Force -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $legacyDir -PathType Container) -and
+        -not (Get-ChildItem -LiteralPath $legacyDir -Force | Select-Object -First 1)) {
+        Remove-Item -LiteralPath $legacyDir -Force
+    }
 }
 
-Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustYouTubeMusic'
+if (-not (Test-Path -LiteralPath $uninstallKey)) { New-Item -Path $uninstallKey -Force | Out-Null }
+$registration = @{
+    DisplayName = 'UltraFastYT'
+    DisplayVersion = $Version
+    Publisher = 'yebisu'
+    DisplayIcon = "$ultrafastytExe,0"
+    InstallLocation = $InstallDir
+    UninstallString = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" -InstallDir "{1}"' -f (Join-Path $InstallDir 'uninstall.ps1'), $InstallDir
+}
+foreach ($name in $registration.Keys) {
+    New-ItemProperty -LiteralPath $uninstallKey -Name $name -Value $registration[$name] -PropertyType String -Force | Out-Null
+}
+foreach ($name in @('NoModify', 'NoRepair')) {
+    New-ItemProperty -LiteralPath $uninstallKey -Name $name -Value 1 -PropertyType DWord -Force | Out-Null
+}
 
-Write-Host ''
-Write-Host "UltraFastYT v$Version installed."
-Write-Host "  Binaries : $destBin"
-Write-Host '  Shortcuts: Desktop\UltraFastYT.lnk and Start Menu\RustYouTubeMusic\UltraFastYT.lnk'
-Write-Host '  Try      : rytm status'
-Write-Host "  Release  : $RepoUrl/releases/tag/$tag"
+Write-Host "UltraFastYT v$Version installed in $destBin."

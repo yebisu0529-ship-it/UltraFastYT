@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+BIN="$DIR/UltraFastYT"
+if [ ! -x "$BIN" ]; then
+    BIN="$DIR/UltraFastYT.app/Contents/MacOS/UltraFastYT"
+fi
+exec "$BIN" --youtube "$@"

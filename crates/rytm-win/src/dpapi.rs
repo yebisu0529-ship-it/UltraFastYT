@@ -13,9 +13,8 @@
 //! double-free a returned `pbData`.
 //!
 //! On non-Windows targets (Unix/Linux/macOS), where Win32 DPAPI is unavailable,
-//! blobs are sealed with a user/host/entropy-bound SHA-256 stream + HMAC-SHA256
-//! envelope and written atomically with strict `0o600` owner-only permissions on
-//! Unix so secrets never sit in plaintext or world-readable files on disk.
+//! new blobs are sealed with a random per-user master key. The key lives in the
+//! OS keyring or in an owner-only file, and legacy blobs remain readable.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -340,7 +339,7 @@ fn protect_bytes_with_entropy(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>
 
 #[cfg(not(windows))]
 fn protect_bytes_with_entropy(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
-    sealed_fallback::seal(plain, entropy)
+    sealed_fallback::seal_v2(plain, entropy, &master_key::load_or_create()?)
 }
 
 /// Encrypts `plain` with DPAPI, bound to the current Windows user and
@@ -392,19 +391,223 @@ fn unprotect_bytes_with_entropy(cipher: &[u8], entropy: &[u8]) -> WinResult<Vec<
 
 #[cfg(not(windows))]
 fn unprotect_bytes_with_entropy(cipher: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
-    sealed_fallback::unseal(cipher, entropy)
+    if !cipher.starts_with(sealed_fallback::V2_MAGIC) {
+        return sealed_fallback::unseal(cipher, entropy);
+    }
+    let keyring = master_key::load_keyring()?;
+    if let Some(key) = keyring {
+        if let Ok(plain) = sealed_fallback::unseal_v2(cipher, entropy, &key) {
+            return Ok(plain);
+        }
+    }
+    if let Some(key) = master_key::load_file(&master_key::path()?)? {
+        return sealed_fallback::unseal_v2(cipher, entropy, &key);
+    }
+    Err(WinError::Ipc(
+        "no available master key could unseal the secret blob".into(),
+    ))
+}
+
+#[cfg(not(windows))]
+mod master_key {
+    use std::fs::{self, File};
+    use std::io::Read as _;
+    use std::path::{Path, PathBuf};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use std::process::{Command, Stdio};
+
+    use super::{WinError, WinResult, part_path, write_part_file};
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const SERVICE: &str = "com.yebisu.ultrafastyt";
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const ACCOUNT: &str = "master-key";
+    pub(super) type Key = [u8; 32];
+
+    pub(super) fn random<const N: usize>() -> WinResult<[u8; N]> {
+        let mut bytes = [0; N];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn path() -> WinResult<PathBuf> {
+        dirs::data_dir()
+            .map(|dir| dir.join("rytm/master.key"))
+            .ok_or_else(|| {
+                WinError::Ipc("user data directory is unavailable for the master key".into())
+            })
+    }
+
+    fn decode(hex: &[u8]) -> WinResult<Key> {
+        let invalid = || WinError::Ipc("invalid master key encoding".into());
+        let hex = std::str::from_utf8(hex).map_err(|_| invalid())?.trim();
+        let mut key = [0; 32];
+        if hex.len() != 2 * key.len() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        for (byte, pair) in key.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let pair = std::str::from_utf8(pair).map_err(|_| invalid())?;
+            *byte = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
+        }
+        Ok(key)
+    }
+
+    pub(super) fn load_keyring() -> WinResult<Option<Key>> {
+        #[cfg(target_os = "macos")]
+        let output = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"])
+            .stdin(Stdio::null())
+            .output();
+        #[cfg(target_os = "linux")]
+        let output = Command::new("secret-tool")
+            .args(["lookup", "service", SERVICE, "account", ACCOUNT])
+            .stdin(Stdio::null())
+            .output();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Ok(output) = output {
+            if output.status.success() {
+                return decode(&output.stdout).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    fn store_keyring(hex: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write as _;
+            if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return false;
+            }
+            let Ok(mut child) = Command::new("/usr/bin/security")
+                .arg("-i")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            let written = child.stdin.take().is_some_and(|mut input| {
+                writeln!(input, "add-generic-password -U -s {SERVICE} -a {ACCOUNT} -w {hex}")
+                    .is_ok()
+            });
+            return child.wait().is_ok_and(|status| status.success()) && written;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write as _;
+            let Ok(mut child) = Command::new("secret-tool")
+                .args(["store", "--label=UltraFastYT", "service", SERVICE, "account", ACCOUNT])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut input| input.write_all(hex.as_bytes()).is_ok());
+            return child.wait().is_ok_and(|status| status.success()) && written;
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = hex;
+            false
+        }
+    }
+
+    pub(super) fn load_file(path: &Path) -> WinResult<Option<Key>> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+                return Err(WinError::Ipc("master key file must have mode 0600".into()));
+            }
+        }
+        let mut hex = Vec::new();
+        file.take(66).read_to_end(&mut hex)?;
+        if hex.len() == 66 {
+            return Err(WinError::Ipc("invalid master key file length".into()));
+        }
+        decode(&hex).map(Some)
+    }
+
+    pub(super) fn load_or_create() -> WinResult<Key> {
+        if let Some(key) = load_keyring()? {
+            return Ok(key);
+        }
+        let path = path()?;
+        if let Some(key) = load_file(&path)? {
+            return Ok(key);
+        }
+        let dir = path.parent().expect("master key path has a parent");
+        let mut dir_builder = fs::DirBuilder::new();
+        let mut lock_options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+            dir_builder.mode(0o700).recursive(true).create(dir)?;
+            if fs::metadata(dir)?.permissions().mode() & 0o777 != 0o700 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            lock_options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        dir_builder.recursive(true).create(dir)?;
+
+        // Serialize first use so two launches cannot replace each other's key.
+        let lock = lock_options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("master.key.lock"))?;
+        lock.lock()?;
+        if let Some(key) = load_keyring()? {
+            return Ok(key);
+        }
+        if let Some(key) = load_file(&path)? {
+            return Ok(key);
+        }
+        let key: Key = random()?;
+        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        if !store_keyring(&hex) {
+            let part = part_path(&path);
+            if let Err(err) = write_part_file(&part, hex.as_bytes())
+                .and_then(|()| fs::rename(&part, &path).map_err(Into::into))
+            {
+                let _ = fs::remove_file(part);
+                return Err(err);
+            }
+        }
+        Ok(key)
+    }
 }
 
 #[cfg(any(not(windows), test))]
 mod sealed_fallback {
+    #[cfg(test)]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(test)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::error::{WinError, WinResult};
 
     const MAGIC: &[u8; 8] = b"RYTMSEC1";
+    #[cfg(any(not(windows), test))]
+    pub(super) const V2_MAGIC: &[u8; 8] = b"RYTMFB02";
     const NONCE_LEN: usize = 16;
     const TAG_LEN: usize = 32;
+    type Keys = ([u8; 32], [u8; 32]);
     const SHA256_K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -422,33 +625,64 @@ mod sealed_fallback {
         0x5be0cd19,
     ];
 
+    #[cfg(test)]
     static NONCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(test)]
     pub(super) fn seal(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
-        let (enc_key, mac_key) = derive_keys(entropy);
-        let nonce = random_nonce();
+        Ok(seal_envelope(MAGIC, plain, derive_keys(entropy), random_nonce()))
+    }
 
-        let header_len = MAGIC.len() + NONCE_LEN;
+    #[cfg(not(windows))]
+    pub(super) fn seal_v2(plain: &[u8], entropy: &[u8], master: &[u8; 32]) -> WinResult<Vec<u8>> {
+        Ok(seal_envelope(
+            V2_MAGIC,
+            plain,
+            derive_v2_keys(master, entropy),
+            super::master_key::random()?,
+        ))
+    }
+
+    fn seal_envelope(
+        magic: &[u8; 8],
+        plain: &[u8],
+        (enc_key, mac_key): Keys,
+        nonce: [u8; NONCE_LEN],
+    ) -> Vec<u8> {
+        let header_len = magic.len() + NONCE_LEN;
+
         let mut out = Vec::with_capacity(header_len + plain.len() + TAG_LEN);
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(magic);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plain);
         apply_keystream(&enc_key, &nonce, &mut out[header_len..]);
 
         let tag = hmac_sha256(&mac_key, &out);
         out.extend_from_slice(&tag);
-        Ok(out)
+        out
     }
 
     pub(super) fn unseal(blob: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>> {
-        let header_len = MAGIC.len() + NONCE_LEN;
-        if blob.len() < header_len + TAG_LEN || &blob[..MAGIC.len()] != MAGIC {
+        unseal_envelope(MAGIC, blob, derive_keys(entropy))
+    }
+
+    #[cfg(any(not(windows), test))]
+    pub(super) fn unseal_v2(blob: &[u8], entropy: &[u8], master: &[u8; 32]) -> WinResult<Vec<u8>> {
+        unseal_envelope(V2_MAGIC, blob, derive_v2_keys(master, entropy))
+    }
+
+    fn unseal_envelope(
+        magic: &[u8; 8],
+        blob: &[u8],
+        (enc_key, mac_key): Keys,
+    ) -> WinResult<Vec<u8>> {
+        let header_len = magic.len() + NONCE_LEN;
+        if blob.len() < header_len + TAG_LEN || !blob.starts_with(magic) {
             return Err(WinError::Ipc(
                 "unsealing non-Windows secret blob failed: invalid or truncated blob".into(),
             ));
         }
         let (body, tag) = blob.split_at(blob.len() - TAG_LEN);
-        let (enc_key, mac_key) = derive_keys(entropy);
         let expected_tag = hmac_sha256(&mac_key, body);
         if !ct_eq(tag, &expected_tag) {
             return Err(WinError::Ipc(
@@ -457,13 +691,40 @@ mod sealed_fallback {
         }
 
         let mut nonce = [0u8; NONCE_LEN];
-        nonce.copy_from_slice(&body[MAGIC.len()..header_len]);
+        nonce.copy_from_slice(&body[magic.len()..header_len]);
         let mut plain = body[header_len..].to_vec();
         apply_keystream(&enc_key, &nonce, &mut plain);
         Ok(plain)
     }
 
-    fn derive_keys(entropy: &[u8]) -> ([u8; 32], [u8; 32]) {
+    #[cfg(any(not(windows), test))]
+    fn derive_v2_keys(master: &[u8; 32], entropy: &[u8]) -> Keys {
+        let context_key = hmac_sha256(master, entropy);
+        (
+            hmac_sha256(&context_key, b"enc-v2"),
+            hmac_sha256(&context_key, b"mac-v2"),
+        )
+    }
+
+    #[test]
+    fn v2_envelope_round_trips_and_rejects_tampering() {
+        let plain = b"secret payload";
+        let key = [0x42; 32];
+        let entropy = b"test namespace";
+        let mut cipher = seal_envelope(
+            V2_MAGIC,
+            plain,
+            derive_v2_keys(&key, entropy),
+            [0x77; NONCE_LEN],
+        );
+        assert_eq!(unseal_v2(&cipher, entropy, &key).unwrap(), plain);
+        assert!(unseal_v2(&cipher, entropy, &[0x24; 32]).is_err());
+        assert!(unseal_v2(&cipher, b"another namespace", &key).is_err());
+        cipher[V2_MAGIC.len() + NONCE_LEN] ^= 1;
+        assert!(unseal_v2(&cipher, entropy, &key).is_err());
+    }
+
+    fn derive_keys(entropy: &[u8]) -> Keys {
         let mut context = Vec::new();
         context.extend_from_slice(b"rytm-unix-seal-v1\0");
         for var in ["USER", "LOGNAME", "USERNAME"] {
@@ -494,6 +755,7 @@ mod sealed_fallback {
         (enc_key, mac_key)
     }
 
+    #[cfg(test)]
     fn random_nonce() -> [u8; NONCE_LEN] {
         #[cfg(unix)]
         {
@@ -752,7 +1014,7 @@ mod tests {
         let plain = b"{\"access_token\":\"ya29.tok\",\"refresh_token\":\"1//ref\"}".to_vec();
 
         let cipher = protect_bytes(&plain).expect("non-Windows protect must succeed");
-        assert!(!cipher.is_empty());
+        assert!(cipher.starts_with(b"RYTMFB02"));
         assert_ne!(cipher, plain, "stored bytes must be sealed, not plaintext");
         assert!(
             !cipher.windows(b"ya29.tok".len()).any(|w| w == b"ya29.tok"),
@@ -833,6 +1095,11 @@ mod tests {
         assert_ne!(c1, c2);
         assert!(!c1.windows(b"sk-fallback-secret".len()).any(|w| w == b"sk-fallback-secret"));
         assert_eq!(sealed_fallback::unseal(&c1, b"ent-1").expect("unseal"), plain);
+        #[cfg(not(windows))]
+        assert_eq!(
+            unprotect_bytes_with_entropy(&c1, b"ent-1").expect("read legacy blob"),
+            plain
+        );
         assert!(sealed_fallback::unseal(&c1, b"ent-2").is_err());
 
         let mut flipped = c1.clone();

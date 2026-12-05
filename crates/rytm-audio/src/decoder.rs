@@ -1699,19 +1699,32 @@ fn spawn_ffmpeg(
 }
 
 impl FfmpegPcmSource {
-    /// Locate `ffmpeg` on `PATH` or at `%USERPROFILE%\.raea\bin\ffmpeg.exe`.
+    /// Locate `ffmpeg` on `PATH` or in platform-specific install locations.
     pub fn find_ffmpeg() -> Option<PathBuf> {
-        if let Ok(path_var) = std::env::var("PATH") {
+        if let Some(path_var) = std::env::var_os("PATH") {
             let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-            let sep = if cfg!(windows) { ';' } else { ':' };
-            for dir in path_var.split(sep) {
-                if dir.is_empty() {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.as_os_str().is_empty() {
                     continue;
                 }
-                let candidate = Path::new(dir).join(exe);
+                let candidate = dir.join(exe);
                 if candidate.is_file() {
                     return Some(candidate);
                 }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let local = std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/bin/ffmpeg"));
+            if let Some(candidate) = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+                .into_iter()
+                .map(PathBuf::from)
+                .chain(local)
+                .chain([PathBuf::from("/usr/bin/ffmpeg")])
+                .find(|path| path.is_file())
+            {
+                return Some(candidate);
             }
         }
         // Canonical fallback: the raea tool bin.

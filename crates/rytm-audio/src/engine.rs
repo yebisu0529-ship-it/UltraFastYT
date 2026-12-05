@@ -8,7 +8,6 @@
 //! forwarding with zero heap allocations, zero FFT, and zero heavy locks.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -31,6 +30,7 @@ use crate::gapless::{
     PullResult, RingBuffer, SourceTap, TapSourceSpec,
 };
 use crate::meter::{LoudnessMeter, MeterTelemetry, METER_TAP_LABEL};
+use crate::time_stretch::WsolaTimeStretcher;
 use crate::wasapi_excl::{
     self, quantize_i16_tpdf, quantize_i24_tpdf, quantize_i32_tpdf, quantize_u16_tpdf,
     sanitize_unit_f32, ExclusiveStreamHandle,
@@ -157,20 +157,15 @@ pub struct AudioMetrics {
     pub playback_rate: f32,
 }
 
-/// Playback-rate adapter sitting between [`GaplessController`] and the output.
+/// Pitch-preserving playback-rate adapter sitting between [`GaplessController`] and the output.
 ///
 /// Consumes stereo frames from `gapless` and produces output frames at
-/// `output_rate` while advancing the *source* position at `playback_rate`.
-/// At `rate == 1.0`, operates in bit-exact 1:1 mode without frame duplication.
+/// `output_rate` while advancing the *source* position at `playback_rate` via
+/// Joint-Stereo WSOLA time-stretching (`0.25x..=4.0x`). At `rate == 1.0`,
+/// operates in bit-exact 1:1 pass-through mode without processing.
 struct RateAdapter {
     rate: f64,
-    frac: f64,
-    prev: [f32; STEREO],
-    cur: [f32; STEREO],
-    has_cur: bool,
-    started: bool,
-    discontinuity: bool,
-    buffered: VecDeque<f32>,
+    stretcher: WsolaTimeStretcher,
     stage: Vec<f32>,
     /// Source frames consumed since the last reset / track promotion.
     src_frames_total: f64,
@@ -180,13 +175,7 @@ impl RateAdapter {
     fn new() -> Self {
         Self {
             rate: 1.0,
-            frac: 0.0,
-            prev: [0.0; STEREO],
-            cur: [0.0; STEREO],
-            has_cur: false,
-            started: false,
-            discontinuity: false,
-            buffered: VecDeque::with_capacity(RATE_ADAPTER_MAX_SAMPLES),
+            stretcher: WsolaTimeStretcher::new(),
             stage: vec![0.0; RATE_ADAPTER_MAX_SAMPLES],
             src_frames_total: 0.0,
         }
@@ -196,30 +185,14 @@ impl RateAdapter {
         self.rate = f64::from(rate.clamp(0.25, 4.0));
     }
 
-    /// Clear interpolation and buffer state (play / seek / stop).
+    /// Clear stretcher state (play / seek / stop).
     fn reset(&mut self) {
-        self.frac = 0.0;
-        self.prev = [0.0; STEREO];
-        self.cur = [0.0; STEREO];
-        self.has_cur = false;
-        self.started = false;
-        self.discontinuity = false;
-        self.buffered.clear();
+        self.stretcher.reset();
         self.src_frames_total = 0.0;
     }
 
-    #[inline]
-    fn pop_buffered_frame(&mut self) -> Option<[f32; STEREO]> {
-        if self.buffered.len() < STEREO {
-            return None;
-        }
-        let l = self.buffered.pop_front().unwrap_or(0.0);
-        let r = self.buffered.pop_front().unwrap_or(0.0);
-        Some([l, r])
-    }
-
     /// Pull up to `out.len()/2` output frames from `gapless` into `out`, chunking
-    /// by `MAX_CB_FRAMES` so `stage` and `buffered` never reallocate on the RT thread.
+    /// by `MAX_CB_FRAMES` so `stage` and stretcher buffers never reallocate on the RT thread.
     fn pull_from_gapless(
         &mut self,
         gapless: &mut GaplessController,
@@ -292,55 +265,26 @@ impl RateAdapter {
             };
         }
 
-        if self.discontinuity {
-            self.started = false;
-            self.has_cur = false;
-            self.frac = 0.0;
-            self.discontinuity = false;
-        }
-
-        // Bit-exact 1:1 pass-through when rate == 1.0.
+        // Bit-exact 1:1 pass-through when rate == 1.0 (after smoothly draining any prior stretch tail).
         if (self.rate - 1.0).abs() <= 1e-6 {
-            let mut w = 0;
-            // Drain any leftover frame held by the rate interpolator and buffered queue
-            // before switching cleanly into direct 1:1 pass-through.
-            if self.has_cur && w < frames {
-                out[w * STEREO] = self.cur[0];
-                out[w * STEREO + 1] = self.cur[1];
-                self.prev = self.cur;
-                self.has_cur = false;
-                self.started = true;
-                w += 1;
+            let mut w = 0usize;
+            if self.stretcher.has_pending() {
+                w = self
+                    .stretcher
+                    .drain_to_passthrough(output_rate, &mut out[..frames * STEREO]);
+                self.src_frames_total += w as f64;
             }
-            while w < frames {
-                let Some(f0) = self.pop_buffered_frame() else {
-                    break;
-                };
-                out[w * STEREO] = f0[0];
-                out[w * STEREO + 1] = f0[1];
-                self.prev = f0;
-                self.started = true;
-                w += 1;
-            }
-            if !self.has_cur {
-                self.frac = 0.0;
-            }
-            self.src_frames_total += w as f64;
 
-            if w < frames {
-                let res = gapless.pull_interleaved(&mut out[w * STEREO..], output_rate, crossfade_secs);
-                if res.frames_written > 0 {
-                    let last_idx = (w + res.frames_written - 1) * STEREO;
-                    self.prev = [out[last_idx], out[last_idx + 1]];
-                    self.started = true;
-                }
+            if w < frames && !self.stretcher.has_pending() {
+                let res = gapless.pull_interleaved(
+                    &mut out[w * STEREO..frames * STEREO],
+                    output_rate,
+                    crossfade_secs,
+                );
                 if res.promoted {
                     self.src_frames_total = gapless.active_frames_pulled() as f64;
                 } else {
                     self.src_frames_total += res.frames_written as f64;
-                }
-                if res.frames_written < (frames - w) && gapless.active_ring_len() == 0 {
-                    self.discontinuity = true;
                 }
                 return PullResult {
                     frames_written: w + res.frames_written,
@@ -361,99 +305,91 @@ impl RateAdapter {
             };
         }
 
-        // Top up internal queue from gapless controller (bounded by pre-allocated capacity).
-        let need_samples =
-            (((frames as f64 * self.rate).ceil() as usize + 4) * STEREO).min(self.stage.len());
-
         let mut promoted = false;
         let mut promotion_frame_offset = 0usize;
         let mut new_track_lkfs = None;
+        let mut w = 0usize;
+        let mut gapless_exhausted = false;
+        let stage_max_frames = self.stage.len() / STEREO;
 
-        while self.buffered.len() < need_samples {
-            let max_pull = (need_samples - self.buffered.len()).min(self.stage.len());
-            let pull_samples = max_pull & !1;
-            if pull_samples == 0 {
-                break;
-            }
-            let res =
-                gapless.pull_interleaved(&mut self.stage[..pull_samples], output_rate, crossfade_secs);
-            if res.promoted {
-                promoted = true;
-                promotion_frame_offset = ((self.buffered.len() / STEREO) + res.promotion_frame_offset).min(frames);
-                new_track_lkfs = res.new_track_lkfs;
-            }
-            if res.frames_written == 0 {
-                break;
-            }
-            self.buffered
-                .extend(&self.stage[..res.frames_written * STEREO]);
-            if res.frames_written * STEREO < pull_samples {
-                break;
-            }
-        }
+        self.stretcher.ensure_sample_rate(output_rate);
 
-        let mut w = 0;
         while w < frames {
-            if !self.started {
-                let Some(f0) = self.pop_buffered_frame() else {
-                    break;
-                };
-                self.prev = f0;
-                self.cur = f0;
-                self.has_cur = false;
-                self.frac = 0.0;
-                self.started = true;
-            }
-
-            let mut ran_dry = false;
-            while self.frac >= 1.0 {
-                if self.has_cur {
-                    self.prev = self.cur;
-                    self.has_cur = false;
-                } else if let Some(next_f) = self.pop_buffered_frame() {
-                    self.prev = next_f;
-                } else {
-                    ran_dry = true;
-                    break;
-                }
-                self.frac -= 1.0;
-            }
-            if ran_dry {
+            self.stretcher.process(output_rate, self.rate, frames - w);
+            w += self.stretcher.pop_output(&mut out[w * STEREO..frames * STEREO]);
+            if w >= frames {
                 break;
             }
 
-            if self.frac == 0.0 {
-                out[w * STEREO] = self.prev[0];
-                out[w * STEREO + 1] = self.prev[1];
-            } else {
-                if !self.has_cur {
-                    let Some(next_f) = self.pop_buffered_frame() else {
-                        break;
-                    };
-                    self.cur = next_f;
-                    self.has_cur = true;
+            if !gapless_exhausted {
+                let pull_frames = self
+                    .stretcher
+                    .max_push_frames()
+                    .min(stage_max_frames)
+                    .min(2_048);
+                if pull_frames > 0 {
+                    let res = gapless.pull_interleaved(
+                        &mut self.stage[..pull_frames * STEREO],
+                        output_rate,
+                        crossfade_secs,
+                    );
+                    if res.promoted && !promoted {
+                        promoted = true;
+                        promotion_frame_offset =
+                            (w + (res.promotion_frame_offset as f64 / self.rate).round() as usize)
+                                .min(frames);
+                        new_track_lkfs = res.new_track_lkfs;
+                    }
+                    if res.frames_written > 0 {
+                        let _ = self
+                            .stretcher
+                            .push_input(&self.stage[..res.frames_written * STEREO]);
+                        self.stretcher.process(output_rate, self.rate, frames - w);
+                        continue;
+                    }
+                    gapless_exhausted = true;
                 }
-                let t = self.frac as f32;
-                out[w * STEREO] = self.prev[0] + (self.cur[0] - self.prev[0]) * t;
-                out[w * STEREO + 1] = self.prev[1] + (self.cur[1] - self.prev[1]) * t;
             }
 
-            w += 1;
-            self.frac += self.rate;
-            if !promoted {
-                self.src_frames_total += self.rate;
+            if gapless_exhausted
+                && gapless.active_eof()
+                && gapless.active_ring_len() == 0
+                && gapless.standby().is_none()
+            {
+                self.stretcher.flush_eof(output_rate, self.rate);
+                let after = self
+                    .stretcher
+                    .pop_output(&mut out[w * STEREO..frames * STEREO]);
+                w += after;
+                if after == 0 && !self.stretcher.has_pending() {
+                    break;
+                }
+                if after == 0 {
+                    break;
+                }
+            } else {
+                let before_out = self.stretcher.out_frames_len();
+                self.stretcher.process(output_rate, self.rate, frames - w);
+                let after = self
+                    .stretcher
+                    .pop_output(&mut out[w * STEREO..frames * STEREO]);
+                w += after;
+                if after == 0 && self.stretcher.out_frames_len() == before_out {
+                    break;
+                }
             }
         }
 
         if promoted {
-            self.src_frames_total = gapless.active_frames_pulled() as f64;
+            self.src_frames_total = (gapless.active_frames_pulled() as f64
+                - self.stretcher.pending_source_frames(self.rate))
+            .max(0.0);
+        } else {
+            self.src_frames_total += w as f64 * self.rate;
         }
 
         if w < frames {
-            out[w * STEREO..].fill(0.0);
-            if gapless.active_ring_len() == 0 && self.buffered.is_empty() {
-                self.discontinuity = true;
-            }
+            out[w * STEREO..frames * STEREO].fill(0.0);
         }
 
         PullResult {
@@ -1896,6 +1832,15 @@ impl AudioEngine {
             .is_some_and(|s| s.name == "Pure Direct Bypass");
         stages.extend(dsp_stages);
 
+        let playback_rate = bits_f32(self.inner.rate_bits.load(Ordering::Relaxed));
+        if (playback_rate - 1.0).abs() > 1e-6 {
+            stages.push(SignalStage {
+                name: "Time-Stretch (WSOLA)".into(),
+                detail: format!("{playback_rate:.2}x · Pitch-Preserved Joint-Stereo WSOLA"),
+                quality_tier: "enhanced".into(),
+            });
+        }
+
         let (mode_label, output_stage_name) = if headless {
             ("Headless Clock".to_string(), "Output (Headless Clock)".to_string())
         } else if exclusive {
@@ -2769,8 +2714,8 @@ mod tests {
     #[test]
     fn rate_adapter_resumes_bit_exact_passthrough_after_rate_change() {
         let mut gapless = GaplessController::new();
-        let tap = SourceTap::new(2_048, 200, "pcm".into(), None, None, 1, true);
-        let input: Vec<f32> = (0..128)
+        let tap = SourceTap::new(16_384 * STEREO, 200, "pcm".into(), None, None, 1, true);
+        let input: Vec<f32> = (0..16_384)
             .flat_map(|i| [(i as f32 * 0.005).sin(), (i as f32 * 0.007).cos()])
             .collect();
         tap.ring.push(&input);
@@ -2783,10 +2728,11 @@ mod tests {
         let _ = adapter.pull_from_gapless(&mut gapless, &mut tmp, SR, 0.0);
 
         adapter.set_rate(1.0);
-        let mut drain = vec![0.0_f32; 16 * STEREO];
-        let _ = adapter.pull_from_gapless(&mut gapless, &mut drain, SR, 0.0);
-        assert!(!adapter.has_cur);
-        assert_eq!(adapter.frac, 0.0);
+        let mut drain = vec![0.0_f32; 4_096 * STEREO];
+        while adapter.stretcher.has_pending() {
+            let _ = adapter.pull_from_gapless(&mut gapless, &mut drain, SR, 0.0);
+        }
+        assert!(!adapter.stretcher.has_pending());
 
         // Next pull at 1.0x is bit-exact pass-through against remaining ring contents.
         let mut out = vec![0.0_f32; 16 * STEREO];
@@ -2883,9 +2829,8 @@ mod tests {
         let mut adapter = RateAdapter::new();
         let stage_ptr = adapter.stage.as_ptr();
         let stage_cap = adapter.stage.capacity();
-        let buf_cap = adapter.buffered.capacity();
+        let (in_ptr, in_cap, out_ptr, out_cap) = adapter.stretcher.buffer_ptrs_and_caps();
         assert!(stage_cap >= RATE_ADAPTER_MAX_SAMPLES);
-        assert!(buf_cap >= RATE_ADAPTER_MAX_SAMPLES);
 
         adapter.set_rate(4.0);
         let mut out = vec![0.0_f32; MAX_CB_FRAMES * STEREO];
@@ -2893,7 +2838,10 @@ mod tests {
         assert_eq!(res.frames_written, MAX_CB_FRAMES);
         assert_eq!(adapter.stage.as_ptr(), stage_ptr);
         assert_eq!(adapter.stage.capacity(), stage_cap);
-        assert_eq!(adapter.buffered.capacity(), buf_cap);
+        assert_eq!(
+            adapter.stretcher.buffer_ptrs_and_caps(),
+            (in_ptr, in_cap, out_ptr, out_cap)
+        );
 
         // Switching to 0.25x and 1.0x also keeps capacities untouched.
         adapter.set_rate(0.25);
@@ -2902,7 +2850,10 @@ mod tests {
         let _ = adapter.pull_from_gapless(&mut gapless, &mut out[..512 * STEREO], SR, 0.0);
         assert_eq!(adapter.stage.as_ptr(), stage_ptr);
         assert_eq!(adapter.stage.capacity(), stage_cap);
-        assert_eq!(adapter.buffered.capacity(), buf_cap);
+        assert_eq!(
+            adapter.stretcher.buffer_ptrs_and_caps(),
+            (in_ptr, in_cap, out_ptr, out_cap)
+        );
     }
 
     #[test]

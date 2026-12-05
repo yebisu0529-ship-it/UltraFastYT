@@ -77,10 +77,17 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     }
 }
 
+function Get-InstalledAppProcesses {
+    $installedExecutables = $AppNames | ForEach-Object { Join-Path $InstallDir "bin\$_.exe" }
+    Get-Process -Name $AppNames -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -in $installedExecutables
+    }
+}
+
 function Stop-RunningAppProcesses {
     # Graceful close first, then force, so binaries are never deleted while a
     # running UltraFastYT, rytm, or ryt process keeps them locked.
-    $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+    $running = @(Get-InstalledAppProcesses)
     if ($running.Count -eq 0) { return }
 
     $seen = @($running | Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
@@ -97,13 +104,44 @@ function Stop-RunningAppProcesses {
     $deadline = (Get-Date).AddSeconds(5)
     do {
         Start-Sleep -Milliseconds 250
-        $running = @(Get-Process -Name $AppNames -ErrorAction SilentlyContinue)
+        $running = @(Get-InstalledAppProcesses)
     } until ($running.Count -eq 0 -or (Get-Date) -ge $deadline)
 
     if ($running.Count -gt 0) {
         $running | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
     }
+}
+
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+$root = [IO.Path]::GetPathRoot("$InstallDir\")
+if ($InstallDir -eq $root.TrimEnd('\')) { throw "Refusing to delete a drive or share root: $InstallDir" }
+
+$binDir = Join-Path $InstallDir 'bin'
+if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+    for ($dir = Get-Item -LiteralPath $InstallDir -Force; $dir; $dir = $dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to uninstall through a reparse point: $($dir.FullName)"
+        }
+    }
+    $binItem = Get-Item -LiteralPath $binDir -Force -ErrorAction SilentlyContinue
+    if ($binItem -and ($binItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to uninstall through a reparse point: $binDir"
+    }
+    if ($env:APPDATA) {
+        foreach ($dataName in @('RustYouTubeMusic', 'rytm')) {
+            $dataPath = [IO.Path]::GetFullPath((Join-Path $env:APPDATA $dataName)).TrimEnd('\')
+            if ($InstallDir -ieq $dataPath -or $dataPath.StartsWith("$InstallDir\", [StringComparison]::OrdinalIgnoreCase) -or
+                $InstallDir.StartsWith("$dataPath\", [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to delete the user data location: $InstallDir"
+            }
+        }
+    }
+
+    $hasMarker = (Test-Path -LiteralPath (Join-Path $binDir 'rytm.exe') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $binDir 'UltraFastYT.exe') -PathType Leaf)
+    if (-not $hasMarker) { throw "No RustYouTubeMusic install marker found in $InstallDir." }
 }
 
 Write-Host "Uninstalling RustYouTubeMusic from $InstallDir ..."
@@ -120,7 +158,11 @@ if ($desktopDir) {
 }
 
 $programsDir = [Environment]::GetFolderPath('Programs')
+if (-not $programsDir -and $env:APPDATA) {
+    $programsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+}
 if ($programsDir) {
+    Remove-Item -LiteralPath (Join-Path $programsDir 'UltraFastYT.lnk') -Force -ErrorAction SilentlyContinue
     $startMenuDir = Join-Path $programsDir 'RustYouTubeMusic'
     $startMenuShortcut = Join-Path $startMenuDir 'UltraFastYT.lnk'
     if (Test-Path -LiteralPath $startMenuShortcut) {
@@ -143,7 +185,6 @@ if ($runKeyItem -and ($null -ne $runKeyItem.GetValue($RunKeyName))) {
     Write-Host 'Startup registry entry removed.'
 }
 
-$binDir = Join-Path $InstallDir 'bin'
 $userPath = Get-UserPathValue
 if ($userPath) {
     $entries = @($userPath -split ';' | Where-Object { $_ -and $_.Trim() })
@@ -155,35 +196,27 @@ if ($userPath) {
     }
 }
 
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$trimmedDir = $InstallDir.TrimEnd('\')
-if ($trimmedDir -match '^[A-Za-z]:$' -or $trimmedDir -match '^\\\\[^\\]+\\[^\\]+$') {
-    throw "Refusing to delete a drive or share root: $InstallDir"
-}
-
 if (Test-Path -LiteralPath $InstallDir -PathType Container) {
-    $hasMarker = (Test-Path -LiteralPath (Join-Path $binDir 'rytm.exe')) -or
-        (Test-Path -LiteralPath (Join-Path $binDir 'UltraFastYT.exe'))
-    if ($hasMarker) {
-        if ($env:USERPROFILE) { Set-Location -LiteralPath $env:USERPROFILE }
-        $maxDeleteAttempts = 3
-        for ($attempt = 1; $attempt -le $maxDeleteAttempts; $attempt++) {
+    Push-Location -LiteralPath $root
+    try {
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
                 Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
                 break
             } catch {
-                if ($attempt -eq $maxDeleteAttempts) { throw }
-                Write-Host 'Delete failed, retrying after stopping running processes ...'
+                if ($attempt -eq 3) { throw }
                 Stop-RunningAppProcesses
                 Start-Sleep -Milliseconds 500
             }
         }
-        Write-Host "Removed $InstallDir."
-    } else {
-        Write-Warning "$InstallDir does not look like a RustYouTubeMusic install. The folder was kept, remove it manually if needed."
+    } finally {
+        Pop-Location
     }
-} else {
-    Write-Host "$InstallDir does not exist. Nothing to delete."
+    Write-Host "Removed $InstallDir."
 }
 
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustYouTubeMusic'
+if (Test-Path -LiteralPath $uninstallKey) {
+    Remove-Item -LiteralPath $uninstallKey -Recurse -Force
+}
 Write-Host 'RustYouTubeMusic uninstalled.'

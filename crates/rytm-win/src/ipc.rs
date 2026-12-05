@@ -80,11 +80,20 @@ pub fn is_process_alive(pid: u32) -> bool {
             ok != 0 && exit_code == STILL_ACTIVE
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const EPERM: i32 = 1;
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        // Signal zero checks existence and permission without delivering a signal.
+        (unsafe { kill(pid, 0) == 0 })
+            || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, unix)))]
     {
         true
     }
@@ -438,12 +447,12 @@ mod tests {
     fn process_liveness_distinguishes_self_and_dead_pid() {
         assert!(is_process_alive(std::process::id()));
         assert!(!is_process_alive(0));
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, unix))]
         assert!(!is_process_alive(u32::MAX - 1));
     }
 
     #[test]
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, unix))]
     fn forward_command_clears_stale_dead_pid_without_tcp_stall() {
         let dir = std::env::temp_dir().join(format!(
             "rytm-win-ipc-stale-pid-{}-{}",

@@ -19,9 +19,52 @@ pub fn current_process_ram_mb() -> f32 {
     {
         linux_working_set_mb()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_working_set_mb()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         tracing::debug!("current_process_ram_mb: unsupported on this platform");
+        0.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_working_set_mb() -> f32 {
+    #[derive(Default)]
+    #[repr(C, packed(4))]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [u32; 2],
+        system_time: [u32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(task: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+    }
+
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    let mut info = MachTaskBasicInfo::default();
+    let mut count = (size_of::<MachTaskBasicInfo>() / size_of::<u32>()) as u32;
+    // Darwin's mach_task_self() returns this cached port. The buffer matches the Mach ABI.
+    let result = unsafe {
+        task_info(
+            mach_task_self_,
+            MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    if result == 0 {
+        info.resident_size as f32 / (1024.0 * 1024.0)
+    } else {
+        tracing::warn!(result, "Mach task_info failed");
         0.0
     }
 }
@@ -143,7 +186,7 @@ Threads:\t8
     }
 
     #[test]
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn process_ram_is_reported() {
         let mb = current_process_ram_mb();
         assert!(mb > 0.5, "expected positive working set, got {mb} MiB");

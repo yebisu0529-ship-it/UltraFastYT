@@ -11,7 +11,7 @@
     dist\SHA256SUMS.txt.
 
     Install scripts are canonical in scripts\install.ps1 and
-    scripts\uninstall.ps1; when present there, package.ps1 refreshes the repo
+    scripts\uninstall.ps1; package.ps1 refreshes the repo
     root copies that the release workflow uploads as standalone release
     assets. Staging happens in dist\.staging-*, never in %TEMP%, because the
     archive contains executables. This script never uses -WindowStyle Hidden.
@@ -113,27 +113,10 @@ try {
         }
     }
 
-    # Install scripts are canonical in scripts\; the repo root copies are
-    # generated artifacts that the release workflow uploads as standalone
-    # release assets (the irm | iex one line installer downloads them).
     foreach ($scriptName in @('install.ps1', 'uninstall.ps1')) {
-        $canonical = Join-Path $Root (Join-Path 'scripts' $scriptName)
-        $legacy = Join-Path $Root $scriptName
-        $src = $null
-        if (Test-Path -LiteralPath $canonical) {
-            $src = $canonical
-            Copy-Item -LiteralPath $canonical -Destination $legacy -Force
-            Write-Host "Refreshed $legacy from $canonical for the release workflow."
-        } elseif (Test-Path -LiteralPath $legacy) {
-            $src = $legacy
-        }
-        if ($src) {
-            Copy-Item -LiteralPath $src -Destination $Stage -Force
-        } elseif ($scriptName -eq 'install.ps1') {
-            throw "install.ps1 not found at $canonical or $legacy. The release ZIP and the one line installer need it."
-        } else {
-            Write-Warning "Missing $scriptName, skipping it in the archive."
-        }
+        $canonical = Join-Path $PSScriptRoot $scriptName
+        Copy-Item -LiteralPath $canonical -Destination (Join-Path $Root $scriptName) -Force
+        Copy-Item -LiteralPath $canonical -Destination $Stage -Force
     }
 
     New-Item -ItemType Directory -Path $Dist -Force | Out-Null
@@ -148,7 +131,7 @@ try {
         $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$hash  $($_.Name)"
     }
-    [System.IO.File]::WriteAllLines($sumsPath, [string[]]$sumLines)
+    [System.IO.File]::WriteAllText($sumsPath, (($sumLines -join [char]10) + [char]10), [Text.UTF8Encoding]::new($false))
 } finally {
     Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
 }

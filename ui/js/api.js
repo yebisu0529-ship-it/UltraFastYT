@@ -623,11 +623,7 @@
               this.youtubeWireAxis = msg.payload.axis;
             }
             this.emit("state", msg.payload);
-          } else if (msg.type === "ui_command") {
-            window.RYTM?.domBridge?.handleRemoteCommand?.(msg.payload);
-            this.emit(msg.type, msg.payload);
-          } else if (msg.type === "ai_step") {
-            window.RYTM?.aiAgent?.onAiStep?.(msg.payload);
+          } else if (msg.type === "ui_command" || msg.type === "ai_step") {
             this.emit(msg.type, msg.payload);
           } else {
             this.emit(msg.type, msg.payload);

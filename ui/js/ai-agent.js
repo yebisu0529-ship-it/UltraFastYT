@@ -166,21 +166,142 @@
   function formatRichText(raw) {
     const escaped = escapeHtml(raw);
     return escaped
-      .replace(/`([^`\n]+)`/g, '<code class="rytm-ai-inline-code">$1</code>')
+      .replace(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/g, (_, code, bold) =>
+        code !== undefined
+          ? `<code class="rytm-ai-inline-code">${code}</code>`
+          : `<strong>${bold}</strong>`
+      )
       .replace(/\n/g, "<br>");
+  }
+
+  function clipStepText(raw, maxLen = 140) {
+    const clean = String(raw ?? "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`;
+  }
+
+  function parseStepObject(raw) {
+    if (!raw) return null;
+    if (typeof raw === "object" && !Array.isArray(raw)) return raw;
+    if (typeof raw === "string") {
+      const t = raw.trim();
+      if (t.startsWith("{") && t.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(t);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+        } catch (_) {}
+      }
+    }
+    return null;
   }
 
   function formatStepSummary(step) {
     if (!step || typeof step !== "object") return "";
-    const detail = step.detail ?? step.summary ?? step.message ?? step.text ?? step.error ?? step.result ?? step.output ?? step.args ?? step.input;
-    if (detail === undefined || detail === null || detail === "") return "";
-    if (typeof detail === "string") return detail;
-    try {
-      const json = JSON.stringify(detail);
-      return json.length > 180 ? `${json.slice(0, 177)}...` : json;
-    } catch (_) {
-      return String(detail);
+    const kind = String(step.kind || "").toLowerCase();
+    const toolName = String(step.tool || step.name || step.tool_name || "");
+    const detailObj = parseStepObject(step.detail ?? step.args ?? step.input);
+
+    const errText =
+      (detailObj && typeof detailObj.error === "string" && detailObj.error) ||
+      (typeof step.error === "string" && step.error) ||
+      "";
+    if (errText) return clipStepText(errText, 140);
+
+    if (kind === "tool_start") {
+      if (detailObj) {
+        for (const key of ["query", "name", "action", "theme", "preset", "view", "axis"]) {
+          const val = detailObj[key];
+          if (typeof val === "string" || typeof val === "number") {
+            const hint = clipStepText(String(val), 90);
+            if (hint) return hint;
+          }
+        }
+        if (Array.isArray(detailObj.queries) && detailObj.queries.length) {
+          const first = clipStepText(String(detailObj.queries[0]), 70);
+          if (first) {
+            return detailObj.queries.length > 1
+              ? clipStepText(`${first} (+${detailObj.queries.length - 1})`, 90)
+              : first;
+          }
+        }
+      }
+      return "";
     }
+
+    const rawSummary = typeof step.summary === "string" ? step.summary.trim() : "";
+    const isGenericCompleted =
+      !rawSummary ||
+      rawSummary === `${toolName} completed` ||
+      rawSummary.toLowerCase() === "completed";
+
+    if (!isGenericCompleted) {
+      return clipStepText(rawSummary, 140);
+    }
+
+    const conciseDetail =
+      (detailObj && typeof detailObj.summary === "string" && detailObj.summary) ||
+      (detailObj && typeof detailObj.message === "string" && detailObj.message) ||
+      (typeof step.message === "string" && step.message) ||
+      (typeof step.text === "string" && step.text) ||
+      (typeof step.detail === "string" && !step.detail.trim().startsWith("{") && !step.detail.trim().startsWith("[")
+        ? step.detail
+        : "");
+    if (conciseDetail) return clipStepText(conciseDetail, 140);
+
+    return rawSummary ? clipStepText(rawSummary, 140) : "";
+  }
+
+  function stepStatusLabel(status) {
+    if (status === "error") return tr("ai_trace_status_error");
+    if (status === "ok") return tr("ai_trace_status_ok");
+    return tr("ai_trace_status_running");
+  }
+
+  function upsertStep(steps, norm) {
+    if (!Array.isArray(steps) || !norm) return;
+    if (norm.id) {
+      const idx = steps.findIndex((s) => s.id === norm.id);
+      if (idx >= 0) {
+        const prev = steps[idx];
+        if ((prev.status === "ok" || prev.status === "error") && norm.status === "running") {
+          return;
+        }
+        const merged = { ...norm };
+        if (!merged.detail && prev.detail) {
+          merged.detail = prev.detail;
+        } else if (
+          merged.status === "ok" &&
+          merged.detail === `${merged.tool} completed` &&
+          prev.detail &&
+          prev.status === "running"
+        ) {
+          merged.detail = prev.detail;
+        }
+        steps[idx] = merged;
+        return;
+      }
+    }
+
+    if (norm.status !== "running") {
+      const runningIdx = steps.findIndex((s) => s.status === "running" && s.tool === norm.tool);
+      if (runningIdx >= 0) {
+        const prev = steps[runningIdx];
+        const merged = { ...norm, id: norm.id || prev.id };
+        if (!merged.detail && prev.detail) {
+          merged.detail = prev.detail;
+        } else if (merged.status === "ok" && merged.detail === `${merged.tool} completed` && prev.detail) {
+          merged.detail = prev.detail;
+        }
+        steps[runningIdx] = merged;
+        return;
+      }
+    }
+
+    if (steps.some((s) => s.tool === norm.tool && s.status === norm.status && s.detail === norm.detail)) {
+      return;
+    }
+    steps.push(norm);
   }
 
   function resolveApiToken() {
@@ -594,26 +715,98 @@
 
       @media (prefers-reduced-motion: reduce) {
         .rytm-ai-pulse { animation: none; }
-        .rytm-ai-drawer { transition: none; }
+        .rytm-ai-drawer, .rytm-ai-trace-chev { transition: none; }
+      }
+
+      .rytm-ai-trace {
+        border: 1px solid var(--border-subtle, var(--border-hairline, #252832));
+        border-radius: var(--radius-md, 4px);
+        background: var(--bg-well, var(--bg-elevated, #0e0f12));
+        margin: 2px 0;
+      }
+
+      .rytm-ai-trace.has-error {
+        border-color: color-mix(in srgb, var(--danger, #f0606d) 45%, transparent);
+      }
+
+      .rytm-ai-trace-summary {
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-height: 28px;
+        padding: 4px 9px;
+        cursor: pointer;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--text-secondary, #a1a8b8);
+        user-select: none;
+        border-radius: var(--radius-md, 4px);
+      }
+
+      .rytm-ai-trace-summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .rytm-ai-trace-summary:hover {
+        color: var(--text-primary, #f0f2f5);
+        background: var(--bg-hover, #22252e);
+      }
+
+      .rytm-ai-trace-summary:focus-visible {
+        outline: 2px solid var(--accent-luminous);
+        outline-offset: 2px;
+      }
+
+      .rytm-ai-trace.has-error .rytm-ai-trace-summary {
+        color: var(--danger, #f0606d);
+      }
+
+      .rytm-ai-trace-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .rytm-ai-trace-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .rytm-ai-trace-chev {
+        flex-shrink: 0;
+        transition: transform 0.16s ease;
+        opacity: 0.8;
+      }
+
+      .rytm-ai-trace[open] > .rytm-ai-trace-summary .rytm-ai-trace-chev {
+        transform: rotate(90deg);
+      }
+
+      .rytm-ai-trace[open] > .rytm-ai-trace-summary {
+        border-bottom: 1px solid var(--border-subtle, var(--border-hairline, #252832));
+        border-bottom-left-radius: 0;
+        border-bottom-right-radius: 0;
       }
 
       .rytm-ai-steps {
         display: flex;
         flex-direction: column;
-        gap: 5px;
-        margin: 2px 0;
-        padding-left: 8px;
-        border-left: 2px solid var(--border-subtle, var(--border-hairline, #252832));
+        gap: 4px;
+        padding: 6px 8px;
       }
 
       .rytm-ai-step {
         display: flex;
         flex-direction: column;
         gap: 2px;
-        padding: 5px 8px;
+        padding: 5px 7px;
         border-radius: var(--radius-sm, 4px);
-        background: var(--bg-well, var(--bg-elevated, #0e0f12));
-        border: 1px solid var(--border-subtle, var(--border-hairline, #252832));
+        background: var(--bg-card, var(--bg-panel, #191b22));
+        border-left: 2px solid var(--border-subtle, var(--border-hairline, #252832));
         font-size: 11.5px;
       }
 
@@ -2167,8 +2360,9 @@
 
     normalizeStep(raw) {
       if (!raw || typeof raw !== "object") return null;
-      const tool = raw.tool || raw.name || raw.tool_name || raw.kind || raw.type || "step";
       const kind = String(raw.kind || "").toLowerCase();
+      if (kind === "final") return null;
+      const tool = raw.tool || raw.name || raw.tool_name || raw.kind || raw.type || "step";
       let status = "running";
       if (raw.status || raw.state) {
         const rawStatus = String(raw.status || raw.state).toLowerCase();
@@ -2178,11 +2372,13 @@
         status = "error";
       } else if (kind === "tool_start" || kind === "thinking") {
         status = "running";
-      } else if (kind === "tool_result" || kind === "final" || raw.result !== undefined || raw.output !== undefined) {
+      } else if (kind === "tool_result" || raw.result !== undefined || raw.output !== undefined) {
         status = "ok";
       }
+      const stepId = raw.call_id || raw.step_id || raw.id || (raw.step != null ? `step_${raw.step}` : null);
       return {
-        id: raw.step_id || raw.call_id || raw.id || null,
+        id: stepId ? String(stepId) : null,
+        kind,
         tool: String(tool),
         status,
         detail: formatStepSummary(raw)
@@ -2230,6 +2426,7 @@
           role: "assistant",
           text: "",
           steps: [],
+          traceOpen: false,
           pending: true,
           error: null
         };
@@ -2237,16 +2434,7 @@
         this.activeRun = targetMsg;
       }
 
-      if (norm.id) {
-        const idx = targetMsg.steps.findIndex((s) => s.id === norm.id);
-        if (idx >= 0) {
-          targetMsg.steps[idx] = norm;
-        } else {
-          targetMsg.steps.push(norm);
-        }
-      } else {
-        targetMsg.steps.push(norm);
-      }
+      upsertStep(targetMsg.steps, norm);
       this.renderMessages();
     }
 
@@ -2265,6 +2453,7 @@
         role: "assistant",
         text: "",
         steps: [],
+        traceOpen: false,
         pending: true,
         error: null
       };
@@ -2318,12 +2507,7 @@
         if (returnedSteps.length) {
           for (const rawStep of returnedSteps) {
             const norm = this.normalizeStep(rawStep);
-            if (!norm) continue;
-            const existingIdx = norm.id ? assistantMsg.steps.findIndex((s) => s.id === norm.id) : -1;
-            if (existingIdx >= 0) assistantMsg.steps[existingIdx] = norm;
-            else if (!assistantMsg.steps.some((s) => s.tool === norm.tool && s.detail === norm.detail)) {
-              assistantMsg.steps.push(norm);
-            }
+            if (norm) upsertStep(assistantMsg.steps, norm);
           }
         }
 
@@ -2463,24 +2647,49 @@
             `;
           }
 
-          const stepsHtml = msg.steps && msg.steps.length
-            ? `<div class="rytm-ai-steps">${msg.steps
-                .map(
-                  (s) => `
-                    <div class="rytm-ai-step">
-                      <div class="rytm-ai-step-head">
-                        <span class="rytm-ai-tool-name">${escapeHtml(s.tool)}</span>
-                        <span class="rytm-ai-step-status ${escapeAttr(s.status)}">${escapeHtml(s.status)}</span>
-                      </div>
-                      ${s.detail ? `<div class="rytm-ai-step-detail">${escapeHtml(s.detail)}</div>` : ""}
-                    </div>
-                  `
-                )
-                .join("")}</div>`
-            : "";
+          let stepsHtml = "";
+          if (msg.steps && msg.steps.length) {
+            const count = msg.steps.length;
+            const errorCount = msg.steps.filter((s) => s.status === "error").length;
+            const activeStep = [...msg.steps].reverse().find((s) => s.status === "running") || msg.steps[count - 1];
+            const summaryLabel = msg.pending
+              ? tr("ai_trace_running", { tool: activeStep?.tool || "step", count })
+              : (errorCount > 0
+                  ? tr("ai_trace_summary_errors", { count, errors: errorCount })
+                  : tr("ai_trace_summary", { count }));
+            const dotHtml = msg.pending ? `<span class="rytm-ai-pulse" aria-hidden="true"></span>` : "";
+            stepsHtml = `
+              <details class="rytm-ai-trace${errorCount > 0 ? " has-error" : ""}" data-ai-trace="${escapeAttr(msg.id)}"${msg.traceOpen ? " open" : ""}>
+                <summary class="rytm-ai-trace-summary">
+                  <span class="rytm-ai-trace-left">
+                    ${dotHtml}
+                    <span class="rytm-ai-trace-label">${escapeHtml(summaryLabel)}</span>
+                  </span>
+                  <svg class="rytm-ai-trace-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <polyline points="9 6 15 12 9 18"/>
+                  </svg>
+                </summary>
+                <div class="rytm-ai-steps">
+                  ${msg.steps
+                    .map(
+                      (s) => `
+                        <div class="rytm-ai-step">
+                          <div class="rytm-ai-step-head">
+                            <span class="rytm-ai-tool-name">${escapeHtml(s.tool)}</span>
+                            <span class="rytm-ai-step-status ${escapeAttr(s.status)}">${escapeHtml(stepStatusLabel(s.status))}</span>
+                          </div>
+                          ${s.detail ? `<div class="rytm-ai-step-detail">${escapeHtml(s.detail)}</div>` : ""}
+                        </div>
+                      `
+                    )
+                    .join("")}
+                </div>
+              </details>
+            `;
+          }
 
           const statusHtml = msg.pending
-            ? `<span class="rytm-ai-running-pill"><span class="rytm-ai-pulse"></span><span>${escapeHtml(tr("ai_working"))}</span></span>`
+            ? `<span class="rytm-ai-running-pill"><span class="rytm-ai-pulse" aria-hidden="true"></span><span>${escapeHtml(tr("ai_working"))}</span></span>`
             : "";
 
           const bodyHtml = msg.text ? `<div class="rytm-ai-msg-body">${formatRichText(msg.text)}</div>` : "";
@@ -2499,6 +2708,13 @@
           `;
         })
         .join("");
+
+      feed.querySelectorAll("[data-ai-trace]").forEach((det) => {
+        det.addEventListener("toggle", () => {
+          const target = this.messages.find((m) => m.id === det.dataset.aiTrace);
+          if (target) target.traceOpen = det.open;
+        });
+      });
 
       feed.scrollTop = feed.scrollHeight;
     }

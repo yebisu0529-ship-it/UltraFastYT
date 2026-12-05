@@ -7,17 +7,19 @@ pub mod assets;
 pub mod backend;
 pub mod cli;
 pub mod desktop;
+pub mod desktop_install;
 pub mod mcp;
 
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rytm_core::AppAxis;
 use rytm_server::ServerState;
 use rytm_win::ipc::{
-    clear_instance_info, forward_command, is_process_alive, read_instance_info,
-    write_instance_info, InstanceCommand, InstanceInfo,
+    InstanceCommand, InstanceInfo, clear_instance_info, forward_command, is_process_alive,
+    read_instance_info, write_instance_info,
 };
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::Notify;
@@ -44,8 +46,21 @@ const CONSOLE_ATTACH_FLAGS: &[&str] = &[
 
 /// Subcommand names; each one prints to the console before the process exits.
 const CONSOLE_ATTACH_SUBCOMMANDS: &[&str] = &[
-    "play", "pause", "next", "prev", "status", "search", "yt", "mcp", "ai", "playlist", "queue",
-    "axis", "ui",
+    "play",
+    "pause",
+    "next",
+    "prev",
+    "status",
+    "search",
+    "yt",
+    "mcp",
+    "ai",
+    "playlist",
+    "queue",
+    "axis",
+    "ui",
+    "install",
+    "uninstall",
 ];
 
 /// Returns `true` when the given argv (without argv[0]) will print CLI output:
@@ -123,6 +138,49 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
             cli::CliCommand::Mcp { url, token } => {
                 let client = mcp::McpBridgeClient::discover_or_lazy(Some(&data_dir), url, token);
                 return runtime.block_on(mcp::run_stdio_server(client));
+            }
+            cli::CliCommand::Install {
+                install_dir,
+                in_place,
+                no_desktop,
+                no_startup,
+                no_path,
+                music_only,
+            } => {
+                let report = desktop_install::install(&desktop_install::InstallOptions {
+                    install_dir,
+                    in_place,
+                    no_desktop,
+                    no_startup,
+                    no_path,
+                    music_only,
+                })?;
+                println!("{}", report.render(args.json)?);
+                return Ok(());
+            }
+            cli::CliCommand::Uninstall {
+                install_dir,
+                keep_binaries,
+            } => {
+                let instance_pid = read_instance_info(&data_dir)
+                    .ok()
+                    .flatten()
+                    .map(|info| info.pid);
+                if runtime
+                    .block_on(forward_command(&data_dir, &InstanceCommand::Quit))
+                    .is_ok_and(|reply| reply.ok)
+                {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while instance_pid.is_some_and(is_process_alive) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                let report = desktop_install::uninstall(&desktop_install::UninstallOptions {
+                    install_dir,
+                    keep_binaries,
+                })?;
+                println!("{}", report.render(args.json)?);
+                return Ok(());
             }
             other => {
                 let output = runtime.block_on(cli::execute_subcommand_with_format(

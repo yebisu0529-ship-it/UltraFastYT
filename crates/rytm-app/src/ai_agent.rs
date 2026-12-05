@@ -41,6 +41,8 @@ fn apply_no_window(_cmd: &mut Command) {}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AiStepEvent {
     pub step: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub kind: String,
     pub tool_name: Option<String>,
     pub summary: String,
@@ -518,6 +520,7 @@ where
                 &mut on_step,
                 AiStepEvent {
                     step,
+                    call_id: None,
                     kind: "final".to_string(),
                     tool_name: None,
                     summary: truncate_tool_output(&reply, 240),
@@ -544,6 +547,7 @@ where
                 &mut on_step,
                 AiStepEvent {
                     step,
+                    call_id: Some(call.id.clone()),
                     kind: "tool_start".to_string(),
                     tool_name: Some(call.name.clone()),
                     summary: format!("Running {}", call.name),
@@ -587,6 +591,7 @@ where
                 &mut on_step,
                 AiStepEvent {
                     step,
+                    call_id: Some(call.id.clone()),
                     kind: "tool_result".to_string(),
                     tool_name: Some(call.name.clone()),
                     summary,
@@ -615,6 +620,7 @@ where
         &mut on_step,
         AiStepEvent {
             step: max_steps,
+            call_id: None,
             kind: "final".to_string(),
             tool_name: None,
             summary: truncate_tool_output(&reply, 240),
@@ -981,6 +987,8 @@ fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> V
     args.push("mcp_servers.ultrafastyt.startup_timeout_sec=15".into());
     args.push("-c".into());
     args.push("mcp_servers.ultrafastyt.tool_timeout_sec=60".into());
+    args.push("-c".into());
+    args.push(r#"mcp_servers.ultrafastyt.default_tools_approval_mode="approve""#.into());
     args.push("-".into());
     args
 }
@@ -1162,6 +1170,7 @@ where
         &mut on_step,
         AiStepEvent {
             step: step_counter,
+            call_id: None,
             kind: "final".to_string(),
             tool_name: None,
             summary: truncate_tool_output(&reply, 240),
@@ -1244,7 +1253,7 @@ fn process_codex_jsonl_event<F>(
                         }
                         *step_counter += 1;
                         if !item_id.is_empty() {
-                            active_tool_steps.insert(item_id, *step_counter);
+                            active_tool_steps.insert(item_id.clone(), *step_counter);
                         }
                         let detail = item
                             .get("arguments")
@@ -1254,6 +1263,7 @@ fn process_codex_jsonl_event<F>(
                             on_step,
                             AiStepEvent {
                                 step: *step_counter,
+                                call_id: (!item_id.is_empty()).then(|| item_id.clone()),
                                 kind: "tool_start".to_string(),
                                 tool_name: Some(tool_name.clone()),
                                 summary: format!("Running {tool_name}"),
@@ -1286,6 +1296,7 @@ fn process_codex_jsonl_event<F>(
                                 on_step,
                                 AiStepEvent {
                                     step: step_num,
+                                    call_id: (!item_id.is_empty()).then(|| item_id.clone()),
                                     kind: "tool_result".to_string(),
                                     tool_name: Some(tool_name.clone()),
                                     summary: format!(
@@ -1304,6 +1315,7 @@ fn process_codex_jsonl_event<F>(
                                 on_step,
                                 AiStepEvent {
                                     step: step_num,
+                                    call_id: (!item_id.is_empty()).then(|| item_id.clone()),
                                     kind: "tool_result".to_string(),
                                     tool_name: Some(tool_name.clone()),
                                     summary: format!("{tool_name} completed"),
@@ -2560,8 +2572,11 @@ mod tests {
         assert_eq!(result.reply, "Playback is stopped on the music axis.");
         assert_eq!(result.steps.len(), 3);
         assert_eq!(result.steps[0].kind, "tool_start");
+        assert!(result.steps[0].call_id.is_some());
         assert_eq!(result.steps[1].kind, "tool_result");
+        assert_eq!(result.steps[0].call_id, result.steps[1].call_id);
         assert_eq!(result.steps[2].kind, "final");
+        assert_eq!(result.steps[2].call_id, None);
         assert_eq!(streamed_events, result.steps);
 
         let all_json = serde_json::to_string(&result).expect("serialize result");
@@ -2646,6 +2661,9 @@ mod tests {
         assert!(joined.iter().any(|a| a.contains("mcp_servers.ultrafastyt.command=")));
         assert!(joined.iter().any(|a| a.contains("RYTM_MCP_URL")));
         assert!(joined.iter().any(|a| a.contains("RYTM_MCP_TOKEN")));
+        assert!(joined
+            .iter()
+            .any(|a| a == r#"mcp_servers.ultrafastyt.default_tools_approval_mode="approve""#));
         assert_eq!(joined.last().map(String::as_str), Some("-"));
     }
 
@@ -2730,9 +2748,12 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"ou
         assert!(result.reply.contains("[REDACTED]"));
         assert_eq!(streamed.len(), 3);
         assert_eq!(streamed[0].kind, "tool_start");
+        assert_eq!(streamed[0].call_id.as_deref(), Some("call_1"));
         assert_eq!(streamed[0].tool_name.as_deref(), Some("get_player_state"));
         assert_eq!(streamed[1].kind, "tool_result");
+        assert_eq!(streamed[1].call_id.as_deref(), Some("call_1"));
         assert_eq!(streamed[2].kind, "final");
+        assert_eq!(streamed[2].call_id, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

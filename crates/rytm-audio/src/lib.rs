@@ -23,6 +23,7 @@ pub mod engine;
 pub mod fft;
 pub mod gapless;
 pub mod meter;
+pub(crate) mod time_stretch;
 pub mod wasapi_excl;
 
 pub use decoder::{DecodedSource, DecoderDescription, ResamplerKind, UrlRefreshFn};
@@ -43,7 +44,8 @@ pub enum AudioError {
     Unsupported(String),
     #[error("decode error: {0}")]
     Decode(String),
-    #[error("ffmpeg not found on PATH or %USERPROFILE%\\.raea\\bin")]
+    #[cfg_attr(windows, error("ffmpeg not found on PATH or %USERPROFILE%\\.raea\\bin"))]
+    #[cfg_attr(not(windows), error("ffmpeg not found on PATH or in common install locations"))]
     FfmpegUnavailable,
     #[error("ffmpeg failed: {0}")]
     Ffmpeg(String),

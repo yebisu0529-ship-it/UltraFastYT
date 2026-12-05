@@ -1,6 +1,6 @@
 //! Command-line interface for `rytm` (RustYouTubeMusic) and `ryt` (RustYoutube).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -154,6 +154,37 @@ pub enum CliCommand {
     Ui {
         #[command(subcommand)]
         action: UiCliAction,
+    },
+    /// Add UltraFastYT to the Start Menu or application menu.
+    Install {
+        /// Install root (default: `%LOCALAPPDATA%\RustYouTubeMusic`, `~/.local`,
+        /// or `~/Applications/UltraFastYT.app`).
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Register this executable where it is instead of copying it.
+        #[arg(long)]
+        in_place: bool,
+        /// Skip the Windows Desktop shortcut.
+        #[arg(long)]
+        no_desktop: bool,
+        /// Do not start UltraFastYT at sign-in (removes an earlier entry).
+        #[arg(long)]
+        no_startup: bool,
+        /// Skip adding the Windows `bin` folder to the user PATH.
+        #[arg(long)]
+        no_path: bool,
+        /// Provide the `rytm` command only, without `ryt`.
+        #[arg(long)]
+        music_only: bool,
+    },
+    /// Remove what `install` created; user settings and library are kept.
+    Uninstall {
+        /// Install root given to `install`, when it was not the default.
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Remove menu entries and registrations but keep installed files.
+        #[arg(long)]
+        keep_binaries: bool,
     },
 }
 
@@ -353,6 +384,10 @@ pub async fn execute_subcommand_with_format(
         }
         CliCommand::Mcp { .. } => Err(
             "`rytm mcp` runs the stdio JSON-RPC 2.0 server directly via `run_app` and cannot be executed as a forwarded subcommand"
+                .to_string(),
+        ),
+        CliCommand::Install { .. } | CliCommand::Uninstall { .. } => Err(
+            "`rytm install` and `rytm uninstall` run locally via `run_app` and cannot be executed as a forwarded subcommand"
                 .to_string(),
         ),
         CliCommand::Ai { prompt } => {

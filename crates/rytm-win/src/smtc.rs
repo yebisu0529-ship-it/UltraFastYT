@@ -98,7 +98,7 @@ impl SmtcController {
 
         let mut controls = MediaControls::new(PlatformConfig {
             display_name: "UltraFastYT",
-            dbus_name: "kodama",
+            dbus_name: "ultrafastyt",
             hwnd,
         })
         .map_err(|e| WinError::Smtc(format!("creating media controls failed: {e}")))?;

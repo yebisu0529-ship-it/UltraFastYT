@@ -33,40 +33,49 @@ UltraFastYT (`rytm`) is a native Windows YouTube Music & YouTube Cinema client. 
 
 ## Build
 
-Requirements: Windows 10 or 11, Rust stable with the MSVC toolchain, and the WebView2 runtime.
+Use stable Rust. Windows 10/11 needs the MSVC toolchain and WebView2. On Debian or Ubuntu, install the desktop and audio development libraries first.
 
-Music only build (`UltraFastYT.exe`):
+```sh
+sudo apt-get install pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev
+```
 
-```powershell
+```sh
+cargo build --release --workspace
 cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT
 ```
 
-Full dual axis build (`UltraFastYT.exe`):
+The first command builds both axes. The second builds Music only.
 
-```powershell
-cargo build --release --workspace
-```
+## Install and uninstall
 
-## Install
+### Windows
 
-One line install from GitHub Releases:
+Install from GitHub Releases, or run the repository installer after building locally.
 
 ```powershell
 irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.ps1 | iex
+.\install.ps1 -Local
+.\install.ps1 -Archive .\RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip
+.\UltraFastYT.exe install
 ```
 
-Or download `install.ps1` and run it with options:
+`-Local` uses `target\release`. Add `-SourceDir <DIR>` to use another build folder. The standalone executable can install itself with `install`. The PowerShell installer supports `-MusicOnly`, `-Version`, `-InstallDir`, `-NoPath`, `-NoStartup`, and `-NoDesktop`. It verifies release ZIPs against `SHA256SUMS.txt`.
 
-```powershell
-.\install.ps1                        # full install with PATH and startup entry
-.\install.ps1 -MusicOnly             # music only binaries
-.\install.ps1 -NoPath -NoStartup     # no PATH edit, no startup entry
-.\install.ps1 -InstallDir D:\Apps\rytm
-.\install.ps1 -Version 0.1.0
-.\install.ps1 -Uninstall             # remove an existing install
+Uninstall **UltraFastYT** from Windows Installed apps, or run `& "$env:LOCALAPPDATA\RustYouTubeMusic\uninstall.ps1"`. For a custom location, pass `-InstallDir <DIR>` to `uninstall.ps1`. Uninstall keeps your settings and library.
+
+### macOS and Linux
+
+```sh
+curl -fsSL https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.sh | bash
+bash install.sh --local
+bash install.sh --archive ./RustYouTubeMusic-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Binaries land in `%LOCALAPPDATA%\RustYouTubeMusic\bin` (user data remains in `%APPDATA%\RustYouTubeMusic` for upgrade compatibility). `install.ps1` (canonical source in `scripts/install.ps1`) stages and unpacks inside `%LOCALAPPDATA%\RustYouTubeMusic\.staging-*` (never writing executables to `%TEMP%`), verifies `SHA256SUMS.txt`, gracefully closes running `UltraFastYT`/`rytm`/`ryt` processes before upgrading, creates Desktop and Start Menu `UltraFastYT.lnk` shortcuts with a normal visible window (never hidden or minimized), and registers `UltraFastYT.exe` for startup unless `-NoStartup` is passed. `uninstall.ps1` removes the binaries, shortcuts, PATH entry, and startup registry key.
+`--local` uses `target/release` from the repository. You can pass a build or extracted package directory with `--local DIR`. Choose the archive for your system and CPU. The installer verifies downloads against `SHA256SUMS.txt` and also accepts `--version`, `--install-dir`, `--musiconly`, `--no-startup`, and `--no-path`.
+
+On macOS the app appears in `~/Applications`. On Linux the launcher appears in the applications menu. Both install `rytm` and, in the full build, `ryt` in `~/.local/bin` by default.
+
+Run `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` to uninstall. If you used `--install-dir`, run `bash <DIR>/uninstall.sh`, or pass the same directory to `bash install.sh --uninstall --install-dir <DIR>`. Uninstall keeps your settings and library.
 
 ## CLI
 
@@ -204,9 +213,9 @@ CLI and IPC details: [docs/API_CONTRACT.md](docs/API_CONTRACT.md)
 
 ## Packaging and release
 
-`scripts/package.ps1` builds the release binaries, stages `README.md`, `README.ja.md`, `LICENSE`, `install.ps1`, and `uninstall.ps1`, then creates `dist/RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip` and `dist/SHA256SUMS.txt`. Add `-MusicOnly` to package the music only build, or `-SkipBuild` to reuse existing `target\release` binaries.
+Use `scripts/package.ps1` on Windows or `bash scripts/package-unix.sh` on macOS and Linux. They write the release archive and `SHA256SUMS.txt` under `dist/`. Use `-MusicOnly` or `--musiconly` to package the Music build.
 
-Pushing a `v*` tag runs `.github/workflows/release.yml` on `windows-latest`: `cargo test --workspace`, `scripts/package.ps1`, and upload of the release ZIP plus `SHA256SUMS.txt`.
+Pushing a `v*` tag builds full and Music-only archives for Windows x64, macOS Apple silicon and Intel, and Linux x64. The release job publishes the archives, the merged checksums, and standalone installer scripts.
 
 ## License
 

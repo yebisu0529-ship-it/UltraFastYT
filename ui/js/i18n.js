@@ -144,6 +144,7 @@
       audio_device: "Output Device",
       wasapi_exclusive: "WASAPI Exclusive Mode",
       wasapi_exclusive_desc: "Bit-exact exclusive hardware audio output on Windows (falls back to Shared if busy).",
+      audio_exclusive_active: "WASAPI Exclusive",
       signal_path_title: "Signal Path",
       lufs_momentary: "Momentary",
       lufs_short_term: "Short-Term",
@@ -187,6 +188,23 @@
       yt_empty_subs: "No channel subscriptions yet. Subscribe from any video.",
       yt_empty_later: "Watch Later queue is empty.",
       yt_disabled_msg: "YouTube Cinema axis is disabled in settings or build flags.",
+      yt_settings: "Settings",
+      yt_playback_speed: "Playback speed",
+      yt_speed_normal: "Normal",
+      yt_subtitles_off: "Off",
+      yt_subtitles_none: "Unavailable",
+      yt_next_video: "Next (Shift+N)",
+      yt_exit_fullscreen: "Exit Fullscreen",
+      yt_stats_for_nerds: "Stats for nerds",
+      yt_ab_loop: "A-B Loop",
+      yt_ab_off: "Off",
+      yt_copy_url: "Copy video URL",
+      yt_copy_url_time: "Copy video URL at current time",
+      yt_copied: "Copied to clipboard",
+      yt_back: "Back",
+      yt_on: "On",
+      yt_off: "Off",
+      yt_theater_exit: "Default view",
       cmd_placeholder: "Search Music, Library, YouTube, actions, or paste URL...",
       cmd_palette_input_aria: "Search or paste a URL",
       cmd_url_play: "Play pasted URL directly",
@@ -255,6 +273,7 @@
       "auth.dpapi_note": "Official Google sign-in runs inside UltraFastYT's isolated WebView2 window. Session credentials are encrypted locally via Windows DPAPI and never access external browser cookies.",
       "auth.opening_login": "Opening isolated YouTube Music sign-in window...",
       "auth.preview_sign_in_toast": "Preview mode: signed in as Yebisu (Premium). Desktop app opens an isolated WebView2 window encrypted via DPAPI.",
+      "auth.switch_account_desktop_only": "Switch Account requires the native desktop window (isolated WebView2).",
       "auth.toast_signed_in": "Signed in to YouTube Music as {name}.",
       "auth.toast_signed_in_premium": "Signed in as {name} · YouTube Music Premium",
       "auth.toast_signed_out": "Signed out of YouTube Music.",
@@ -477,6 +496,12 @@
       ai_clear_chat: "Clear",
       ai_running: "Running…",
       ai_working: "Working…",
+      ai_trace_running: "Working · {tool} ({count})",
+      ai_trace_summary: "{count} actions",
+      ai_trace_summary_errors: "{count} actions · {errors} failed",
+      ai_trace_status_running: "Running",
+      ai_trace_status_ok: "Done",
+      ai_trace_status_error: "Error",
       ai_role_you: "You",
       ai_role_copilot: "Copilot",
       ai_empty_title: "Welcome to UltraFastYT AI Copilot",
@@ -733,6 +758,7 @@
       audio_device: "出力デバイス",
       wasapi_exclusive: "WASAPI 排他モード",
       wasapi_exclusive_desc: "Windowsでビットパーフェクトな排他オーディオ出力を行います（使用中は自動で共有モードへ切替）。",
+      audio_exclusive_active: "WASAPI Exclusive",
       signal_path_title: "シグナルパス",
       lufs_momentary: "瞬間ラウドネス",
       lufs_short_term: "短期ラウドネス",
@@ -776,6 +802,23 @@
       yt_empty_subs: "登録チャンネルはまだありません。動画から登録できます。",
       yt_empty_later: "「後で見る」は空です。",
       yt_disabled_msg: "YouTubeシネマ軸は設定またはビルドオプションで無効化されています。",
+      yt_settings: "設定",
+      yt_playback_speed: "再生速度",
+      yt_speed_normal: "標準",
+      yt_subtitles_off: "オフ",
+      yt_subtitles_none: "字幕なし",
+      yt_next_video: "次の動画 (Shift+N)",
+      yt_exit_fullscreen: "全画面を終了",
+      yt_stats_for_nerds: "詳細統計情報",
+      yt_ab_loop: "A-B ループ",
+      yt_ab_off: "オフ",
+      yt_copy_url: "動画の URL をコピー",
+      yt_copy_url_time: "現時点の動画の URL をコピー",
+      yt_copied: "クリップボードにコピーしました",
+      yt_back: "戻る",
+      yt_on: "オン",
+      yt_off: "オフ",
+      yt_theater_exit: "デフォルト表示",
       cmd_placeholder: "Music・ライブラリ・YouTube・操作を検索、URL貼付で即再生...",
       cmd_palette_input_aria: "検索またはURLを貼り付け",
       cmd_url_play: "貼り付けたURLを再生",
@@ -844,6 +887,7 @@
       "auth.dpapi_note": "公式 Google ログインは UltraFastYT 専用の分離 WebView2 ウィンドウで行われます。認証情報は Windows DPAPI でローカル暗号化され、外部ブラウザの Cookie には一切アクセスしません。",
       "auth.opening_login": "YouTube Music 公式ログインウィンドウを開いています...",
       "auth.preview_sign_in_toast": "プレビューモード: Yebisu (Premium) としてログインしました。デスクトップ版では分離 WebView2 + DPAPI で公式ログインします。",
+      "auth.switch_account_desktop_only": "アカウント切替はデスクトップアプリ（分離 WebView2）で利用できます。",
       "auth.toast_signed_in": "{name} として YouTube Music にログインしました。",
       "auth.toast_signed_in_premium": "{name} としてログインしました · YouTube Music Premium",
       "auth.toast_signed_out": "YouTube Music からログアウトしました。",
@@ -1066,6 +1110,12 @@
       ai_clear_chat: "履歴をクリア",
       ai_running: "実行中…",
       ai_working: "処理中…",
+      ai_trace_running: "処理中 · {tool} ({count}件)",
+      ai_trace_summary: "実行内容 ({count}件)",
+      ai_trace_summary_errors: "実行内容 ({count}件・エラー {errors}件)",
+      ai_trace_status_running: "実行中",
+      ai_trace_status_ok: "完了",
+      ai_trace_status_error: "エラー",
       ai_role_you: "あなた",
       ai_role_copilot: "コパイロット",
       ai_empty_title: "UltraFastYT AIコパイロットへようこそ",
@@ -1182,6 +1232,74 @@
     }
   };
 
+  function detectPlatform() {
+    if (typeof navigator === "undefined") return "windows";
+    const id = `${navigator.platform || ""} ${navigator.userAgent || ""}`;
+    if (/Win32|Win64|Windows/.test(id)) return "windows";
+    if (/Mac/.test(id)) return "mac";
+    if (/Linux|X11|BSD/.test(id)) return "linux";
+    return "windows";
+  }
+
+  const NATIVE_STACK = {
+    mac: { audio: "CoreAudio", webview: "WKWebView", vaultEn: "the macOS Keychain", vaultJa: " macOS のキーチェーン" },
+    linux: { audio: "ALSA", webview: "WebKitGTK", vaultEn: "the system keyring", vaultJa: "システムキーリング" }
+  };
+
+  // rytm-win falls back to an owner-only key file when the OS keyring is unavailable, so no string may promise the keyring alone.
+  function nonWindowsCopy({ audio, webview, vaultEn, vaultJa }) {
+    const keyEn = `the key is kept in ${vaultEn}, or in an owner-only file if that is unavailable`;
+    const keyJa = `暗号鍵は${vaultJa}（利用できない場合は所有者限定ファイル）に保管されます`;
+    return {
+      en: {
+        wasapi_exclusive: "Exclusive Mode (Windows only)",
+        wasapi_exclusive_desc: `Bit-exact exclusive output requires Windows. This system plays through shared ${audio} output.`,
+        audio_exclusive_active: "Exclusive",
+        audio_device_default: `System Default (${audio})`,
+        "auth.source_webview": `${webview} · Encrypted locally`,
+        "auth.dpapi_note": `Official Google sign-in runs inside UltraFastYT's own ${webview} window and never accesses external browser cookies. Session credentials are encrypted locally; ${keyEn}.`,
+        "auth.preview_sign_in_toast": `Preview mode: signed in as Yebisu (Premium). Desktop app opens its own ${webview} window and encrypts the session locally.`,
+        "auth.switch_account_desktop_only": `Switch Account requires the native desktop window (${webview}).`,
+        "cloud.gate_desc": `Sign in directly to YouTube Music using UltraFastYT's own ${webview} window to sync Liked Songs, Cloud Playlists, Listening History, and personalized recommendations.`,
+        "cloud.pill_webview": `Dedicated ${webview} Window`,
+        "cloud.pill_dpapi": "Encrypted Local Storage",
+        ai_onboard_openai_title: "③ Official OpenAI API Key (Encrypted Locally)",
+        ai_onboard_openai_desc: `Paste your OpenAI Platform key once. It is encrypted locally; ${keyEn}.`,
+        ai_provider_openai_oauth_hint: "Direct browser OAuth 2.0 + PKCE (auth.openai.com), stored encrypted on this computer.",
+        ai_provider_openrouter_hint: "Click the button below to log in in your browser. PKCE keeps your session safe and credentials are stored encrypted on this computer.",
+        ai_provider_openai_api_label: "Official OpenAI API Key (Encrypted Locally)",
+        ai_provider_openai_api_hint: `Your API key is encrypted locally and never shared with external apps; ${keyEn}.`
+      },
+      ja: {
+        wasapi_exclusive: "排他モード（Windows 専用）",
+        wasapi_exclusive_desc: `ビットパーフェクトな排他出力には Windows が必要です。この環境では ${audio} の共有出力で再生します。`,
+        audio_exclusive_active: "排他モード",
+        audio_device_default: `システム既定 (${audio})`,
+        "auth.source_webview": `${webview} · ローカル暗号化`,
+        "auth.dpapi_note": `公式 Google ログインは UltraFastYT 専用の ${webview} ウィンドウで行われ、外部ブラウザの Cookie には一切アクセスしません。認証情報はローカル暗号化され、${keyJa}。`,
+        "auth.preview_sign_in_toast": `プレビューモード: Yebisu (Premium) としてログインしました。デスクトップ版では専用の ${webview} ウィンドウで公式ログインし、セッションをローカル暗号化します。`,
+        "auth.switch_account_desktop_only": `アカウント切替はデスクトップアプリ（${webview}）で利用できます。`,
+        "cloud.gate_desc": `UltraFastYT 専用の ${webview} ウィンドウから公式 YouTube Music にログインし、高評価した曲・プレイリスト・再生履歴・おすすめホームをシームレスに同期します。`,
+        "cloud.pill_webview": `専用 ${webview} ウィンドウ`,
+        "cloud.pill_dpapi": "ローカル暗号化保存",
+        ai_onboard_openai_oauth_desc: "内蔵ローカル PKCE サーバーで auth.openai.com に直接ブラウザログインし、ローカル暗号化して保存します。",
+        ai_onboard_openai_title: "③ OpenAI API キーを使う（ローカル暗号化）",
+        ai_onboard_openai_desc: `OpenAI の API キーを1回入力するだけ。ローカル暗号化され、${keyJa}。`,
+        ai_provider_openai_oauth_hint: "内蔵ローカル PKCE サーバーで OpenAI に直接 OAuth 2.0 ログインし、トークンをこの PC にローカル暗号化保存します。",
+        ai_provider_openrouter_hint: "下のボタンを押してブラウザでログインするだけで完了します。PKCE を使い、認証情報はこの PC にローカル暗号化保存されます。",
+        ai_provider_openai_api_label: "OpenAI 公式 API キー（ローカル暗号化保存）",
+        ai_provider_openai_api_hint: `入力したキーはローカル暗号化され、外部アプリには共有されません。${keyJa}。`
+      }
+    };
+  }
+
+  const platform = detectPlatform();
+  if (NATIVE_STACK[platform]) {
+    const copy = nonWindowsCopy(NATIVE_STACK[platform]);
+    Object.assign(DICT.en, copy.en);
+    Object.assign(DICT.ja, copy.ja);
+  }
+
   const LOCALE_STORAGE_KEY = "rytm_locale";
 
   function detectLocale(pref) {
@@ -1263,6 +1381,7 @@
   }
 
   RYTM.i18n = {
+    platform,
     t,
     applyDom,
     setLocale,

@@ -33,40 +33,49 @@ UltraFastYT (`rytm`) はネイティブな Windows デスクトップ向け YouT
 
 ## ビルド
 
-要件: Windows 10 または 11、MSVC ツールチェーンの Rust stable、WebView2 ランタイム。
+Rust stable を使用します。Windows 10/11 では MSVC ツールチェーンと WebView2 が必要です。Debian・Ubuntu では、先にデスクトップと音声の開発用ライブラリを入れてください。
 
-Music 単体ビルド (`UltraFastYT.exe`):
+```sh
+sudo apt-get install pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev
+```
 
-```powershell
+```sh
+cargo build --release --workspace
 cargo build --release --no-default-features --features desktop -p rytm-app --bin UltraFastYT
 ```
 
-両軸フルビルド (`UltraFastYT.exe`):
+1 行目は Music と YouTube の両方、2 行目は Music 単体をビルドします。
 
-```powershell
-cargo build --release --workspace
-```
+## インストールとアンインストール
 
-## インストール
+### Windows
 
-GitHub Releases からのワンラインインストール:
+GitHub Releases からインストールできます。手元でビルドした場合は、リポジトリの `install.ps1` を使います。
 
 ```powershell
 irm https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.ps1 | iex
+.\install.ps1 -Local
+.\install.ps1 -Archive .\RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip
+.\UltraFastYT.exe install
 ```
 
-`install.ps1` をダウンロードしてオプション付きで実行する方法もあります:
+`-Local` は `target\release` を使います。別のビルドフォルダーは `-SourceDir <DIR>` で指定できます。単体の実行ファイルも `install` サブコマンドで導入できます。PowerShell 版では `-MusicOnly`、`-Version`、`-InstallDir`、`-NoPath`、`-NoStartup`、`-NoDesktop` を指定できます。リリースの ZIP は `SHA256SUMS.txt` で検証します。
 
-```powershell
-.\install.ps1                        # PATHとスタートアップ登録つきの通常インストール
-.\install.ps1 -MusicOnly             # Music単体バイナリ
-.\install.ps1 -NoPath -NoStartup     # PATH編集もスタートアップ登録もしない
-.\install.ps1 -InstallDir D:\Apps\rytm
-.\install.ps1 -Version 0.1.0
-.\install.ps1 -Uninstall             # 既存インストールを削除
+Windows の「インストールされているアプリ」から **UltraFastYT** を削除するか、`& "$env:LOCALAPPDATA\RustYouTubeMusic\uninstall.ps1"` を実行します。インストール先を変更した場合は `uninstall.ps1` に `-InstallDir <DIR>` を渡してください。設定とライブラリは保持されます。
+
+### macOS と Linux
+
+```sh
+curl -fsSL https://github.com/yebisu0529-ship-it/RustYouTubeMusic/releases/latest/download/install.sh | bash
+bash install.sh --local
+bash install.sh --archive ./RustYouTubeMusic-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-バイナリは `%LOCALAPPDATA%\RustYouTubeMusic\bin` に置かれます（ユーザー設定・DB・キャッシュは互換性維持のため `%APPDATA%\RustYouTubeMusic` を継続利用します）。`install.ps1`（正本は `scripts/install.ps1`）は `%LOCALAPPDATA%\RustYouTubeMusic\.staging-*` 内でダウンロードと展開を行い（`%TEMP%` へ実行ファイルを展開しません）、`SHA256SUMS.txt` を検証し、起動中の `UltraFastYT`/`rytm`/`ryt` を安全に終了してから差し替えます。デスクトップおよびスタートメニューの `UltraFastYT.lnk` は通常ウィンドウ（非表示・最小化なし）で作成され、`-NoStartup` を指定しない限り `UltraFastYT.exe` をスタートアップ登録します。`uninstall.ps1` はバイナリ、ショートカット、PATH 設定、スタートアップのレジストリキーを削除します。
+`--local` はリポジトリの `target/release` を使います。ビルド先や展開済みパッケージは `--local DIR` で指定できます。アーカイブは OS と CPU に合うものを選んでください。ダウンロードしたファイルは `SHA256SUMS.txt` で検証します。`--version`、`--install-dir`、`--musiconly`、`--no-startup`、`--no-path` も指定できます。
+
+macOS では `~/Applications`、Linux ではアプリケーションメニューから起動できます。コマンド `rytm` と、両軸版の `ryt` は既定で `~/.local/bin` に入ります。
+
+アンインストールは `bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"` を実行します。`--install-dir` を使った場合は `bash <DIR>/uninstall.sh` を実行するか、`bash install.sh --uninstall --install-dir <DIR>` に同じ場所を渡してください。設定とライブラリは保持されます。
 
 ## CLI コマンド
 
@@ -204,9 +213,9 @@ CLI と IPC の詳細は [docs/API_CONTRACT.md](docs/API_CONTRACT.md) を参照�
 
 ## パッケージングとリリース
 
-`scripts/package.ps1` がリリースバイナリをビルドし、`README.md`、`README.ja.md`、`LICENSE`、`install.ps1`、`uninstall.ps1` をステージして、`dist/RustYouTubeMusic-v0.1.0-x86_64-pc-windows-msvc.zip` と `dist/SHA256SUMS.txt` を作ります。`-MusicOnly` を付けると Music 単体ビルドをパッケージします。`-SkipBuild` で既存の `target\release` バイナリを再利用します。
+Windows では `scripts/package.ps1`、macOS と Linux では `bash scripts/package-unix.sh` を使います。アーカイブと `SHA256SUMS.txt` は `dist/` に出力されます。Music 単体版は `-MusicOnly` または `--musiconly` を指定します。
 
-`v*` タグの push で `.github/workflows/release.yml` が `windows-latest` 上で走ります。`cargo test --workspace`、`scripts/package.ps1` の順に実行し、リリース ZIP と `SHA256SUMS.txt` をアップロードします。
+`v*` タグを push すると、Windows x64、macOS の Apple silicon と Intel、Linux x64 向けに両軸版と Music 単体版をビルドします。リリースにはアーカイブ、統合したチェックサム、単体のインストール用スクリプトが公開されます。
 
 ## ライセンス
 

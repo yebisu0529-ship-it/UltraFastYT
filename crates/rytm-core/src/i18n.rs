@@ -1,9 +1,8 @@
 //! Locale detection and core localized labels.
 //!
 //! [`Locale::detect`] picks the UI language from the process environment
-//! (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`) and, on Windows, falls back
-//! to the user's default UI language via `GetUserDefaultUILanguage` (a
-//! direct kernel32 import, no extra dependency). [`Locale::resolve`]
+//! (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`) and can fall back to the
+//! user's system language preferences on Windows and macOS. [`Locale::resolve`]
 //! interprets the `locale` field of the config (`"auto"` or a language
 //! code). [`Locale::tr`] returns the core labels used by the tray menu and
 //! for error toasts.
@@ -86,8 +85,7 @@ impl Locale {
         }
     }
 
-    /// Auto-detect the locale: environment first, then the Windows UI
-    /// language, then English.
+    /// Auto-detect the locale from environment and system settings.
     pub fn detect() -> Locale {
         for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
             if let Ok(value) = std::env::var(key) {
@@ -98,6 +96,14 @@ impl Locale {
         }
         #[cfg(windows)]
         if windows_ui_language_is_japanese() {
+            return Locale::Ja;
+        }
+        #[cfg(target_os = "macos")]
+        if ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none())
+            && macos_ui_language_is_japanese()
+        {
             return Locale::Ja;
         }
         Locale::En
@@ -160,6 +166,24 @@ impl Locale {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_ui_language_is_japanese() -> bool {
+    let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+    else {
+        return false;
+    };
+    let languages = String::from_utf8_lossy(&output.stdout);
+    output.status.success()
+        && languages
+            .trim()
+            .strip_prefix('(')
+            .and_then(|list| list.strip_suffix(')'))
+            .and_then(|list| list.split(',').next())
+            .is_some_and(|first| first.trim().trim_matches('"').starts_with("ja"))
 }
 
 #[cfg(test)]

@@ -908,10 +908,7 @@
       showToast("info", t("auth.opening_login"));
       return;
     }
-    const msg = RYTM.i18n.getLocale() === "ja"
-      ? "アカウント切替はデスクトップアプリ（分離 WebView2）で利用できます。"
-      : "Switch Account requires the native desktop window (isolated WebView2).";
-    showToast("info", msg);
+    showToast("info", t("auth.switch_account_desktop_only"));
   }
 
   async function handleSignIn() {
@@ -1117,7 +1114,7 @@
     const homeDev = document.getElementById("homeTelemetryDevice");
     if (homeDev) {
       const devLabel = snap?.output_device || state.config?.audio_output_device || RYTM.i18n.t("audio_device_default");
-      homeDev.textContent = snap?.wasapi_exclusive_active ? `${devLabel} · WASAPI Exclusive` : devLabel;
+      homeDev.textContent = snap?.wasapi_exclusive_active ? `${devLabel} · ${RYTM.i18n.t("audio_exclusive_active")}` : devLabel;
     }
 
     const settingsSignal = document.getElementById("settingsSignalMount");
@@ -1371,6 +1368,9 @@
     }
     audioEl.loop = Boolean(snap.queue?.repeat === "one");
     audioEl.volume = snap.muted ? 0 : Math.max(0, Math.min(1, snap.volume ?? 0.85));
+    audioEl.preservesPitch = true;
+    audioEl.mozPreservesPitch = true;
+    audioEl.webkitPreservesPitch = true;
     audioEl.playbackRate = snap.playback_rate || 1.0;
     const playing = isPlayingSnapshot(snap);
     if (playing && audioEl.paused) {
@@ -2239,7 +2239,7 @@
     const sp = state.signalPath || state.snapshot?.signal_path || null;
     const lm = state.loudness || state.snapshot?.loudness || null;
     const devLabel = state.snapshot?.output_device || state.config?.audio_output_device || "Default";
-    const devText = state.snapshot?.wasapi_exclusive_active ? `${devLabel} · WASAPI Exclusive` : devLabel;
+    const devText = state.snapshot?.wasapi_exclusive_active ? `${devLabel} · ${RYTM.i18n.t("audio_exclusive_active")}` : devLabel;
 
     el.innerHTML = `
       <div class="hero-card" id="homeHeroCard">
@@ -3637,6 +3637,9 @@
     const auth = state.auth;
     const displayName = authDisplayName(auth);
     const subline = authSubline(auth);
+    const rawSource = auth.auth_source && auth.auth_source !== "none" ? auth.auth_source : "";
+    // The backend keeps "dpapi" in some source ids on every OS, which would read as a false claim off Windows.
+    const showRawSource = rawSource && (RYTM.i18n.platform === "windows" || !rawSource.includes("dpapi"));
 
     mount.innerHTML = `
       <div class="settings-account-card">
@@ -3659,7 +3662,7 @@
 
         <div class="settings-account-meta">
           <span class="tag-pill">${escapeHtml(t("auth.account_source"))}: ${escapeHtml(formatAuthSource(auth.auth_source))}</span>
-          ${auth.auth_source && auth.auth_source !== "none" ? `<span class="tag-pill mono">${escapeHtml(auth.auth_source)}</span>` : ""}
+          ${showRawSource ? `<span class="tag-pill mono">${escapeHtml(rawSource)}</span>` : ""}
           ${auth.signed_in ? `<span class="tag-pill ${auth.is_premium ? "accent" : ""}">${escapeHtml(auth.is_premium ? t("auth.premium") : t("auth.standard"))}</span>` : ""}
         </div>
 

@@ -5,7 +5,9 @@
 //! systems a failing attribute is logged as a warning. The call only fails
 //! when *both* attributes are rejected (no usable DWM at all).
 
-use crate::error::{WinError, WinResult};
+#[cfg(windows)]
+use crate::error::WinError;
+use crate::error::WinResult;
 
 /// Applies the KODAMA backdrop to a top-level window:
 ///

@@ -34,6 +34,8 @@ use rytm_win::{
 use serde::Deserialize;
 #[cfg(feature = "desktop")]
 use tao::dpi::{LogicalSize, PhysicalSize};
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+use tao::event::StartCause;
 #[cfg(feature = "desktop")]
 use tao::event::{Event, WindowEvent};
 #[cfg(feature = "desktop")]
@@ -535,17 +537,10 @@ pub fn run_desktop(
     };
 
     let tray_locale = TrayLocale::from_code(backend.resolved_locale().code());
-    let tray = if cfg.no_tray {
-        None
-    } else {
-        match TrayController::new(tray_locale) {
-            Ok(ctrl) => Some(ctrl),
-            Err(err) => {
-                tracing::warn!(error = %err, "tray icon unavailable; continuing without tray");
-                None
-            }
-        }
-    };
+    #[cfg(not(target_os = "macos"))]
+    let tray = (!cfg.no_tray).then(|| create_tray(tray_locale)).flatten();
+    #[cfg(target_os = "macos")]
+    let mut tray = None;
 
     let hotkeys = match HotkeyController::new() {
         Ok(ctrl) => Some(ctrl),
@@ -564,7 +559,9 @@ pub fn run_desktop(
 
     let data_dir = cfg.data_dir;
     let no_tray = cfg.no_tray;
+    #[cfg(not(target_os = "macos"))]
     let auth_data_dir = data_dir.join("webview-auth");
+    #[cfg(not(target_os = "macos"))]
     let mut auth_web_context: Option<WebContext> = None;
     let mut login_window: Option<(Window, WebView, WindowId)> = None;
     let mut last_login_poll = Instant::now();
@@ -587,6 +584,27 @@ pub fn run_desktop(
         }
 
         match event {
+            #[cfg(target_os = "macos")]
+            Event::NewEvents(StartCause::Init) if !no_tray => {
+                tray = create_tray(tray_locale);
+            }
+            #[cfg(target_os = "macos")]
+            Event::Reopen {
+                has_visible_windows,
+                ..
+            } if !has_visible_windows || !is_visible => {
+                show_or_wake_window(
+                    &window,
+                    &mut webview,
+                    &mut main_web_ctx,
+                    &mut is_visible,
+                    bound_port,
+                    &token,
+                    &backend,
+                    is_mini,
+                    &proxy,
+                );
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,
@@ -638,7 +656,9 @@ pub fn run_desktop(
                     let locale_code = backend.resolved_locale().code();
                     let _ = open_or_focus_login_window(
                         target,
+                        #[cfg(not(target_os = "macos"))]
                         &mut auth_web_context,
+                        #[cfg(not(target_os = "macos"))]
                         &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
@@ -650,7 +670,9 @@ pub fn run_desktop(
                     let locale_code = backend.resolved_locale().code();
                     if open_or_focus_login_window(
                         target,
+                        #[cfg(not(target_os = "macos"))]
                         &mut auth_web_context,
+                        #[cfg(not(target_os = "macos"))]
                         &auth_data_dir,
                         &mut login_window,
                         &mut last_login_poll,
@@ -662,11 +684,16 @@ pub fn run_desktop(
                     }
                 }
                 DesktopSignal::ClearAuthWebView => {
-                    if let Some((_, wv, _)) = login_window.take() {
-                        let _ = wv.clear_all_browsing_data();
+                    #[cfg(target_os = "macos")]
+                    drop(login_window.take());
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        if let Some((_, wv, _)) = login_window.take() {
+                            let _ = wv.clear_all_browsing_data();
+                        }
+                        let _ = std::fs::remove_dir_all(&auth_data_dir);
+                        auth_web_context = None;
                     }
-                    let _ = std::fs::remove_dir_all(&auth_data_dir);
-                    auth_web_context = None;
                     awaiting_account_switch = false;
                     switch_seen_away = false;
                 }
@@ -1042,9 +1069,22 @@ pub fn run_desktop(
 }
 
 #[cfg(feature = "desktop")]
+fn create_tray(locale: TrayLocale) -> Option<TrayController> {
+    match TrayController::new(locale) {
+        Ok(ctrl) => Some(ctrl),
+        Err(err) => {
+            tracing::warn!(error = %err, "tray icon unavailable; continuing without tray");
+            None
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
 fn open_or_focus_login_window(
     target: &EventLoopWindowTarget<DesktopEvent>,
+    #[cfg(not(target_os = "macos"))]
     auth_web_context: &mut Option<WebContext>,
+    #[cfg(not(target_os = "macos"))]
     auth_data_dir: &Path,
     login_window: &mut Option<(Window, WebView, WindowId)>,
     last_login_poll: &mut Instant,
@@ -1097,20 +1137,25 @@ fn open_or_focus_login_window(
     }
 
     // Keep the native WebView user agent so Google Sign-In never blocks the flow.
-    let ctx = auth_web_context.get_or_insert_with(|| WebContext::new(Some(auth_data_dir.to_path_buf())));
-    let builder = WebViewBuilder::new_with_web_context(ctx).with_url(&login_url);
-    match build_platform_webview(builder, &win)
-    {
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        let ctx = auth_web_context
+            .get_or_insert_with(|| WebContext::new(Some(auth_data_dir.to_path_buf())));
+        WebViewBuilder::new_with_web_context(ctx)
+    };
+    #[cfg(target_os = "macos")]
+    let builder = WebViewBuilder::new().with_incognito(true);
+    match build_platform_webview(builder.with_url(&login_url), &win) {
         Ok(wv) => {
             let win_id = win.id();
             win.set_focus();
             *last_login_poll = Instant::now();
             *login_window = Some((win, wv, win_id));
-            tracing::info!("opened isolated WebView2 login window for YouTube Music");
+            tracing::info!("opened isolated login webview for YouTube Music");
             true
         }
         Err(err) => {
-            tracing::error!(error = %err, "failed to build isolated login WebView2");
+            tracing::error!(error = %err, "failed to build isolated login webview");
             false
         }
     }
