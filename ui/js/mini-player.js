@@ -12,11 +12,18 @@
       this.enabled = false;
       this.progress = 0;
       this.durationMs = 0;
+      this.positionMs = 0;
+      this.lastSyncAt = 0;
+      this.lastSyncEpoch = null;
+      this.currentMediaId = null;
+      this.isPlaying = false;
+      this.playbackRate = 1;
       this.bars = new Array(32).fill(0.35).map((_, i) => 0.25 + 0.65 * Math.abs(Math.sin(i * 0.45) * Math.cos(i * 0.19)));
       this.liveBands = new Float32Array(32);
       this.hooks = {};
       this.lastSnapshot = null;
       this.unsubI18n = null;
+      this.waveResizeObserver = null;
     }
 
     init(hooks = {}) {
@@ -34,9 +41,49 @@
       this.canvas?.addEventListener("click", (e) => {
         if (!this.durationMs || !hooks.seek) return;
         const rect = this.canvas.getBoundingClientRect();
+        if (rect.width <= 0) return;
         const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        hooks.seek(ratio * this.durationMs);
+        const targetMs = ratio * this.durationMs;
+        this.positionMs = targetMs;
+        this.lastSyncAt = Date.now();
+        this.updateTimeDisplay(targetMs);
+        hooks.seek(targetMs);
       });
+
+      this.canvas?.addEventListener("keydown", (e) => {
+        if (!this.durationMs || !hooks.seek) return;
+        let nextMs = null;
+        const curMs = this.resolveLivePositionMs();
+        if (e.key === "ArrowLeft") {
+          nextMs = Math.max(0, curMs - 5000);
+        } else if (e.key === "ArrowRight") {
+          nextMs = Math.min(this.durationMs, curMs + 5000);
+        } else if (e.key === "Home") {
+          nextMs = 0;
+        } else if (e.key === "End") {
+          nextMs = this.durationMs;
+        }
+        if (nextMs === null) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.positionMs = nextMs;
+        this.lastSyncAt = Date.now();
+        this.updateTimeDisplay(nextMs);
+        this.drawWave();
+        hooks.seek(nextMs);
+      });
+
+      if (this.canvas && typeof ResizeObserver !== "undefined") {
+        if (this.waveResizeObserver) {
+          try { this.waveResizeObserver.disconnect(); } catch (_) {}
+        }
+        this.waveResizeObserver = new ResizeObserver(() => {
+          if (this.syncCanvasSize() && this.enabled) {
+            this.drawWave();
+          }
+        });
+        this.waveResizeObserver.observe(this.canvas);
+      }
 
       window.addEventListener("rytm:mini", (e) => {
         this.setEnabled(Boolean(e && e.detail && e.detail.enabled), { notifyIpc: false });
@@ -52,19 +99,90 @@
     }
 
     applyStaticI18n() {
-      const expandArt = document.getElementById("miniExpandArtBtn");
-      const likeBtn = document.getElementById("miniLikeBtn");
-      const handoffBtn = document.getElementById("miniHandoffBtn");
-      const expandBtn = document.getElementById("miniExpandBtn");
-      if (expandArt) expandArt.title = tr("mini_expand", "Expand");
-      if (likeBtn) likeBtn.title = tr("mini_like", "Like");
-      if (handoffBtn) handoffBtn.title = tr("cmd_switch_axis", "Switch Axis");
-      if (expandBtn) expandBtn.title = tr("mini_expand_window", "Expand Window");
+      const bindings = [
+        ["miniExpandArtBtn", "mini_expand", "Expand"],
+        ["miniPrevBtn", "dock_prev", "Previous"],
+        ["miniPlayBtn", "dock_play_pause", "Play / Pause (Space)"],
+        ["miniNextBtn", "dock_next", "Next"],
+        ["miniLikeBtn", "mini_like", "Like"],
+        ["miniHandoffBtn", "cmd_switch_axis", "Switch Axis"],
+        ["miniExpandBtn", "mini_expand_window", "Expand Window"]
+      ];
+      for (const [id, key, fallback] of bindings) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const label = tr(key, fallback);
+        el.title = label;
+        el.setAttribute("aria-label", label);
+      }
+      if (this.canvas) {
+        this.canvas.setAttribute("aria-label", tr("dock_seek_aria", "Seek timeline"));
+      }
       if (!this.lastSnapshot) {
         const title = document.getElementById("miniTitle");
         const artist = document.getElementById("miniArtist");
         if (title) title.textContent = tr("mini_select_track", "Select a track");
         if (artist) artist.textContent = tr("mini_ready", "Ready");
+      }
+    }
+
+    syncCanvasSize() {
+      if (!this.canvas) return false;
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.round(rect.width * dpr));
+      const h = Math.max(1, Math.round(rect.height * dpr));
+      if (this.canvas.width !== w || this.canvas.height !== h) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+      }
+      return true;
+    }
+
+    readFallbackAudioPosMs(snapshot, useVideo) {
+      if (useVideo) return null;
+      const audioEl = document.getElementById("fallbackAudio");
+      if (!audioEl || audioEl.error || audioEl.readyState < 1 || !Number.isFinite(audioEl.currentTime)) {
+        return null;
+      }
+      const engine = snapshot && typeof snapshot.audio_engine === "string" ? snapshot.audio_engine : "";
+      const browserEngine = engine === "browser-html5" || engine === "webview";
+      if (!browserEngine && audioEl.paused && audioEl.currentTime <= 0) {
+        return null;
+      }
+      return Math.max(0, Math.round(audioEl.currentTime * 1000));
+    }
+
+    resolveLivePositionMs() {
+      const snap = this.lastSnapshot;
+      const axis = snap ? this.readSnapshotAxis(snap) : "music";
+      const track = snap ? snap.current_track || null : null;
+      const video = snap ? snap.current_video || null : null;
+      const useVideo = Boolean(video && (axis === "youtube" || !track));
+      const audioMs = this.readFallbackAudioPosMs(snap, useVideo);
+      if (audioMs !== null) {
+        return this.durationMs > 0 ? Math.min(this.durationMs, audioMs) : audioMs;
+      }
+      let posMs = this.positionMs || 0;
+      if (this.isPlaying && this.lastSyncAt > 0) {
+        posMs += Math.max(0, Date.now() - this.lastSyncAt) * (this.playbackRate || 1);
+      }
+      return this.durationMs > 0 ? Math.min(this.durationMs, Math.max(0, posMs)) : Math.max(0, posMs);
+    }
+
+    updateTimeDisplay(posMs) {
+      const clampedMs = this.durationMs > 0 ? Math.min(this.durationMs, Math.max(0, posMs || 0)) : Math.max(0, posMs || 0);
+      this.progress = this.durationMs > 0 ? Math.min(1, clampedMs / this.durationMs) : 0;
+      const time = document.getElementById("miniTime");
+      if (time) time.textContent = formatTime(clampedMs);
+      if (this.canvas) {
+        const durSec = Math.max(0, Math.round((this.durationMs || 0) / 1000));
+        const curSec = Math.max(0, Math.round(clampedMs / 1000));
+        this.canvas.setAttribute("aria-valuemin", "0");
+        this.canvas.setAttribute("aria-valuemax", String(durSec));
+        this.canvas.setAttribute("aria-valuenow", String(curSec));
+        this.canvas.setAttribute("aria-valuetext", `${formatTime(clampedMs)} / ${formatTime(this.durationMs)}`);
       }
     }
 
@@ -82,6 +200,13 @@
               : "In-page Mini-Player shown (window resizing is desktop-only)"
           );
         }
+      }
+      if (this.enabled) {
+        this.syncCanvasSize();
+        const liveMs = this.resolveLivePositionMs();
+        this.positionMs = liveMs;
+        this.lastSyncAt = Date.now();
+        this.updateTimeDisplay(liveMs);
       }
       this.drawWave();
     }
@@ -110,14 +235,34 @@
       // stale music metadata.
       const useVideo = Boolean(video && (axis === "youtube" || !track));
       const media = useVideo ? video : track;
-      const playing = snapshot.status && (snapshot.status.state === "playing" || snapshot.status === "playing");
+      const mediaId = media ? (media.id || media.video_id || media.title || "") : null;
+      const sameMedia = mediaId !== null && mediaId === this.currentMediaId;
+      const playing = Boolean(snapshot.status && (snapshot.status.state === "playing" || snapshot.status === "playing"));
+      const rawPosMs = Number.isFinite(snapshot.position_ms) ? Math.max(0, snapshot.position_ms) : 0;
+      const syncEpoch = snapshot.sync_epoch ?? null;
+      const epochChanged = syncEpoch !== null && this.lastSyncEpoch !== null && syncEpoch !== this.lastSyncEpoch;
+
       this.durationMs = snapshot.duration_ms || (media ? (media.duration_ms || media.durationMs || 0) : 0) || 0;
-      this.progress = this.durationMs > 0 ? Math.min(1, (snapshot.position_ms || 0) / this.durationMs) : 0;
+      this.playbackRate = Number.isFinite(snapshot.playback_rate) && snapshot.playback_rate > 0 ? snapshot.playback_rate : 1;
+
+      const audioMs = this.readFallbackAudioPosMs(snapshot, useVideo);
+      let resolvedPosMs = rawPosMs;
+      if (audioMs !== null) {
+        resolvedPosMs = (epochChanged && rawPosMs === 0 && audioMs < 1500) ? 0 : audioMs;
+      } else if (sameMedia && !epochChanged && rawPosMs === 0 && this.positionMs > 1000 && playing) {
+        resolvedPosMs = this.resolveLivePositionMs();
+      }
+
+      this.currentMediaId = mediaId;
+      this.lastSyncEpoch = syncEpoch;
+      this.isPlaying = playing;
+      this.positionMs = resolvedPosMs;
+      this.lastSyncAt = Date.now();
+      this.updateTimeDisplay(resolvedPosMs);
 
       const art = document.getElementById("miniArt");
       const title = document.getElementById("miniTitle");
       const artist = document.getElementById("miniArtist");
-      const time = document.getElementById("miniTime");
       const playIcon = document.getElementById("miniPlayIcon");
       const likeBtn = document.getElementById("miniLikeBtn");
 
@@ -127,7 +272,6 @@
       if (art && media && media.thumbnail_url) art.src = media.thumbnail_url;
       if (title) title.textContent = media ? (media.title || fallbackTitle) : fallbackTitle;
       if (artist) artist.textContent = media ? (media.artist || media.channel || fallbackSub) : fallbackSub;
-      if (time) time.textContent = formatTime(snapshot.position_ms || 0);
       if (playIcon) {
         playIcon.innerHTML = playing
           ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
@@ -174,10 +318,12 @@
 
     drawWave() {
       if (!this.canvas || !this.enabled) return;
+      this.syncCanvasSize();
       const ctx = this.canvas.getContext("2d");
       if (!ctx) return;
       const w = this.canvas.width;
       const h = this.canvas.height;
+      if (w <= 0 || h <= 0) return;
       ctx.clearRect(0, 0, w, h);
 
       const colors = this.readThemeColors();
