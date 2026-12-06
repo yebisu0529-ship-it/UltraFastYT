@@ -104,11 +104,17 @@
     lastTrackId: null,
     lastPosSyncAt: Date.now(),
     lastSyncedPosMs: 0,
-    abPendingA: null
+    abPendingA: null,
+    updateStatus: null
   };
 
   let popoverStudioCtrl = null;
   let settingsStudioCtrl = null;
+  let updatePollTimer = null;
+  let updatePollInFlight = false;
+  let updatePollFailures = 0;
+  let updateCheckInFlight = false;
+  let startupUpdateTimer = null;
   const modalFocus = new WeakMap();
   const musicDurations = new Map();
   const musicRates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
@@ -4635,6 +4641,342 @@
     mount.querySelector("#cfgSignOutBtn")?.addEventListener("click", () => handleSignOut());
   }
 
+  function formatByteSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${Math.round(n)} B`;
+  }
+
+  function formatUpdateVersion(ver) {
+    const raw = String(ver ?? "").trim();
+    if (!raw) return "";
+    return /^v/i.test(raw) ? raw : `v${raw}`;
+  }
+
+  function isSafeExternalUrl(raw) {
+    try {
+      const parsed = new URL(String(raw || ""));
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isUpdateBusyState(st) {
+    return st === "checking" || st === "downloading" || st === "verifying" || st === "restarting";
+  }
+
+  function getUpdateStatusLabel(status) {
+    const t = RYTM.i18n.t;
+    switch (status?.state) {
+      case "checking": return t("update_checking");
+      case "up_to_date": return t("update_up_to_date");
+      case "available": return t("update_available_badge");
+      case "downloading": return t("update_downloading");
+      case "verifying": return t("update_verifying");
+      case "restarting": return t("update_restarting");
+      case "error": return t("update_error_prefix");
+      default: return t("update_idle");
+    }
+  }
+
+  function formatEditionLabel(edition) {
+    const t = RYTM.i18n.t;
+    const norm = String(edition || "").toLowerCase();
+    if (norm === "musiconly") return t("update_edition_musiconly");
+    if (norm === "full") return t("update_edition_full");
+    return edition || (state.health?.rustyoutube_compiled === false ? t("update_edition_musiconly") : t("update_edition_full"));
+  }
+
+  function renderUpdateBadge() {
+    const btn = document.getElementById("updateAvailableBtn");
+    if (!btn) return;
+    const status = state.updateStatus;
+    const available = Boolean(status?.available);
+    btn.classList.toggle("hidden", !available);
+    if (!available) return;
+    const verLabel = formatUpdateVersion(status?.latest_version);
+    btn.textContent = verLabel || RYTM.i18n.t("update_badge_ready");
+    const tip = verLabel
+      ? RYTM.i18n.t("update_toast_available", { ver: verLabel })
+      : RYTM.i18n.t("update_available_badge");
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  }
+
+  function stopUpdatePolling() {
+    if (updatePollTimer !== null) {
+      clearInterval(updatePollTimer);
+      updatePollTimer = null;
+    }
+    updatePollInFlight = false;
+    updatePollFailures = 0;
+  }
+
+  function startUpdatePolling() {
+    stopUpdatePolling();
+    updatePollTimer = setInterval(async () => {
+      const modalOpen = Boolean(document.getElementById("settingsModal")?.classList.contains("open"));
+      if (!modalOpen) {
+        stopUpdatePolling();
+        return;
+      }
+      if (updatePollInFlight) return;
+      updatePollInFlight = true;
+      try {
+        const prevState = state.updateStatus?.state;
+        const next = await RYTM.api.getUpdateStatus();
+        updatePollFailures = 0;
+        if (next && typeof next === "object") {
+          state.updateStatus = next;
+          renderUpdateBadge();
+          renderSettingsUpdateSection();
+          if (next.state === "restarting") {
+            stopUpdatePolling();
+            if (prevState !== "restarting") {
+              showToast("info", RYTM.i18n.t("update_toast_restarting"));
+            }
+          } else if (next.state === "error") {
+            stopUpdatePolling();
+            if (prevState !== "error") {
+              const detail = next.error || next.message || "";
+              showToast("error", detail ? `${RYTM.i18n.t("update_error_prefix")}: ${detail}` : RYTM.i18n.t("update_error_prefix"));
+            }
+          } else if (next.state === "up_to_date" || next.state === "idle") {
+            stopUpdatePolling();
+          }
+        }
+      } catch (_) {
+        updatePollFailures += 1;
+        const cur = state.updateStatus?.state;
+        if (cur === "verifying" || cur === "restarting" || updatePollFailures >= 3) {
+          stopUpdatePolling();
+        }
+      } finally {
+        updatePollInFlight = false;
+      }
+    }, 600);
+  }
+
+  async function runUpdateCheck({ interactive = false, includePrereleases = null } = {}) {
+    if (updateCheckInFlight) return state.updateStatus;
+    const toggleEl = document.getElementById("cfgUpdatePrereleases");
+    const includePre = typeof includePrereleases === "boolean"
+      ? includePrereleases
+      : (toggleEl ? toggleEl.classList.contains("on") : (state.config?.update_include_prereleases !== false));
+    updateCheckInFlight = true;
+    const previous = state.updateStatus;
+    if (interactive) {
+      state.updateStatus = {
+        ...(previous || {}),
+        state: "checking",
+        error: null
+      };
+      renderSettingsUpdateSection();
+    }
+    try {
+      const res = await RYTM.api.checkForUpdates({ include_prereleases: includePre });
+      if (res && typeof res === "object") {
+        state.updateStatus = res;
+        renderUpdateBadge();
+        renderSettingsUpdateSection();
+        if (res.available) {
+          const ver = formatUpdateVersion(res.latest_version) || "";
+          showToast("info", RYTM.i18n.t("update_toast_available", { ver }));
+        } else if (interactive) {
+          if (res.state === "error") {
+            const detail = res.error || res.message || "";
+            showToast("error", detail ? `${RYTM.i18n.t("update_error_prefix")}: ${detail}` : RYTM.i18n.t("update_error_prefix"));
+          } else {
+            const curVer = formatUpdateVersion(res.current_version || state.health?.version || "0.1.0");
+            showToast("info", RYTM.i18n.t("update_toast_up_to_date", { ver: curVer }));
+          }
+        }
+      }
+      return state.updateStatus;
+    } catch (err) {
+      if (interactive) {
+        const msg = err?.message || String(err);
+        state.updateStatus = {
+          ...(previous || {}),
+          state: "error",
+          error: msg
+        };
+        renderSettingsUpdateSection();
+        showToast("error", `${RYTM.i18n.t("update_error_prefix")}: ${msg}`);
+      }
+      return null;
+    } finally {
+      updateCheckInFlight = false;
+      renderSettingsUpdateSection();
+    }
+  }
+
+  async function runUpdateApply() {
+    const status = state.updateStatus;
+    if (!status || isUpdateBusyState(status.state)) return;
+    const toggleEl = document.getElementById("cfgUpdatePrereleases");
+    const includePre = toggleEl
+      ? toggleEl.classList.contains("on")
+      : (state.config?.update_include_prereleases !== false);
+    const payload = { include_prereleases: includePre };
+    if (status.latest_version) payload.version = status.latest_version;
+
+    state.updateStatus = {
+      ...status,
+      state: "downloading",
+      error: null
+    };
+    renderSettingsUpdateSection();
+    startUpdatePolling();
+
+    try {
+      const res = await RYTM.api.applyUpdate(payload);
+      const prevState = state.updateStatus?.state;
+      if (res && typeof res === "object") {
+        state.updateStatus = res;
+        renderUpdateBadge();
+        renderSettingsUpdateSection();
+        if (res.state === "restarting") {
+          stopUpdatePolling();
+          if (prevState !== "restarting") {
+            showToast("info", RYTM.i18n.t("update_toast_restarting"));
+          }
+        } else if (res.state === "error") {
+          stopUpdatePolling();
+          const detail = res.error || res.message || "";
+          showToast("error", detail ? `${RYTM.i18n.t("update_error_prefix")}: ${detail}` : RYTM.i18n.t("update_error_prefix"));
+        }
+      }
+    } catch (err) {
+      stopUpdatePolling();
+      const msg = err?.message || String(err);
+      state.updateStatus = {
+        ...(state.updateStatus || status),
+        state: "error",
+        error: msg
+      };
+      renderSettingsUpdateSection();
+      showToast("error", `${RYTM.i18n.t("update_error_prefix")}: ${msg}`);
+    }
+  }
+
+  function renderSettingsUpdateSection() {
+    const mount = document.getElementById("settingsUpdateMount");
+    if (!mount) return;
+    const t = RYTM.i18n.t;
+    const status = state.updateStatus || null;
+    const curState = updateCheckInFlight ? "checking" : (status?.state || "idle");
+    const busy = updateCheckInFlight || isUpdateBusyState(curState);
+    const currentVer = formatUpdateVersion(status?.current_version || state.health?.version || "0.1.0");
+    const latestVer = formatUpdateVersion(status?.latest_version);
+    const editionLabel = formatEditionLabel(status?.edition);
+    const assetSize = formatByteSize(status?.asset_size);
+    const hasReleaseUrl = Boolean(status?.release_url && isSafeExternalUrl(status.release_url));
+    const showInstallBtn = Boolean(status?.available && status?.can_self_update);
+
+    const existingAuto = mount.querySelector("#cfgAutoCheckUpdates");
+    const existingPre = mount.querySelector("#cfgUpdatePrereleases");
+    const autoCheckVal = existingAuto
+      ? existingAuto.classList.contains("on")
+      : (state.config?.auto_check_updates !== false);
+    const includePreVal = existingPre
+      ? existingPre.classList.contains("on")
+      : (state.config?.update_include_prereleases !== false);
+
+    let installLabel = t("update_install_btn");
+    if (curState === "downloading") installLabel = t("update_downloading");
+    else if (curState === "verifying") installLabel = t("update_verifying");
+    else if (curState === "restarting") installLabel = t("update_restarting");
+
+    let bannerHtml = "";
+    if (curState === "error" && (status?.error || status?.message)) {
+      bannerHtml = `<div class="settings-update-banner is-error" role="alert">${escapeHtml(t("update_error_prefix"))}: ${escapeHtml(status.error || status.message)}</div>`;
+    } else if (status && status.can_self_update === false) {
+      bannerHtml = `<div class="settings-update-banner is-warn">${escapeHtml(status.cannot_self_update_reason || t("update_unavailable_dev"))}</div>`;
+    } else if (status?.message && (curState === "downloading" || curState === "verifying" || curState === "restarting")) {
+      bannerHtml = `<div class="settings-update-banner" role="status">${escapeHtml(status.message)}</div>`;
+    }
+
+    mount.innerHTML = `
+      <div class="settings-update-top">
+        <div class="settings-update-heading">
+          <div class="hero-kicker">${escapeHtml(t("update_section_title"))}</div>
+          <div class="settings-update-version-row">
+            <span class="settings-update-version">${escapeHtml(currentVer)}</span>
+            ${status?.available && latestVer
+              ? `<span class="settings-update-arrow" aria-hidden="true">-&gt;</span><span class="settings-update-target">${escapeHtml(latestVer)}</span>`
+              : ""}
+          </div>
+        </div>
+        <span class="update-status-pill" data-state="${escapeAttr(curState)}">
+          ${busy ? `<svg class="update-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>` : ""}
+          <span>${escapeHtml(getUpdateStatusLabel({ state: curState }))}</span>
+        </span>
+      </div>
+
+      <div class="settings-update-meta">
+        <span class="tag-pill">${escapeHtml(t("update_current_version"))}: ${escapeHtml(currentVer)}</span>
+        <span class="tag-pill">${escapeHtml(t("update_edition_label"))}: ${escapeHtml(editionLabel)}</span>
+        ${status?.platform ? `<span class="tag-pill mono">${escapeHtml(status.platform)}</span>` : ""}
+        ${latestVer ? `<span class="tag-pill ${status?.available ? "accent" : ""}">${escapeHtml(t("update_latest_version"))}: ${escapeHtml(latestVer)}</span>` : ""}
+        ${status?.asset_name ? `<span class="tag-pill mono">${escapeHtml(status.asset_name)}${assetSize ? ` (${escapeHtml(assetSize)})` : ""}</span>` : ""}
+      </div>
+
+      ${busy ? `<div class="settings-update-progress" aria-hidden="true"><div class="settings-update-progress-bar"></div></div>` : ""}
+
+      ${bannerHtml}
+
+      ${status?.release_notes
+        ? `
+          <details class="settings-update-notes" ${status.available ? "open" : ""}>
+            <summary>${escapeHtml(t("update_release_notes_label"))}${status.release_name ? ` · ${escapeHtml(status.release_name)}` : ""}</summary>
+            <div class="settings-update-notes-body">${escapeHtml(status.release_notes)}</div>
+          </details>
+        `
+        : ""}
+
+      <div class="settings-update-actions">
+        <button class="btn btn-sm" id="cfgCheckUpdateBtn" type="button" ${busy ? "disabled" : ""}>${escapeHtml(curState === "checking" || updateCheckInFlight ? t("update_checking") : t("update_check_btn"))}</button>
+        ${showInstallBtn
+          ? `<button class="btn btn-accent btn-sm" id="cfgApplyUpdateBtn" type="button" ${busy ? "disabled" : ""}>${escapeHtml(installLabel)}</button>`
+          : ""}
+        ${hasReleaseUrl
+          ? `<a class="btn btn-sm settings-update-link" href="${escapeAttr(status.release_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(t("update_view_release"))}</a>`
+          : ""}
+      </div>
+
+      <div class="settings-update-toggles">
+        <div class="settings-row">
+          <label for="cfgAutoCheckUpdates">${escapeHtml(t("update_auto_check"))}</label>
+          <button class="switch ${autoCheckVal ? "on" : ""}" id="cfgAutoCheckUpdates" data-cfg-switch type="button" role="switch" aria-checked="${autoCheckVal}" aria-label="${escapeAttr(t("update_auto_check"))}"></button>
+        </div>
+        <div class="settings-row">
+          <label for="cfgUpdatePrereleases">${escapeHtml(t("update_include_prereleases"))}</label>
+          <button class="switch ${includePreVal ? "on" : ""}" id="cfgUpdatePrereleases" data-cfg-switch type="button" role="switch" aria-checked="${includePreVal}" aria-label="${escapeAttr(t("update_include_prereleases"))}"></button>
+        </div>
+      </div>
+    `;
+
+    mount.querySelectorAll(".switch[data-cfg-switch]").forEach((sw) => {
+      sw.addEventListener("click", () => {
+        const nextOn = !sw.classList.contains("on");
+        sw.classList.toggle("on", nextOn);
+        sw.setAttribute("aria-checked", String(nextOn));
+      });
+    });
+
+    mount.querySelector("#cfgCheckUpdateBtn")?.addEventListener("click", () => {
+      runUpdateCheck({ interactive: true });
+    });
+    mount.querySelector("#cfgApplyUpdateBtn")?.addEventListener("click", () => {
+      runUpdateApply();
+    });
+  }
+
   function openModal(modal) {
     if (!modal.classList.contains("open")) modalFocus.set(modal, document.activeElement);
     modal.classList.add("open");
@@ -4681,6 +5023,7 @@
   function closeSettingsModal() {
     const modal = document.getElementById("settingsModal");
     if (!closeModal(modal)) return;
+    stopUpdatePolling();
     settingsStudioCtrl = null;
     if (state.previewTheme) {
       restoreCommittedThemeVisual();
@@ -4693,7 +5036,8 @@
     }
   }
 
-  function openSettingsModal() {
+  function openSettingsModal(opts = {}) {
+    const modalOpts = (opts && typeof opts === "object" && !("target" in opts)) ? opts : {};
     const modal = document.getElementById("settingsModal");
     const body = document.getElementById("settingsBody");
     if (!modal || !body || !state.config) return;
@@ -4708,6 +5052,7 @@
 
     body.innerHTML = `
       <div id="settingsAccountMount"></div>
+      <div class="control-card settings-update-card" id="settingsUpdateMount"></div>
 
       <div class="control-card">
         <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">${escapeHtml(t("setting_theme"))}</div>
@@ -4938,6 +5283,8 @@
         discord_rpc_enabled: body.querySelector("#cfgDiscord").classList.contains("on"),
         tray_hibernate_webview: body.querySelector("#cfgTray").classList.contains("on"),
         hide_shorts: body.querySelector("#cfgShorts").classList.contains("on"),
+        auto_check_updates: body.querySelector("#cfgAutoCheckUpdates")?.classList.contains("on") ?? (state.config?.auto_check_updates !== false),
+        update_include_prereleases: body.querySelector("#cfgUpdatePrereleases")?.classList.contains("on") ?? (state.config?.update_include_prereleases !== false),
         cache_max_mb: Math.max(128, Number(body.querySelector("#cfgCacheMax").value) || 2048),
         invidious_url: body.querySelector("#cfgInvidious").value.trim() || null,
         yt_dlp_path: body.querySelector("#cfgYtdlp").value.trim() || null,
@@ -4972,7 +5319,30 @@
     });
 
     renderSettingsAccountSection();
+    renderSettingsUpdateSection();
     openModal(modal);
+
+    if (modalOpts.focusUpdates) {
+      requestAnimationFrame(() => {
+        document.getElementById("settingsUpdateMount")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+
+    if (modalOpts.triggerUpdateCheck) {
+      runUpdateCheck({ interactive: true });
+    } else if (!updateCheckInFlight) {
+      RYTM.api.getUpdateStatus().then((status) => {
+        if (!status || typeof status !== "object") return;
+        state.updateStatus = status;
+        renderUpdateBadge();
+        if (modal.classList.contains("open")) {
+          renderSettingsUpdateSection();
+          if (status.state === "downloading" || status.state === "verifying") {
+            startUpdatePolling();
+          }
+        }
+      }).catch(() => {});
+    }
   }
 
   function openShortcutsModal() {
@@ -5677,7 +6047,10 @@
     isTrackLiked,
     showToast,
     openThemeStudio,
-    openTrackMenu
+    openTrackMenu,
+    openSettingsModal,
+    openUpdateSettings: (opts = {}) => openSettingsModal({ focusUpdates: true, ...opts }),
+    checkForUpdates: (opts = {}) => runUpdateCheck({ interactive: true, ...opts })
   };
 
   function bindTrackCards(container, tracks) {
@@ -6053,6 +6426,10 @@
     document.getElementById("settingsBtn")?.addEventListener("click", () => {
       closeThemeStudio({ restoreCommitted: true });
       openSettingsModal();
+    });
+    document.getElementById("updateAvailableBtn")?.addEventListener("click", () => {
+      closeThemeStudio({ restoreCommitted: true });
+      openSettingsModal({ focusUpdates: true });
     });
     document.getElementById("shortcutsOpenBtn")?.addEventListener("click", openShortcutsModal);
 
@@ -6462,6 +6839,7 @@
       document.title = `${RYTM.i18n.t("app_title")} — ${RYTM.i18n.t("app_subtitle")}`;
       updateLangButton();
       renderAccountPill();
+      renderUpdateBadge();
       updateSleepTimerUi();
       if (state.sleepPopoverOpen) renderSleepTimerPopover();
       if (state.repeatPopoverOpen) renderRepeatModePopover();
@@ -6521,7 +6899,11 @@
         if (state.axis === "youtube") RYTM.youtubeAxis.refreshShellI18n?.();
         else navigateView(state.view);
       },
-      openSettings: openSettingsModal,
+      openSettings: (opts) => openSettingsModal(opts),
+      checkForUpdates: () => {
+        closeThemeStudio({ restoreCommitted: true });
+        openSettingsModal({ focusUpdates: true, triggerUpdateCheck: true });
+      },
       openThemeStudio: (mode) => openThemeStudio(mode),
       openCustomTheme: () => openThemeStudio("custom"),
       clearQueue: clearQueueAction,
@@ -6624,11 +7006,15 @@
       video_preferred_quality: "1080p",
       video_sync_native_audio: true,
       hide_shorts: true,
+      auto_check_updates: true,
+      update_include_prereleases: true,
       ...loadedCfg,
       theme: normalizeThemeId(loadedCfg?.theme || "studio-noir"),
       ui_density: normalizeDensityId(loadedCfg?.ui_density || "standard"),
       album_art_adaptive_tint: Boolean(loadedCfg?.album_art_adaptive_tint),
       hide_shorts: loadedCfg?.hide_shorts !== false,
+      auto_check_updates: loadedCfg?.auto_check_updates !== false,
+      update_include_prereleases: loadedCfg?.update_include_prereleases !== false,
       video_preferred_quality: loadedCfg?.video_preferred_quality || "1080p",
       video_sync_native_audio: loadedCfg?.video_sync_native_audio !== false,
       wasapi_exclusive: Boolean(loadedCfg?.wasapi_exclusive)
@@ -6686,6 +7072,27 @@
     }
 
     setInterval(updateProgressTick, 140);
+
+    clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = setTimeout(async () => {
+      startupUpdateTimer = null;
+      if (state.config?.auto_check_updates === false) return;
+      try {
+        const status = await RYTM.api.getUpdateStatus().catch(() => null);
+        if (status && typeof status === "object") {
+          state.updateStatus = status;
+          renderUpdateBadge();
+          if (document.getElementById("settingsModal")?.classList.contains("open")) {
+            renderSettingsUpdateSection();
+          }
+        }
+        if (!RYTM.api.previewMode) {
+          await runUpdateCheck({ interactive: false });
+        }
+      } catch (_) {
+        // Silent background check.
+      }
+    }, 4000);
   }
 
   function fmtTime(ms) {

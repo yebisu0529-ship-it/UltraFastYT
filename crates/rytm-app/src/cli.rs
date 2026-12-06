@@ -22,7 +22,7 @@ const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "rytm",
-    version,
+    version = crate::updater::current_version(),
     about = "UltraFastYT — YT & YTM UltraFast desktop client"
 )]
 pub struct CliArgs {
@@ -157,6 +157,27 @@ pub enum CliCommand {
     Ui {
         #[command(subcommand)]
         action: UiCliAction,
+    },
+    /// Check for or install an UltraFastYT update.
+    Update {
+        /// Check availability without downloading or restarting.
+        #[arg(long)]
+        check: bool,
+        /// Select a specific newer release by version.
+        #[arg(long)]
+        version: Option<String>,
+        /// Consider stable releases only.
+        #[arg(long)]
+        stable_only: bool,
+        /// Leave UltraFastYT closed after applying the update.
+        #[arg(long)]
+        no_relaunch: bool,
+        /// Allow updates to a Cargo development build.
+        #[arg(long)]
+        allow_dev: bool,
+        /// Report what would update without downloading or restarting.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Add UltraFastYT to the Start Menu or application menu.
     Install {
@@ -399,6 +420,7 @@ pub async fn execute_subcommand_with_format(
             "`rytm install` and `rytm uninstall` run locally via `run_app` and cannot be executed as a forwarded subcommand"
                 .to_string(),
         ),
+        CliCommand::Update { .. } => Err("`rytm update` runs locally via `run_app`".into()),
         CliCommand::Ai { prompt } => {
             let prompt_str = join_non_empty(prompt)
                 .ok_or_else(|| "AI prompt cannot be empty".to_string())?;
@@ -1440,6 +1462,36 @@ mod tests {
         assert!(!args.web);
         assert!(!args.print_url);
         assert!(args.command.is_none());
+    }
+
+    #[test]
+    fn parses_update_flags_and_global_json() {
+        let argv = [
+            "rytm",
+            "update",
+            "--check",
+            "--version",
+            "v0.1.2",
+            "--stable-only",
+            "--no-relaunch",
+            "--allow-dev",
+            "--dry-run",
+            "--json",
+        ];
+        let args = CliArgs::try_parse_from(argv).expect("update");
+        assert!(args.json);
+        assert_eq!(
+            args.command,
+            Some(CliCommand::Update {
+                check: true,
+                version: Some("v0.1.2".into()),
+                stable_only: true,
+                no_relaunch: true,
+                allow_dev: true,
+                dry_run: true,
+            })
+        );
+        assert!(crate::should_attach_parent_console(&["update".into()]));
     }
 
     #[test]

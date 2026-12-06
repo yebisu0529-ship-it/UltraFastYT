@@ -20,8 +20,8 @@ use rytm_core::{
     EqSettings, HandoffPayload, ListeningStats, LyricsBundle, MediaSource, MusicChartsData,
     MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus,
     Playlist, PopularMix, QueueState, SignalPath, SignalStage, SleepTimerStatus, SponsorSegment,
-    Track, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment,
-    YouTubeHomeData,
+    Track, UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent,
+    YouTubeComment, YouTubeHomeData,
 };
 use rytm_db::{AudioCacheManager, LibraryDb};
 use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
@@ -42,6 +42,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::ai_agent::{AiRunResult, AiStepEvent};
 use crate::desktop::{DesktopSignal, DesktopSignalSender};
+use crate::updater::{self, InstallTarget, RelaunchOptions, ReleaseUpdate};
 
 /// Discord application client id for UltraFastYT Rich Presence (optional best-effort decoration).
 const DISCORD_CLIENT_ID: &str = "1314000000000000000";
@@ -201,6 +202,9 @@ struct LiveInner {
     discord: DiscordRpc,
     http: reqwest::Client,
     web_only: bool,
+    portable: bool,
+    update_state: RwLock<UpdateStatus>,
+    update_lock: tokio::sync::Mutex<()>,
     palette_cache: RwLock<HashMap<String, AdaptivePalette>>,
     active_sponsors: RwLock<ActiveSponsors>,
     play_generation: AtomicU64,
@@ -223,6 +227,7 @@ struct LiveInner {
     account_status: RwLock<AccountStatus>,
     auth_session: RwLock<Option<YouTubeAuthSession>>,
     desktop_signal: RwLock<Option<DesktopSignalSender>>,
+    web_shutdown: OnceLock<DesktopSignalSender>,
     wallpaper_lock: Mutex<()>,
     in_flight_cache_ids: Mutex<HashSet<String>>,
     consecutive_skip_failures: AtomicU32,
@@ -244,6 +249,19 @@ struct LiveInner {
     charts_cache: RwLock<HashMap<(String, Option<String>), (Instant, u64, MusicChartsData)>>,
     feed_cache_gen: AtomicU64,
     home_fetch_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct UpdateOperation<'a>(&'a RwLock<UpdateStatus>);
+
+impl Drop for UpdateOperation<'_> {
+    fn drop(&mut self) {
+        let mut status = self.0.write();
+        if matches!(status.state.as_str(), "checking" | "downloading" | "verifying") {
+            status.state = "error".into();
+            status.message = None;
+            status.error = Some("The update operation was interrupted.".into());
+        }
+    }
 }
 
 struct ActiveAiRun {
@@ -280,6 +298,16 @@ impl LiveBackend {
         data_dir: PathBuf,
         initial_axis: AppAxis,
         web_only: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_portable(config_manager, data_dir, initial_axis, web_only, false)
+    }
+
+    pub(crate) fn new_with_portable(
+        config_manager: ConfigManager,
+        data_dir: PathBuf,
+        initial_axis: AppAxis,
+        web_only: bool,
+        portable: bool,
     ) -> Result<Self, String> {
         #[allow(unused_mut)]
         let mut config = config_manager.load_or_default();
@@ -410,6 +438,9 @@ impl LiveBackend {
                 discord,
                 http,
                 web_only,
+                portable,
+                update_state: RwLock::new(updater::initial_status(&InstallTarget::current(false))),
+                update_lock: tokio::sync::Mutex::new(()),
                 palette_cache: RwLock::new(HashMap::new()),
                 active_sponsors: RwLock::new(ActiveSponsors::default()),
                 play_generation: AtomicU64::new(0),
@@ -432,6 +463,7 @@ impl LiveBackend {
                 account_status: RwLock::new(initial_account_status),
                 auth_session: RwLock::new(restored_session),
                 desktop_signal: RwLock::new(None),
+                web_shutdown: OnceLock::new(),
                 wallpaper_lock: Mutex::new(()),
                 in_flight_cache_ids: Mutex::new(HashSet::new()),
                 consecutive_skip_failures: AtomicU32::new(0),
@@ -457,6 +489,36 @@ impl LiveBackend {
         })
     }
 
+    async fn check_update_locked(
+        &self,
+        target: &Result<InstallTarget, String>,
+        version: Option<&str>,
+        include_prereleases: Option<bool>,
+    ) -> BackendResult<Option<ReleaseUpdate>> {
+        let mut status = updater::initial_status(target);
+        status.state = "checking".into();
+        *self.inner.update_state.write() = status.clone();
+        let include_prereleases = include_prereleases
+            .unwrap_or_else(|| self.inner.config.read().update_include_prereleases);
+        let result = updater::check_for_updates(
+            updater::API_BASE_URL,
+            &mut status,
+            include_prereleases,
+            version,
+        )
+        .await;
+        *self.inner.update_state.write() = status;
+        result.map_err(|error| self.update_failure(BackendError::Upstream(error)))
+    }
+
+    fn update_failure(&self, error: BackendError) -> BackendError {
+        let mut status = self.inner.update_state.write();
+        status.state = "error".into();
+        status.error = Some(error.to_string());
+        status.message = None;
+        error
+    }
+
     /// Record the bound localhost HTTP base URL and session token for AI / MCP bridges.
     pub fn set_local_endpoint(&self, base_url: String, api_token: String) {
         let clean_base = base_url.trim().trim_end_matches('/').to_string();
@@ -473,6 +535,10 @@ impl LiveBackend {
     /// the isolated WebView2 login window in native desktop mode.
     pub fn attach_desktop_signal(&self, sender: DesktopSignalSender) {
         *self.inner.desktop_signal.write() = Some(sender);
+    }
+
+    pub(crate) fn attach_web_shutdown(&self, sender: DesktopSignalSender) {
+        let _ = self.inner.web_shutdown.set(sender);
     }
 
     /// Persist and activate an official YouTube Music session harvested from `rytm`'s
@@ -3827,6 +3893,96 @@ fn exclusive_audio_unavailable_message() -> &'static str {
 
 impl RytmBackend for LiveBackend {
     // ---------------------------------------------------------------- health & settings
+
+    fn app_version(&self) -> String {
+        updater::current_version().into()
+    }
+
+    fn update_status(&self) -> BoxedFut<'_, BackendResult<UpdateStatus>> {
+        Box::pin(async { Ok(self.inner.update_state.read().clone()) })
+    }
+
+    fn update_check(
+        &self,
+        include_prereleases: Option<bool>,
+    ) -> BoxedFut<'_, BackendResult<UpdateStatus>> {
+        Box::pin(async move {
+            let _guard = self.inner.update_lock.lock().await;
+            let _operation = UpdateOperation(&self.inner.update_state);
+            if self.inner.update_state.read().state != "restarting" {
+                self.check_update_locked(&InstallTarget::current(false), None, include_prereleases)
+                    .await?;
+            }
+            self.update_status().await
+        })
+    }
+
+    fn update_apply(
+        &self,
+        version: Option<String>,
+        include_prereleases: Option<bool>,
+    ) -> BoxedFut<'_, BackendResult<UpdateStatus>> {
+        Box::pin(async move {
+            let _guard = self.inner.update_lock.lock().await;
+            let _operation = UpdateOperation(&self.inner.update_state);
+            if self.inner.update_state.read().state == "restarting" {
+                return self.update_status().await;
+            }
+            let target = InstallTarget::current(false);
+            let install = target
+                .as_ref()
+                .map_err(|error| self.update_failure(BackendError::internal(error.clone())))?;
+            install
+                .ensure_allowed()
+                .map_err(|error| self.update_failure(BackendError::bad_request(error)))?;
+            let exit = self
+                .inner
+                .desktop_signal
+                .read()
+                .clone()
+                .or_else(|| self.inner.web_shutdown.get().cloned())
+                .ok_or_else(|| {
+                    self.update_failure(BackendError::internal(
+                        "Application shutdown is unavailable.",
+                    ))
+                })?;
+            let Some(update) = self
+                .check_update_locked(&target, version.as_deref(), include_prereleases)
+                .await?
+            else {
+                return self.update_status().await;
+            };
+            let staged = updater::stage_and_verify_update(&update, |phase, message| {
+                let mut status = self.inner.update_state.write();
+                status.state = phase.into();
+                status.message = Some(message.into());
+            })
+            .await
+            .map_err(|error| self.update_failure(BackendError::Upstream(error)))?;
+
+            updater::spawn_detached_updater(
+                staged,
+                install,
+                &update,
+                RelaunchOptions {
+                    portable: self.inner.portable,
+                    no_relaunch: false,
+                    web: self.inner.web_only,
+                },
+            )
+            .map_err(|error| self.update_failure(BackendError::internal(error)))?;
+            {
+                let mut status = self.inner.update_state.write();
+                status.state = "restarting".into();
+                status.message = Some("Verified the update. Restarting UltraFastYT.".into());
+            }
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                exit(DesktopSignal::Quit);
+            });
+            self.update_status().await
+        })
+    }
 
     fn ram_mb(&self) -> BoxedFut<'_, BackendResult<f32>> {
         Box::pin(async { Ok(rytm_win::memory::current_process_ram_mb()) })

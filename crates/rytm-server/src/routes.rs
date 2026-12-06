@@ -10,7 +10,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, QueueState, WsEvent};
+use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, QueueState, UpdateStatus, WsEvent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -38,6 +38,9 @@ pub fn api_router() -> Router<Arc<ServerState>> {
     Router::new()
         // Health & settings
         .route("/api/health", get(health))
+        .route("/api/update/status", get(update_status))
+        .route("/api/update/check", post(update_check))
+        .route("/api/update/apply", post(update_apply))
         .route("/api/settings", get(get_settings).put(put_settings))
         // Theme wallpaper & axis switching
         .route(
@@ -196,7 +199,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
 #[serde(rename_all = "snake_case")]
 struct HealthResponse {
     ok: bool,
-    version: &'static str,
+    version: String,
     ram_mb: f32,
     rustyoutube_compiled: bool,
     youtube_axis_enabled: bool,
@@ -216,13 +219,56 @@ async fn health(State(state): State<Arc<ServerState>>) -> Result<Json<HealthResp
     };
     Ok(Json(HealthResponse {
         ok: true,
-        version: env!("CARGO_PKG_VERSION"),
+        version: state.backend.app_version(),
         ram_mb,
         rustyoutube_compiled,
         youtube_axis_enabled: config.youtube_axis_enabled,
         axis: snapshot.axis,
         audio_engine,
     }))
+}
+
+#[derive(Default, Deserialize)]
+struct UpdateCheckRequest {
+    include_prereleases: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+struct UpdateApplyRequest {
+    version: Option<String>,
+    include_prereleases: Option<bool>,
+}
+
+async fn update_status(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<UpdateStatus>, BackendError> {
+    Ok(Json(state.backend.update_status().await?))
+}
+
+async fn update_check(
+    State(state): State<Arc<ServerState>>,
+    body: Option<Json<UpdateCheckRequest>>,
+) -> Result<Json<UpdateStatus>, BackendError> {
+    let Json(request) = body.unwrap_or_default();
+    Ok(Json(
+        state
+            .backend
+            .update_check(request.include_prereleases)
+            .await?,
+    ))
+}
+
+async fn update_apply(
+    State(state): State<Arc<ServerState>>,
+    body: Option<Json<UpdateApplyRequest>>,
+) -> Result<Json<UpdateStatus>, BackendError> {
+    let Json(request) = body.unwrap_or_default();
+    Ok(Json(
+        state
+            .backend
+            .update_apply(request.version, request.include_prereleases)
+            .await?,
+    ))
 }
 
 async fn get_settings(

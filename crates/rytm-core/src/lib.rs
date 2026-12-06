@@ -19,4 +19,4 @@ pub use signal::*;
 pub use types::*;
 // Named re-export next to the glob above so the Custom Theme Extension
 // contract stays discoverable even if `types` gains submodules.
-pub use types::CustomThemeConfig;
+pub use types::{CustomThemeConfig, UpdateStatus};

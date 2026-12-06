@@ -149,12 +149,51 @@ async fn health_200_with_header_token() {
     assert_eq!(status, StatusCode::OK);
     let body = json_body(&bytes);
     assert_eq!(body["ok"], true);
-    assert_eq!(body["version"], "0.1.0");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert!(body["ram_mb"].as_f64().unwrap() > 0.0);
     assert_eq!(body["rustyoutube_compiled"], true);
     assert_eq!(body["youtube_axis_enabled"], true);
     assert_eq!(body["axis"], "music");
     assert_eq!(body["audio_engine"], "rust-cpal-symphonia");
+}
+
+#[tokio::test]
+async fn update_routes_authenticate_and_handle_optional_json() {
+    let app = app();
+    let (status, _) = call(&app, get("/api/update/status")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, bytes) = call(&app, get_auth("/api/update/status")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&bytes)["error"], "not found: not implemented");
+
+    for (path, body) in [
+        ("/api/update/check", json!({"include_prereleases": false})),
+        (
+            "/api/update/apply",
+            json!({"version": "v0.1.1", "include_prereleases": true}),
+        ),
+    ] {
+        let (status, bytes) = call(&app, post_json(path, &body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json_body(&bytes)["error"], "not found: not implemented");
+
+        let no_body = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("x-rytm-token", TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(&app, no_body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = call(
+            &app,
+            post_json(path, &json!({"include_prereleases": "false"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
 }
 
 #[tokio::test]

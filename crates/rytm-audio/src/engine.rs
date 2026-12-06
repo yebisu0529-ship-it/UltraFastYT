@@ -2606,11 +2606,28 @@ mod tests {
         assert!(matches!(err, AudioError::InvalidInput(_)));
     }
 
+    fn render_frames(engine: &AudioEngine, output: &mut [f32]) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut samples_rendered = 0;
+        while samples_rendered < output.len() {
+            assert!(
+                Instant::now() < deadline,
+                "playback stalled: {:?}",
+                engine.snapshot_metrics()
+            );
+            let frames = render_stereo(&engine.inner, &mut output[samples_rendered..]);
+            samples_rendered += frames * STEREO;
+            if frames == 0 {
+                std::thread::park_timeout(Duration::from_millis(2));
+            }
+        }
+    }
+
     #[test]
     fn play_pause_resume_stop_transitions_and_continuity_helpers() {
-        let engine = AudioEngine::new();
-        let path = temp_wav("engine_440_2s.wav");
-        write_sine_wav(&path, 440.0, SR, 2.0).expect("write wav");
+        let engine = manually_clocked_engine();
+        let path = test_wav(&engine, "engine_440_2s.wav", 2.0);
+        let mut output = vec![0.0; engine.output_sample_rate() as usize / 10 * STEREO];
 
         engine.set_active_media_id(Some("track-440".into()));
         engine
@@ -2638,7 +2655,7 @@ mod tests {
         assert!(sp.source_summary.contains("pcm"));
 
         // Position advances while playing.
-        std::thread::sleep(Duration::from_millis(150));
+        render_frames(&engine, &mut output);
         let p1 = position_of(&engine);
         assert!(p1 > 0, "position did not advance (headless={})", engine.is_headless());
 
@@ -2654,10 +2671,10 @@ mod tests {
             "never Paused"
         );
         let p2 = position_of(&engine);
-        std::thread::sleep(Duration::from_millis(150));
+        render_stereo(&engine.inner, &mut output);
         let p3 = position_of(&engine);
         assert!(
-            p3 <= p2 + 60,
+            p3 <= p2,
             "position advanced while paused: {p2} -> {p3}"
         );
 
@@ -2667,7 +2684,7 @@ mod tests {
             wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(1)),
             "never resumed"
         );
-        std::thread::sleep(Duration::from_millis(150));
+        render_frames(&engine, &mut output);
         assert!(
             position_of(&engine) > p3,
             "position did not advance after resume"
@@ -2689,9 +2706,9 @@ mod tests {
 
     #[test]
     fn seek_moves_position_forward() {
-        let engine = AudioEngine::new();
-        let path = temp_wav("engine_seek_3s.wav");
-        write_sine_wav(&path, 880.0, SR, 3.0).expect("write wav");
+        let engine = manually_clocked_engine();
+        let path = test_wav(&engine, "engine_seek_3s.wav", 3.0);
+        let mut output = vec![0.0; engine.output_sample_rate() as usize / 10 * STEREO];
         engine
             .play_source(AudioInput::File(path.clone()), 3_000, "test-wav".into())
             .expect("play_source");
@@ -2700,7 +2717,7 @@ mod tests {
             "never reached Playing"
         );
         engine.seek_ms(1_500);
-        std::thread::sleep(Duration::from_millis(120));
+        render_frames(&engine, &mut output);
         let pos = position_of(&engine);
         assert!(
             (1_400..2_000).contains(&pos),

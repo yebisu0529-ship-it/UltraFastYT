@@ -210,6 +210,19 @@ bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"
 - `--install-dir` で場所を指定した場合は、`bash <DIR>/uninstall.sh` を実行するか、`bash install.sh --uninstall --install-dir <DIR>` に同じ場所を渡してください。
 - 設定とライブラリは保持されます。
 
+### アプリと CLI からの自己更新
+
+**設定 > アップデート確認**を開くか、タイトルバーの更新バッジをクリックします。アプリは GitHub Releases で更新を確認し、取得したアーカイブの SHA-256 チェックサムを `SHA256SUMS.txt` と照合します。検証に成功すると、実行ファイルを安全に差し替えて自動で再起動します。設定とライブラリは保持されます。
+
+初期アルファ版（`v0.1.0-alpha.1` 以降）では、既定でプレリリースも更新対象に含まれます。設定から変更できます。
+
+ターミナルでは、1 行目で更新の有無を確認し、2 行目で利用可能な更新を適用します。
+
+```sh
+rytm update --check
+rytm update
+```
+
 ## ビルド
 
 どの OS でも Rust の安定版を使用します。
@@ -243,6 +256,7 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `rytm next` | 次の曲へ |
 | `rytm prev` | 前の曲へ |
 | `rytm status` | 再生状態を表示 |
+| `rytm update [--check]` | 更新を適用。更新の有無を確認するには `--check` を指定 |
 | `rytm search <QUERY>` | 起動中インスタンス経由で YouTube Music を検索 |
 | `rytm yt [QUERY_OR_URL]` | YouTube 軸へ切替（検索語を指定可能） |
 | `rytm mcp [--url <URL>] [--token <TOKEN>]` | MCP stdio JSON-RPC 2.0 サーバーを起動 |

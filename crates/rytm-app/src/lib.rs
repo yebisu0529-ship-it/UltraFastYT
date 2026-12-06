@@ -9,6 +9,7 @@ pub mod cli;
 pub mod desktop;
 pub mod desktop_install;
 pub mod mcp;
+pub mod updater;
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -61,6 +62,7 @@ const CONSOLE_ATTACH_SUBCOMMANDS: &[&str] = &[
     "ui",
     "install",
     "uninstall",
+    "update",
 ];
 
 /// Returns `true` when the given argv (without argv[0]) will print CLI output:
@@ -148,6 +150,69 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
                     },
                 ));
             }
+            cli::CliCommand::Update {
+                check,
+                version,
+                stable_only,
+                no_relaunch,
+                allow_dev,
+                dry_run,
+            } => {
+                let target = updater::InstallTarget::current(allow_dev);
+                let mut status = updater::initial_status(&target);
+                let config = resolve_config_manager(args.portable, &data_dir).load_or_default();
+                let result = runtime.block_on(async {
+                    let update = updater::check_for_updates(
+                        updater::API_BASE_URL,
+                        &mut status,
+                        !stable_only && config.update_include_prereleases,
+                        version.as_deref(),
+                    ).await?;
+                    if let Some(update) = update
+                        && !check && !dry_run
+                    {
+                        let target = target?;
+                        target.ensure_allowed()?;
+                        let staged = updater::stage_and_verify_update(&update, |_, message| {
+                            if !args.json {
+                                eprintln!("{message}");
+                            }
+                        }).await?;
+                        quit_running_instance_for_update(&data_dir).await?;
+                        updater::spawn_detached_updater(staged, &target, &update, updater::RelaunchOptions {
+                            portable: args.portable,
+                            no_relaunch,
+                            web: args.web,
+                        })?;
+                        status.state = "restarting".into();
+                        status.message = Some(if no_relaunch {
+                            "Verified the update. Installation will finish after this process exits.".into()
+                        } else {
+                            "Verified the update. UltraFastYT will restart after installation.".into()
+                        });
+                    }
+                    Ok::<_, String>(())
+                });
+                if let Err(error) = &result {
+                    status.state = "error".into();
+                    status.error = Some(error.clone());
+                    status.message = None;
+                }
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).map_err(|error| error.to_string())?
+                    );
+                } else if let Some(message) = status.message {
+                    println!("{message}");
+                    if status.available
+                        && let Some(reason) = status.cannot_self_update_reason
+                    {
+                        println!("{reason}");
+                    }
+                }
+                return result;
+            }
             cli::CliCommand::Install {
                 install_dir,
                 in_place,
@@ -232,7 +297,13 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
 
     let initial_axis = args.resolve_initial_axis(default_axis);
     let config_manager = resolve_config_manager(args.portable, &data_dir);
-    let backend = LiveBackend::new(config_manager, data_dir.clone(), initial_axis, args.web)?;
+    let backend = LiveBackend::new_with_portable(
+        config_manager,
+        data_dir.clone(),
+        initial_axis,
+        args.web,
+        args.portable,
+    )?;
 
     let token = uuid::Uuid::new_v4().simple().to_string();
     let server_state = Arc::new(
@@ -280,6 +351,27 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
     }
 }
 
+async fn quit_running_instance_for_update(data_dir: &std::path::Path) -> Result<(), String> {
+    let instance = read_instance_info(data_dir).map_err(|error| error.to_string())?;
+    let Some(instance) = instance.filter(|info| info.pid != 0 && is_process_alive(info.pid)) else {
+        return Ok(());
+    };
+    match forward_command(data_dir, &InstanceCommand::Quit).await {
+        Ok(reply) if reply.ok => {}
+        _ if !is_process_alive(instance.pid) => return Ok(()),
+        Ok(reply) => return Err(format!("UltraFastYT could not quit: {}", reply.message)),
+        Err(error) => return Err(format!("UltraFastYT could not quit: {error}")),
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while is_process_alive(instance.pid) {
+        if Instant::now() >= deadline {
+            return Err("UltraFastYT did not exit within 30 seconds.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 fn run_web_server(
     runtime: Arc<tokio::runtime::Runtime>,
     backend: LiveBackend,
@@ -293,10 +385,11 @@ fn run_web_server(
         let shutdown_tx = shutdown.clone();
         let signal_sender: DesktopSignalSender = Arc::new(move |sig| {
             if matches!(sig, DesktopSignal::Quit) {
-                shutdown_tx.notify_waiters();
+                shutdown_tx.notify_one();
             }
         });
 
+        backend.attach_web_shutdown(signal_sender.clone());
         let router = build_app_router(server_state.clone(), backend.clone(), Some(signal_sender));
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, args.port))
             .await

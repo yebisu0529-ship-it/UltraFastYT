@@ -210,6 +210,19 @@ bash "${XDG_DATA_HOME:-$HOME/.local/share}/ultrafastyt/uninstall.sh"
 - For a custom install directory, run `bash <DIR>/uninstall.sh` or pass the same `--install-dir` value to `bash install.sh --uninstall --install-dir <DIR>`.
 - Uninstall keeps your settings and library.
 
+### In-app and CLI self-update
+
+Open **Settings > Check for Updates** or click the update badge in the title bar. The app checks GitHub Releases and verifies the downloaded archive's SHA-256 checksum against `SHA256SUMS.txt`. After verification, it safely replaces the executable and restarts automatically. Your settings and library are kept.
+
+Early alpha builds (`v0.1.0-alpha.1` and later) include pre-releases by default. You can change this in Settings.
+
+Check for an update from the terminal with the first command. Run the second to install an available update.
+
+```sh
+rytm update --check
+rytm update
+```
+
 ## Build
 
 Use stable Rust on all platforms.
@@ -243,6 +256,7 @@ The first command builds both axes. The second builds Music only.
 | `rytm next` | Next track |
 | `rytm prev` | Previous track |
 | `rytm status` | Print playback status |
+| `rytm update [--check]` | Install an available update or check availability with `--check` |
 | `rytm search <QUERY>` | Search YouTube Music through the running instance |
 | `rytm yt [QUERY_OR_URL]` | Switch to the YouTube axis (optionally searching a query) |
 | `rytm mcp [--url <URL>] [--token <TOKEN>]` | Start the MCP stdio JSON-RPC 2.0 server |

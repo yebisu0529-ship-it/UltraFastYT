@@ -480,6 +480,20 @@
         { title: tr("cloud.liked", "YT Music Cloud Liked"), meta: tr("cmd_meta_cloud", "Cloud"), run: () => this.hooks.navigate && this.hooks.navigate("cloud-liked") },
         { title: tr("cloud.playlists", "YT Music Cloud Playlists"), meta: tr("cmd_meta_cloud", "Cloud"), run: () => this.hooks.navigate && this.hooks.navigate("cloud-playlists") },
         { title: tr("cmd_toggle_lang", "Toggle Language (EN / 日本語)"), meta: "i18n", run: () => this.hooks.toggleLang && this.hooks.toggleLang() },
+        {
+          title: tr("cmd_check_updates", "Check for Updates"),
+          meta: tr("cmd_meta_update", "Update"),
+          keywords: "update check version upgrade release アップデート 更新 バージョン 確認",
+          run: () => {
+            if (typeof this.hooks.checkForUpdates === "function") {
+              this.hooks.checkForUpdates();
+            } else if (typeof RYTM.app?.openUpdateSettings === "function") {
+              RYTM.app.openUpdateSettings({ triggerUpdateCheck: true });
+            } else if (typeof this.hooks.openSettings === "function") {
+              this.hooks.openSettings({ focusUpdates: true, triggerUpdateCheck: true });
+            }
+          }
+        },
         { title: tr("settings_title", "Open Settings"), meta: tr("cmd_meta_config", "Config"), run: () => this.hooks.openSettings && this.hooks.openSettings() },
         {
           title: tr("setting_tray", "Hibernate WebView to Tray (~12MB)"),

@@ -553,6 +553,10 @@ pub struct AppConfig {
     pub ui_density: String,
     #[serde(default)]
     pub custom_theme: CustomThemeConfig,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub update_include_prereleases: bool,
 }
 
 impl Default for AppConfig {
@@ -586,8 +590,32 @@ impl Default for AppConfig {
             video_sync_native_audio: true,
             ui_density: default_ui_density(),
             custom_theme: CustomThemeConfig::default(),
+            auto_check_updates: true,
+            update_include_prereleases: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub edition: String,
+    pub platform: String,
+    pub state: String,
+    pub available: bool,
+    pub latest_version: Option<String>,
+    pub release_name: Option<String>,
+    pub release_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub checked_at: Option<String>,
+    pub can_self_update: bool,
+    pub cannot_self_update_reason: Option<String>,
+    pub message: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -718,6 +746,26 @@ pub struct CacheSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_settings_default_to_enabled_and_preserve_opt_out() {
+        let mut old_config = toml::Value::try_from(AppConfig::default()).unwrap();
+        let table = old_config.as_table_mut().unwrap();
+        table.remove("auto_check_updates");
+        table.remove("update_include_prereleases");
+        let loaded: AppConfig = toml::from_str(&toml::to_string(&old_config).unwrap()).unwrap();
+        assert!(loaded.auto_check_updates);
+        assert!(loaded.update_include_prereleases);
+
+        let opted_out = AppConfig {
+            auto_check_updates: false,
+            update_include_prereleases: false,
+            ..loaded
+        };
+        let loaded: AppConfig = toml::from_str(&toml::to_string(&opted_out).unwrap()).unwrap();
+        assert!(!loaded.auto_check_updates);
+        assert!(!loaded.update_include_prereleases);
+    }
     use crate::signal::{
         CinemaVideoMode, LoudnessMeterSnapshot, SignalPath, SignalStage, VideoSyncFrame,
     };

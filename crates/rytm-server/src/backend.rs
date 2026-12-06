@@ -18,7 +18,7 @@ use rytm_core::{
     ChannelSubscription, ChannelVideosPage, DiscoveryFeed, EqSettings, ListeningStats,
     LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults, MusicShelfPlaylist,
     PlaybackSnapshot, Playlist, PopularMix, QueueState, SleepTimerStatus, SponsorSegment, Track,
-    VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, YouTubeComment,
+    UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, YouTubeComment,
     YouTubeHomeData,
 };
 use serde::{Deserialize, Serialize};
@@ -235,6 +235,29 @@ impl std::str::FromStr for ExportFormat {
 /// `Arc<rytm_audio::Player>`, `Arc<rytm_db::Database>`), wrap it in `Arc<dyn RytmBackend>` and hand
 /// it to [`crate::ServerState::new`] — no changes to `rytm-server` are required.
 pub trait RytmBackend: Send + Sync + 'static {
+    fn app_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    fn update_status(&self) -> BoxedFut<'_, BackendResult<UpdateStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+
+    fn update_check(
+        &self,
+        _include_prereleases: Option<bool>,
+    ) -> BoxedFut<'_, BackendResult<UpdateStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+
+    fn update_apply(
+        &self,
+        _version: Option<String>,
+        _include_prereleases: Option<bool>,
+    ) -> BoxedFut<'_, BackendResult<UpdateStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+
     // ---------------------------------------------------------------- health & settings
     /// Current process RAM usage in MiB (surfaced by `/api/health`).
     fn ram_mb(&self) -> BoxedFut<'_, BackendResult<f32>>;

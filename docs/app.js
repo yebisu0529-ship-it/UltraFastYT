@@ -268,14 +268,14 @@ rytm axis youtube`,
       alphaNow3:
         'AI Copilot と 19 ツール MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI）',
       alphaNow4:
-        'Windows / macOS / Linux ネイティブ対応と省メモリなトレイ休止（約 12 MB）',
+        'SHA-256 検証付きの自己更新（設定 > アップデート確認、または rytm update）',
       alphaWipTitle: '開発中・改善中',
       alphaWip1:
         '各 OS・DAC・出力デバイス固有のエッジケース検証と安定性の向上',
       alphaWip2:
         'UI レイアウト、ショートカット操作、日英ローカライズの継続改善',
       alphaWip3:
-        'インストーラー体験、アップデート導線、設定マイグレーションの整備',
+        '各 OS のパッケージングとインストーラーの改善、設定マイグレーションの検証',
       alphaCaveatTitle: '既知の注意点（Alpha）',
       alphaCaveat1:
         '初期アルファ版のため、更新時に設定・CLI・MCP の仕様が変わる場合があります',
@@ -409,14 +409,14 @@ rytm axis youtube`,
       alphaNow3:
         'AI Copilot drawer and 19-tool MCP server for headless control (--no-ui-tools, JSON CLI)',
       alphaNow4:
-        'Native Windows, macOS, and Linux builds with ~12 MB tray hibernation',
+        'Built-in self-update with SHA-256 verification (Settings > Check for Updates or rytm update)',
       alphaWipTitle: 'In Progress',
       alphaWip1:
         'Cross-OS DAC and audio endpoint edge-case testing for steadier playback',
       alphaWip2:
         'Ongoing UI polish, keyboard ergonomics, and bilingual JA/EN refinement',
       alphaWip3:
-        'Smoother installer flows, self-update paths, and config schema stability',
+        'Packaging and installer improvements and settings migration testing across operating systems',
       alphaCaveatTitle: 'Known Alpha Caveats',
       alphaCaveat1:
         'Config formats, CLI flags, and MCP tool schemas may change between alpha builds',

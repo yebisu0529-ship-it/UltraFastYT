@@ -275,7 +275,9 @@
           auto_headroom: true,
           crossfeed: "off"
         },
-        hide_shorts: true
+        hide_shorts: true,
+        auto_check_updates: true,
+        update_include_prereleases: true
       },
       snapshot: {
         axis: "music",
@@ -417,6 +419,26 @@
         base_url: "",
         connected: false,
         has_credentials: false
+      },
+      updateStatus: {
+        current_version: "0.1.0-alpha.1",
+        edition: "full",
+        platform: audioPlatform === "mac" ? "macos-aarch64" : (audioPlatform === "linux" ? "linux-x86_64" : "windows-x86_64"),
+        state: "idle",
+        available: false,
+        latest_version: null,
+        release_name: null,
+        release_url: null,
+        release_notes: null,
+        published_at: null,
+        prerelease: false,
+        asset_name: null,
+        asset_size: null,
+        checked_at: null,
+        can_self_update: false,
+        cannot_self_update_reason: "Standalone preview mode has no native executable to update.",
+        message: null,
+        error: null
       }
     };
   }
@@ -722,6 +744,11 @@
     getHealth() { return this.request("GET", "/api/health"); }
     getSettings() { return this.request("GET", "/api/settings"); }
     putSettings(cfg) { return this.request("PUT", "/api/settings", cfg); }
+
+    // ---- Auto-Update ----
+    getUpdateStatus() { return this.request("GET", "/api/update/status"); }
+    checkForUpdates(opts = {}) { return this.request("POST", "/api/update/check", opts); }
+    applyUpdate(opts = {}) { return this.request("POST", "/api/update/apply", opts); }
 
     // ---- Theme & Wallpaper ----
     wallpaperUrl(bust = null) {
@@ -1039,7 +1066,7 @@
       if (pn === "/api/health") {
         return {
           ok: true,
-          version: "0.1.0",
+          version: "0.1.0-alpha.1",
           ram_mb: 28.6,
           rustyoutube_compiled: true,
           youtube_axis_enabled: p.config.youtube_axis_enabled,
@@ -1050,6 +1077,86 @@
       if (pn === "/api/settings") {
         if (method === "PUT" && body) p.config = { ...p.config, ...body };
         return p.config;
+      }
+      if (pn === "/api/update/status") {
+        return { ...p.updateStatus };
+      }
+      if (pn === "/api/update/check" && method === "POST") {
+        const includePre = body && typeof body.include_prereleases === "boolean"
+          ? body.include_prereleases
+          : (p.config.update_include_prereleases !== false);
+        const checkedAt = new Date().toISOString();
+        if (includePre) {
+          p.updateStatus = {
+            ...p.updateStatus,
+            state: "available",
+            available: true,
+            latest_version: "0.1.0-alpha.2",
+            release_name: "UltraFastYT v0.1.0-alpha.2",
+            release_url: "https://github.com/yebisu0529-ship-it/UltraFastYT/releases/tag/v0.1.0-alpha.2",
+            release_notes: "- In-app auto-updater with SHA-256 verification\n- Lower idle memory usage and smoother timeline seek\n- Improved YouTube Cinema caption synchronization",
+            published_at: checkedAt,
+            prerelease: true,
+            asset_name: `UltraFastYT-v0.1.0-alpha.2-${p.updateStatus.platform}.zip`,
+            asset_size: 18454937,
+            checked_at: checkedAt,
+            message: "Update 0.1.0-alpha.2 is available.",
+            error: null
+          };
+        } else {
+          p.updateStatus = {
+            ...p.updateStatus,
+            state: "up_to_date",
+            available: false,
+            latest_version: p.updateStatus.current_version,
+            release_name: null,
+            release_url: null,
+            release_notes: null,
+            published_at: null,
+            prerelease: false,
+            asset_name: null,
+            asset_size: null,
+            checked_at: checkedAt,
+            message: "Already on the latest stable release.",
+            error: null
+          };
+        }
+        return { ...p.updateStatus };
+      }
+      if (pn === "/api/update/apply" && method === "POST") {
+        if (!p.updateStatus.can_self_update) {
+          p.updateStatus = {
+            ...p.updateStatus,
+            state: "error",
+            error: p.updateStatus.cannot_self_update_reason || "Self-update is unavailable in standalone preview mode."
+          };
+          return { ...p.updateStatus };
+        }
+        p.updateStatus = {
+          ...p.updateStatus,
+          state: "downloading",
+          message: "Downloading update package...",
+          error: null
+        };
+        setTimeout(() => {
+          if (this.preview && this.preview.updateStatus.state === "downloading") {
+            this.preview.updateStatus = {
+              ...this.preview.updateStatus,
+              state: "verifying",
+              message: "Verifying package checksum..."
+            };
+          }
+        }, 700);
+        setTimeout(() => {
+          if (this.preview && this.preview.updateStatus.state === "verifying") {
+            this.preview.updateStatus = {
+              ...this.preview.updateStatus,
+              state: "restarting",
+              message: "Restarting UltraFastYT..."
+            };
+          }
+        }, 1500);
+        return { ...p.updateStatus };
       }
       if (pn === "/api/theme/wallpaper") {
         if (method === "DELETE") {
