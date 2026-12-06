@@ -173,6 +173,7 @@
       });
 
       this.input.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "ArrowDown") {
           e.preventDefault();
           this.moveSelection(1);
@@ -427,6 +428,7 @@
         { title: tr("discover_title", "Discovery Lab (Unheard Music & Popular Mixes)"), meta: tr("nav_discover", "Discover"), keywords: "discover unheard mixes radar", run: () => this.hooks.navigate && this.hooks.navigate("discover") },
         { title: tr("stage_title", "Lyrics Player"), meta: "L", keywords: "lyrics player stage 歌詞付き再生 歌詞", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
         { title: tr("eq_title", "10-Band Parametric EQ Studio"), meta: "E", keywords: "eq equalizer bass", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
+        { title: tr("cache_title", "Offline LRU Audio Cache"), meta: tr("nav_cache", "LRU Cache"), keywords: "cache storage lru キャッシュ ストレージ", run: () => this.hooks.navigate && this.hooks.navigate("cache") },
         { title: tr("cmd_toggle_mini", "Toggle Mini-Player (360×112)"), meta: "F", keywords: "mini player compact", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
         {
           title: tr("theme_studio_title", "Open Theme Studio"),
@@ -504,7 +506,7 @@
       if (ytEnabled) {
         actions.unshift({
           title: tr("cmd_switch_axis", "Switch Axis: Music ↔ YouTube"),
-          meta: "M / V",
+          meta: "Shift+M / V",
           run: () => this.hooks.toggleAxis && this.hooks.toggleAxis()
         });
       }

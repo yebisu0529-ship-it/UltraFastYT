@@ -127,13 +127,11 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
     init_tracing();
 
     let data_dir = resolve_data_dir(args.portable);
-    let runtime = Arc::new(
-        RuntimeBuilder::new_multi_thread()
-            .enable_all()
-            .thread_name("rytm-tokio")
-            .build()
-            .map_err(|e| format!("failed to initialize Tokio runtime: {e}"))?,
-    );
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .thread_name("rytm-tokio")
+        .build()
+        .map_err(|e| format!("failed to initialize Tokio runtime: {e}"))?;
 
     if let Some(command) = args.command {
         match command {
@@ -330,7 +328,7 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
         #[cfg(feature = "desktop")]
         {
             run_desktop(
-                runtime,
+                Arc::new(runtime),
                 backend,
                 server_state,
                 ticker_handle,
@@ -373,21 +371,16 @@ async fn quit_running_instance_for_update(data_dir: &std::path::Path) -> Result<
 }
 
 fn run_web_server(
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: tokio::runtime::Runtime,
     backend: LiveBackend,
     server_state: Arc<ServerState>,
     ticker_handle: tokio::task::JoinHandle<()>,
     args: CliArgs,
     data_dir: std::path::PathBuf,
 ) -> Result<(), String> {
-    runtime.block_on(async move {
+    let result = runtime.block_on(async move {
         let shutdown = Arc::new(Notify::new());
-        let shutdown_tx = shutdown.clone();
-        let signal_sender: DesktopSignalSender = Arc::new(move |sig| {
-            if matches!(sig, DesktopSignal::Quit) {
-                shutdown_tx.notify_one();
-            }
-        });
+        let signal_sender = web_shutdown_sender(&server_state, shutdown.clone());
 
         backend.attach_web_shutdown(signal_sender.clone());
         let router = build_app_router(server_state.clone(), backend.clone(), Some(signal_sender));
@@ -430,19 +423,68 @@ fn run_web_server(
         println!("{url}");
         let _ = std::io::stdout().flush();
 
-        let shutdown_wait = shutdown.clone();
-        let server_result = axum::serve(listener, router.into_make_service())
-            .with_graceful_shutdown(wait_for_shutdown_signal(shutdown_wait))
-            .await;
+        let server_result = serve_web_until_shutdown(listener, router, server_state, shutdown).await;
 
-        backend.stop_playback();
         ticker_handle.abort();
+        stop_web_playback(move || backend.stop_playback(), Duration::from_secs(2)).await;
         if owns_instance_file {
             let _ = clear_instance_info(&data_dir);
         }
 
         server_result.map_err(|e| format!("web server error: {e}"))
+    });
+    // Tokio's normal runtime drop waits for running blocking tasks to finish.
+    runtime.shutdown_background();
+    result
+}
+
+async fn stop_web_playback(stop: impl FnOnce() + Send + 'static, timeout: Duration) {
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(stop)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "web audio shutdown task failed"),
+        Err(_) => tracing::warn!("web audio shutdown timed out"),
+    }
+}
+
+fn web_shutdown_sender(state: &Arc<ServerState>, shutdown_tx: Arc<Notify>) -> DesktopSignalSender {
+    let state = Arc::downgrade(state);
+    Arc::new(move |sig| {
+        if matches!(sig, DesktopSignal::Quit) {
+            if let Some(state) = state.upgrade() {
+                state.trigger_shutdown();
+            }
+            shutdown_tx.notify_one();
+        }
     })
+}
+
+async fn serve_web_until_shutdown(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    state: Arc<ServerState>,
+    shutdown: Arc<Notify>,
+) -> std::io::Result<()> {
+    let graceful = Arc::new(Notify::new());
+    let graceful_wait = graceful.clone();
+    let server = async move {
+        axum::serve(listener, router.into_make_service())
+            .with_graceful_shutdown(async move { graceful_wait.notified().await })
+            .await
+    };
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => return result,
+        _ = wait_for_shutdown_signal(shutdown) => {}
+    }
+    state.trigger_shutdown();
+    graceful.notify_one();
+    match tokio::time::timeout(Duration::from_secs(3), server).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!("web server graceful shutdown timed out");
+            Ok(())
+        }
+    }
 }
 
 async fn wait_for_shutdown_signal(shutdown_wait: Arc<Notify>) {
@@ -493,6 +535,94 @@ mod tests {
     use std::ffi::OsString;
 
     use super::should_attach_parent_console;
+
+    #[tokio::test]
+    async fn web_playback_cleanup_returns_while_audio_driver_is_stalled() {
+        use super::*;
+        let (release, stalled) = std::sync::mpsc::channel();
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let cleanup = tokio::spawn(stop_web_playback(
+            move || {
+                let _ = started.send(());
+                let _ = stalled.recv();
+            },
+            Duration::from_millis(25),
+        ));
+        started_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), cleanup)
+            .await
+            .expect("cleanup waited for the stalled driver")
+            .unwrap();
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_quit_closes_active_websocket_and_finishes_under_two_seconds() {
+        use super::*;
+        use rytm_server::{MockBackend, build_router};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("rytm-web-test-{}", uuid::Uuid::new_v4()));
+        let state = Arc::new(ServerState::new(
+            Arc::new(MockBackend::new(&cache_dir)),
+            "ws-test",
+        ));
+        let shutdown = Arc::new(Notify::new());
+        let quit = web_shutdown_sender(&state, shutdown.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_web_until_shutdown(
+            listener,
+            build_router(state.clone()),
+            state,
+            shutdown,
+        ));
+
+        let mut socket = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            let upgrade = format!(
+                "GET /ws?token=ws-test HTTP/1.1\r\n\
+                 Host: {address}\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            socket.write_all(upgrade.as_bytes()).await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HTTP/1.1 101"), "{line}");
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert_eq!(socket.read_u8().await.unwrap(), 0x81);
+            let length = match socket.read_u8().await.unwrap() {
+                126 => socket.read_u16().await.unwrap().into(),
+                127 => socket.read_u64().await.unwrap() as usize,
+                length => length.into(),
+            };
+            socket.read_exact(&mut vec![0; length]).await.unwrap();
+            socket
+        })
+        .await
+        .expect("WebSocket did not receive its initial state");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            quit(DesktopSignal::Quit);
+            assert_eq!(socket.read_u16().await.unwrap(), 0x8800);
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("WebSocket or web server failed to shut down within two seconds");
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
 
     fn argv(tokens: &[&str]) -> Vec<OsString> {
         tokens.iter().map(OsString::from).collect()

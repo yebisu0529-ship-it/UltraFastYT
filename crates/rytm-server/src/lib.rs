@@ -201,6 +201,7 @@ pub struct ServerState {
     pub token: String,
     /// Broadcast hub pushing `WsEvent`s to `/ws` clients.
     pub ws: WsBroadcaster,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// HTTP client used by the streaming proxy for upstream media fetches.
     pub http: reqwest::Client,
     /// Static UI asset provider for `/` and `/styles/*`, `/js/*`, `/assets/*`.
@@ -229,10 +230,20 @@ impl ServerState {
             backend,
             token: token.into(),
             ws: WsBroadcaster::new(),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
             http,
             static_assets: noop_assets(),
             video_primer: Arc::new(parking_lot::Mutex::new(VideoPrimerCache::new())),
         }
+    }
+
+    /// Close WebSocket sessions for shutdown, including late upgrades.
+    pub fn trigger_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Override the static asset provider.

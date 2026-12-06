@@ -47,9 +47,9 @@ use tokio::task::JoinHandle;
 #[cfg(feature = "desktop")]
 use wry::{WebContext, WebView, WebViewBuilder};
 
-#[cfg(feature = "desktop")]
-use crate::backend::SmtcSyncState;
 use crate::backend::LiveBackend;
+#[cfg(feature = "desktop")]
+use crate::backend::{MAX_WALLPAPER_UPLOAD_BYTES, SmtcSyncState};
 
 #[cfg(feature = "desktop")]
 const NORMAL_WIDTH: f64 = 1280.0;
@@ -1258,7 +1258,9 @@ fn build_webview(
         "mini": mini,
         "platform": std::env::consts::OS,
     });
-    let init_script = format!("window.__RYTM_BOOTSTRAP__ = {bootstrap_json};");
+    let init_script = format!(
+        "if (window.location.origin === 'http://127.0.0.1:{port}') {{ window.__RYTM_BOOTSTRAP__ = {bootstrap_json}; }}"
+    );
     let drop_proxy = proxy.clone();
 
     let builder = WebViewBuilder::new_with_web_context(web_context)
@@ -1348,13 +1350,10 @@ fn dispatch_dropped_files(
     let mut image_path: Option<PathBuf> = None;
 
     for path in paths {
-        if !path.is_file() {
-            continue;
-        }
         let Some(ext) = file_ext_lowercase(&path) else {
             continue;
         };
-        if audio_path.is_none() && DROPPED_AUDIO_EXTS.contains(&ext.as_str()) {
+        if audio_path.is_none() && DROPPED_AUDIO_EXTS.contains(&ext.as_str()) && path.is_file() {
             audio_path = Some(path);
         } else if image_path.is_none() && DROPPED_IMAGE_EXTS.contains(&ext.as_str()) {
             image_path = Some(path);
@@ -1397,14 +1396,16 @@ fn dispatch_dropped_files(
     }
 
     if let Some(path) = image_path {
-        let path_str = path.to_string_lossy().into_owned();
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("wallpaper")
             .to_string();
         let res = runtime.block_on(async {
-            backend.save_wallpaper_from_path(path_str).await?;
+            let bytes = read_dropped_wallpaper(&path)?;
+            backend
+                .save_wallpaper_bytes(bytes, "application/octet-stream".to_string())
+                .await?;
             let mut cfg = backend.get_config().await?;
             cfg.custom_theme.enabled = true;
             cfg.custom_theme.wallpaper_source = Some("local".to_string());
@@ -1438,6 +1439,165 @@ fn dispatch_dropped_files(
             }
         }
     }
+}
+
+#[cfg(feature = "desktop")]
+fn read_dropped_wallpaper(path: &Path) -> rytm_server::BackendResult<Vec<u8>> {
+    use rytm_server::BackendError;
+    use std::io::Read as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::path::Component;
+
+    let local_file_error = || BackendError::bad_request("wallpaper must be a local file");
+    let read_error = |err| BackendError::bad_request(format!("wallpaper read failed: {err}"));
+    let path_text = path.to_string_lossy();
+    let double_separator = path_text
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix.iter().all(|byte| matches!(byte, b'/' | b'\\')));
+    #[cfg(windows)]
+    let double_separator = double_separator
+        && !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_)));
+    if double_separator
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(local_file_error());
+    }
+
+    let absolute = std::path::absolute(path).map_err(read_error)?;
+    let is_link = |metadata: &std::fs::Metadata| {
+        #[cfg(windows)]
+        {
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return true;
+            }
+        }
+        metadata.file_type().is_symlink()
+    };
+    let check_file = |metadata: std::fs::Metadata| {
+        if !metadata.is_file() || is_link(&metadata) {
+            return Err(BackendError::bad_request(
+                "wallpaper must be a regular file",
+            ));
+        }
+        if metadata.len() > MAX_WALLPAPER_UPLOAD_BYTES as u64 {
+            return Err(BackendError::bad_request("wallpaper exceeds 15 MiB"));
+        }
+        Ok(())
+    };
+    let check_ancestry = |path: &Path| -> rytm_server::BackendResult<()> {
+        #[cfg(windows)]
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+        {
+            return Err(local_file_error());
+        }
+
+        let ancestors = path.ancestors().collect::<Vec<_>>();
+        for ancestor in ancestors
+            .into_iter()
+            .rev()
+            .filter(|ancestor| ancestor.has_root())
+        {
+            let metadata = std::fs::symlink_metadata(ancestor).map_err(read_error)?;
+            if is_link(&metadata) {
+                return Err(local_file_error());
+            }
+            if ancestor == path {
+                check_file(metadata)?;
+            }
+        }
+        Ok(())
+    };
+
+    check_ancestry(&absolute)?;
+    let canonical = std::fs::canonicalize(&absolute).map_err(read_error)?;
+    check_ancestry(&canonical)?;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    options.custom_flags(wallpaper_no_follow_flag()?);
+    let file = options.open(&canonical).map_err(read_error)?;
+    check_file(file.metadata().map_err(read_error)?)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_WALLPAPER_UPLOAD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() > MAX_WALLPAPER_UPLOAD_BYTES {
+        return Err(BackendError::bad_request("wallpaper exceeds 15 MiB"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(feature = "desktop", unix))]
+fn wallpaper_no_follow_flag() -> rytm_server::BackendResult<i32> {
+    // OpenOptionsExt takes the platform's native O_NOFOLLOW flag.
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    const O_NOFOLLOW: i32 = 0x8000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
+    const O_NOFOLLOW: i32 = 0x2_0000;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    ))]
+    return Ok(O_NOFOLLOW);
+
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    Err(rytm_server::BackendError::bad_request(
+        "secure wallpaper file opening is unavailable on this platform",
+    ))
 }
 
 #[cfg(feature = "desktop")]
@@ -1596,6 +1756,63 @@ mod tests {
     use crate::assets::static_assets_provider;
     use rytm_core::config::ConfigManager;
     use rytm_win::ipc::send_instance_command;
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn native_wallpaper_drop_reads_regular_local_files_within_size_limit() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("rytm-wallpaper-drop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wallpaper.png");
+        let png = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(&path, png).unwrap();
+        assert_eq!(read_dropped_wallpaper(&path).unwrap(), png);
+        assert!(read_dropped_wallpaper(&dir).is_err());
+        assert!(matches!(
+            read_dropped_wallpaper(Path::new(r"\\unreachable\share\wallpaper.png")),
+            Err(rytm_server::BackendError::BadRequest(message)) if message == "wallpaper must be a local file"
+        ));
+
+        assert!(
+            read_dropped_wallpaper(Path::new(r"\\?\UNC\unreachable\share\wallpaper.png")).is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let symlink = dir.join("link.png");
+            std::os::unix::fs::symlink(&path, &symlink).unwrap();
+            assert!(read_dropped_wallpaper(&symlink).is_err());
+        }
+
+        let target = dir.join("original");
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::fs::write(target.join("nested").join("wallpaper.png"), png).unwrap();
+        let link = dir.join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .current_dir(&dir)
+                .args(["/C", "mklink", "/J", "linked", "original"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(read_dropped_wallpaper(&link.join("nested").join("wallpaper.png")).is_err());
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_WALLPAPER_UPLOAD_BYTES as u64 + 1)
+            .unwrap();
+        assert!(read_dropped_wallpaper(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn live_router_serves_health_assets_and_cli_ipc() {

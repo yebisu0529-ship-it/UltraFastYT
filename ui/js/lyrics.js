@@ -77,6 +77,8 @@
       .lyrics-scroller .lyric-translation { font-size: calc(13px * var(--lyric-scale, 1)); }
       .lyrics-scroller .lyrics-plain { font-size: calc(15px * var(--lyric-scale, 1)); }
       .lyrics-scroller.lyrics-focus-on .lyric-item:not(.active) { opacity: 0.35; }
+      .lyrics-header-title { font-size: 14px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
+      .lyrics-header-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; min-width: 0; margin-left: auto; }
       .lyrics-header .chip.lyric-ctl { font-size: 11px; padding: 2px 7px; line-height: 1.5; }
       .lyrics-loading { animation: rytmLyricsPulse 1.2s ease-in-out infinite; }
       @keyframes rytmLyricsPulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.9; } }
@@ -226,8 +228,8 @@
           ${sourceLabel ? `<span class="tag-pill">${escapeHtml(sourceLabel)}</span>` : ""}`;
       return `
         <div class="lyrics-header">
-          <strong style="font-size:14px">${escapeHtml(headerLabel)}</strong>
-          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+          <strong class="lyrics-header-title">${escapeHtml(headerLabel)}</strong>
+          <div class="lyrics-header-actions">
             <button class="chip lyric-ctl" data-lyric-ctl="scale-down" type="button" aria-label="${escapeHtml(smallerLabel)}">A-</button>
             <button class="chip lyric-ctl" data-lyric-ctl="scale-up" type="button" aria-label="${escapeHtml(largerLabel)}">A+</button>
             <button class="chip lyric-ctl mono" data-lyric-ctl="offset-down" type="button" aria-label="${escapeHtml(delayLabel)}">-${offsetStep}s</button>

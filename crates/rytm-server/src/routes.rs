@@ -164,7 +164,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         // Cloud playlists
         .route(
             "/api/library/cloud-playlists",
-            post(library_create_cloud_playlist),
+            get(music_cloud_playlists).post(library_create_cloud_playlist),
         )
         .route(
             "/api/library/cloud-playlists/{id}/tracks",
@@ -305,16 +305,7 @@ async fn theme_get_wallpaper(
     Ok(response)
 }
 
-/// Body of `POST /api/theme/wallpaper` when `Content-Type: application/json`.
-#[derive(Debug, Deserialize)]
-struct WallpaperPathBody {
-    path: String,
-}
-
-/// `POST /api/theme/wallpaper` — dispatches on the request `Content-Type`:
-///
-/// * `application/json` -> `{"path": ...}`, the wallpaper is imported from that file.
-/// * `image/*` or `application/octet-stream` -> the raw body is stored (<= 15 MiB).
+/// Store an image upload of up to 15 MiB as the wallpaper.
 async fn theme_post_wallpaper(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -331,9 +322,9 @@ async fn theme_post_wallpaper(
         .to_ascii_lowercase();
 
     let source = if content_type == "application/json" {
-        let parsed: WallpaperPathBody = serde_json::from_slice(&body)
-            .map_err(|error| BackendError::bad_request(format!("invalid wallpaper json: {error}")))?;
-        state.backend.save_wallpaper_from_path(parsed.path).await?
+        return Err(BackendError::bad_request(
+            "local path wallpaper import is disabled; upload raw image bytes",
+        ));
     } else if content_type.starts_with("image/") || content_type == "application/octet-stream" {
         if body.is_empty() {
             return Err(BackendError::bad_request("empty wallpaper body"));
@@ -1668,8 +1659,8 @@ mod route_tests {
         assert_eq!(headers[header::CONTENT_TYPE], "image/png");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
 
-        // application/json `{"path": ...}` imports from disk and replaces the bytes.
-        let path = std::env::temp_dir().join("rytm-routes-test-wallpaper.jpg");
+        let path =
+            std::env::temp_dir().join(format!("rytm-wallpaper-{}.jpg", uuid::Uuid::new_v4()));
         std::fs::write(&path, b"jpeg-bytes").expect("temp wallpaper file writes");
         let (status, _, bytes) = call(
             &app,
@@ -1680,20 +1671,32 @@ mod route_tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        let body = json_of(&bytes);
-        assert_eq!(body["ok"], true);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
-            body["wallpaper_source"].as_str(),
-            Some(path.to_string_lossy().as_ref())
+            json_of(&bytes)["error"],
+            "bad request: local path wallpaper import is disabled; upload raw image bytes"
         );
 
         let (status, headers, bytes) = call(&app, req("GET", "/api/theme/wallpaper")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(&bytes[..], b"jpeg-bytes");
-        assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
-        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes, png_bytes);
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+
+        let (status, _, _) = call(
+            &app,
+            raw_req(
+                "POST",
+                "/api/theme/wallpaper",
+                "application/octet-stream",
+                b"image bytes".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = call(&app, req("GET", "/api/theme/wallpaper")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"image bytes");
 
         // Unsupported content types are rejected.
         let (status, _, bytes) = call(
@@ -2026,6 +2029,12 @@ mod route_tests {
     #[tokio::test]
     async fn cloud_playlist_routes_create_add_remove() {
         let app = app();
+
+        for path in ["/api/library/cloud-playlists", "/api/music/cloud/playlists"] {
+            let (status, _, body) = call(&app, req("GET", path)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(json_of(&body)["playlists"].is_array());
+        }
 
         // Empty title is rejected with 400.
         let (status, _, _) = call(

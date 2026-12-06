@@ -1012,7 +1012,7 @@
               data-role="customWallpaperUrlInput"
               type="text"
               value="${escapeHtml(urlValue)}"
-              placeholder="${escapeHtml(t("wallpaper_url_placeholder", "Image URL or local path..."))}"
+              placeholder="${escapeHtml(t("wallpaper_url_placeholder", "Image URL (https://...)..."))}"
             >
             <button
               class="btn btn-sm btn-accent"
@@ -1280,12 +1280,13 @@
           return;
         }
         if (parsed.kind === "local_path") {
-          if (urlInput) urlInput.value = parsed.value;
-          if (onUploadWallpaper) {
-            try { onUploadWallpaper(parsed.value); } catch (_) {}
-          } else {
-            onToast?.("warn", lt("Local file paths require the desktop or web server.", "ローカルパスの読み込みにはサーバー接続が必要です。"));
-          }
+          onToast?.(
+            "warn",
+            lt(
+              "Local file paths cannot be imported directly. Click Choose Image to upload a local file.",
+              "ローカルパスは直接指定できません。「画像を選択」から画像ファイルをアップロードしてください。"
+            )
+          );
           return;
         }
         customWallpaperUrl = "";
@@ -1305,6 +1306,7 @@
       }
       if (urlInput) {
         urlInput.addEventListener("keydown", (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter") {
             e.preventDefault();
             suppressBlurChange = true;
@@ -1567,6 +1569,7 @@
       containerEl.removeEventListener("keydown", containerEl._rytmKeydownHandler);
     }
     const onContainerKeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key !== "Escape") return;
       e.preventDefault();
       revertPreviewToCommitted();

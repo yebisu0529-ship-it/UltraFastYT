@@ -124,7 +124,7 @@
         subscriber_count_text: "180K",
         is_live: false,
         thumbnail_url: svgArt("#37228a", "#d9843b", "4K CINEMA"),
-        description: "Live studio session recorded direct to two-track tape in Shibuya. Switch to Music Axis (M) to keep your playback position and listen with native Rust DSP.",
+        description: "Live studio session recorded direct to two-track tape in Shibuya. Switch to Music Axis (Shift+M) or Cinema (V) to keep your playback position and listen with native Rust DSP (M toggles mute).",
         is_short: false,
         chapters: [
           { title: "00:00 Warmup & Tape Hiss", start_ms: 0, end_ms: 38000, thumbnail_url: null },
@@ -450,6 +450,14 @@
       this.token = boot.token || params.get("token") || sessionStorage.getItem("rytm_token") || "";
       if (this.token) {
         try { sessionStorage.setItem("rytm_token", this.token); } catch (_) {}
+      }
+      if (params.has("token") && window.location.protocol !== "file:") {
+        params.delete("token");
+        const remainingQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${remainingQuery ? `?${remainingQuery}` : ""}${window.location.hash || ""}`;
+        try {
+          window.history.replaceState(null, "", nextUrl);
+        } catch (_) {}
       }
       this.bootstrap = {
         token: this.token,
@@ -816,10 +824,6 @@
         throw err;
       }
       return res.json();
-    }
-
-    uploadWallpaperPath(path) {
-      return this.request("POST", "/api/theme/wallpaper", { path });
     }
 
     deleteWallpaper() {
@@ -1451,7 +1455,7 @@
             author: "UltraFastYT Studio",
             author_channel_id: "ch_ultrafast",
             avatar_url: p.videos[0].channel_avatar,
-            text: "Recorded direct to 2-track analog tape at 48 kHz. Switch between Cinema and Music anytime with M without losing a single sample.",
+            text: "Recorded direct to 2-track analog tape at 48 kHz. Switch between Cinema (V) and Music (Shift+M) anytime without losing a single sample (M mutes).",
             like_count_text: "428",
             published_text: "1 week ago",
             reply_count_text: "12",

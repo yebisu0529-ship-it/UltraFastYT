@@ -45,6 +45,88 @@
   const recentRequestIds = [];
   const recentRequestSet = new Set();
 
+  const SENSITIVE_ELEMENT_PATTERNS = [
+    "cfgytdlp",
+    "cfgcookies",
+    "cfginvidious",
+    "customcss",
+    "custom_css",
+    "yt_dlp_path",
+    "cookies_path",
+    "invidious_url",
+    "rytmaiclear",
+    "rytmaisave",
+    "rytmaitest",
+    "rytmaioauth",
+    "rytmaiapikey",
+    "rytmaibaseurl",
+    "rytmaiprovider",
+    "rytmaimodel",
+    "rytmaiconfirm",
+    "rytmailegacy",
+    "rytmaimcp",
+    "rytmaicopymcp",
+    "rytmairefreshcfg",
+    "rytmaidetectollama",
+    "rytmaiollama"
+  ];
+
+  const RESTRICTED_SELECTOR = [
+    ".rytm-ai-settings-pane",
+    ".rytm-ai-settings-scroll",
+    '[data-ai-tab="settings"]',
+    '[data-ai-tab-panel="settings"]',
+    "#rytmAiTabProviders",
+    "#rytmAiMcpCard",
+    "[data-pl-del]",
+    "#actionDialogOk",
+    "#actionDialogModal",
+    "#actionDialogModal button.btn-danger",
+    "dialog[data-destructive-dialog]",
+    'dialog.modal-card[aria-labelledby="trackActionDialogTitle"]'
+  ].join(", ");
+
+  function matchesSensitivePattern(raw) {
+    if (!raw) return false;
+    const norm = String(raw).toLowerCase();
+    return SENSITIVE_ELEMENT_PATTERNS.some((pat) => norm.includes(pat));
+  }
+
+  function isRestrictedSensitiveElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (typeof el.matches === "function" && el.matches(RESTRICTED_SELECTOR)) return true;
+    if (typeof el.closest === "function" && el.closest(RESTRICTED_SELECTOR)) return true;
+    const candidates = [el];
+    const closestCtrl = typeof el.closest === "function"
+      ? el.closest("input, textarea, select, button")
+      : null;
+    if (closestCtrl && closestCtrl !== el) candidates.push(closestCtrl);
+
+    for (const node of candidates) {
+      if (node.readOnly || (typeof node.hasAttribute === "function" && node.hasAttribute("readonly"))) {
+        return true;
+      }
+      if (node.tagName && node.tagName.toLowerCase() === "input") {
+        const inputType = (node.getAttribute("type") || "text").toLowerCase();
+        if (inputType === "password") return true;
+      }
+      if (
+        matchesSensitivePattern(node.id)
+        || matchesSensitivePattern(node.getAttribute("name"))
+        || matchesSensitivePattern(node.getAttribute("aria-label"))
+        || matchesSensitivePattern(node.getAttribute("for"))
+      ) {
+        return true;
+      }
+      if (node.dataset) {
+        for (const [k, v] of Object.entries(node.dataset)) {
+          if (matchesSensitivePattern(k) || matchesSensitivePattern(v)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function ensureStyles() {
     if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
@@ -269,6 +351,7 @@
       if (seen.has(el)) continue;
       seen.add(el);
       if (!isElementVisible(el)) continue;
+      if (isRestrictedSensitiveElement(el)) continue;
 
       const refNum = elements.length + 1;
       el.setAttribute("data-ai-ref", String(refNum));
@@ -307,33 +390,54 @@
     if (!needle) return null;
     const candidates = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR)).filter(isElementVisible);
     let partial = null;
+    let restrictedMatch = false;
     for (const el of candidates) {
       const haystacks = [
         getElementText(el).toLowerCase(),
         (getElementLabel(el) || "").toLowerCase()
       ].filter(Boolean);
-      if (haystacks.some((h) => h === needle)) return el;
-      if (!partial && haystacks.some((h) => h.includes(needle))) partial = el;
+      const exact = haystacks.some((h) => h === needle);
+      const contains = !exact && haystacks.some((h) => h.includes(needle));
+      if (!exact && !contains) continue;
+      if (isRestrictedSensitiveElement(el)) {
+        restrictedMatch = true;
+        continue;
+      }
+      if (exact) return el;
+      if (!partial) partial = el;
     }
-    return partial;
+    if (partial) return partial;
+    if (restrictedMatch) {
+      throw new Error("Target element is restricted for security");
+    }
+    return null;
+  }
+
+  function assertAllowedElement(el) {
+    if (el && isRestrictedSensitiveElement(el)) {
+      throw new Error("Target element is restricted for security");
+    }
+    return el;
   }
 
   function resolveElement(action) {
     if (!action || typeof action !== "object") return null;
     if (action.ref !== undefined && action.ref !== null && String(action.ref).trim() !== "") {
+      let byRef = null;
       try {
-        const byRef = document.querySelector(`[data-ai-ref="${CSS.escape(String(action.ref))}"]`);
-        if (byRef) return byRef;
+        byRef = document.querySelector(`[data-ai-ref="${CSS.escape(String(action.ref))}"]`);
       } catch (_) {}
+      if (byRef) return assertAllowedElement(byRef);
     }
     if (action.selector) {
+      let bySel = null;
       try {
-        const bySel = document.querySelector(String(action.selector));
-        if (bySel) return bySel;
+        bySel = document.querySelector(String(action.selector));
       } catch (_) {}
+      if (bySel) return assertAllowedElement(bySel);
     }
     if (action.matchText || action.targetText || (action.type === "click" && action.text)) {
-      return findByText(action.matchText || action.targetText || action.text);
+      return assertAllowedElement(findByText(action.matchText || action.targetText || action.text));
     }
     return null;
   }
@@ -360,6 +464,9 @@
   async function runClick(action) {
     const el = resolveElement(action);
     if (!el) throw new Error("Click target element not found");
+    if (isRestrictedSensitiveElement(el)) {
+      throw new Error("Target element is restricted for security");
+    }
     if (el.disabled || el.getAttribute("aria-disabled") === "true") {
       throw new Error("Target element is disabled");
     }
@@ -370,6 +477,9 @@
         target = innerTrigger;
       }
     }
+    if (isRestrictedSensitiveElement(target)) {
+      throw new Error("Target element is restricted for security");
+    }
     el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
     flashHighlight(el);
     triggerClick(target);
@@ -379,6 +489,12 @@
   async function runType(action) {
     const el = resolveElement(action);
     if (!el) throw new Error("Type target element not found");
+    if (isRestrictedSensitiveElement(el)) {
+      throw new Error("Target element is restricted for security");
+    }
+    if (el.readOnly || el.hasAttribute("readonly")) {
+      throw new Error("Target input is read-only");
+    }
     if (el.disabled) throw new Error("Target input is disabled");
     el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
     flashHighlight(el);
@@ -404,6 +520,9 @@
     const el = resolveElement(action);
     if (!el || el.tagName.toLowerCase() !== "select") {
       throw new Error("Select element not found");
+    }
+    if (isRestrictedSensitiveElement(el)) {
+      throw new Error("Target element is restricted for security");
     }
     if (el.disabled) throw new Error("Select element is disabled");
     el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
@@ -432,6 +551,9 @@
     let target = document.getElementById("mainContent");
     if (action.target) {
       target = document.querySelector(String(action.target));
+      if (target && isRestrictedSensitiveElement(target)) {
+        throw new Error("Target element is restricted for security");
+      }
     }
     if (!target) {
       target = document.scrollingElement || document.documentElement;
@@ -466,6 +588,7 @@
       const axis = String(action.axis);
       const axisBtn = document.querySelector(`[data-axis="${CSS.escape(axis)}"]`);
       if (axisBtn) {
+        assertAllowedElement(axisBtn);
         flashHighlight(axisBtn);
         triggerClick(axisBtn);
         out.axis = axis;
@@ -501,6 +624,7 @@
         }
       }
       if (navBtn) {
+        assertAllowedElement(navBtn);
         flashHighlight(navBtn);
         triggerClick(navBtn);
         out.view = view;

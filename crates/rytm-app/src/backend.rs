@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
-use rytm_audio::{AudioEngine, AudioInput, AudioMetrics, UrlRefreshFn};
+use rytm_audio::decoder::{RefreshedUrl, UrlRefreshWithHeadersFn};
+use rytm_audio::{AudioEngine, AudioInput, AudioMetrics};
 use rytm_core::config::ConfigManager;
 use rytm_core::i18n::Locale;
 use rytm_core::palette::extract_palette_from_bytes;
@@ -32,8 +33,8 @@ use rytm_server::{
 };
 use rytm_services::{
     AI_SECRETS_ENTROPY, AI_SECRETS_FILE, Activity, AiClient, AiProviderKind, AiProviderSettings,
-    AiSecretStore, DiscordRpc, LyricsClient, OAuthPkceSession, ServiceError, SponsorBlockClient,
-    refresh_oauth_token,
+    AiSecretStore, DiscordRpc, LyricsClient, OAuthPkceSession, OAuthTokenSet, ServiceError,
+    SponsorBlockClient, refresh_oauth_token,
 };
 use rytm_win::dpapi::{delete_encrypted_blob, load_encrypted_blob, save_encrypted_blob};
 use tokio::sync::oneshot;
@@ -49,9 +50,10 @@ const DISCORD_CLIENT_ID: &str = "1314000000000000000";
 
 /// Maximum entries retained in the in-memory cover-art palette cache.
 const MAX_PALETTE_CACHE: usize = 256;
+const MAX_PALETTE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Maximum custom wallpaper payload size (15 MiB).
-const MAX_WALLPAPER_BYTES: usize = 15 * 1024 * 1024;
+pub(crate) const MAX_WALLPAPER_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 
 /// Maximum track size eligible for background offline LRU audio caching (64 MiB).
 const MAX_OFFLINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -1732,7 +1734,8 @@ impl LiveBackend {
                 Ok(stream) => {
                     if let Some(_prepared) = lock_current_candidate() {
                         let codec_info = format_codec_info(&stream);
-                        let input = bg.url_input_with_refresh(&next_id, stream.url);
+                        let input =
+                            bg.url_input_with_refresh(&next_id, stream.url, stream.user_agent);
                         if let Err(err) = bg.inner.audio.prepare_next_with_id(
                             input,
                             next_duration_ms,
@@ -1835,22 +1838,32 @@ impl LiveBackend {
             .max(audio_epoch)
     }
 
-    fn url_input_with_refresh(&self, media_id: &str, url: String) -> AudioInput {
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => {
-                let backend = self.clone();
-                let id = media_id.to_string();
-                let refresh: UrlRefreshFn = Arc::new(move || {
-                    let it = backend.innertube();
-                    it.invalidate_stream(&id);
-                    let id_inner = id.clone();
-                    rt.block_on(async move {
-                        it.resolve_audio(&id_inner).await.ok().map(|s| s.url)
+    fn url_input_with_refresh(
+        &self,
+        media_id: &str,
+        url: String,
+        user_agent: Option<String>,
+    ) -> AudioInput {
+        let refresh = tokio::runtime::Handle::try_current().ok().map(|rt| {
+            let backend = self.clone();
+            let id = media_id.to_string();
+            let refresh: UrlRefreshWithHeadersFn = Arc::new(move || {
+                let it = backend.innertube();
+                it.invalidate_stream(&id);
+                rt.block_on(async {
+                    let stream = it.resolve_audio(&id).await.ok()?;
+                    Some(RefreshedUrl {
+                        url: stream.url,
+                        user_agent: stream.user_agent,
                     })
-                });
-                AudioInput::UrlWithRefresh { url, refresh }
-            }
-            Err(_) => AudioInput::Url(url),
+                })
+            });
+            refresh
+        });
+        AudioInput::UrlWithHeaders {
+            url,
+            user_agent,
+            refresh,
         }
     }
 
@@ -2185,6 +2198,7 @@ impl LiveBackend {
 
         let bg = self.clone();
         let url = stream.url.clone();
+        let user_agent = stream.user_agent.clone();
         let mime_type = if stream.mime_type.trim().is_empty() {
             "audio/mp4".to_string()
         } else {
@@ -2205,15 +2219,16 @@ impl LiveBackend {
                 id: track_id.clone(),
             };
 
-            let mut resp = match bg
+            let mut request = bg
                 .inner
                 .http
                 .get(&url)
                 .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .timeout(Duration::from_secs(60))
-                .send()
-                .await
-            {
+                .timeout(Duration::from_secs(60));
+            if let Some(user_agent) = user_agent {
+                request = request.header(reqwest::header::USER_AGENT, user_agent);
+            }
+            let mut resp = match request.send().await {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
                     tracing::debug!(track_id = %track_id, status = %r.status(), "offline cache fetch non-success");
@@ -2689,7 +2704,8 @@ impl LiveBackend {
                     bg.spawn_offline_cache_population(track_id.clone(), &stream);
                     let codec_info = format_codec_info(&stream);
                     bg.inner.audio.set_track_loudness_lkfs(stream.loudness_lkfs);
-                    let input = bg.url_input_with_refresh(&track_id, stream.url);
+                    let input =
+                        bg.url_input_with_refresh(&track_id, stream.url, stream.user_agent);
                     match bg.inner.audio.play_source(
                         input,
                         duration_ms,
@@ -2798,11 +2814,38 @@ impl LiveBackend {
         self.emit_ws(WsEvent::State(snap));
     }
 
+    fn handoff_to_muxed_cinema(&self, video: VideoItem, position_ms: u64, was_playing: bool) {
+        self.inner
+            .consecutive_skip_failures
+            .store(0, Ordering::Release);
+        self.inner
+            .pending_pause_while_loading
+            .store(false, Ordering::Release);
+        self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
+        self.inner.audio.stop();
+        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+        *self.inner.gapless_prepared_id.lock() = None;
+        *self.inner.audio_media_id.write() = None;
+        *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
+        self.bump_sync_epoch();
+
+        let mut player = self.inner.player.write();
+        play_cinema_handoff(&mut player, video, position_ms, true);
+        player.set_status(if was_playing {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Paused
+        });
+        player.snapshot.codec_info = "Cinema Video".to_string();
+    }
+
     fn start_youtube_synced_audio(
         &self,
         video: VideoItem,
         start_pos_ms: Option<u64>,
         start_paused: bool,
+        preserve_handoff_loop: bool,
     ) {
         let video_id = video.id.clone();
         let duration_ms = video.duration_ms;
@@ -2840,16 +2883,14 @@ impl LiveBackend {
                     {
                         self.inner.audio.pause();
                         let mut player = self.inner.player.write();
-                        player.play_video(video);
-                        player.seek(initial_pos);
+                        play_cinema_handoff(&mut player, video, initial_pos, preserve_handoff_loop);
                         player.snapshot.cache_hit = true;
                         player.snapshot.codec_info = codec;
                         player.set_status(PlaybackStatus::Paused);
                         return;
                     }
                     let mut player = self.inner.player.write();
-                    player.play_video(video);
-                    player.seek(initial_pos);
+                    play_cinema_handoff(&mut player, video, initial_pos, preserve_handoff_loop);
                     player.snapshot.cache_hit = true;
                     player.snapshot.codec_info = codec;
                     player.set_status(PlaybackStatus::Loading);
@@ -2859,8 +2900,7 @@ impl LiveBackend {
                     tracing::warn!(video_id = %video_id, error = %err, "cached cinema audio failed; falling back to muxed");
                     {
                         let mut player = self.inner.player.write();
-                        player.play_video(video);
-                        player.seek(initial_pos);
+                        play_cinema_handoff(&mut player, video, initial_pos, preserve_handoff_loop);
                     }
                     self.fallback_cinema_to_muxed(&video_id, start_paused);
                     return;
@@ -2870,8 +2910,7 @@ impl LiveBackend {
 
         {
             let mut player = self.inner.player.write();
-            player.play_video(video);
-            player.seek(initial_pos);
+            play_cinema_handoff(&mut player, video, initial_pos, preserve_handoff_loop);
             player.snapshot.cache_hit = false;
             player.snapshot.codec_info = "Resolving Cinema Audio...".to_string();
             player.set_status(if start_paused {
@@ -2895,7 +2934,7 @@ impl LiveBackend {
                     }
                     let codec_info = format_codec_info(&stream);
                     bg.inner.audio.set_track_loudness_lkfs(stream.loudness_lkfs);
-                    let input = bg.url_input_with_refresh(&video_id, stream.url);
+                    let input = bg.url_input_with_refresh(&video_id, stream.url, stream.user_agent);
                     match bg
                         .inner
                         .audio
@@ -2952,28 +2991,20 @@ impl LiveBackend {
         id: &str,
         url: Option<String>,
     ) -> BackendResult<AdaptivePalette> {
+        let Some(image_url) = palette_image_url(id, url.as_deref()) else {
+            return Ok(AdaptivePalette::default());
+        };
         if let Some(hit) = self.inner.palette_cache.read().get(id).cloned() {
             return Ok(hit);
         }
 
-        let image_url = url
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
-
-        let palette = match self
-            .inner
-            .http
-            .get(&image_url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => extract_palette_from_bytes(&bytes),
-                Err(_) => AdaptivePalette::default(),
-            },
-            _ => AdaptivePalette::default(),
+        let Some(response) = fetch_palette_image(image_url).await else {
+            return Ok(AdaptivePalette::default());
         };
+        let Some(bytes) = read_palette_response(response).await else {
+            return Ok(AdaptivePalette::default());
+        };
+        let palette = extract_palette_from_bytes(&bytes);
 
         {
             let mut cache = self.inner.palette_cache.write();
@@ -3610,6 +3641,133 @@ fn fallback_video(id: &str) -> VideoItem {
     }
 }
 
+fn play_cinema_handoff(
+    player: &mut PlayerEngineState,
+    video: VideoItem,
+    position_ms: u64,
+    preserve_handoff_loop: bool,
+) {
+    let ab_loop = player
+        .snapshot
+        .current_track
+        .as_ref()
+        .filter(|track| {
+            preserve_handoff_loop && player.snapshot.axis == AppAxis::Music && track.id == video.id
+        })
+        .and(player.snapshot.ab_loop);
+    player.play_video(video);
+    player.snapshot.ab_loop = ab_loop;
+    player.seek(position_ms);
+}
+
+fn palette_http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+}
+
+fn is_global_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    ip.octets(),
+                    [0, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                        | [198, 18..=19, ..]
+                        | [224..=255, ..]
+                )
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_global_public_ip(IpAddr::V4(mapped));
+            }
+            matches!(ip.segments(), [0x2000..=0x3fff, ..])
+                && !matches!(
+                    ip.segments(),
+                    [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..]
+                )
+        }
+    }
+}
+
+fn palette_client(host: &str, addresses: &[std::net::SocketAddr]) -> Option<reqwest::Client> {
+    let address = *addresses.first()?;
+    if addresses.iter().any(|addr| !is_global_public_ip(addr.ip())) {
+        return None;
+    }
+    palette_http_builder().resolve(host, address).build().ok()
+}
+
+async fn fetch_palette_image(url: reqwest::Url) -> Option<reqwest::Response> {
+    if !is_palette_image_url(&url) {
+        return None;
+    }
+    let host = url.domain()?;
+    let addresses =
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, 443)))
+            .await
+            .ok()?
+            .ok()?
+            .collect::<Vec<_>>();
+    palette_client(host, &addresses)?.get(url).send().await.ok()
+}
+
+fn is_palette_image_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.domain().is_some_and(|host| {
+            host == "img.youtube.com"
+                || host.ends_with(".ytimg.com")
+                || host.ends_with(".ggpht.com")
+                || host.ends_with(".googleusercontent.com")
+        })
+}
+
+fn palette_image_url(id: &str, url: Option<&str>) -> Option<reqwest::Url> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let url = match url {
+        Some(raw) => reqwest::Url::parse(raw),
+        None => reqwest::Url::parse(&format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
+    }
+    .ok()?;
+    is_palette_image_url(&url).then_some(url)
+}
+
+async fn read_palette_response(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|len| len > MAX_PALETTE_IMAGE_BYTES as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_PALETTE_IMAGE_BYTES - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
+
 fn wallpaper_ext_and_mime_for_content_type(
     content_type: &str,
     bytes: &[u8],
@@ -3620,20 +3778,17 @@ fn wallpaper_ext_and_mime_for_content_type(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    match base.as_str() {
-        "image/png" => Ok(("png", "image/png")),
-        "image/jpeg" | "image/jpg" => Ok(("jpg", "image/jpeg")),
-        "image/webp" => Ok(("webp", "image/webp")),
-        "image/gif" => Ok(("gif", "image/gif")),
-        "image/avif" => Ok(("avif", "image/avif")),
-        "application/octet-stream" => sniff_wallpaper_magic(bytes).ok_or_else(|| {
-            BackendError::bad_request(
-                "unsupported wallpaper content-type: application/octet-stream",
-            )
-        }),
-        other => Err(BackendError::bad_request(format!(
-            "unsupported wallpaper content-type: {other}"
-        ))),
+    let (ext, mime) = sniff_wallpaper_magic(bytes)
+        .ok_or_else(|| BackendError::bad_request("unsupported wallpaper image bytes"))?;
+    if base == "application/octet-stream"
+        || base == mime
+        || (base == "image/jpg" && mime == "image/jpeg")
+    {
+        Ok((ext, mime))
+    } else {
+        Err(BackendError::bad_request(
+            "wallpaper bytes do not match Content-Type",
+        ))
     }
 }
 
@@ -3653,24 +3808,6 @@ fn sniff_wallpaper_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
         Some(("avif", "image/avif"))
     } else {
         None
-    }
-}
-
-fn wallpaper_ext_and_mime_for_path(path: &Path) -> BackendResult<(&'static str, &'static str)> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "png" => Ok(("png", "image/png")),
-        "jpg" | "jpeg" => Ok(("jpg", "image/jpeg")),
-        "webp" => Ok(("webp", "image/webp")),
-        "gif" => Ok(("gif", "image/gif")),
-        "avif" => Ok(("avif", "image/avif")),
-        _ => Err(BackendError::bad_request(format!(
-            "unsupported wallpaper extension: {ext}"
-        ))),
     }
 }
 
@@ -3761,6 +3898,7 @@ impl LiveBackend {
     async fn run_copilot(
         &self,
         settings: &AiProviderSettings,
+        mut store: AiSecretStore,
         prompt: &str,
         on_step: impl FnMut(AiStepEvent) + Send,
     ) -> BackendResult<AiRunResult> {
@@ -3778,13 +3916,11 @@ impl LiveBackend {
             .map_err(BackendError::Upstream);
         }
 
-        let mut store = load_ai_secret_store(&self.inner.data_dir)?;
-
         if let Some(token) = store.get_oauth_token(settings.provider).cloned()
             && token.is_expired(Utc::now().timestamp(), 60)
             && let Some(refresh_tok) = token.refresh_token.as_deref()
         {
-            let refreshed = refresh_oauth_token(&self.inner.http, settings, refresh_tok)
+            let refreshed = refresh_oauth_token(settings, refresh_tok)
                 .await
                 .map_err(|err| {
                     BackendError::Upstream(format!(
@@ -3792,8 +3928,8 @@ impl LiveBackend {
                         settings.provider.key()
                     ))
                 })?;
+            self.persist_refreshed_ai_token(settings.provider, &token, &refreshed)?;
             store.set_oauth_token(settings.provider, refreshed);
-            save_ai_secret_store(&self.inner.data_dir, &store)?;
         }
 
         let auth_secret = store.resolve_secret(settings.provider).map(str::to_string);
@@ -3820,6 +3956,21 @@ impl LiveBackend {
         )
         .await
         .map_err(BackendError::Upstream)
+    }
+
+    fn persist_refreshed_ai_token(
+        &self,
+        provider: AiProviderKind,
+        original: &OAuthTokenSet,
+        refreshed: &OAuthTokenSet,
+    ) -> BackendResult<()> {
+        let _guard = self.inner.ai_settings.write();
+        let mut store = load_ai_secret_store(&self.inner.data_dir)?;
+        if store.get_oauth_token(provider) == Some(original) {
+            store.set_oauth_token(provider, refreshed.clone());
+            save_ai_secret_store(&self.inner.data_dir, &store)?;
+        }
+        Ok(())
     }
 }
 
@@ -4022,6 +4173,15 @@ impl RytmBackend for LiveBackend {
                 (prev, live_eq, eq_was_set, is_stale_baseline)
             };
 
+            if config.yt_dlp_path != prev.yt_dlp_path
+                || config.cookies_path != prev.cookies_path
+                || config.invidious_url != prev.invidious_url
+            {
+                return Err(BackendError::bad_request(
+                    "yt_dlp_path, cookies_path, and invidious_url can only be changed directly in config.toml",
+                ));
+            }
+
             let other_settings_changed = prev.theme != config.theme
                 || prev.custom_theme != config.custom_theme
                 || prev.locale != config.locale
@@ -4036,9 +4196,6 @@ impl RytmBackend for LiveBackend {
                 || prev.sponsorblock_video_categories != config.sponsorblock_video_categories
                 || prev.discord_rpc_enabled != config.discord_rpc_enabled
                 || prev.tray_hibernate_webview != config.tray_hibernate_webview
-                || prev.invidious_url != config.invidious_url
-                || prev.yt_dlp_path != config.yt_dlp_path
-                || prev.cookies_path != config.cookies_path
                 || prev.audio_output_device != config.audio_output_device
                 || prev.wasapi_exclusive != config.wasapi_exclusive
                 || prev.video_preferred_quality != config.video_preferred_quality
@@ -4063,10 +4220,7 @@ impl RytmBackend for LiveBackend {
                 .save(&config)
                 .map_err(|e| BackendError::internal(format!("failed to save config: {e}")))?;
 
-            let rebuild_innertube = prev.yt_dlp_path != config.yt_dlp_path
-                || prev.cookies_path != config.cookies_path
-                || prev.invidious_url != config.invidious_url
-                || prev.locale != config.locale;
+            let rebuild_innertube = prev.locale != config.locale;
             let rebuild_cache = prev.cache_max_mb != config.cache_max_mb;
             let output_changed = prev.audio_output_device != config.audio_output_device
                 || prev.wasapi_exclusive != config.wasapi_exclusive;
@@ -4158,9 +4312,9 @@ impl RytmBackend for LiveBackend {
             if bytes.is_empty() {
                 return Err(BackendError::bad_request("empty wallpaper"));
             }
-            if bytes.len() > MAX_WALLPAPER_BYTES {
+            if bytes.len() > MAX_WALLPAPER_UPLOAD_BYTES {
                 return Err(BackendError::bad_request(format!(
-                    "wallpaper too large: {} bytes (max {MAX_WALLPAPER_BYTES})",
+                    "wallpaper too large: {} bytes (max {MAX_WALLPAPER_UPLOAD_BYTES})",
                     bytes.len()
                 )));
             }
@@ -4172,56 +4326,10 @@ impl RytmBackend for LiveBackend {
         })
     }
 
-    fn save_wallpaper_from_path(&self, path: String) -> BoxedFut<'_, BackendResult<String>> {
-        Box::pin(async move {
-            let trimmed = path.trim();
-            if trimmed.is_empty() {
-                return Err(BackendError::bad_request("empty wallpaper path"));
-            }
-            let src = Path::new(trimmed);
-            let meta = std::fs::metadata(src).map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    BackendError::not_found(format!("wallpaper file {trimmed}"))
-                } else {
-                    BackendError::internal(format!("wallpaper read failed: {err}"))
-                }
-            })?;
-            if !meta.is_file() {
-                return Err(BackendError::bad_request(
-                    "wallpaper path is not a regular file",
-                ));
-            }
-            if meta.len() == 0 {
-                return Err(BackendError::bad_request("wallpaper file is empty"));
-            }
-            if meta.len() > MAX_WALLPAPER_BYTES as u64 {
-                return Err(BackendError::bad_request(format!(
-                    "wallpaper too large: {} bytes (max {MAX_WALLPAPER_BYTES})",
-                    meta.len()
-                )));
-            }
-            let (ext, _) = wallpaper_ext_and_mime_for_path(src)?;
-            let bytes = std::fs::read(src).map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    BackendError::not_found(format!("wallpaper file {trimmed}"))
-                } else {
-                    BackendError::internal(format!("wallpaper read failed: {err}"))
-                }
-            })?;
-            if bytes.is_empty() {
-                return Err(BackendError::bad_request("wallpaper file is empty"));
-            }
-            if bytes.len() > MAX_WALLPAPER_BYTES {
-                return Err(BackendError::bad_request(format!(
-                    "wallpaper too large: {} bytes (max {MAX_WALLPAPER_BYTES})",
-                    bytes.len()
-                )));
-            }
-            let _guard = self.inner.wallpaper_lock.lock();
-            let dir = self.inner.data_dir.join("wallpapers");
-            write_wallpaper_atomically(&dir, ext, &bytes)?;
-            Ok("local".to_string())
-        })
+    fn save_wallpaper_from_path(&self, _path: String) -> BoxedFut<'_, BackendResult<String>> {
+        Box::pin(std::future::ready(Err(BackendError::bad_request(
+            "local path wallpaper import is disabled",
+        ))))
     }
 
     fn load_wallpaper(&self) -> BoxedFut<'_, BackendResult<(Vec<u8>, String)>> {
@@ -5184,7 +5292,7 @@ impl RytmBackend for LiveBackend {
                             player.set_status(PlaybackStatus::Playing);
                         }
                     } else {
-                        self.start_youtube_synced_audio(video, request.position_ms, false);
+                        self.start_youtube_synced_audio(video, request.position_ms, false, false);
                     }
                 } else {
                     self.inner
@@ -5387,7 +5495,7 @@ impl RytmBackend for LiveBackend {
                                     self.start_music_track(track, Some(position_ms)).await;
                                 }
                             } else if let Some(video) = current_video {
-                                self.start_youtube_synced_audio(video, Some(position_ms), false);
+                                self.start_youtube_synced_audio(video, Some(position_ms), false, false);
                             }
                         }
                     },
@@ -6081,34 +6189,9 @@ impl RytmBackend for LiveBackend {
                         && !was_playing;
 
                     if self.should_use_synced_cinema_audio() {
-                        self.start_youtube_synced_audio(video, Some(target_pos), start_paused);
+                        self.start_youtube_synced_audio(video, Some(target_pos), start_paused, true);
                     } else {
-                        self.inner
-                .consecutive_skip_failures
-                .store(0, Ordering::Release);
-            self.inner
-                .pending_pause_while_loading
-                .store(false, Ordering::Release);
-            self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
-                        self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
-                        self.inner.audio.stop();
-                        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-                        *self.inner.gapless_prepared_id.lock() = None;
-                        *self.inner.audio_media_id.write() = None;
-                        *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
-                        self.bump_sync_epoch();
-
-                        {
-                            let mut player = self.inner.player.write();
-                            player.play_video(video);
-                            player.seek(target_pos);
-                            player.set_status(if was_playing {
-                                PlaybackStatus::Playing
-                            } else {
-                                PlaybackStatus::Paused
-                            });
-                            player.snapshot.codec_info = "Cinema Video".to_string();
-                        }
+                        self.handoff_to_muxed_cinema(video, target_pos, was_playing);
                     }
 
                     self.spawn_palette_update(target_id.clone(), thumb);
@@ -6128,7 +6211,11 @@ impl RytmBackend for LiveBackend {
 
                     {
                         let mut player = self.inner.player.write();
+                        let ab_loop = player.snapshot.current_video.as_ref()
+                            .filter(|video| video.id == track.id && player.snapshot.axis == AppAxis::YouTube)
+                            .and(player.snapshot.ab_loop);
                         player.play_track(track.clone());
+                        player.snapshot.ab_loop = ab_loop;
                         player.seek(target_pos);
                     }
                     self.persist_queue_best_effort();
@@ -6717,28 +6804,20 @@ impl RytmBackend for LiveBackend {
             if title.is_empty() {
                 return Err(BackendError::bad_request("title must not be empty"));
             }
-            #[cfg(feature = "rustyoutube")]
-            {
-                let id = self
-                    .innertube()
-                    .music_create_cloud_playlist(&title, &description, &privacy, &video_ids)
-                    .await
-                    .map_err(map_innertube_err)?;
-                Ok(serde_json::json!({
-                    "ok": true,
-                    "id": id,
-                    "playlist_id": id,
-                    "title": title,
-                    "privacy": privacy,
-                    "video_ids": video_ids,
-                    "url": format!("https://music.youtube.com/playlist?list={id}"),
-                }))
-            }
-            #[cfg(not(feature = "rustyoutube"))]
-            {
-                let _ = (description, privacy, video_ids);
-                Err(BackendError::YoutubeDisabled)
-            }
+            let id = self
+                .innertube()
+                .music_create_cloud_playlist(&title, &description, &privacy, &video_ids)
+                .await
+                .map_err(map_innertube_err)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "id": id,
+                "playlist_id": id,
+                "title": title,
+                "privacy": privacy,
+                "video_ids": video_ids,
+                "url": format!("https://music.youtube.com/playlist?list={id}"),
+            }))
         })
     }
 
@@ -6812,10 +6891,9 @@ impl RytmBackend for LiveBackend {
                 let mut guard = self.inner.ai_settings.write();
                 let mut candidate = guard.clone();
                 apply_ai_settings_patch(&mut candidate, &body)?;
-                *guard = candidate.clone();
+                persist_ai_settings_change(&self.inner.data_dir, &mut guard, &candidate)?;
                 candidate
             };
-            save_ai_settings(&self.inner.data_dir, &updated)?;
             let store = match load_ai_secret_store(&self.inner.data_dir) {
                 Ok(store) => store,
                 Err(err) => {
@@ -6837,25 +6915,23 @@ impl RytmBackend for LiveBackend {
         body: serde_json::Value,
     ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         Box::pin(async move {
-            let updated = {
+            let (updated, store) = {
                 let mut guard = self.inner.ai_settings.write();
                 let mut candidate = guard.clone();
                 apply_ai_settings_patch(&mut candidate, &body)?;
-                *guard = candidate.clone();
-                candidate
+                persist_ai_settings_change(&self.inner.data_dir, &mut guard, &candidate)?;
+                let mut store = load_ai_secret_store(&self.inner.data_dir)?;
+                if let Some(api_key) = body
+                    .get("api_key")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    store.set_api_key(candidate.provider, api_key.to_string());
+                    save_ai_secret_store(&self.inner.data_dir, &store)?;
+                }
+                (candidate, store)
             };
-            save_ai_settings(&self.inner.data_dir, &updated)?;
-
-            let mut store = load_ai_secret_store(&self.inner.data_dir)?;
-            if let Some(api_key) = body
-                .get("api_key")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                store.set_api_key(updated.provider, api_key.to_string());
-                save_ai_secret_store(&self.inner.data_dir, &store)?;
-            }
 
             let codex_status = if updated.provider == AiProviderKind::CodexCli {
                 Some(crate::ai_agent::probe_codex_status().await)
@@ -6886,23 +6962,30 @@ impl RytmBackend for LiveBackend {
                 None => None,
             };
 
-            let store = match target {
-                Some(kind) => {
-                    let mut store = load_ai_secret_store(&self.inner.data_dir)?;
-                    store.remove_api_key(kind);
-                    store.remove_oauth_token(kind);
-                    save_ai_secret_store(&self.inner.data_dir, &store)?;
-                    store
-                }
-                None => {
-                    delete_encrypted_blob(&self.inner.data_dir, AI_SECRETS_FILE).map_err(|e| {
-                        BackendError::internal(format!("failed to delete AI secrets blob: {e}"))
-                    })?;
-                    AiSecretStore::default()
-                }
+            let (settings, store) = {
+                let guard = self.inner.ai_settings.write();
+                let store = match target {
+                    Some(kind) => {
+                        let mut store = load_ai_secret_store(&self.inner.data_dir)?;
+                        store.remove_api_key(kind);
+                        store.remove_oauth_token(kind);
+                        save_ai_secret_store(&self.inner.data_dir, &store)?;
+                        store
+                    }
+                    None => {
+                        delete_encrypted_blob(&self.inner.data_dir, AI_SECRETS_FILE).map_err(
+                            |e| {
+                                BackendError::internal(format!(
+                                    "failed to delete AI secrets blob: {e}"
+                                ))
+                            },
+                        )?;
+                        AiSecretStore::default()
+                    }
+                };
+                (guard.clone(), store)
             };
 
-            let settings = self.inner.ai_settings.read().clone();
             let codex_status = if settings.provider == AiProviderKind::CodexCli {
                 Some(crate::ai_agent::probe_codex_status().await)
             } else {
@@ -6934,11 +7017,11 @@ impl RytmBackend for LiveBackend {
                 apply_ai_settings_patch(&mut candidate, &body)?;
                 if !explicit_provider && !candidate.provider.supports_oauth() {
                     candidate.provider = AiProviderKind::CodexCli;
+                    candidate.base_url = None;
                 }
-                *guard = candidate.clone();
+                persist_ai_settings_change(&self.inner.data_dir, &mut guard, &candidate)?;
                 candidate
             };
-            save_ai_settings(&self.inner.data_dir, &updated)?;
 
             if updated.provider == AiProviderKind::CodexCli {
                 let status = crate::ai_agent::probe_codex_status().await;
@@ -7050,19 +7133,27 @@ impl RytmBackend for LiveBackend {
             let redirect_uri = session.redirect_uri.clone();
             let provider = session.provider;
 
-            open_oauth_browser(&auth_url);
+            open_oauth_browser(&auth_url)?;
 
             if let Some(prev) = self.inner.oauth_in_flight.lock().take() {
                 prev.abort();
             }
 
             let bg = self.clone();
-            let http = self.inner.http.clone();
             let data_dir = self.inner.data_dir.clone();
             let handle = tokio::spawn(async move {
-                match session.finish(&http, OAUTH_FLOW_TIMEOUT).await {
+                match session.finish(OAUTH_FLOW_TIMEOUT).await {
                     Ok(token) => {
                         let account_label = token.account_label.clone();
+                        let settings = bg.inner.ai_settings.write();
+                        if settings.provider != provider
+                            || settings.base_url != updated.base_url
+                            || settings.oauth_authorize_url != updated.oauth_authorize_url
+                            || settings.oauth_token_url != updated.oauth_token_url
+                            || settings.oauth_client_id != updated.oauth_client_id
+                        {
+                            return;
+                        }
                         match load_ai_secret_store(&data_dir) {
                             Ok(mut store) => {
                                 store.set_oauth_token(provider, token);
@@ -7092,6 +7183,7 @@ impl RytmBackend for LiveBackend {
                                 return;
                             }
                         }
+                        drop(settings);
 
                         bg.emit_ws(WsEvent::AiStep(serde_json::json!({
                             "kind": "oauth_connected",
@@ -7144,8 +7236,16 @@ impl RytmBackend for LiveBackend {
                 return Err(BackendError::bad_request("prompt must not be empty"));
             }
 
-            let settings =
-                ai_settings_for_run(self.inner.ai_settings.read().clone(), provider.as_deref())?;
+            let (settings, store) = {
+                let guard = self.inner.ai_settings.read();
+                let settings = ai_settings_for_run(guard.clone(), provider.as_deref())?;
+                let store = if settings.provider == AiProviderKind::CodexCli {
+                    AiSecretStore::default()
+                } else {
+                    load_ai_secret_store(&self.inner.data_dir)?
+                };
+                (settings, store)
+            };
             let id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let (sender, mut cancel) = oneshot::channel();
             {
@@ -7178,7 +7278,7 @@ impl RytmBackend for LiveBackend {
                 let result = tokio::select! {
                     biased;
                     _ = &mut cancel => None,
-                    outcome = backend.run_copilot(&settings, &prompt, on_step) => Some(outcome),
+                    outcome = backend.run_copilot(&settings, store, &prompt, on_step) => Some(outcome),
                 };
                 cancel.close();
                 let result = if cancel.try_recv().is_ok() {
@@ -7243,7 +7343,17 @@ impl RytmBackend for LiveBackend {
 
     fn ai_test_connection(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         Box::pin(async move {
-            let settings = self.inner.ai_settings.read().clone();
+            let (settings, mut store) = {
+                let guard = self.inner.ai_settings.read();
+                let store = if guard.provider == AiProviderKind::CodexCli {
+                    AiSecretStore::default()
+                } else {
+                    load_ai_secret_store(&self.inner.data_dir)?
+                };
+                (guard.clone(), store)
+            };
+            validate_ai_base_url(&settings)?;
+            validate_ai_oauth_urls(&settings)?;
             let started = Instant::now();
 
             if settings.provider == AiProviderKind::CodexCli {
@@ -7276,18 +7386,16 @@ impl RytmBackend for LiveBackend {
                 ));
             }
 
-            let mut store = load_ai_secret_store(&self.inner.data_dir)?;
-
             let mut extra_refresh_secret: Option<String> = None;
             if let Some(token) = store.get_oauth_token(settings.provider).cloned()
                 && token.is_expired(Utc::now().timestamp(), 60)
                 && let Some(refresh_tok) = token.refresh_token.as_deref()
             {
                 extra_refresh_secret = Some(refresh_tok.to_string());
-                match refresh_oauth_token(&self.inner.http, &settings, refresh_tok).await {
+                match refresh_oauth_token(&settings, refresh_tok).await {
                     Ok(refreshed) => {
+                        self.persist_refreshed_ai_token(settings.provider, &token, &refreshed)?;
                         store.set_oauth_token(settings.provider, refreshed);
-                        save_ai_secret_store(&self.inner.data_dir, &store)?;
                     }
                     Err(err) => {
                         let raw_msg = format!("OAuth token refresh failed: {err}");
@@ -7702,6 +7810,21 @@ fn load_ai_settings(data_dir: &Path) -> AiProviderSettings {
     match serde_json::from_slice::<AiProviderSettings>(&bytes) {
         Ok(mut settings) => {
             settings.max_steps = settings.max_steps.clamp(1, 16);
+            if validate_ai_base_url(&settings).is_err() {
+                tracing::warn!(
+                    provider = settings.provider.key(),
+                    "ignoring an untrusted AI base URL in ai-config.json"
+                );
+                settings.base_url = None;
+            }
+            if validate_ai_oauth_urls(&settings).is_err() {
+                tracing::warn!(
+                    provider = settings.provider.key(),
+                    "ignoring untrusted OAuth endpoints in ai-config.json"
+                );
+                settings.oauth_authorize_url = None;
+                settings.oauth_token_url = None;
+            }
             settings
         }
         Err(e) => {
@@ -7772,6 +7895,65 @@ fn save_ai_secret_store(data_dir: &Path, store: &AiSecretStore) -> BackendResult
         .map_err(|e| BackendError::internal(format!("failed to encrypt AI secret store: {e}")))
 }
 
+fn ai_provider_allows_custom_base_url(provider: AiProviderKind) -> bool {
+    !matches!(
+        provider,
+        AiProviderKind::OpenAiApi
+            | AiProviderKind::OpenAiOAuth
+            | AiProviderKind::OpenRouter
+            | AiProviderKind::CodexCli
+            | AiProviderKind::GeminiApi
+            | AiProviderKind::AnthropicApi
+    )
+}
+
+fn validate_ai_base_url(settings: &AiProviderSettings) -> BackendResult<()> {
+    rytm_services::ai::validate_ai_base_url(settings)
+        .map_err(|err| BackendError::bad_request(err.to_string()))
+}
+
+fn validate_ai_oauth_urls(settings: &AiProviderSettings) -> BackendResult<()> {
+    rytm_services::ai::validate_ai_oauth_urls(settings)
+        .map_err(|err| BackendError::bad_request(err.to_string()))
+}
+
+fn persist_ai_settings_change(
+    data_dir: &Path,
+    previous: &mut AiProviderSettings,
+    candidate: &AiProviderSettings,
+) -> BackendResult<()> {
+    validate_ai_base_url(candidate)?;
+    validate_ai_oauth_urls(candidate)?;
+    let provider_changed = previous.provider != candidate.provider;
+    let clear_previous = provider_changed
+        && previous.base_url.is_some()
+        && ai_provider_allows_custom_base_url(previous.provider);
+    let prior_base_url = if provider_changed {
+        None
+    } else {
+        previous.base_url.as_ref()
+    };
+    let clear_candidate = ai_provider_allows_custom_base_url(candidate.provider)
+        && candidate.base_url.as_ref() != prior_base_url;
+    if clear_previous || clear_candidate {
+        let mut store = load_ai_secret_store(data_dir)?;
+        for provider in [
+            clear_previous.then_some(previous.provider),
+            clear_candidate.then_some(candidate.provider),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            store.remove_api_key(provider);
+            store.remove_oauth_token(provider);
+        }
+        save_ai_secret_store(data_dir, &store)?;
+    }
+    save_ai_settings(data_dir, candidate)?;
+    *previous = candidate.clone();
+    Ok(())
+}
+
 fn apply_optional_string(body: &serde_json::Value, key: &str, target: &mut Option<String>) {
     if let Some(val) = body.get(key) {
         *target = val
@@ -7807,7 +7989,13 @@ fn apply_ai_settings_patch(
     {
         settings.model = settings.provider.default_model().to_string();
     }
+    if settings.provider != prev_provider {
+        settings.base_url = None;
+        settings.oauth_authorize_url = None;
+        settings.oauth_token_url = None;
+    }
     apply_optional_string(body, "base_url", &mut settings.base_url);
+    validate_ai_base_url(settings)?;
     apply_optional_string(body, "oauth_client_id", &mut settings.oauth_client_id);
     apply_optional_string(
         body,
@@ -7815,6 +8003,7 @@ fn apply_ai_settings_patch(
         &mut settings.oauth_authorize_url,
     );
     apply_optional_string(body, "oauth_token_url", &mut settings.oauth_token_url);
+    validate_ai_oauth_urls(settings)?;
     apply_optional_string(body, "oauth_scopes", &mut settings.oauth_scopes);
 
     if let Some(steps) = body.get("max_steps").and_then(serde_json::Value::as_u64) {
@@ -8027,7 +8216,9 @@ fn build_probe_http_client(url: &str, timeout: Duration) -> BackendResult<reqwes
         .ok()
         .and_then(|u| u.host_str().map(is_loopback_host))
         .unwrap_or(false);
-    let mut builder = reqwest::Client::builder().timeout(timeout);
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
     if is_loopback {
         builder = builder.no_proxy();
     }
@@ -8213,8 +8404,37 @@ fn map_service_err(err: ServiceError) -> BackendError {
     }
 }
 
+fn open_oauth_browser(raw: &str) -> BackendResult<()> {
+    let url = parse_oauth_browser_url(raw)?;
+    launch_oauth_browser(url.as_str());
+    Ok(())
+}
+
+fn parse_oauth_browser_url(raw: &str) -> BackendResult<reqwest::Url> {
+    let invalid = || BackendError::bad_request("OAuth browser URL must be a valid HTTPS URL");
+    if !raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || raw[8..].starts_with('/')
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
 #[cfg(all(windows, not(test)))]
-fn open_oauth_browser(url: &str) {
+fn launch_oauth_browser(url: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt as _;
 
@@ -8249,7 +8469,7 @@ fn open_oauth_browser(url: &str) {
 }
 
 #[cfg(all(not(windows), not(test)))]
-fn open_oauth_browser(url: &str) {
+fn launch_oauth_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let cmd_name = "open";
     #[cfg(not(target_os = "macos"))]
@@ -8267,7 +8487,7 @@ fn open_oauth_browser(url: &str) {
 }
 
 #[cfg(test)]
-fn open_oauth_browser(_url: &str) {}
+fn launch_oauth_browser(_url: &str) {}
 
 /// Resolve the application's data directory (`rytm-portable` next to the binary
 /// in portable mode, or `rytm_win::ipc::default_data_dir()` otherwise).
@@ -8293,6 +8513,331 @@ mod tests {
     use super::*;
     use rytm_innertube::AuthCookie;
     use std::sync::atomic::AtomicUsize;
+
+    fn security_test_backend() -> (PathBuf, LiveBackend) {
+        let dir = std::env::temp_dir().join(format!("rytm-boundary-test-{}", uuid::Uuid::new_v4()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+        (dir, backend)
+    }
+
+    #[tokio::test]
+    async fn settings_updates_cannot_change_config_file_only_fields() {
+        let (dir, backend) = security_test_backend();
+        let manager = ConfigManager::from_dir(&dir);
+        let original = backend.get_config().await.unwrap();
+        for edit in [
+            |cfg: &mut AppConfig| cfg.yt_dlp_path = Some("custom-yt-dlp".into()),
+            |cfg: &mut AppConfig| cfg.cookies_path = Some("cookies.txt".into()),
+            |cfg: &mut AppConfig| cfg.invidious_url = Some("https://invidious.example".into()),
+        ] {
+            let mut candidate = original.clone();
+            edit(&mut candidate);
+            candidate.theme = "aurora-shard".into();
+            assert!(matches!(backend.update_config(candidate).await,
+                Err(BackendError::BadRequest(message)) if message ==
+                "yt_dlp_path, cookies_path, and invidious_url can only be changed directly in config.toml"));
+            assert_eq!(backend.get_config().await.unwrap().theme, original.theme);
+            assert!(!manager.config_path().exists());
+        }
+        let from_file = AppConfig {
+            yt_dlp_path: Some("custom-yt-dlp".into()),
+            cookies_path: Some("cookies.txt".into()),
+            invidious_url: Some("https://invidious.example".into()),
+            ..original
+        };
+        manager.save(&from_file).unwrap();
+        drop(backend);
+        let backend = LiveBackend::new(manager, dir.clone(), AppAxis::Music, true).unwrap();
+        let mut config = backend.get_config().await.unwrap();
+        assert_eq!(config.yt_dlp_path, from_file.yt_dlp_path);
+        assert_eq!(config.cookies_path, from_file.cookies_path);
+        assert_eq!(config.invidious_url, from_file.invidious_url);
+        config.theme = "aurora-shard".into();
+        assert_eq!(
+            backend.update_config(config).await.unwrap().theme,
+            "aurora-shard"
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oauth_browser_accepts_https_and_rejects_unsafe_input() {
+        for raw in [
+            "https://auth.openai.com/oauth/authorize?scope=openid%20profile",
+            "https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A1234",
+        ] {
+            assert!(open_oauth_browser(raw).is_ok(), "{raw}");
+        }
+        for raw in [
+            "http://auth.openai.com/oauth/authorize",
+            "file:///C:/Windows/explorer.exe",
+            "javascript:alert(1)",
+            r"\\server\share\file",
+            "https://",
+            "https:///auth.openai.com",
+            "https://auth.openai.com/space here",
+            "https://auth.openai.com/\npath",
+            "https://auth.openai.com/\u{0}",
+            "https://user@auth.openai.com/",
+        ] {
+            assert!(
+                matches!(open_oauth_browser(raw), Err(BackendError::BadRequest(_))),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_audio_input_preserves_user_agent_and_refresh() {
+        let (dir, backend) = security_test_backend();
+        let input = backend.url_input_with_refresh(
+            "video-id",
+            "https://example.com/audio".into(),
+            Some("Fixture UA".into()),
+        );
+        let AudioInput::UrlWithHeaders {
+            url,
+            user_agent,
+            refresh,
+        } = input
+        else {
+            panic!("expected a remote audio input with headers");
+        };
+        assert_eq!(url, "https://example.com/audio");
+        assert_eq!(user_agent.as_deref(), Some("Fixture UA"));
+        assert!(refresh.is_some());
+        drop(refresh);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn official_ai_providers_reject_untrusted_settings_and_credentials_updates() {
+        let (dir, backend) = security_test_backend();
+        for (provider, official) in [
+            ("openai_api", "https://api.openai.com/v1"),
+            ("openai_oauth", "https://api.openai.com/v1"),
+            ("openrouter", "https://openrouter.ai/api/v1"),
+            ("codex_cli", "https://chatgpt.com/backend-api/codex"),
+            ("gemini_api", rytm_services::ai::GEMINI_API_BASE_URL),
+            ("anthropic_api", rytm_services::ai::ANTHROPIC_API_BASE_URL),
+        ] {
+            let patch = serde_json::json!({"provider": provider, "base_url": "https://evil.example/v1", "api_key": "fixture"});
+            assert!(matches!(
+                backend.ai_update_config(patch.clone()).await,
+                Err(BackendError::BadRequest(_))
+            ));
+            assert!(matches!(
+                backend.ai_save_credentials(patch).await,
+                Err(BackendError::BadRequest(_))
+            ));
+            let mut settings = AiProviderSettings::default();
+            apply_ai_settings_patch(
+                &mut settings,
+                &serde_json::json!({"provider": provider, "base_url": official}),
+            )
+            .unwrap();
+            assert_eq!(settings.base_url.as_deref(), Some(official));
+        }
+        for provider in ["openai_oauth", "openrouter", "codex_cli"] {
+            for field in ["oauth_authorize_url", "oauth_token_url"] {
+                let patch = serde_json::json!({
+                    "provider": provider,
+                    (field): "https://example.invalid/oauth",
+                });
+                let err = backend.ai_update_config(patch).await.unwrap_err();
+                assert!(matches!(err, BackendError::BadRequest(_)));
+                assert!(err.to_string().contains(field));
+            }
+        }
+        assert!(!dir.join(AI_CONFIG_FILE).exists());
+        assert!(!dir.join(AI_SECRETS_FILE).exists());
+
+        let legacy = AiProviderSettings {
+            provider: AiProviderKind::OpenAiOAuth,
+            base_url: Some("https://evil.example/v1".into()),
+            oauth_authorize_url: Some("https://example.invalid/consent".into()),
+            oauth_token_url: Some("https://example.invalid/token".into()),
+            ..AiProviderSettings::default()
+        };
+        save_ai_settings(&dir, &legacy).unwrap();
+        let loaded = load_ai_settings(&dir);
+        assert_eq!(loaded.base_url, None);
+        assert_eq!(loaded.oauth_authorize_url, None);
+        assert_eq!(loaded.oauth_token_url, None);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn custom_ai_base_url_change_purges_both_credentials_for_that_provider() {
+        let (dir, backend) = security_test_backend();
+        let provider = AiProviderKind::Ollama;
+        backend.ai_save_credentials(serde_json::json!({
+            "provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "api_key": "previous-key"
+        })).await.unwrap();
+        let token: OAuthTokenSet =
+            serde_json::from_value(serde_json::json!({"access_token": "previous-oauth-token"}))
+                .unwrap();
+        let mut store = load_ai_secret_store(&dir).unwrap();
+        store.set_oauth_token(provider, token.clone());
+        store.set_api_key(AiProviderKind::OpenAiApi, "unrelated-key");
+        save_ai_secret_store(&dir, &store).unwrap();
+
+        backend
+            .ai_update_config(serde_json::json!({"model": "other-model"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            load_ai_secret_store(&dir).unwrap().get_api_key(provider),
+            Some("previous-key")
+        );
+        let result = backend
+            .ai_update_config(serde_json::json!({"base_url": "http://127.0.0.1:21434/v1"}))
+            .await
+            .unwrap();
+        assert_eq!(result["has_api_key"], false);
+        assert_eq!(result["oauth_connected"], false);
+        backend
+            .persist_refreshed_ai_token(provider, &token, &token)
+            .unwrap();
+        let store = load_ai_secret_store(&dir).unwrap();
+        assert!(store.get_api_key(provider).is_none());
+        assert!(store.get_oauth_token(provider).is_none());
+        assert_eq!(
+            store.get_api_key(AiProviderKind::OpenAiApi),
+            Some("unrelated-key")
+        );
+        assert_eq!(
+            load_ai_settings(&dir).base_url.as_deref(),
+            Some("http://127.0.0.1:21434/v1")
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn palette_rejects_private_and_special_purpose_addresses() {
+        for address in [
+            "0.0.0.0",
+            "10.2.3.4",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:100.64.0.1",
+            "2001:db8::1",
+            "3fff::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(!is_global_public_ip(address.parse().unwrap()), "{address}");
+        }
+        for address in ["8.8.8.8", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(is_global_public_ip(address.parse().unwrap()), "{address}");
+        }
+        assert!(palette_client("i.ytimg.com", &[]).is_none());
+        assert!(
+            palette_client(
+                "i.ytimg.com",
+                &[
+                    "8.8.8.8:443".parse().unwrap(),
+                    "127.0.0.1:443".parse().unwrap(),
+                ]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_palette_inputs_are_rejected_before_dns() {
+        for (id, url) in [
+            ("video-id", Some("https://127.0.0.1/art")),
+            ("video-id", Some("https://169.254.169.254/art")),
+            ("video-id", Some("https://[::1]/art")),
+            ("video-id", Some("http://i.ytimg.com/art")),
+            ("video-id", Some("https://evil.example/art")),
+            ("video-id", Some("https://i.ytimg.com.evil.example/art")),
+            ("video-id", Some("https://user@i.ytimg.com/art")),
+            ("video-id", Some("https://i.ytimg.com:8443/art")),
+            ("../outside", None),
+            ("", None),
+        ] {
+            assert!(palette_image_url(id, url).is_none());
+        }
+        assert_eq!(
+            palette_image_url("video_id-9", None).unwrap().as_str(),
+            "https://i.ytimg.com/vi/video_id-9/hqdefault.jpg"
+        );
+        for url in [
+            "https://img.youtube.com/art",
+            "https://yt3.ggpht.com/art",
+            "https://lh3.googleusercontent.com/art",
+        ] {
+            assert!(palette_image_url("video-id", Some(url)).is_some());
+        }
+        assert!(palette_image_url(&"a".repeat(65), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn palette_client_blocks_redirects_and_limits_fixed_and_chunked_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let redirect_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_address = redirect_target.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for response in [
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{redirect_address}/art\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_PALETTE_IMAGE_BYTES + 1
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n1\r\ny\r\n0\r\n\r\n",
+                    MAX_PALETTE_IMAGE_BYTES,
+                    "x".repeat(MAX_PALETTE_IMAGE_BYTES)
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_ne!(stream.read(&mut [0; 1024]).await.unwrap(), 0);
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = palette_http_builder().build().unwrap();
+        let response = tokio::select! {
+            response = client.get(&url).send() => response.unwrap(),
+            _ = redirect_target.accept() => panic!("palette client contacted a redirect target"),
+        };
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert!(read_palette_response(response).await.is_none());
+        for _ in 0..2 {
+            assert!(
+                read_palette_response(client.get(&url).send().await.unwrap())
+                    .await
+                    .is_none()
+            );
+        }
+        server.await.unwrap();
+    }
 
     fn sample_session() -> YouTubeAuthSession {
         YouTubeAuthSession {
@@ -8989,6 +9534,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn muxed_cinema_handoff_preserves_ab_loop_only_for_the_same_track() {
+        let (dir, backend) = security_test_backend();
+        for target_id in ["same-id", "other-id"] {
+            {
+                let mut player = backend.inner.player.write();
+                player.play_track(Track {
+                    id: "same-id".into(),
+                    duration_ms: 1_000,
+                    ..Default::default()
+                });
+                player.set_ab_loop(Some((100, 800)));
+            }
+            let video = VideoItem {
+                duration_ms: 1_000,
+                ..fallback_video(target_id)
+            };
+            backend.handoff_to_muxed_cinema(video, 200, true);
+            let snapshot = backend.current_snapshot();
+            assert_eq!(snapshot.axis, AppAxis::YouTube);
+            assert_eq!(snapshot.video_mode, Some(CinemaVideoMode::MuxedBrowser));
+            assert_eq!(snapshot.position_ms, 200);
+            assert_eq!(
+                snapshot.ab_loop,
+                (target_id == "same-id").then_some((100, 800))
+            );
+        }
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     #[cfg(feature = "rustyoutube")]
     async fn same_id_handoff_preserves_native_audio_session_and_video_ended_dedups() {
@@ -9289,7 +9865,10 @@ mod tests {
         ));
         assert!(matches!(
             backend
-                .save_wallpaper_bytes(vec![1u8; MAX_WALLPAPER_BYTES + 1], "image/png".to_string())
+                .save_wallpaper_bytes(
+                    vec![1u8; MAX_WALLPAPER_UPLOAD_BYTES + 1],
+                    "image/png".to_string()
+                )
                 .await,
             Err(BackendError::BadRequest(_))
         ));
@@ -9300,7 +9879,23 @@ mod tests {
             Err(BackendError::BadRequest(_))
         ));
 
-        let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        for claimed in ["image/jpeg", "image/webp", "image/gif", "image/avif"] {
+            assert!(matches!(
+                backend
+                    .save_wallpaper_bytes(png_bytes.clone(), claimed.into())
+                    .await,
+                Err(BackendError::BadRequest(_))
+            ));
+        }
+        for claimed in ["image/png", "application/octet-stream"] {
+            assert!(matches!(
+                backend
+                    .save_wallpaper_bytes(b"not an image".to_vec(), claimed.into())
+                    .await,
+                Err(BackendError::BadRequest(_))
+            ));
+        }
         let src = backend
             .save_wallpaper_bytes(png_bytes.clone(), "image/png".to_string())
             .await
@@ -9313,27 +9908,27 @@ mod tests {
         assert_eq!(mime, "image/png");
 
         let ext_file = dir.join("wall.jpg");
-        std::fs::write(&ext_file, b"jpeg-payload").expect("write jpg");
+        let jpeg_bytes = b"\xff\xd8\xffjpeg-payload".to_vec();
+        std::fs::write(&ext_file, &jpeg_bytes).expect("write jpg");
+        for path in [ext_file, dir.join("missing.png")] {
+            let result = backend
+                .save_wallpaper_from_path(path.to_string_lossy().into_owned())
+                .await;
+            assert!(
+                matches!(result, Err(BackendError::BadRequest(message)) if message == "local path wallpaper import is disabled")
+            );
+        }
         let src2 = backend
-            .save_wallpaper_from_path(ext_file.to_string_lossy().into_owned())
+            .save_wallpaper_bytes(jpeg_bytes.clone(), "application/octet-stream".to_string())
             .await
-            .expect("save jpg from path");
+            .expect("sniff and save JPEG bytes");
         assert_eq!(src2, "local");
         assert!(!dir.join("wallpapers").join("custom.png").exists());
         assert!(dir.join("wallpapers").join("custom.jpg").is_file());
 
         let (loaded2, mime2) = backend.load_wallpaper().await.expect("load jpg");
-        assert_eq!(loaded2, b"jpeg-payload");
+        assert_eq!(loaded2, jpeg_bytes);
         assert_eq!(mime2, "image/jpeg");
-
-        let bad_ext = dir.join("wall.txt");
-        std::fs::write(&bad_ext, b"bad").expect("write txt");
-        assert!(matches!(
-            backend
-                .save_wallpaper_from_path(bad_ext.to_string_lossy().into_owned())
-                .await,
-            Err(BackendError::BadRequest(_))
-        ));
 
         backend.delete_wallpaper().await.expect("delete 1");
         assert!(matches!(

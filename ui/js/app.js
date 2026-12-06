@@ -308,15 +308,12 @@
     }
   }
 
-  async function handleUploadWallpaper(fileOrPath) {
+  async function handleUploadWallpaper(file) {
     try {
-      if (typeof fileOrPath === "string") {
-        await RYTM.api.uploadWallpaperPath(fileOrPath);
-      } else if (fileOrPath) {
-        await RYTM.api.uploadWallpaperFile(fileOrPath);
-      } else {
+      if (!file || typeof file === "string") {
         return;
       }
+      await RYTM.api.uploadWallpaperFile(file);
       state.wallpaperBust = Date.now();
       const base = state.config?.custom_theme || {};
       const nextCustom = normalizeCustomThemeCfg({
@@ -667,7 +664,24 @@
     }
   }
 
-  async function switchAxis(targetAxis, { mediaId = null, positionMs = null, allowCornerMini = false, handoff = false } = {}) {
+  function extractAbLoopObject(raw) {
+    if (!raw) return null;
+    let a;
+    let b;
+    if (Array.isArray(raw) && raw.length >= 2) {
+      a = Number(raw[0]);
+      b = Number(raw[1]);
+    } else if (typeof raw === "object") {
+      a = Number(raw.a_ms);
+      b = Number(raw.b_ms);
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return null;
+    return { a_ms: Math.max(0, Math.round(a)), b_ms: Math.round(b) };
+  }
+
+  async function switchAxis(targetAxis, { mediaId = null, positionMs = null, allowCornerMini = false, handoff = false, abLoop = null } = {}) {
     const norm = RYTM.api.normalizeAxis(targetAxis);
     if (norm === "youtube" && !isYoutubeEnabled()) {
       showToast("warn", RYTM.i18n.t("yt_disabled_msg"));
@@ -734,6 +748,7 @@
       : (typeof positionMs === "number" ? Math.max(0, Math.round(positionMs)) : Math.floor(currentPos));
 
     const videoHint = norm === "youtube" ? buildSeedVideoFromSnapshot(id) : null;
+    const preservedAbLoop = extractAbLoopObject(abLoop) || extractAbLoopObject(snapBefore?.ab_loop);
     setAxisUI(norm);
 
     let handoffSent = false;
@@ -755,12 +770,23 @@
     }
 
     if (norm === "music" && handoff) {
+      if (preservedAbLoop && !extractAbLoopObject(nextSnap?.ab_loop)) {
+        const abSnap = await RYTM.api.setAbLoop(preservedAbLoop).catch(() => null);
+        if (abSnap) {
+          nextSnap = abSnap;
+          applySnapshot(abSnap);
+        }
+      }
       openLyricsPlayerForTrack(nextSnap?.current_track || null);
     } else if (norm === "youtube") {
       const activatePos = typeof handoffPos === "number" ? handoffPos : (nextSnap?.position_ms ?? Math.floor(currentPos));
+      const effectiveAbLoop = (nextSnap && Object.prototype.hasOwnProperty.call(nextSnap, "ab_loop"))
+        ? extractAbLoopObject(nextSnap.ab_loop)
+        : preservedAbLoop;
       await RYTM.youtubeAxis.activate(id, activatePos, {
         notifyBackend: !handoffSent,
-        videoHint
+        videoHint,
+        abLoop: effectiveAbLoop
       });
     }
   }
@@ -1251,7 +1277,8 @@
       if (!skipVideoActivate && vid && RYTM.youtubeAxis.currentVideo?.id !== vid && RYTM.youtubeAxis.loadingVideoId !== vid) {
         RYTM.youtubeAxis.activate(vid, snap.position_ms || 0, {
           notifyBackend: false,
-          videoHint: snap.current_video || buildSeedVideoFromSnapshot(vid)
+          videoHint: snap.current_video || buildSeedVideoFromSnapshot(vid),
+          abLoop: snap.ab_loop
         });
       }
       if (cornerMiniActive && snap.current_video?.title) {
@@ -1714,7 +1741,7 @@
       if (waveform.hasPointerCapture(e.pointerId) && state.axis === "music") scrub(e.clientX);
     });
     waveform.addEventListener("keydown", (e) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || state.axis !== "music" || !state.snapshot?.current_track) return;
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || state.axis !== "music" || !state.snapshot?.current_track) return;
       const duration = getMusicDurationMs();
       const pos = getInterpolatedPosMs();
       let target;
@@ -1798,18 +1825,15 @@
       repBtn.classList.toggle("active", rep !== "off");
       repBtn.setAttribute("aria-expanded", String(Boolean(state.repeatPopoverOpen)));
       const tipKey = rep === "one" ? "repeat_one" : (rep === "all" ? "repeat_all" : "repeat_off");
-      const shortKey = rep === "one" ? "repeat_short_one" : (rep === "all" ? "repeat_short_all" : "repeat_short_off");
       const tip = RYTM.i18n.t(tipKey);
       repBtn.title = tip;
       repBtn.setAttribute("aria-label", tip);
       const iconEl = document.getElementById("dockRepeatIcon");
       if (iconEl) {
         iconEl.innerHTML = rep === "one"
-          ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/><text x="12" y="15.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="9.5" font-weight="800" font-family="system-ui, sans-serif">1</text></svg>`
-          : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
+          ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/><path d="M11 10.5L12.5 9v6"/></svg>'
+          : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>';
       }
-      const lblEl = document.getElementById("dockRepeatLabel");
-      if (lblEl) lblEl.textContent = RYTM.i18n.t(shortKey);
       const abDot = document.getElementById("dockAbDot");
       if (abDot) {
         const abActive = Boolean(snap.ab_loop || state.abPendingA !== null);
@@ -1905,6 +1929,7 @@
       setOpen(false, true);
     });
     menu.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       const index = choices.indexOf(document.activeElement);
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -2326,7 +2351,6 @@
 
     if (state.axis === "music") {
       renderMusicProgress("dock", pos, dur, ratio);
-      renderMusicProgress("stage", pos, dur, ratio);
       if (state.view === "stage") {
         syncStageMv(pos);
         RYTM.lyrics.updateTime(pos);
@@ -2418,6 +2442,11 @@
         moving = false;
       }
     };
+    const iconChevUp = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>';
+    const iconChevDown = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+    const iconRemove = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+    const moveUpLabel = tx("queue_move_up", "Move up", "上へ移動");
+    const moveDownLabel = tx("queue_move_down", "Move down", "下へ移動");
     list.innerHTML = q.items.map((tr, i) => `
       <div class="queue-item ${i === q.current_index ? "current" : ""}" draggable="true" data-qidx="${i}">
         <button class="tb-icon-btn queue-drag-handle" type="button" draggable="true" title="${escapeAttr(RYTM.i18n.t("queue_drag_hint"))}" aria-label="${escapeAttr(tx("queue_move_track", "Reorder {title}", "{title}を並べ替え", { title: tr.title }))}" style="width:auto" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown">⠿</button>
@@ -2427,9 +2456,9 @@
           <div class="truncate" style="font-size:11px;color:var(--text-secondary)">${escapeHtml(tr.artist)}</div>
         </div>
         <div style="display:flex">
-          <button class="tb-icon-btn queue-move-up" type="button" style="width:24px;height:24px" aria-label="${escapeAttr(tx("queue_move_up", "Move up", "上へ移動"))}" ${i === 0 ? "disabled" : ""}>↑</button>
-          <button class="tb-icon-btn queue-move-down" type="button" style="width:24px;height:24px" aria-label="${escapeAttr(tx("queue_move_down", "Move down", "下へ移動"))}" ${i === q.items.length - 1 ? "disabled" : ""}>↓</button>
-          <button class="tb-icon-btn" data-qdel="${i}" type="button" style="width:24px;height:24px" title="${escapeAttr(RYTM.i18n.t("queue_remove"))}" aria-label="${escapeAttr(RYTM.i18n.t("queue_remove"))}">×</button>
+          <button class="tb-icon-btn queue-move-up" type="button" style="width:24px;height:24px" title="${escapeAttr(moveUpLabel)}" aria-label="${escapeAttr(moveUpLabel)}" ${i === 0 ? "disabled" : ""}>${iconChevUp}</button>
+          <button class="tb-icon-btn queue-move-down" type="button" style="width:24px;height:24px" title="${escapeAttr(moveDownLabel)}" aria-label="${escapeAttr(moveDownLabel)}" ${i === q.items.length - 1 ? "disabled" : ""}>${iconChevDown}</button>
+          <button class="tb-icon-btn" data-qdel="${i}" type="button" style="width:24px;height:24px" title="${escapeAttr(RYTM.i18n.t("queue_remove"))}" aria-label="${escapeAttr(RYTM.i18n.t("queue_remove"))}">${iconRemove}</button>
         </div>
       </div>
     `).join("");
@@ -2477,7 +2506,7 @@
         if (Number.isInteger(from) && from >= 0 && from < q.items.length) move(from, idx);
       });
       row.addEventListener("keydown", (e) => {
-        if (!e.altKey || !["ArrowUp", "ArrowDown"].includes(e.key)) return;
+        if (e.isComposing || e.keyCode === 229 || !e.altKey || e.ctrlKey || e.metaKey || !["ArrowUp", "ArrowDown"].includes(e.key)) return;
         e.preventDefault();
         e.stopPropagation();
         move(idx, idx + (e.key === "ArrowUp" ? -1 : 1), ".queue-drag-handle");
@@ -2875,6 +2904,9 @@
       renderHomeView();
     });
 
+    el.querySelector("#homeNewPlaylistInput")?.addEventListener("keydown", (e) => {
+      if ((e.isComposing || e.keyCode === 229) && e.key === "Enter") e.preventDefault();
+    });
     el.querySelector("#homeNewPlaylistForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const input = el.querySelector("#homeNewPlaylistInput");
@@ -3337,52 +3369,14 @@
                   <div id="stageTrackTitle" class="stage-transport-meta-title truncate">${escapeHtml(tr ? tr.title : t("status_idle"))}</div>
                   <div id="stageTrackArtist" class="stage-transport-meta-sub truncate">${escapeHtml(tr ? tr.artist : t("select_track"))}</div>
                 </div>
-                <button class="ctrl-btn ${liked ? "active" : ""} ${tr ? "" : "is-idle"}" id="stageLikeBtn" type="button" title="${escapeAttr(t("dock_like"))}" aria-label="${escapeAttr(t("dock_like"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">
-                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
-                </button>
-              </div>
-
-              <div class="stage-scrub-row">
-                <span id="stageCurTime">0:00</span>
-                <div class="stage-scrub-waveform" id="stageWaveform" role="slider" tabindex="0" aria-label="${escapeAttr(t("dock_seek_aria"))}" aria-valuemin="0">
-                  <div class="stage-scrub-track">
-                    <div class="stage-scrub-fill" id="stageScrubFill"></div>
-                  </div>
-                </div>
-                <span id="stageDurTime">0:00</span>
-              </div>
-
-              <div class="stage-hud-actions">
-                <div class="stage-transport-cluster">
-                  <button class="ctrl-btn" id="stagePrevBtn" type="button" title="${escapeAttr(t("dock_prev"))}" aria-label="${escapeAttr(t("dock_prev"))}">
-                    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
-                  </button>
-                  <button class="play-orb" id="stagePlayBtn" type="button" title="${escapeAttr(t("dock_play_pause"))}" aria-label="${escapeAttr(t("dock_play_pause"))}">
-                    <svg id="stagePlayIcon" aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-                      ${playing
-                        ? '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>'
-                        : '<polygon points="7 4 20 12 7 20 7 4"/>'}
-                    </svg>
-                  </button>
-                  <button class="ctrl-btn" id="stageNextBtn" type="button" title="${escapeAttr(t("dock_next"))}" aria-label="${escapeAttr(t("dock_next"))}">
-                    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
-                  </button>
-                </div>
-
-                <div class="stage-repeat-bar">
-                  <div class="stage-segmented" role="group" aria-label="${escapeAttr(t("dock_repeat"))}">
-                    ${[
-                      ["off", t("repeat_short_off")],
-                      ["all", t("repeat_short_all")],
-                      ["one", t("repeat_short_one")]
-                    ].map(([id, label]) => `
-                      <button class="stage-seg-btn ${curRep === id ? "active" : ""}" data-stage-repeat="${id}" type="button" aria-pressed="${curRep === id ? "true" : "false"}">${escapeHtml(label)}</button>
-                    `).join("")}
-                  </div>
+                <div class="stage-hud-head-actions">
                   <div class="stage-ab-group">
                     <button class="chip ${abActive || abPending ? "active" : ""}" id="stageAbBtn" type="button">${escapeHtml(abActive ? t("yt_ab_clear") : (abPending ? t("yt_ab_set_b") : t("stage_ab_loop")))}</button>
                     <button class="chip ${abPending ? "" : "hidden"}" id="stageAbCancelBtn" type="button">${escapeHtml(t("ab_cancel"))}</button>
                   </div>
+                  <button class="ctrl-btn ${liked ? "active" : ""} ${tr ? "" : "is-idle"}" id="stageLikeBtn" type="button" title="${escapeAttr(t("dock_like"))}" aria-label="${escapeAttr(t("dock_like"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+                  </button>
                 </div>
               </div>
             </div>
@@ -3409,31 +3403,27 @@
       if (e.target.closest(".lyrics-scroller")) RYTM.lyrics.userScrollUntil = Date.now() + 4200;
     });
 
-    el.querySelector("#stagePlayBtn")?.addEventListener("click", togglePlayPause);
-    el.querySelector("#stagePrevBtn")?.addEventListener("click", () => movePlayback("prev"));
-    el.querySelector("#stageNextBtn")?.addEventListener("click", () => movePlayback("next"));
     el.querySelector("#stageLikeBtn")?.addEventListener("click", () => {
       toggleLikeTrack(state.snapshot?.current_track || null);
     });
-    el.querySelector("#stageMvToggleBtn").addEventListener("click", () => {
+    el.querySelector("#stageMvToggleBtn")?.addEventListener("click", () => {
       state.stageMvOptIn = !state.stageMvOptIn;
       writeStagePreference("rytm_stage_mv_optin", state.stageMvOptIn);
       syncStageMvLabels();
       updateStageMv(state.snapshot?.current_track);
     });
-    el.querySelector("#stageQueueToggleBtn").addEventListener("click", () => {
+    el.querySelector("#stageQueueToggleBtn")?.addEventListener("click", () => {
       state.stageQueueCollapsed = !state.stageQueueCollapsed;
       writeStagePreference("rytm_stage_queue_collapsed", state.stageQueueCollapsed);
       renderStageQueuePanel();
     });
-    el.querySelector(".stage-grid").addEventListener("keydown", (e) => {
+    el.querySelector(".stage-grid")?.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === " " && e.target.closest("#stageQueuePanel button, #stageQueueToggleBtn, #stageMvToggleBtn")) {
         e.stopPropagation();
       }
     });
     bindStageQueuePanel(el.querySelector("#stageQueuePanel"));
-
-    bindMusicWaveform(el.querySelector("#stageWaveform"));
 
     el.querySelectorAll("[data-stage-viz]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3443,10 +3433,6 @@
         const leftBox = el.querySelector(".stage-left");
         if (leftBox) leftBox.dataset.vizMode = nextMode;
       });
-    });
-
-    el.querySelectorAll("[data-stage-repeat]").forEach((btn) => {
-      btn.addEventListener("click", () => setRepeatMode(btn.dataset.stageRepeat, { notifyToast: true }));
     });
 
     el.querySelector("#stageAbBtn")?.addEventListener("click", () => toggleAbLoopAction());
@@ -3571,6 +3557,9 @@
     const upcoming = [];
     let nowPlaying = "";
 
+    const stageChevUp = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>';
+    const stageChevDown = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+    const stageRemove = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
     const action = (id, label, icon, disabled = false) =>
       `<button class="stage-queue-act-btn ${id === "remove" ? "danger" : ""}" data-stage-queue-action="${id}" type="button" title="${escapeAttr(label)}" aria-label="${escapeAttr(label)}" ${disabled ? "disabled" : ""}>${icon}</button>`;
 
@@ -3593,9 +3582,9 @@
           </div>
           <span class="stage-queue-dur">${effectiveDur > 0 ? fmtTime(effectiveDur) : "--:--"}</span>
           <div class="stage-queue-actions">
-            ${action("up", t("queue_move_up"), "↑", idx === 0)}
-            ${action("down", t("queue_move_down"), "↓", idx === items.length - 1)}
-            ${action("remove", t("queue_remove"), "×")}
+            ${action("up", t("queue_move_up"), stageChevUp, idx === 0)}
+            ${action("down", t("queue_move_down"), stageChevDown, idx === items.length - 1)}
+            ${action("remove", t("queue_remove"), stageRemove)}
           </div>
         </div>`;
 
@@ -3662,6 +3651,7 @@
       if (e.target.matches(".stage-queue-list")) noteScroll();
     });
     panel.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
       if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) {
         e.stopPropagation();
         noteScroll();
@@ -4035,6 +4025,9 @@
 
     bindLibraryScopeSwitch(el);
     el.querySelector("#emptyPlaylistCreateBtn")?.addEventListener("click", () => el.querySelector("#newPlName")?.focus());
+    el.querySelector("#newPlName")?.addEventListener("keydown", (e) => {
+      if ((e.isComposing || e.keyCode === 229) && e.key === "Enter") e.preventDefault();
+    });
     el.querySelector("#createPlForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const input = el.querySelector("#newPlName");
@@ -4115,13 +4108,15 @@
     });
 
     el.querySelectorAll("[data-pl-del]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
         const pid = btn.dataset.plDel;
         const pl = state.playlists.find((p) => p.id === pid);
         if (!pl) return;
         const title = tx("playlist_delete_confirm", 'Delete "{name}"?', '「{name}」を削除しますか？', { name: pl.name });
         openActionDialog(title, "", {
           label: t("delete"),
+          destructive: true,
           action: async () => {
             await RYTM.api.deletePlaylist(pid);
             if (state.selectedLocalPlaylistId === pid) state.selectedLocalPlaylistId = null;
@@ -4997,10 +4992,12 @@
   }
 
   function handleModalKey(e) {
+    if (e.isComposing || e.keyCode === 229) return false;
     const modal = document.querySelector("#settingsModal.open, #shortcutsModal.open");
     if (!modal) return false;
     const openPalette = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k";
-    if (openPalette || e.key === "Escape") {
+    const unmodifiedEscape = e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (openPalette || unmodifiedEscape) {
       e.preventDefault();
       if (modal.id === "settingsModal") closeSettingsModal();
       else closeShortcutsModal();
@@ -5164,19 +5161,33 @@
         <input class="text-input mono" id="cfgCacheMax" type="number" min="128" max="32768" value="${c.cache_max_mb || 2048}" style="max-width:120px">
       </div>
 
+      <div class="control-card settings-cache-card" id="settingsCacheMount">
+        <div class="control-card-head">
+          <span>${escapeHtml(t("settings_cache_section"))}</span>
+          <span class="mono section-sub" id="settingsCacheSummary">…</span>
+        </div>
+        <div class="section-sub mono truncate" id="settingsCacheDir"></div>
+        <div class="settings-cache-actions">
+          <button class="btn btn-sm" id="cfgOpenCacheViewBtn" type="button">${escapeHtml(t("settings_cache_open"))}</button>
+          <button class="btn btn-sm" id="cfgPurgeCacheBtn" type="button" style="color:var(--danger)">${escapeHtml(t("cache_clear"))}</button>
+        </div>
+      </div>
+
+      <div class="settings-readonly-note">${escapeHtml(t("setting_config_toml_readonly_note"))}</div>
+
       <div class="settings-row">
         <label for="cfgInvidious">${escapeHtml(t("setting_invidious"))}</label>
-        <input class="text-input mono" id="cfgInvidious" type="text" value="${escapeAttr(c.invidious_url || "")}" placeholder="https://inv.nadeko.net" style="max-width:260px">
+        <input class="text-input mono settings-readonly-input" id="cfgInvidious" type="text" value="${escapeAttr(c.invidious_url || "")}" placeholder="config.toml" readonly style="max-width:260px">
       </div>
 
       <div class="settings-row">
         <label for="cfgYtdlp">${escapeHtml(t("setting_ytdlp"))}</label>
-        <input class="text-input mono" id="cfgYtdlp" type="text" value="${escapeAttr(c.yt_dlp_path || "")}" placeholder="yt-dlp" style="max-width:260px">
+        <input class="text-input mono settings-readonly-input" id="cfgYtdlp" type="text" value="${escapeAttr(c.yt_dlp_path || "")}" placeholder="config.toml" readonly style="max-width:260px">
       </div>
 
       <div class="settings-row">
         <label for="cfgCookies">${escapeHtml(t("setting_cookies"))}</label>
-        <input class="text-input mono" id="cfgCookies" type="text" value="${escapeAttr(c.cookies_path || "")}" placeholder="cookies.txt" style="max-width:260px">
+        <input class="text-input mono settings-readonly-input" id="cfgCookies" type="text" value="${escapeAttr(c.cookies_path || "")}" placeholder="config.toml" readonly style="max-width:260px">
       </div>
 
       <details class="control-card" id="settingsSignalDisclosure">
@@ -5261,6 +5272,41 @@
       deviceSelect.value = desired;
     }).catch((err) => console.warn("Audio output devices could not load", err));
 
+    const refreshSettingsCacheCard = async () => {
+      const summaryEl = body.querySelector("#settingsCacheSummary");
+      const dirEl = body.querySelector("#settingsCacheDir");
+      if (!summaryEl || !summaryEl.isConnected) return;
+      const cacheInfo = await RYTM.api.getCache().catch(() => null);
+      if (!summaryEl.isConnected || !cacheInfo) return;
+      state.cache = cacheInfo;
+      const usedMb = ((cacheInfo.total_bytes || 0) / 1048576).toFixed(1);
+      const maxMb = Math.max(1, Math.round((cacheInfo.max_bytes || 1048576) / 1048576));
+      summaryEl.textContent = t("settings_cache_summary", {
+        entries: cacheInfo.entry_count ?? 0,
+        used: usedMb,
+        limit: maxMb
+      });
+      if (dirEl) dirEl.textContent = cacheInfo.cache_dir ? `${t("cache_dir")}: ${cacheInfo.cache_dir}` : "";
+    };
+    refreshSettingsCacheCard();
+
+    body.querySelector("#cfgOpenCacheViewBtn")?.addEventListener("click", () => {
+      closeSettingsModal();
+      if (state.axis !== "music") switchAxis("music");
+      navigateView("cache");
+    });
+
+    body.querySelector("#cfgPurgeCacheBtn")?.addEventListener("click", async () => {
+      try {
+        state.cache = await RYTM.api.clearCache();
+        showToast("info", t("cache_cleared"));
+        await refreshSettingsCacheCard();
+        if (state.view === "cache") loadAndRenderCache();
+      } catch (err) {
+        showToast("error", err?.message || String(err));
+      }
+    });
+
     const save = footer.querySelector("#cfgSaveBtn");
     save.addEventListener("click", async () => {
       const selectedDevice = deviceSelect.value === "default" ? null : deviceSelect.value || c.audio_output_device || null;
@@ -5285,10 +5331,7 @@
         hide_shorts: body.querySelector("#cfgShorts").classList.contains("on"),
         auto_check_updates: body.querySelector("#cfgAutoCheckUpdates")?.classList.contains("on") ?? (state.config?.auto_check_updates !== false),
         update_include_prereleases: body.querySelector("#cfgUpdatePrereleases")?.classList.contains("on") ?? (state.config?.update_include_prereleases !== false),
-        cache_max_mb: Math.max(128, Number(body.querySelector("#cfgCacheMax").value) || 2048),
-        invidious_url: body.querySelector("#cfgInvidious").value.trim() || null,
-        yt_dlp_path: body.querySelector("#cfgYtdlp").value.trim() || null,
-        cookies_path: body.querySelector("#cfgCookies").value.trim() || null
+        cache_max_mb: Math.max(128, Number(body.querySelector("#cfgCacheMax").value) || 2048)
       };
 
       save.disabled = true;
@@ -5354,11 +5397,12 @@
       [t("shortcut_cmd_palette"), "Ctrl+K / /"],
       [t("shortcut_ai_copilot"), "Ctrl+J"],
       [t("shortcut_play_pause"), "Space"],
+      [t("shortcut_mute"), "M"],
       [t("shortcut_seek"), "← / → / 0 / Home"],
       [tx("playback_speed", "Playback speed", "再生速度"), "< / >"],
-      [t("shortcut_handoff_music"), "M"],
+      [t("shortcut_handoff_music"), "Shift+M"],
       [t("shortcut_handoff_youtube"), "V"],
-      [t("shortcut_cinema_transport"), "J / L / K / Shift+M"],
+      [t("shortcut_cinema_transport"), "J / L / K / M"],
       [t("shortcut_cinema_view"), "F / C / 0-9"],
       [t("shortcut_stage"), "L"],
       [t("shortcut_eq"), "E"],
@@ -5697,8 +5741,11 @@
   }
 
   function openActionDialog(title, content, onSubmit, trigger = document.activeElement) {
+    const isDestructive = Boolean(onSubmit?.destructive);
     const dialog = document.createElement("dialog");
+    dialog.id = "actionDialogModal";
     dialog.className = "modal-card";
+    if (isDestructive) dialog.dataset.destructiveDialog = "true";
     dialog.setAttribute("aria-labelledby", "trackActionDialogTitle");
     dialog.style.cssText = "margin:auto;color:var(--text-primary);width:min(420px,90vw)";
     dialog.innerHTML = `
@@ -5708,10 +5755,19 @@
         <div class="inline-error-banner hidden" role="alert" data-dialog-error hidden></div>
         <div class="chip-row" style="justify-content:flex-end">
           <button type="button" class="btn" data-dialog-cancel>${escapeHtml(tx("cancel", "Cancel", "キャンセル"))}</button>
-          <button type="submit" class="btn btn-accent">${escapeHtml(onSubmit.label)}</button>
+          <button type="submit" id="actionDialogOk" class="btn btn-accent${isDestructive ? " btn-danger" : ""}">${escapeHtml(onSubmit.label)}</button>
         </div>
       </form>`;
     dialog.querySelector("[data-dialog-cancel]").addEventListener("click", () => dialog.close());
+    const okBtn = dialog.querySelector("#actionDialogOk");
+    if (isDestructive && okBtn) {
+      okBtn.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      });
+    }
     dialog.addEventListener("close", () => {
       dialog.remove();
       if (trigger?.isConnected) trigger.focus();
@@ -5719,6 +5775,7 @@
     }, { once: true });
     dialog.querySelector("form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (isDestructive && e.isTrusted === false) return;
       const submit = e.submitter || dialog.querySelector('[type="submit"]');
       if (submit.disabled) return;
       submit.disabled = true;
@@ -5824,6 +5881,7 @@
     document.addEventListener("click", outside);
     window.addEventListener("resize", closeOnResize);
     menu.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -6558,6 +6616,7 @@
 
     // Axis-scoped Keyboard shortcuts (Theme Studio Escape/Arrow prioritized when open)
     window.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Tab") {
         lastFocusViaKeyboard = true;
       } else if (!["Enter", " ", "Shift", "Home", "End"].includes(e.key) && !e.key.startsWith("Arrow")) {
@@ -6575,18 +6634,18 @@
       }
 
       if (isThemeStudioOpen()) {
-        if (e.key === "Escape") {
+        if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
           closeThemeStudio({ restoreCommitted: true });
           document.getElementById("themeQuickBtn")?.focus();
           return;
         }
-        if (e.target.closest("#themeStudio") && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Enter", " "].includes(e.key)) {
+        if (!e.ctrlKey && !e.metaKey && !e.altKey && e.target.closest("#themeStudio") && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Enter", " "].includes(e.key)) {
           return;
         }
       }
 
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         closeThemeStudio({ restoreCommitted: true });
         setSleepPopoverOpen(false);
         setRepeatPopoverOpen(false);
@@ -6601,6 +6660,7 @@
 
       if (typing || RYTM.commandPalette.isOpen()) return;
       if (e.key === " " && lastFocusViaKeyboard && e.target?.closest?.("button, summary")) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       const lower = e.key.toLowerCase();
 
@@ -6615,32 +6675,30 @@
         return;
       }
 
-      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (lower === "m" && !e.shiftKey) {
-          e.preventDefault();
-          if (state.axis === "youtube") {
-            if (RYTM.youtubeAxis.currentVideo) RYTM.youtubeAxis.triggerHandoffToMusic();
-            else switchAxis("music");
-          } else {
-            switchAxis("music");
-          }
-          return;
+      if (lower === "m" && !e.shiftKey) {
+        e.preventDefault();
+        if (state.axis === "youtube") {
+          RYTM.youtubeAxis.toggleMute?.();
+        } else {
+          const muted = !(state.snapshot && state.snapshot.muted);
+          RYTM.api.setVolume({ muted }).then((s) => s && applySnapshot(s)).catch(() => {});
         }
-        if (lower === "m" && e.shiftKey) {
-          e.preventDefault();
-          if (state.axis === "youtube") {
-            RYTM.youtubeAxis.toggleMute?.();
-          } else {
-            const muted = !(state.snapshot && state.snapshot.muted);
-            RYTM.api.setVolume({ muted }).then((s) => s && applySnapshot(s)).catch(() => {});
-          }
-          return;
+        return;
+      }
+      if (lower === "m" && e.shiftKey) {
+        e.preventDefault();
+        if (state.axis === "youtube") {
+          if (RYTM.youtubeAxis.currentVideo) RYTM.youtubeAxis.triggerHandoffToMusic();
+          else switchAxis("music");
+        } else {
+          switchAxis("music");
         }
-        if (lower === "v" && !e.shiftKey) {
-          e.preventDefault();
-          switchAxis("youtube", { handoff: true });
-          return;
-        }
+        return;
+      }
+      if (lower === "v" && !e.shiftKey) {
+        e.preventDefault();
+        switchAxis("youtube", { handoff: true });
+        return;
       }
 
       if (state.axis === "youtube") {
@@ -6659,12 +6717,12 @@
         e.target?.closest?.('input[type="range"], [role="slider"]')
         || document.activeElement?.matches?.('input[type="range"], [role="slider"]')
       );
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "<" || e.key === ">")) {
+      if (e.key === "<" || e.key === ">") {
         e.preventDefault();
         const rate = state.snapshot?.playback_rate ?? 1;
         const next = e.key === ">" ? musicRates.find((value) => value > rate) : musicRates.findLast((value) => value < rate);
         if (next) setMusicSpeed(next);
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "0" || (e.key === "Home" && !inSlider))) {
+      } else if (e.key === "0" || (e.key === "Home" && !inSlider)) {
         if (!state.snapshot?.current_track) return;
         e.preventDefault();
         seekTo(0);
@@ -6815,7 +6873,8 @@
         if (!alreadyActive) {
           RYTM.youtubeAxis.activate(h.media_id, h.position_ms, {
             notifyBackend: false,
-            videoHint: buildSeedVideoFromSnapshot(h.media_id)
+            videoHint: buildSeedVideoFromSnapshot(h.media_id),
+            abLoop: state.snapshot?.ab_loop
           });
         }
       }
@@ -6926,14 +6985,15 @@
           queueSettingsWrite({ video_preferred_quality: quality }).catch(() => {});
         }
       },
-      onHandoffToMusic: async (videoId, posMs) => {
+      onHandoffToMusic: async (videoId, posMs, abLoop = null) => {
         const sameBackendAudio = !isBrowserAudioMode(state.snapshot)
           && state.snapshot?.video_mode === "synced_native"
           && state.snapshot?.audio_media_id === videoId;
         await switchAxis("music", {
           mediaId: videoId,
           positionMs: sameBackendAudio ? null : posMs,
-          handoff: true
+          handoff: true,
+          abLoop
         });
       }
     });
@@ -7065,7 +7125,9 @@
 
     if (startAxis === "youtube" && isYoutubeEnabled()) {
       setAxisUI("youtube");
-      await RYTM.youtubeAxis.activate(state.snapshot?.current_video?.id || null, state.snapshot?.position_ms || 0);
+      await RYTM.youtubeAxis.activate(state.snapshot?.current_video?.id || null, state.snapshot?.position_ms || 0, {
+        abLoop: state.snapshot?.ab_loop
+      });
     } else {
       setAxisUI("music");
       navigateView("home");

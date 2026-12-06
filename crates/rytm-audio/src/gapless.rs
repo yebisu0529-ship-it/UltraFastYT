@@ -227,6 +227,8 @@ pub enum TapSourceSpec {
 
 /// A live or standby pre-decoded audio source tap backed by a bounded PCM ring.
 pub struct SourceTap {
+    pub(crate) input: Option<crate::engine::AudioInput>,
+    pub(crate) input_label: String,
     pub ring: Arc<RingBuffer>,
     pub eof: AtomicBool,
     pub ready: AtomicBool,
@@ -256,7 +258,32 @@ impl SourceTap {
         generation: u64,
         is_active: bool,
     ) -> Arc<Self> {
+        Self::new_with_input(
+            ring_samples,
+            duration_hint_ms,
+            codec_info,
+            track_lkfs,
+            media_id,
+            generation,
+            is_active,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_input(
+        ring_samples: usize,
+        duration_hint_ms: u64,
+        codec_info: String,
+        track_lkfs: Option<f32>,
+        media_id: Option<String>,
+        generation: u64,
+        is_active: bool,
+        input: Option<crate::engine::AudioInput>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            input,
+            input_label: codec_info.clone(),
             ring: Arc::new(RingBuffer::new(ring_samples)),
             eof: AtomicBool::new(false),
             ready: AtomicBool::new(false),
@@ -757,7 +784,13 @@ pub fn spawn_standby_predecoder(
     output_rate: u32,
     current_gen: Arc<AtomicU64>,
 ) -> Result<(), AudioError> {
-    spawn_standby_predecoder_with_error_hook(tap, spec, output_rate, current_gen, None)
+    let open = move || match spec {
+        TapSourceSpec::File(path) => DecodedSource::open_file(&path, output_rate),
+        TapSourceSpec::Url { url, refresh } => {
+            DecodedSource::open_url_with_refresh(&url, output_rate, refresh)
+        }
+    };
+    spawn_standby_predecoder_with_error_hook(tap, output_rate, current_gen, open, None)
 }
 
 pub(crate) type ActiveErrorHook = Arc<dyn Fn(&Arc<SourceTap>, String) + Send + Sync>;
@@ -781,21 +814,15 @@ fn fail_predecoder(
 
 pub(crate) fn spawn_standby_predecoder_with_error_hook(
     tap: Arc<SourceTap>,
-    spec: TapSourceSpec,
     output_rate: u32,
     current_gen: Arc<AtomicU64>,
+    open: impl FnOnce() -> Result<DecodedSource, AudioError> + Send + 'static,
     on_active_error: Option<ActiveErrorHook>,
 ) -> Result<(), AudioError> {
     std::thread::Builder::new()
         .name("rytm-gapless-predecode".into())
         .spawn(move || {
-            let opened = match &spec {
-                TapSourceSpec::File(path) => DecodedSource::open_file(path, output_rate),
-                TapSourceSpec::Url { url, refresh } => {
-                    DecodedSource::open_url_with_refresh(url, output_rate, refresh.clone())
-                }
-            };
-            let mut src = match opened {
+            let mut src = match open() {
                 Ok(s) => s,
                 Err(e) => {
                     fail_predecoder(&tap, e.to_string(), on_active_error.as_ref());

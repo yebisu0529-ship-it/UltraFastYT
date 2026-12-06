@@ -976,7 +976,7 @@ impl LyricsClient {
         {
             Ok(response) if response.status().is_success() => {
                 match response.json::<LrclibHit>().await {
-                    Ok(hit) => Some(hit),
+                    Ok(hit) => hit_matches_duration(&hit, duration_secs).then_some(hit),
                     Err(err) => {
                         tracing::debug!(error = %err, "lrclib /api/get body was not a lyrics object");
                         None
@@ -1063,22 +1063,29 @@ fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<Lyri
 
 /// Pick the best hit from a search response, preferring:
 /// 1. synced lyrics with a duration within ±6s of the track,
-/// 2. any synced lyrics,
+/// 2. synced lyrics within ±15s or with no reported duration,
 /// 3. plain lyrics with a duration within ±6s,
-/// 4. any plain lyrics.
+/// 4. plain lyrics within ±15s or with no reported duration.
 ///
-/// The duration tiers only apply when `duration_secs > 0` and the hit
-/// reports a duration at all; otherwise any usable lyric wins in the order
-/// synced-before-plain.
+/// Without a track duration, any usable synced lyric beats plain text.
 fn pick_best_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&LrclibHit> {
-    hits.iter()
+    let mut eligible = hits
+        .iter()
+        .filter(|hit| hit_matches_duration(hit, duration_secs));
+    eligible
+        .clone()
         .find(|hit| has_usable_synced(hit) && duration_within(hit, duration_secs, 6.0))
-        .or_else(|| hits.iter().find(|hit| has_usable_synced(hit)))
+        .or_else(|| eligible.clone().find(|hit| has_usable_synced(hit)))
         .or_else(|| {
-            hits.iter()
+            eligible
+                .clone()
                 .find(|hit| has_usable_plain(hit) && duration_within(hit, duration_secs, 6.0))
         })
-        .or_else(|| hits.iter().find(|hit| has_usable_plain(hit)))
+        .or_else(|| eligible.find(|hit| has_usable_plain(hit)))
+}
+
+fn hit_matches_duration(hit: &LrclibHit, duration_secs: u64) -> bool {
+    duration_secs == 0 || hit.duration.is_none() || duration_within(hit, duration_secs, 15.0)
 }
 
 /// Pick a hit from a title-only search. Such a query matches too broadly,
@@ -1245,6 +1252,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_falls_back_to_search_after_get_duration_mismatch() {
+        let mismatched = serde_json::json!({
+            "syncedLyrics": "[00:01.000]wrong song",
+            "duration": 270.0,
+        });
+        let matching = serde_json::json!([
+            { "plainLyrics": "matched", "duration": 254.0 },
+        ]);
+        let base = testutil::spawn(vec![
+            (200, mismatched.to_string()),
+            (200, matching.to_string()),
+        ]);
+        let bundle = client(&base)
+            .fetch_lyrics("id", "Song", "Artist", 254_000)
+            .await
+            .unwrap();
+        assert_eq!(bundle.source, "lrclib:search");
+        assert_eq!(bundle.plain.as_deref(), Some("matched"));
+    }
+
+    #[tokio::test]
     async fn fetch_falls_back_to_search_after_get_miss() {
         let search_body = serde_json::json!([
             { "syncedLyrics": "[00:05.000]fallback", "plainLyrics": null },
@@ -1393,13 +1421,29 @@ mod tests {
         let best = pick_best_hit(&hits, 300).unwrap();
         assert_eq!(best.plain_lyrics.as_deref(), Some("plain"));
 
-        // A synced hit with a wrong duration still outranks plain text
-        // (tier 2 beats tier 3).
         let hits = vec![
             hit_with(None, Some("plain"), Some(300.0)),
-            hit_with(Some("[00:01.00]synced"), None, Some(999.0)),
+            hit_with(Some("[00:01.00]synced"), None, Some(315.0)),
         ];
         assert!(pick_best_hit(&hits, 300).unwrap().synced_lyrics.is_some());
+    }
+
+    #[test]
+    fn search_ranking_rejects_duration_mismatches_for_synced_and_plain_hits() {
+        let hits = [
+            hit_with(Some("[00:01.00]synced"), None, Some(315.1)),
+            hit_with(None, Some("plain"), Some(284.9)),
+        ];
+        assert!(pick_best_hit(&hits, 300).is_none());
+
+        let hits = [
+            hit_with(Some("[00:01.00]synced"), None, Some(999.0)),
+            hit_with(None, Some("plain"), None),
+        ];
+        assert_eq!(
+            pick_best_hit(&hits, 300).unwrap().plain_lyrics.as_deref(),
+            Some("plain")
+        );
     }
 
     #[test]

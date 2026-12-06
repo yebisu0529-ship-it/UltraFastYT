@@ -1573,12 +1573,15 @@ fn value_u32(v: &Value) -> Option<u32> {
 
 fn extract_player_loudness_lkfs(root: &Value) -> Option<f32> {
     let audio_cfg = walk(root, &["playerConfig", "audioConfig"])?;
-    for key in ["trackAbsoluteLoudnessLkfs", "perceptualLoudnessDb", "loudnessDb"] {
-        if let Some(val) = audio_cfg.get(key).and_then(value_f32) {
-            return Some(val);
-        }
-    }
-    None
+    audio_cfg
+        .get("trackAbsoluteLoudnessLkfs")
+        .and_then(value_f32)
+        .or_else(|| {
+            ["perceptualLoudnessDb", "loudnessDb"]
+                .into_iter()
+                .find_map(|key| audio_cfg.get(key).and_then(value_f32))
+                .map(|db| (-14.0 + db).clamp(-60.0, 0.0))
+        })
 }
 
 fn parse_audio_is_default(f: &Value) -> bool {
@@ -2367,6 +2370,24 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn player_loudness_keeps_absolute_lkfs_and_converts_relative_db() {
+        for (config, expected) in [
+            (
+                serde_json::json!({"trackAbsoluteLoudnessLkfs": -22.5, "loudnessDb": 4.0}),
+                -22.5,
+            ),
+            (serde_json::json!({"loudnessDb": 4.0}), -10.0),
+            (serde_json::json!({"loudnessDb": -3.5}), -17.5),
+            (serde_json::json!({"perceptualLoudnessDb": "2.5"}), -11.5),
+            (serde_json::json!({"loudnessDb": -100.0}), -60.0),
+            (serde_json::json!({"loudnessDb": 100.0}), 0.0),
+        ] {
+            let player = serde_json::json!({"playerConfig": {"audioConfig": config}});
+            assert_eq!(extract_player_loudness_lkfs(&player), Some(expected));
+        }
     }
 
     #[test]

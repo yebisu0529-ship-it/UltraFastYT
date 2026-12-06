@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -558,20 +558,35 @@ impl LibraryDb {
 
     // ------------------------------------------------- lyrics / sponsorblock
 
-    /// Reads the cached lyrics bundle for one track, if any.
+    /// Reads a fresh cached lyrics bundle for one track, if any.
     pub fn get_cached_lyrics(&self, track_id: &str) -> Result<Option<LyricsBundle>> {
         let conn = self.conn.lock();
-        let json: Option<String> = conn
+        let cached: Option<(String, String)> = conn
             .query_row(
-                "SELECT bundle_json FROM lyrics_cache WHERE track_id = ?1",
+                "SELECT bundle_json, cached_at FROM lyrics_cache WHERE track_id = ?1",
                 params![track_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match json {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-            None => Ok(None),
+        let Some((json, cached_at)) = cached else {
+            return Ok(None);
+        };
+        let bundle: LyricsBundle = serde_json::from_str(&json)?;
+        let ttl = TimeDelta::days(if bundle.synced { 30 } else { 7 });
+        let timestamp = DateTime::parse_from_rfc3339(&cached_at)
+            .map(|time| time.with_timezone(&Utc))
+            .or_else(|_| {
+                NaiveDateTime::parse_from_str(&cached_at, "%Y-%m-%d %H:%M:%S%.f")
+                    .map(|time| time.and_utc())
+            });
+        if timestamp.is_ok_and(|time| Utc::now() - time <= ttl) {
+            return Ok(Some(bundle));
         }
+        conn.execute(
+            "DELETE FROM lyrics_cache WHERE track_id = ?1 AND cached_at = ?2 AND bundle_json = ?3",
+            params![track_id, cached_at, json],
+        )?;
+        Ok(None)
     }
 
     /// Stores (or replaces) the lyrics bundle of one track.
@@ -1514,6 +1529,57 @@ mod tests {
         updated.plain = None;
         db.put_cached_lyrics(&updated)?;
         assert_eq!(db.get_cached_lyrics("t1")?, Some(updated));
+        Ok(())
+    }
+
+    #[test]
+    fn lyrics_cache_expires_by_sync_status_and_removes_stale_rows() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let now = Utc::now();
+        for (id, synced, cached_at, fresh) in [
+            (
+                "old synced",
+                true,
+                (now - TimeDelta::days(31)).to_rfc3339(),
+                false,
+            ),
+            (
+                "recent synced",
+                true,
+                (now - TimeDelta::days(8)).to_rfc3339(),
+                true,
+            ),
+            (
+                "old plain",
+                false,
+                (now - TimeDelta::days(8)).format("%F %T%.f").to_string(),
+                false,
+            ),
+            (
+                "recent plain",
+                false,
+                (now - TimeDelta::days(6)).format("%F %T").to_string(),
+                true,
+            ),
+        ] {
+            let bundle = LyricsBundle {
+                track_id: id.into(),
+                synced,
+                source: "lrclib".into(),
+                lines: Vec::new(),
+                plain: Some("lyrics".into()),
+            };
+            db.conn.lock().execute(
+                "INSERT INTO lyrics_cache (track_id, bundle_json, cached_at) VALUES (?1, ?2, ?3)",
+                params![id, serde_json::to_string(&bundle)?, cached_at],
+            )?;
+            assert_eq!(db.get_cached_lyrics(id)?, fresh.then_some(bundle));
+        }
+        let count: u32 =
+            db.conn
+                .lock()
+                .query_row("SELECT COUNT(*) FROM lyrics_cache", [], |row| row.get(0))?;
+        assert_eq!(count, 2);
         Ok(())
     }
 

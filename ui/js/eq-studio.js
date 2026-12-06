@@ -10,20 +10,45 @@
     "Club Sub": [5.8, 4.6, 2.4, 0.4, -1.2, -0.6, 0.8, 1.8, 2.6, 2.0],
     "Studio Monitor": [0.6, 0.4, 0.0, -0.2, 0.0, 0.2, 0.6, 0.8, 0.5, 0.3]
   };
+  const PRESET_LABEL_KEYS = {
+    "Flat": "eq_preset_flat",
+    "Harman Target": "eq_preset_harman",
+    "Audiophile Warm": "eq_preset_warm",
+    "Vocal Presence": "eq_preset_vocal",
+    "Club Sub": "eq_preset_club",
+    "Studio Monitor": "eq_preset_studio"
+  };
   const CROSSFEED_MODES = [
-    { id: "off", label: "Off" },
-    { id: "default", label: "BS2B Default" },
-    { id: "cmoy", label: "Chu Moy" },
-    { id: "jmeier", label: "Jan Meier" }
+    { id: "off", labelKey: "eq_crossfeed_off", fallback: "Off" },
+    { id: "default", labelKey: "eq_crossfeed_default", fallback: "BS2B Default" },
+    { id: "cmoy", labelKey: "eq_crossfeed_cmoy", fallback: "Chu Moy" },
+    { id: "jmeier", labelKey: "eq_crossfeed_jmeier", fallback: "Jan Meier" }
   ];
 
   const SP_ROLES = [
-    { key: "source", label: "Source", match: ["source", "stream", "input", "fetch", "provider", "ytm", "youtube"] },
-    { key: "decoder", label: "Decoder", match: ["decoder", "decode", "symphonia", "codec", "demux", "opus", "aac"] },
-    { key: "resampler", label: "Resampler", match: ["resampler", "resample", "sample rate", "samplerate", "src", "rate"] },
-    { key: "dsp", label: "DSP", match: ["dsp", "eq", "equalizer", "processing", "limiter", "crossfeed", "chain", "loudness"] },
-    { key: "output", label: "Output", match: ["output", "sink", "device", "cpal", "wasapi", "render", "exclusive"] }
+    { key: "source", labelKey: "sp_stage_source", fallback: "Source", match: ["source", "stream", "input", "fetch", "provider", "ytm", "youtube"] },
+    { key: "decoder", labelKey: "sp_stage_decoder", fallback: "Decoder", match: ["decoder", "decode", "symphonia", "codec", "demux", "opus", "aac"] },
+    { key: "resampler", labelKey: "sp_stage_resampler", fallback: "Resampler", match: ["resampler", "resample", "sample rate", "samplerate", "src", "rate"] },
+    { key: "dsp", labelKey: "sp_stage_dsp", fallback: "DSP", match: ["dsp", "eq", "equalizer", "processing", "limiter", "crossfeed", "chain", "loudness"] },
+    { key: "output", labelKey: "sp_stage_output", fallback: "Output", match: ["output", "sink", "device", "cpal", "wasapi", "render", "exclusive"] }
   ];
+
+  function tr(key, fallback, vars) {
+    const val = RYTM.i18n?.t?.(key, vars);
+    if (val && val !== key) return val;
+    let out = fallback !== undefined ? fallback : key;
+    if (vars) {
+      for (const [k, v] of Object.entries(vars)) {
+        out = out.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return out;
+  }
+
+  function crossfeedLabel(id) {
+    const mode = CROSSFEED_MODES.find((m) => m.id === id) || CROSSFEED_MODES[0];
+    return tr(mode.labelKey, mode.fallback);
+  }
 
   class EqStudio {
     constructor() {
@@ -117,6 +142,8 @@
       root.querySelectorAll("[data-crossfeed]").forEach((b) => {
         b.classList.toggle("active", eq.crossfeed === b.dataset.crossfeed);
       });
+      const cfLabelEl = root.querySelector("#eqCrossfeedActiveLabel");
+      if (cfLabelEl) cfLabelEl.textContent = crossfeedLabel(eq.crossfeed);
       const card = root.querySelector(".eq-canvas-card");
       if (card) card.style.opacity = eq.enabled && !eq.pure_direct ? "1" : "0.45";
       const setSwitch = (sel, on) => {
@@ -183,7 +210,7 @@
 
           <div class="chip-row" id="eqPresetRow">
             ${Object.keys(PRESETS).map((name) => `
-              <button class="chip ${eq.preset === name ? "active" : ""}" data-preset="${name}" type="button">${name}</button>
+              <button class="chip ${eq.preset === name ? "active" : ""}" data-preset="${name}" type="button">${tr(PRESET_LABEL_KEYS[name] || name, name)}</button>
             `).join("")}
           </div>
 
@@ -224,11 +251,11 @@
             <div class="control-card">
               <div class="control-card-head">
                 <span>${t("eq_crossfeed")}</span>
-                <span class="mono">${eq.crossfeed}</span>
+                <span class="mono" id="eqCrossfeedActiveLabel">${crossfeedLabel(eq.crossfeed)}</span>
               </div>
               <div class="chip-row" style="margin:6px 0 4px">
                 ${CROSSFEED_MODES.map((m) => `
-                  <button class="chip ${eq.crossfeed === m.id ? "active" : ""}" data-crossfeed="${m.id}" type="button">${m.label}</button>
+                  <button class="chip ${eq.crossfeed === m.id ? "active" : ""}" data-crossfeed="${m.id}" type="button">${tr(m.labelKey, m.fallback)}</button>
                 `).join("")}
               </div>
               <div class="section-sub">${t("eq_crossfeed_desc")}</div>
@@ -366,7 +393,7 @@
         <div class="signal-stage">
           <span class="sp-dot" data-sp-dot="${role.key}" aria-hidden="true" style="width:7px;height:7px;border-radius:999px;background:var(--text-muted);flex:none"></span>
           <span style="display:inline-flex;flex-direction:column;line-height:1.3;min-width:0">
-            <span style="font-size:9.5px;letter-spacing:0.07em;text-transform:uppercase;font-weight:600;color:var(--text-muted)">${role.label}</span>
+            <span style="font-size:9.5px;letter-spacing:0.07em;text-transform:uppercase;font-weight:600;color:var(--text-muted)">${tr(role.labelKey, role.fallback)}</span>
             <span class="signal-stage-detail" data-sp-detail="${role.key}">—</span>
           </span>
         </div>`;
@@ -380,25 +407,25 @@
         <div class="eq-telemetry-row" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px">
           <div class="control-card" id="signalPathCard">
             <div class="control-card-head">
-              <span>Signal Path</span>
-              <span class="tag-pill mono" id="spExclusiveBadge">Shared</span>
+              <span>${tr("signal_path_title", "Signal Path")}</span>
+              <span class="tag-pill mono" id="spExclusiveBadge">${tr("sp_mode_shared", "Shared")}</span>
             </div>
             <div class="signal-chain" id="spChain">
               ${SP_ROLES.map((r, i) => `${i > 0 ? '<span class="signal-arrow" aria-hidden="true">→</span>' : ""}${stageHtml(r)}`).join("")}
             </div>
-            <div class="section-sub mono" id="spDeviceLine">Device: —</div>
+            <div class="section-sub mono" id="spDeviceLine">${tr("sp_device_label", "Device: {device}", { device: "—" })}</div>
           </div>
           <div class="control-card" id="lufsMeterCard">
             <div class="control-card-head">
-              <span>EBU R128 Loudness</span>
+              <span>${tr("lufs_card_title", "EBU R128 Loudness")}</span>
               <span class="tag-pill mono" id="lufsModeBadge">—</span>
             </div>
             <div class="lufs-meter-grid">
-              ${meterHtml("momentary", "Momentary LUFS")}
-              ${meterHtml("short_term", "Short-Term LUFS")}
-              ${meterHtml("true_peak", "True Peak dBTP")}
-              ${meterHtml("headroom", "Headroom dB")}
-              ${meterHtml("track", "Track LKFS")}
+              ${meterHtml("momentary", tr("lufs_momentary_unit", "Momentary LUFS"))}
+              ${meterHtml("short_term", tr("lufs_short_term_unit", "Short-Term LUFS"))}
+              ${meterHtml("true_peak", tr("lufs_true_peak_unit", "True Peak dBTP"))}
+              ${meterHtml("headroom", tr("lufs_headroom_unit", "Headroom dB"))}
+              ${meterHtml("track", tr("lufs_track_unit", "Track LKFS"))}
             </div>
           </div>
         </div>
@@ -457,18 +484,21 @@
         detailEl.textContent = st ? (st.detail || st.name || "—") : "—";
         const tier = st ? String(st.quality_tier || st.qualityTier || "") : "";
         dotEl.style.background = tierDotColor(tier);
-        dotEl.title = tier ? `Quality: ${tier}` : "";
+        dotEl.title = tier ? tr("sp_quality_tooltip", "Quality: {tier}", { tier }) : "";
       });
 
       const badge = this.container.querySelector("#spExclusiveBadge");
       if (badge) {
         const exclusive = tm.exclusiveActive === true;
-        badge.textContent = exclusive ? "Exclusive" : "Shared";
+        badge.textContent = exclusive
+          ? tr("sp_mode_exclusive", "Exclusive")
+          : tr("sp_mode_shared", "Shared");
         badge.classList.toggle("accent", exclusive);
       }
       const deviceLine = this.container.querySelector("#spDeviceLine");
       if (deviceLine) {
-        deviceLine.textContent = `Device: ${tm.outputDevice || "Default"}`;
+        const dev = tm.outputDevice || tr("sp_device_default", "Default");
+        deviceLine.textContent = tr("sp_device_label", "Device: {device}", { device: dev });
       }
     }
 
@@ -500,7 +530,7 @@
       const modeBadge = this.container.querySelector("#lufsModeBadge");
       if (modeBadge) {
         const live = rows.some((r) => typeof r.value === "number");
-        modeBadge.textContent = live ? "Live" : "—";
+        modeBadge.textContent = live ? tr("lufs_badge_live", "Live") : "—";
         modeBadge.classList.toggle("accent", live);
       }
     }

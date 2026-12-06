@@ -32,7 +32,7 @@ impl ExclusiveFormat {
     }
 }
 
-/// Active WASAPI Exclusive stream handle; dropping stops and joins the render thread cleanly.
+/// Active WASAPI Exclusive stream handle with bounded render thread shutdown.
 pub struct ExclusiveStreamHandle {
     #[cfg(windows)]
     inner: Option<win_impl::ExclusiveHandleInner>,
@@ -160,6 +160,7 @@ mod win_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use windows::core::{w, HSTRING, PWSTR};
     use windows::Win32::Foundation::{
@@ -188,6 +189,7 @@ mod win_impl {
     use super::{ExclusiveErrorCallback, ExclusiveFormat, ExclusiveRenderCallback, ExclusiveStreamHandle};
     use crate::AudioError;
 
+    const DRIVER_TIMEOUT: Duration = Duration::from_secs(2);
     const SPEAKER_FRONT_LEFT_RIGHT: u32 = 0x3;
     const CANDIDATE_RATES: [u32; 5] = [48_000, 44_100, 96_000, 192_000, 88_200];
 
@@ -244,6 +246,7 @@ mod win_impl {
         stop: Arc<AtomicBool>,
         wake_event: Arc<OwnedEvent>,
         thread: Option<JoinHandle<()>>,
+        finished: mpsc::Receiver<()>,
     }
 
     impl ExclusiveHandleInner {
@@ -252,8 +255,16 @@ mod win_impl {
             unsafe {
                 let _ = SetEvent(self.wake_event.raw());
             }
-            if let Some(t) = self.thread.take() {
-                let _ = t.join();
+            if let Some(thread) = self.thread.take() {
+                match self.finished.recv_timeout(DRIVER_TIMEOUT) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        tracing::warn!("WASAPI Exclusive render thread did not stop in time");
+                    }
+                    _ if thread.is_finished() => {
+                        let _ = thread.join();
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -543,11 +554,13 @@ mod win_impl {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let (tx, rx) =
-            mpsc::sync_channel::<Result<(u32, ExclusiveFormat, Arc<OwnedEvent>), AudioError>>(1);
+            mpsc::sync_channel::<Result<StreamReady, AudioError>>(1);
 
+        let (worker_lifetime, finished) = mpsc::channel();
         let join = std::thread::Builder::new()
             .name("rytm-wasapi-exclusive".into())
             .spawn(move || {
+                let _worker_lifetime = worker_lifetime;
                 let _com = match ComGuard::init_mta() {
                     Ok(c) => c,
                     Err(e) => {
@@ -649,6 +662,9 @@ mod win_impl {
                         .ok()
                         .map(MmcssGuard);
 
+                if stop_worker.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Err(e) = unsafe { client.Start() } {
                     let _ = tx.send(Err(AudioError::OutputStream(format!(
                         "WASAPI Exclusive Start: {e}"
@@ -657,7 +673,9 @@ mod win_impl {
                 }
                 let _stream_guard = StreamStopGuard(&client);
 
-                let _ = tx.send(Ok((rate, fmt, Arc::clone(&event))));
+                if tx.send(Ok((rate, fmt, Arc::clone(&event)))).is_err() {
+                    return;
+                }
 
                 while !stop_worker.load(Ordering::Acquire) {
                     let wait = unsafe { WaitForSingleObject(event.raw(), 100) };
@@ -734,35 +752,63 @@ mod win_impl {
             })
             .map_err(|e| AudioError::OutputStream(format!("spawn exclusive render thread: {e}")))?;
 
-        match rx.recv() {
-            Ok(Ok((rate, fmt, wake_event))) => Ok((
-                rate,
-                2,
-                fmt,
-                ExclusiveStreamHandle {
-                    inner: Some(ExclusiveHandleInner {
-                        stop,
-                        wake_event,
-                        thread: Some(join),
-                    }),
-                },
-            )),
-            Ok(Err(e)) => {
-                let _ = join.join();
-                Err(e)
-            }
-            Err(_) => {
-                let _ = join.join();
+        let (rate, fmt, wake_event) = wait_for_stream_start(rx, &stop, DRIVER_TIMEOUT)?;
+        Ok((
+            rate,
+            2,
+            fmt,
+            ExclusiveStreamHandle {
+                inner: Some(ExclusiveHandleInner {
+                    stop,
+                    wake_event,
+                    thread: Some(join),
+                    finished,
+                }),
+            },
+        ))
+    }
+
+    type StreamReady = (u32, ExclusiveFormat, Arc<OwnedEvent>);
+
+    fn wait_for_stream_start(
+        ready: mpsc::Receiver<Result<StreamReady, AudioError>>,
+        stop: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<StreamReady, AudioError> {
+        match ready.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::Release);
                 Err(AudioError::OutputStream(
-                    "WASAPI Exclusive render thread exited unexpectedly".into(),
+                    "WASAPI Exclusive render thread initialization timed out".into(),
                 ))
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(AudioError::OutputStream(
+                "WASAPI Exclusive render thread exited unexpectedly".into(),
+            )),
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn exclusive_start_timeout_cancels_a_late_driver() {
+            let (sender, ready) = mpsc::channel();
+            let stop = AtomicBool::new(false);
+            let result = wait_for_stream_start(ready, &stop, Duration::from_millis(10));
+            assert!(matches!(
+                result,
+                Err(AudioError::OutputStream(message)) if message.contains("initialization timed out")
+            ));
+            assert!(stop.load(Ordering::Acquire));
+            assert!(
+                sender
+                    .send(Err(AudioError::OutputStream("late result".into())))
+                    .is_err()
+            );
+        }
 
         #[test]
         fn f32_exclusive_sanitizes_non_finite_and_clamps() {

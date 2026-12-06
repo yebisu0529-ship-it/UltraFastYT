@@ -216,11 +216,11 @@
             <div class="terminal-body">
               <div class="terminal-prompt-row">
                 <span class="prompt-sigil" id="installPromptSigil" aria-hidden="true">PS&gt;</span>
-                <pre class="terminal-code"><code id="installCommandCode">irm https://raw.githubusercontent.com/<wbr>yebisu0529-ship-it/<wbr>UltraFastYT/<wbr>main/<wbr>install.ps1 | iex</code></pre>
+                <pre class="terminal-code"><code id="installCommandCode">&amp; ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/<wbr>yebisu0529-ship-it/<wbr>UltraFastYT/<wbr>main/<wbr>install.ps1')))</code></pre>
               </div>
               <div class="terminal-footer">
                 <span class="terminal-hint" id="installHint" data-i18n="installHintWin">
-                  SHA256SUMS.txt を自動検証して導入します。音楽専用にする場合は -MusicOnly を付けてください。
+                  SHA256SUMS.txt を自動検証します。既定では Windows サインイン時の自動起動を Run レジストリキーに登録します。自動起動を無効にするには -NoStartup を指定します。
                 </span>
                 <button
                   type="button"
@@ -235,6 +235,13 @@
                   <span class="copy-label" data-i18n="copy">コピー</span>
                 </button>
               </div>
+              <details id="installWindowsOptions" class="terminal-hint">
+                <summary data-i18n="installWindowsOptions">Windows インストールのオプション</summary>
+                <p data-i18n="installMusicOnly">Music 専用版をインストール</p>
+                <pre class="terminal-code"><code data-install-option="-MusicOnly">&amp; ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/<wbr>yebisu0529-ship-it/<wbr>UltraFastYT/<wbr>main/<wbr>install.ps1'))) -MusicOnly</code></pre>
+                <p data-i18n="installNoStartup">自動起動を無効にしてインストール</p>
+                <pre class="terminal-code"><code data-install-option="-NoStartup">&amp; ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/<wbr>yebisu0529-ship-it/<wbr>UltraFastYT/<wbr>main/<wbr>install.ps1'))) -NoStartup</code></pre>
+              </details>
             </div>
           </div>
 
@@ -278,7 +285,7 @@
             </div>
             <ul class="alpha-list">
               <li data-i18n="alphaNow1">高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ）</li>
-              <li data-i18n="alphaNow2">4K 同期 YouTube Cinema 視聴（M キーで瞬時切替、Shorts は既定オフ）</li>
+              <li data-i18n="alphaNow2">4K 同期 YouTube Cinema 視聴（V で Cinema・Shift+M で Music へ瞬時切替、M はミュート、Shorts は既定オフ）</li>
               <li data-i18n="alphaNow3">AI Copilot と 19 ツール MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI）</li>
               <li data-i18n="alphaNow4">SHA-256 検証付きの自己更新（設定 &gt; アップデート確認、または rytm update）</li>
             </ul>
@@ -437,13 +444,13 @@
             </div>
             <h3 class="feature-title" data-i18n="feat2Title">4K 同期 YouTube Cinema</h3>
             <p class="feature-desc" data-i18n="feat2Desc">
-              YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を M キーひとつで切り替えられます。再生位置・キュー・A-B ループを保ったまま移行でき、Shorts は既定で非表示です。
+              YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を V（Cinema）／Shift+M（Music）で瞬時に切り替えられます（M はミュート）。再生位置・キュー・A-B ループを保ったまま移行でき、Shorts は既定で非表示です。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">SyncedNative</span>
               <span class="mono-tag">2160p AV1/VP9</span>
               <span class="mono-tag">Shorts Off</span>
-              <span class="mono-tag">M キー切替</span>
+              <span class="mono-tag">V / Shift+M</span>
             </div>
           </article>
 

@@ -62,7 +62,7 @@
   const INSTALL_TABS = Object.freeze({
     powershell: {
       sigil: 'PS>',
-      command: 'irm https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1 | iex',
+      command: "& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1')))",
       hintKey: 'installHintWin',
     },
     unix: {
@@ -124,12 +124,12 @@
       en: {
         title: 'Home & Discovery Lab',
         alt: 'UltraFastYT Home feed, Discovery Lab, and Quick Picks',
-        desc: 'Browse Quick Picks, Explore charts, and Discovery Lab (Unheard Radar, Taste Bridge, mood pills), then press M anytime to jump into 4K synced YouTube Cinema.',
+        desc: 'Browse Quick Picks, Explore charts, and Discovery Lab (Unheard Radar, Taste Bridge, mood pills), then press V anytime to jump into 4K synced YouTube Cinema (Shift+M returns to Music; M toggles mute).',
       },
       ja: {
         title: 'ホーム & Discovery Lab',
         alt: 'UltraFastYT のホームフィードと Discovery Lab 画面',
-        desc: 'Quick Picks、Explore チャート、まだ聴いたことのない曲を探す Discovery Lab を搭載。M キーひとつで 4K YouTube Cinema へ音切れなく切り替えられます。',
+        desc: 'Quick Picks、Explore チャート、まだ聴いたことのない曲を探す Discovery Lab を搭載。V キーで 4K YouTube Cinema へ、Shift+M で Music 軸へ音切れなく切り替えられます（M はミュート）。',
       },
     },
     eq: {
@@ -245,7 +245,10 @@ rytm axis youtube`,
       quickInstallTitle: 'ワンラインインストール（ALPHA）',
       installTabSource: 'Cargo ビルド',
       installHintWin:
-        'SHA256SUMS.txt を自動検証して導入します。音楽専用にする場合は -MusicOnly を付けてください。',
+        'SHA256SUMS.txt を自動検証します。既定では Windows サインイン時の自動起動を Run レジストリキーに登録します。自動起動を無効にするには -NoStartup を指定します。',
+      installWindowsOptions: 'Windows インストールのオプション',
+      installMusicOnly: 'Music 専用版をインストール',
+      installNoStartup: '自動起動を無効にしてインストール',
       installHintUnix:
         '~/.local/bin に導入し SHA256SUMS.txt を自動検証します。--musiconly にも対応します。',
       installHintSource:
@@ -264,7 +267,7 @@ rytm axis youtube`,
       alphaNow1:
         '高音質な YouTube Music ネイティブ再生（48 kHz Opus・WASAPI Exclusive・10バンド EQ）',
       alphaNow2:
-        '4K 同期 YouTube Cinema 視聴（M キーで瞬時切替、Shorts は既定オフ）',
+        '4K 同期 YouTube Cinema 視聴（V で Cinema・Shift+M で Music へ瞬時切替、M はミュート、Shorts は既定オフ）',
       alphaNow3:
         'AI Copilot と 19 ツール MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI）',
       alphaNow4:
@@ -303,7 +306,7 @@ rytm axis youtube`,
         'rusty-opus SIMD と symphonia で 48 kHz Opus をネイティブにデコードします。64-bit Rubato リサンプリングと WASAPI Exclusive（Shared 自動切替・デバイス追従）でクリアな再生を実現します。',
       feat2Title: '4K 同期 YouTube Cinema',
       feat2Desc:
-        'YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を M キーひとつで切り替えられます。再生位置・キュー・A-B ループを保ったまま移行でき、Shorts は既定で非表示です。',
+        'YouTube Music（rytm）と最大 2160p（H.264 / VP9 / AV1）の YouTube Cinema（ryt）を V（Cinema）／Shift+M（Music）で瞬時に切り替えられます（M はミュート）。再生位置・キュー・A-B ループを保ったまま移行でき、Shorts は既定で非表示です。',
       feat3Title: '3カラム同期歌詞 & 公式 MV',
       feat3Desc:
         'LRCLIB とネイティブ歌詞、再生キュー、ミュート公式 MV を 3 カラムで見やすく並べます。±0.25 秒のタイミング調整、文字サイズ変更、SponsorBlock スキップにも対応します。',
@@ -386,7 +389,10 @@ rytm axis youtube`,
       quickInstallTitle: 'QUICK INSTALL (ALPHA)',
       installTabSource: 'Cargo Source',
       installHintWin:
-        'Verifies SHA256SUMS.txt automatically. Pass -MusicOnly for audio-only installs.',
+        'Verifies SHA256SUMS.txt automatically. By default, the installer adds a Run registry entry to start UltraFastYT when you sign in to Windows. Pass -NoStartup to disable auto-start.',
+      installWindowsOptions: 'Windows installer options',
+      installMusicOnly: 'Install the Music-Only edition',
+      installNoStartup: 'Install with auto-start disabled',
       installHintUnix:
         'Installs binaries to ~/.local/bin and verifies SHA256SUMS.txt. Supports --musiconly.',
       installHintSource:
@@ -405,7 +411,7 @@ rytm axis youtube`,
       alphaNow1:
         'Hi-fi native YouTube Music playback (48 kHz Opus, WASAPI Exclusive, 10-band EQ)',
       alphaNow2:
-        '4K synced YouTube Cinema with single-key M handoff and Shorts hidden by default',
+        '4K synced YouTube Cinema with instant V (Cinema) / Shift+M (Music) handoff (M mutes) and Shorts hidden by default',
       alphaNow3:
         'AI Copilot drawer and 19-tool MCP server for headless control (--no-ui-tools, JSON CLI)',
       alphaNow4:
@@ -444,7 +450,7 @@ rytm axis youtube`,
         'Decodes 48 kHz Opus natively using rusty-opus SIMD and symphonia. Pairs 64-bit Rubato resampling with WASAPI Exclusive mode, automatic Shared fallback, and live device switching.',
       feat2Title: '4K Synced YouTube Cinema',
       feat2Desc:
-        'Switch between YouTube Music (rytm) and 2160p H.264 / VP9 / AV1 YouTube Cinema (ryt) with a single press of M. Playback position, queue, and A-B loops stay synced while Shorts remain hidden by default.',
+        'Switch between YouTube Music (rytm) and 2160p H.264 / VP9 / AV1 YouTube Cinema (ryt) with V (Cinema) and Shift+M (Music), while M toggles mute. Playback position, queue, and A-B loops stay synced while Shorts remain hidden by default.',
       feat3Title: '3-Column Synced Lyrics & MV',
       feat3Desc:
         'Pairs synchronized LRCLIB and native lyrics beside the playback queue and an opt-in muted Official MV. Includes ±0.25s offset tuning, font scaling, Focus mode, and SponsorBlock skipping.',
@@ -916,6 +922,7 @@ rytm axis youtube`,
     const sigilEl = document.getElementById('installPromptSigil');
     const codeEl = document.getElementById('installCommandCode');
     const hintEl = document.getElementById('installHint');
+    const windowsOptions = document.getElementById('installWindowsOptions');
 
     if (sigilEl) {
       sigilEl.textContent = config.sigil;
@@ -925,6 +932,14 @@ rytm axis youtube`,
     }
     if (hintEl) {
       hintEl.textContent = t(config.hintKey);
+    }
+    if (windowsOptions) {
+      windowsOptions.hidden = config !== INSTALL_TABS.powershell;
+      if (!windowsOptions.hidden) {
+        windowsOptions.querySelectorAll('[data-install-option]').forEach((option) => {
+          renderCommandWithWbr(option, `${config.command} ${option.dataset.installOption}`);
+        });
+      }
     }
 
     document.querySelectorAll('[data-install-tab]').forEach((tab) => {

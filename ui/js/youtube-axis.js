@@ -52,11 +52,11 @@
     return document.fullscreenElement || document.webkitFullscreenElement || null;
   }
 
-  // Plain M is the global Music Axis shortcut, so mute is advertised as Shift+M.
+  // Unshifted M toggles mute; Shift+M hands off to Music Axis.
   function muteButtonLabel(muted) {
     const ja = RYTM.i18n?.getLocale?.() === "ja";
-    if (muted) return ja ? "ミュート解除 (Shift+M)" : "Unmute (Shift+M)";
-    return ja ? "ミュート (Shift+M)" : "Mute (Shift+M)";
+    if (muted) return ja ? "ミュート解除 (M)" : "Unmute (M)";
+    return ja ? "ミュート (M)" : "Mute (M)";
   }
 
   function tr(key, fallback, vars) {
@@ -136,6 +136,23 @@
       a = Math.max(0, Math.min(a, b - Math.min(1000, duration)));
     }
     return [a, b];
+  }
+
+  function normalizeAbLoop(raw) {
+    if (!raw) return null;
+    let a;
+    let b;
+    if (Array.isArray(raw) && raw.length >= 2) {
+      a = Number(raw[0]);
+      b = Number(raw[1]);
+    } else if (typeof raw === "object") {
+      a = Number(raw.a_ms);
+      b = Number(raw.b_ms);
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return null;
+    return [Math.max(0, Math.round(a)), Math.round(b)];
   }
 
   function contextMenuLabel() {
@@ -408,6 +425,7 @@
       this.sponsorCategories = new Set(["sponsor", "selfpromo", "interaction", "intro", "outro"]);
       this.abLoop = null;
       this.pendingA = null;
+      this.abLoopInFlight = 0;
       this.playbackRate = 1.0;
 
       this.volumeState = { volume: 0.85, muted: false };
@@ -536,6 +554,7 @@
       }, true);
 
       document.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key !== "Escape") return;
         if (this.settingsOpen) this.closeSettingsMenu({ restoreFocus: true });
         else if (this.contextMenuOpen) this.closeContextMenu();
@@ -640,7 +659,22 @@
       if (this.cornerMiniActive) this.detachCornerMini();
 
       if (initialVideoId) {
+        const hasAbLoopOpt = Object.prototype.hasOwnProperty.call(opts, "abLoop") && opts.abLoop !== undefined;
+        const handoffAb = normalizeAbLoop(opts.abLoop);
+        const applyHandoffAbLoop = () => {
+          if (handoffAb) {
+            this.pendingA = null;
+            this.abLoop = handoffAb;
+            this.syncAbLoopUi();
+            this.renderScrubMarkers();
+          } else if (hasAbLoopOpt && this.abLoop !== null && this.pendingA === null) {
+            this.abLoop = null;
+            this.syncAbLoopUi();
+            this.renderScrubMarkers();
+          }
+        };
         if (this.loadingVideoId === initialVideoId) {
+          applyHandoffAbLoop();
           if (typeof startPositionMs === "number") {
             this.stream.pendingSeekMs = startPositionMs;
           }
@@ -648,6 +682,7 @@
           return;
         }
         if (this.currentVideo && this.currentVideo.id === initialVideoId) {
+          applyHandoffAbLoop();
           this.setTab("cinema");
           const videoEl = this.getVideoEl();
           if (!RYTM.api.previewMode && videoEl && !videoEl.hasAttribute("src") && !this.stream.audioOnly) {
@@ -830,7 +865,7 @@
       return null;
     }
 
-    async loadVideoById(id, startPositionMs = null, { notifyBackend = true, videoHint = null } = {}) {
+    async loadVideoById(id, startPositionMs = null, { notifyBackend = true, videoHint = null, abLoop = null } = {}) {
       const previousSeq = this.loadSeq;
       const seq = ++this.loadSeq;
       ++this.qualitySeq;
@@ -857,7 +892,7 @@
       this.closeMenus();
       this.skippedUuids.clear();
       this.pendingA = null;
-      this.abLoop = null;
+      this.abLoop = normalizeAbLoop(abLoop);
       this.sponsorSegments = [];
       this.sync.anchor = null;
       this.sync.driftStreak = 0;
@@ -923,6 +958,7 @@
       this.syncTabButtons();
       this.ensureCinemaDom();
       this.syncCinemaMetaDom();
+      this.syncAbLoopUi();
       this.renderScrubMarkers();
       this.renderDrawerBody();
       this.setOverlayState({ loading: true, error: null });
@@ -1545,6 +1581,22 @@
         this.stream.videoMode = nextMode;
 
         if (snap.current_video && this.currentVideo && snap.current_video.id === this.currentVideo.id) {
+          const snapAb = normalizeAbLoop(snap.ab_loop);
+          if (snapAb && this.pendingA === null && (!this.abLoop || this.abLoop[0] !== snapAb[0] || this.abLoop[1] !== snapAb[1])) {
+            this.abLoop = snapAb;
+            this.syncAbLoopUi();
+            this.renderScrubMarkers();
+          } else if (
+            Object.prototype.hasOwnProperty.call(snap, "ab_loop")
+            && snap.ab_loop === null
+            && this.abLoop !== null
+            && this.pendingA === null
+            && !this.abLoopInFlight
+          ) {
+            this.abLoop = null;
+            this.syncAbLoopUi();
+            this.renderScrubMarkers();
+          }
           this.sync.anchor = {
             media_id: snap.current_video.id,
             sync_epoch: snap.sync_epoch || this.sync.syncEpoch,
@@ -2161,13 +2213,14 @@
       if (!id || this.handoffPending) return;
       const seq = this.loadSeq;
       const posMs = this.getCurrentPositionMs();
+      const activeAb = this.abLoop ? { a_ms: this.abLoop[0], b_ms: this.abLoop[1] } : null;
       this.handoffPending = true;
       try {
         if (this.isPlayerFullscreen() && !(await this.exitPlayerFullscreen())) return;
         if (this.backendPlay) await this.backendPlay.promise;
         if (seq !== this.loadSeq) return;
         this.deactivate();
-        await this.hooks.onHandoffToMusic?.(id, posMs);
+        await this.hooks.onHandoffToMusic?.(id, posMs, activeAb);
       } finally {
         this.handoffPending = false;
       }
@@ -2477,7 +2530,7 @@
         <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="copy-url"><span>${escapeHtml(tr("yt_copy_url", "Copy video URL"))}</span></button>
         <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="copy-url-time"><span>${escapeHtml(tr("yt_copy_url_time", "Copy video URL at current time"))}</span></button>
         <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="pip"><span>${escapeHtml(tr("yt_pip", "Picture-in-Picture"))}</span></button>
-        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="handoff"><span>${escapeHtml(tr("yt_handoff_music", "Switch to Music Axis (M)"))}</span></button>
+        <button class="yt-menu-item" type="button" role="menuitem" data-ctx-action="handoff"><span>${escapeHtml(tr("yt_handoff_music", "Switch to Music Axis (Shift+M)"))}</span></button>
         <button class="yt-menu-item" type="button" role="menuitemcheckbox" aria-checked="${Boolean(this.statsOpen)}" data-ctx-action="stats"><span>${escapeHtml(tr("yt_stats_for_nerds", "Stats for nerds"))}</span><span class="yt-menu-val">${this.statsOpen ? "✓" : ""}</span></button>
       `;
 
@@ -2582,6 +2635,7 @@
       this.renderScrubMarkers();
       this.showBezel(label);
       if (!command) return;
+      this.abLoopInFlight += 1;
       try {
         await RYTM.api.setAbLoop(command);
       } catch (err) {
@@ -2591,6 +2645,8 @@
         this.syncAbLoopUi();
         this.renderScrubMarkers();
         this.hooks.toast?.("error", err?.message || String(err));
+      } finally {
+        this.abLoopInFlight = Math.max(0, this.abLoopInFlight - 1);
       }
     }
 
@@ -2604,7 +2660,7 @@
     }
 
     handleMediaKey(e) {
-      if (!e || e.ctrlKey || e.metaKey || e.altKey) return false;
+      if (!e || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return false;
       const activeTag = document.activeElement?.tagName;
       if (["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) return false;
       if (this.activeTab !== "cinema" || !this.currentVideo) return false;
@@ -2728,7 +2784,7 @@
         this.showBezel(this.captions.enabled ? `${tr("yt_captions", "Captions")}: ${tr("yt_on", "On")}` : `${tr("yt_captions", "Captions")}: ${tr("yt_off", "Off")}`);
         return true;
       }
-      if (lower === "m" && e.shiftKey) {
+      if (lower === "m" && !e.shiftKey) {
         e.preventDefault();
         this.toggleMute();
         return true;
@@ -2783,6 +2839,12 @@
           </div>
         </div>
       `;
+
+      this.root.querySelector("#ytSearchInput")?.addEventListener("keydown", (e) => {
+        if ((e.isComposing || e.keyCode === 229) && e.key === "Enter") {
+          e.preventDefault();
+        }
+      });
 
       this.root.querySelector("#ytSearchForm").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -2883,7 +2945,7 @@
       if (!container || !this.currentVideo) return;
       if (container.querySelector("#ytVideoEl")) return;
 
-      const handoffLabel = tr("yt_handoff_music", "Switch to Music Axis (M)");
+      const handoffLabel = tr("yt_handoff_music", "Switch to Music Axis (Shift+M)");
       const captionsLabel = `${tr("yt_captions", "Captions")} (C)`;
       const fullscreenLabel = `${tr("yt_fullscreen", "Fullscreen")} (F)`;
       const pipLabel = `${tr("yt_pip", "Picture-in-Picture")} (I)`;
@@ -3088,7 +3150,7 @@
 
       const handoffLbl = this.root.querySelector("#ytHandoffLabel");
       if (handoffLbl) {
-        handoffLbl.textContent = tr("yt_handoff_music", "Switch to Music Axis (M)");
+        handoffLbl.textContent = tr("yt_handoff_music", "Switch to Music Axis (Shift+M)");
         const handoffBtn = handoffLbl.closest("button");
         handoffBtn.title = handoffLbl.textContent;
         handoffBtn.setAttribute("aria-label", handoffBtn.title);
@@ -3096,7 +3158,7 @@
       const fsHandoffBtn = this.root.querySelector("#ytFsHandoffBtn");
       const fsHandoffLbl = this.root.querySelector("#ytFsHandoffLabel");
       if (fsHandoffBtn && fsHandoffLbl) {
-        const hl = tr("yt_handoff_music", "Switch to Music Axis (M)");
+        const hl = tr("yt_handoff_music", "Switch to Music Axis (Shift+M)");
         fsHandoffLbl.textContent = hl;
         fsHandoffBtn.title = hl;
         fsHandoffBtn.setAttribute("aria-label", hl);
@@ -3475,6 +3537,7 @@
         scrubber.addEventListener("pointercancel", commitScrub);
         scrubber.addEventListener("pointerleave", () => hoverTip && hoverTip.classList.add("hidden"));
         scrubber.addEventListener("keydown", (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
           const key = e.key;
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
           e.preventDefault();

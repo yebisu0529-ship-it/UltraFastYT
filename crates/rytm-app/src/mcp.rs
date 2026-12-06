@@ -31,6 +31,10 @@ const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 const MCP_RESOURCE_NOT_FOUND: i64 = -32002;
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(90);
+pub(crate) const PLAYLIST_CONFIRMATION_GUIDANCE: &str = "If AI Settings blocks local playlist deletion, cloud track removal, or cloud playlist creation without explicit private visibility, ask the user to perform the action directly in the UI or disable confirm_destructive in AI Settings.";
+pub(crate) const PLAYLIST_PRIVACY_DESCRIPTION: &str = "Cloud playlist visibility defaults to private. Specify private explicitly to create it without confirmation when confirmation is enabled.";
+pub(crate) const EQ_PRESET_DESCRIPTION: &str = "EQ preset: Flat, Harman Target, Audiophile Warm, Vocal Presence, Club Sub, or Studio Monitor. Provide bands_db for a custom preset.";
+pub(crate) const CUSTOM_THEME_DESCRIPTION: &str = "Optional partial theme overrides: enabled, accent_hex, accent_secondary_hex, canvas_hex, surface_alpha, wallpaper_alpha, wallpaper_blur_px, and wallpaper_fit.";
 
 fn build_local_http_client() -> Client {
     Client::builder()
@@ -586,8 +590,9 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
                 "privacy": {
                     "type": "string",
                     "enum": ["private", "unlisted", "public"],
-                    "description": "Privacy setting for 'youtube_cloud' playlists (defaults to 'private')."
+                    "description": PLAYLIST_PRIVACY_DESCRIPTION
                 },
+
                 "video_ids": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -647,7 +652,8 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
                 "set_video_id": {
                     "type": "string",
                     "description": "Optional YouTube Music setVideoId for cloud playlist removal."
-                }
+                },
+
             }),
             &["playlist_id", "track_id"],
         ),
@@ -658,7 +664,8 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
                 "playlist_id": {
                     "type": "string",
                     "description": "Local playlist ID to delete."
-                }
+                },
+
             }),
             &["playlist_id"],
         ),
@@ -672,7 +679,7 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
                 },
                 "preset": {
                     "type": "string",
-                    "description": "EQ preset label (e.g. 'Flat', 'Bass Boost', 'Vocal')."
+                    "description": EQ_PRESET_DESCRIPTION
                 },
                 "bands_db": {
                     "type": "array",
@@ -711,7 +718,7 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
                 },
                 "custom_theme": {
                     "type": "object",
-                    "description": "Partial CustomThemeConfig fields merged onto the current settings."
+                    "description": CUSTOM_THEME_DESCRIPTION
                 }
             }),
             &[],
@@ -1566,7 +1573,7 @@ async fn fetch_combined_playlists(client: &McpBridgeClient) -> Result<Value, Str
         .cloned()
         .unwrap_or_else(|| json!([]));
 
-    match client.get_json("/api/music/cloud/playlists").await {
+    match client.get_json("/api/library/cloud-playlists").await {
         Ok(cloud_res) => {
             let cloud_playlists = cloud_res
                 .get("playlists")
@@ -1717,18 +1724,60 @@ async fn append_tracks_to_local_playlist(
     Ok(updated)
 }
 
+pub(crate) fn playlist_confirmation_message(
+    tool: &str,
+    target: Option<&str>,
+    privacy: Option<&str>,
+) -> Option<String> {
+    let cloud = target == Some("youtube_cloud");
+    let action = match tool {
+        "delete_playlist" => "deleting a local playlist",
+        "remove_from_playlist" if cloud => "removing a track from a cloud playlist",
+        "create_playlist"
+            if cloud && !privacy.is_some_and(|p| p.eq_ignore_ascii_case("private")) =>
+        {
+            "creating a cloud playlist without explicit private visibility"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "AI Settings blocks this action ({action}). Ask the user to perform it directly in the UI or disable confirm_destructive in AI Settings."
+    ))
+}
+
+async fn check_playlist_confirmation(
+    client: &McpBridgeClient,
+    message: Option<String>,
+) -> Result<(), ToolError> {
+    if let Some(message) = message {
+        let confirmation_disabled = client.get_json("/api/ai/config").await.is_ok_and(|config| {
+            config.get("confirm_destructive").and_then(Value::as_bool) == Some(false)
+        });
+        if !confirmation_disabled {
+            return Err(ToolError::Execution(message));
+        }
+    }
+    Ok(())
+}
+
 async fn tool_create_playlist(args: &Map<String, Value>, client: &McpBridgeClient) -> ToolResult {
     let name = req_str(args, "name")?;
     let description = opt_str(args, "description")?;
     let target = parse_playlist_target(args)?;
-    let privacy = opt_str(args, "privacy")?.unwrap_or("private");
-    if !matches!(privacy, "private" | "unlisted" | "public") {
+    let specified_privacy = opt_str(args, "privacy")?;
+    let privacy = specified_privacy.unwrap_or("private").to_ascii_lowercase();
+    if !matches!(privacy.as_str(), "private" | "unlisted" | "public") {
         return Err(ToolError::InvalidParams(format!(
             "Invalid params: invalid privacy '{privacy}' (expected 'private', 'unlisted', or 'public')"
         )));
     }
     let video_ids = opt_str_vec(args, "video_ids")?;
     let queries = opt_str_vec(args, "queries")?;
+    check_playlist_confirmation(
+        client,
+        playlist_confirmation_message("create_playlist", Some(target), specified_privacy),
+    )
+    .await?;
 
     let resolved = resolve_tracks_and_ids(client, &video_ids, &queries, target == "local").await?;
 
@@ -1832,6 +1881,11 @@ async fn tool_remove_from_playlist(
     let enc_track = encode_path_segment(track_id);
 
     if target == "youtube_cloud" {
+        check_playlist_confirmation(
+            client,
+            playlist_confirmation_message("remove_from_playlist", Some(target), None),
+        )
+        .await?;
         let path = format!("/api/library/cloud-playlists/{enc_playlist}/tracks/{enc_track}");
         let resp = match set_video_id {
             Some(svid) => {
@@ -1850,6 +1904,11 @@ async fn tool_remove_from_playlist(
 
 async fn tool_delete_playlist(args: &Map<String, Value>, client: &McpBridgeClient) -> ToolResult {
     let playlist_id = req_str(args, "playlist_id")?;
+    check_playlist_confirmation(
+        client,
+        playlist_confirmation_message("delete_playlist", None, None),
+    )
+    .await?;
     let path = format!(
         "/api/library/playlists/{}",
         encode_path_segment(playlist_id)
@@ -1857,7 +1916,92 @@ async fn tool_delete_playlist(args: &Map<String, Value>, client: &McpBridgeClien
     Ok(client.delete_json(&path, None).await?)
 }
 
+pub(crate) fn eq_preset_bands(preset: &str) -> Option<(&'static str, [f32; 10])> {
+    const PRESETS: [(&str, [f32; 10]); 6] = [
+        ("Flat", [0.0; 10]),
+        (
+            "Harman Target",
+            [3.5, 2.5, 1.0, -0.5, -0.5, 0.0, 1.0, 2.2, 2.5, 1.0],
+        ),
+        (
+            "Audiophile Warm",
+            [2.2, 2.8, 1.6, 0.4, -0.4, 0.2, 1.2, 1.8, 1.4, 0.8],
+        ),
+        (
+            "Vocal Presence",
+            [-1.0, -0.5, 0.2, 1.4, 2.8, 3.4, 2.6, 1.2, 0.4, 0.0],
+        ),
+        (
+            "Club Sub",
+            [5.8, 4.6, 2.4, 0.4, -1.2, -0.6, 0.8, 1.8, 2.6, 2.0],
+        ),
+        (
+            "Studio Monitor",
+            [0.6, 0.4, 0.0, -0.2, 0.0, 0.2, 0.6, 0.8, 0.5, 0.3],
+        ),
+    ];
+    let normalized = preset.trim().replace('_', " ");
+    PRESETS
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))
+}
+
+pub(crate) fn apply_eq_preset(
+    eq: &mut EqSettings,
+    preset: Option<&str>,
+    has_explicit_bands: bool,
+) -> Result<(), ToolError> {
+    if let Some(preset) = preset {
+        match eq_preset_bands(preset) {
+            Some((name, bands)) => {
+                eq.preset = name.to_string();
+                if !has_explicit_bands {
+                    eq.bands_db = bands;
+                }
+            }
+            None if has_explicit_bands => eq.preset = preset.to_string(),
+            None => {
+                return Err(ToolError::InvalidParams(format!(
+                    "Invalid params: unknown EQ preset '{preset}'. {EQ_PRESET_DESCRIPTION}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_eq_bands(value: Option<&Value>) -> Result<Option<[f32; 10]>, ToolError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let arr = value.as_array().ok_or_else(|| {
+        ToolError::InvalidParams(
+            "Invalid params: 'bands_db' must be an array of 10 numbers".to_string(),
+        )
+    })?;
+    let mut bands = [0.0; 10];
+    if arr.len() != bands.len() {
+        return Err(ToolError::InvalidParams(format!(
+            "Invalid params: 'bands_db' must have length 10 (got {})",
+            arr.len()
+        )));
+    }
+    for (idx, (band, value)) in bands.iter_mut().zip(arr).enumerate() {
+        *band = value
+            .as_f64()
+            .map(|db| db as f32)
+            .filter(|db| db.is_finite())
+            .ok_or_else(|| {
+                ToolError::InvalidParams(format!(
+                    "Invalid params: 'bands_db[{idx}]' must be a finite number"
+                ))
+            })?;
+    }
+    Ok(Some(bands))
+}
+
 async fn tool_set_eq(args: &Map<String, Value>, client: &McpBridgeClient) -> ToolResult {
+    let explicit_bands = parse_eq_bands(args.get("bands_db"))?;
     let state = client.get_json("/api/player/state").await?;
     let mut eq: EqSettings = state
         .get("eq")
@@ -1868,31 +2012,9 @@ async fn tool_set_eq(args: &Map<String, Value>, client: &McpBridgeClient) -> Too
     if let Some(enabled) = opt_bool(args, "enabled")? {
         eq.enabled = enabled;
     }
-    if let Some(preset) = opt_str(args, "preset")? {
-        eq.preset = preset.to_string();
-    }
-    if let Some(bands_val) = args.get("bands_db") {
-        if !bands_val.is_null() {
-            let arr = bands_val.as_array().ok_or_else(|| {
-                ToolError::InvalidParams(
-                    "Invalid params: 'bands_db' must be an array of 10 numbers".to_string(),
-                )
-            })?;
-            if arr.len() != 10 {
-                return Err(ToolError::InvalidParams(format!(
-                    "Invalid params: 'bands_db' must have length 10 (got {})",
-                    arr.len()
-                )));
-            }
-            for (idx, val) in arr.iter().enumerate() {
-                let db = val.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
-                    ToolError::InvalidParams(format!(
-                        "Invalid params: 'bands_db[{idx}]' must be a finite number"
-                    ))
-                })?;
-                eq.bands_db[idx] = db as f32;
-            }
-        }
+    apply_eq_preset(&mut eq, opt_str(args, "preset")?, explicit_bands.is_some())?;
+    if let Some(bands) = explicit_bands {
+        eq.bands_db = bands;
     }
     if let Some(bass) = opt_f64(args, "bass_boost")? {
         eq.bass_boost = bass as f32;
@@ -1917,17 +2039,28 @@ async fn tool_set_eq(args: &Map<String, Value>, client: &McpBridgeClient) -> Too
     Ok(client.post_json("/api/player/eq", Some(&body)).await?)
 }
 
+pub(crate) fn custom_theme_patch(
+    value: Option<&Value>,
+) -> Result<Option<&Map<String, Value>>, ToolError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(obj))
+            if obj.keys().any(|key| key.eq_ignore_ascii_case("custom_css")) =>
+        {
+            Err(ToolError::InvalidParams(
+                "Invalid params: custom_theme cannot include 'custom_css'".to_string(),
+            ))
+        }
+        Some(Value::Object(obj)) => Ok(Some(obj)),
+        Some(_) => Err(ToolError::InvalidParams(
+            "Invalid params: 'custom_theme' must be an object".to_string(),
+        )),
+    }
+}
+
 async fn tool_set_theme(args: &Map<String, Value>, client: &McpBridgeClient) -> ToolResult {
     let theme = opt_str(args, "theme")?;
-    let custom_patch = match args.get("custom_theme") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(obj)) => Some(obj),
-        Some(_) => {
-            return Err(ToolError::InvalidParams(
-                "Invalid params: 'custom_theme' must be an object".to_string(),
-            ));
-        }
-    };
+    let custom_patch = custom_theme_patch(args.get("custom_theme"))?;
 
     if theme.is_none() && custom_patch.is_none() {
         return Err(ToolError::InvalidParams(
@@ -1983,6 +2116,37 @@ async fn tool_ui_act(args: &Map<String, Value>, client: &McpBridgeClient) -> Too
         )));
     }
 
+    const SENSITIVE_TARGETS: &[&str] = &[
+        "cfgytdlp",
+        "cfgcookies",
+        "cfginvidious",
+        "yt_dlp_path",
+        "cookies_path",
+        "invidious_url",
+        "customcss",
+        "custom_css",
+        "rytmaiapikey",
+        "rytmaibaseurl",
+        "rytmaioauth",
+        "rytmaisaveandtest",
+        "rytmaiclearcreds",
+        "rytmailegacyclear",
+        "password",
+    ];
+    for key in ["selector", "ref"] {
+        if let Some(target) = args.get(key).and_then(Value::as_str) {
+            let normalized = target.to_ascii_lowercase();
+            if SENSITIVE_TARGETS
+                .iter()
+                .any(|part| normalized.contains(part))
+            {
+                return Err(ToolError::InvalidParams(format!(
+                    "Invalid params: '{key}' cannot target sensitive settings, custom CSS, or credentials"
+                )));
+            }
+        }
+    }
+
     let mut body = Map::new();
     body.insert("type".to_string(), json!(action_type));
 
@@ -2015,7 +2179,7 @@ pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
-    use axum::extract::{Query, State};
+    use axum::extract::{Path as AxumPath, Query, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{delete, get, post};
     use axum::{Json, Router};
@@ -2119,6 +2283,12 @@ pub(crate) mod tests {
                 tool["inputSchema"]["properties"].is_object(),
                 "tool {name} missing inputSchema.properties"
             );
+            if matches!(
+                name,
+                "create_playlist" | "remove_from_playlist" | "delete_playlist"
+            ) {
+                assert!(tool["inputSchema"]["properties"].get("confirmed").is_none());
+            }
             seen.insert(name);
         }
         assert_eq!(seen, expected);
@@ -2278,10 +2448,14 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct MockServerState {
         pub(crate) calls: Mutex<Vec<(String, Value)>>,
+        ai_config: Mutex<Option<Value>>,
     }
 
     pub(crate) async fn spawn_mock_server() -> (String, Arc<MockServerState>) {
-        let state = Arc::new(MockServerState::default());
+        let state = Arc::new(MockServerState {
+            ai_config: Mutex::new(Some(json!({ "confirm_destructive": true }))),
+            ..Default::default()
+        });
 
         async fn check_token(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
             let tok = headers.get("x-rytm-token").and_then(|v| v.to_str().ok());
@@ -2297,14 +2471,26 @@ pub(crate) mod tests {
 
         let app = Router::new()
             .route(
+                "/api/ai/config",
+                get(
+                    |State(st): State<Arc<MockServerState>>, headers: HeaderMap| async move {
+                        check_token(&headers).await?;
+                        st.ai_config.lock().clone().map(Json).ok_or_else(|| {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "error": "config unavailable" })),
+                            )
+                        })
+                    },
+                ),
+            )
+            .route(
                 "/api/player/state",
                 get(|headers: HeaderMap| async move {
                     check_token(&headers).await?;
-                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!({
-                        "axis": "music",
-                        "eq": EqSettings::default(),
-                        "queue": { "items": [], "current_index": null, "shuffle": false, "repeat": "off", "autoplay_radio": false }
-                    })))
+                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!(
+                        rytm_core::PlaybackSnapshot::default()
+                    )))
                 }),
             )
             .route(
@@ -2371,33 +2557,118 @@ pub(crate) mod tests {
                 }),
             )
             .route(
+                "/api/player/eq",
+                post(
+                    |State(st): State<Arc<MockServerState>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        check_token(&headers).await?;
+                        st.calls.lock().push(("set-eq".to_string(), body));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "ok": true })))
+                    },
+                ),
+            )
+            .route(
                 "/api/library/cloud-playlists",
-                post(|State(st): State<Arc<MockServerState>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                get(|headers: HeaderMap| async move {
                     check_token(&headers).await?;
-                    st.calls.lock().push(("cloud-playlists".to_string(), body.clone()));
                     Ok::<_, (StatusCode, Json<Value>)>(Json(json!({
-                        "id": "PL_CLOUD_1",
-                        "title": body["title"],
-                        "video_ids": body["video_ids"]
+                        "playlists": [{ "id": "PL_CLOUD_1", "title": "Chill Beats" }]
                     })))
-                }),
+                })
+                .post(
+                    |State(st): State<Arc<MockServerState>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        check_token(&headers).await?;
+                        st.calls
+                            .lock()
+                            .push(("cloud-playlists".to_string(), body.clone()));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(json!({
+                            "id": "PL_CLOUD_1",
+                            "title": body["title"],
+                            "privacy": body["privacy"],
+                            "video_ids": body["video_ids"]
+                        })))
+                    },
+                ),
+            )
+            .route(
+                "/api/library/cloud-playlists/{id}/tracks",
+                post(
+                    |State(st): State<Arc<MockServerState>>,
+                     headers: HeaderMap,
+                     AxumPath(id): AxumPath<String>,
+                     Json(body): Json<Value>| async move {
+                        check_token(&headers).await?;
+                        let ids = body["video_ids"].as_array().unwrap();
+                        let items: Vec<Value> = ids
+                            .iter()
+                            .map(|id| json!({ "video_id": id, "set_video_id": "set/1" }))
+                            .collect();
+                        st.calls
+                            .lock()
+                            .push(("cloud-add".to_string(), json!({ "id": id, "body": body })));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(
+                            json!({ "ok": true, "added": items.len(), "items": items }),
+                        ))
+                    },
+                ),
             )
             .route(
                 "/api/library/cloud-playlists/{id}/tracks/{vid}",
-                delete(|State(st): State<Arc<MockServerState>>, headers: HeaderMap| async move {
-                    check_token(&headers).await?;
-                    st.calls.lock().push(("cloud-remove".to_string(), json!({ "ok": true })));
-                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "ok": true })))
-                }),
+                delete(
+                    |State(st): State<Arc<MockServerState>>,
+                     headers: HeaderMap,
+                     AxumPath((id, vid)): AxumPath<(String, String)>,
+                     Query(query): Query<HashMap<String, String>>| async move {
+                        check_token(&headers).await?;
+                        st.calls.lock().push((
+                            "cloud-remove".to_string(),
+                            json!({
+                                "id": id, "video_id": vid, "set_video_id": query.get("set_video_id")
+                            }),
+                        ));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "ok": true })))
+                    },
+                ),
+            )
+            .route(
+                "/api/library/playlists/{id}",
+                delete(
+                    |State(st): State<Arc<MockServerState>>,
+                     headers: HeaderMap,
+                     AxumPath(id): AxumPath<String>| async move {
+                        check_token(&headers).await?;
+                        st.calls
+                            .lock()
+                            .push(("local-delete".to_string(), json!({ "id": id })));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "ok": true })))
+                    },
+                ),
+            )
+            .route(
+                "/api/library/playlists/{id}/tracks/{track_id}",
+                delete(
+                    |State(st): State<Arc<MockServerState>>,
+                     headers: HeaderMap,
+                     AxumPath((id, track_id)): AxumPath<(String, String)>| async move {
+                        check_token(&headers).await?;
+                        st.calls.lock().push((
+                            "local-remove".to_string(),
+                            json!({ "id": id, "track_id": track_id }),
+                        ));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "ok": true })))
+                    },
+                ),
             )
             .route(
                 "/api/settings",
                 get(|headers: HeaderMap| async move {
                     check_token(&headers).await?;
-                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!({
-                        "theme": "studio-noir",
-                        "custom_theme": { "enabled": false, "wallpaper_alpha": 0.35 }
-                    })))
+                    let mut settings = rytm_core::AppConfig::default();
+                    settings.custom_theme.wallpaper_alpha = 0.35;
+                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!(settings)))
                 })
                 .put(|State(st): State<Arc<MockServerState>>, headers: HeaderMap, Json(body): Json<Value>| async move {
                     check_token(&headers).await?;
@@ -2435,6 +2706,213 @@ pub(crate) mod tests {
         )
         .await
         .expect("tool response")
+    }
+
+    pub(crate) fn guarded_playlist_calls() -> [(&'static str, Value); 5] {
+        [
+            ("delete_playlist", json!({ "playlist_id": "local-1" })),
+            (
+                "remove_from_playlist",
+                json!({ "target": "youtube_cloud", "playlist_id": "cloud-1", "track_id": "v1" }),
+            ),
+            (
+                "create_playlist",
+                json!({ "target": "youtube_cloud", "name": "Shared", "privacy": "PUBLIC" }),
+            ),
+            (
+                "create_playlist",
+                json!({ "target": "youtube_cloud", "name": "Shared", "privacy": "unlisted" }),
+            ),
+            (
+                "create_playlist",
+                json!({ "target": "youtube_cloud", "name": "Default visibility" }),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn playlist_confirmation_setting_controls_mutations() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+
+        for (tool, args) in guarded_playlist_calls() {
+            for flag in [
+                None,
+                Some(json!(false)),
+                Some(json!("true")),
+                Some(json!(true)),
+            ] {
+                let mut unconfirmed = args.clone();
+                if let Some(flag) = flag {
+                    unconfirmed["confirmed"] = flag;
+                }
+                let response = call_test_tool(&client, tool, unconfirmed).await;
+                assert_eq!(response["result"]["isError"], true, "{response}");
+                assert!(
+                    response["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("AI Settings blocks this action")
+                );
+                assert!(state.calls.lock().is_empty());
+            }
+
+            *state.ai_config.lock() = Some(json!({ "confirm_destructive": false }));
+            let response = call_test_tool(&client, tool, args).await;
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            assert_eq!(state.calls.lock().drain(..).count(), 1);
+            *state.ai_config.lock() = Some(json!({ "confirm_destructive": true }));
+        }
+
+        let private = json!({ "target": "youtube_cloud", "name": "Private", "privacy": "PRIVATE" });
+        let response = call_test_tool(&client, "create_playlist", private).await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let response = call_test_tool(
+            &client,
+            "remove_from_playlist",
+            json!({ "playlist_id": "local-1", "track_id": "v1" }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let calls = state.calls.lock();
+        assert_eq!(calls[0].1["privacy"], "private");
+        assert_eq!(calls[1].0, "local-remove");
+    }
+
+    #[tokio::test]
+    async fn playlist_confirmation_defaults_to_required_when_config_is_unavailable_or_invalid() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        for config in [
+            None,
+            Some(json!({})),
+            Some(json!({ "confirm_destructive": "false" })),
+        ] {
+            *state.ai_config.lock() = config;
+            let response = call_test_tool(
+                &client,
+                "delete_playlist",
+                json!({ "playlist_id": "local-1" }),
+            )
+            .await;
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("AI Settings blocks this action")
+            );
+            assert!(state.calls.lock().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn set_eq_applies_canonical_preset_and_allows_explicit_custom_bands() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        for preset in ["Harman Target", "harman_target"] {
+            let response = call_test_tool(&client, "set_eq", json!({ "preset": preset })).await;
+            assert_eq!(response["result"]["isError"], false, "{response}");
+        }
+        let custom_bands = json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let response = call_test_tool(
+            &client,
+            "set_eq",
+            json!({ "preset": "My Curve", "bands_db": custom_bands }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let calls = state.calls.lock();
+        assert_eq!(calls.len(), 3);
+        for (name, payload) in &calls[..2] {
+            assert_eq!(name, "set-eq");
+            let eq: EqSettings = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(eq.preset, "Harman Target");
+            assert_eq!(
+                eq.bands_db,
+                [3.5, 2.5, 1.0, -0.5, -0.5, 0.0, 1.0, 2.2, 2.5, 1.0]
+            );
+        }
+        let eq: EqSettings = serde_json::from_value(calls[2].1.clone()).unwrap();
+        assert_eq!(eq.preset, "My Curve");
+        assert_eq!(
+            eq.bands_db,
+            [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_eq_rejects_unknown_preset_without_explicit_bands() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        let response = call_test_tool(&client, "set_eq", json!({ "preset": "Missing" })).await;
+        assert_eq!(response["error"]["code"], JSONRPC_INVALID_PARAMS);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown EQ preset")
+        );
+        assert!(state.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_theme_rejects_custom_css_before_setting_write() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        for key in ["custom_css", "CuStOm_CsS"] {
+            let response = call_test_tool(
+                &client,
+                "set_theme",
+                json!({ "theme": "tokyo-rain", "custom_theme": { (key): "body {}" } }),
+            )
+            .await;
+            assert_eq!(response["error"]["code"], JSONRPC_INVALID_PARAMS);
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("custom_css")
+            );
+        }
+        assert!(state.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ui_act_rejects_sensitive_selectors_and_refs_and_forwards_normal_targets() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+        for (key, target) in [
+            ("selector", "#cfgYtdlp"),
+            ("selector", "label[for='CFGCOOKIES']"),
+            ("selector", "#cfgInvidious"),
+            ("selector", "[data-role='customCssInput']"),
+            ("ref", "#custom_css"),
+            ("selector", "#rytmAiApiKeyInput"),
+            ("selector", "#rytmAiBaseUrlInput"),
+            ("ref", "RYTMAIOAuthBtn"),
+            ("selector", "input[type='PASSWORD']"),
+        ] {
+            let response =
+                call_test_tool(&client, "ui_act", json!({ "type": "click", (key): target })).await;
+            assert_eq!(
+                response["error"]["code"], JSONRPC_INVALID_PARAMS,
+                "{response}"
+            );
+        }
+        assert!(state.calls.lock().is_empty());
+
+        for action in [
+            json!({ "type": "click", "selector": ".track-row-trigger" }),
+            json!({ "type": "click", "ref": 7 }),
+        ] {
+            let response = call_test_tool(&client, "ui_act", action.clone()).await;
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            assert_eq!(
+                state.calls.lock().pop(),
+                Some(("ui-command".to_string(), action))
+            );
+        }
     }
 
     #[tokio::test]
@@ -2523,6 +3001,8 @@ pub(crate) mod tests {
         let (base_url, state) = spawn_mock_server().await;
         let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
 
+        *state.ai_config.lock() = Some(json!({ "confirm_destructive": false }));
+
         let cloud_req = json!({
             "jsonrpc": "2.0",
             "id": 20,
@@ -2572,7 +3052,10 @@ pub(crate) mod tests {
         assert_eq!(recorded[1].0, "put-settings");
         assert_eq!(recorded[1].1["theme"], "tokyo-rain");
         assert_eq!(recorded[1].1["custom_theme"]["enabled"], true);
-        assert_eq!(recorded[1].1["custom_theme"]["wallpaper_alpha"], 0.35);
+        assert_eq!(
+            recorded[1].1["custom_theme"]["wallpaper_alpha"],
+            json!(0.35_f32)
+        );
         assert_eq!(recorded[2].0, "ui-command");
         assert_eq!(recorded[2].1["type"], "snapshot");
     }

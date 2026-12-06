@@ -47,7 +47,7 @@ UltraFastYT（`YT & YTM UltraFast`）は Windows、macOS、Linux 向けのデス
 - **有効化** · Cargo の `rustyoutube` フィーチャ（`--features rustyoutube`）が既定で有効。実行時は `youtube_axis_enabled` で切替。
 - **動画ストリーム** · ホバーやフォーカスで先読み。最大 2160p（H.264 / VP9 / AV1）までの HD/4K 画質とコーデックを高速に切替。
 - **音声同期** · `SyncedNative` でネイティブ 48 kHz Opus 音声と映像を同期。自動の `MuxedBrowser` フォールバックと画質・コーデック選択に対応。
-- **引き継ぎ** · `M` で同じメディア ID の Music / YouTube を音切れなく切替。再生位置、キュー、A-B ループを保持。
+- **引き継ぎ** · `Shift+M` で Music 軸へ、`V` で YouTube Cinema 軸へ切り替えます。再生位置、キュー、A-B ループを引き継ぎます。
 - **再生コントロール** · CC 字幕（`WEBVTT`）、チャプタータイムライン、自動レジューム進捗バー、`Shift+L` の単曲動画ループ、SponsorBlock スキップ。
 - **再生中の閲覧** · 再生操作と動画の閲覧は同じ画面から。Music 閲覧中は Corner Mini-Cinema PiP で動画を再生。
 - **動画フィード** · ホームフィードの無限スクロール（`continuation`）、YouTube コメントドロワー、チャンネル動画一覧、登録チャンネルの RSS。
@@ -159,6 +159,18 @@ Claude Desktop、Cursor、VS Code、Codex CLI から接続できます。UltraFa
 & ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.1
 ```
 
+Music 専用版をインストールする場合は `-MusicOnly` を指定します。
+
+```powershell
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -MusicOnly
+```
+
+`install.ps1` は既定で現在のユーザーの `Run` レジストリキーに登録し、Windows サインイン時に UltraFastYT を起動します。自動起動を無効にするには `-NoStartup` を指定します。既存の UltraFastYT の登録も削除されます。
+
+```powershell
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -NoStartup
+```
+
 **ローカルビルド・ダウンロード済み ZIP・単体実行ファイルからインストール**
 
 ```powershell
@@ -168,7 +180,7 @@ Claude Desktop、Cursor、VS Code、Codex CLI から接続できます。UltraFa
 ```
 
 - `-Local` は `target\release` を使用。別のビルドフォルダーは `-SourceDir <DIR>` で指定できます。
-- その他のオプションは `-MusicOnly`、`-Version`、`-InstallDir`、`-NoPath`、`-NoStartup`、`-NoDesktop`。
+- その他のオプションは `-Version`、`-InstallDir`、`-NoPath`、`-NoDesktop`。
 - リリースの ZIP は `SHA256SUMS.txt` で検証します。
 
 **アンインストール**
@@ -297,7 +309,9 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `Space` | 再生 / 一時停止（YouTube 軸ではシネマ操作） |
 | `Ctrl+K` または `/` | コマンドパレット |
 | `Ctrl+J` / `Cmd+J` | AI Copilot のドロワーを開閉 |
-| `M` | Music / YouTube シームレス引き継ぎ |
+| `M` | ミュート |
+| `Shift+M` | Music 軸へ切り替え |
+| `V` | YouTube Cinema 軸へ切り替え |
 | `L` | Lyrics Stage (Music) / 10秒進む (シネマ) |
 | `Shift+L` | 単曲動画ループ (シネマ) |
 | `E` | EQ Studio (Music) |
@@ -305,7 +319,6 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `J` / `K` / `Left` / `Right` | 10秒戻る / 再生・停止 / 5秒戻る / 5秒進む (シネマ) |
 | `F` | ミニプレイヤー (Music) / フルスクリーン (シネマ) |
 | `T` / `C` / `0-9` | シアター / CC 字幕 / 位置ジャンプ (シネマ) |
-| `Shift+M` | ミュート |
 | `Ctrl+Alt+Space` | グローバル再生 / 一時停止 |
 | `Ctrl+Alt+Left` | グローバルで前の曲 |
 | `Ctrl+Alt+Right` | グローバルで次の曲 |

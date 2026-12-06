@@ -47,7 +47,7 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 - **Availability** · Enabled by default through the Cargo feature `rustyoutube` (`--features rustyoutube`). Toggle it at runtime with `youtube_axis_enabled`.
 - **Video streams** · Hover or focus to prefetch. Instant adaptive HD/4K quality and codec switching up to 2160p (H.264 / VP9 / AV1), with a quality/codec picker.
 - **Audio sync** · `SyncedNative` pairs native 48 kHz Opus audio with video, with automatic `MuxedBrowser` fallback.
-- **Handoff** · Press `M` to switch Music / YouTube on the same media ID without interrupting audio. Playback position, queue, and A-B loop carry over.
+- **Handoff** · Press `Shift+M` to switch to Music or `V` to switch to YouTube Cinema. Playback position, queue, and A-B loop carry over.
 - **Player controls** · Closed captions (`WEBVTT`), chapter timeline, Auto-Resume Progress bars, `Shift+L` single-video loop, and SponsorBlock skipping.
 - **Browse while watching** · Browse and control playback in the same view, or use Corner Mini-Cinema PiP while browsing Music.
 - **Video discovery** · Infinite Home Feed paging (`continuation`), YouTube Comments drawer, Channel Videos pages, and Subscriptions RSS.
@@ -159,6 +159,18 @@ Claude Desktop, Cursor, VS Code, and Codex CLI can connect without an AI provide
 & ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -Version v0.1.0-alpha.1
 ```
 
+Use `-MusicOnly` to install the Music-Only edition.
+
+```powershell
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -MusicOnly
+```
+
+By default, `install.ps1` adds a `Run` registry entry for the current user so UltraFastYT starts when you sign in to Windows. To disable auto-start, pass `-NoStartup`. This also removes any existing UltraFastYT entry.
+
+```powershell
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/yebisu0529-ship-it/UltraFastYT/main/install.ps1'))) -NoStartup
+```
+
 **Install from a local build, downloaded ZIP, or standalone executable**
 
 ```powershell
@@ -168,7 +180,7 @@ Claude Desktop, Cursor, VS Code, and Codex CLI can connect without an AI provide
 ```
 
 - `-Local` uses `target\release`. Use `-SourceDir <DIR>` to choose another build folder.
-- Other installer flags include `-MusicOnly`, `-Version`, `-InstallDir`, `-NoPath`, `-NoStartup`, and `-NoDesktop`.
+- Other installer flags include `-Version`, `-InstallDir`, `-NoPath`, and `-NoDesktop`.
 - The installer verifies release ZIPs against `SHA256SUMS.txt`.
 
 **Uninstall**
@@ -297,7 +309,9 @@ The first command builds both axes. The second builds Music only.
 | `Space` | Play / Pause (Cinema-scoped when on YouTube axis) |
 | `Ctrl+K` or `/` | Command Palette |
 | `Ctrl+J` / `Cmd+J` | Toggle AI Copilot Drawer |
-| `M` | Seamless Music / YouTube handoff |
+| `M` | Mute |
+| `Shift+M` | Switch to Music Axis |
+| `V` | Switch to YouTube Cinema Axis |
 | `L` | Lyrics Stage (Music) / Seek +10s (Cinema) |
 | `Shift+L` | Single-video loop (Cinema) |
 | `E` | EQ Studio (Music) |
@@ -305,7 +319,6 @@ The first command builds both axes. The second builds Music only.
 | `J` / `K` / `Left` / `Right` | Seek -10s / Play-Pause / Seek -5s / +5s (Cinema) |
 | `F` | Mini-Player (Music) / Fullscreen (Cinema) |
 | `T` / `C` / `0-9` | Theater / Captions CC / Jump % (Cinema) |
-| `Shift+M` | Mute |
 | `Ctrl+Alt+Space` | Global play / pause |
 | `Ctrl+Alt+Left` | Global previous track |
 | `Ctrl+Alt+Right` | Global next track |

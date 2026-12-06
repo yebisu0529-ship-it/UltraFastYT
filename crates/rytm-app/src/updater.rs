@@ -294,10 +294,62 @@ fn clear_release_metadata(status: &mut UpdateStatus) {
     status.asset_size = None;
 }
 
+fn is_official_update_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "api.github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "codeload.github.com"
+            )
+        )
+}
+
+fn is_allowed_update_url(url: &reqwest::Url) -> bool {
+    #[cfg(test)]
+    if url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+    {
+        return true;
+    }
+    is_official_update_url(url)
+}
+
+fn parse_update_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "Invalid update URL.")?;
+    let (scheme, remainder) = raw.split_once("://").ok_or("Invalid update URL.")?;
+    let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
+    if !scheme.eq_ignore_ascii_case(url.scheme())
+        || authority.is_empty()
+        || authority.contains(['@', '\\'])
+        || !is_allowed_update_url(&url)
+    {
+        return Err("Update URLs must use HTTPS on an official GitHub host.".into());
+    }
+    Ok(url)
+}
+
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("UltraFastYT-Updater")
         .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if !is_allowed_update_url(attempt.url()) {
+                attempt.error("Update redirect must use HTTPS on an official GitHub host.")
+            } else if attempt.previous().len() >= 10 {
+                attempt.error("Too many update redirects.")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(|error| error.to_string())
 }
@@ -310,11 +362,12 @@ pub(crate) async fn check_for_updates(
 ) -> Result<Option<ReleaseUpdate>, String> {
     let current = parse_version(&status.current_version)?;
     let requested = requested.map(parse_version).transpose()?;
+    let release_url = parse_update_url(&format!(
+        "{}{RELEASE_PATH}",
+        api_base_url.trim_end_matches('/')
+    ))?;
     let mut releases = http_client()?
-        .get(format!(
-            "{}{RELEASE_PATH}",
-            api_base_url.trim_end_matches('/')
-        ))
+        .get(release_url)
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -403,6 +456,9 @@ async fn stage_in(
     temp: &Path,
     progress: impl Fn(&str, &str),
 ) -> Result<StagedUpdate, String> {
+    let archive_url = parse_update_url(&update.archive().browser_download_url)?;
+    let checksum = &update.release.assets[update.checksum_index];
+    let checksum_url = parse_update_url(&checksum.browser_download_url)?;
     let dir = temp.join(format!("ultrafastyt-upd-{}", uuid::Uuid::new_v4()));
     #[cfg(unix)]
     let created = {
@@ -424,8 +480,7 @@ async fn stage_in(
         "Downloading the release archive and checksums.",
     );
     let client = http_client()?;
-    let mut sums =
-        download_response(&client, &update.release.assets[update.checksum_index]).await?;
+    let mut sums = download_response(&client, checksum_url, &checksum.name).await?;
     let mut checksum_bytes = Vec::new();
     while let Some(chunk) = sums.chunk().await.map_err(|error| error.to_string())? {
         if checksum_bytes.len() + chunk.len() > 1024 * 1024 {
@@ -437,7 +492,7 @@ async fn stage_in(
         .await
         .map_err(|error| format!("Cannot stage checksums: {error}"))?;
 
-    let mut response = download_response(&client, update.archive()).await?;
+    let mut response = download_response(&client, archive_url, &update.archive().name).await?;
     let mut file = tokio::fs::File::create_new(&staged.archive)
         .await
         .map_err(|error| format!("Cannot stage release archive: {error}"))?;
@@ -467,15 +522,16 @@ async fn stage_in(
 
 async fn download_response(
     client: &reqwest::Client,
-    asset: &Asset,
+    url: reqwest::Url,
+    name: &str,
 ) -> Result<reqwest::Response, String> {
     client
-        .get(&asset.browser_download_url)
+        .get(url)
         .timeout(Duration::from_secs(300))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("Cannot download {}: {error}", asset.name))
+        .map_err(|error| format!("Cannot download {name}: {error}"))
 }
 
 fn checksum_for<'a>(checksums: &'a [u8], archive_name: &str) -> Result<&'a str, String> {
@@ -514,6 +570,38 @@ pub(crate) struct RelaunchOptions {
     pub web: bool,
 }
 
+#[cfg(windows)]
+fn windows_system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // Win32 writes at most buffer.len() UTF-16 units, including the NUL.
+        let length =
+            unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 {
+            return None;
+        }
+        if length < buffer.len() {
+            let directory = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+            return directory.is_absolute().then_some(directory);
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn system_powershell() -> PathBuf {
+    windows_system_directory()
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+        .join(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
 pub(crate) fn spawn_detached_updater(
     mut staged: StagedUpdate,
     target: &InstallTarget,
@@ -525,7 +613,7 @@ pub(crate) fn spawn_detached_updater(
     #[cfg(windows)]
     let mut command = {
         use std::os::windows::process::CommandExt as _;
-        let mut command = Command::new("powershell.exe");
+        let mut command = Command::new(system_powershell());
         command
             .creation_flags(0x0800_0008)
             .args([
@@ -599,8 +687,22 @@ const WINDOWS_HELPER: &str = r#"
 $ErrorActionPreference = 'Stop'
 $stage = $env:RYTM_UPD_STAGE
 $target = $env:RYTM_UPD_RELAUNCH_EXE
-$old = $target + '.old'
+$old = "$target.old.$PID.$([Guid]::NewGuid().ToString('N'))"
 $new = $target + '.new-' + [IO.Path]::GetFileName($stage)
+$lock = $null
+
+function Move-WithRetry([string]$from, [string]$to) {
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        try {
+            [IO.File]::Move($from, $to)
+            return
+        } catch {
+            if ($attempt -eq 20) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 try {
     $parent = Get-Process -Id ([int]$env:RYTM_UPD_PID) -ErrorAction SilentlyContinue
     if ($parent -and -not $parent.WaitForExit(30000)) { throw 'UltraFastYT did not exit.' }
@@ -610,11 +712,17 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory($env:RYTM_UPD_ARCHIVE, $payload)
     $source = Join-Path $payload 'bin\UltraFastYT.exe'
     [IO.File]::Copy($source, $new, $false)
-    [IO.File]::Move($target, $old)
+    $lock = [IO.FileStream]::new($target + '.update-lock', [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    if ([IO.File]::Exists($target)) {
+        $backupPattern = [IO.Path]::GetFileName($target) + '.old*'
+        Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($target)) -Filter $backupPattern -File -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    Move-WithRetry $target $old
     try {
-        [IO.File]::Move($new, $target)
+        Move-WithRetry $new $target
     } catch {
-        [IO.File]::Move($old, $target)
+        Move-WithRetry $old $target
         throw
     }
 
@@ -638,6 +746,7 @@ try {
         Start-Process @launch
     }
 } finally {
+    if ($lock) { $lock.Dispose() }
     Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -761,6 +870,142 @@ mod tests {
                 {"name": CHECKSUM_NAME, "browser_download_url": format!("{base}/sums"), "size": 160}
             ]
         })
+    }
+
+    #[test]
+    fn production_update_url_policy_requires_official_github_https() {
+        for host in [
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "codeload.github.com",
+        ] {
+            assert!(is_official_update_url(
+                &reqwest::Url::parse(&format!("https://{host}/release")).unwrap()
+            ));
+        }
+        for raw in [
+            "http://github.com/release",
+            "file:///release.zip",
+            "http://127.0.0.1/release",
+            "https://127.0.0.1/release",
+            "https://[::1]/release",
+            "https://localhost/release",
+            "https://github.com.evil.example/release",
+            "https://raw.githubusercontent.com/release",
+            "https://user:secret@github.com/release",
+            "https://github.com:8080/release",
+        ] {
+            assert!(
+                !is_official_update_url(&reqwest::Url::parse(raw).unwrap()),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "https:github.com/release",
+            "https:///github.com/release",
+            "https://@github.com/release",
+        ] {
+            assert!(parse_update_url(raw).is_err(), "{raw}");
+        }
+        assert!(parse_update_url("http://127.0.0.1:1234/release").is_ok());
+    }
+
+    #[tokio::test]
+    async fn updater_blocks_redirects_to_untrusted_hosts_and_https_downgrades() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/valid",
+                get(|| async { axum::response::Redirect::temporary("/asset") }),
+            )
+            .route("/asset", get(|| async { "fixture" }))
+            .route(
+                "/untrusted",
+                get(|| async { axum::response::Redirect::temporary("https://evil.example/asset") }),
+            )
+            .route(
+                "/downgrade",
+                get(|| async { axum::response::Redirect::temporary("http://github.com/asset") }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = http_client().unwrap();
+        let response = client.get(format!("{base}/valid")).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "fixture");
+        for path in ["untrusted", "downgrade"] {
+            let error = client
+                .get(format!("{base}/{path}"))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(error.is_redirect(), "{error}");
+        }
+        server.abort();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_updater_resolves_system_powershell_without_path_lookup() {
+        const CHILD: &str = "RYTM_TEST_POISONED_SYSTEM_ROOT";
+        let suffix = Path::new(r"WindowsPowerShell\v1.0\powershell.exe");
+        let system_dir = windows_system_directory().expect("Win32 system directory");
+        assert!(
+            system_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("System32")),
+            "{}",
+            system_dir.display(),
+        );
+        let resolved = system_powershell();
+        assert_eq!(resolved, system_dir.join(suffix));
+        if let Some(expected) = env::var_os(CHILD) {
+            assert_eq!(env::var_os("SystemRoot").unwrap(), r"X:\poisoned");
+            assert_eq!(resolved, PathBuf::from(expected));
+            return;
+        }
+
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "updater::tests::windows_updater_resolves_system_powershell_without_path_lookup",
+            ])
+            .env("SystemRoot", r"X:\poisoned")
+            .env(CHILD, resolved)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn windows_helper_cleans_stale_backups_and_retries_each_rename() {
+        assert!(WINDOWS_HELPER.contains("$target.old.$PID.$([Guid]::NewGuid().ToString('N'))"));
+        assert!(
+            WINDOWS_HELPER.contains("$backupPattern = [IO.Path]::GetFileName($target) + '.old*'")
+        );
+        assert!(WINDOWS_HELPER.contains("-Filter $backupPattern -File"));
+        assert!(
+            WINDOWS_HELPER.contains(
+                "Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue"
+            )
+        );
+        assert!(WINDOWS_HELPER.contains("$attempt -le 20"));
+        assert!(WINDOWS_HELPER.contains("if ($attempt -eq 20) { throw }"));
+        assert!(WINDOWS_HELPER.contains("Start-Sleep -Milliseconds 250"));
+        assert_eq!(WINDOWS_HELPER.matches("[IO.File]::Move(").count(), 1);
+        let first = WINDOWS_HELPER.find("Move-WithRetry $target $old").unwrap();
+        let second = WINDOWS_HELPER.find("Move-WithRetry $new $target").unwrap();
+        let rollback = WINDOWS_HELPER
+            .find("} catch {\n        Move-WithRetry $old $target")
+            .unwrap();
+        assert!(first < second && second < rollback);
     }
 
     #[test]

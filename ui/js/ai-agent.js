@@ -3,8 +3,26 @@
 
   const STYLE_ID = "rytmAiAgentStyles";
   const DRAWER_ID = "rytmAiDrawer";
+  const BACKDROP_ID = "rytmAiBackdrop";
 
   const LEGACY_PROVIDERS = new Set(["gemini_api", "anthropic_api"]);
+
+  const PROVIDER_DISPLAY_NAMES = {
+    codex_cli: "Codex CLI",
+    openai_oauth: "OpenAI OAuth",
+    openai_api: "OpenAI API",
+    openrouter: "OpenRouter",
+    ollama: "Ollama",
+    custom_openai_compatible: "Local Server",
+    gemini_api: "Gemini API",
+    anthropic_api: "Anthropic API"
+  };
+
+  function formatProviderName(id) {
+    const key = String(id || "").trim();
+    if (!key) return "";
+    return PROVIDER_DISPLAY_NAMES[key] || key;
+  }
 
   const PROVIDERS = [
     {
@@ -413,23 +431,52 @@
     const style = document.createElement("style");
     style.id = STYLE_ID;
     style.textContent = `
+      .rytm-ai-backdrop {
+        position: fixed;
+        top: var(--titlebar-h, 44px);
+        right: 0;
+        bottom: var(--dock-h, 72px);
+        left: 0;
+        z-index: 22;
+        background: color-mix(in srgb, var(--bg-canvas) 54%, transparent);
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+        transition: opacity 0.2s ease, visibility 0.2s linear;
+      }
+
+      .rytm-ai-backdrop.open {
+        opacity: 1;
+        visibility: visible;
+        pointer-events: auto;
+      }
+
+      body.mini-mode .rytm-ai-backdrop {
+        display: none;
+      }
+
       .rytm-ai-drawer {
         position: fixed;
         top: var(--titlebar-h, 44px);
         right: 0;
         bottom: var(--dock-h, 72px);
         width: min(440px, 100vw);
-        z-index: 36;
+        z-index: 24;
         background: var(--bg-elevated, #15171c);
         color: var(--text-primary, #f0f2f5);
-        border-left: 1px solid var(--border-subtle, var(--border-hairline, #252832));
-        box-shadow: -12px 0 34px rgba(0, 0, 0, 0.28);
+        border-left: 1px solid var(--border-strong, var(--border-hairline, #252832));
+        box-shadow: var(--shadow-dock, -12px 0 34px rgba(0, 0, 0, 0.28));
         display: flex;
         flex-direction: column;
         transform: translateX(100%);
         visibility: hidden;
         transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.22s linear;
         font-family: var(--font-sans, system-ui, sans-serif);
+      }
+
+      body.axis-youtube .rytm-ai-backdrop,
+      body.axis-youtube .rytm-ai-drawer {
+        bottom: 0;
       }
 
       .rytm-ai-drawer.open {
@@ -738,7 +785,7 @@
 
       @media (prefers-reduced-motion: reduce) {
         .rytm-ai-pulse { animation: none; }
-        .rytm-ai-drawer, .rytm-ai-trace-chev { transition: none; }
+        .rytm-ai-backdrop, .rytm-ai-drawer, .rytm-ai-trace-chev { transition: none; }
       }
 
       .rytm-ai-trace {
@@ -1141,6 +1188,7 @@
   class AiAgentDrawer {
     constructor() {
       this.drawer = null;
+      this.backdrop = null;
       this.activeTab = "chat";
       this.activeMcpTab = "claude";
       this.messages = [];
@@ -1170,14 +1218,35 @@
       };
     }
 
+    ensureBackdrop(targetParent) {
+      const existingBackdrop = document.getElementById(BACKDROP_ID);
+      if (existingBackdrop) {
+        this.backdrop = existingBackdrop;
+        return existingBackdrop;
+      }
+      const backdrop = document.createElement("div");
+      backdrop.id = BACKDROP_ID;
+      backdrop.className = "rytm-ai-backdrop";
+      backdrop.setAttribute("aria-hidden", "true");
+      backdrop.addEventListener("click", () => this.close());
+      const host = targetParent || document.body;
+      host.appendChild(backdrop);
+      this.backdrop = backdrop;
+      return backdrop;
+    }
+
     mount(targetParent) {
       injectStyles();
       const existing = document.getElementById(DRAWER_ID);
       if (existing) {
         this.drawer = existing;
+        this.ensureBackdrop(targetParent || existing.parentElement || document.body);
         this.syncTriggerButtons(this.isOpen());
         return existing;
       }
+
+      const host = targetParent || document.body;
+      this.ensureBackdrop(host);
 
       const drawer = document.createElement("aside");
       drawer.id = DRAWER_ID;
@@ -1186,7 +1255,6 @@
       drawer.setAttribute("aria-hidden", "true");
       drawer.innerHTML = this.buildShellHtml();
 
-      const host = targetParent || document.body;
       host.appendChild(drawer);
       this.drawer = drawer;
       this.bindEvents();
@@ -1428,7 +1496,7 @@
       const promptInput = this.drawer.querySelector("#rytmAiPromptInput");
       if (promptInput) {
         promptInput.addEventListener("keydown", (e) => {
-          if (e.isComposing) return;
+          if (e.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             this.submitFromInput();
@@ -1465,14 +1533,36 @@
         });
       }
 
-      this.drawer.querySelector("#rytmAiRefreshCfgBtn")?.addEventListener("click", () => this.refreshConfig({ silent: false }));
-      this.drawer.querySelector("#rytmAiOAuthBtn")?.addEventListener("click", () => this.startOAuth());
-      this.drawer.querySelector("#rytmAiDetectOllamaBtn")?.addEventListener("click", () => this.detectOllamaModels());
-      this.drawer.querySelector("#rytmAiSaveAndTestBtn")?.addEventListener("click", () => this.saveAndTest());
-      this.drawer.querySelector("#rytmAiTestBtn")?.addEventListener("click", () => this.testConnection());
-      this.drawer.querySelector("#rytmAiClearCredsBtn")?.addEventListener("click", () => this.clearCredentials());
-      this.drawer.querySelector("#rytmAiLegacyClearBtn")?.addEventListener("click", () => this.clearCredentials());
-      this.drawer.querySelector("#rytmAiLegacySwitchBtn")?.addEventListener("click", () => {
+      this.drawer.querySelector("#rytmAiRefreshCfgBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
+        this.refreshConfig({ silent: false });
+      });
+      this.drawer.querySelector("#rytmAiOAuthBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
+        this.startOAuth();
+      });
+      this.drawer.querySelector("#rytmAiDetectOllamaBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
+        this.detectOllamaModels();
+      });
+      this.drawer.querySelector("#rytmAiSaveAndTestBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
+        this.saveAndTest();
+      });
+      this.drawer.querySelector("#rytmAiTestBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
+        this.testConnection();
+      });
+      this.drawer.querySelector("#rytmAiClearCredsBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
+        this.clearCredentials();
+      });
+      this.drawer.querySelector("#rytmAiLegacyClearBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
+        this.clearCredentials();
+      });
+      this.drawer.querySelector("#rytmAiLegacySwitchBtn")?.addEventListener("click", (e) => {
+        if (e && e.isTrusted === false) return;
         this.legacyProvider = null;
         this.selectedProvider = "codex_cli";
         this.syncProviderFormFromSelection({ resetDefaults: true });
@@ -1486,7 +1576,8 @@
         });
       });
 
-      this.drawer.querySelector("#rytmAiCopyMcpBtn")?.addEventListener("click", async () => {
+      this.drawer.querySelector("#rytmAiCopyMcpBtn")?.addEventListener("click", async (e) => {
+        if (e && e.isTrusted === false) return;
         const text = this.getMcpSnippetText();
         const btn = this.drawer.querySelector("#rytmAiCopyMcpBtn");
         try {
@@ -1505,6 +1596,7 @@
       if (!this.escapeBound) {
         this.escapeBound = true;
         document.addEventListener("keydown", (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if (e.key === "Escape" && this.isOpen()) {
             e.preventDefault();
             e.stopPropagation();
@@ -1526,7 +1618,7 @@
         (e) => {
           const btn =
             e.target && typeof e.target.closest === "function"
-              ? e.target.closest("#aiCopilotBtn, #sidebarAiCopilotBtn")
+              ? e.target.closest("#aiCopilotBtn")
               : null;
           if (!btn) return;
           e.preventDefault();
@@ -1539,6 +1631,7 @@
       window.addEventListener(
         "keydown",
         (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
           if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && String(e.key || "").toLowerCase() === "j") {
             e.preventDefault();
             e.stopPropagation();
@@ -1628,7 +1721,7 @@
 
     syncTriggerButtons(isOpen) {
       const open = Boolean(isOpen);
-      const ids = ["aiCopilotBtn", "sidebarAiCopilotBtn"];
+      const ids = ["aiCopilotBtn"];
       for (const id of ids) {
         const el = document.getElementById(id);
         if (!el) continue;
@@ -1643,6 +1736,10 @@
 
     open() {
       this.mount();
+      if (this.backdrop) {
+        this.backdrop.classList.add("open");
+        this.backdrop.setAttribute("aria-hidden", "false");
+      }
       this.drawer.classList.add("open");
       this.drawer.setAttribute("aria-hidden", "false");
       if (!this.configLoaded) {
@@ -1657,6 +1754,10 @@
     }
 
     close() {
+      if (this.backdrop) {
+        this.backdrop.classList.remove("open");
+        this.backdrop.setAttribute("aria-hidden", "true");
+      }
       if (!this.drawer) {
         this.syncTriggerButtons(false);
         return;
@@ -1694,7 +1795,7 @@
         return;
       }
       banner.classList.remove("hidden");
-      textEl.textContent = tr("ai_legacy_banner", { provider: this.legacyProvider });
+      textEl.textContent = tr("ai_legacy_banner", { provider: formatProviderName(this.legacyProvider) });
     }
 
     updateModelDatalist(meta) {
@@ -1900,10 +2001,11 @@
       }
       if (isPreviewMode()) {
         const p = this.previewConfig;
+        const providerLabel = formatProviderName(p.provider);
         this.updateStatusBadge(
           p.has_credentials || p.connected ? "connected" : "warning",
           p.has_credentials || p.connected
-            ? tr("ai_status_preview_connected", { provider: p.provider })
+            ? tr("ai_status_preview_connected", { provider: providerLabel })
             : tr("ai_status_preview")
         );
         return;
@@ -1918,13 +2020,14 @@
       }
       const cfg = this.config;
       const provider = cfg.provider || cfg.active_provider || "codex_cli";
+      const providerLabel = formatProviderName(provider);
       const model = cfg.model || "";
       if (this.isProviderConnected()) {
         this.updateStatusBadge(
           "connected",
           model
-            ? tr("ai_status_ready_model", { provider, model })
-            : tr("ai_status_ready", { provider })
+            ? tr("ai_status_ready_model", { provider: providerLabel, model })
+            : tr("ai_status_ready", { provider: providerLabel })
         );
       } else {
         this.updateStatusBadge("warning", tr("ai_status_setup_needed"));
@@ -2510,11 +2613,14 @@
           .then(() => {
             this.showProviderFeedback("ok", okMsg);
             const provider = step.provider || this.config?.provider || this.selectedProvider || "codex_cli";
+            const providerLabel = formatProviderName(provider);
             const model = step.model || this.config?.model || "";
             if (!this.configLoaded || !this.isProviderConnected()) {
               this.updateStatusBadge(
                 "connected",
-                model ? tr("ai_status_ready_model", { provider, model }) : tr("ai_status_ready", { provider })
+                model
+                  ? tr("ai_status_ready_model", { provider: providerLabel, model })
+                  : tr("ai_status_ready", { provider: providerLabel })
               );
             }
           })

@@ -568,55 +568,121 @@ struct OAuthConfig {
     scopes: Option<String>,
 }
 
-fn resolve_oauth_config(settings: &AiProviderSettings) -> Result<OAuthConfig> {
-    let custom_auth = non_empty_trimmed(settings.oauth_authorize_url.as_deref());
-    let custom_token = non_empty_trimmed(settings.oauth_token_url.as_deref());
-    let client_id = non_empty_trimmed(settings.oauth_client_id.as_deref()).map(ToString::to_string);
-    let scopes = non_empty_trimmed(settings.oauth_scopes.as_deref()).map(ToString::to_string);
+pub fn validate_ai_base_url(settings: &AiProviderSettings) -> Result<()> {
+    let Some(base) = non_empty_trimmed(settings.base_url.as_deref()) else {
+        return Ok(());
+    };
+    let official = match settings.provider {
+        AiProviderKind::OpenAiApi | AiProviderKind::OpenAiOAuth => OPENAI_API_BASE_URL,
+        AiProviderKind::OpenRouter => OPENROUTER_API_BASE_URL,
+        AiProviderKind::CodexCli => "https://chatgpt.com/backend-api/codex",
+        AiProviderKind::GeminiApi => GEMINI_API_BASE_URL,
+        AiProviderKind::AnthropicApi => ANTHROPIC_API_BASE_URL,
+        AiProviderKind::Ollama | AiProviderKind::CustomOpenAiCompatible => return Ok(()),
+    };
+    let base = base.trim_end_matches('/');
+    let valid = base == official
+        || match settings.provider {
+            AiProviderKind::GeminiApi => base.strip_suffix("/v1beta") == Some(official),
+            AiProviderKind::AnthropicApi => {
+                base.strip_suffix("/v1")
+                    .or_else(|| base.strip_suffix("/v1/messages"))
+                    == Some(official)
+            }
+            _ => false,
+        };
+    if !valid {
+        return Err(invalid_input(format!(
+            "base_url for {} must use its official HTTPS endpoint",
+            settings.provider.key()
+        )));
+    }
+    Ok(())
+}
 
-    match settings.provider {
-        AiProviderKind::OpenRouter if custom_auth.is_none() && custom_token.is_none() => {
-            Ok(OAuthConfig {
-                protocol: OAuthProtocol::OpenRouterPkce,
-                authorize_url: OPENROUTER_OAUTH_AUTHORIZE_URL.to_string(),
-                token_url: OPENROUTER_OAUTH_TOKEN_URL.to_string(),
-                client_id,
-                scopes,
-            })
+fn official_oauth_urls(provider: AiProviderKind) -> Option<(&'static str, &'static str)> {
+    match provider {
+        AiProviderKind::OpenAiOAuth | AiProviderKind::CodexCli => {
+            Some((OPENAI_OAUTH_AUTHORIZE_URL, OPENAI_OAUTH_TOKEN_URL))
         }
+        AiProviderKind::OpenRouter => {
+            Some((OPENROUTER_OAUTH_AUTHORIZE_URL, OPENROUTER_OAUTH_TOKEN_URL))
+        }
+        _ => None,
+    }
+}
+
+pub fn validate_ai_oauth_urls(settings: &AiProviderSettings) -> Result<()> {
+    if let Some((authorize_url, token_url)) = official_oauth_urls(settings.provider) {
+        for (key, value, official) in [
+            (
+                "oauth_authorize_url",
+                settings.oauth_authorize_url.as_deref(),
+                authorize_url,
+            ),
+            (
+                "oauth_token_url",
+                settings.oauth_token_url.as_deref(),
+                token_url,
+            ),
+        ] {
+            if non_empty_trimmed(value).is_some_and(|url| url != official) {
+                return Err(invalid_input(format!(
+                    "{key} for {} must use its official HTTPS endpoint",
+                    settings.provider.key()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_oauth_config(settings: &AiProviderSettings) -> Result<OAuthConfig> {
+    validate_ai_base_url(settings)?;
+    validate_ai_oauth_urls(settings)?;
+    let client_id = non_empty_trimmed(settings.oauth_client_id.as_deref()).map(str::to_owned);
+    let scopes = non_empty_trimmed(settings.oauth_scopes.as_deref()).map(str::to_owned);
+    let (protocol, client_id, scopes) = match settings.provider {
+        AiProviderKind::OpenRouter => (OAuthProtocol::OpenRouterPkce, client_id, scopes),
         AiProviderKind::OpenAiOAuth => {
             let client_id = client_id.ok_or_else(|| {
                 invalid_input("oauth_client_id is required for OpenAI OAuth PKCE")
             })?;
-            Ok(OAuthConfig {
-                protocol: OAuthProtocol::StandardOAuth2,
-                authorize_url: custom_auth
-                    .unwrap_or(OPENAI_OAUTH_AUTHORIZE_URL)
-                    .to_string(),
-                token_url: custom_token.unwrap_or(OPENAI_OAUTH_TOKEN_URL).to_string(),
-                client_id: Some(client_id),
-                scopes: Some(scopes.unwrap_or_else(|| OPENAI_OAUTH_DEFAULT_SCOPES.to_string())),
-            })
+            (
+                OAuthProtocol::StandardOAuth2,
+                Some(client_id),
+                Some(scopes.unwrap_or_else(|| OPENAI_OAUTH_DEFAULT_SCOPES.to_owned())),
+            )
         }
         _ => {
-            let (Some(auth), Some(token)) = (custom_auth, custom_token) else {
-                return Err(invalid_input(format!(
-                    "provider '{}' requires custom oauth_authorize_url and oauth_token_url",
-                    settings.provider.key()
-                )));
-            };
-            let client_id = client_id.ok_or_else(|| {
-                invalid_input("oauth_client_id is required for custom OAuth2 endpoints")
-            })?;
-            Ok(OAuthConfig {
-                protocol: OAuthProtocol::StandardOAuth2,
-                authorize_url: auth.to_string(),
-                token_url: token.to_string(),
-                client_id: Some(client_id),
-                scopes,
-            })
+            return Err(invalid_input(format!(
+                "provider '{}' does not support in-app OAuth",
+                settings.provider.key()
+            )));
         }
-    }
+    };
+    let (authorize_url, token_url) =
+        official_oauth_urls(settings.provider).expect("in-app OAuth providers have official URLs");
+    Ok(OAuthConfig {
+        protocol,
+        authorize_url: authorize_url.to_owned(),
+        token_url: token_url.to_owned(),
+        client_id,
+        scopes,
+    })
+}
+
+fn pinned_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        })
+        .as_ref()
+        .map_err(|err| ServiceError::Io(std::io::Error::other(err.to_string())))
 }
 
 fn append_query_param(url: &mut String, key: &str, value: &str) {
@@ -738,7 +804,7 @@ pub struct OAuthPkceSession {
     pub provider: AiProviderKind,
     pub redirect_uri: String,
     pub authorize_url: String,
-    pub token_url: String,
+    token_url: String,
     pub client_id: Option<String>,
     pub pkce: PkceChallenge,
     protocol: OAuthProtocol,
@@ -841,11 +907,12 @@ impl OAuthPkceSession {
     }
 
     /// Exchanges the authorization `code` + PKCE `code_verifier` for tokens.
-    pub async fn exchange_code(&self, http: &reqwest::Client, code: &str) -> Result<OAuthTokenSet> {
+    pub async fn exchange_code(&self, code: &str) -> Result<OAuthTokenSet> {
         if code.trim().is_empty() {
             return Err(invalid_input("authorization code cannot be empty"));
         }
 
+        let http = pinned_http_client()?;
         let response = match self.protocol {
             OAuthProtocol::OpenRouterPkce => {
                 http.post(&self.token_url)
@@ -880,19 +947,14 @@ impl OAuthPkceSession {
     }
 
     /// Waits for the browser callback and exchanges the code in one step.
-    pub async fn finish(
-        self,
-        http: &reqwest::Client,
-        timeout: Duration,
-    ) -> Result<OAuthTokenSet> {
+    pub async fn finish(self, timeout: Duration) -> Result<OAuthTokenSet> {
         let code = self.wait_for_callback(timeout).await?;
-        self.exchange_code(http, &code).await
+        self.exchange_code(&code).await
     }
 }
 
 /// Refreshes an expired or expiring [`OAuthTokenSet`] using `refresh_token`.
 pub async fn refresh_oauth_token(
-    http: &reqwest::Client,
     settings: &AiProviderSettings,
     refresh_token: &str,
 ) -> Result<OAuthTokenSet> {
@@ -914,7 +976,7 @@ pub async fn refresh_oauth_token(
         form.push(("client_id", client_id));
     }
 
-    let response = http
+    let response = pinned_http_client()?
         .post(&config.token_url)
         .timeout(REQUEST_TIMEOUT)
         .form(&form)
@@ -1003,6 +1065,7 @@ impl AiClient {
             return Err(invalid_input("AI model name cannot be empty"));
         }
 
+        validate_ai_base_url(settings)?;
         let secret = non_empty_trimmed(auth_secret);
         match settings.provider {
             AiProviderKind::OpenAiOAuth
@@ -1040,8 +1103,12 @@ impl AiClient {
 
         let url = openai_endpoint_url(settings)?;
         let body = build_openai_payload(settings, messages, tools)?;
-        let mut req = self
-            .http
+        let http = if requires_auth {
+            pinned_http_client()?
+        } else {
+            &self.http
+        };
+        let mut req = http
             .post(&url)
             .timeout(request_timeout_for(settings.provider))
             .json(&body);
@@ -1067,8 +1134,7 @@ impl AiClient {
         let url = gemini_endpoint_url(settings);
         let body = build_gemini_payload(messages, tools);
 
-        let response = self
-            .http
+        let response = pinned_http_client()?
             .post(&url)
             .timeout(REQUEST_TIMEOUT)
             .header("x-goog-api-key", api_key)
@@ -1090,11 +1156,10 @@ impl AiClient {
     ) -> Result<AiTurnResponse> {
         let api_key = secret
             .ok_or_else(|| invalid_input("missing Anthropic API key"))?;
-        let url = anthropic_endpoint_url(settings);
+        let url = anthropic_endpoint_url();
         let body = build_anthropic_payload(settings, messages, tools);
 
-        let response = self
-            .http
+        let response = pinned_http_client()?
             .post(&url)
             .timeout(REQUEST_TIMEOUT)
             .header("x-api-key", api_key)
@@ -1153,25 +1218,12 @@ fn openai_endpoint_url(settings: &AiProviderSettings) -> Result<String> {
 }
 
 fn gemini_endpoint_url(settings: &AiProviderSettings) -> String {
-    let base = non_empty_trimmed(settings.base_url.as_deref())
-        .unwrap_or(GEMINI_API_BASE_URL)
-        .trim_end_matches('/');
-    let base = base.strip_suffix("/v1beta").unwrap_or(base);
     let encoded_model = urlencoding::encode(settings.model.trim());
-    format!("{base}/v1beta/models/{encoded_model}:generateContent")
+    format!("{GEMINI_API_BASE_URL}/v1beta/models/{encoded_model}:generateContent")
 }
 
-fn anthropic_endpoint_url(settings: &AiProviderSettings) -> String {
-    let base = non_empty_trimmed(settings.base_url.as_deref())
-        .unwrap_or(ANTHROPIC_API_BASE_URL)
-        .trim_end_matches('/');
-    if base.ends_with("/v1/messages") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{base}/messages")
-    } else {
-        format!("{base}/v1/messages")
-    }
+fn anthropic_endpoint_url() -> String {
+    format!("{ANTHROPIC_API_BASE_URL}/v1/messages")
 }
 
 fn build_openai_payload(
@@ -1938,16 +1990,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_pkce_session_authorize_url_and_loopback_exchange() {
-        let mock_base = testutil::spawn(vec![(
-            200,
-            r#"{"access_token":"oa-tok","refresh_token":"oa-ref","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
-        )]);
-
+    async fn oauth_pkce_session_authorize_url_and_loopback_callback() {
         let settings = AiProviderSettings {
             provider: AiProviderKind::OpenAiOAuth,
             oauth_client_id: Some("cid-123".to_string()),
-            oauth_token_url: Some(format!("{mock_base}/oauth/token")),
             ..Default::default()
         };
         let session = OAuthPkceSession::start(&settings)
@@ -1982,13 +2028,60 @@ mod tests {
         let html = browser_resp.text().await.expect("callback html");
         assert!(html.contains("close this browser tab"));
 
-        let token = session
-            .exchange_code(&http, &code)
-            .await
-            .expect("exchange code");
-        assert_eq!(token.access_token, "oa-tok");
-        assert_eq!(token.refresh_token.as_deref(), Some("oa-ref"));
-        assert!(token.expires_at_unix.is_some());
+        assert_eq!(session.token_url, OPENAI_OAUTH_TOKEN_URL);
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_custom_endpoints_before_authorization_or_refresh() {
+        for (provider, authorize, token) in [
+            (
+                AiProviderKind::OpenAiOAuth,
+                OPENAI_OAUTH_AUTHORIZE_URL,
+                OPENAI_OAUTH_TOKEN_URL,
+            ),
+            (
+                AiProviderKind::OpenRouter,
+                OPENROUTER_OAUTH_AUTHORIZE_URL,
+                OPENROUTER_OAUTH_TOKEN_URL,
+            ),
+            (
+                AiProviderKind::CodexCli,
+                OPENAI_OAUTH_AUTHORIZE_URL,
+                OPENAI_OAUTH_TOKEN_URL,
+            ),
+        ] {
+            let mut settings = AiProviderSettings {
+                provider,
+                oauth_client_id: Some("fixture-client".into()),
+                oauth_authorize_url: Some(authorize.into()),
+                oauth_token_url: Some(token.into()),
+                ..Default::default()
+            };
+            validate_ai_oauth_urls(&settings).unwrap();
+            for (field, auth, token) in [
+                (
+                    "oauth_authorize_url",
+                    "https://example.invalid/authorize",
+                    token,
+                ),
+                (
+                    "oauth_token_url",
+                    authorize,
+                    "https://example.invalid/token",
+                ),
+            ] {
+                settings.oauth_authorize_url = Some(auth.into());
+                settings.oauth_token_url = Some(token.into());
+                let Err(error) = OAuthPkceSession::start(&settings).await else {
+                    panic!("{provider:?} accepted a custom {field}");
+                };
+                assert!(error.to_string().contains(field));
+                let error = refresh_oauth_token(&settings, "fixture-refresh")
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains(field));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2026,60 +2119,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ai_client_executes_openai_gemini_and_anthropic_over_http() {
-        let mock_base = testutil::spawn(vec![
-            (
-                200,
-                r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hi from openai"}}]}"#.to_string(),
-            ),
-            (
-                200,
-                r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"hi from gemini"}]}}]}"#.to_string(),
-            ),
-            (
-                200,
-                r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"hi from claude"}]}"#.to_string(),
-            ),
-        ]);
-
+    async fn ai_client_pins_official_api_urls_and_supports_custom_openai_protocol() {
+        let mock_base = testutil::spawn(vec![(
+            200,
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hi from custom provider"}}]}"#.to_string(),
+        )]);
         let client = AiClient::new(reqwest::Client::new());
-        let msgs = vec![AiChatMessage::user("hello")];
+        let msgs = [AiChatMessage::user("hello")];
 
-        let openai = AiProviderSettings {
-            provider: AiProviderKind::OpenAiApi,
-            model: "gpt-4.1-mini".to_string(),
+        for provider in [
+            AiProviderKind::OpenAiOAuth,
+            AiProviderKind::OpenRouter,
+            AiProviderKind::GeminiApi,
+            AiProviderKind::AnthropicApi,
+        ] {
+            let settings = AiProviderSettings {
+                provider,
+                model: provider.default_model().into(),
+                base_url: Some(mock_base.clone()),
+                ..Default::default()
+            };
+            let error = client
+                .chat_with_tools(&settings, Some("fixture-key"), &msgs, &[])
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("official HTTPS endpoint"));
+        }
+
+        let settings = AiProviderSettings {
+            provider: AiProviderKind::CustomOpenAiCompatible,
             base_url: Some(format!("{mock_base}/v1")),
             ..Default::default()
         };
-        let r1 = client
-            .chat_with_tools(&openai, Some("sk-test"), &msgs, &[])
+        let result = client
+            .chat_with_tools(&settings, Some("fixture-key"), &msgs, &[])
             .await
-            .expect("openai call");
-        assert_eq!(r1.content, "hi from openai");
-
-        let gemini = AiProviderSettings {
-            provider: AiProviderKind::GeminiApi,
-            model: "gemini-2.5-flash".to_string(),
-            base_url: Some(mock_base.clone()),
-            ..Default::default()
-        };
-        let r2 = client
-            .chat_with_tools(&gemini, Some("AIza-test"), &msgs, &[])
-            .await
-            .expect("gemini call");
-        assert_eq!(r2.content, "hi from gemini");
-
-        let anthropic = AiProviderSettings {
-            provider: AiProviderKind::AnthropicApi,
-            model: "claude-sonnet-4-5".to_string(),
-            base_url: Some(mock_base),
-            ..Default::default()
-        };
-        let r3 = client
-            .chat_with_tools(&anthropic, Some("sk-ant-test"), &msgs, &[])
-            .await
-            .expect("anthropic call");
-        assert_eq!(r3.content, "hi from claude");
+            .unwrap();
+        assert_eq!(result.content, "hi from custom provider");
     }
 
     #[test]

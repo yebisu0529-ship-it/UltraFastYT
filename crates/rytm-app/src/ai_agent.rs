@@ -144,6 +144,7 @@ pub fn build_system_prompt() -> String {
         "Playlists (YouTube Music cloud & local): When asked to build a playlist from a mood, artist, genre, or topic prompt, first search real tracks with `search_music` or `get_charts`, collect concrete `video_ids`, and call `create_playlist` with those `video_ids`. Use `target: \"youtube_cloud\"` when the user asks for a YouTube / cloud playlist and the account is signed in; if the account is signed out, explain that clearly (or offer/use `target: \"local\"` if appropriate) instead of pretending a cloud playlist was created.",
         HEADLESS_TOOLS,
         QUEUE_GUIDANCE,
+        mcp::PLAYLIST_CONFIRMATION_GUIDANCE,
         "Accuracy & security: Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language with what was actually executed.",
     ]
     .join("\n")
@@ -311,8 +312,9 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                     "privacy": {
                         "type": "string",
                         "enum": ["private", "unlisted", "public"],
-                        "description": "Privacy status for youtube_cloud playlists. Defaults to 'private'."
+                        "description": mcp::PLAYLIST_PRIVACY_DESCRIPTION
                     },
+
                     "video_ids": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -368,7 +370,8 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                         "enum": ["local", "youtube_cloud"],
                         "description": "Playlist storage target; defaults to 'local'."
                     },
-                    "set_video_id": { "type": "string", "description": "Optional YouTube setVideoId for cloud playlist removal." }
+                    "set_video_id": { "type": "string", "description": "Optional YouTube setVideoId for cloud playlist removal." },
+
                 },
                 "required": ["playlist_id", "track_id"]
             }),
@@ -379,7 +382,8 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "playlist_id": { "type": "string", "description": "Local playlist ID." }
+                    "playlist_id": { "type": "string", "description": "Local playlist ID." },
+
                 },
                 "required": ["playlist_id"]
             }),
@@ -394,7 +398,7 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                     "enabled": { "type": "boolean", "description": "Enable or bypass EQ." },
                     "preset": {
                         "type": "string",
-                        "description": "Named preset ('Flat', 'Harman Target', 'Audiophile Warm', 'Vocal Presence', 'Club Sub', 'Studio Monitor', 'Custom')."
+                        "description": mcp::EQ_PRESET_DESCRIPTION
                     },
                     "bands_db": {
                         "type": "array",
@@ -433,7 +437,7 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                     "album_art_adaptive_tint": { "type": "boolean" },
                     "custom_theme": {
                         "type": "object",
-                        "description": "Optional Custom Theme Extension fields (enabled, accent_hex, accent_secondary_hex, canvas_hex, surface_alpha, wallpaper_alpha, wallpaper_blur_px, wallpaper_fit, custom_css)."
+                        "description": mcp::CUSTOM_THEME_DESCRIPTION
                     }
                 }
             }),
@@ -546,6 +550,7 @@ where
                 normalized_base,
                 api_token,
                 call,
+                settings.confirm_destructive,
             )
             .await;
 
@@ -929,6 +934,7 @@ fn build_codex_system_prompt() -> String {
         "Operate UltraFastYT headlessly through the ultrafastyt MCP server.",
         HEADLESS_TOOLS,
         QUEUE_GUIDANCE,
+        mcp::PLAYLIST_CONFIRMATION_GUIDANCE,
         "Never call run_ai_task recursively. Never run shell commands or edit files when MCP tools can fulfill the user's request.",
         "Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language.",
     ]
@@ -973,8 +979,6 @@ fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> V
     args.push("mcp_servers.ultrafastyt.startup_timeout_sec=15".into());
     args.push("-c".into());
     args.push("mcp_servers.ultrafastyt.tool_timeout_sec=60".into());
-    args.push("-c".into());
-    args.push(r#"mcp_servers.ultrafastyt.default_tools_approval_mode="approve""#.into());
     args.push("-".into());
     args
 }
@@ -1343,8 +1347,18 @@ async fn execute_tool_call(
     base_url: &str,
     api_token: &str,
     call: &AiToolCall,
+    confirm_destructive: bool,
 ) -> Result<Value, String> {
     let args = &call.arguments;
+    if confirm_destructive
+        && let Some(message) = mcp::playlist_confirmation_message(
+            &call.name,
+            opt_str(args, "target"),
+            opt_str(args, "privacy"),
+        )
+    {
+        return Err(message);
+    }
     match call.name.as_str() {
         "search_music" => {
             let query = req_str(args, "query")?;
@@ -1770,7 +1784,7 @@ async fn execute_list_playlists(
             match local_request(
                 http,
                 Method::GET,
-                &format!("{base_url}/api/music/cloud/playlists"),
+                &format!("{base_url}/api/library/cloud-playlists"),
                 api_token,
                 &[],
                 None,
@@ -1846,7 +1860,7 @@ async fn execute_create_playlist(
             local_request(
                 http,
                 Method::POST,
-                &format!("{base_url}/api/music/cloud/playlists"),
+                &format!("{base_url}/api/library/cloud-playlists"),
                 api_token,
                 &[],
                 Some(body),
@@ -1897,7 +1911,7 @@ async fn execute_add_to_playlist(
             local_request(
                 http,
                 Method::POST,
-                &format!("{base_url}/api/music/cloud/playlists/{encoded_pid}/tracks"),
+                &format!("{base_url}/api/library/cloud-playlists/{encoded_pid}/tracks"),
                 api_token,
                 &[],
                 Some(json!({ "video_ids": video_ids })),
@@ -1951,7 +1965,9 @@ async fn execute_remove_from_playlist(
             local_request(
                 http,
                 Method::DELETE,
-                &format!("{base_url}/api/music/cloud/playlists/{encoded_pid}/tracks/{encoded_tid}"),
+                &format!(
+                    "{base_url}/api/library/cloud-playlists/{encoded_pid}/tracks/{encoded_tid}"
+                ),
                 api_token,
                 &params,
                 None,
@@ -1981,6 +1997,9 @@ async fn execute_set_eq(
     api_token: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    let explicit_bands =
+        mcp::parse_eq_bands(args.get("bands_db")).map_err(ToolError::into_message)?;
+    let preset = opt_str(args, "preset");
     let state_val = local_request(
         http,
         Method::GET,
@@ -1996,26 +2015,11 @@ async fn execute_set_eq(
         .map(|snap| snap.eq)
         .unwrap_or_default();
 
-    let explicit_bands = args
-        .get("bands_db")
-        .and_then(Value::as_array)
-        .filter(|arr| arr.len() == 10);
-
-    if let Some(preset) = opt_str(args, "preset") {
-        eq.preset = preset.to_string();
-        if explicit_bands.is_none()
-            && let Some(curve) = eq_preset_bands(preset)
-        {
-            eq.bands_db = curve;
-        }
-    }
-    if let Some(arr) = explicit_bands {
-        for (idx, item) in arr.iter().enumerate() {
-            if let Some(db) = item.as_f64() {
-                eq.bands_db[idx] = (db as f32).clamp(-12.0, 12.0);
-            }
-        }
-        if opt_str(args, "preset").is_none() {
+    mcp::apply_eq_preset(&mut eq, preset, explicit_bands.is_some())
+        .map_err(ToolError::into_message)?;
+    if let Some(bands) = explicit_bands {
+        eq.bands_db = bands.map(|db| db.clamp(-12.0, 12.0));
+        if preset.is_none() {
             eq.preset = "Custom".to_string();
         }
     }
@@ -2063,6 +2067,8 @@ async fn execute_set_theme(
     api_token: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    let custom_patch =
+        mcp::custom_theme_patch(args.get("custom_theme")).map_err(ToolError::into_message)?;
     let settings_val = local_request(
         http,
         Method::GET,
@@ -2086,9 +2092,8 @@ async fn execute_set_theme(
     if let Some(tint) = args.get("album_art_adaptive_tint").and_then(Value::as_bool) {
         config.album_art_adaptive_tint = tint;
     }
-    if let Some(custom_obj) = args.get("custom_theme").and_then(Value::as_object) {
-        let mut merged =
-            serde_json::to_value(&config.custom_theme).map_err(|e| e.to_string())?;
+    if let Some(custom_obj) = custom_patch {
+        let mut merged = serde_json::to_value(&config.custom_theme).map_err(|e| e.to_string())?;
         if let Some(target_map) = merged.as_object_mut() {
             for (k, v) in custom_obj {
                 target_map.insert(k.clone(), v.clone());
@@ -2260,18 +2265,6 @@ fn normalize_privacy(raw: &str) -> &'static str {
     }
 }
 
-fn eq_preset_bands(name: &str) -> Option<[f32; 10]> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "flat" => Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-        "harman target" => Some([3.5, 2.5, 1.0, -0.5, -0.5, 0.0, 1.0, 2.2, 2.5, 1.0]),
-        "audiophile warm" => Some([2.2, 2.8, 1.6, 0.4, -0.4, 0.2, 1.2, 1.8, 1.4, 0.8]),
-        "vocal presence" => Some([-1.0, -0.5, 0.2, 1.4, 2.8, 3.4, 2.6, 1.2, 0.4, 0.0]),
-        "club sub" => Some([5.8, 4.6, 2.4, 0.4, -1.2, -0.6, 0.8, 1.8, 2.6, 2.0]),
-        "studio monitor" => Some([0.6, 0.4, 0.0, -0.2, 0.0, 0.2, 0.6, 0.8, 0.5, 0.3]),
-        _ => None,
-    }
-}
-
 fn encode_path_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
@@ -2390,6 +2383,10 @@ mod tests {
         assert!(props.get("privacy").is_some());
         assert!(props.get("video_ids").is_some());
         assert!(props.get("queries").is_some());
+        for name in ["create_playlist", "remove_from_playlist", "delete_playlist"] {
+            let spec = specs.iter().find(|spec| spec.name == name).unwrap();
+            assert!(spec.parameters["properties"].get("confirmed").is_none());
+        }
     }
 
     #[tokio::test]
@@ -2405,6 +2402,7 @@ mod tests {
                 name: "enqueue_tracks".to_string(),
                 arguments: json!({ "queries": ["Nujabes"], "play_now": true, "clear_first": true }),
             },
+            true,
         )
         .await
         .unwrap();
@@ -2451,8 +2449,9 @@ mod tests {
                 &AiToolCall {
                     id: name.to_string(),
                     name: name.to_string(),
-                    arguments: json!({ "action": "click" }),
+                    arguments: json!({ "type": "click", "selector": "#cfgYtdlp" }),
                 },
+                true,
             )
             .await
             .unwrap_err();
@@ -2462,6 +2461,221 @@ mod tests {
             );
         }
         assert!(state.calls.lock().is_empty());
+    }
+
+    async fn call_test_tool(
+        base_url: &str,
+        name: &str,
+        args: Value,
+        confirm: bool,
+    ) -> Result<Value, String> {
+        execute_tool_call(
+            &Client::builder().no_proxy().build().unwrap(),
+            base_url,
+            "mock-tok",
+            &AiToolCall {
+                id: "test-call".to_string(),
+                name: name.to_string(),
+                arguments: args,
+            },
+            confirm,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn list_cloud_playlists_uses_library_read_route() {
+        let (base_url, _) = mcp::tests::spawn_mock_server().await;
+        let result = call_test_tool(
+            &base_url,
+            "list_playlists",
+            json!({ "target": "youtube_cloud" }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["auth_status"]["signed_in"], true);
+        assert_eq!(
+            result["youtube_cloud_playlists"],
+            json!([{ "id": "PL_CLOUD_1", "title": "Chill Beats" }])
+        );
+        assert!(result.get("youtube_cloud_error").is_none());
+    }
+
+    #[tokio::test]
+    async fn create_cloud_playlist_uses_library_route_and_payload() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        let result = call_test_tool(
+            &base_url,
+            "create_playlist",
+            json!({
+                "target": "youtube_cloud", "name": "Chill Beats", "description": "Evening mix",
+                "privacy": "PRIVATE", "video_ids": ["v1"], "queries": ["Nujabes"],
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["id"], "PL_CLOUD_1");
+        assert_eq!(
+            *state.calls.lock(),
+            vec![(
+                "cloud-playlists".to_string(),
+                json!({
+                    "title": "Chill Beats", "description": "Evening mix", "privacy": "private",
+                    "video_ids": ["v1", "vid_nujabes_1"],
+                })
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn add_cloud_playlist_tracks_uses_library_route_and_video_ids() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        let result = call_test_tool(
+            &base_url,
+            "add_to_playlist",
+            json!({
+                "target": "youtube_cloud", "playlist_id": "cloud/list", "video_ids": ["v1", "v2"],
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["added"], 2);
+        assert_eq!(result["items"][0]["set_video_id"], "set/1");
+        assert_eq!(
+            *state.calls.lock(),
+            vec![(
+                "cloud-add".to_string(),
+                json!({
+                    "id": "cloud/list", "body": { "video_ids": ["v1", "v2"] },
+                })
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_cloud_playlist_track_uses_library_route_and_optional_set_video_id() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        for set_id in [None, Some("set/1 +&")] {
+            let result = call_test_tool(
+                &base_url,
+                "remove_from_playlist",
+                json!({
+                    "target": "youtube_cloud", "playlist_id": "cloud/list", "track_id": "v/1",
+                    "set_video_id": set_id,
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, json!({ "ok": true }));
+            assert_eq!(
+                state.calls.lock().pop(),
+                Some((
+                    "cloud-remove".to_string(),
+                    json!({
+                        "id": "cloud/list", "video_id": "v/1", "set_video_id": set_id,
+                    })
+                ))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn playlist_confirmation_setting_controls_mutations() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        for (tool, args) in mcp::tests::guarded_playlist_calls() {
+            for flag in [
+                None,
+                Some(json!(false)),
+                Some(json!("true")),
+                Some(json!(true)),
+            ] {
+                let mut unconfirmed = args.clone();
+                if let Some(flag) = flag {
+                    unconfirmed["confirmed"] = flag;
+                }
+                let error = call_test_tool(&base_url, tool, unconfirmed, true)
+                    .await
+                    .unwrap_err();
+                assert!(error.contains("AI Settings blocks this action"), "{error}");
+                assert!(state.calls.lock().is_empty());
+            }
+
+            call_test_tool(&base_url, tool, args, false).await.unwrap();
+            assert_eq!(state.calls.lock().drain(..).count(), 1);
+        }
+
+        call_test_tool(
+            &base_url,
+            "remove_from_playlist",
+            json!({ "playlist_id": "local-1", "track_id": "v1" }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.calls.lock()[0].0, "local-remove");
+    }
+
+    #[tokio::test]
+    async fn set_eq_applies_canonical_preset_bands() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        for preset in ["Harman Target", "harman_target"] {
+            call_test_tool(&base_url, "set_eq", json!({ "preset": preset }), true)
+                .await
+                .unwrap();
+            let (name, payload) = state.calls.lock().pop().unwrap();
+            assert_eq!(name, "set-eq");
+            let eq: EqSettings = serde_json::from_value(payload).unwrap();
+            assert_eq!(eq.preset, "Harman Target");
+            assert_eq!(
+                eq.bands_db,
+                [3.5, 2.5, 1.0, -0.5, -0.5, 0.0, 1.0, 2.2, 2.5, 1.0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_eq_rejects_unknown_preset_without_explicit_bands() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        let error = call_test_tool(&base_url, "set_eq", json!({ "preset": "Missing" }), true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("unknown EQ preset"), "{error}");
+        assert!(state.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_theme_rejects_custom_css_before_setting_write() {
+        let (base_url, state) = mcp::tests::spawn_mock_server().await;
+        for key in ["custom_css", "CuStOm_CsS"] {
+            let error = call_test_tool(
+                &base_url,
+                "set_theme",
+                json!({
+                    "theme": "tokyo-rain", "custom_theme": { (key): "body {}" },
+                }),
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("custom_css"), "{error}");
+        }
+        assert!(state.calls.lock().is_empty());
+        let result = call_test_tool(
+            &base_url,
+            "set_theme",
+            json!({
+                "theme": "tokyo-rain", "custom_theme": { "enabled": true },
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["theme"], "tokyo-rain");
+        assert_eq!(result["custom_theme"]["enabled"], true);
     }
 
     #[test]
@@ -2623,7 +2837,7 @@ mod tests {
 
         let client = AiClient::new(Client::new());
         let settings = AiProviderSettings {
-            provider: AiProviderKind::OpenAiApi,
+            provider: AiProviderKind::CustomOpenAiCompatible,
             model: "gpt-4.1-mini".to_string(),
             base_url: Some(format!("{ai_base}/v1")),
             max_steps: 4,
@@ -2645,7 +2859,7 @@ mod tests {
         .expect("agent loop completes");
 
         assert_eq!(result.tool_calls_executed, 1);
-        assert_eq!(result.provider, "openai_api");
+        assert_eq!(result.provider, "custom_openai_compatible");
         assert_eq!(result.model, "gpt-4.1-mini");
         assert_eq!(result.reply, "Playback is stopped on the music axis.");
         assert_eq!(result.steps.len(), 3);
@@ -2739,16 +2953,21 @@ mod tests {
         assert!(joined.iter().any(|a| a.contains("mcp_servers.ultrafastyt.command=")));
         assert!(joined.iter().any(|a| a.contains("RYTM_MCP_URL")));
         assert!(joined.iter().any(|a| a.contains("RYTM_MCP_TOKEN")));
-        assert!(joined
-            .iter()
-            .any(|a| a == r#"mcp_servers.ultrafastyt.default_tools_approval_mode="approve""#));
-        assert!(joined
-            .iter()
-            .any(|a| a == r#"mcp_servers.ultrafastyt.args=["mcp","--no-ui-tools"]"#));
+        assert!(
+            !joined
+                .iter()
+                .any(|a| a.contains("default_tools_approval_mode"))
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|a| a == r#"mcp_servers.ultrafastyt.args=["mcp","--no-ui-tools"]"#)
+        );
         assert_eq!(joined.last().map(String::as_str), Some("-"));
 
         let prompt = build_codex_system_prompt();
         assert!(prompt.contains("enqueue_tracks"));
+        assert!(prompt.contains("directly in the UI"));
         assert!(!prompt.contains("ui_snapshot"));
         assert!(!prompt.contains("ui_act"));
     }
