@@ -2113,6 +2113,7 @@ impl AudioEngine {
         let mut stream_guard = self.inner.stream.lock();
         let preferred_id = self.inner.active_device_id.read().clone();
         let was_exclusive = self.begin_output_switch(&mut stream_guard);
+        *self.inner.stream_error.lock() = None;
         let target = preferred_id.as_deref();
         let rate_override = (!was_exclusive
             && self.inner.status.load(Ordering::Acquire) != STATUS_STOPPED)
@@ -2212,6 +2213,7 @@ impl AudioEngine {
                         .store(true, Ordering::Release);
                     self.inner.headless.store(false, Ordering::Release);
                     *self.inner.exclusive_stream.lock() = Some(handle);
+                    *self.inner.stream_error.lock() = None;
                     self.inner.output_switching.store(false, Ordering::Release);
                     return Ok((resolved_name, true));
                 }
@@ -2240,7 +2242,6 @@ impl AudioEngine {
         self.inner.clock_enabled.store(false, Ordering::Release);
         *stream = None;
         *self.inner.exclusive_stream.lock() = None;
-        *self.inner.stream_error.lock() = None;
         self.inner
             .wasapi_exclusive_active
             .swap(false, Ordering::AcqRel)
@@ -2278,6 +2279,7 @@ impl AudioEngine {
         *self.inner.output_format_label.write() = output.format;
         *self.inner.shared_backend_label.write() = output.backend;
         self.inner.headless.store(false, Ordering::Release);
+        *self.inner.stream_error.lock() = None;
         *stream = Some(output.stream);
         self.inner.output_switching.store(false, Ordering::Release);
         output.name
@@ -3461,5 +3463,24 @@ mod tests {
         let played = render_stereo(&engine.inner, &mut out);
         assert_eq!(played, 0);
         assert_eq!(engine.inner.status.load(Ordering::Acquire), STATUS_STOPPED);
+    }
+
+    #[test]
+    fn headless_switch_preserves_stream_error_while_recovery_clears_it() {
+        let engine = manually_clocked_engine();
+        *engine.inner.stream_error.lock() = Some("stale stream failure".to_string());
+        {
+            let mut stream_guard = engine.inner.stream.lock();
+            engine.begin_output_switch(&mut stream_guard);
+            engine.install_headless_output();
+        }
+        assert_eq!(
+            engine.take_stream_error().as_deref(),
+            Some("stale stream failure")
+        );
+
+        *engine.inner.stream_error.lock() = Some("exclusive device invalidated".to_string());
+        let _ = engine.recover_output_stream();
+        assert!(engine.take_stream_error().is_none());
     }
 }
