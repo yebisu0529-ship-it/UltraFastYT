@@ -8,7 +8,7 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
     app::UltraFastApp,
-    components::SHORTCUT_CONTEXT,
+    components::{SHORTCUT_CONTEXT, loading},
     http_client::image_url,
     i18n::Text,
     icons::{IconName, icon},
@@ -396,40 +396,49 @@ pub fn render(
         .child(mood_row);
 
     if loading && feed.is_none() {
-        return page.child(
-            div()
-                .p_6()
-                .rounded(radius_lg)
-                .bg(bg_elevated)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .child(icon(IconName::Sparkles).size(px(14.0)).text_color(accent))
-                        .child(app.store.tr(Text::Loading)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .children((0..6).map(|_| {
-                            div()
-                                .w(px(320.0))
-                                .h(px(96.0))
-                                .rounded(radius_lg)
-                                .bg(bg_panel)
-                        })),
-                ),
+        let phase = app.store.anim_phase;
+        let is_ja = app.store.t("", "1") == "1";
+        let sub = loading::rotating_message(
+            phase,
+            is_ja,
+            &[
+                ("Digging up unheard gems for you…", "まだ見ぬ名曲を発掘しています…"),
+                ("Blending moods and taste bridges…", "ムードに合うミックスを組み立て中…"),
+                ("Almost ready to spin!", "まもなく一覧が届きます！"),
+            ],
         );
+        return page
+            .child(loading::loading_stage_card(
+                phase,
+                &palette,
+                app.store.t("Discovery Lab", "ディスカバリー・ラボ"),
+                sub,
+            ))
+            .child(
+                div()
+                    .p_5()
+                    .rounded(radius_lg)
+                    .bg(bg_elevated)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .children((0..6).map(|idx| {
+                                loading::shimmer_rect(
+                                    phase,
+                                    idx as f32 * 0.45,
+                                    palette.panel,
+                                    palette.accent,
+                                    Some(320.0),
+                                    96.0,
+                                    8.0,
+                                )
+                            })),
+                    ),
+            );
     }
 
     let data = feed.unwrap_or_default();
@@ -507,9 +516,23 @@ pub fn render(
                                 .when(loading, |r| {
                                     r.child(
                                         div()
-                                            .text_xs()
-                                            .text_color(accent)
-                                            .child(app.store.tr(Text::Loading)),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(loading::bouncy_eq_bars(
+                                                app.store.anim_phase,
+                                                palette.accent,
+                                                palette.secondary_accent,
+                                                4,
+                                                22.0,
+                                                14.0,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(accent)
+                                                    .child(app.store.tr(Text::Loading)),
+                                            ),
                                     )
                                 }),
                         )

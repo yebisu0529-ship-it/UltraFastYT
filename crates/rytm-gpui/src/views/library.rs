@@ -17,9 +17,10 @@ use rytm_server::{BackendError, EnqueueRequest, ExportFormat};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
+    components::loading,
     i18n::Text,
     state::LibraryTab,
-    theme::{mix_accent, theme},
+    theme::{RytmThemePalette, mix_accent, theme},
 };
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
@@ -34,7 +35,7 @@ struct LibraryUi {
     loading: bool,
 }
 
-fn refresh(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
+fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
     let tab = app.store.library_tab;
     let cloud = matches!(
         tab,
@@ -55,6 +56,7 @@ fn refresh(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
         state.loading = fetch;
         state.revision
     });
+    app.store.library_loading = fetch;
     if !fetch {
         return;
     }
@@ -128,6 +130,7 @@ fn refresh(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
                 return;
             }
             ui.update(cx, |state, _| state.loading = false);
+            app.store.library_loading = false;
             match result {
                 Ok(apply) => apply(app),
                 Err(error) => app.store.toast("error", error.to_string()),
@@ -1230,8 +1233,40 @@ pub fn render(
     ];
     let border = cx.theme().border;
     let loading = ui.read(cx).loading;
+    let palette = RytmThemePalette::resolve(&app.store.config, None);
+    let is_ja = app.store.t("", "1") == "1";
     let body = if loading {
-        empty(app.store.t("Loading…", "読み込み中…"), cx)
+        let sub = loading::rotating_message(
+            app.store.anim_phase,
+            is_ja,
+            &[
+                ("Fetching saved tracks & playlists…", "お気に入りやプレイリストを読み込み中…"),
+                ("Syncing cloud library shelves…", "ライブラリを整理しています…"),
+            ],
+        );
+        div()
+            .flex_1()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(loading::loading_stage_card(
+                app.store.anim_phase,
+                &palette,
+                app.store.t("Opening Library", "ライブラリを開いています"),
+                sub,
+            ))
+            .children((0..5).map(|idx| {
+                loading::shimmer_rect(
+                    app.store.anim_phase,
+                    idx as f32 * 0.4,
+                    palette.panel,
+                    palette.accent,
+                    None,
+                    44.0,
+                    6.0,
+                )
+            }))
     } else {
         match tab {
             LibraryTab::Liked => liked(app, &ui, cx),

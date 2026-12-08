@@ -27,14 +27,24 @@ use rytm_server::{BackendResult, PlayRequest, RytmBackend};
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
-    http_client::image_url,
+    components::loading,
+    http_client::{card_thumbnail_url, image_url},
     i18n::Text,
+    icons::IconName,
     state::YtView,
+    theme::RytmThemePalette,
     video::{
         StubVideoEngine, VideoBackendKind, create_native_video_engine,
         next_sponsor_skip_target, select_video_format_for_quality, stream_endpoint,
     },
 };
+
+fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
+    let state = &app.store.playback;
+    let art = (state.current_track.is_some() || state.current_video.is_some())
+        .then_some(&state.palette);
+    RytmThemePalette::resolve(&app.store.config, art)
+}
 
 const QUALITIES: [&str; 7] = ["auto", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
 const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -491,8 +501,46 @@ fn home(
             })),
         );
     }
+    let palette = current_palette(app);
+    let is_ja = app.store.t("", "1") == "1";
+    if app.store.yt_home_loading && app.store.yt_home.is_none() {
+        return content.child(loading::youtube_skeleton_grid(
+            app.store.anim_phase,
+            &palette,
+            is_ja,
+            app.store.t("Tuning up YouTube Home", "YouTube ホームを準備中"),
+            12,
+        ));
+    }
     content.when(app.store.yt_home_loading, |content| {
-        content.child(div().py_3().child(app.store.tr(Text::Loading)))
+        content.child(
+            div().py_3().flex().items_center().child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_full()
+                    .bg(rgb(palette.elevated))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(loading::bouncy_eq_bars(
+                        app.store.anim_phase,
+                        palette.accent,
+                        palette.secondary_accent,
+                        5,
+                        32.0,
+                        18.0,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.secondary_text))
+                            .child(app.store.t("Fetching more videos…", "もっと動画を探しています…")),
+                    ),
+            ),
+        )
     })
 }
 
@@ -504,6 +552,7 @@ fn grid<'a>(
     removable: bool,
     cx: &Context<UltraFastApp>,
 ) -> Div {
+    let palette = current_palette(app);
     div().flex().flex_wrap().gap_3().children(
         videos
             .filter(|video| !app.store.cinema_hide_shorts || !video.is_short)
@@ -511,9 +560,12 @@ fn grid<'a>(
             .map(|(index, video)| {
                 let item = video.clone();
                 let progress = ui.read(cx).progress.get(&video.id).copied();
-                let thumbnail = image_url(&video.thumbnail_url);
+                let thumbnail = card_thumbnail_url(&video.thumbnail_url);
                 let channel = video.channel.clone();
                 let duration = time(video.duration_ms);
+                let thumb_bg = palette.well;
+                let thumb_border = palette.border;
+                let thumb_accent = palette.accent;
                 let card =
                     div()
                         .id(format!("youtube-card-{section}-{index}"))
@@ -522,7 +574,7 @@ fn grid<'a>(
                         .overflow_hidden()
                         .border_1()
                         .border_color(cx.theme().border)
-                        .hover(|card| card.bg(cx.theme().accent))
+                        .hover(|card| card.bg(cx.theme().secondary).border_color(cx.theme().primary))
                         .on_click(cx.listener(move |app, _, window, cx| {
                             play_video(
                                 app,
@@ -537,9 +589,19 @@ fn grid<'a>(
                                 .relative()
                                 .w_full()
                                 .h(px(126.0))
-                                .bg(rgb(0x10151f))
+                                .bg(cx.theme().secondary)
                                 .children(thumbnail.map(|source| {
-                                    img(source).size_full().object_fit(ObjectFit::Cover)
+                                    img(source)
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover)
+                                        .with_loading(move || {
+                                            loading::thumb_placeholder(
+                                                thumb_bg,
+                                                thumb_border,
+                                                thumb_accent,
+                                                IconName::Clapperboard,
+                                            )
+                                        })
                                 }))
                                 .when(video.duration_ms > 0, |thumb| {
                                     thumb.child(
@@ -795,6 +857,17 @@ fn play_video(
         }
         return;
     }
+    let requested_id = video.id.clone();
+    // Transition optimistically so Cinema opens immediately with cute loading feedback.
+    app.store.axis = AppAxis::YouTube;
+    app.store.yt_view = YtView::Cinema;
+    app.store.playback.axis = AppAxis::YouTube;
+    app.store.playback.current_video = Some(video.clone());
+    app.store.playback.status = PlaybackStatus::Loading;
+    app.store.playback.position_ms = progress.unwrap_or(0);
+    app.store.playback.duration_ms = video.duration_ms;
+    app.store.yt_watch_loading = true;
+    cx.notify();
     app.run_backend(
         move |backend| {
             let request = PlayRequest {
@@ -805,9 +878,11 @@ fn play_video(
             };
             async move { backend.play(request).await }
         },
-        |app, snapshot, _| {
-            app.store.set_playback(snapshot);
-            app.store.yt_view = YtView::Cinema;
+        move |app, snapshot, _| {
+            if current_id(app) == Some(requested_id.as_str()) {
+                app.store.set_playback(snapshot);
+                app.store.yt_view = YtView::Cinema;
+            }
         },
         cx,
     );
@@ -1373,7 +1448,7 @@ fn stage(
                     .inset_0()
                     .size_full()
                     .object_fit(ObjectFit::Contain)
-                    .opacity(0.38)
+                    .opacity(0.45)
             }));
         }
     } else {
@@ -1386,7 +1461,44 @@ fn stage(
                 .opacity(0.52)
         }));
     }
-    if let Some(status) = status {
+    let palette = current_palette(app);
+    let is_ja = app.store.t("", "1") == "1";
+    let show_cute_loader = !audio_only
+        && error.is_none()
+        && playback_error.is_none()
+        && app.store.playback.video_mode != Some(CinemaVideoMode::MuxedBrowser)
+        && status.is_some();
+    if show_cute_loader {
+        let subtitle = loading::rotating_message(
+            app.store.anim_phase,
+            is_ja,
+            &[
+                ("Tuning 4K streams & Opus audio…", "4K 映像と高音質オーディオを準備中…"),
+                ("Syncing Cinema timeline…", "シネマステージと音声を同期中…"),
+                ("Almost showtime!", "まもなく幕が上がります！"),
+            ],
+        );
+        content = content.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    div()
+                        .w(px(390.0))
+                        .max_w_full()
+                        .child(loading::loading_stage_card(
+                            app.store.anim_phase,
+                            &palette,
+                            video.title.clone(),
+                            subtitle,
+                        )),
+                ),
+        );
+    } else if let Some(status) = status {
         content = content.child(
             div()
                 .absolute()
@@ -1412,7 +1524,13 @@ fn stage(
         canvas(
             move |mut bounds, window, cx| {
                 let clip = window.content_mask().bounds;
-                if !show_native || bounds.intersect(&clip) != bounds {
+                let clipped = if native_child {
+                    bounds.intersect(&clip) != bounds
+                } else {
+                    let visible = bounds.intersect(&clip);
+                    visible.size.width <= Pixels::ZERO || visible.size.height <= Pixels::ZERO
+                };
+                if !show_native || clipped {
                     bounds.size = size(Pixels::ZERO, Pixels::ZERO);
                 }
                 let _ = view.update(cx, |app, _| {

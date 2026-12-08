@@ -10,7 +10,7 @@ use rytm_server::EnqueueRequest;
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::SHORTCUT_CONTEXT,
+    components::{SHORTCUT_CONTEXT, loading},
     http_client::image_url,
     i18n::Text,
     icons::{IconName, icon},
@@ -90,6 +90,8 @@ fn render_scrub_canvas(
     let wave_idle = rgb(palette.muted_text).alpha(0.28);
     let fg = rgb(palette.foreground);
     let is_playing = app.store.playback.status == PlaybackStatus::Playing;
+    let is_loading = app.store.playback.status == PlaybackStatus::Loading;
+    let anim_phase = app.store.anim_phase;
     let spectrum_peak = app.store.spectrum.peak;
     let media_seed: u64 = app
         .store
@@ -214,6 +216,16 @@ fn render_scrub_canvas(
                     ),
                     px(rail_h * 0.5),
                     accent,
+                ));
+            } else if is_loading {
+                let pos = (anim_phase * 0.72).rem_euclid(1.0);
+                let bounce = if pos < 0.5 { pos * 2.0 } else { (1.0 - pos) * 2.0 };
+                let pulse_w = (w * 0.24).clamp(24.0, w);
+                let px0 = f32::from(bounds.origin.x) + bounce * (w - pulse_w).max(0.0);
+                window.paint_quad(rounded_quad(
+                    Bounds::new(point(px(px0), rail_y), size(px(pulse_w), px(rail_h))),
+                    px(rail_h * 0.5),
+                    accent.alpha(0.85),
                 ));
             }
 
@@ -488,7 +500,9 @@ pub fn render(
     let radius_lg = px(palette.radius_large.max(8) as f32);
 
     let pb = &app.store.playback;
-    let is_playing = matches!(pb.status, PlaybackStatus::Playing | PlaybackStatus::Loading);
+    let is_playing = pb.status == PlaybackStatus::Playing;
+    let is_playback_loading = pb.status == PlaybackStatus::Loading;
+    let anim_phase = app.store.anim_phase;
     let current_track = pb.current_track.clone();
     let current_video = pb.current_video.clone();
     let media_title = current_track
@@ -813,14 +827,25 @@ pub fn render(
                                 cx,
                             );
                         }))
-                        .child(
+                        .child(if is_playback_loading {
+                            loading::bouncy_eq_bars(
+                                anim_phase,
+                                palette.on_accent,
+                                palette.on_accent,
+                                3,
+                                18.0,
+                                14.0,
+                            )
+                            .into_any_element()
+                        } else {
                             icon(if is_playing {
                                 IconName::Pause
                             } else {
                                 IconName::Play
                             })
-                            .size(px(16.0)),
-                        ),
+                            .size(px(16.0))
+                            .into_any_element()
+                        }),
                 )
                 .child(
                     div()

@@ -1,4 +1,5 @@
 pub mod dock;
+pub mod loading;
 pub mod sidebar;
 pub mod titlebar;
 

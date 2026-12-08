@@ -8,9 +8,8 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
-    components::SHORTCUT_CONTEXT,
-    http_client::image_url,
-    i18n::Text,
+    components::{SHORTCUT_CONTEXT, loading},
+    http_client::{card_thumbnail_url, image_url},
     icons::{IconName, icon},
     state::{MusicView, YtView},
     theme::RytmThemePalette,
@@ -232,7 +231,17 @@ fn render_quick_pick_row(
                 .justify_center()
                 .map(|el| {
                     if let Some(url) = art {
-                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                        let w = palette.well;
+                        let b = palette.border;
+                        let a = palette.accent;
+                        el.child(
+                            img(url)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .with_loading(move || {
+                                    loading::thumb_placeholder(w, b, a, IconName::Music)
+                                }),
+                        )
                     } else {
                         el.child(icon(IconName::Music).size(px(15.0)).text_color(fg_muted))
                     }
@@ -378,7 +387,17 @@ fn render_track_card(
                 .justify_center()
                 .map(|el| {
                     if let Some(url) = art {
-                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                        let w = palette.well;
+                        let b = palette.border;
+                        let a = palette.accent;
+                        el.child(
+                            img(url)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .with_loading(move || {
+                                    loading::thumb_placeholder(w, b, a, IconName::Disc3)
+                                }),
+                        )
                     } else {
                         el.child(icon(IconName::Disc3).size(px(28.0)).text_color(fg_muted))
                     }
@@ -546,7 +565,17 @@ fn render_playlist_card(
                 .justify_center()
                 .map(|el| {
                     if let Some(url) = art {
-                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                        let w = palette.well;
+                        let b = palette.border;
+                        let a = palette.accent;
+                        el.child(
+                            img(url)
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .with_loading(move || {
+                                    loading::thumb_placeholder(w, b, a, IconName::ListMusic)
+                                }),
+                        )
                     } else {
                         el.child(icon(IconName::ListMusic).size(px(26.0)).text_color(fg_muted))
                     }
@@ -661,57 +690,167 @@ pub fn render(
         .child(header);
 
     if loading && home.is_none() {
+        let phase = app.store.anim_phase;
+        let is_ja = app.store.t("", "1") == "1";
+        let sub = loading::rotating_message(
+            phase,
+            is_ja,
+            &[
+                ("Spinning up your Quick Picks & mixes…", "今日のサウンドをセレクト中…"),
+                ("Warming up hi-fi 48 kHz studio feeds…", "高音質スタジオフィードを準備中…"),
+                ("Almost ready to play!", "まもなく再生の準備が整います！"),
+            ],
+        );
         let skeleton_bento = div()
             .flex()
-            .gap_4()
+            .flex_col()
+            .gap_5()
             .child(
                 div()
-                    .flex_1()
-                    .h(px(210.0))
-                    .rounded(radius_lg)
-                    .bg(bg_elevated)
-                    .border_1()
-                    .border_color(border)
-                    .p_5()
                     .flex()
-                    .items_center()
                     .gap_4()
-                    .child(div().w(px(120.0)).h(px(120.0)).rounded(radius_sm).bg(bg_panel))
                     .child(
                         div()
                             .flex_1()
+                            .h(px(210.0))
+                            .rounded(radius_lg)
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .p_5()
                             .flex()
                             .flex_col()
-                            .gap_2p5()
-                            .child(div().w(px(96.0)).h(px(14.0)).rounded_full().bg(accent.alpha(0.2)))
-                            .child(div().w(px(220.0)).h(px(22.0)).rounded(px(4.0)).bg(bg_panel))
-                            .child(div().w(px(160.0)).h(px(14.0)).rounded(px(4.0)).bg(bg_panel))
+                            .justify_between()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .text_color(fg_muted)
-                                    .child(icon(IconName::RefreshCw).size(px(13.0)).text_color(accent))
-                                    .child(app.store.tr(Text::Loading)),
-                            ),
+                                    .gap_4()
+                                    .child(loading::vinyl_sparkle_mascot(
+                                        phase,
+                                        palette.accent,
+                                        palette.secondary_accent,
+                                        92.0,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_base()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(fg)
+                                                            .child(app.store.t(
+                                                                "Curating Music Studio",
+                                                                "ミュージック・スタジオを準備中",
+                                                            )),
+                                                    )
+                                                    .child(loading::bouncy_eq_bars(
+                                                        phase,
+                                                        palette.accent,
+                                                        palette.secondary_accent,
+                                                        7,
+                                                        44.0,
+                                                        24.0,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg_muted)
+                                                    .child(sub),
+                                            )
+                                            .child(loading::shimmer_rect(
+                                                phase,
+                                                0.0,
+                                                palette.panel,
+                                                palette.accent,
+                                                Some(210.0),
+                                                18.0,
+                                                6.0,
+                                            ))
+                                            .child(loading::shimmer_rect(
+                                                phase,
+                                                0.4,
+                                                palette.panel,
+                                                palette.secondary_accent,
+                                                Some(150.0),
+                                                12.0,
+                                                6.0,
+                                            )),
+                                    ),
+                            )
+                            .child(loading::energy_progress_bar(
+                                phase,
+                                palette.accent,
+                                palette.secondary_accent,
+                                4.0,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w(px(360.0))
+                            .h(px(210.0))
+                            .rounded(radius_lg)
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children((0..4).map(|idx| {
+                                loading::shimmer_rect(
+                                    phase,
+                                    idx as f32 + 0.5,
+                                    palette.panel,
+                                    palette.accent,
+                                    None,
+                                    36.0,
+                                    6.0,
+                                )
+                            })),
                     ),
             )
-            .child(
+            .child(div().flex().flex_wrap().gap_3().children((0..5).map(|idx| {
                 div()
-                    .w(px(360.0))
-                    .h(px(210.0))
+                    .w(px(184.0))
+                    .p_2p5()
                     .rounded(radius_lg)
                     .bg(bg_elevated)
                     .border_1()
                     .border_color(border)
-                    .p_4()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children((0..4).map(|_| div().h(px(36.0)).rounded(radius_sm).bg(bg_panel))),
-            );
+                    .child(loading::shimmer_rect(
+                        phase,
+                        idx as f32 + 1.0,
+                        palette.well,
+                        palette.accent,
+                        None,
+                        148.0,
+                        6.0,
+                    ))
+                    .child(loading::shimmer_rect(
+                        phase,
+                        idx as f32 + 1.3,
+                        palette.panel,
+                        palette.secondary_accent,
+                        Some(132.0),
+                        12.0,
+                        4.0,
+                    ))
+            })));
         return content.child(skeleton_bento);
     }
 
@@ -1149,7 +1288,10 @@ pub fn render(
                             .gap_3()
                             .children(sec.items.iter().take(8).enumerate().map(|(i, vid)| {
                                 let v_play = vid.clone();
-                                let art = image_url(&vid.thumbnail_url);
+                                let art = card_thumbnail_url(&vid.thumbnail_url);
+                                let w = palette.well;
+                                let b = palette.border;
+                                let a = palette.accent;
                                 div()
                                     .id(gpui::ElementId::Name(
                                         format!("home-yt-{s_idx}-{i}").into(),
@@ -1180,7 +1322,15 @@ pub fn render(
                                                     el.child(
                                                         img(url)
                                                             .size_full()
-                                                            .object_fit(ObjectFit::Cover),
+                                                            .object_fit(ObjectFit::Cover)
+                                                            .with_loading(move || {
+                                                                loading::thumb_placeholder(
+                                                                    w,
+                                                                    b,
+                                                                    a,
+                                                                    IconName::Clapperboard,
+                                                                )
+                                                            }),
                                                     )
                                                 } else {
                                                     el

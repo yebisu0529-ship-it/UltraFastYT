@@ -16,6 +16,7 @@ use rytm_server::PlayRequest;
 
 use crate::{
     app::{ControlAction, UltraFastApp},
+    components::loading,
     i18n::Text,
     icons::{IconName, icon},
     state::{PlaybackCommand, VisualizerMode},
@@ -740,14 +741,52 @@ fn render_lyrics(
                 .line_height(px(31.0 * scale))
                 .child(plain),
         );
+    } else if has_track && bundle.is_none() {
+        let phase = store.anim_phase;
+        let is_ja = store.t("", "1") == "1";
+        let sub = loading::rotating_message(
+            phase,
+            is_ja,
+            &[
+                ("Searching synced lyrics & translations…", "同期歌詞と翻訳を探しています…"),
+                ("Aligning lyrics timing with audio…", "曲に合わせて歌詞をシンク中…"),
+            ],
+        );
+        lines = lines.child(
+            div()
+                .flex_1()
+                .min_h(px(120.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap_3()
+                .px_4()
+                .child(loading::loading_stage_card(
+                    phase,
+                    &p,
+                    store.t("Syncing Lyrics Stage", "歌詞ステージを準備中"),
+                    sub,
+                ))
+                .children([190.0_f32, 240.0, 165.0, 220.0].into_iter().enumerate().map(
+                    |(idx, w)| {
+                        loading::shimmer_rect(
+                            phase,
+                            idx as f32 * 0.45,
+                            p.well,
+                            p.accent,
+                            Some(w),
+                            16.0,
+                            6.0,
+                        )
+                    },
+                )),
+        );
     } else {
         let message = if !has_track {
             store.t(
                 "Play a track to see lyrics.",
                 "曲を再生すると歌詞が表示されます。",
             )
-        } else if bundle.is_none() {
-            store.tr(Text::Loading)
         } else {
             store.t(
                 "Lyrics are unavailable for this track.",

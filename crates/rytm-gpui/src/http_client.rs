@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::runtime::Handle;
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ENTRIES: usize = 256;
+const MAX_BYTES: usize = 96 * 1024 * 1024;
+const MAX_ENTRIES: usize = 512;
 static USER_AGENT: HeaderValue = HeaderValue::from_static(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 );
@@ -338,6 +338,26 @@ pub(crate) fn image_url(raw: &str) -> Option<String> {
     Some(url.into())
 }
 
+/// Downsize unauthenticated `i.ytimg.com` full-resolution card thumbnails to
+/// `mqdefault.jpg` (`320x180`) so wide grids use ~16x less decoded texture memory.
+pub(crate) fn card_thumbnail_url(raw: &str) -> Option<String> {
+    let mut url = Url::parse(raw).ok()?;
+    validate_external_url(&url).ok()?;
+    if url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("i.ytimg.com"))
+        && url.query().is_none()
+        && let Some(segments) = url.path_segments()
+    {
+        let parts: Vec<&str> = segments.collect();
+        if parts.len() == 3
+            && parts[0] == "vi"
+            && matches!(parts[2], "maxresdefault.jpg" | "sddefault.jpg")
+        {
+            url.set_path(&format!("/vi/{}/mqdefault.jpg", parts[1]));
+        }
+    }
+    Some(url.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +456,20 @@ mod tests {
         assert_eq!(cache.bytes, 1);
         cache.insert(a.clone(), image(7));
         assert!(cache.get(&a).is_none());
+    }
+
+    #[test]
+    fn card_thumbnail_url_downsizes_unsigned_ytimg_full_res() {
+        assert_eq!(
+            card_thumbnail_url("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg").as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+        assert_eq!(
+            card_thumbnail_url("https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg").as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+        let signed = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hq720.jpg?sqp=-oaymwEc";
+        assert_eq!(card_thumbnail_url(signed).as_deref(), Some(signed));
+        assert!(card_thumbnail_url("http://127.0.0.1/a.jpg").is_none());
     }
 }

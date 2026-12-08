@@ -8,7 +8,7 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
     app::UltraFastApp,
-    components::SHORTCUT_CONTEXT,
+    components::{SHORTCUT_CONTEXT, loading},
     http_client::image_url,
     i18n::Text,
     icons::{IconName, icon},
@@ -292,28 +292,46 @@ pub fn render(
         .child(country_bar);
 
     if loading && charts.is_none() {
-        return page.child(
-            div()
-                .p_6()
-                .rounded(radius_lg)
-                .bg(bg_elevated)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .child(icon(IconName::RefreshCw).size(px(13.0)).text_color(accent))
-                        .child(app.store.tr(Text::Loading)),
-                )
-                .children((0..6).map(|_| div().h(px(48.0)).rounded(radius_sm).bg(bg_panel))),
+        let phase = app.store.anim_phase;
+        let is_ja = app.store.t("", "1") == "1";
+        let sub = loading::rotating_message(
+            phase,
+            is_ja,
+            &[
+                ("Collecting trending tracks & charts…", "世界のトレンドチャートを集計中…"),
+                ("Loading genre highlights…", "人気ジャンルのランキングを取得中…"),
+                ("Almost there!", "まもなく表示されます！"),
+            ],
         );
+        return page
+            .child(loading::loading_stage_card(
+                phase,
+                &palette,
+                app.store.t("Exploring Charts", "チャートを読み込み中"),
+                sub,
+            ))
+            .child(
+                div()
+                    .p_5()
+                    .rounded(radius_lg)
+                    .bg(bg_elevated)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .children((0..6).map(|idx| {
+                        loading::shimmer_rect(
+                            phase,
+                            idx as f32 * 0.4,
+                            palette.panel,
+                            palette.accent,
+                            None,
+                            46.0,
+                            6.0,
+                        )
+                    })),
+            );
     }
 
     let data = charts.unwrap_or_default();
@@ -477,9 +495,23 @@ pub fn render(
                                 .when(loading, |r| {
                                     r.child(
                                         div()
-                                            .text_xs()
-                                            .text_color(accent)
-                                            .child(app.store.tr(Text::Loading)),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(loading::bouncy_eq_bars(
+                                                app.store.anim_phase,
+                                                palette.accent,
+                                                palette.secondary_accent,
+                                                4,
+                                                22.0,
+                                                14.0,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(accent)
+                                                    .child(app.store.tr(Text::Loading)),
+                                            ),
                                     )
                                 }),
                         )

@@ -214,6 +214,7 @@ pub struct AppStore {
     pub last_handoff: Option<HandoffPayload>,
     pub toasts: VecDeque<ToastItem>,
     pub playback_received_at: Instant,
+    pub anim_phase: f32,
     pub home_loading: bool,
     pub explore_loading: bool,
     pub discover_loading: bool,
@@ -349,6 +350,7 @@ impl AppStore {
             last_handoff: None,
             toasts: VecDeque::new(),
             playback_received_at: Instant::now(),
+            anim_phase: 0.0,
             home_loading: false,
             explore_loading: false,
             discover_loading: false,
@@ -379,6 +381,22 @@ impl AppStore {
 
     pub const fn t(&self, en: &'static str, ja: &'static str) -> &'static str {
         tr_pair(self.locale, en, ja)
+    }
+
+    pub fn step_anim_phase(&mut self, dt_secs: f32) {
+        self.anim_phase = (self.anim_phase + dt_secs.max(0.0)) % (std::f32::consts::TAU * 100.0);
+    }
+
+    pub fn is_loading_any(&self) -> bool {
+        matches!(self.playback.status, PlaybackStatus::Loading)
+            || self.home_loading
+            || self.explore_loading
+            || self.discover_loading
+            || self.library_loading
+            || self.yt_home_loading
+            || self.yt_watch_loading
+            || self.lyrics_loading_for.is_some()
+            || self.ai_busy
     }
 
     pub fn close_popovers(&mut self) {
@@ -601,5 +619,47 @@ impl PlaybackCommand {
             }
             Self::Axis(axis) => backend.switch_axis(axis).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppStore;
+    use crate::GpuiDesktopConfig;
+    use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, PlaybackStatus};
+
+    #[test]
+    fn anim_phase_wraps_and_loading_flag_tracks_pending_surfaces() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let backend = std::sync::Arc::new(rytm_server::MockBackend::new(std::env::temp_dir()));
+        let state = std::sync::Arc::new(rytm_server::ServerState::new(backend, "tok"));
+        let cfg = GpuiDesktopConfig {
+            runtime: rt.handle().clone(),
+            server_state: state,
+            data_dir: std::env::temp_dir(),
+            local_base_url: "http://127.0.0.1:0".into(),
+            initial_axis: AppAxis::Music,
+            initial_config: AppConfig::default(),
+            initial_mini: false,
+            no_tray: true,
+            on_open_auth: std::sync::Arc::new(|_| {}),
+            on_window_action: std::sync::Arc::new(|_| {}),
+            on_drop_files: std::sync::Arc::new(|_| {}),
+            stop_playback: std::sync::Arc::new(|| {}),
+        };
+        let mut store = AppStore::new(&cfg);
+        assert!(!store.is_loading_any());
+        store.yt_home_loading = true;
+        assert!(store.is_loading_any());
+        store.yt_home_loading = false;
+        store.set_playback(PlaybackSnapshot {
+            status: PlaybackStatus::Loading,
+            ..Default::default()
+        });
+        assert!(store.is_loading_any());
+        store.step_anim_phase(0.5);
+        assert!((store.anim_phase - 0.5).abs() < 1e-4);
+        store.step_anim_phase(700.0);
+        assert!(store.anim_phase >= 0.0 && store.anim_phase < std::f32::consts::TAU * 100.0);
     }
 }

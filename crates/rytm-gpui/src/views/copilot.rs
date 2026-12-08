@@ -24,8 +24,10 @@ use serde_json::{Value, json};
 
 use crate::{
     app::UltraFastApp,
+    components::loading,
     icons::{IconName, icon},
     state::{AiUiMessage, CopilotTab},
+    theme::RytmThemePalette,
 };
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
@@ -390,16 +392,24 @@ fn chat(
                 })
                 .child(message_stack(app, drawer, cx))
                 .when(app.store.ai_busy, |view| {
+                    let palette = RytmThemePalette::resolve(&app.store.config, None);
                     view.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_2p5()
                             .py_3()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(Spinner::new().small())
-                            .child(app.store.t("Working…", "処理中…")),
+                            .child(loading::bouncy_eq_bars(
+                                app.store.anim_phase,
+                                palette.accent,
+                                palette.secondary_accent,
+                                4,
+                                24.0,
+                                14.0,
+                            ))
+                            .child(app.store.t("Thinking up ideas…", "アイデアを組み立て中…")),
                     )
                 }),
         )

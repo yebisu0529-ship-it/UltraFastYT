@@ -35,8 +35,10 @@ use crate::{
 
 pub(crate) const NORMAL_SIZE: Size<Pixels> = size(px(1280.0), px(820.0));
 pub(crate) const MINI_SIZE: Size<Pixels> = size(px(360.0), px(112.0));
-const ARTWORK_CACHE_MAX_ENTRIES: usize = 192;
-const ARTWORK_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const ARTWORK_CACHE_MAX_ENTRIES: usize = 384;
+const ARTWORK_CACHE_MAX_BYTES: usize = 192 * 1024 * 1024;
+const ARTWORK_CACHE_HARD_MAX_ENTRIES: usize = 1024;
+const ARTWORK_CACHE_HARD_MAX_BYTES: usize = 512 * 1024 * 1024;
 const ARTWORK_CACHE_MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const ARTWORK_REJECTED_MAX: usize = 256;
 const WALLPAPER_MAX_WIDTH: u32 = 3840;
@@ -46,33 +48,55 @@ const WALLPAPER_MAX_HEIGHT: u32 = 2160;
 struct LruBudget {
     max_entries: usize,
     max_bytes: usize,
+    hard_max_entries: usize,
+    hard_max_bytes: usize,
     total_bytes: usize,
     tick: u64,
-    entries: HashMap<u64, (usize, u64)>,
+    entries: HashMap<u64, (usize, u64, u64)>,
 }
 
 impl LruBudget {
+    #[cfg(test)]
     fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self::new_with_hard(
+            max_entries,
+            max_bytes,
+            max_entries.saturating_mul(3),
+            max_bytes.saturating_mul(3),
+        )
+    }
+
+    fn new_with_hard(
+        max_entries: usize,
+        max_bytes: usize,
+        hard_max_entries: usize,
+        hard_max_bytes: usize,
+    ) -> Self {
         Self {
             max_entries,
             max_bytes,
+            hard_max_entries,
+            hard_max_bytes,
             total_bytes: 0,
             tick: 0,
             entries: HashMap::new(),
         }
     }
 
-    fn touch(&mut self, key: u64) {
+    fn touch(&mut self, key: u64, paint_gen: u64) {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         self.entries
             .entry(key)
-            .and_modify(|(_, last_used)| *last_used = tick)
-            .or_insert((0, tick));
+            .and_modify(|(_, last_used, last_gen)| {
+                *last_used = tick;
+                *last_gen = paint_gen;
+            })
+            .or_insert((0, tick, paint_gen));
     }
 
     fn set_bytes(&mut self, key: u64, bytes: usize) {
-        if let Some((old_bytes, _)) = self.entries.get_mut(&key) {
+        if let Some((old_bytes, _, _)) = self.entries.get_mut(&key) {
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(*old_bytes)
@@ -82,24 +106,41 @@ impl LruBudget {
     }
 
     fn remove(&mut self, key: u64) {
-        if let Some((old_bytes, _)) = self.entries.remove(&key) {
+        if let Some((old_bytes, _, _)) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
         }
     }
 
-    fn pop_evictions(&mut self, protect_key: u64) -> Vec<u64> {
+    fn pop_evictions(&mut self, protect_key: u64, current_paint_gen: u64) -> Vec<u64> {
         let mut evicted = Vec::new();
         while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
-            let victim = self
+            // Never evict entries painted in the active frame or previous 2 frames
+            // below the hard ceiling, eliminating wide-grid thumbnail thrashing.
+            let stale_victim = self
                 .entries
                 .iter()
-                .filter(|(k, _)| **k != protect_key)
-                .min_by_key(|(_, (_, last_used))| *last_used)
+                .filter(|(k, (_, _, gen_id))| {
+                    **k != protect_key && gen_id.saturating_add(2) < current_paint_gen
+                })
+                .min_by_key(|(_, (_, last_used, _))| *last_used)
                 .map(|(k, _)| *k);
+            let victim = stale_victim.or_else(|| {
+                if self.entries.len() > self.hard_max_entries
+                    || self.total_bytes > self.hard_max_bytes
+                {
+                    self.entries
+                        .iter()
+                        .filter(|(k, _)| **k != protect_key)
+                        .min_by_key(|(_, (_, last_used, _))| *last_used)
+                        .map(|(k, _)| *k)
+                } else {
+                    None
+                }
+            });
             let Some(victim) = victim else {
                 break;
             };
-            if let Some((bytes, _)) = self.entries.remove(&victim) {
+            if let Some((bytes, _, _)) = self.entries.remove(&victim) {
                 self.total_bytes = self.total_bytes.saturating_sub(bytes);
             }
             evicted.push(victim);
@@ -112,14 +153,21 @@ pub(crate) struct BoundedImageCache {
     items: HashMap<u64, ImageCacheItem>,
     budget: LruBudget,
     rejected: VecDeque<u64>,
+    paint_gen: u64,
 }
 
 impl BoundedImageCache {
     pub(crate) fn new(cx: &mut App) -> Entity<Self> {
         let cache = cx.new(|_| Self {
             items: HashMap::new(),
-            budget: LruBudget::new(ARTWORK_CACHE_MAX_ENTRIES, ARTWORK_CACHE_MAX_BYTES),
+            budget: LruBudget::new_with_hard(
+                ARTWORK_CACHE_MAX_ENTRIES,
+                ARTWORK_CACHE_MAX_BYTES,
+                ARTWORK_CACHE_HARD_MAX_ENTRIES,
+                ARTWORK_CACHE_HARD_MAX_BYTES,
+            ),
             rejected: VecDeque::new(),
+            paint_gen: 0,
         });
         cx.observe_release(&cache, |cache, cx| {
             for (_, item) in cache.items.drain() {
@@ -133,6 +181,10 @@ impl BoundedImageCache {
         })
         .detach();
         cache
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        self.paint_gen = self.paint_gen.saturating_add(1);
     }
 }
 
@@ -150,7 +202,7 @@ impl ImageCache for BoundedImageCache {
                 ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
             )))));
         }
-        self.budget.touch(key);
+        self.budget.touch(key, self.paint_gen);
         let result = self
             .items
             .entry(key)
@@ -173,7 +225,7 @@ impl ImageCache for BoundedImageCache {
             }
             self.budget.set_bytes(key, entry_bytes);
         }
-        for evicted_key in self.budget.pop_evictions(key) {
+        for evicted_key in self.budget.pop_evictions(key, self.paint_gen) {
             if let Some(item) = self.items.remove(&evicted_key)
                 && let Some(Ok(old_image)) = item.get()
             {
@@ -484,7 +536,7 @@ impl UltraFastApp {
         self.tasks.push(cx.spawn(async move |view, cx| {
             let mut last_tick = std::time::Instant::now();
             loop {
-                let (delay_ms, needs_spectrum) = cx
+                let (delay_ms, needs_spectrum, playing, loading_anim) = cx
                     .update(|cx| {
                         view.read_with(cx, |app, _| {
                             let playing = app.store.playback.status == PlaybackStatus::Playing;
@@ -492,16 +544,25 @@ impl UltraFastApp {
                                 && matches!(app.store.music_view, MusicView::Stage | MusicView::Eq))
                                 || (app.store.axis == AppAxis::YouTube
                                     && app.store.yt_view == YtView::Cinema);
-                            if app.visible && playing && visual_surface {
-                                (16_u64, app.store.axis == AppAxis::Music)
+                            let cinema_buffering = app.store.axis == AppAxis::YouTube
+                                && app.store.yt_view == YtView::Cinema
+                                && app.store.playback.current_video.is_some()
+                                && !app.store.cinema_audio_only
+                                && !matches!(app.store.playback.status, PlaybackStatus::Error(_))
+                                && app.video_engine.current_frame().is_none()
+                                && app.video_engine.backend_kind() != crate::video::VideoBackendKind::Mpv;
+                            let loading_anim = app.store.is_loading_any() || cinema_buffering;
+                            let delay = if app.visible && ((playing && visual_surface) || loading_anim) {
+                                16_u64
                             } else if app.visible && playing {
-                                (200_u64, false)
+                                200_u64
                             } else {
-                                (350_u64, false)
-                            }
+                                350_u64
+                            };
+                            (delay, app.store.axis == AppAxis::Music, app.visible && playing, app.visible && loading_anim)
                         })
                     })
-                    .unwrap_or((350_u64, false));
+                    .unwrap_or((350_u64, false, false, false));
 
                 let sleeper = runtime.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -517,9 +578,8 @@ impl UltraFastApp {
                             if needs_spectrum {
                                 app.store.step_spectrum_smoothing(dt);
                             }
-                            if app.visible
-                                && app.store.playback.status == PlaybackStatus::Playing
-                            {
+                            if playing || loading_anim {
+                                app.store.step_anim_phase(dt);
                                 cx.notify();
                             }
                         })
@@ -1225,6 +1285,7 @@ impl UltraFastApp {
 
 impl Render for UltraFastApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.artwork_cache.update(cx, |cache, _| cache.begin_frame());
         self.store.fullscreen = window.is_fullscreen();
         let window_hidden = !self.visible || is_window_minimized(window);
         if window_hidden {
@@ -1537,30 +1598,53 @@ mod tests {
     #[test]
     fn lru_budget_evicts_by_count_and_bytes_while_protecting_active_key() {
         let mut budget = LruBudget::new(2, 100);
-        budget.touch(1);
+        budget.touch(1, 1);
         budget.set_bytes(1, 40);
-        budget.touch(2);
+        budget.touch(2, 1);
         budget.set_bytes(2, 40);
         // Refresh entry 1 so entry 2 becomes least-recently-used.
-        budget.touch(1);
+        budget.touch(1, 1);
 
-        budget.touch(3);
+        // Advance past the 2-frame active window so entries are evictable.
+        budget.touch(3, 5);
         budget.set_bytes(3, 50);
-        let evicted = budget.pop_evictions(3);
+        let evicted = budget.pop_evictions(3, 5);
         assert_eq!(evicted, vec![2]);
         assert_eq!(budget.total_bytes, 90);
         assert!(!budget.entries.contains_key(&2));
 
-        // Increasing active entry 3 past byte budget evicts 1 while protecting 3.
+        // Increasing active entry 3 past byte budget evicts stale entry 1 while protecting 3.
         budget.set_bytes(3, 95);
-        let evicted = budget.pop_evictions(3);
+        let evicted = budget.pop_evictions(3, 5);
         assert_eq!(evicted, vec![1]);
         assert_eq!(budget.total_bytes, 95);
         assert!(budget.entries.contains_key(&3));
 
         // Over-budget active key alone never evicts itself.
         budget.set_bytes(3, 150);
-        assert!(budget.pop_evictions(3).is_empty());
+        assert!(budget.pop_evictions(3, 5).is_empty());
+    }
+
+    #[test]
+    fn lru_budget_never_evicts_active_frame_entries_below_hard_limit() {
+        let mut budget = LruBudget::new_with_hard(4, 400, 128, 12800);
+        for key in 1..=64_u64 {
+            budget.touch(key, 10);
+            budget.set_bytes(key, 20);
+            assert!(
+                budget.pop_evictions(key, 10).is_empty(),
+                "active frame entries must not evict sibling cards"
+            );
+        }
+        assert_eq!(budget.entries.len(), 64);
+
+        // After 3 frames pass without touching keys 1..=64, touching key 999 sweeps back to cap 4.
+        budget.touch(999, 13);
+        budget.set_bytes(999, 20);
+        let evicted = budget.pop_evictions(999, 13);
+        assert_eq!(evicted.len(), 61);
+        assert_eq!(budget.entries.len(), 4);
+        assert!(budget.entries.contains_key(&999));
     }
 
     #[test]
