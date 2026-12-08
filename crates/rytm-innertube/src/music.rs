@@ -606,7 +606,6 @@ impl MusicClient {
     /// `activeAccountHeaderRenderer`.
     pub async fn account_menu(&self) -> Result<AccountStatus> {
         if !self.is_authenticated() {
-            self.set_premium(false);
             return Ok(AccountStatus::default());
         }
         // `hl: "en"` pins the menu wording, and `menu_flags_premium` rejects
@@ -614,9 +613,7 @@ impl MusicClient {
         let root = self
             .post_with_locale("account/account_menu", json!({}), None, Some("en"))
             .await?;
-        let acct = parse_account_menu(&root);
-        self.set_premium(acct.is_premium);
-        Ok(acct)
+        Ok(parse_account_menu(&root))
     }
 
     /// Tracks the signed-in user liked on YouTube Music. Tries the

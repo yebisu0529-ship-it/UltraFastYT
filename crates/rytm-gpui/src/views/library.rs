@@ -1,0 +1,1306 @@
+use gpui::prelude::FluentBuilder as _;
+use std::{collections::HashMap, path::PathBuf};
+
+use chrono::{Days, NaiveDate, Utc};
+use gpui::{
+    AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad, rgb, size,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
+use rytm_core::{AccountStatus, ListeningStats, Playlist, Track};
+use rytm_server::{BackendError, EnqueueRequest, ExportFormat};
+
+use crate::{
+    app::{ControlAction, UltraFastApp},
+    i18n::Text,
+    state::LibraryTab,
+    theme::{mix_accent, theme},
+};
+
+type AppCx<'a> = Context<'a, UltraFastApp>;
+
+struct LibraryUi {
+    filter: Entity<InputState>,
+    adding: Option<Track>,
+    cloud_selected: Option<String>,
+    cloud_playlist: Option<Playlist>,
+    loaded: Option<(LibraryTab, Option<AccountStatus>)>,
+    revision: u64,
+    loading: bool,
+}
+
+fn refresh(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
+    let tab = app.store.library_tab;
+    let cloud = matches!(
+        tab,
+        LibraryTab::CloudLiked | LibraryTab::CloudPlaylists | LibraryTab::CloudHistory
+    );
+    let account = cloud.then(|| app.store.account.clone());
+    let key = (tab, account.clone());
+    if ui.read(cx).loaded.as_ref() == Some(&key) {
+        return;
+    }
+    let fetch = account.as_ref().is_none_or(|account| account.signed_in);
+    let revision = ui.update(cx, |state, _| {
+        state.loaded = Some(key);
+        state.adding = None;
+        state.cloud_selected = None;
+        state.cloud_playlist = None;
+        state.revision += 1;
+        state.loading = fetch;
+        state.revision
+    });
+    if !fetch {
+        return;
+    }
+    let ui = ui.downgrade();
+    app.run_backend(
+        move |backend| async move {
+            type Apply = Box<dyn FnOnce(&mut UltraFastApp) + Send>;
+            let result: Result<Apply, BackendError> = async {
+                let apply: Apply = match tab {
+                    LibraryTab::Liked => {
+                        let (liked, playlists) =
+                            tokio::try_join!(backend.list_liked(), backend.list_playlists())?;
+                        Box::new(move |app| {
+                            app.store.liked = liked;
+                            app.store.playlists = playlists;
+                        })
+                    }
+                    LibraryTab::Playlists => {
+                        let playlists = backend.list_playlists().await?;
+                        Box::new(move |app| {
+                            app.store.selected_playlist = playlists
+                                .iter()
+                                .find(|p| Some(&p.id) == app.store.selected_playlist_id.as_ref())
+                                .or_else(|| playlists.first())
+                                .cloned();
+                            app.store.selected_playlist_id =
+                                app.store.selected_playlist.as_ref().map(|p| p.id.clone());
+                            app.store.playlists = playlists;
+                        })
+                    }
+                    LibraryTab::History => {
+                        let history = backend.history().await?;
+                        Box::new(move |app| app.store.history = history)
+                    }
+                    LibraryTab::Stats => {
+                        let stats = backend.stats().await?;
+                        Box::new(move |app| app.store.stats = Some(stats))
+                    }
+                    LibraryTab::CloudLiked => {
+                        let liked = backend.music_cloud_liked().await?;
+                        Box::new(move |app| app.store.cloud_liked = liked)
+                    }
+                    LibraryTab::CloudPlaylists => {
+                        let playlists = backend.music_cloud_playlists().await?;
+                        Box::new(move |app| app.store.cloud_playlists = playlists)
+                    }
+                    LibraryTab::CloudHistory => {
+                        let history = backend.music_cloud_history().await?;
+                        Box::new(move |app| app.store.cloud_history = history)
+                    }
+                    LibraryTab::Cache => {
+                        let summary = backend.cache_summary().await?;
+                        Box::new(move |app| app.store.cache_summary = Some(summary))
+                    }
+                };
+                Ok(apply)
+            }
+            .await;
+            Ok(result)
+        },
+        move |app, result, cx| {
+            let Some(ui) = ui.upgrade() else {
+                return;
+            };
+            if ui.read(cx).revision != revision
+                || tab != app.store.library_tab
+                || account
+                    .as_ref()
+                    .is_some_and(|account| account != &app.store.account)
+            {
+                return;
+            }
+            ui.update(cx, |state, _| state.loading = false);
+            match result {
+                Ok(apply) => apply(app),
+                Err(error) => app.store.toast("error", error.to_string()),
+            }
+        },
+        cx,
+    );
+}
+
+fn action(id: impl Into<gpui::ElementId>, label: &'static str) -> Button {
+    Button::new(id).ghost().small().label(label)
+}
+
+fn play_tracks(app: &UltraFastApp, tracks: Vec<Track>, cx: &mut AppCx<'_>) {
+    if !tracks.is_empty() {
+        app.run_backend(
+            move |backend| async move {
+                backend
+                    .enqueue(EnqueueRequest {
+                        tracks,
+                        play_now: Some(true),
+                        ..Default::default()
+                    })
+                    .await
+            },
+            |_, _, _| {},
+            cx,
+        );
+    }
+}
+
+fn track_row(track: &Track, row: usize, app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let (play, queue) = (track.clone(), track.clone());
+    let theme = cx.theme();
+    let queued = app.store.t("Added to the queue", "キューに追加しました");
+    div()
+        .flex()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(theme.border)
+        .py(super::settings::row_padding(app))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(track.title.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(track.artist.clone()),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "{}:{:02}",
+                    track.duration_ms / 60_000,
+                    track.duration_ms / 1_000 % 60,
+                )),
+        )
+        .child(
+            action(("lib-play", row), app.store.tr(Text::Play)).on_click(
+                cx.listener(move |app, _, _, cx| super::palette::play_track(app, play.clone(), cx)),
+            ),
+        )
+        .child(
+            action(("lib-queue", row), app.store.t("Queue", "キューに追加")).on_click(cx.listener(
+                move |app, _, _, cx| {
+                    let track = queue.clone();
+                    app.run_backend(
+                        move |backend| async move {
+                            backend
+                                .enqueue(EnqueueRequest {
+                                    tracks: vec![track],
+                                    ..Default::default()
+                                })
+                                .await
+                        },
+                        move |app, _, _| app.store.toast("info", queued),
+                        cx,
+                    );
+                },
+            )),
+        )
+}
+
+fn empty(label: &'static str, cx: &AppCx<'_>) -> Div {
+    div()
+        .py_5()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+}
+
+fn simple_tracks(tracks: &[Track], app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    div()
+        .children(
+            tracks
+                .iter()
+                .enumerate()
+                .map(|(index, track)| track_row(track, index, app, cx)),
+        )
+        .when(tracks.is_empty(), |view| {
+            view.child(empty(app.store.t("No tracks yet", "楽曲がありません"), cx))
+        })
+}
+
+fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
+    if app.store.selected_playlist_id.as_ref() == Some(&playlist.id) {
+        app.store.selected_playlist = Some(playlist.clone());
+    }
+    if let Some(row) = app
+        .store
+        .playlists
+        .iter_mut()
+        .find(|row| row.id == playlist.id)
+    {
+        *row = playlist;
+    } else {
+        app.store.playlists.push(playlist);
+    }
+}
+
+fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
+    let state = ui.read(cx);
+    let filter = state.filter.read(cx).value().to_lowercase();
+    let mut view = div().flex().flex_col().gap_3().child(
+        div().max_w(px(360.)).child(
+            Input::new(&state.filter).cleanable(true).aria_label(
+                app.store
+                    .t("Filter liked tracks", "高評価した楽曲を絞り込む"),
+            ),
+        ),
+    );
+    if let Some(track) = &state.adding {
+        let dismiss = ui.clone();
+        view = view.child(
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(cx.theme().muted)
+                .child(format!(
+                    "{} · {}",
+                    app.store.t("Add to playlist", "プレイリストに追加"),
+                    track.title
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(app.store.playlists.iter().enumerate().map(
+                            |(index, playlist)| {
+                                let (id, track, ui) =
+                                    (playlist.id.clone(), track.clone(), ui.clone());
+                                let success = app
+                                    .store
+                                    .t("Added to playlist", "プレイリストに追加しました");
+                                Button::new(("liked-target", index))
+                                    .small()
+                                    .label(playlist.name.clone())
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        let (id, track, ui) =
+                                            (id.clone(), track.clone(), ui.clone());
+                                        app.run_backend(
+                                            move |backend| async move {
+                                                backend.add_playlist_track(id, track).await
+                                            },
+                                            move |app, playlist, cx| {
+                                                update_playlist(app, playlist);
+                                                ui.update(cx, |state, _| state.adding = None);
+                                                app.store.toast("info", success);
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                            },
+                        ))
+                        .when(app.store.playlists.is_empty(), |view| {
+                            view.child(
+                                action(
+                                    "liked-create-playlist",
+                                    app.store.t("Create a playlist", "プレイリストを作成"),
+                                )
+                                .on_click(cx.listener(
+                                    |app, _, window, cx| {
+                                        app.dispatch(
+                                            ControlAction::LibraryTab(LibraryTab::Playlists),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            action("liked-target-cancel", app.store.t("Cancel", "キャンセル"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    dismiss.update(cx, |state, cx| {
+                                        state.adding = None;
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
+                ),
+        );
+    }
+    let matches: Vec<_> = app
+        .store
+        .liked
+        .iter()
+        .filter(|track| {
+            let text = format!(
+                "{} {} {}",
+                track.title,
+                track.artist,
+                track.album.as_deref().unwrap_or("")
+            )
+            .to_lowercase();
+            filter.split_whitespace().all(|part| text.contains(part))
+        })
+        .collect();
+    view.child(
+        div()
+            .when(matches.is_empty(), |view| {
+                view.child(empty(
+                    app.store
+                        .t("No matching tracks", "一致する楽曲がありません"),
+                    cx,
+                ))
+            })
+            .children(matches.into_iter().enumerate().map(|(index, track)| {
+                let (unlike, add, ui) = (track.clone(), track.clone(), ui.clone());
+                track_row(track, index, app, cx)
+                    .child(
+                        action(
+                            ("liked-unlike", index),
+                            app.store.t("Unlike", "高評価を取り消す"),
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let track = unlike.clone();
+                            let id = track.id.clone();
+                            app.run_backend(
+                                move |backend| async move { backend.toggle_like(track).await },
+                                move |app, liked, _| {
+                                    if !liked {
+                                        app.store.liked.retain(|track| track.id != id);
+                                    }
+                                },
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        action(
+                            ("liked-add", index),
+                            app.store.t("Add to playlist", "プレイリストに追加"),
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            ui.update(cx, |state, cx| {
+                                state.adding = Some(add.clone());
+                                cx.notify();
+                            });
+                        })),
+                    )
+            })),
+    )
+}
+
+fn create_playlist(
+    app: &mut UltraFastApp,
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut AppCx<'_>,
+) {
+    let state = input.read(cx);
+    let name = state.value().trim().to_owned();
+    if name.is_empty() || state.is_composing() {
+        return;
+    }
+    input.update(cx, |input, cx| input.set_value("", window, cx));
+    app.run_backend(
+        move |backend| async move { backend.create_playlist(name, None, Vec::new()).await },
+        |app, playlist, _| {
+            app.store.selected_playlist_id = Some(playlist.id.clone());
+            update_playlist(app, playlist);
+        },
+        cx,
+    );
+}
+
+fn playlists(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
+    let input = if let Some(input) = &app.store.new_playlist_input {
+        input.clone()
+    } else {
+        let label = app.store.t("New playlist name", "新しいプレイリストの名前");
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(label));
+        cx.subscribe_in(&input, window, |app, input, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                create_playlist(app, input, window, cx);
+            }
+        })
+        .detach();
+        app.store.new_playlist_input = Some(input.clone());
+        input
+    };
+    let create = input.clone();
+    let master =
+        div()
+            .w(px(220.))
+            .flex_shrink_0()
+            .pr_3()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Input::new(&input)
+                    .aria_label(app.store.t("New playlist name", "新しいプレイリストの名前")),
+            )
+            .child(
+                Button::new("playlist-create")
+                    .small()
+                    .label(app.store.t("Create playlist", "プレイリストを作成"))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        create_playlist(app, &create, window, cx)
+                    })),
+            )
+            .children(
+                app.store
+                    .playlists
+                    .iter()
+                    .enumerate()
+                    .map(|(index, playlist)| {
+                        let id = playlist.id.clone();
+                        Button::new(("playlist-select", index))
+                            .ghost()
+                            .small()
+                            .selected(app.store.selected_playlist_id.as_ref() == Some(&id))
+                            .label(playlist.name.clone())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.store.selected_playlist_id = Some(id.clone());
+                                app.store.selected_playlist =
+                                    app.store.playlists.iter().find(|p| p.id == id).cloned();
+                                app.store.confirm_delete_playlist_id = None;
+                                cx.notify();
+                            }))
+                    }),
+            );
+    let detail = div().flex_1().min_w_0();
+    let Some(playlist) = &app.store.selected_playlist else {
+        return div().flex().gap_4().child(master).child(detail.child(empty(
+            app.store.t(
+                "Select a playlist or create one",
+                "プレイリストを選択するか、新しく作成してください",
+            ),
+            cx,
+        )));
+    };
+    let id = playlist.id.clone();
+    let delete_id = id.clone();
+    let tracks = playlist.tracks.clone();
+    div().flex().gap_4().child(master).child(
+        detail
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_lg().child(playlist.name.clone()))
+            .when_some(playlist.description.clone(), |view, description| {
+                view.child(div().text_sm().child(description))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("playlist-play")
+                            .primary()
+                            .small()
+                            .label(app.store.tr(Text::Play))
+                            .disabled(tracks.is_empty())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                play_tracks(app, tracks.clone(), cx)
+                            })),
+                    )
+                    .children(
+                        [
+                            (ExportFormat::M3u8, "Export .m3u8", ".m3u8 に書き出す"),
+                            (ExportFormat::Json, "Export .json", ".json に書き出す"),
+                        ]
+                        .map(|(format, label, ja)| {
+                            let playlist_id = id.clone();
+                            let name = playlist.name.clone();
+                            action(
+                                format!("playlist-export-{}", format.as_str()),
+                                app.store.t(label, ja),
+                            )
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    export(app, playlist_id.clone(), &name, format, cx)
+                                },
+                            ))
+                        }),
+                    )
+                    .child(
+                        action("playlist-delete", app.store.t("Delete", "削除")).on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.store.confirm_delete_playlist_id = Some(delete_id.clone());
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div().children(playlist.tracks.iter().enumerate().map(|(index, track)| {
+                    let (playlist_id, track_id) = (id.clone(), track.id.clone());
+                    track_row(track, index, app, cx).child(
+                        action(("playlist-remove", index), app.store.t("Remove", "削除")).on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                let (playlist_id, track_id) =
+                                    (playlist_id.clone(), track_id.clone());
+                                app.run_backend(
+                                    move |backend| async move {
+                                        backend.remove_playlist_track(playlist_id, track_id).await
+                                    },
+                                    |app, playlist, _| update_playlist(app, playlist),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+                })),
+            )
+            .when(playlist.tracks.is_empty(), |view| {
+                view.child(empty(app.store.t("No tracks yet", "楽曲がありません"), cx))
+            }),
+    )
+}
+
+fn export(app: &UltraFastApp, id: String, name: &str, format: ExportFormat, cx: &mut AppCx<'_>) {
+    let name = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "<>:\"/\\|?*".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .take(90)
+        .collect::<String>();
+    let stem = name.trim_matches([' ', '.']);
+    let suggested = format!(
+        "{}.{}",
+        if stem.is_empty() { "playlist" } else { stem },
+        format.as_str()
+    );
+    let directory = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| app.store.data_dir.clone());
+    let picked = cx.prompt_for_new_path(&directory, Some(&suggested));
+    let runtime = app.store.runtime.clone();
+    let backend = app.store.server_state.backend.clone();
+    let success = app
+        .store
+        .t("Playlist exported", "プレイリストを書き出しました");
+    cx.spawn(async move |view, cx| {
+        let result: anyhow::Result<PathBuf> = async {
+            let Some(mut path) = picked.await?? else {
+                return Ok(PathBuf::new());
+            };
+            if path.extension().is_none() {
+                path.set_extension(format.as_str());
+            }
+            runtime
+                .spawn(async move {
+                    let document = backend.export_playlist(id, format).await?;
+                    tokio::fs::write(&path, document).await?;
+                    Ok(path)
+                })
+                .await?
+        }
+        .await;
+        let _ = view.update(cx, |app, cx| {
+            match result {
+                Ok(path) if !path.as_os_str().is_empty() => app
+                    .store
+                    .toast("info", format!("{success} · {}", path.display())),
+                Ok(_) => return,
+                Err(error) => app.store.toast("error", error.to_string()),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn delete_dialog(app: &UltraFastApp, id: &str, cx: &AppCx<'_>) -> Div {
+    let id = id.to_owned();
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000066))
+        .child(
+            div()
+                .w(px(390.))
+                .max_w_full()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .child(
+                    div().text_lg().child(
+                        app.store
+                            .t("Delete playlist?", "プレイリストを削除しますか？"),
+                    ),
+                )
+                .child(
+                    app.store
+                        .selected_playlist
+                        .as_ref()
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            action(
+                                "playlist-delete-cancel",
+                                app.store.t("Cancel", "キャンセル"),
+                            )
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.store.confirm_delete_playlist_id = None;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            Button::new("playlist-delete-confirm")
+                                .danger()
+                                .small()
+                                .label(app.store.t("Delete playlist", "プレイリストを削除"))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if app.store.confirm_delete_playlist_id.as_ref() != Some(&id) {
+                                        return;
+                                    }
+                                    let (request_id, deleted_id) = (id.clone(), id.clone());
+                                    app.store.confirm_delete_playlist_id = None;
+                                    app.run_backend(
+                                        move |backend| async move {
+                                            backend.delete_playlist(request_id).await
+                                        },
+                                        move |app, _, _| {
+                                            app.store.playlists.retain(|p| p.id != deleted_id);
+                                            if app.store.selected_playlist_id.as_ref()
+                                                == Some(&deleted_id)
+                                            {
+                                                app.store.selected_playlist =
+                                                    app.store.playlists.first().cloned();
+                                                app.store.selected_playlist_id = app
+                                                    .store
+                                                    .selected_playlist
+                                                    .as_ref()
+                                                    .map(|p| p.id.clone());
+                                            }
+                                        },
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+}
+
+fn heatmap(stats: &ListeningStats, app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    const WEEKS: usize = 52;
+    const DAYS: usize = 7;
+    const ROW: f32 = 14.;
+    let today = Utc::now().date_naive();
+    let start = today - Days::new((WEEKS * DAYS - 1) as u64);
+    let counts: HashMap<NaiveDate, u64> = stats
+        .daily_counts
+        .iter()
+        .filter_map(|entry| {
+            NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d")
+                .ok()
+                .map(|date| (date, entry.play_count))
+        })
+        .collect();
+    let cells: Vec<_> = (0..WEEKS * DAYS)
+        .map(|day| {
+            let date = start + Days::new(day as u64);
+            (date, counts.get(&date).copied().unwrap_or_default())
+        })
+        .collect();
+    let max = cells
+        .iter()
+        .map(|(_, count)| *count)
+        .max()
+        .unwrap_or(0)
+        .max(1) as f32;
+    let palette = theme(&app.store.config.theme);
+    let colors: Vec<_> = cells
+        .iter()
+        .map(|(_, count)| {
+            if *count == 0 {
+                rgb(palette.well)
+            } else {
+                rgb(mix_accent(
+                    palette.well,
+                    palette.accent,
+                    0.24 + 0.76 * (*count as f32 / max).sqrt(),
+                ))
+            }
+        })
+        .collect();
+    let plot = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let column = bounds.size.width / WEEKS as f32;
+            for (index, color) in colors.into_iter().enumerate() {
+                let top_left = bounds.origin
+                    + point(
+                        column * (index / DAYS) as f32 + px(1.),
+                        px(ROW * (index % DAYS) as f32 + 1.),
+                    );
+                let rect = Bounds::new(top_left, size((column - px(2.)).max(px(1.)), px(ROW - 2.)));
+                window.paint_quad(quad(
+                    rect,
+                    px(2.5),
+                    color,
+                    px(0.),
+                    gpui::transparent_black(),
+                    gpui::BorderStyle::Solid,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
+    let play_label = app.store.t("plays", "回再生");
+    let marks =
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .children(cells.as_chunks::<DAYS>().0.iter().enumerate().map(|(col, week)| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(week.iter().enumerate().map(|(row, (date, count))| {
+                        let label = format!("{date} · {count} {play_label}");
+                        div()
+                            .id(("listening-cell", col * DAYS + row))
+                            .h(px(ROW))
+                            .w_full()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(label.clone()).build(window, cx)
+                            })
+                    }))
+            }));
+    div()
+        .p_4()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div().pb_3().child(
+                app.store
+                    .t("52-week listening activity", "過去52週間の再生状況"),
+            ),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(ROW * DAYS as f32))
+                .child(plot)
+                .child(marks),
+        )
+        .child(
+            div()
+                .pt_2()
+                .flex()
+                .justify_between()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(start.to_string())
+                .child(today.to_string()),
+        )
+}
+
+fn stats(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let Some(stats) = &app.store.stats else {
+        return empty(
+            app.store.t(
+                "Listening stats are unavailable",
+                "再生統計を取得できません",
+            ),
+            cx,
+        );
+    };
+    let theme = cx.theme();
+    let kpi = |label, value| {
+        div()
+            .flex_1()
+            .p_4()
+            .rounded_lg()
+            .bg(theme.muted)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(label),
+            )
+            .child(div().text_2xl().child(value))
+    };
+    let rank = |name: String, count: u64| {
+        div()
+            .flex()
+            .justify_between()
+            .gap_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().min_w_0().truncate().child(name))
+            .child(count.to_string())
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(kpi(
+                    app.store.t("Total plays", "総再生回数"),
+                    stats.total_plays.to_string(),
+                ))
+                .child(kpi(
+                    app.store.t("Listen time · hours", "総再生時間（時間）"),
+                    format!("{:.1}", stats.total_listen_ms as f64 / 3_600_000.),
+                )),
+        )
+        .child(heatmap(stats, app, cx))
+        .child(
+            div()
+                .flex()
+                .gap_5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(app.store.t("Top artists", "よく聴くアーティスト"))
+                        .children(
+                            stats
+                                .top_artists
+                                .iter()
+                                .take(10)
+                                .map(|row| rank(row.artist.clone(), row.play_count)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(app.store.t("Top tracks", "よく聴く楽曲"))
+                        .children(
+                            stats
+                                .top_tracks
+                                .iter()
+                                .take(10)
+                                .map(|row| rank(row.track.title.clone(), row.play_count)),
+                        ),
+                ),
+        )
+}
+
+fn open_cloud_playlist(app: &UltraFastApp, ui: &Entity<LibraryUi>, id: String, cx: &mut AppCx<'_>) {
+    let request_id = id.clone();
+    let account = app.store.account.clone();
+    let revision = ui.update(cx, |state, cx| {
+        state.cloud_selected = Some(id.clone());
+        state.cloud_playlist = None;
+        cx.notify();
+        state.revision
+    });
+    let ui = ui.downgrade();
+    app.run_backend(
+        move |backend| async move { backend.music_playlist(request_id).await },
+        move |app, playlist, cx| {
+            if app.store.account == account && app.store.library_tab == LibraryTab::CloudPlaylists {
+                let _ = ui.update(cx, |state, cx| {
+                    if state.revision == revision && state.cloud_selected.as_ref() == Some(&id) {
+                        state.cloud_playlist = Some(playlist);
+                        cx.notify();
+                    }
+                });
+            }
+        },
+        cx,
+    );
+}
+
+fn cloud(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
+    if !app.store.account.signed_in {
+        return div()
+            .p_6()
+            .max_w(px(500.))
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_lg().child("YouTube Music"))
+            .child(app.store.t(
+                "Sign in to see your YouTube Music library.",
+                "ログインすると YouTube Music のライブラリを表示できます。",
+            ))
+            .child(
+                Button::new("library-cloud-sign-in")
+                    .primary()
+                    .label(app.store.tr(Text::SignIn))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.dispatch(ControlAction::Auth(false), window, cx)
+                    })),
+            );
+    }
+    match app.store.library_tab {
+        LibraryTab::CloudLiked => simple_tracks(&app.store.cloud_liked, app, cx),
+        LibraryTab::CloudHistory => simple_tracks(&app.store.cloud_history, app, cx),
+        _ => {
+            let mut detail = div().flex_1().min_w_0();
+            let state = ui.read(cx);
+            if let Some(playlist) = &state.cloud_playlist {
+                let tracks = playlist.tracks.clone();
+                detail = detail
+                    .child(div().text_lg().pb_2().child(playlist.name.clone()))
+                    .child(
+                        Button::new("cloud-playlist-play")
+                            .small()
+                            .primary()
+                            .label(app.store.tr(Text::Play))
+                            .disabled(tracks.is_empty())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                play_tracks(app, tracks.clone(), cx)
+                            })),
+                    )
+                    .child(simple_tracks(&playlist.tracks, app, cx));
+            }
+            div()
+                .flex()
+                .gap_4()
+                .child(
+                    div()
+                        .w(px(220.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(app.store.cloud_playlists.iter().enumerate().map(
+                            |(index, playlist)| {
+                                let id = playlist.id.clone();
+                                let ui = ui.clone();
+                                Button::new(("cloud-playlist", index))
+                                    .ghost()
+                                    .small()
+                                    .label(playlist.title.clone())
+                                    .selected(state.cloud_selected.as_ref() == Some(&id))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        open_cloud_playlist(app, &ui, id.clone(), cx)
+                                    }))
+                            },
+                        )),
+                )
+                .child(detail)
+        }
+    }
+}
+
+#[derive(Default)]
+struct CacheClear {
+    confirm: bool,
+    running: bool,
+}
+
+pub(super) fn cache_panel(
+    app: &UltraFastApp,
+    key: &'static str,
+    window: &mut Window,
+    cx: &mut AppCx<'_>,
+) -> Div {
+    let state = window.use_keyed_state(key, cx, |_, _| CacheClear::default());
+    let (confirm, running) = {
+        let state = state.read(cx);
+        (state.confirm, state.running)
+    };
+    let count = app
+        .store
+        .cache_summary
+        .as_ref()
+        .map_or(0, |s| s.entry_count);
+    let used = app
+        .store
+        .cache_summary
+        .as_ref()
+        .map_or(0, |s| s.total_bytes);
+    let max = app
+        .store
+        .cache_summary
+        .as_ref()
+        .map_or(app.store.config.cache_max_mb as f64, |s| {
+            s.max_bytes as f64 / 1_048_576.
+        });
+    let pct = if max == 0. {
+        0.
+    } else {
+        (used as f64 / 1_048_576. / max).clamp(0., 1.) as f32
+    };
+    let (toggle, cancel, commit) = (state.clone(), state.clone(), state);
+    div()
+        .p_4()
+        .rounded_lg()
+        .bg(cx.theme().muted)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(app.store.t("Audio LRU Cache", "オーディオキャッシュ"))
+        .child(format!(
+            "{count} {} · {:.1} / {max:.0} MiB",
+            app.store.t("entries", "件"),
+            used as f64 / 1_048_576.
+        ))
+        .child(
+            div()
+                .w_full()
+                .h(px(5.))
+                .rounded_full()
+                .bg(cx.theme().border)
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(pct))
+                        .rounded_full()
+                        .bg(cx.theme().primary),
+                ),
+        )
+        .when(!confirm, |view| {
+            view.child(
+                Button::new("cache-clear-start")
+                    .small()
+                    .label(app.store.t("Clear cache", "キャッシュを消去"))
+                    .disabled(running)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        toggle.update(cx, |state, cx| {
+                            state.confirm = true;
+                            cx.notify();
+                        })
+                    })),
+            )
+        })
+        .when(confirm, |view| {
+            view.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(app.store.t(
+                        "Remove all cached audio?",
+                        "キャッシュ済み音声をすべて削除しますか？",
+                    ))
+                    .child(
+                        action("cache-clear-cancel", app.store.t("Cancel", "キャンセル")).on_click(
+                            cx.listener(move |_, _, _, cx| {
+                                cancel.update(cx, |state, cx| {
+                                    state.confirm = false;
+                                    cx.notify();
+                                })
+                            }),
+                        ),
+                    )
+                    .child(
+                        Button::new("cache-clear-confirm")
+                            .danger()
+                            .small()
+                            .label(app.store.t("Clear cache", "キャッシュを消去"))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if commit.read(cx).running {
+                                    return;
+                                }
+                                commit.update(cx, |state, cx| {
+                                    state.running = true;
+                                    state.confirm = false;
+                                    cx.notify();
+                                });
+                                let commit = commit.clone();
+                                let success = app
+                                    .store
+                                    .t("Audio cache cleared", "オーディオキャッシュを消去しました");
+                                app.run_backend(
+                                    |backend| async move { Ok(backend.clear_cache().await) },
+                                    move |app, result, cx| {
+                                        commit.update(cx, |state, cx| {
+                                            state.running = false;
+                                            cx.notify();
+                                        });
+                                        match result {
+                                            Ok(summary) => {
+                                                app.store.cache_summary = Some(summary);
+                                                app.store.toast("info", success);
+                                            }
+                                            Err(error) => {
+                                                app.store.toast("error", error.to_string())
+                                            }
+                                        }
+                                    },
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+        })
+}
+
+pub fn render(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let filter_label = app
+        .store
+        .t("Filter liked tracks", "高評価した楽曲を絞り込む");
+    let ui = window.use_keyed_state("library-view", cx, |window, cx| {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(filter_label));
+        cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        LibraryUi {
+            filter,
+            adding: None,
+            cloud_selected: None,
+            cloud_playlist: None,
+            loaded: None,
+            revision: 0,
+            loading: false,
+        }
+    });
+    refresh(app, &ui, cx);
+    let tab = app.store.library_tab;
+    let entries = [
+        (LibraryTab::Liked, "Liked", "高評価"),
+        (LibraryTab::Playlists, "Playlists", "プレイリスト"),
+        (LibraryTab::History, "History", "再生履歴"),
+        (LibraryTab::Stats, "Stats", "再生統計"),
+        (
+            LibraryTab::CloudLiked,
+            "YT Music Likes",
+            "YT Music の高評価",
+        ),
+        (
+            LibraryTab::CloudPlaylists,
+            "YT Music Playlists",
+            "YT Music のプレイリスト",
+        ),
+        (
+            LibraryTab::CloudHistory,
+            "YT Music History",
+            "YT Music の履歴",
+        ),
+        (LibraryTab::Cache, "Audio Cache", "キャッシュ"),
+    ];
+    let border = cx.theme().border;
+    let loading = ui.read(cx).loading;
+    let body = if loading {
+        empty(app.store.t("Loading…", "読み込み中…"), cx)
+    } else {
+        match tab {
+            LibraryTab::Liked => liked(app, &ui, cx),
+            LibraryTab::Playlists => playlists(app, window, cx),
+            LibraryTab::History => simple_tracks(&app.store.history, app, cx),
+            LibraryTab::Stats => stats(app, cx),
+            LibraryTab::CloudLiked | LibraryTab::CloudPlaylists | LibraryTab::CloudHistory => {
+                cloud(app, &ui, cx)
+            }
+            LibraryTab::Cache => cache_panel(app, "library-cache-clear", window, cx),
+        }
+    };
+    div()
+        .relative()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(border)
+                .children(
+                    entries
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, (entry, _, _))| {
+                            *entry != LibraryTab::Cache || tab == LibraryTab::Cache
+                        })
+                        .map(|(index, (entry, en, ja))| {
+                            action(("library-tab", index), app.store.t(en, ja))
+                                .selected(entry == tab)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.store.confirm_delete_playlist_id = None;
+                                    app.dispatch(ControlAction::LibraryTab(entry), window, cx);
+                                }))
+                        }),
+                )
+                .child(
+                    action("library-refresh", app.store.t("Refresh", "更新"))
+                        .disabled(loading)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            ui.update(cx, |state, cx| {
+                                state.loaded = None;
+                                cx.notify();
+                            })
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .id("library-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .child(body),
+        )
+        .when_some(
+            app.store
+                .confirm_delete_playlist_id
+                .as_deref()
+                .filter(|_| tab == LibraryTab::Playlists),
+            |view, id| view.child(delete_dialog(app, id, cx)),
+        )
+}

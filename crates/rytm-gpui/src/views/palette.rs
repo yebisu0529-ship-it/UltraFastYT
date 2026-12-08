@@ -1,0 +1,728 @@
+use gpui::prelude::FluentBuilder as _;
+use std::{collections::HashSet, time::Duration};
+
+use gpui::{
+    AppContext, Context, Div, ElementId, Entity, Focusable, InteractiveElement, IntoElement,
+    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+};
+use gpui_component::{
+    ActiveTheme, Sizable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+};
+use rytm_core::{AppAxis, Track, VideoItem};
+use rytm_server::{BackendError, EnqueueRequest, PlayRequest};
+
+use crate::{
+    app::{ControlAction, Overlay, UltraFastApp},
+    icons::{IconName, icon},
+    state::{LibraryTab, MusicView},
+    theme::THEME_REGISTRY,
+};
+
+#[derive(Clone)]
+enum Action {
+    Control(ControlAction),
+    Track(Track),
+    Video(VideoItem),
+    Url(String, AppAxis),
+    Theme(&'static str),
+    LocalPlaylist(String),
+    CloudPlaylist(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Quick,
+    Music,
+    Videos,
+    Themes,
+    Playlists,
+}
+
+impl Section {
+    fn title(self, app: &UltraFastApp) -> &'static str {
+        match self {
+            Self::Quick => app.store.t("Quick Actions", "クイック操作"),
+            Self::Music => app.store.t("Music Tracks", "楽曲"),
+            Self::Videos => app.store.t("YouTube Videos", "YouTube 動画"),
+            Self::Themes => app.store.t("Themes", "テーマ"),
+            Self::Playlists => app.store.t("Playlists", "プレイリスト"),
+        }
+    }
+}
+
+struct ResultRow {
+    section: Section,
+    title: String,
+    detail: String,
+    icon: IconName,
+    action: Action,
+}
+
+impl ResultRow {
+    fn new(
+        section: Section,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        icon: IconName,
+        action: Action,
+    ) -> Self {
+        Self {
+            section,
+            title: title.into(),
+            detail: detail.into(),
+            icon,
+            action,
+        }
+    }
+}
+
+fn is_match(query: &str, fields: &[&str]) -> bool {
+    let text = fields.join(" ").to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
+}
+
+fn parse_play_url(query: &str, youtube_enabled: bool) -> Option<(String, AppAxis)> {
+    let url = url::Url::parse(query.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let axis = if youtube_enabled && url.host_str() != Some("music.youtube.com") {
+        AppAxis::YouTube
+    } else {
+        AppAxis::Music
+    };
+    Some((url.into(), axis))
+}
+
+fn rows(app: &UltraFastApp) -> Vec<ResultRow> {
+    let store = &app.store;
+    let query = store.palette_query.trim().to_lowercase();
+    if let Some((url, axis)) =
+        parse_play_url(&store.palette_query, store.config.youtube_axis_enabled)
+    {
+        return vec![ResultRow::new(
+            Section::Quick,
+            store.t("Play URL", "URL を再生"),
+            &url,
+            IconName::Play,
+            Action::Url(url.clone(), axis),
+        )];
+    }
+
+    let mut results = Vec::new();
+    let actions = [
+        (
+            "Open Stage",
+            "ステージを開く",
+            "stage lyrics",
+            IconName::Music,
+            ControlAction::Music(MusicView::Stage),
+        ),
+        (
+            "Open EQ",
+            "EQ を開く",
+            "equalizer audio",
+            IconName::SlidersHorizontal,
+            ControlAction::Music(MusicView::Eq),
+        ),
+        (
+            "Open Library",
+            "ライブラリを開く",
+            "liked tracks",
+            IconName::Library,
+            ControlAction::Music(MusicView::Library),
+        ),
+        (
+            "Open Settings",
+            "設定を開く",
+            "preferences",
+            IconName::Settings,
+            ControlAction::Toggle(Overlay::Settings),
+        ),
+        (
+            "Open AI Copilot",
+            "AI Copilot を開く",
+            "codex",
+            IconName::Sparkles,
+            ControlAction::Toggle(Overlay::Copilot),
+        ),
+    ];
+    for (en, ja, keywords, icon, action) in actions {
+        if is_match(&query, &[en, ja, keywords]) {
+            results.push(ResultRow::new(
+                Section::Quick,
+                store.t(en, ja),
+                "",
+                icon,
+                Action::Control(action),
+            ));
+        }
+    }
+
+    if !query.is_empty() {
+        let mut track_ids = HashSet::new();
+        let local = store
+            .liked
+            .iter()
+            .chain(&store.history)
+            .chain(&store.playback.queue.items)
+            .chain(store.playlists.iter().flat_map(|playlist| &playlist.tracks))
+            .filter(|track| {
+                is_match(
+                    &query,
+                    &[
+                        &track.title,
+                        &track.artist,
+                        track.album.as_deref().unwrap_or(""),
+                    ],
+                )
+            });
+        let remote = store
+            .palette_music_results
+            .iter()
+            .flat_map(|data| &data.tracks);
+        for track in local
+            .chain(remote)
+            .filter(|track| track_ids.insert(&track.id))
+            .take(24)
+        {
+            results.push(ResultRow::new(
+                Section::Music,
+                &track.title,
+                &track.artist,
+                IconName::Music,
+                Action::Track(track.clone()),
+            ));
+        }
+        results.extend(store.palette_yt_results.iter().take(18).map(|video| {
+            ResultRow::new(
+                Section::Videos,
+                &video.title,
+                &video.channel,
+                IconName::Play,
+                Action::Video(video.clone()),
+            )
+        }));
+    }
+
+    for theme in THEME_REGISTRY {
+        if is_match(
+            &query,
+            &[theme.id, theme.name_en, theme.name_ja, "theme テーマ"],
+        ) {
+            results.push(ResultRow::new(
+                Section::Themes,
+                theme.name(store.locale),
+                store.t("Switch theme", "テーマを切り替え"),
+                IconName::Palette,
+                Action::Theme(theme.id),
+            ));
+        }
+    }
+    for playlist in store
+        .playlists
+        .iter()
+        .filter(|playlist| is_match(&query, &[&playlist.name, "playlist プレイリスト"]))
+        .take(12)
+    {
+        results.push(ResultRow::new(
+            Section::Playlists,
+            &playlist.name,
+            store.t("Local playlist", "ローカルプレイリスト"),
+            IconName::ListMusic,
+            Action::LocalPlaylist(playlist.id.clone()),
+        ));
+    }
+    for playlist in store
+        .palette_music_results
+        .iter()
+        .flat_map(|data| &data.playlists)
+        .take(12)
+    {
+        results.push(ResultRow::new(
+            Section::Playlists,
+            &playlist.title,
+            playlist.subtitle.as_deref().unwrap_or("YouTube Music"),
+            IconName::ListMusic,
+            Action::CloudPlaylist(playlist.id.clone()),
+        ));
+    }
+    results
+}
+
+pub(super) fn play_request(
+    app: &UltraFastApp,
+    request: PlayRequest,
+    cx: &mut Context<UltraFastApp>,
+) {
+    app.run_backend(
+        move |backend| async move { backend.play(request).await },
+        |app, snapshot, _| app.store.set_playback(snapshot),
+        cx,
+    );
+}
+
+pub(super) fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
+    play_request(
+        app,
+        PlayRequest {
+            track: Some(track),
+            ..Default::default()
+        },
+        cx,
+    );
+}
+
+fn execute(
+    app: &mut UltraFastApp,
+    action: Action,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    if app.store.palette_open {
+        app.dispatch(ControlAction::CloseOverlay, window, cx);
+    }
+    match action {
+        Action::Control(action) => app.dispatch(action, window, cx),
+        Action::Track(track) => play_track(app, track, cx),
+        Action::Video(video) => play_request(
+            app,
+            PlayRequest {
+                video: Some(video),
+                ..Default::default()
+            },
+            cx,
+        ),
+        Action::Url(url, axis) => play_request(
+            app,
+            PlayRequest {
+                video_id: Some(url),
+                axis: Some(axis),
+                ..Default::default()
+            },
+            cx,
+        ),
+        Action::Theme(theme) => {
+            super::settings::change_config(app, cx, move |config| config.theme = theme.into())
+        }
+        Action::LocalPlaylist(id) => {
+            app.store.selected_playlist = app
+                .store
+                .playlists
+                .iter()
+                .find(|playlist| playlist.id == id)
+                .cloned();
+            app.store.selected_playlist_id = Some(id);
+            app.dispatch(ControlAction::LibraryTab(LibraryTab::Playlists), window, cx);
+        }
+        Action::CloudPlaylist(id) => {
+            app.run_backend(
+                move |backend| async move {
+                    let playlist = backend.music_playlist(id).await?;
+                    if playlist.tracks.is_empty() {
+                        return Err(BackendError::not_found("No tracks in playlist"));
+                    }
+                    backend
+                        .enqueue(EnqueueRequest {
+                            tracks: playlist.tracks,
+                            play_now: Some(true),
+                            ..Default::default()
+                        })
+                        .await
+                },
+                |_, _, _| {},
+                cx,
+            );
+        }
+    }
+    cx.notify();
+}
+
+#[derive(Default)]
+struct SearchJobs {
+    search: Option<gpui::Task<()>>,
+}
+
+fn input(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> Entity<InputState> {
+    if let Some(input) = &app.store.palette_input {
+        return input.clone();
+    }
+    let placeholder = app.store.t(
+        "Search or paste a media URL",
+        "検索またはメディア URL を貼り付け",
+    );
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    let jobs = cx.new(|_| SearchJobs::default());
+    cx.subscribe_in(&input, window, move |app, input, event, window, cx| {
+        let state = input.read(cx);
+        if state.is_composing() {
+            return;
+        }
+        match event {
+            InputEvent::Change => {
+                let query = state.value().trim().to_owned();
+                if query == app.store.palette_query {
+                    return;
+                }
+                app.store.palette_query.clone_from(&query);
+                app.store.palette_selected = 0;
+                app.store.palette_music_results = None;
+                app.store.palette_yt_results.clear();
+                let mut search = None;
+                if !query.is_empty()
+                    && parse_play_url(&query, app.store.config.youtube_axis_enabled).is_none()
+                {
+                    let runtime = app.store.runtime.clone();
+                    let backend = app.store.server_state.backend.clone();
+                    let hide_shorts = app.store.config.hide_shorts;
+                    let videos_enabled = app.store.config.youtube_axis_enabled;
+                    let timer = cx.background_executor().timer(Duration::from_millis(180));
+                    search = Some(cx.spawn(async move |view, cx| {
+                        timer.await;
+                        let result = runtime
+                            .spawn(async move {
+                                tokio::join!(
+                                    backend.music_search(query.clone(), "all".into()),
+                                    async {
+                                        if videos_enabled {
+                                            backend
+                                                .youtube_search(query.clone(), hide_shorts)
+                                                .await
+                                                .map(Some)
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    },
+                                )
+                            })
+                            .await;
+                        let _ = view.update(cx, |app, cx| {
+                            match result {
+                                Ok((music, videos)) => {
+                                    let no_remote_results = music.is_err()
+                                        && videos.as_ref().map_or(true, Option::is_none);
+                                    if no_remote_results && let Err(error) = &music {
+                                        app.store.toast("error", error.to_string());
+                                    }
+                                    app.store.palette_music_results = music.ok();
+                                    app.store.palette_yt_results =
+                                        videos.ok().flatten().unwrap_or_default();
+                                }
+                                Err(error) => app.store.toast("error", error.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }));
+                }
+                jobs.update(cx, |jobs, _| jobs.search = search);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                if let Some(row) = rows(app).into_iter().nth(app.store.palette_selected) {
+                    execute(app, row.action, window, cx);
+                }
+            }
+            _ => {}
+        }
+    })
+    .detach();
+    app.store.palette_input = Some(input.clone());
+    input
+}
+
+fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    app.run_backend(
+        |backend| async move {
+            Ok(tokio::join!(
+                backend.list_liked(),
+                backend.list_playlists(),
+                backend.history()
+            ))
+        },
+        |app, (liked, playlists, history), _| {
+            if let Ok(liked) = liked {
+                app.store.liked = liked;
+            }
+            if let Ok(playlists) = playlists {
+                app.store.playlists = playlists;
+            }
+            if let Ok(history) = history {
+                app.store.history = history;
+            }
+        },
+        cx,
+    );
+}
+
+fn results(
+    app: &UltraFastApp,
+    scroll: &ScrollHandle,
+    cx: &mut Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let selected = app.store.palette_selected;
+    let rows = rows(app);
+    let empty = rows.is_empty();
+    let mut body = div()
+        .id("command-results")
+        .track_scroll(scroll)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_2();
+    let mut section = None;
+    for (index, row) in rows.into_iter().enumerate() {
+        if section != Some(row.section) {
+            section = Some(row.section);
+            body = body.child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(row.section.title(app)),
+            );
+        }
+        body = body.child(
+            div()
+                .id(("command-result", index))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py(super::settings::row_padding(app))
+                .rounded_md()
+                .cursor_pointer()
+                .when(index == selected, |row| row.bg(theme.accent))
+                .hover(|row| row.bg(theme.accent))
+                .child(icon(row.icon).small())
+                .child(div().flex_1().min_w_0().truncate().child(row.title))
+                .child(
+                    div()
+                        .max_w(px(200.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(row.detail),
+                )
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    execute(app, row.action.clone(), window, cx)
+                })),
+        );
+    }
+    body.when(empty, |body| {
+        body.child(
+            div()
+                .p_4()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(app.store.t("No matches", "一致する結果がありません")),
+        )
+    })
+}
+
+fn search_view(
+    app: &mut UltraFastApp,
+    input: &Entity<InputState>,
+    inline: bool,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> Div {
+    let show_input = !inline || !app.store.palette_open;
+    let paste_target = cx.entity().downgrade();
+    let key_input = input.clone();
+    let border = cx.theme().border;
+    let scroll_key = if inline {
+        "inline-search-scroll"
+    } else {
+        "palette-search-scroll"
+    };
+    let scroll = window
+        .use_keyed_state(scroll_key, cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    let keyboard_scroll = scroll.clone();
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, _, cx| {
+            let modifiers = event.keystroke.modifiers;
+            if !show_input
+                || modifiers.control
+                || modifiers.alt
+                || modifiers.shift
+                || modifiers.platform
+                || key_input.read(cx).is_composing()
+            {
+                return;
+            }
+            let rows = rows(app);
+            let count = rows.len();
+            if count > 0 {
+                match event.keystroke.key.as_str() {
+                    "down" => {
+                        app.store.palette_selected = (app.store.palette_selected + 1).min(count - 1)
+                    }
+                    "up" => {
+                        app.store.palette_selected = app.store.palette_selected.saturating_sub(1)
+                    }
+                    _ => return,
+                }
+                let sections = rows[..=app.store.palette_selected]
+                    .chunk_by(|a, b| a.section == b.section)
+                    .count();
+                keyboard_scroll.scroll_to_item(app.store.palette_selected + sections);
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+        .when(show_input, |view| {
+            view.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div().flex_1().child(
+                            Input::new(input)
+                                .large()
+                                .prefix(icon(IconName::Search))
+                                .cleanable(true)
+                                .aria_label(app.store.t(
+                                    "Search or paste a media URL",
+                                    "検索またはメディア URL を貼り付け",
+                                ))
+                                .on_paste(move |item, window, cx| {
+                                    let Some(text) = item.text() else {
+                                        return false;
+                                    };
+                                    let mut handled = false;
+                                    let _ = paste_target.update(cx, |app, cx| {
+                                        if let Some((url, axis)) = parse_play_url(
+                                            &text,
+                                            app.store.config.youtube_axis_enabled,
+                                        ) {
+                                            handled = true;
+                                            execute(app, Action::Url(url, axis), window, cx);
+                                        }
+                                    });
+                                    handled
+                                }),
+                        ),
+                    )
+                    .when(!inline, |header| {
+                        header.child(
+                            Button::new("command-close")
+                                .ghost()
+                                .small()
+                                .label("Esc")
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.dispatch(ControlAction::CloseOverlay, window, cx)
+                                })),
+                        )
+                    }),
+            )
+        })
+        .child(results(app, &scroll, cx))
+}
+
+pub fn render(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let input = input(app, window, cx);
+    let focus = input.read(cx).focus_handle(cx);
+    let opener = window.use_keyed_state("command-palette-open", cx, |window, cx| {
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        false
+    });
+    if !*opener.read(cx) {
+        opener.update(cx, |opened, _| *opened = true);
+        load_local(app, cx);
+    }
+    let surface = super::settings::panel_surface(app, cx);
+    let border = cx.theme().border;
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .justify_center()
+        .items_start()
+        .pt_12()
+        .px_4()
+        .child(super::settings::scrim("command-scrim", cx))
+        .child(
+            div()
+                .occlude()
+                .w(px(680.))
+                .max_w_full()
+                .h(px(480.))
+                .max_h_full()
+                .min_h_0()
+                .rounded_xl()
+                .border_1()
+                .border_color(border)
+                .bg(surface)
+                .overflow_hidden()
+                .child(search_view(app, &input, false, window, cx)),
+        )
+}
+
+pub fn render_inline_search(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let input = input(app, window, cx);
+    let local = window.use_keyed_state("inline-search-open", cx, |_, _| false);
+    if !*local.read(cx) {
+        local.update(cx, |opened, _| *opened = true);
+        load_local(app, cx);
+    }
+    div()
+        .id(ElementId::Name("inline-search".into()))
+        .size_full()
+        .child(search_view(app, &input, true, window, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_play_uses_the_enabled_axis_and_rejects_unsafe_schemes() {
+        let video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let music = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        assert_eq!(
+            parse_play_url(video, true),
+            Some((video.into(), AppAxis::YouTube))
+        );
+        assert_eq!(
+            parse_play_url(video, false),
+            Some((video.into(), AppAxis::Music))
+        );
+        assert_eq!(
+            parse_play_url(music, true),
+            Some((music.into(), AppAxis::Music))
+        );
+        assert!(parse_play_url("file:///etc/passwd", true).is_none());
+        assert!(parse_play_url("https://someone:secret@example.test/", true).is_none());
+    }
+}

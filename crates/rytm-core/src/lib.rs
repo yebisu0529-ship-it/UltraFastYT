@@ -20,3 +20,40 @@ pub use types::*;
 // Named re-export next to the glob above so the Custom Theme Extension
 // contract stays discoverable even if `types` gains submodules.
 pub use types::{CustomThemeConfig, UpdateStatus};
+
+/// Returns `true` only for globally routable public IP addresses.
+///
+/// Rejects loopback, RFC1918 private, link-local, CGNAT, documentation, ULA,
+/// multicast, unspecified, and IPv4-mapped non-global IPv6 addresses.
+pub fn is_global_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !ip.is_broadcast()
+                && !ip.is_unspecified()
+                && !matches!(
+                    ip.octets(),
+                    [0, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                        | [198, 18..=19, ..]
+                        | [224..=255, ..]
+                )
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_global_public_ip(IpAddr::V4(mapped));
+            }
+            matches!(ip.segments(), [0x2000..=0x3fff, ..])
+                && !matches!(
+                    ip.segments(),
+                    [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..]
+                )
+        }
+    }
+}

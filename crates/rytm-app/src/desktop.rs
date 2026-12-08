@@ -413,6 +413,310 @@ pub struct DesktopConfig {
     pub data_dir: PathBuf,
 }
 
+#[cfg(feature = "desktop")]
+pub fn run_native_desktop(
+    runtime: Runtime,
+    backend: LiveBackend,
+    server_state: Arc<ServerState>,
+    ticker_handle: JoinHandle<()>,
+    config: DesktopConfig,
+    portable: bool,
+) -> Result<(), String> {
+    use rytm_gpui::{GpuiDesktopConfig, GpuiSignal, WindowAction};
+    use tokio::sync::mpsc;
+
+    let (window_tx, window_rx) = mpsc::unbounded_channel();
+    let (auth_tx, auth_rx) = mpsc::unbounded_channel();
+    let send_window: Arc<dyn Fn(WindowAction) + Send + Sync> = Arc::new({
+        let window_tx = window_tx.clone();
+        move |action| {
+            let _ = window_tx.send(GpuiSignal::Window(action));
+        }
+    });
+    let signal_sender: DesktopSignalSender = Arc::new({
+        let auth_tx = auth_tx.clone();
+        let send_window = send_window.clone();
+        move |signal| match signal {
+            DesktopSignal::Show => send_window(WindowAction::Show),
+            DesktopSignal::Hide => send_window(WindowAction::Hide),
+            DesktopSignal::Quit => send_window(WindowAction::Quit),
+            DesktopSignal::OpenLogin => {
+                let _ = auth_tx.send(AuthCommand::Open(false));
+            }
+            DesktopSignal::SwitchAccount => {
+                let _ = auth_tx.send(AuthCommand::Open(true));
+            }
+            DesktopSignal::ClearAuthWebView => {
+                let _ = auth_tx.send(AuthCommand::Clear);
+            }
+        }
+    });
+    let (listener, bound_port) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
+            .await
+            .map_err(|error| format!("failed to bind 127.0.0.1:{}: {error}", config.port))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        Ok::<_, String>((listener, port))
+    })?;
+    let token = server_state.token.clone();
+    let local_base_url = format!("http://127.0.0.1:{bound_port}");
+    backend.set_local_endpoint(local_base_url.clone(), token.clone());
+    backend.attach_desktop_signal(signal_sender.clone());
+    backend.set_native_gpui_shell(true);
+    let router = build_app_router(server_state.clone(), backend.clone(), Some(signal_sender));
+    let info = InstanceInfo {
+        port: bound_port,
+        token: token.clone(),
+        pid: std::process::id(),
+    };
+    let mut shutdown = server_state.subscribe_shutdown();
+    let server = runtime.spawn(async move {
+        let shutdown = async move {
+            let _ = shutdown.wait_for(|requested| *requested).await;
+        };
+        if let Err(error) = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await
+        {
+            tracing::error!(%error, "native desktop HTTP server exited");
+        }
+    });
+    let auth = runtime.spawn(run_auth_subprocess(
+        backend.clone(),
+        config.data_dir.clone(),
+        portable,
+        auth_rx,
+    ));
+    let rt_handle = runtime.handle().clone();
+    let drop_runtime = rt_handle.clone();
+    let result = rytm_gpui::run_gpui_desktop(
+        GpuiDesktopConfig {
+            runtime: rt_handle,
+            server_state: server_state.clone(),
+            data_dir: config.data_dir.clone(),
+            local_base_url: local_base_url.clone(),
+            initial_axis: config.initial_axis,
+            initial_config: backend.config_snapshot(),
+            initial_mini: config.initial_mini,
+            no_tray: config.no_tray,
+            on_open_auth: Arc::new({
+                let auth_tx = auth_tx.clone();
+                move |switch| {
+                    let _ = auth_tx.send(AuthCommand::Open(switch));
+                }
+            }),
+            on_window_action: send_window,
+            on_drop_files: Arc::new({
+                let backend = backend.clone();
+                move |paths| {
+                    drop_runtime.spawn(handle_native_drop(
+                        backend.clone(),
+                        window_tx.clone(),
+                        paths,
+                    ));
+                }
+            }),
+            stop_playback: Arc::new({
+                let backend = backend.clone();
+                move || backend.stop_playback()
+            }),
+        },
+        window_rx,
+        {
+            let data_dir = config.data_dir.clone();
+            let print_url = config.print_url;
+            let info = info.clone();
+            move || {
+                if let Err(error) = write_instance_info(&data_dir, &info) {
+                    tracing::warn!(%error, "failed to write instance.json");
+                }
+                if print_url {
+                    println!("{local_base_url}/?token={token}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        },
+    );
+
+    ticker_handle.abort();
+    server_state.trigger_shutdown();
+    if matches!(rytm_win::ipc::read_instance_info(&config.data_dir), Ok(Some(existing)) if existing.pid == info.pid && existing.token == info.token)
+    {
+        let _ = clear_instance_info(&config.data_dir);
+    }
+    let _ = auth_tx.send(AuthCommand::Shutdown);
+    runtime.block_on(async {
+        tokio::join!(
+            wait_for_native_task(server),
+            wait_for_native_task(auth),
+            wait_for_native_task(tokio::task::spawn_blocking(move || backend.stop_playback())),
+        );
+    });
+    drop(server_state);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result.map_err(|error| format!("native desktop failed: {error:#}"))
+}
+
+#[cfg(feature = "desktop")]
+async fn wait_for_native_task(mut task: JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_secs(2), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
+#[cfg(feature = "desktop")]
+enum AuthCommand {
+    Open(bool),
+    Clear,
+    Shutdown,
+}
+
+#[cfg(feature = "desktop")]
+async fn run_auth_subprocess(
+    backend: LiveBackend,
+    data_dir: PathBuf,
+    portable: bool,
+    mut commands: tokio::sync::mpsc::UnboundedReceiver<AuthCommand>,
+) {
+    use tokio::process::Child;
+
+    let mut child: Option<(Child, u64)> = None;
+    loop {
+        tokio::select! {
+            biased;
+            command = commands.recv() => match command {
+                Some(AuthCommand::Open(switch)) if child.is_none() => {
+                    let launch_epoch = backend.auth_epoch();
+                    match spawn_auth_window(portable, switch) {
+                        Ok(process) => child = Some((process, launch_epoch)),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not start the YouTube Music sign-in window");
+                            backend.emit_ws(WsEvent::Toast { level: "error".into(), message: format!("Could not open sign-in: {error}") });
+                        }
+                    }
+                }
+                Some(AuthCommand::Open(_)) => {}
+                Some(AuthCommand::Clear) => {
+                    if let Some((mut process, _)) = child.take() {
+                        let _ = process.kill().await;
+                        let _ = process.wait().await;
+                    }
+                    let _ = rytm_win::dpapi::delete_encrypted_session(&data_dir);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let auth_profile = data_dir.join("webview-auth");
+                        if let Err(error) = tokio::fs::remove_dir_all(&auth_profile).await
+                            && error.kind() != std::io::ErrorKind::NotFound
+                        {
+                            tracing::warn!(%error, "failed to clear the isolated sign-in profile");
+                        }
+                    }
+                }
+                Some(AuthCommand::Shutdown) | None => {
+                    if let Some((mut process, _)) = child.take() {
+                        let _ = process.kill().await;
+                        let _ = process.wait().await;
+                    }
+                    break;
+                }
+            },
+            status = async { child.as_mut().expect("auth process is running").0.wait().await }, if child.is_some() => {
+                let (_, launch_epoch) = child.take().expect("auth process was active");
+                match status {
+                    Ok(status) if status.success() => {
+                        backend.reload_dpapi_session_if_epoch(Some(launch_epoch)).await;
+                    }
+                    Ok(status) => {
+                        tracing::warn!(%status, "sign-in subprocess failed");
+                        backend.emit_ws(WsEvent::Toast { level: "error".into(), message: "The sign-in window closed with an error.".into() });
+                    }
+                    Err(error) => tracing::warn!(%error, "could not wait for sign-in subprocess"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn spawn_auth_window(portable: bool, switch: bool) -> std::io::Result<tokio::process::Child> {
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command.arg("--auth-window").kill_on_drop(true);
+    if portable {
+        command.arg("--portable");
+    }
+    if switch {
+        command.arg("--auth-switch-account");
+    }
+    command.spawn()
+}
+
+#[cfg(feature = "desktop")]
+async fn handle_native_drop(
+    backend: LiveBackend,
+    window_tx: tokio::sync::mpsc::UnboundedSender<rytm_gpui::GpuiSignal>,
+    paths: Vec<PathBuf>,
+) {
+    let (audio, wallpaper) = classify_dropped_files(paths);
+    if audio.is_none() && wallpaper.is_none() {
+        backend.emit_ws(WsEvent::Toast {
+            level: "warn".into(),
+            message: rytm_gpui::i18n::Text::UnsupportedDrop
+                .in_locale(backend.resolved_locale())
+                .into(),
+        });
+        return;
+    }
+    if let Some(path) = audio {
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            if let Err(error) = backend
+                .play_local_file(path.to_string_lossy().into_owned())
+                .await
+            {
+                backend.emit_ws(WsEvent::Toast {
+                    level: "error".into(),
+                    message: error.to_string(),
+                });
+            }
+        });
+    }
+    if let Some(path) = wallpaper {
+        let result = async {
+            let bytes = tokio::task::spawn_blocking(move || read_dropped_wallpaper(&path))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            backend
+                .save_wallpaper_bytes(bytes, "application/octet-stream".into())
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut config = backend.config_snapshot();
+            config.custom_theme.enabled = true;
+            config.custom_theme.wallpaper_source = Some("local".into());
+            backend
+                .update_config(config)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        match result {
+            Ok(config) => {
+                let _ = window_tx.send(rytm_gpui::GpuiSignal::ConfigChanged(Box::new(config)));
+            }
+            Err(error) => backend.emit_ws(WsEvent::Toast {
+                level: "error".into(),
+                message: error,
+            }),
+        }
+    }
+}
+
 /// Launch the native desktop window, WebView, tray, media controls, hotkeys, and local server.
 #[cfg(feature = "desktop")]
 pub fn run_desktop(
@@ -564,6 +868,7 @@ pub fn run_desktop(
     #[cfg(not(target_os = "macos"))]
     let mut auth_web_context: Option<WebContext> = None;
     let mut login_window: Option<(Window, WebView, WindowId)> = None;
+    let mut login_epoch: Option<u64> = None;
     let mut last_login_poll = Instant::now();
     // Armed while a "switch account" login window sits on the Google
     // AccountChooser: harvesting must wait until the webview has navigated away
@@ -615,6 +920,7 @@ pub fn run_desktop(
                     .is_some_and(|(_, _, login_id)| *login_id == window_id)
                 {
                     login_window = None;
+                    login_epoch = None;
                     awaiting_account_switch = false;
                     switch_seen_away = false;
                     tracing::info!("closed official YouTube Music login window");
@@ -654,7 +960,8 @@ pub fn run_desktop(
                 }
                 DesktopSignal::OpenLogin => {
                     let locale_code = backend.resolved_locale().code();
-                    let _ = open_or_focus_login_window(
+                    let was_open = login_window.is_some();
+                    if open_or_focus_login_window(
                         target,
                         #[cfg(not(target_os = "macos"))]
                         &mut auth_web_context,
@@ -664,7 +971,10 @@ pub fn run_desktop(
                         &mut last_login_poll,
                         locale_code,
                         false,
-                    );
+                    ) && !was_open
+                    {
+                        login_epoch = Some(backend.auth_epoch());
+                    }
                 }
                 DesktopSignal::SwitchAccount => {
                     let locale_code = backend.resolved_locale().code();
@@ -679,6 +989,7 @@ pub fn run_desktop(
                         locale_code,
                         true,
                     ) {
+                        login_epoch = Some(backend.auth_epoch());
                         awaiting_account_switch = true;
                         switch_seen_away = false;
                     }
@@ -694,6 +1005,7 @@ pub fn run_desktop(
                         let _ = std::fs::remove_dir_all(&auth_data_dir);
                         auth_web_context = None;
                     }
+                    login_epoch = None;
                     awaiting_account_switch = false;
                     switch_seen_away = false;
                 }
@@ -736,7 +1048,8 @@ pub fn run_desktop(
                 }
                 WebIpcCommand::OpenLogin => {
                     let locale_code = backend.resolved_locale().code();
-                    let _ = open_or_focus_login_window(
+                    let was_open = login_window.is_some();
+                    if open_or_focus_login_window(
                         target,
                         #[cfg(not(target_os = "macos"))]
                         &mut auth_web_context,
@@ -746,7 +1059,10 @@ pub fn run_desktop(
                         &mut last_login_poll,
                         locale_code,
                         false,
-                    );
+                    ) && !was_open
+                    {
+                        login_epoch = Some(backend.auth_epoch());
+                    }
                 }
                 WebIpcCommand::SwitchAccount => {
                     tracing::info!("switching YouTube Music account via Google AccountChooser");
@@ -762,6 +1078,7 @@ pub fn run_desktop(
                         locale_code,
                         true,
                     ) {
+                        login_epoch = Some(backend.auth_epoch());
                         awaiting_account_switch = true;
                         switch_seen_away = false;
                     }
@@ -792,28 +1109,8 @@ pub fn run_desktop(
             Event::MainEventsCleared => {
                 if login_window.is_some() && last_login_poll.elapsed() >= LOGIN_POLL_INTERVAL {
                     last_login_poll = Instant::now();
-                    let harvested = login_window.as_ref().and_then(|(_, login_wv, _)| {
-                        let current_url = login_wv.url().ok()?;
-                        if !is_music_youtube_url(&current_url) {
-                            if awaiting_account_switch {
-                                switch_seen_away = true;
-                            }
-                            return None;
-                        }
-                        // A pending switch may only harvest once the webview
-                        // has left the AccountChooser and is back on music —
-                        // anything else is stale pre-switch state.
-                        if awaiting_account_switch && !switch_seen_away {
-                            return None;
-                        }
-                        let music_cookies = login_wv
-                            .cookies_for_url("https://music.youtube.com")
-                            .unwrap_or_default();
-                        let yt_cookies = login_wv
-                            .cookies_for_url("https://www.youtube.com")
-                            .unwrap_or_default();
-                        let session = collect_auth_session_from_cookies(music_cookies, yt_cookies);
-                        session.is_authenticated().then_some(session)
+                    let harvested = login_window.as_ref().and_then(|(_, view, _)| {
+                        poll_login_session(view, awaiting_account_switch, &mut switch_seen_away)
                     });
 
                     if let Some(session) = harvested {
@@ -822,19 +1119,12 @@ pub fn run_desktop(
                             "captured official YouTube Music session from isolated WebView2"
                         );
                         login_window = None;
-                        // A completed account switch retires the stored DPAPI
-                        // session only now that the new login was actually
-                        // captured; the sign_out command keeps its immediate
-                        // delete-then-clear behavior.
-                        let switch_pending = std::mem::take(&mut awaiting_account_switch);
+                        let captured_epoch = login_epoch.take();
+                        let _switch_pending = std::mem::take(&mut awaiting_account_switch);
                         switch_seen_away = false;
                         let b = backend.clone();
-                        let data_dir = data_dir.clone();
                         runtime.spawn(async move {
-                            if switch_pending {
-                                let _ = rytm_win::dpapi::delete_encrypted_session(&data_dir);
-                            }
-                            b.complete_webview_login(session).await;
+                            b.complete_webview_login_at_epoch(session, captured_epoch).await;
                         });
                     }
                 }
@@ -1060,6 +1350,7 @@ pub fn run_desktop(
                 if !cleaned_up {
                     cleaned_up = true;
                     login_window = None;
+                    login_epoch = None;
                     webview = None;
                     backend.stop_playback();
                     let _ = clear_instance_info(&data_dir);
@@ -1081,6 +1372,150 @@ fn create_tray(locale: TrayLocale) -> Option<TrayController> {
             None
         }
     }
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_auth_window_only(
+    data_dir: &Path,
+    locale_code: &str,
+    switch_account: bool,
+) -> Result<(), String> {
+    use tao::platform::run_return::EventLoopExtRunReturn as _;
+
+    let mut event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
+    #[cfg(not(target_os = "macos"))]
+    let auth_data_dir = data_dir.join("webview-auth");
+    #[cfg(not(target_os = "macos"))]
+    let mut auth_web_context = None;
+    let mut login_window = None;
+    let mut last_login_poll = Instant::now();
+    let mut switch_seen_away = false;
+    let mut result = Ok(());
+    if !open_or_focus_login_window(
+        &event_loop,
+        #[cfg(not(target_os = "macos"))]
+        &mut auth_web_context,
+        #[cfg(not(target_os = "macos"))]
+        &auth_data_dir,
+        &mut login_window,
+        &mut last_login_poll,
+        locale_code,
+        switch_account,
+    ) {
+        return Err("failed to open the YouTube Music sign-in window".into());
+    }
+
+    let exit_code = event_loop.run_return(|event, _, flow| {
+        if *flow == ControlFlow::Exit {
+            return;
+        }
+        *flow = ControlFlow::WaitUntil(last_login_poll + LOGIN_POLL_INTERVAL);
+        match event {
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } if login_window
+                .as_ref()
+                .is_some_and(|(_, _, id)| *id == window_id) =>
+            {
+                *flow = ControlFlow::Exit;
+            }
+            Event::MainEventsCleared if last_login_poll.elapsed() >= LOGIN_POLL_INTERVAL => {
+                last_login_poll = Instant::now();
+                *flow = ControlFlow::WaitUntil(last_login_poll + LOGIN_POLL_INTERVAL);
+                let harvested = login_window.as_ref().and_then(|(_, view, _)| {
+                    poll_login_session(view, switch_account, &mut switch_seen_away)
+                });
+                if let Some(session) = harvested {
+                    result = serde_json::to_vec(&session)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| {
+                            // The atomic replacement retires the old account only after the new blob is saved.
+                            rytm_win::dpapi::save_encrypted_session(data_dir, &bytes)
+                                .map_err(|e| e.to_string())
+                        });
+                    *flow = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    });
+    drop(login_window);
+    if exit_code == 0 {
+        result
+    } else {
+        Err(format!("sign-in event loop exited with code {exit_code}"))
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn cookie_matches_host(cookie_domain: &str, host: &str) -> bool {
+    let raw = cookie_domain.trim();
+    let domain = raw.strip_prefix('.').unwrap_or(raw);
+    if domain.is_empty() || domain.starts_with('.') {
+        return false;
+    }
+    let domain_lower = domain.to_ascii_lowercase();
+    let host_lower = host.to_ascii_lowercase();
+    host_lower == domain_lower || host_lower.ends_with(&format!(".{domain_lower}"))
+}
+
+#[cfg(feature = "desktop")]
+fn partition_cookies_for_hosts<'a>(
+    all_cookies: Vec<wry::cookie::Cookie<'a>>,
+) -> (Vec<wry::cookie::Cookie<'a>>, Vec<wry::cookie::Cookie<'a>>) {
+    let mut music = Vec::new();
+    let mut youtube = Vec::new();
+    for cookie in all_cookies {
+        let Some(domain) = cookie.domain() else {
+            continue;
+        };
+        if cookie_matches_host(domain, "music.youtube.com") {
+            music.push(cookie);
+        } else if cookie_matches_host(domain, "www.youtube.com") {
+            youtube.push(cookie);
+        }
+    }
+    (music, youtube)
+}
+
+#[cfg(feature = "desktop")]
+fn poll_login_session(
+    view: &WebView,
+    switch_account: bool,
+    switch_seen_away: &mut bool,
+) -> Option<YouTubeAuthSession> {
+    if !is_music_youtube_url(&view.url().ok()?) {
+        *switch_seen_away |= switch_account;
+        return None;
+    }
+    if switch_account && !*switch_seen_away {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let session = {
+        let (music, youtube) = partition_cookies_for_hosts(view.cookies().unwrap_or_default());
+        collect_auth_session_from_cookies(music, youtube)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let session = {
+        let music = view
+            .cookies_for_url("https://music.youtube.com")
+            .unwrap_or_default();
+        let youtube = view
+            .cookies_for_url("https://www.youtube.com")
+            .unwrap_or_default();
+        let direct = collect_auth_session_from_cookies(music, youtube);
+        if direct.is_authenticated() {
+            direct
+        } else {
+            let (fb_music, fb_youtube) =
+                partition_cookies_for_hosts(view.cookies().unwrap_or_default());
+            collect_auth_session_from_cookies(fb_music, fb_youtube)
+        }
+    };
+    session.is_authenticated().then_some(session)
 }
 
 #[cfg(feature = "desktop")]
@@ -1340,12 +1775,7 @@ fn file_ext_lowercase(path: &Path) -> Option<String> {
 }
 
 #[cfg(feature = "desktop")]
-fn dispatch_dropped_files(
-    backend: &LiveBackend,
-    runtime: &Runtime,
-    webview: Option<&WebView>,
-    paths: Vec<PathBuf>,
-) {
+fn classify_dropped_files(paths: Vec<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
     let mut audio_path: Option<PathBuf> = None;
     let mut image_path: Option<PathBuf> = None;
 
@@ -1359,7 +1789,17 @@ fn dispatch_dropped_files(
             image_path = Some(path);
         }
     }
+    (audio_path, image_path)
+}
 
+#[cfg(feature = "desktop")]
+fn dispatch_dropped_files(
+    backend: &LiveBackend,
+    runtime: &Runtime,
+    webview: Option<&WebView>,
+    paths: Vec<PathBuf>,
+) {
+    let (audio_path, image_path) = classify_dropped_files(paths);
     if audio_path.is_none() && image_path.is_none() {
         backend.emit_ws(WsEvent::Toast {
             level: "warn".to_string(),
@@ -1973,6 +2413,63 @@ mod tests {
         assert_eq!(session.cookies.len(), 2);
         assert_eq!(session.cookie_value("SAPISID"), Some("abc123"));
         assert_eq!(session.cookie_value("LOGIN_INFO"), Some("tok"));
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn cookie_domain_matching_accepts_parent_domains_and_blocks_lookalikes() {
+        assert!(cookie_matches_host(".youtube.com", "music.youtube.com"));
+        assert!(cookie_matches_host("YOUTUBE.COM", "www.youtube.com"));
+        assert!(cookie_matches_host("music.youtube.com", "music.youtube.com"));
+        assert!(!cookie_matches_host("evil-youtube.com", "music.youtube.com"));
+        assert!(!cookie_matches_host(".google.com", "music.youtube.com"));
+        assert!(!cookie_matches_host("", "music.youtube.com"));
+        assert!(!cookie_matches_host("..youtube.com", "music.youtube.com"));
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn partition_cookies_for_hosts_captures_parent_youtube_cookies_only() {
+        let sapisid = wry::cookie::Cookie::build(("SAPISID", "sap"))
+            .domain(".youtube.com")
+            .path("/")
+            .secure(true)
+            .build();
+        let login_info = wry::cookie::Cookie::build(("LOGIN_INFO", "info"))
+            .domain(".youtube.com")
+            .path("/")
+            .secure(true)
+            .build();
+        let music_host = wry::cookie::Cookie::build(("YSC", "ysc1"))
+            .domain("music.youtube.com")
+            .path("/")
+            .secure(true)
+            .build();
+        let www_host = wry::cookie::Cookie::build(("PREF", "pref1"))
+            .domain("www.youtube.com")
+            .path("/")
+            .secure(true)
+            .build();
+        let google_cookie = wry::cookie::Cookie::build(("SID", "should-not-leak"))
+            .domain(".google.com")
+            .path("/")
+            .secure(true)
+            .build();
+
+        let (music, youtube) = partition_cookies_for_hosts(vec![
+            sapisid,
+            login_info,
+            music_host,
+            www_host,
+            google_cookie,
+        ]);
+        let session = collect_auth_session_from_cookies(music, youtube);
+        assert!(session.is_authenticated());
+        assert_eq!(session.cookie_value("SAPISID"), Some("sap"));
+        assert_eq!(session.cookie_value("LOGIN_INFO"), Some("info"));
+        assert_eq!(session.cookie_value("YSC"), Some("ysc1"));
+        assert_eq!(session.cookie_value("PREF"), Some("pref1"));
+        assert_eq!(session.cookie_value("SID"), None);
     }
 
     #[test]

@@ -61,12 +61,14 @@ UltraFastYT（`YT & YTM UltraFast`）は Windows、macOS、Linux 向けのデス
 - **Popular Mixes** · 未聴率バッジとフィードキャッシュ（TTL 60s）。
 - **Explore & Global Charts** · `Top Tracks`、急上昇 MV、ジャンル。
 - **ホームとライブラリ** · Quick Picks、注目プレイリスト、ローカル・クラウドプレイリスト。
-- **YouTube Music 公式ログイン** · 独立した WebView2 ウィンドウで `accounts.google.com` から `music.youtube.com` にサインイン。Google `AccountChooser` でアカウントを切替。
-- **セッションとライブラリ** · Windows DPAPI で `session.dpapi` を暗号化保存。`SAPISIDHASH` でクラウドライブラリ（**Liked**、**Playlists**、**History**）を取得し、いいねを双方向同期。
+- **YouTube Music 公式ログイン** · 独立した `--auth-window` サインイン用サブプロセスで `accounts.google.com` から `music.youtube.com` にサインイン。Google `AccountChooser` でアカウントを切替。
+- **セッションとライブラリ** · Windows DPAPI（プロセス間ロック保護付き）で `session.dpapi` を暗号化保存。`SAPISIDHASH` でクラウドライブラリ（**Liked**、**Playlists**、**History**）を取得し、いいねを双方向同期。
 - **Premium 判定** · `is_premium` で判定し、未ログイン時や非 Premium アカウントでは Premium 限定・再生不可の項目を自動除外。
-- **Cookie の分離** · アプリ専用の WebView2 セッションを使い、外部ブラウザの Cookie にはアクセスしません。
+- **Cookie の分離** · YouTube Music の Cookie は暗号化セッションストア内に分離して保持し、外部ブラウザの Cookie にはアクセスしません。
 
-### テーマ・キャッシュ・Windows 連携
+### ネイティブ GPU UI・テーマ・キャッシュ・Windows 連携
+
+- **ネイティブ GPU デスクトップ UI** · `rytm-gpui`（`gpui-fast` + `gpui-component`）により DirectX 11 / Metal / Vulkan でネイティブ描画し、`libmpv` / `ffmpeg` の 4K Cinema エンジンと連携。WebView フォールバックには `--legacy-webview`、ブラウザ配信には `--web` を使用可能。
 
 - **12 種の WCAG 準拠テーマ** · `studio-noir`（既定）、`kyoto-washi`、`oled-ink`、`braun-atelier`、`mcintosh-blue`、`nord-frost`、`tokyo-rain`、`sakura-dusk`、`matcha-zen`、`amber-tape`、`swiss-gallery`、`catppuccin-mocha`。
 - **外観設定** · `ui_density` は `compact`、`standard`、`comfortable` の 3 段階。旧テーマ ID は自動移行し、`album_art_adaptive_tint` は既定でオフ。
@@ -78,7 +80,7 @@ UltraFastYT（`YT & YTM UltraFast`）は Windows、macOS、Linux 向けのデス
 - **コンソール接続** · `--help`、`--version`、`--web`、`--print-url` や `play`、`pause`、`next`、`prev`、`status`、`search`、`yt` などの実行時は親コンソールに接続。`rytm.cmd` / `ryt.cmd` からも実行可能。
 - **単一インスタンス** · 再起動操作で既存のウィンドウを前面に表示。`--web` サーバーは並行して起動できます。
 - **デスクトップ操作** · SMTC メディアコントロール、システムトレイ、グローバルホットキー、Discord RPC、360x112 ミニプレイヤー。
-- **トレイ休止** · WebView2 を休止すると、ネイティブ再生を続けながらメモリ使用量を約 12 MB に抑えられます。
+- **実測フットプリントとトレイ休止** · 58.3 MiB の単一ネイティブバイナリでホーム画面の作業メモリを **127.4 MB**（WebView2 子プロセス **0** 個、`--legacy-webview` 時の本体 + 子プロセス 6 個の計 **454.8 MB** から 72% 削減）に抑え、トレイ格納時も音声再生を維持したまま UI キャッシュを解放します。
 
 ### 内蔵 AI Copilot（`Ctrl+J`）と 19 ツールの MCP サーバー
 
@@ -239,11 +241,11 @@ rytm update
 
 どの OS でも Rust の安定版を使用します。
 
-- **Windows 10/11** · MSVC ツールチェーンと WebView2 をインストールします。
-- **Debian / Ubuntu** · デスクトップと音声の開発用ライブラリをインストールします。
+- **Windows 10/11** · MSVC ツールチェーンを導入します（Windows 11 標準の WebView2 ランタイムは `--auth-window` と `--legacy-webview` で利用）。
+- **Debian / Ubuntu** · デスクトップ・Vulkan/Wayland/X11・音声の開発用ライブラリをインストールします。
 
 ```sh
-sudo apt-get install pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev
+sudo apt-get install pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev
 ```
 
 ```sh
@@ -263,6 +265,7 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `rytm --youtube` | YouTube シネマ軸を開く |
 | `rytm --mini` | 360x112 ミニプレイヤーを開く |
 | `rytm --web [--port <PORT>]` | ヘッドレス Web UI を提供（`--port <PORT>` 既定値は `0`） |
+| `rytm --legacy-webview` | レガシーの WebView2 / WebKit シェルで起動 |
 | `rytm play [QUERY_OR_URL]` | 再生再開、または検索語・URL を再生 |
 | `rytm pause` | 再生を一時停止 |
 | `rytm next` | 次の曲へ |
@@ -329,7 +332,7 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 
 ```mermaid
 flowchart LR
-    UI["UltraFastYT UI<br>WebView2"] <--> SRV["rytm-server<br>Axum + WS"]
+    UI["UltraFastYT Native UI<br>rytm-gpui (GPUI · DX11/Metal/Vulkan)"] <--> SRV["rytm-server<br>Axum + WS"]
     SRV <--> AUD["rytm-audio<br>Symphonia + rusty-opus + Rubato + WASAPI"]
     SRV <--> ITB["rytm-innertube<br>InnerTube / yt-dlp / Invidious"]
     SRV <--> DB["rytm-db<br>SQLite WAL + LRU Cache"]
@@ -343,8 +346,9 @@ flowchart LR
 - `rytm-innertube`: マルチクライアント InnerTube リゾルバー（ストリーム、カタログ、VTT 字幕、ホームフィード）、yt-dlp、Invidious。
 - `rytm-db`: WAL モードの SQLite と LRU オフラインキャッシュ。
 - `rytm-services`: LRCLIB 歌詞、SponsorBlock セグメント、Discord RPC、PKCE S256 OAuth + DPAPI (`ai-secrets.dpapi`) 対応マルチプロバイダー AI クライアント (`ai`)。
-- `rytm-win`: SMTC、トレイ、DWM、グローバルホットキー。
-- `rytm-app`: デスクトップ WebView2 シェル、`LiveBackend`、AI Copilot のツール実行ループ (`ai_agent`)、MCP JSON-RPC 2.0 サーバー (`mcp`)、CLI (`cli`)。
+- `rytm-win`: SMTC、トレイ、DWM、DPAPI セッション保存、グローバルホットキー。
+- `rytm-gpui`: ネイティブ GPU デスクトップシェル (`gpui-fast` + `gpui-component`)、2 層構成のネイティブ 4K Cinema エンジン (`libmpv` + `ffmpeg`)。
+- `rytm-app`: デスクトップホスト（ネイティブ GPUI 既定、`--legacy-webview` フォールバック、`--auth-window` ログイン用サブプロセス）、`LiveBackend`、AI Copilot のツール実行ループ (`ai_agent`)、MCP JSON-RPC 2.0 サーバー (`mcp`)、CLI (`cli`)。
 
 CLI と IPC の詳細は [docs/API_CONTRACT.md](docs/API_CONTRACT.md) を参照してください。
 

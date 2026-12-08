@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["rustyoutube", "desktop"]
 rustyoutube = ["rytm-core/rustyoutube", "rytm-innertube/rustyoutube", "rytm-server/rustyoutube"]
-desktop = ["dep:wry", "dep:tao", "rytm-win/desktop"]
+desktop = ["dep:rytm-gpui", "dep:wry", "dep:tao", "rytm-win/desktop"]
 
 [[bin]]
 name = "UltraFastYT"
@@ -21,6 +21,7 @@ rytm-db.workspace = true
 rytm-services.workspace = true
 rytm-win = { workspace = true, default-features = false }
 rytm-server.workspace = true
+rytm-gpui = { workspace = true, optional = true }
 tokio.workspace = true
 clap.workspace = true
 wry = { workspace = true, optional = true }

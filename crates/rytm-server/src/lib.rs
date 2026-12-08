@@ -140,7 +140,7 @@ impl VideoPrimerCache {
             return;
         }
         if entry.bytes.len() > VIDEO_PRIMER_MAX_ENTRY_BYTES {
-            entry.bytes.truncate(VIDEO_PRIMER_MAX_ENTRY_BYTES);
+            entry.bytes = Bytes::copy_from_slice(&entry.bytes[..VIDEO_PRIMER_MAX_ENTRY_BYTES]);
         }
         self.purge_expired();
         self.entries
@@ -202,38 +202,40 @@ pub struct ServerState {
     /// Broadcast hub pushing `WsEvent`s to `/ws` clients.
     pub ws: WsBroadcaster,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    /// HTTP client used by the streaming proxy for upstream media fetches.
-    pub http: reqwest::Client,
+    /// HTTP client used by the streaming proxy for public upstream media fetches.
+    pub(crate) http: Result<reqwest::Client, String>,
+    /// Dedicated HTTP client used only for explicit `allowed_upstream_origin` or test loopback upstreams.
+    pub(crate) allowed_origin_http: Result<reqwest::Client, String>,
     /// Static UI asset provider for `/` and `/styles/*`, `/js/*`, `/assets/*`.
     pub static_assets: StaticAssetFn,
     /// In-memory video primer accelerator: prefixes of hovered/prefetched
     /// videos are served from localhost RAM instead of the first upstream
     /// round trip.
     pub video_primer: Arc<parking_lot::Mutex<VideoPrimerCache>>,
+    /// Explicit admin-configured upstream origin (`origin` ASCII serialization,
+    /// e.g. `config.invidious_url`), allowed by the stream proxy even if local.
+    pub(crate) allowed_upstream_origin: Option<String>,
+    /// Test-only escape hatch allowing stub loopback upstreams in `rytm-server` tests.
+    pub(crate) allow_loopback_upstream: bool,
 }
 
 impl ServerState {
     /// Create a state with a hardened HTTP client and no static assets.
     pub fn new(backend: Arc<dyn RytmBackend>, token: impl Into<String>) -> Self {
         // Deliberately omit total `.timeout()` so long media streams are never truncated.
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .tcp_nodelay(true)
-            .tcp_keepalive(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(16)
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = proxy::hardened_upstream_client();
+        let allowed_origin_http = proxy::allowed_origin_upstream_client();
         Self {
             backend,
             token: token.into(),
             ws: WsBroadcaster::new(),
             shutdown_tx: tokio::sync::watch::channel(false).0,
             http,
+            allowed_origin_http,
             static_assets: noop_assets(),
             video_primer: Arc::new(parking_lot::Mutex::new(VideoPrimerCache::new())),
+            allowed_upstream_origin: None,
+            allow_loopback_upstream: false,
         }
     }
 
@@ -254,7 +256,24 @@ impl ServerState {
 
     /// Override the upstream HTTP client (useful for tests).
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
-        self.http = http;
+        self.http = Ok(http.clone());
+        self.allowed_origin_http = Ok(http);
+        self
+    }
+
+    /// Allow requests to an explicit admin-configured upstream base URL (e.g. `invidious_url`).
+    pub fn with_allowed_upstream_url(mut self, raw_url: Option<&str>) -> Self {
+        let origin = raw_url
+            .and_then(|s| reqwest::Url::parse(s.trim()).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+            .map(|u| u.origin().ascii_serialization());
+        self.allowed_upstream_origin = origin;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_allow_loopback_upstream_for_tests(mut self, allow: bool) -> Self {
+        self.allow_loopback_upstream = allow;
         self
     }
 
@@ -282,20 +301,15 @@ impl ServerState {
             return;
         }
         let range = format!("bytes=0-{}", VIDEO_PRIMER_MAX_ENTRY_BYTES - 1);
-        let mut request = self
-            .http
-            .get(&resolution.url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::RANGE, range);
-        if let Some(ua) = resolution
-            .user_agent
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let upstream = match proxy::send_upstream_request(
+            self,
+            &resolution.url,
+            id,
+            Some(&range),
+            resolution.user_agent.as_deref(),
+        )
+        .await
         {
-            request = request.header(header::USER_AGENT, ua);
-        }
-        let upstream = match request.send().await {
             Ok(upstream) => upstream,
             Err(error) => {
                 tracing::debug!(%id, %error, "video primer fetch failed");
@@ -321,13 +335,23 @@ impl ServerState {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok())
         };
-        let bytes = match upstream.bytes().await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::debug!(%id, %error, "video primer body read failed");
-                return;
+        let mut upstream = upstream;
+        let mut buf = Vec::with_capacity(VIDEO_PRIMER_MAX_ENTRY_BYTES.min(64 * 1024));
+        while buf.len() < VIDEO_PRIMER_MAX_ENTRY_BYTES {
+            match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = chunk.len().min(VIDEO_PRIMER_MAX_ENTRY_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::debug!(%id, %error, "video primer body read failed");
+                    return;
+                }
             }
-        };
+        }
+        buf.shrink_to_fit();
+        let bytes = Bytes::from(buf);
         self.video_primer.lock().insert(VideoPrimerEntry {
             video_id: id.to_string(),
             itag,

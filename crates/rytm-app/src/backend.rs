@@ -228,6 +228,9 @@ struct LiveInner {
     last_discord: Mutex<DiscordSyncKey>,
     account_status: RwLock<AccountStatus>,
     auth_session: RwLock<Option<YouTubeAuthSession>>,
+    auth_epoch: AtomicU64,
+    auth_op_lock: tokio::sync::Mutex<()>,
+    native_gpui_shell: AtomicBool,
     desktop_signal: RwLock<Option<DesktopSignalSender>>,
     web_shutdown: OnceLock<DesktopSignalSender>,
     wallpaper_lock: Mutex<()>,
@@ -464,6 +467,9 @@ impl LiveBackend {
                 last_discord: Mutex::new(DiscordSyncKey::default()),
                 account_status: RwLock::new(initial_account_status),
                 auth_session: RwLock::new(restored_session),
+                auth_epoch: AtomicU64::new(1),
+                auth_op_lock: tokio::sync::Mutex::new(()),
+                native_gpui_shell: AtomicBool::new(false),
                 desktop_signal: RwLock::new(None),
                 web_shutdown: OnceLock::new(),
                 wallpaper_lock: Mutex::new(()),
@@ -543,26 +549,103 @@ impl LiveBackend {
         let _ = self.inner.web_shutdown.set(sender);
     }
 
+    pub fn set_native_gpui_shell(&self, enabled: bool) {
+        self.inner
+            .native_gpui_shell
+            .store(enabled, Ordering::Release);
+        if enabled {
+            let mut mode = self.inner.video_mode.write();
+            if *mode == Some(CinemaVideoMode::MuxedBrowser) {
+                *mode = Some(CinemaVideoMode::SyncedNative);
+            }
+            drop(mode);
+            self.inner.player.write().snapshot.audio_engine = "native-rust".to_string();
+        }
+    }
+
+    pub fn auth_epoch(&self) -> u64 {
+        self.inner.auth_epoch.load(Ordering::Acquire)
+    }
+
+    pub async fn reload_dpapi_session(&self) {
+        self.reload_dpapi_session_if_epoch(None).await;
+    }
+
+    pub async fn reload_dpapi_session_if_epoch(&self, expected_epoch: Option<u64>) {
+        let _guard = self.inner.auth_op_lock.lock().await;
+        if expected_epoch.is_some_and(|epoch| epoch != self.auth_epoch()) {
+            if self.inner.auth_session.read().is_none() {
+                let _ = rytm_win::dpapi::delete_encrypted_session(&self.inner.data_dir);
+            }
+            return;
+        }
+        let bytes = match rytm_win::dpapi::load_encrypted_session(&self.inner.data_dir) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "failed to reload the encrypted sign-in session");
+                return;
+            }
+        };
+        let session = match serde_json::from_slice::<YouTubeAuthSession>(&bytes) {
+            Ok(session) if session.is_authenticated() => session,
+            Ok(_) => {
+                tracing::warn!("harvested session contained no valid SAPISID cookies");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to deserialize the harvested session");
+                return;
+            }
+        };
+        if self.inner.auth_session.read().as_ref() != Some(&session) {
+            drop(_guard);
+            self.complete_webview_login_at_epoch(session, expected_epoch)
+                .await;
+        }
+    }
+
     /// Persist and activate an official YouTube Music session harvested from `rytm`'s
     /// isolated WebView2 sign-in window.
     pub async fn complete_webview_login(&self, session: YouTubeAuthSession) {
+        self.complete_webview_login_at_epoch(session, None).await;
+    }
+
+    pub async fn complete_webview_login_at_epoch(
+        &self,
+        session: YouTubeAuthSession,
+        expected_epoch: Option<u64>,
+    ) {
         if !session.is_authenticated() {
             tracing::warn!("complete_webview_login called without valid SAPISID cookies");
             return;
         }
 
-        match serde_json::to_vec(&session) {
-            Ok(bytes) => {
-                if let Err(err) = rytm_win::dpapi::save_encrypted_session(&self.inner.data_dir, &bytes) {
-                    tracing::warn!(error = %err, "failed to persist encrypted DPAPI session");
+        let start_epoch = {
+            let _guard = self.inner.auth_op_lock.lock().await;
+            let current_epoch = self.auth_epoch();
+            if expected_epoch.is_some_and(|epoch| epoch != current_epoch) {
+                if self.inner.auth_session.read().is_none() {
+                    let _ = rytm_win::dpapi::delete_encrypted_session(&self.inner.data_dir);
+                }
+                return;
+            }
+            let next_epoch = self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            match serde_json::to_vec(&session) {
+                Ok(bytes) => {
+                    if let Err(err) =
+                        rytm_win::dpapi::save_encrypted_session(&self.inner.data_dir, &bytes)
+                    {
+                        tracing::warn!(error = %err, "failed to persist encrypted DPAPI session");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to serialize YouTubeAuthSession");
                 }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to serialize YouTubeAuthSession");
-            }
-        }
-
-        self.apply_auth_session(Some(session));
+            self.apply_auth_session(Some(session.clone()));
+            next_epoch
+        };
 
         let acct = match self.innertube().music.account_menu().await {
             Ok(mut acct) if acct.signed_in => {
@@ -589,28 +672,45 @@ impl LiveBackend {
             }
         };
 
-        self.innertube().set_premium(acct.is_premium);
-        if acct.is_premium {
-            self.inner.unplayable_ids.write().clear();
-        }
-        *self.inner.account_status.write() = acct.clone();
-        self.invalidate_feed_caches();
-        self.emit_ws(WsEvent::Auth(acct.clone()));
+        let display_name = {
+            let _guard = self.inner.auth_op_lock.lock().await;
+            if self.auth_epoch() != start_epoch {
+                if self.inner.auth_session.read().is_none() {
+                    let _ = rytm_win::dpapi::delete_encrypted_session(&self.inner.data_dir);
+                }
+                return;
+            }
+            let innertube = self.inner.innertube.read();
+            let active_session = self.inner.auth_session.read();
+            if active_session.as_ref() != Some(&session) {
+                return;
+            }
+            innertube.set_premium(acct.is_premium);
+            *self.inner.account_status.write() = acct.clone();
+            if acct.is_premium {
+                self.inner.unplayable_ids.write().clear();
+            }
+            self.invalidate_feed_caches();
+            self.emit_ws(WsEvent::Auth(acct.clone()));
 
-        let display_name = acct
-            .name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("YouTube Music Account");
-        let message = if acct.is_premium {
-            format!("Signed in as {display_name} · YouTube Music Premium")
-        } else {
-            format!("Signed in to YouTube Music as {display_name}")
+            let display_name = acct
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("YouTube Music Account")
+                .to_string();
+            let message = if acct.is_premium {
+                format!("Signed in as {display_name} · YouTube Music Premium")
+            } else {
+                format!("Signed in to YouTube Music as {display_name}")
+            };
+            self.emit_ws(WsEvent::Toast {
+                level: "info".to_string(),
+                message,
+            });
+            display_name
         };
-        self.emit_ws(WsEvent::Toast {
-            level: "info".to_string(),
-            message,
-        });
+        let _ = display_name;
     }
 
     fn apply_auth_session(&self, session: Option<YouTubeAuthSession>) {
@@ -756,14 +856,48 @@ impl LiveBackend {
         Ok(data)
     }
 
+    async fn clear_expired_restored_session(
+        &self,
+        start_epoch: u64,
+        restored_session: Option<&YouTubeAuthSession>,
+    ) -> bool {
+        let _guard = self.inner.auth_op_lock.lock().await;
+        if self.auth_epoch() != start_epoch {
+            return false;
+        }
+        let still_restoring = self.inner.account_status.read().auth_source == "dpapi_restoring";
+        if !still_restoring {
+            return false;
+        }
+        tracing::info!("restored DPAPI YouTube Music session expired; clearing auth state");
+        let deleted = match rytm_win::dpapi::delete_encrypted_session_if(
+            &self.inner.data_dir,
+            |bytes| serde_json::from_slice::<YouTubeAuthSession>(bytes).ok().as_ref() == restored_session,
+        ) {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                tracing::warn!(%error, "failed checking or deleting expired encrypted session");
+                false
+            }
+        };
+        self.apply_auth_session(None);
+        self.innertube().set_premium(false);
+        let signed_out = AccountStatus::default();
+        *self.inner.account_status.write() = signed_out.clone();
+        self.emit_ws(WsEvent::Auth(signed_out));
+        deleted
+    }
+
     async fn hydrate_restored_auth(&self) {
-        if !self.innertube().is_authenticated() {
-            self.innertube().set_premium(false);
+        let (start_epoch, restored_session) =
+            (self.auth_epoch(), self.inner.auth_session.read().clone());
+        if restored_session.is_none() || !self.innertube().is_authenticated() {
             return;
         }
         match self.innertube().music.account_menu().await {
             Ok(mut acct) if acct.signed_in => {
-                if !self.innertube().is_authenticated() {
+                let _guard = self.inner.auth_op_lock.lock().await;
+                if self.auth_epoch() != start_epoch || !self.innertube().is_authenticated() {
                     return;
                 }
                 acct.auth_source = "official_webview".to_string();
@@ -778,20 +912,15 @@ impl LiveBackend {
                 self.emit_ws(WsEvent::Auth(acct));
             }
             Ok(_) => {
-                let still_restoring = self.inner.account_status.read().auth_source == "dpapi_restoring";
-                if !still_restoring {
-                    return;
-                }
-                tracing::info!("restored DPAPI YouTube Music session expired; clearing auth state");
-                let _ = rytm_win::dpapi::delete_encrypted_session(&self.inner.data_dir);
-                self.apply_auth_session(None);
-                self.innertube().set_premium(false);
-                let signed_out = AccountStatus::default();
-                *self.inner.account_status.write() = signed_out.clone();
-                self.emit_ws(WsEvent::Auth(signed_out));
+                self.clear_expired_restored_session(start_epoch, restored_session.as_ref())
+                    .await;
             }
             Err(err) => {
                 tracing::warn!(error = %err, "failed to hydrate restored YouTube Music account profile");
+                let _guard = self.inner.auth_op_lock.lock().await;
+                if self.auth_epoch() != start_epoch {
+                    return;
+                }
                 let still_restoring = self.inner.account_status.read().auth_source == "dpapi_restoring";
                 if still_restoring && self.innertube().is_authenticated() {
                     self.innertube().set_premium(false);
@@ -1796,13 +1925,14 @@ impl LiveBackend {
     }
 
     fn should_use_native_audio(&self) -> bool {
-        !self.inner.web_only
-            && self
-                .inner
-                .config
-                .read()
-                .audio_engine
-                .eq_ignore_ascii_case("native")
+        self.inner.native_gpui_shell.load(Ordering::Acquire)
+            || (!self.inner.web_only
+                && self
+                    .inner
+                    .config
+                    .read()
+                    .audio_engine
+                    .eq_ignore_ascii_case("native"))
     }
 
     fn should_use_browser_audio(&self) -> bool {
@@ -1810,7 +1940,8 @@ impl LiveBackend {
     }
 
     fn should_use_synced_cinema_audio(&self) -> bool {
-        !self.should_use_browser_audio() && self.inner.config.read().video_sync_native_audio
+        self.inner.native_gpui_shell.load(Ordering::Acquire)
+            || (!self.should_use_browser_audio() && self.inner.config.read().video_sync_native_audio)
     }
 
     fn is_native_playback_active(&self, axis: AppAxis) -> bool {
@@ -1844,6 +1975,15 @@ impl LiveBackend {
         url: String,
         user_agent: Option<String>,
     ) -> AudioInput {
+        let allowed_origin = self
+            .inner
+            .config
+            .read()
+            .invidious_url
+            .as_deref()
+            .and_then(|s| reqwest::Url::parse(s.trim()).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+            .map(|u| u.origin().ascii_serialization());
         let refresh = tokio::runtime::Handle::try_current().ok().map(|rt| {
             let backend = self.clone();
             let id = media_id.to_string();
@@ -1864,6 +2004,7 @@ impl LiveBackend {
             url,
             user_agent,
             refresh,
+            allowed_origin,
         }
     }
 
@@ -2786,6 +2927,35 @@ impl LiveBackend {
     }
 
     fn fallback_cinema_to_muxed(&self, video_id: &str, start_paused: bool) {
+        if self.inner.native_gpui_shell.load(Ordering::Acquire) {
+            let message = "Native Cinema audio stream could not start.".to_string();
+            self.inner.audio.stop();
+            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+            *self.inner.audio_media_id.write() = None;
+            *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+            self.bump_sync_epoch();
+            {
+                let mut player = self.inner.player.write();
+                if player.snapshot.axis == AppAxis::YouTube
+                    && player
+                        .snapshot
+                        .current_video
+                        .as_ref()
+                        .is_some_and(|v| v.id == video_id)
+                {
+                    player.set_status(PlaybackStatus::Error(message.clone()));
+                }
+            }
+            let snap = self.current_snapshot();
+            self.refresh_smtc_state(&snap);
+            self.maybe_update_discord(&snap);
+            self.emit_ws(WsEvent::Toast {
+                level: "error".to_string(),
+                message,
+            });
+            self.emit_ws(WsEvent::State(snap));
+            return;
+        }
         self.inner.audio.stop();
         *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
         *self.inner.audio_media_id.write() = None;
@@ -3668,34 +3838,7 @@ fn palette_http_builder() -> reqwest::ClientBuilder {
 }
 
 fn is_global_public_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_documentation()
-                && !matches!(
-                    ip.octets(),
-                    [0, ..]
-                        | [100, 64..=127, ..]
-                        | [192, 0, 0, _]
-                        | [192, 88, 99, _]
-                        | [198, 18..=19, ..]
-                        | [224..=255, ..]
-                )
-        }
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return is_global_public_ip(IpAddr::V4(mapped));
-            }
-            matches!(ip.segments(), [0x2000..=0x3fff, ..])
-                && !matches!(
-                    ip.segments(),
-                    [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..]
-                )
-        }
-    }
+    rytm_core::is_global_public_ip(ip)
 }
 
 fn palette_client(host: &str, addresses: &[std::net::SocketAddr]) -> Option<reqwest::Client> {
@@ -4248,7 +4391,8 @@ impl RytmBackend for LiveBackend {
                 self.inner.discord.disconnect();
             }
 
-            let new_native = !self.inner.web_only && config.audio_engine.eq_ignore_ascii_case("native");
+            let new_native = self.inner.native_gpui_shell.load(Ordering::Acquire)
+                || (!self.inner.web_only && config.audio_engine.eq_ignore_ascii_case("native"));
             if engine_changed && !new_native {
                 self.inner.audio.stop();
                 *self.inner.audio_media_id.write() = None;
@@ -4273,7 +4417,7 @@ impl RytmBackend for LiveBackend {
             if (sync_pref_changed || engine_changed)
                 && self.inner.player.read().snapshot.axis == AppAxis::YouTube
             {
-                if new_native && config.video_sync_native_audio {
+                if self.should_use_synced_cinema_audio() {
                     if *self.inner.video_mode.read() == Some(CinemaVideoMode::MuxedBrowser) {
                         *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
                     }
@@ -4388,11 +4532,7 @@ impl RytmBackend for LiveBackend {
     // ------------------------------------------- official YouTube Music account & cloud library
 
     fn auth_status(&self) -> BoxedFut<'_, BackendResult<AccountStatus>> {
-        Box::pin(async {
-            let status = self.inner.account_status.read().clone();
-            self.innertube().set_premium(status.is_premium);
-            Ok(status)
-        })
+        Box::pin(async { Ok(self.inner.account_status.read().clone()) })
     }
 
     fn auth_sign_in(&self) -> BoxedFut<'_, BackendResult<SignInResponse>> {
@@ -4417,6 +4557,8 @@ impl RytmBackend for LiveBackend {
 
     fn auth_sign_out(&self) -> BoxedFut<'_, BackendResult<AccountStatus>> {
         Box::pin(async {
+            let _guard = self.inner.auth_op_lock.lock().await;
+            self.inner.auth_epoch.fetch_add(1, Ordering::AcqRel);
             if let Err(err) = rytm_win::dpapi::delete_encrypted_session(&self.inner.data_dir) {
                 tracing::warn!(error = %err, "failed to delete DPAPI session file during sign-out");
             }
@@ -8606,6 +8748,7 @@ mod tests {
             url,
             user_agent,
             refresh,
+            allowed_origin: _,
         } = input
         else {
             panic!("expected a remote audio input with headers");
@@ -10702,5 +10845,334 @@ mod tests {
         let db = LibraryDb::open_in_memory().expect("open memory db");
         db.put_cached_lyrics(&bundle).expect("cache ovh bundle");
         assert_eq!(db.get_cached_lyrics("vid-ovh-1").unwrap(), Some(bundle));
+    }
+
+    #[tokio::test]
+    async fn sign_out_invalidates_concurrent_login_reload_and_deletes_stale_dpapi_blob() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-auth-epoch-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let backend = LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
+            .expect("backend");
+        let epoch_before_sign_out = backend.auth_epoch();
+
+        // Simulate a stale harvested DPAPI session saved just as sign-out happens.
+        let session = YouTubeAuthSession {
+            cookies: vec![
+                rytm_innertube::AuthCookie {
+                    name: "SAPISID".into(),
+                    value: "stale-sapisid".into(),
+                    domain: ".youtube.com".into(),
+                    path: "/".into(),
+                    secure: true,
+                    expires: None,
+                },
+            ],
+            auth_user: 0,
+        };
+        rytm_win::dpapi::save_encrypted_session(&dir, &serde_json::to_vec(&session).unwrap())
+            .expect("save dpapi");
+
+        let status = backend.auth_sign_out().await.expect("sign out");
+        assert!(!status.signed_in);
+        assert!(backend.auth_epoch() > epoch_before_sign_out);
+
+        // Even if an old login file exists again, reloading under the stale epoch is rejected.
+        rytm_win::dpapi::save_encrypted_session(&dir, &serde_json::to_vec(&session).unwrap())
+            .expect("re-create stale dpapi");
+        backend
+            .reload_dpapi_session_if_epoch(Some(epoch_before_sign_out))
+            .await;
+
+        assert!(!backend.auth_status().await.unwrap().signed_in);
+        assert!(
+            rytm_win::dpapi::load_encrypted_session(&dir)
+                .expect("read dpapi")
+                .is_none(),
+            "stale DPAPI blob must be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_gpui_shell_forces_synced_cinema_even_when_legacy_sync_is_disabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-native-cinema-flag-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let mgr = ConfigManager::from_dir(&dir);
+        let mut cfg = mgr.load_or_default();
+        cfg.video_sync_native_audio = false;
+        mgr.save(&cfg).expect("save config");
+
+        let backend = LiveBackend::new(mgr, dir.clone(), AppAxis::YouTube, true).expect("backend");
+        assert!(!backend.should_use_synced_cinema_audio());
+        backend.set_native_gpui_shell(true);
+        assert!(backend.should_use_synced_cinema_audio());
+        assert_eq!(
+            *backend.inner.video_mode.read(),
+            Some(CinemaVideoMode::SyncedNative)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_login_at_epoch_does_not_publish_after_sign_out() {
+        let (dir, backend) = security_test_backend();
+        let captured_epoch = backend.auth_epoch();
+        backend.auth_sign_out().await.expect("sign out");
+
+        let session = YouTubeAuthSession {
+            cookies: vec![AuthCookie {
+                name: "SAPISID".into(),
+                value: "stale".into(),
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: None,
+            }],
+            auth_user: 0,
+        };
+        backend
+            .complete_webview_login_at_epoch(session, Some(captured_epoch))
+            .await;
+
+        assert!(!backend.auth_status().await.unwrap().signed_in);
+        assert!(
+            rytm_win::dpapi::load_encrypted_session(&dir)
+                .expect("read dpapi")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn native_gpui_shell_keeps_synced_native_on_update_config_and_errors_without_muxed_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-native-fallback-guard-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let mgr = ConfigManager::from_dir(&dir);
+        let backend = LiveBackend::new(mgr, dir.clone(), AppAxis::YouTube, true).expect("backend");
+        backend.set_native_gpui_shell(true);
+
+        {
+            let mut player = backend.inner.player.write();
+            player.play_video(VideoItem {
+                id: "vid123".into(),
+                title: "Clip".into(),
+                channel: "Chan".into(),
+                channel_id: None,
+                channel_avatar: None,
+                duration_ms: 60_000,
+                view_count_text: None,
+                published_text: None,
+                thumbnail_url: String::new(),
+                description: None,
+                is_short: false,
+                chapters: Vec::new(),
+            });
+            *backend.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+        }
+
+        let mut patched = backend.config_snapshot();
+        patched.video_sync_native_audio = false;
+        backend.update_config(patched).await.expect("update config");
+        assert_eq!(
+            *backend.inner.video_mode.read(),
+            Some(CinemaVideoMode::SyncedNative)
+        );
+
+        backend.fallback_cinema_to_muxed("vid123", false);
+        assert_eq!(
+            *backend.inner.video_mode.read(),
+            Some(CinemaVideoMode::SyncedNative)
+        );
+        assert!(matches!(
+            backend.snapshot().await.unwrap().status,
+            PlaybackStatus::Error(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_login_does_not_delete_newer_login_dpapi_blob() {
+        let (dir, backend) = security_test_backend();
+        let make_session = |val: &str| YouTubeAuthSession {
+            cookies: vec![AuthCookie {
+                name: "SAPISID".into(),
+                value: val.into(),
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: None,
+            }],
+            auth_user: 0,
+        };
+
+        let stale_epoch = backend.auth_epoch();
+        // Simulate newer login completing first (sign-out + login B, or concurrent login B).
+        backend
+            .complete_webview_login_at_epoch(make_session("newer-sapisid"), Some(stale_epoch))
+            .await;
+
+        // Now stale login A completes with the outdated epoch.
+        backend
+            .complete_webview_login_at_epoch(make_session("stale-sapisid"), Some(stale_epoch))
+            .await;
+        backend
+            .reload_dpapi_session_if_epoch(Some(stale_epoch))
+            .await;
+
+        let active = backend
+            .inner
+            .auth_session
+            .read()
+            .clone()
+            .expect("newer login must stay active");
+        assert_eq!(active.cookie_value("SAPISID"), Some("newer-sapisid"));
+        let persisted = rytm_win::dpapi::load_encrypted_session(&dir)
+            .expect("read dpapi")
+            .expect("newer login DPAPI blob must remain on disk");
+        let parsed: YouTubeAuthSession = serde_json::from_slice(&persisted).unwrap();
+        assert_eq!(parsed.cookie_value("SAPISID"), Some("newer-sapisid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn native_gpui_shell_forces_native_audio_under_legacy_webview_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-native-audio-override-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let mgr = ConfigManager::from_dir(&dir);
+        let mut cfg = mgr.load_or_default();
+        cfg.audio_engine = "webview".into();
+        mgr.save(&cfg).expect("save config");
+
+        let backend = LiveBackend::new(mgr, dir.clone(), AppAxis::YouTube, true).expect("backend");
+        assert!(!backend.should_use_native_audio());
+        backend.set_native_gpui_shell(true);
+        assert!(backend.should_use_native_audio());
+        assert!(backend.should_use_synced_cinema_audio());
+        assert!(backend.is_native_playback_active(AppAxis::YouTube));
+
+        let mut next = backend.config_snapshot();
+        next.audio_engine = "webview".into();
+        backend.update_config(next).await.expect("update config");
+        assert!(backend.should_use_native_audio());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auth_status_is_readonly_and_expired_hydrate_preserves_newer_disk_dpapi_blob() {
+        let (dir, backend) = security_test_backend();
+
+        // 1. Reading auth_status() does not overwrite a diverged innertube Premium flag.
+        backend.innertube().set_premium(true);
+        let status = backend.auth_status().await.expect("auth status");
+        assert!(!status.signed_in);
+        assert!(backend.innertube().is_premium());
+        backend.innertube().set_premium(false);
+
+        // 2. When disk already holds a newer DPAPI blob written by --auth-window, expired
+        //    startup hydration of an older session must not delete the newer blob on disk.
+        let old_session = YouTubeAuthSession {
+            cookies: vec![AuthCookie {
+                name: "SAPISID".into(),
+                value: "expired-sapisid".into(),
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: None,
+            }],
+            auth_user: 0,
+        };
+        let fresh_session = YouTubeAuthSession {
+            cookies: vec![AuthCookie {
+                name: "SAPISID".into(),
+                value: "fresh-subprocess-sapisid".into(),
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: None,
+            }],
+            auth_user: 0,
+        };
+        backend.apply_auth_session(Some(old_session.clone()));
+        *backend.inner.account_status.write() = AccountStatus {
+            signed_in: true,
+            name: Some("Restoring".into()),
+            auth_source: "dpapi_restoring".into(),
+            ..Default::default()
+        };
+        let start_epoch = backend.auth_epoch();
+        rytm_win::dpapi::save_encrypted_session(&dir, &serde_json::to_vec(&fresh_session).unwrap())
+            .expect("save fresh dpapi blob");
+
+        // Stale epoch must be ignored completely without clearing restoring state or disk.
+        assert!(
+            !backend
+                .clear_expired_restored_session(start_epoch + 99, Some(&old_session))
+                .await
+        );
+        assert!(backend.innertube().is_authenticated());
+
+        // Real cleanup helper sees a newer blob from --auth-window on disk, clears only
+        // the expired in-memory state, keeps auth_epoch unchanged, and preserves disk.
+        assert!(
+            !backend
+                .clear_expired_restored_session(start_epoch, Some(&old_session))
+                .await
+        );
+        assert!(!backend.innertube().is_authenticated());
+        assert_eq!(backend.auth_epoch(), start_epoch);
+        let persisted = rytm_win::dpapi::load_encrypted_session(&dir)
+            .expect("load dpapi")
+            .expect("fresh subprocess DPAPI blob must remain intact");
+        let decoded: YouTubeAuthSession = serde_json::from_slice(&persisted).unwrap();
+        assert_eq!(decoded.cookie_value("SAPISID"), Some("fresh-subprocess-sapisid"));
+
+        // The pending subprocess reload for start_epoch still activates fresh_session.
+        backend.reload_dpapi_session_if_epoch(Some(start_epoch)).await;
+        assert!(backend.innertube().is_authenticated());
+        assert_eq!(
+            backend.inner.auth_session.read().as_ref().and_then(|s| s.cookie_value("SAPISID")),
+            Some("fresh-subprocess-sapisid")
+        );
+
+        // Conversely, when disk STILL holds the expired session during dpapi_restoring,
+        // the real cleanup helper deletes session.dpapi from disk and signs out in memory.
+        backend.apply_auth_session(Some(old_session.clone()));
+        *backend.inner.account_status.write() = AccountStatus {
+            signed_in: true,
+            name: Some("Restoring".into()),
+            auth_source: "dpapi_restoring".into(),
+            ..Default::default()
+        };
+        let expire_epoch = backend.auth_epoch();
+        rytm_win::dpapi::save_encrypted_session(&dir, &serde_json::to_vec(&old_session).unwrap())
+            .expect("save expired dpapi blob");
+        assert!(
+            backend
+                .clear_expired_restored_session(expire_epoch, Some(&old_session))
+                .await
+        );
+        assert!(
+            rytm_win::dpapi::load_encrypted_session(&dir)
+                .expect("load deleted dpapi")
+                .is_none()
+        );
+        assert!(!backend.innertube().is_authenticated());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

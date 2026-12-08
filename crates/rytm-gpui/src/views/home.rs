@@ -1,0 +1,1212 @@
+use gpui::{
+    Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, rgb,
+};
+use rytm_core::{AppAxis, MusicHomeData, MusicShelfPlaylist, Track, VideoItem};
+use rytm_server::{EnqueueRequest, PlayRequest};
+
+use crate::{
+    app::{ControlAction, UltraFastApp},
+    components::SHORTCUT_CONTEXT,
+    http_client::image_url,
+    i18n::Text,
+    icons::{IconName, icon},
+    state::{MusicView, YtView},
+    theme::RytmThemePalette,
+};
+
+fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
+    let state = &app.store.playback;
+    let art = (state.current_track.is_some() || state.current_video.is_some())
+        .then_some(&state.palette);
+    RytmThemePalette::resolve(&app.store.config, art)
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms == 0 {
+        return "--:--".to_string();
+    }
+    let total = ms / 1000;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn fetch_home(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    app.store.home_loading = true;
+    app.run_backend(
+        |backend| async move { Ok(backend.music_home().await.map_err(|e| e.to_string())) },
+        |app, outcome, _| {
+            app.store.home_loading = false;
+            match outcome {
+                Ok(data) => app.store.home = Some(data),
+                Err(error) => {
+                    app.store.home = Some(MusicHomeData::default());
+                    app.store.toast("error", error);
+                }
+            }
+        },
+        cx,
+    );
+}
+
+fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
+    app.run_backend(
+        move |backend| async move {
+            backend
+                .play(PlayRequest {
+                    track: Some(track),
+                    axis: Some(AppAxis::Music),
+                    ..Default::default()
+                })
+                .await
+        },
+        |app, snap, _| app.store.set_playback(snap),
+        cx,
+    );
+}
+
+fn play_next_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
+    let title = track.title.clone();
+    let msg = format!("{}: {title}", app.store.t("Up next", "次に再生"));
+    app.run_backend(
+        move |backend| async move { backend.play_next(track).await },
+        move |app, q, _| {
+            app.store.playback.queue = q;
+            app.store.toast("info", msg);
+        },
+        cx,
+    );
+}
+
+fn enqueue_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
+    let title = track.title.clone();
+    let msg = format!("{}: {title}", app.store.t("Added to queue", "キューに追加"));
+    app.run_backend(
+        move |backend| async move {
+            backend
+                .enqueue(EnqueueRequest {
+                    tracks: vec![track],
+                    play_now: Some(false),
+                    ..Default::default()
+                })
+                .await
+        },
+        move |app, q, _| {
+            app.store.playback.queue = q;
+            app.store.toast("info", msg);
+        },
+        cx,
+    );
+}
+
+fn toggle_like_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
+    let tid = track.id.clone();
+    app.run_backend(
+        move |backend| async move { backend.toggle_like(track).await },
+        move |app, liked, _| {
+            if let Some(cur) = app.store.playback.current_track.as_mut()
+                && cur.id == tid
+            {
+                cur.is_liked = liked;
+            }
+            if let Some(home) = app.store.home.as_mut() {
+                for t in &mut home.quick_picks {
+                    if t.id == tid {
+                        t.is_liked = liked;
+                    }
+                }
+                for sec in &mut home.sections {
+                    for t in &mut sec.items {
+                        if t.id == tid {
+                            t.is_liked = liked;
+                        }
+                    }
+                }
+            }
+        },
+        cx,
+    );
+}
+
+fn play_playlist(app: &UltraFastApp, playlist_id: String, cx: &mut Context<UltraFastApp>) {
+    app.run_backend(
+        move |backend| async move {
+            let pl = backend.music_playlist(playlist_id).await?;
+            if pl.tracks.is_empty() {
+                return Ok(None);
+            }
+            let queue = backend
+                .enqueue(EnqueueRequest {
+                    tracks: pl.tracks,
+                    play_now: Some(true),
+                    ..Default::default()
+                })
+                .await?;
+            Ok(Some(queue))
+        },
+        |app, maybe_q, _| {
+            if let Some(q) = maybe_q {
+                app.store.playback.queue = q;
+            }
+        },
+        cx,
+    );
+}
+
+fn play_video(app: &UltraFastApp, video: VideoItem, cx: &mut Context<UltraFastApp>) {
+    app.run_backend(
+        move |backend| async move {
+            backend
+                .play(PlayRequest {
+                    video: Some(video),
+                    axis: Some(AppAxis::YouTube),
+                    ..Default::default()
+                })
+                .await
+        },
+        |app, snap, _| {
+            app.store.set_playback(snap);
+            app.store.yt_view = YtView::Cinema;
+        },
+        cx,
+    );
+}
+
+fn render_quick_pick_row(
+    idx: usize,
+    track: Track,
+    is_current: bool,
+    palette: &RytmThemePalette,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement {
+    let accent = rgb(palette.accent);
+    let bg_panel = rgb(palette.panel);
+    let bg_well = rgb(palette.well);
+    let bg_hover = rgb(palette.hover);
+    let border = rgb(palette.border);
+    let fg = rgb(palette.foreground);
+    let fg_muted = rgb(palette.muted_text);
+    let radius = px(palette.radius.max(6) as f32);
+
+    let art = image_url(&track.thumbnail_url);
+    let liked = track.is_liked;
+    let title = track.title.clone();
+    let artist = track.artist.clone();
+    let dur = format_duration(track.duration_ms);
+    let t_play = track.clone();
+    let t_next = track.clone();
+    let t_queue = track.clone();
+    let t_like = track;
+
+    div()
+        .id(("home-qp-row", idx))
+        .key_context(SHORTCUT_CONTEXT)
+        .px_2()
+        .py_1p5()
+        .rounded(radius)
+        .border_1()
+        .border_color(if is_current { accent.alpha(0.6) } else { border.alpha(0.55) })
+        .bg(if is_current {
+            accent.alpha(0.12)
+        } else {
+            bg_panel.alpha(0.75)
+        })
+        .flex()
+        .items_center()
+        .gap_2p5()
+        .cursor_pointer()
+        .hover(|s| s.bg(bg_hover))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            play_track(app, t_play.clone(), cx);
+        }))
+        .child(
+            div()
+                .w(px(38.0))
+                .h(px(38.0))
+                .flex_none()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .bg(bg_well)
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|el| {
+                    if let Some(url) = art {
+                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                    } else {
+                        el.child(icon(IconName::Music).size(px(15.0)).text_color(fg_muted))
+                    }
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_current { accent } else { fg })
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(fg_muted)
+                        .truncate()
+                        .child(format!("{artist} · {dur}")),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id(("home-qp-next", idx))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(fg_muted)
+                        .hover(|s| s.bg(bg_well).text_color(fg))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            play_next_track(app, t_next.clone(), cx);
+                        }))
+                        .child(icon(IconName::CornerDownRight).size(px(12.0))),
+                )
+                .child(
+                    div()
+                        .id(("home-qp-queue", idx))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(fg_muted)
+                        .hover(|s| s.bg(bg_well).text_color(fg))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            enqueue_track(app, t_queue.clone(), cx);
+                        }))
+                        .child(icon(IconName::ListPlus).size(px(12.0))),
+                )
+                .child(
+                    div()
+                        .id(("home-qp-like", idx))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(if liked { accent } else { fg_muted })
+                        .hover(|s| s.bg(bg_well).text_color(accent))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            toggle_like_track(app, t_like.clone(), cx);
+                        }))
+                        .child(icon(IconName::Heart).size(px(12.0))),
+                ),
+        )
+}
+
+fn render_track_card(
+    key: String,
+    track: Track,
+    is_current: bool,
+    palette: &RytmThemePalette,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement {
+    let accent = rgb(palette.accent);
+    let on_accent = rgb(palette.on_accent);
+    let bg_elevated = rgb(palette.elevated);
+    let bg_panel = rgb(palette.panel);
+    let bg_well = rgb(palette.well);
+    let bg_hover = rgb(palette.hover);
+    let border = rgb(palette.border);
+    let fg = rgb(palette.foreground);
+    let fg_muted = rgb(palette.muted_text);
+    let radius = px(palette.radius_large.max(8) as f32);
+
+    let art = image_url(&track.thumbnail_url);
+    let liked = track.is_liked;
+    let title = track.title.clone();
+    let artist = track.artist.clone();
+    let dur = format_duration(track.duration_ms);
+    let t_play = track.clone();
+    let t_next = track.clone();
+    let t_queue = track.clone();
+    let t_like = track;
+
+    div()
+        .id(gpui::ElementId::Name(format!("home-card-{key}").into()))
+        .key_context(SHORTCUT_CONTEXT)
+        .w(px(184.0))
+        .p_2p5()
+        .rounded(radius)
+        .bg(bg_elevated)
+        .border_1()
+        .border_color(if is_current { accent } else { border })
+        .flex()
+        .flex_col()
+        .gap_2()
+        .cursor_pointer()
+        .hover(|s| s.bg(bg_hover.alpha(0.75)))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            play_track(app, t_play.clone(), cx);
+        }))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(148.0))
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .bg(bg_well)
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|el| {
+                    if let Some(url) = art {
+                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                    } else {
+                        el.child(icon(IconName::Disc3).size(px(28.0)).text_color(fg_muted))
+                    }
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .right_2()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded_full()
+                        .bg(accent)
+                        .text_color(on_accent)
+                        .shadow_sm()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(IconName::Play).size(px(13.0))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_current { accent } else { fg })
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(fg_muted)
+                        .truncate()
+                        .child(artist),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt_1()
+                .border_t_1()
+                .border_color(border.alpha(0.6))
+                .child(div().text_xs().text_color(fg_muted).child(dur))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(gpui::ElementId::Name(format!("hc-next-{key}").into()))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .bg(bg_panel)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(fg_muted)
+                                .hover(|s| s.text_color(fg))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    play_next_track(app, t_next.clone(), cx);
+                                }))
+                                .child(icon(IconName::CornerDownRight).size(px(11.0))),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::ElementId::Name(format!("hc-q-{key}").into()))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .bg(bg_panel)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(fg_muted)
+                                .hover(|s| s.text_color(fg))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    enqueue_track(app, t_queue.clone(), cx);
+                                }))
+                                .child(icon(IconName::ListPlus).size(px(11.0))),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::ElementId::Name(format!("hc-like-{key}").into()))
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(4.0))
+                                .bg(bg_panel)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(if liked { accent } else { fg_muted })
+                                .hover(|s| s.text_color(accent))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    toggle_like_track(app, t_like.clone(), cx);
+                                }))
+                                .child(icon(IconName::Heart).size(px(11.0))),
+                        ),
+                ),
+        )
+}
+
+fn render_playlist_card(
+    idx: usize,
+    pl: MusicShelfPlaylist,
+    palette: &RytmThemePalette,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement {
+    let accent = rgb(palette.accent);
+    let bg_elevated = rgb(palette.elevated);
+    let bg_well = rgb(palette.well);
+    let bg_hover = rgb(palette.hover);
+    let border = rgb(palette.border);
+    let fg = rgb(palette.foreground);
+    let fg_muted = rgb(palette.muted_text);
+    let radius = px(palette.radius_large.max(8) as f32);
+
+    let art = image_url(&pl.thumbnail_url);
+    let pid = pl.id.clone();
+
+    div()
+        .id(("home-pl-card", idx))
+        .key_context(SHORTCUT_CONTEXT)
+        .w(px(176.0))
+        .p_2p5()
+        .rounded(radius)
+        .bg(bg_elevated)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .cursor_pointer()
+        .hover(|s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            play_playlist(app, pid.clone(), cx);
+        }))
+        .child(
+            div()
+                .w_full()
+                .h(px(136.0))
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .bg(bg_well)
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|el| {
+                    if let Some(url) = art {
+                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                    } else {
+                        el.child(icon(IconName::ListMusic).size(px(26.0)).text_color(fg_muted))
+                    }
+                }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .truncate()
+                .child(pl.title),
+        )
+        .when_some(pl.subtitle, |card, sub| {
+            card.child(div().text_xs().text_color(fg_muted).truncate().child(sub))
+        })
+}
+
+pub fn render(
+    app: &mut UltraFastApp,
+    _window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> impl IntoElement {
+    if app.store.home.is_none() && !app.store.home_loading {
+        fetch_home(app, cx);
+    }
+
+    let palette = current_palette(app);
+    let accent = rgb(palette.accent);
+    let accent2 = rgb(palette.secondary_accent);
+    let on_accent = rgb(palette.on_accent);
+    let bg_elevated = rgb(palette.elevated);
+    let bg_panel = rgb(palette.panel);
+    let bg_well = rgb(palette.well);
+    let bg_hover = rgb(palette.hover);
+    let border = rgb(palette.border);
+    let border_strong = rgb(palette.border_strong);
+    let fg = rgb(palette.foreground);
+    let fg_sec = rgb(palette.secondary_text);
+    let fg_muted = rgb(palette.muted_text);
+    let radius_sm = px(palette.radius.max(6) as f32);
+    let radius_lg = px(palette.radius_large.max(10) as f32);
+
+    let loading = app.store.home_loading;
+    let home = app.store.home.clone();
+    let yt_home = app.store.yt_home.clone();
+    let current_id = app.store.playback.current_track.as_ref().map(|t| t.id.clone());
+    let current_track = app.store.playback.current_track.clone();
+
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(fg)
+                        .child(app.store.t("Music Studio", "ミュージック・スタジオ")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(fg_muted)
+                        .child(app.store.t(
+                            "Curated quick picks, featured playlists, and live shelves",
+                            "クイックピック・注目プレイリスト・おすすめシェルフ",
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("home-refresh-btn")
+                .key_context(SHORTCUT_CONTEXT)
+                .h(px(30.0))
+                .px_3()
+                .rounded(radius_sm)
+                .bg(bg_panel)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg_sec)
+                .cursor_pointer()
+                .hover(|s| s.bg(bg_hover).text_color(fg))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    if !app.store.home_loading {
+                        fetch_home(app, cx);
+                        cx.notify();
+                    }
+                }))
+                .child(icon(IconName::RefreshCw).size(px(13.0)))
+                .child(app.store.t("Refresh", "更新")),
+        );
+
+    let mut content = div()
+        .id("home-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .p_6()
+        .flex()
+        .flex_col()
+        .gap_6()
+        .child(header);
+
+    if loading && home.is_none() {
+        let skeleton_bento = div()
+            .flex()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(210.0))
+                    .rounded(radius_lg)
+                    .bg(bg_elevated)
+                    .border_1()
+                    .border_color(border)
+                    .p_5()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(div().w(px(120.0)).h(px(120.0)).rounded(radius_sm).bg(bg_panel))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(div().w(px(96.0)).h(px(14.0)).rounded_full().bg(accent.alpha(0.2)))
+                            .child(div().w(px(220.0)).h(px(22.0)).rounded(px(4.0)).bg(bg_panel))
+                            .child(div().w(px(160.0)).h(px(14.0)).rounded(px(4.0)).bg(bg_panel))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .child(icon(IconName::RefreshCw).size(px(13.0)).text_color(accent))
+                                    .child(app.store.tr(Text::Loading)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(360.0))
+                    .h(px(210.0))
+                    .rounded(radius_lg)
+                    .bg(bg_elevated)
+                    .border_1()
+                    .border_color(border)
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children((0..4).map(|_| div().h(px(36.0)).rounded(radius_sm).bg(bg_panel))),
+            );
+        return content.child(skeleton_bento);
+    }
+
+    let data = home.unwrap_or_default();
+    let is_empty = data.quick_picks.is_empty()
+        && data.sections.is_empty()
+        && data.featured_playlists.is_empty();
+
+    if is_empty {
+        content = content.child(
+            div()
+                .p_8()
+                .rounded(radius_lg)
+                .bg(bg_elevated)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(icon(IconName::Music).size(px(28.0)).text_color(accent))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(app.store.t(
+                            "No music home feed available yet",
+                            "音楽ホームフィードを取得できませんでした",
+                        )),
+                )
+                .child(
+                    div()
+                        .id("home-retry-btn")
+                        .px_4()
+                        .py_2()
+                        .rounded(radius_sm)
+                        .bg(accent)
+                        .text_color(on_accent)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            fetch_home(app, cx);
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::RefreshCw).size(px(13.0)))
+                        .child(app.store.t("Retry", "再試行")),
+                ),
+        );
+    } else {
+        // Studio Bento Hero: Featured/Current Track + Quick Picks Grid
+        let hero_track = current_track
+            .clone()
+            .or_else(|| data.quick_picks.first().cloned())
+            .or_else(|| data.sections.first().and_then(|s| s.items.first().cloned()));
+        let is_now_playing = current_track.is_some();
+
+        let hero_left = div()
+            .flex_1()
+            .min_w(px(340.0))
+            .p_5()
+            .rounded(radius_lg)
+            .border_1()
+            .border_color(border_strong)
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(accent.alpha(0.18), 0.0),
+                linear_color_stop(bg_elevated, 0.72),
+            ))
+            .flex()
+            .items_center()
+            .gap_5()
+            .map(|card| {
+                let Some(track) = hero_track else {
+                    return card;
+                };
+                let art = image_url(&track.thumbnail_url);
+                let title = track.title.clone();
+                let artist = track.artist.clone();
+                let album = track.album.clone().unwrap_or_default();
+                let play_t = track.clone();
+                let queue_t = track;
+                let badge_text = if is_now_playing {
+                    app.store.t("NOW PLAYING", "再生中")
+                } else {
+                    app.store.t("FEATURED PICK", "注目トラック")
+                };
+                let play_label = app.store.t("Play Now", "今すぐ再生");
+                let queue_label = app.store.t("Add to Queue", "キューに追加");
+                let stage_label = app.store.t("Open Stage", "ステージへ");
+
+                card.child(
+                    div()
+                        .w(px(124.0))
+                        .h(px(124.0))
+                        .flex_none()
+                        .rounded(px(12.0))
+                        .overflow_hidden()
+                        .bg(bg_well)
+                        .border_1()
+                        .border_color(accent.alpha(0.45))
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .map(|el| {
+                            if let Some(url) = art {
+                                el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                            } else {
+                                el.child(icon(IconName::Disc3).size(px(36.0)).text_color(accent))
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(accent.alpha(0.2))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .child(badge_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(fg)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(fg_sec)
+                                .truncate()
+                                .child(if album.is_empty() {
+                                    artist
+                                } else {
+                                    format!("{artist} · {album}")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .pt_1()
+                                .child(
+                                    div()
+                                        .id("home-hero-play")
+                                        .h(px(32.0))
+                                        .px_3p5()
+                                        .rounded_full()
+                                        .bg(accent)
+                                        .text_color(on_accent)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            play_track(app, play_t.clone(), cx);
+                                        }))
+                                        .child(icon(IconName::Play).size(px(13.0)))
+                                        .child(play_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("home-hero-queue")
+                                        .h(px(32.0))
+                                        .px_3()
+                                        .rounded_full()
+                                        .bg(bg_panel)
+                                        .border_1()
+                                        .border_color(border)
+                                        .text_color(fg)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(bg_hover))
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            enqueue_track(app, queue_t.clone(), cx);
+                                        }))
+                                        .child(icon(IconName::ListPlus).size(px(13.0)))
+                                        .child(queue_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("home-hero-stage")
+                                        .h(px(32.0))
+                                        .px_3()
+                                        .rounded_full()
+                                        .bg(bg_panel.alpha(0.65))
+                                        .border_1()
+                                        .border_color(border)
+                                        .text_color(fg_sec)
+                                        .text_xs()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(bg_hover).text_color(fg))
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.dispatch(
+                                                ControlAction::Music(MusicView::Stage),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon(IconName::Mic).size(px(12.0)).text_color(accent2))
+                                        .child(stage_label),
+                                ),
+                        ),
+                )
+            });
+
+        let qp_panel = div()
+            .w(px(380.0))
+            .flex_none()
+            .p_4()
+            .rounded(radius_lg)
+            .bg(bg_elevated)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(IconName::Zap).size(px(14.0)).text_color(accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(app.store.t("Quick Picks", "クイックピック")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .child(format!("{} tracks", data.quick_picks.len())),
+                    ),
+            )
+            .children(data.quick_picks.iter().take(4).enumerate().map(|(i, t)| {
+                let is_cur = current_id.as_deref() == Some(t.id.as_str());
+                render_quick_pick_row(i, t.clone(), is_cur, &palette, cx)
+            }));
+
+        content = content.child(div().flex().flex_wrap().gap_4().child(hero_left).child(qp_panel));
+
+        // Remaining Quick Picks grid if more than 4
+        if data.quick_picks.len() > 4 {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(app.store.t("More Quick Picks", "その他のクイックピック")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(data.quick_picks.iter().skip(4).take(12).enumerate().map(
+                                |(i, t)| {
+                                    let is_cur = current_id.as_deref() == Some(t.id.as_str());
+                                    render_track_card(
+                                        format!("qp-{i}"),
+                                        t.clone(),
+                                        is_cur,
+                                        &palette,
+                                        cx,
+                                    )
+                                },
+                            )),
+                    ),
+            );
+        }
+
+        // Featured Playlists shelf
+        if !data.featured_playlists.is_empty() {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(IconName::ListMusic).size(px(16.0)).text_color(accent))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(app.store.t("Featured Playlists", "注目プレイリスト")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(data.featured_playlists.iter().take(10).enumerate().map(
+                                |(i, pl)| render_playlist_card(i, pl.clone(), &palette, cx),
+                            )),
+                    ),
+            );
+        }
+
+        // Scrollable Music Home Sections
+        for (sec_idx, section) in data.sections.iter().enumerate() {
+            if section.items.is_empty() {
+                continue;
+            }
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(section.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(fg_muted)
+                                    .child(format!("{}", section.items.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(section.items.iter().take(12).enumerate().map(|(i, t)| {
+                                let is_cur = current_id.as_deref() == Some(t.id.as_str());
+                                render_track_card(
+                                    format!("sec-{sec_idx}-{i}"),
+                                    t.clone(),
+                                    is_cur,
+                                    &palette,
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
+        }
+    }
+
+    // YouTube Home fallback shelf if available
+    if let Some(yt) = yt_home
+        && !yt.sections.is_empty()
+    {
+        for (s_idx, sec) in yt.sections.iter().take(2).enumerate() {
+            if sec.items.is_empty() {
+                continue;
+            }
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(IconName::Monitor).size(px(15.0)).text_color(accent))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(sec.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(sec.items.iter().take(8).enumerate().map(|(i, vid)| {
+                                let v_play = vid.clone();
+                                let art = image_url(&vid.thumbnail_url);
+                                div()
+                                    .id(gpui::ElementId::Name(
+                                        format!("home-yt-{s_idx}-{i}").into(),
+                                    ))
+                                    .w(px(220.0))
+                                    .p_2()
+                                    .rounded(radius_lg)
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bg_hover))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        play_video(app, v_play.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(116.0))
+                                            .rounded(px(6.0))
+                                            .overflow_hidden()
+                                            .bg(bg_well)
+                                            .map(|el| {
+                                                if let Some(url) = art {
+                                                    el.child(
+                                                        img(url)
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    )
+                                                } else {
+                                                    el
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .truncate()
+                                            .child(vid.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg_muted)
+                                            .truncate()
+                                            .child(vid.channel.clone()),
+                                    )
+                            })),
+                    ),
+            );
+        }
+    }
+
+    content
+}

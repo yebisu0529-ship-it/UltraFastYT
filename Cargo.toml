@@ -8,6 +8,7 @@ members = [
     "crates/rytm-services",
     "crates/rytm-win",
     "crates/rytm-server",
+    "crates/rytm-gpui",
     "crates/rytm-app",
 ]
 
@@ -24,6 +25,16 @@ rytm-db = { path = "crates/rytm-db" }
 rytm-services = { path = "crates/rytm-services" }
 rytm-win = { path = "crates/rytm-win" }
 rytm-server = { path = "crates/rytm-server" }
+rytm-gpui = { path = "crates/rytm-gpui" }
+
+gpui = { package = "gpui-fast", version = "0.1.22", features = ["windows-manifest-provided-by-host"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.22", features = ["wayland", "x11", "font-kit"] }
+gpui-component = { version = "0.13.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "0.13.0", default-features = false, features = ["gpui-fast"] }
+raw-window-handle = "0.6"
+smallvec = "1.15"
+http = "1"
+futures = "0.3"
 
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli", "blocking"] }

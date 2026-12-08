@@ -127,6 +127,21 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
     init_tracing();
 
     let data_dir = resolve_data_dir(args.portable);
+    if args.auth_window {
+        #[cfg(feature = "desktop")]
+        {
+            let config = resolve_config_manager(args.portable, &data_dir).load_or_default();
+            let locale = rytm_core::i18n::Locale::resolve(&config.locale);
+            return desktop::run_auth_window_only(
+                &data_dir,
+                locale.code(),
+                args.auth_switch_account,
+            );
+        }
+        #[cfg(not(feature = "desktop"))]
+        return Err("YouTube Music sign-in requires the desktop feature".into());
+    }
+
     let runtime = RuntimeBuilder::new_multi_thread()
         .enable_all()
         .thread_name("rytm-tokio")
@@ -304,10 +319,10 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
     )?;
 
     let token = uuid::Uuid::new_v4().simple().to_string();
-    let server_state = Arc::new(
-        ServerState::new(Arc::new(backend.clone()), token.clone())
-            .with_static_assets(static_assets_provider()),
-    );
+    let server_state = ServerState::new(Arc::new(backend.clone()), token)
+        .with_static_assets(static_assets_provider())
+        .with_allowed_upstream_url(backend.config_snapshot().invidious_url.as_deref());
+    let server_state = Arc::new(server_state);
     backend.attach_server_state(&server_state);
 
     let ticker_handle = {
@@ -327,20 +342,32 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
     } else {
         #[cfg(feature = "desktop")]
         {
-            run_desktop(
-                Arc::new(runtime),
-                backend,
-                server_state,
-                ticker_handle,
-                DesktopConfig {
-                    initial_axis,
-                    initial_mini: args.mini,
-                    port: args.port,
-                    no_tray: args.no_tray,
-                    print_url: args.print_url,
-                    data_dir,
-                },
-            )
+            let config = DesktopConfig {
+                initial_axis,
+                initial_mini: args.mini,
+                port: args.port,
+                no_tray: args.no_tray,
+                print_url: args.print_url,
+                data_dir,
+            };
+            if args.legacy_webview {
+                run_desktop(
+                    Arc::new(runtime),
+                    backend,
+                    server_state,
+                    ticker_handle,
+                    config,
+                )
+            } else {
+                desktop::run_native_desktop(
+                    runtime,
+                    backend,
+                    server_state,
+                    ticker_handle,
+                    config,
+                    args.portable,
+                )
+            }
         }
         #[cfg(not(feature = "desktop"))]
         {

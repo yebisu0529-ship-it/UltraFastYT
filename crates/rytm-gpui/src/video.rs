@@ -1,0 +1,2650 @@
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, bail};
+use gpui::{Bounds, Pixels, RenderImage, Window};
+use parking_lot::Mutex;
+use rytm_core::{SponsorSegment, VideoFormatInfo, VideoStreamCatalog};
+use url::Url;
+
+const RESEEK_MS: u64 = 450;
+const FRAME_TOLERANCE_MS: u64 = 35;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VideoBackendKind {
+    Mpv,
+    FfmpegNative,
+    #[default]
+    Stub,
+}
+
+#[derive(Clone)]
+pub struct VideoFrame {
+    pub position_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub image: Arc<RenderImage>,
+}
+
+pub struct DirectVideoSource<'a> {
+    pub url: &'a str,
+    pub user_agent: Option<&'a str>,
+}
+
+pub trait NativeVideoEngine {
+    fn label(&self) -> &'static str;
+    fn backend_kind(&self) -> VideoBackendKind;
+    fn load(
+        &mut self,
+        streams: &VideoStreamCatalog,
+        local_base_url: &str,
+        api_token: &str,
+        position_ms: u64,
+    ) -> Result<()>;
+    fn play(&mut self) -> Result<()>;
+    fn pause(&mut self) -> Result<()>;
+    fn seek(&mut self, position_ms: u64) -> Result<()>;
+    fn set_speed(&mut self, speed: f32);
+    fn set_viewport_rect(&mut self, bounds: Bounds<Pixels>, window: &mut Window);
+    fn sync_clock(&mut self, position_ms: u64, playing: bool, speed: f32, window: &mut Window);
+    fn set_caption_vtt(&mut self, vtt: Option<&str>);
+    fn active_caption(&self, position_ms: u64) -> Option<String>;
+    fn stop(&mut self, window: Option<&mut Window>);
+    fn current_frame(&self) -> Option<VideoFrame>;
+    fn is_loaded(&self) -> bool;
+
+    fn load_preferred(
+        &mut self,
+        streams: &VideoStreamCatalog,
+        local_base_url: &str,
+        api_token: &str,
+        position_ms: u64,
+        _quality: &str,
+        _direct: Option<DirectVideoSource<'_>>,
+    ) -> Result<()> {
+        self.load(streams, local_base_url, api_token, position_ms)
+    }
+
+    fn status(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct StubVideoEngine;
+
+impl StubVideoEngine {
+    pub const LABEL: &str = "Native video unavailable";
+}
+
+impl NativeVideoEngine for StubVideoEngine {
+    fn label(&self) -> &'static str {
+        Self::LABEL
+    }
+
+    fn backend_kind(&self) -> VideoBackendKind {
+        VideoBackendKind::Stub
+    }
+
+    fn load(&mut self, _: &VideoStreamCatalog, _: &str, _: &str, _: u64) -> Result<()> {
+        bail!("no native video decoder is installed")
+    }
+
+    fn play(&mut self) -> Result<()> {
+        bail!("no native video decoder is installed")
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn seek(&mut self, _: u64) -> Result<()> {
+        bail!("no native video decoder is installed")
+    }
+
+    fn set_speed(&mut self, _: f32) {}
+
+    fn set_viewport_rect(&mut self, _: Bounds<Pixels>, _: &mut Window) {}
+
+    fn sync_clock(&mut self, _: u64, _: bool, _: f32, _: &mut Window) {}
+
+    fn set_caption_vtt(&mut self, _: Option<&str>) {}
+
+    fn active_caption(&self, _: u64) -> Option<String> {
+        None
+    }
+
+    fn stop(&mut self, _: Option<&mut Window>) {}
+
+    fn current_frame(&self) -> Option<VideoFrame> {
+        None
+    }
+
+    fn is_loaded(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+pub fn parse_webvtt(vtt: &str) -> Vec<CaptionCue> {
+    let vtt = vtt
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let lines = vtt.lines().collect::<Vec<_>>();
+    let mut cues = Vec::new();
+    for block in lines
+        .split(|line| line.trim().is_empty())
+        .filter(|block| !block.is_empty())
+    {
+        let first = block[0].trim();
+        if first == "NOTE"
+            || first.starts_with("NOTE ")
+            || first.starts_with("NOTE\t")
+            || matches!(first, "STYLE" | "REGION")
+            || first.starts_with("WEBVTT")
+        {
+            continue;
+        }
+        let timing = usize::from(!first.contains("-->"));
+        let Some((start, end)) = block.get(timing).and_then(|line| line.split_once("-->")) else {
+            continue;
+        };
+        let Some(start_ms) = caption_timestamp(start.trim()) else {
+            continue;
+        };
+        let Some(end_ms) = end.split_whitespace().next().and_then(caption_timestamp) else {
+            continue;
+        };
+        let text = strip_caption_tags(&block[timing + 1..].join("\n"));
+        if end_ms > start_ms && !text.trim().is_empty() {
+            cues.push(CaptionCue {
+                start_ms,
+                end_ms,
+                text,
+            });
+        }
+    }
+    cues.sort_by_key(|cue| cue.start_ms);
+    cues
+}
+
+fn caption_timestamp(value: &str) -> Option<u64> {
+    let (whole, fraction) = value.split_once('.')?;
+    if fraction.len() != 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (minutes, seconds) = whole.rsplit_once(':')?;
+    let (hours, minutes) = minutes.split_once(':').unwrap_or(("00", minutes));
+    if hours.len() < 2
+        || minutes.len() != 2
+        || seconds.len() != 2
+        || [hours, minutes, seconds]
+            .iter()
+            .any(|part| !part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let hours = hours.parse::<u64>().ok()?;
+    let minutes = minutes.parse::<u64>().ok()?;
+    let seconds = seconds.parse::<u64>().ok()?;
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes * 60_000 + seconds * 1000 + fraction.parse::<u64>().ok()?)
+}
+
+fn strip_caption_tags(mut text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    while let Some((before, tag)) = text.split_once('<') {
+        plain.push_str(before);
+        if let Some((_, rest)) = tag.split_once('>') {
+            text = rest;
+        } else {
+            plain.push('<');
+            text = tag;
+            break;
+        }
+    }
+    plain.push_str(text);
+    plain
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", "\u{a0}")
+        .replace("&lrm;", "\u{200e}")
+        .replace("&rlm;", "\u{200f}")
+        .replace("&amp;", "&")
+}
+
+pub fn active_caption(cues: &[CaptionCue], position_ms: u64) -> Option<String> {
+    let next = cues.partition_point(|cue| cue.start_ms <= position_ms);
+    let mut active = cues[..next]
+        .iter()
+        .filter(|cue| position_ms < cue.end_ms)
+        .map(|cue| cue.text.as_str());
+    let mut text = active.next()?.to_owned();
+    for cue in active {
+        text.push('\n');
+        text.push_str(cue);
+    }
+    Some(text)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvDriftDecision {
+    Present,
+    Wait,
+    Drop,
+    Reseek,
+}
+
+pub fn compute_av_drift_decision(frame_pts_ms: u64, audio_pts_ms: u64) -> AvDriftDecision {
+    if frame_pts_ms.abs_diff(audio_pts_ms) > RESEEK_MS {
+        AvDriftDecision::Reseek
+    } else if frame_pts_ms > audio_pts_ms.saturating_add(FRAME_TOLERANCE_MS) {
+        AvDriftDecision::Wait
+    } else if audio_pts_ms > frame_pts_ms.saturating_add(FRAME_TOLERANCE_MS) {
+        AvDriftDecision::Drop
+    } else {
+        AvDriftDecision::Present
+    }
+}
+
+pub fn next_sponsor_skip_target(
+    position_ms: u64,
+    segments: &[SponsorSegment],
+    enabled_categories: &[String],
+) -> Option<u64> {
+    let eligible = |segment: &&SponsorSegment| {
+        (segment.action_type.is_empty() || segment.action_type.eq_ignore_ascii_case("skip"))
+            && enabled_categories.contains(&segment.category)
+    };
+    let mut target = position_ms;
+    while let Some(end) = segments
+        .iter()
+        .filter(eligible)
+        .filter(|segment| segment.start_ms <= target && target < segment.end_ms)
+        .map(|segment| segment.end_ms)
+        .max()
+    {
+        target = end;
+    }
+    (target > position_ms).then_some(target)
+}
+
+pub fn select_video_format_for_quality<'a>(
+    formats: &'a [VideoFormatInfo],
+    preferred_quality: &str,
+) -> Option<&'a VideoFormatInfo> {
+    let quality = preferred_quality.trim().to_ascii_lowercase();
+    let cap = match quality.as_str() {
+        "4k" | "uhd" | "2160p 4k" => 2160,
+        value => value
+            .trim_end_matches('p')
+            .parse::<u32>()
+            .ok()
+            .filter(|height| *height > 0)
+            .unwrap_or(2160),
+    };
+    formats
+        .iter()
+        .filter(|format| format.width > 0 && format.height > 0 && format.itag != 0)
+        .max_by_key(|format| {
+            (
+                format.height <= cap,
+                if format.height <= cap {
+                    format.height
+                } else {
+                    u32::MAX - format.height
+                },
+                format.fps,
+                !format.is_muxed,
+                format.bitrate,
+            )
+        })
+}
+
+pub(crate) fn stream_endpoint(base: &str, id: &str, token: &str, itag: u32) -> Option<Url> {
+    if token.is_empty() || id.is_empty() || matches!(id, "." | "..") {
+        return None;
+    }
+    let mut url = Url::parse(base).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+            && !matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.path_segments_mut()
+        .ok()?
+        .clear()
+        .extend(["api", "stream", "video", id]);
+    url.query_pairs_mut()
+        .append_pair("token", token)
+        .append_pair("itag", &itag.to_string());
+    Some(url)
+}
+
+fn validate_direct_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    crate::http_client::validate_external_url(&url)
+        .ok()
+        .map(|()| url)
+}
+
+#[derive(Clone)]
+struct Source {
+    url: Url,
+    user_agent: Option<String>,
+    format: VideoFormatInfo,
+}
+
+#[derive(Clone)]
+enum FfmpegProbeState {
+    Pending,
+    Ready(Option<PathBuf>),
+}
+
+static FFMPEG_PROBE: OnceLock<Arc<Mutex<FfmpegProbeState>>> = OnceLock::new();
+
+fn start_background_ffmpeg_probe() -> Arc<Mutex<FfmpegProbeState>> {
+    Arc::clone(FFMPEG_PROBE.get_or_init(|| {
+        let state = Arc::new(Mutex::new(FfmpegProbeState::Pending));
+        let worker_state = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("cinema-ffmpeg-probe".into())
+            .spawn(move || {
+                let found = resolve_ffmpeg();
+                *worker_state.lock() = FfmpegProbeState::Ready(found);
+            });
+        state
+    }))
+}
+
+pub fn create_native_video_engine() -> Box<dyn NativeVideoEngine> {
+    let probe = start_background_ffmpeg_probe();
+    let ffmpeg = match &*probe.lock() {
+        FfmpegProbeState::Ready(Some(path)) => Some(FfmpegFrameBackend::new(path.clone())),
+        _ => None,
+    };
+    Box::new(HybridVideoEngine {
+        mpv: mpv::MpvBackend::probe(),
+        ffmpeg,
+        ffmpeg_probe: probe,
+        active: None,
+        source: None,
+        captions: Vec::new(),
+        status: None,
+        position: 0,
+        playing: false,
+        speed: 1.0,
+        viewport: None,
+    })
+}
+
+pub struct HybridVideoEngine {
+    mpv: Option<mpv::MpvBackend>,
+    ffmpeg: Option<FfmpegFrameBackend>,
+    ffmpeg_probe: Arc<Mutex<FfmpegProbeState>>,
+    active: Option<VideoBackendKind>,
+    source: Option<Source>,
+    captions: Vec<CaptionCue>,
+    status: Option<&'static str>,
+    position: u64,
+    playing: bool,
+    speed: f32,
+    viewport: Option<Bounds<Pixels>>,
+}
+
+impl HybridVideoEngine {
+    fn adopt_probed_ffmpeg(&mut self) {
+        if self.ffmpeg.is_some() {
+            return;
+        }
+        if let FfmpegProbeState::Ready(Some(path)) = &*self.ffmpeg_probe.lock() {
+            self.ffmpeg = Some(FfmpegFrameBackend::new(path.clone()));
+            if self.active == Some(VideoBackendKind::Stub) {
+                self.active = Some(VideoBackendKind::FfmpegNative);
+            }
+        }
+    }
+
+    fn ffmpeg_probe_pending(&self) -> bool {
+        self.ffmpeg.is_none() && matches!(&*self.ffmpeg_probe.lock(), FfmpegProbeState::Pending)
+    }
+
+    fn select_backend(&mut self) {
+        self.adopt_probed_ffmpeg();
+        self.active = Some(if self.mpv.is_some() {
+            VideoBackendKind::Mpv
+        } else if self.ffmpeg.is_some() {
+            VideoBackendKind::FfmpegNative
+        } else {
+            VideoBackendKind::Stub
+        });
+    }
+
+    fn fallback(&mut self) {
+        if let Some(mpv) = &mut self.mpv {
+            mpv.stop();
+        }
+        self.active = Some(if self.ffmpeg.is_some() {
+            VideoBackendKind::FfmpegNative
+        } else {
+            VideoBackendKind::Stub
+        });
+        self.status = Some(if self.ffmpeg.is_some() {
+            "Starting FFmpeg video…"
+        } else {
+            "libmpv could not open the video. Install FFmpeg for fallback playback."
+        });
+    }
+
+    fn present(&mut self, window: &mut Window, allow_seek: bool) {
+        self.adopt_probed_ffmpeg();
+        let Some(source) = self.source.as_ref() else {
+            return;
+        };
+        if self.active == Some(VideoBackendKind::Stub) && self.ffmpeg.is_some() {
+            self.active = Some(VideoBackendKind::FfmpegNative);
+        }
+        if self.active == Some(VideoBackendKind::Mpv) {
+            let Some(bounds) = self.viewport else { return };
+            let mpv = self.mpv.as_mut().expect("selected mpv backend");
+            match mpv.sync(
+                source,
+                bounds,
+                self.position,
+                self.playing,
+                self.speed,
+                window,
+            ) {
+                Ok(ready) => {
+                    self.status = (!ready).then_some("Buffering video…");
+                    return;
+                }
+                Err(_) => self.fallback(),
+            }
+        }
+        if self.active != Some(VideoBackendKind::FfmpegNative) {
+            return;
+        }
+        let Some(bounds) = self.viewport else { return };
+        if bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+            return;
+        }
+        let ffmpeg = self.ffmpeg.as_mut().expect("selected FFmpeg backend");
+        ffmpeg.clear_retired(window);
+        let source = self.source.as_ref().expect("active source");
+        let dimensions = decode_size(&source.format, bounds, window.scale_factor());
+        self.status = match ffmpeg.sync(
+            source,
+            dimensions,
+            self.position,
+            self.speed,
+            allow_seek,
+            window,
+        ) {
+            Ok(true) => None,
+            Ok(false) => Some("Buffering video…"),
+            Err(_) => Some("FFmpeg could not decode this stream."),
+        };
+    }
+}
+
+impl NativeVideoEngine for HybridVideoEngine {
+    fn label(&self) -> &'static str {
+        match self.backend_kind() {
+            VideoBackendKind::Mpv => "libmpv · Hardware video",
+            VideoBackendKind::FfmpegNative => "FFmpeg · Native video",
+            VideoBackendKind::Stub if self.ffmpeg_probe_pending() => {
+                "Detecting native video decoder…"
+            }
+            VideoBackendKind::Stub => StubVideoEngine::LABEL,
+        }
+    }
+
+    fn backend_kind(&self) -> VideoBackendKind {
+        self.active.unwrap_or_else(|| {
+            if self.mpv.is_some() {
+                VideoBackendKind::Mpv
+            } else if self.ffmpeg.is_some()
+                || matches!(&*self.ffmpeg_probe.lock(), FfmpegProbeState::Ready(Some(_)))
+            {
+                VideoBackendKind::FfmpegNative
+            } else {
+                VideoBackendKind::Stub
+            }
+        })
+    }
+
+    fn load(
+        &mut self,
+        streams: &VideoStreamCatalog,
+        base: &str,
+        token: &str,
+        position: u64,
+    ) -> Result<()> {
+        self.load_preferred(streams, base, token, position, "auto", None)
+    }
+
+    fn load_preferred(
+        &mut self,
+        streams: &VideoStreamCatalog,
+        base: &str,
+        token: &str,
+        position: u64,
+        quality: &str,
+        direct: Option<DirectVideoSource<'_>>,
+    ) -> Result<()> {
+        self.stop(None);
+        self.select_backend();
+        if self.active == Some(VideoBackendKind::Stub) {
+            if self.ffmpeg_probe_pending() {
+                // Allow background probe to complete on upcoming ticks; preserve source load cleanly.
+                let format = select_video_format_for_quality(&streams.formats, quality)
+                    .ok_or_else(|| anyhow::anyhow!("No playable video formats are available."))?;
+                let (url, user_agent) = stream_endpoint(base, &streams.video_id, token, format.itag)
+                    .map(|url| (url, None))
+                    .or_else(|| {
+                        let direct = direct?;
+                        let url = validate_direct_url(direct.url)?;
+                        let user_agent = direct
+                            .user_agent
+                            .map(str::trim)
+                            .filter(|agent| !agent.is_empty() && !agent.chars().any(char::is_control))
+                            .map(str::to_owned);
+                        Some((url, user_agent))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("The video stream endpoint is unavailable."))?;
+                self.source = Some(Source {
+                    url,
+                    user_agent,
+                    format: format.clone(),
+                });
+                self.position = position;
+                self.status = Some("Detecting native video decoder…");
+                return Ok(());
+            }
+            bail!(
+                "Install libmpv or an FFmpeg build with HTTP input to enable native video playback."
+            );
+        }
+        let format = select_video_format_for_quality(&streams.formats, quality)
+            .ok_or_else(|| anyhow::anyhow!("No playable video formats are available."))?;
+        let (url, user_agent) = stream_endpoint(base, &streams.video_id, token, format.itag)
+            .map(|url| (url, None))
+            .or_else(|| {
+                let direct = direct?;
+                let url = validate_direct_url(direct.url)?;
+                let user_agent = direct
+                    .user_agent
+                    .map(str::trim)
+                    .filter(|agent| !agent.is_empty() && !agent.chars().any(char::is_control))
+                    .map(str::to_owned);
+                Some((url, user_agent))
+            })
+            .ok_or_else(|| anyhow::anyhow!("The video stream endpoint is unavailable."))?;
+        self.source = Some(Source {
+            url,
+            user_agent,
+            format: format.clone(),
+        });
+        self.position = position;
+        self.status = Some("Buffering video…");
+        Ok(())
+    }
+
+    fn play(&mut self) -> Result<()> {
+        self.playing = true;
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.playing = false;
+        Ok(())
+    }
+
+    fn seek(&mut self, position_ms: u64) -> Result<()> {
+        self.position = position_ms;
+        if let Some(mpv) = &mut self.mpv {
+            mpv.request_seek(position_ms);
+        }
+        if let Some(ffmpeg) = &mut self.ffmpeg {
+            ffmpeg.restart = true;
+        }
+        Ok(())
+    }
+
+    fn set_speed(&mut self, speed: f32) {
+        self.speed = if speed.is_finite() {
+            speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+    }
+
+    fn set_viewport_rect(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+        self.viewport = Some(bounds);
+        self.adopt_probed_ffmpeg();
+        if self.active == Some(VideoBackendKind::Stub) && self.ffmpeg.is_some() {
+            self.active = Some(VideoBackendKind::FfmpegNative);
+        }
+        if self.active == Some(VideoBackendKind::Mpv) {
+            self.present(window, false);
+        }
+    }
+
+    fn sync_clock(&mut self, position: u64, playing: bool, speed: f32, window: &mut Window) {
+        if let Some(ffmpeg) = &mut self.ffmpeg {
+            ffmpeg.clear_retired(window);
+        }
+        self.position = position;
+        self.playing = playing;
+        self.set_speed(speed);
+        self.present(window, true);
+    }
+
+    fn set_caption_vtt(&mut self, vtt: Option<&str>) {
+        self.captions = vtt.map(parse_webvtt).unwrap_or_default();
+    }
+
+    fn active_caption(&self, position_ms: u64) -> Option<String> {
+        active_caption(&self.captions, position_ms)
+    }
+
+    fn stop(&mut self, window: Option<&mut Window>) {
+        self.source = None;
+        self.viewport = None;
+        self.playing = false;
+        self.status = None;
+        if let Some(mpv) = &mut self.mpv {
+            mpv.stop();
+        }
+        if let Some(ffmpeg) = &mut self.ffmpeg {
+            ffmpeg.stop(window);
+        }
+    }
+
+    fn current_frame(&self) -> Option<VideoFrame> {
+        if self.active != Some(VideoBackendKind::FfmpegNative) || self.source.is_none() {
+            return None;
+        }
+        self.ffmpeg.as_ref()?.current.clone()
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.source.is_some()
+    }
+
+    fn status(&self) -> Option<&str> {
+        self.status
+    }
+}
+
+fn resolve_ffmpeg() -> Option<PathBuf> {
+    let executable = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let configured = std::env::var_os("RYTM_FFMPEG_PATH").map(PathBuf::from);
+    let user_bin =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|path| {
+            PathBuf::from(path)
+                .join(".raea")
+                .join("bin")
+                .join(executable)
+        });
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    configured
+        .into_iter()
+        .chain(
+            std::env::split_paths(&paths)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(executable)),
+        )
+        .chain(user_bin)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .filter_map(|path| path.canonicalize().ok())
+        .find(|path| ffmpeg_supports_streams(path))
+}
+
+fn ffmpeg_supports_streams(path: &Path) -> bool {
+    let Ok(mut child) = ffmpeg_command(path)
+        .args(["-hide_banner", "-protocols"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let _reader = thread::Builder::new()
+        .name("cinema-ffmpeg-protocols".into())
+        .spawn(move || {
+            let mut buf = Vec::with_capacity(16 * 1024);
+            let _ = stdout.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })
+        .ok();
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => break false,
+        }
+    };
+    let out = if exited_ok {
+        rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let protocols = String::from_utf8_lossy(&out);
+    let inputs = protocols
+        .split_once("Output:")
+        .map_or(protocols.as_ref(), |(inputs, _)| inputs);
+    exited_ok
+        && ["http", "https", "pipe"]
+            .iter()
+            .all(|name| inputs.lines().any(|line| line.trim() == *name))
+}
+
+const PROXY_ENV_VARS: &[&str] = &[
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
+fn ffmpeg_command(binary: &Path) -> Command {
+    let mut command = Command::new(binary);
+    for key in PROXY_ENV_VARS {
+        command.env_remove(key);
+    }
+    command.env("no_proxy", "*").env("NO_PROXY", "*");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command.stdin(Stdio::null());
+    command
+}
+
+#[allow(dead_code)]
+fn trusted_unix_mpv_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            candidates.push(dir.join("../Frameworks/libmpv.2.dylib"));
+            candidates.push(dir.join("libmpv.2.dylib"));
+        }
+        candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib"));
+        candidates.push(PathBuf::from("/usr/local/lib/libmpv.2.dylib"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            candidates.push(dir.join("libmpv.so.2"));
+        }
+        candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libmpv.so.2"));
+        candidates.push(PathBuf::from("/usr/lib/aarch64-linux-gnu/libmpv.so.2"));
+        candidates.push(PathBuf::from("/usr/lib64/libmpv.so.2"));
+        candidates.push(PathBuf::from("/usr/lib/libmpv.so.2"));
+        candidates.push(PathBuf::from("/usr/local/lib/libmpv.so.2"));
+    }
+    candidates
+}
+
+fn decode_size(format: &VideoFormatInfo, bounds: Bounds<Pixels>, scale_factor: f32) -> (u32, u32) {
+    let width = f64::from(format.width);
+    let height = f64::from(format.height);
+    let viewport_width =
+        f64::from((f32::from(bounds.size.width) * scale_factor).clamp(2.0, 1920.0));
+    let viewport_height =
+        f64::from((f32::from(bounds.size.height) * scale_factor).clamp(2.0, 1080.0));
+    let scale = (viewport_width / width)
+        .min(viewport_height / height)
+        .min(1.0);
+    let even = |size: f64| ((size * scale / 2.0).floor() as u32 * 2).max(2);
+    (even(width), even(height))
+}
+
+static NEXT_DECODER_SESSION: AtomicU64 = AtomicU64::new(1);
+
+struct RawFrame {
+    session_id: u64,
+    pts_ms: u64,
+    pixels: Vec<u8>,
+}
+
+struct Decoder {
+    session_id: u64,
+    child: Option<Child>,
+    receiver: Option<mpsc::Receiver<RawFrame>>,
+    reader: Option<JoinHandle<()>>,
+    dimensions: (u32, u32),
+    started: Instant,
+    first_frame_at: Option<Instant>,
+    exhausted: bool,
+}
+
+impl Decoder {
+    fn start(
+        binary: &Path,
+        source: &Source,
+        dimensions: (u32, u32),
+        position: u64,
+        hardware: bool,
+    ) -> Result<Self> {
+        let session_id = NEXT_DECODER_SESSION.fetch_add(1, Ordering::Relaxed);
+        let (width, height) = dimensions;
+        let fps = if source.format.fps == 0 {
+            30
+        } else {
+            source.format.fps.min(60)
+        };
+        let frame_bytes = width as usize * height as usize * 4;
+        let seconds = format_seconds(position);
+        let filters = format!("scale={width}:{height}:flags=fast_bilinear,fps={fps}");
+        let mut command = ffmpeg_command(binary);
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-filter_threads",
+            "1",
+            "-threads",
+            "2",
+        ]);
+        if hardware {
+            command.args(["-hwaccel", "auto"]);
+        }
+        command.args([
+            "-protocol_whitelist",
+            "http,https,tcp,tls,crypto",
+            "-rw_timeout",
+            "10000000",
+            "-multiple_requests",
+            "1",
+        ]);
+        if source.url.scheme() == "https" {
+            command.args(["-tls_verify", "1"]);
+        }
+        if let Some(user_agent) = &source.user_agent {
+            command.args(["-user_agent", user_agent]);
+        }
+        if position > 0 {
+            command.args(["-ss", &seconds]);
+        }
+        let mut child = command
+            .args([
+                "-i",
+                source.url.as_str(),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                &filters,
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "bgra",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdout = child.stdout.take().expect("piped FFmpeg output");
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let reader = match thread::Builder::new()
+            .name("cinema-ffmpeg".into())
+            .spawn(move || {
+                for index in 0_u64.. {
+                    let mut pixels = vec![0; frame_bytes];
+                    if stdout.read_exact(&mut pixels).is_err() {
+                        break;
+                    }
+                    let pts_ms =
+                        position.saturating_add(index.saturating_mul(1000) / u64::from(fps));
+                    if sender
+                        .send(RawFrame {
+                            session_id,
+                            pts_ms,
+                            pixels,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }) {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            session_id,
+            child: Some(child),
+            receiver: Some(receiver),
+            reader: Some(reader),
+            dimensions,
+            started: Instant::now(),
+            first_frame_at: None,
+            exhausted: false,
+        })
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let receiver = self.receiver.take();
+        let child = self.child.take();
+        let reader = self.reader.take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            if let Err(error) = thread::Builder::new()
+                .name("cinema-ffmpeg-reaper".into())
+                .spawn(move || {
+                    drop(receiver);
+                    let _ = child.wait();
+                    if let Some(reader) = reader {
+                        let _ = reader.join();
+                    }
+                })
+            {
+                tracing::warn!(%error, "could not spawn FFmpeg reaper thread");
+            }
+        } else {
+            drop(receiver);
+            if let Some(reader) = reader {
+                let _ = thread::Builder::new()
+                    .name("cinema-ffmpeg-reaper".into())
+                    .spawn(move || {
+                        let _ = reader.join();
+                    });
+            }
+        }
+    }
+}
+
+struct FfmpegFrameBackend {
+    binary: PathBuf,
+    decoder: Option<Decoder>,
+    pending: Option<RawFrame>,
+    current: Option<VideoFrame>,
+    retired: Vec<Arc<RenderImage>>,
+    restart: bool,
+    last_clock: Option<(Instant, u64)>,
+    hardware: bool,
+    failed: bool,
+}
+
+impl FfmpegFrameBackend {
+    fn new(binary: PathBuf) -> Self {
+        Self {
+            binary,
+            decoder: None,
+            pending: None,
+            current: None,
+            retired: Vec::new(),
+            restart: false,
+            last_clock: None,
+            hardware: true,
+            failed: false,
+        }
+    }
+
+    fn clear_retired(&mut self, window: &mut Window) {
+        for image in self.retired.drain(..) {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    fn stop(&mut self, window: Option<&mut Window>) {
+        self.decoder = None;
+        self.pending = None;
+        if let Some(frame) = self.current.take() {
+            self.retired.push(frame.image);
+        }
+        if let Some(window) = window {
+            self.clear_retired(window);
+        }
+        self.restart = false;
+        self.last_clock = None;
+        self.hardware = true;
+        self.failed = false;
+    }
+
+    fn sync(
+        &mut self,
+        source: &Source,
+        dimensions: (u32, u32),
+        position: u64,
+        speed: f32,
+        allow_seek: bool,
+        window: &mut Window,
+    ) -> Result<bool> {
+        let now = Instant::now();
+        let jump = allow_seek
+            && self.last_clock.is_some_and(|(when, previous)| {
+                let elapsed =
+                    (now.duration_since(when).as_secs_f64() * 1000.0 * f64::from(speed)) as u64;
+                position < previous.saturating_sub(150)
+                    || position > previous.saturating_add(elapsed + RESEEK_MS)
+            });
+        if allow_seek {
+            self.last_clock = Some((now, position));
+        }
+        let resized = self.decoder.as_ref().is_some_and(|decoder| {
+            let (width, height) = decoder.dimensions;
+            decoder.started.elapsed() >= Duration::from_millis(350)
+                && (width.abs_diff(dimensions.0) >= 128 || height.abs_diff(dimensions.1) >= 128)
+        });
+        if self.restart || jump || resized {
+            self.decoder = None;
+            self.pending = None;
+            self.restart = false;
+            self.failed = false;
+            if !resized
+                && let Some(frame) = self.current.take()
+            {
+                let _ = window.drop_image(frame.image);
+            }
+        }
+        if self.failed {
+            bail!("FFmpeg failed to open the video stream");
+        }
+        if self.decoder.is_none() {
+            match Decoder::start(&self.binary, source, dimensions, position, self.hardware) {
+                Ok(decoder) => self.decoder = Some(decoder),
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
+        }
+        let decoder = self.decoder.as_mut().expect("active FFmpeg decoder");
+        if decoder.exhausted {
+            if decoder
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+                .is_some_and(|status| !status.success())
+            {
+                self.decoder = None;
+                if self.hardware {
+                    self.hardware = false;
+                    return Ok(self.current.is_some());
+                }
+                self.failed = true;
+                bail!("FFmpeg stopped before the stream ended");
+            }
+            return Ok(self.current.is_some());
+        }
+        let mut candidate = None;
+        for _ in 0..4 {
+            if self.pending.is_none() {
+                match decoder
+                    .receiver
+                    .as_ref()
+                    .expect("active frame reader")
+                    .try_recv()
+                {
+                    Ok(frame) if frame.session_id == decoder.session_id => {
+                        decoder.first_frame_at.get_or_insert(now);
+                        self.pending = Some(frame);
+                    }
+                    Ok(_) => continue,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        decoder.exhausted = true;
+                        break;
+                    }
+                }
+            }
+            let frame_pts = self.pending.as_ref().expect("pending frame").pts_ms;
+            if frame_pts > position {
+                break;
+            }
+            candidate = self.pending.take();
+        }
+        if decoder.exhausted && decoder.first_frame_at.is_none() {
+            self.decoder = None;
+            if self.hardware {
+                self.hardware = false;
+                return Ok(false);
+            }
+            self.failed = true;
+            bail!("FFmpeg did not produce a video frame");
+        }
+        if let Some(frame) = candidate {
+            if allow_seek
+                && !decoder.exhausted
+                && decoder
+                    .first_frame_at
+                    .is_some_and(|first| first.elapsed() > Duration::from_millis(1200))
+                && compute_av_drift_decision(frame.pts_ms, position) == AvDriftDecision::Reseek
+            {
+                self.restart = true;
+                return Ok(self.current.is_some());
+            }
+            if !self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.position_ms > frame.pts_ms)
+            {
+                let (width, height) = decoder.dimensions;
+                let pixels = image::RgbaImage::from_raw(width, height, frame.pixels)
+                    .expect("fixed-size BGRA frame");
+                let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
+                let old = self.current.replace(VideoFrame {
+                    position_ms: frame.pts_ms,
+                    width,
+                    height,
+                    image,
+                });
+                if let Some(old) = old {
+                    let _ = window.drop_image(old.image);
+                }
+            }
+        }
+        Ok(self.current.is_some())
+    }
+}
+
+fn format_seconds(milliseconds: u64) -> String {
+    format!("{}.{:03}", milliseconds / 1000, milliseconds % 1000)
+}
+
+mod mpv {
+    use super::{AvDriftDecision, Source, compute_av_drift_decision, format_seconds};
+    use std::{
+        ffi::{CStr, CString, c_char, c_int, c_void},
+        ptr,
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use anyhow::{Result, bail};
+    use gpui::{Bounds, Pixels, Window};
+
+    #[cfg(windows)]
+    mod platform {
+        use super::*;
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::{os::windows::ffi::OsStrExt, path::PathBuf};
+        use windows::{
+            Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+                    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD,
+                    WS_CLIPSIBLINGS, WS_DISABLED,
+                },
+            },
+            core::w,
+        };
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+            fn FreeLibrary(module: *mut c_void) -> c_int;
+        }
+
+        pub(super) struct Library(*mut c_void);
+
+        unsafe impl Send for Library {}
+        unsafe impl Sync for Library {}
+
+        static RETIRED_HWNDS: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+
+        pub(super) fn retire_hwnd_from_worker(raw: usize) {
+            RETIRED_HWNDS.lock().push(raw);
+        }
+
+        pub(super) fn drain_retired_surfaces() {
+            let pending = std::mem::take(&mut *RETIRED_HWNDS.lock());
+            for raw in pending {
+                // HWND was created on the Win32 UI thread and is destroyed on the Win32 UI thread after mpv termination.
+                let _ = unsafe { DestroyWindow(HWND(raw as *mut c_void)) };
+            }
+        }
+
+        impl Library {
+            pub(super) fn open() -> Option<Self> {
+                let application = std::env::current_exe().ok()?.parent()?.to_path_buf();
+                let local = std::env::var_os("LOCALAPPDATA")
+                    .map(|path| PathBuf::from(path).join("RustYouTubeMusic").join("bin"));
+                [Some(application), local]
+                    .into_iter()
+                    .flatten()
+                    .filter(|dir| dir.is_absolute())
+                    .flat_map(|dir| [dir.join("libmpv-2.dll"), dir.join("mpv-2.dll")])
+                    .filter(|path| path.is_file())
+                    .find_map(|path| {
+                        let absolute = path.canonicalize().ok()?;
+                        let wide = absolute
+                            .as_os_str()
+                            .encode_wide()
+                            .chain([0])
+                            .collect::<Vec<_>>();
+                        const SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+                        const SEARCH_APPLICATION_DIR: u32 = 0x200;
+                        const SEARCH_SYSTEM32: u32 = 0x800;
+                        let module = unsafe {
+                            LoadLibraryExW(
+                                wide.as_ptr(),
+                                ptr::null_mut(),
+                                SEARCH_DLL_LOAD_DIR | SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32,
+                            )
+                        };
+                        (!module.is_null()).then_some(Self(module))
+                    })
+            }
+
+            pub(super) fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+                let symbol = unsafe { GetProcAddress(self.0, name.as_ptr()) };
+                (!symbol.is_null()).then_some(symbol)
+            }
+        }
+
+        impl Drop for Library {
+            fn drop(&mut self) {
+                unsafe { FreeLibrary(self.0) };
+            }
+        }
+
+        pub(super) struct Surface {
+            hwnd: Option<HWND>,
+            rect: Option<(i32, i32, i32, i32)>,
+        }
+
+        impl Surface {
+            pub(super) fn new(window: &mut Window) -> Result<Self> {
+                let handle = HasWindowHandle::window_handle(window)
+                    .map_err(|_| anyhow::anyhow!("the native window handle is unavailable"))?;
+                let RawWindowHandle::Win32(parent) = handle.as_raw() else {
+                    bail!("a Win32 video surface is unavailable");
+                };
+                let parent = HWND(parent.hwnd.get() as *mut c_void);
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("STATIC"),
+                        w!(""),
+                        WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
+                        0,
+                        0,
+                        1,
+                        1,
+                        Some(parent),
+                        None,
+                        None,
+                        None,
+                    )
+                }?;
+                Ok(Self {
+                    hwnd: Some(hwnd),
+                    rect: None,
+                })
+            }
+
+            pub(super) fn id(&self) -> usize {
+                self.hwnd.map_or(0, |h| h.0 as u32 as usize)
+            }
+
+            pub(super) fn take_raw_hwnd(&mut self) -> Option<usize> {
+                self.hwnd.take().map(|h| h.0 as usize)
+            }
+
+            pub(super) fn resize(&mut self, rect: (i32, i32, i32, i32)) -> Result<()> {
+                if self.rect == Some(rect) {
+                    return Ok(());
+                }
+                let Some(hwnd) = self.hwnd else {
+                    return Ok(());
+                };
+                let (x, y, width, height) = rect;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                }?;
+                self.rect = Some(rect);
+                Ok(())
+            }
+
+            pub(super) fn show(&self, visible: bool) {
+                if let Some(hwnd) = self.hwnd {
+                    let _ = unsafe {
+                        ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE })
+                    };
+                }
+            }
+        }
+
+        impl Drop for Surface {
+            fn drop(&mut self) {
+                if let Some(hwnd) = self.hwnd.take() {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod platform {
+        use super::*;
+
+        #[cfg_attr(any(target_os = "linux", target_os = "android"), link(name = "dl"))]
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> c_int;
+        }
+
+        pub(super) struct Library(*mut c_void);
+
+        unsafe impl Send for Library {}
+        unsafe impl Sync for Library {}
+
+        #[cfg(unix)]
+        pub(super) fn drain_retired_surfaces() {}
+
+        impl Library {
+            pub(super) fn named(name: &CStr) -> Option<Self> {
+                let handle = unsafe { dlopen(name.as_ptr(), 2) };
+                (!handle.is_null()).then_some(Self(handle))
+            }
+
+            pub(super) fn open() -> Option<Self> {
+                for candidate in super::super::trusted_unix_mpv_candidates() {
+                    if !candidate.is_absolute() || !candidate.is_file() {
+                        continue;
+                    }
+                    let Ok(canonical) = candidate.canonicalize() else {
+                        continue;
+                    };
+                    let Ok(c_path) = std::ffi::CString::new(canonical.as_os_str().as_encoded_bytes()) else {
+                        continue;
+                    };
+                    if let Some(lib) = Self::named(&c_path) {
+                        return Some(lib);
+                    }
+                }
+                None
+            }
+
+            pub(super) fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+                let symbol = unsafe { dlsym(self.0, name.as_ptr()) };
+                (!symbol.is_null()).then_some(symbol)
+            }
+        }
+
+        impl Drop for Library {
+            fn drop(&mut self) {
+                unsafe { dlclose(self.0) };
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub(super) use self::x11::Surface;
+
+        #[cfg(not(target_os = "macos"))]
+        mod x11 {
+            use super::*;
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use std::ffi::{c_uint, c_ulong};
+
+            type WindowOp = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+            type DisplayOp = unsafe extern "C" fn(*mut c_void) -> c_int;
+            type MoveResize =
+                unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int;
+
+            pub(in crate::video::mpv) struct Surface {
+                display: *mut c_void,
+                window: c_ulong,
+                rect: Option<(i32, i32, i32, i32)>,
+                map: WindowOp,
+                unmap: WindowOp,
+                move_resize: MoveResize,
+                flush: DisplayOp,
+                close: DisplayOp,
+                _xlib: Library,
+            }
+
+            unsafe impl Send for Surface {}
+
+            impl Surface {
+                pub(in crate::video::mpv) fn new(window: &mut Window) -> Result<Self> {
+                    let handle = HasWindowHandle::window_handle(window)
+                        .map_err(|_| anyhow::anyhow!("the native window handle is unavailable"))?;
+                    let parent = match handle.as_raw() {
+                        RawWindowHandle::Xlib(handle) => handle.window,
+                        RawWindowHandle::Xcb(handle) => c_ulong::from(handle.window.get()),
+                        _ => bail!("this window does not provide an X11 embedding surface"),
+                    };
+                    let library = Library::named(c"libX11.so.6")
+                        .ok_or_else(|| anyhow::anyhow!("Xlib is unavailable"))?;
+                    macro_rules! symbol {
+                        ($name:expr, $kind:ty) => {{
+                            let pointer = library.symbol($name).ok_or_else(|| {
+                                anyhow::anyhow!("required Xlib symbol is unavailable")
+                            })?;
+                            unsafe { std::mem::transmute::<*mut c_void, $kind>(pointer) }
+                        }};
+                    }
+                    let open = symbol!(
+                        c"XOpenDisplay",
+                        unsafe extern "C" fn(*const c_char) -> *mut c_void
+                    );
+                    let create = symbol!(
+                        c"XCreateSimpleWindow",
+                        unsafe extern "C" fn(
+                            *mut c_void,
+                            c_ulong,
+                            c_int,
+                            c_int,
+                            c_uint,
+                            c_uint,
+                            c_uint,
+                            c_ulong,
+                            c_ulong,
+                        ) -> c_ulong
+                    );
+                    let map = symbol!(c"XMapWindow", WindowOp);
+                    let unmap = symbol!(c"XUnmapWindow", WindowOp);
+                    let move_resize = symbol!(c"XMoveResizeWindow", MoveResize);
+                    let flush = symbol!(c"XFlush", DisplayOp);
+                    let close = symbol!(c"XCloseDisplay", DisplayOp);
+                    let display = unsafe { open(ptr::null()) };
+                    if display.is_null() {
+                        bail!("the X11 display is unavailable")
+                    }
+                    let window = unsafe { create(display, parent, 0, 0, 1, 1, 0, 0, 0) };
+                    if window == 0 {
+                        unsafe { close(display) };
+                        bail!("could not create an X11 video surface");
+                    }
+                    unsafe { flush(display) };
+                    Ok(Self {
+                        display,
+                        window,
+                        rect: None,
+                        map,
+                        unmap,
+                        move_resize,
+                        flush,
+                        close,
+                        _xlib: library,
+                    })
+                }
+
+                pub(in crate::video::mpv) fn id(&self) -> usize {
+                    self.window as usize
+                }
+
+                pub(in crate::video::mpv) fn resize(
+                    &mut self,
+                    rect: (i32, i32, i32, i32),
+                ) -> Result<()> {
+                    if self.rect == Some(rect) {
+                        return Ok(());
+                    }
+                    let (x, y, width, height) = rect;
+                    unsafe {
+                        (self.move_resize)(
+                            self.display,
+                            self.window,
+                            x,
+                            y,
+                            width as c_uint,
+                            height as c_uint,
+                        );
+                        (self.flush)(self.display);
+                    }
+                    self.rect = Some(rect);
+                    Ok(())
+                }
+
+                pub(in crate::video::mpv) fn show(&self, visible: bool) {
+                    let action = if visible { self.map } else { self.unmap };
+                    unsafe {
+                        action(self.display, self.window);
+                        (self.flush)(self.display);
+                    }
+                }
+            }
+
+            impl Drop for Surface {
+                fn drop(&mut self) {
+                    unsafe {
+                        (self.close)(self.display);
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(super) use self::appkit::Surface;
+
+        #[cfg(target_os = "macos")]
+        mod appkit {
+            use super::*;
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+            type Object = *mut c_void;
+
+            #[link(name = "objc")]
+            unsafe extern "C" {
+                fn objc_getClass(name: *const c_char) -> Object;
+                fn sel_registerName(name: *const c_char) -> Object;
+                fn objc_msgSend();
+            }
+
+            macro_rules! send {
+                ($receiver:expr, $selector:expr, $result:ty $(, $arg:expr => $kind:ty)*) => {{
+                    let method = std::mem::transmute::<unsafe extern "C" fn(),
+                        unsafe extern "C" fn(Object, Object $(, $kind)*) -> $result>(objc_msgSend);
+                    method($receiver, sel_registerName($selector.as_ptr()) $(, $arg)*)
+                }};
+            }
+
+            #[repr(C)]
+            struct Rect {
+                x: f64,
+                y: f64,
+                width: f64,
+                height: f64,
+            }
+
+            #[repr(C)]
+            struct RenderParam {
+                kind: c_int,
+                data: *mut c_void,
+            }
+
+            impl RenderParam {
+                fn new<T>(kind: c_int, data: &mut T) -> Self {
+                    Self {
+                        kind,
+                        data: ptr::from_mut(data).cast(),
+                    }
+                }
+                fn end() -> Self {
+                    Self {
+                        kind: 0,
+                        data: ptr::null_mut(),
+                    }
+                }
+            }
+
+            #[repr(C)]
+            struct GlInit {
+                lookup: unsafe extern "C" fn(Object, *const c_char) -> Object,
+                context: Object,
+            }
+
+            #[repr(C)]
+            struct Framebuffer {
+                id: c_int,
+                width: c_int,
+                height: c_int,
+                internal_format: c_int,
+            }
+
+            struct Renderer {
+                context: Object,
+                update: unsafe extern "C" fn(Object) -> u64,
+                render: unsafe extern "C" fn(Object, *mut RenderParam) -> c_int,
+                swap: unsafe extern "C" fn(Object),
+                free: unsafe extern "C" fn(Object),
+                _gl: Library,
+            }
+
+            unsafe extern "C" fn gl_symbol(library: Object, name: *const c_char) -> Object {
+                unsafe { dlsym(library, name) }
+            }
+
+            pub(in crate::video::mpv) struct Surface {
+                parent: Object,
+                view: Object,
+                gl_context: Object,
+                renderer: Option<Renderer>,
+                rect: Option<(i32, i32, i32, i32)>,
+                redraw: bool,
+            }
+
+            impl Surface {
+                pub(in crate::video::mpv) fn new(window: &mut Window) -> Result<Self> {
+                    let handle = HasWindowHandle::window_handle(window)
+                        .map_err(|_| anyhow::anyhow!("the native window handle is unavailable"))?;
+                    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                        bail!("an AppKit video surface is unavailable")
+                    };
+                    let parent = handle.ns_view.as_ptr();
+                    const ATTRIBUTES: [u32; 7] = [99, 0x3200, 73, 5, 8, 24, 0];
+                    let view = unsafe {
+                        let pixel_format = send!(
+                            objc_getClass(c"NSOpenGLPixelFormat".as_ptr()),
+                            c"alloc",
+                            Object
+                        );
+                        let pixel_format = send!(pixel_format, c"initWithAttributes:", Object, ATTRIBUTES.as_ptr() => *const u32);
+                        if pixel_format.is_null() {
+                            bail!("AppKit could not create an accelerated OpenGL pixel format")
+                        }
+                        let view = send!(objc_getClass(c"NSOpenGLView".as_ptr()), c"alloc", Object);
+                        let frame = Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1.0,
+                            height: 1.0,
+                        };
+                        let view = send!(view, c"initWithFrame:pixelFormat:", Object, frame => Rect, pixel_format => Object);
+                        send!(pixel_format, c"release", ());
+                        view
+                    };
+                    if view.is_null() {
+                        bail!("AppKit could not create the embedded video view")
+                    }
+                    let mut surface = Self {
+                        parent,
+                        view,
+                        gl_context: ptr::null_mut(),
+                        renderer: None,
+                        rect: None,
+                        redraw: true,
+                    };
+                    unsafe {
+                        send!(view, c"setWantsBestResolutionOpenGLSurface:", (), true => bool);
+                        send!(view, c"setHidden:", (), true => bool);
+                        send!(parent, c"addSubview:", (), view => Object);
+                        surface.gl_context = send!(view, c"openGLContext", Object);
+                    }
+                    if surface.gl_context.is_null() {
+                        bail!("AppKit could not create the OpenGL context")
+                    }
+                    Ok(surface)
+                }
+
+                pub(in crate::video::mpv) fn initialize(
+                    &mut self,
+                    handle: Handle,
+                    library: &Library,
+                ) -> Result<()> {
+                    macro_rules! symbol {
+                        ($name:expr, $kind:ty) => {{
+                            let pointer = library.symbol($name).ok_or_else(|| {
+                                anyhow::anyhow!("libmpv's render API is unavailable")
+                            })?;
+                            unsafe { std::mem::transmute::<*mut c_void, $kind>(pointer) }
+                        }};
+                    }
+                    let gl = Library::named(c"/System/Library/Frameworks/OpenGL.framework/OpenGL")
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("the macOS OpenGL framework is unavailable")
+                        })?;
+                    let create = symbol!(
+                        c"mpv_render_context_create",
+                        unsafe extern "C" fn(*mut Object, Handle, *mut RenderParam) -> c_int
+                    );
+                    let mut renderer = Renderer {
+                        context: ptr::null_mut(),
+                        update: symbol!(
+                            c"mpv_render_context_update",
+                            unsafe extern "C" fn(Object) -> u64
+                        ),
+                        render: symbol!(
+                            c"mpv_render_context_render",
+                            unsafe extern "C" fn(Object, *mut RenderParam) -> c_int
+                        ),
+                        swap: symbol!(
+                            c"mpv_render_context_report_swap",
+                            unsafe extern "C" fn(Object)
+                        ),
+                        free: symbol!(c"mpv_render_context_free", unsafe extern "C" fn(Object)),
+                        _gl: gl,
+                    };
+                    let mut gl_init = GlInit {
+                        lookup: gl_symbol,
+                        context: renderer._gl.0,
+                    };
+                    let mut params = [
+                        RenderParam {
+                            kind: 1,
+                            data: c"opengl".as_ptr().cast_mut().cast(),
+                        },
+                        RenderParam::new(2, &mut gl_init),
+                        RenderParam::end(),
+                    ];
+                    let status = unsafe {
+                        send!(self.gl_context, c"makeCurrentContext", ());
+                        let status = create(&mut renderer.context, handle, params.as_mut_ptr());
+                        send!(
+                            objc_getClass(c"NSOpenGLContext".as_ptr()),
+                            c"clearCurrentContext",
+                            ()
+                        );
+                        status
+                    };
+                    super::super::check(status)?;
+                    self.renderer = Some(renderer);
+                    Ok(())
+                }
+
+                pub(in crate::video::mpv) fn resize(
+                    &mut self,
+                    rect: (i32, i32, i32, i32),
+                    window: &Window,
+                ) {
+                    if self.rect == Some(rect) {
+                        return;
+                    }
+                    let (x, y, width, height) = rect;
+                    let scale = f64::from(window.scale_factor());
+                    let height = f64::from(height) / scale;
+                    let mut y = f64::from(y) / scale;
+                    unsafe {
+                        if !send!(self.parent, c"isFlipped", bool) {
+                            y = f64::from(f32::from(window.viewport_size().height)) - y - height;
+                        }
+                        let frame = Rect {
+                            x: f64::from(x) / scale,
+                            y,
+                            width: f64::from(width) / scale,
+                            height,
+                        };
+                        send!(self.view, c"setFrame:", (), frame => Rect);
+                        send!(self.gl_context, c"update", ());
+                    }
+                    self.rect = Some(rect);
+                    self.redraw = true;
+                }
+
+                pub(in crate::video::mpv) fn show(&self, visible: bool) {
+                    unsafe {
+                        send!(self.view, c"setHidden:", (), !visible => bool);
+                    }
+                }
+
+                pub(in crate::video::mpv) fn render(&mut self) -> Result<()> {
+                    let (Some(renderer), Some((_, _, width, height))) = (&self.renderer, self.rect)
+                    else {
+                        return Ok(());
+                    };
+                    unsafe {
+                        send!(self.gl_context, c"makeCurrentContext", ());
+                        let update = (renderer.update)(renderer.context);
+                        let status = if self.redraw || update & 1 != 0 {
+                            let mut buffer = Framebuffer {
+                                id: 0,
+                                width,
+                                height,
+                                internal_format: 0,
+                            };
+                            let mut flip: c_int = 1;
+                            let mut block: c_int = 0;
+                            let mut params = [
+                                RenderParam::new(3, &mut buffer),
+                                RenderParam::new(4, &mut flip),
+                                RenderParam::new(12, &mut block),
+                                RenderParam::end(),
+                            ];
+                            let status = (renderer.render)(renderer.context, params.as_mut_ptr());
+                            if status >= 0 {
+                                send!(self.gl_context, c"flushBuffer", ());
+                                (renderer.swap)(renderer.context);
+                                self.redraw = false;
+                            }
+                            status
+                        } else {
+                            0
+                        };
+                        send!(
+                            objc_getClass(c"NSOpenGLContext".as_ptr()),
+                            c"clearCurrentContext",
+                            ()
+                        );
+                        super::super::check(status)
+                    }
+                }
+
+                pub(in crate::video::mpv) fn release_renderer(&mut self) {
+                    if let Some(renderer) = self.renderer.take() {
+                        unsafe {
+                            send!(self.gl_context, c"makeCurrentContext", ());
+                            (renderer.free)(renderer.context);
+                            send!(
+                                objc_getClass(c"NSOpenGLContext".as_ptr()),
+                                c"clearCurrentContext",
+                                ()
+                            );
+                        }
+                    }
+                }
+            }
+
+            impl Drop for Surface {
+                fn drop(&mut self) {
+                    self.release_renderer();
+                    unsafe {
+                        send!(self.view, c"removeFromSuperview", ());
+                        send!(self.view, c"release", ());
+                    }
+                }
+            }
+        }
+    }
+
+    use platform::{Library, Surface};
+
+    type Handle = *mut c_void;
+    type Create = unsafe extern "C" fn() -> Handle;
+    type SetString = unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int;
+    type HandleOp = unsafe extern "C" fn(Handle) -> c_int;
+    type Command = unsafe extern "C" fn(Handle, *const *const c_char) -> c_int;
+    type GetProperty = unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int;
+    type WaitEvent = unsafe extern "C" fn(Handle, f64) -> *const Event;
+    type Terminate = unsafe extern "C" fn(Handle);
+
+    #[repr(C)]
+    struct Event {
+        id: c_int,
+        error: c_int,
+        reply_userdata: u64,
+        data: *const c_void,
+    }
+
+    struct Api {
+        library: Arc<Library>,
+        create: Create,
+        set_option: SetString,
+        initialize: HandleOp,
+        command: Command,
+        set_property: SetString,
+        get_property: GetProperty,
+        wait_event: WaitEvent,
+        terminate: Terminate,
+    }
+
+    impl Api {
+        fn open() -> Option<Self> {
+            let library = Arc::new(Library::open()?);
+            macro_rules! symbol {
+                ($name:expr, $kind:ty) => {{
+                    let pointer = library.symbol($name)?;
+                    unsafe { std::mem::transmute::<*mut c_void, $kind>(pointer) }
+                }};
+            }
+            Some(Self {
+                create: symbol!(c"mpv_create", Create),
+                set_option: symbol!(c"mpv_set_option_string", SetString),
+                initialize: symbol!(c"mpv_initialize", HandleOp),
+                command: symbol!(c"mpv_command", Command),
+                set_property: symbol!(c"mpv_set_property_string", SetString),
+                get_property: symbol!(c"mpv_get_property", GetProperty),
+                wait_event: symbol!(c"mpv_wait_event", WaitEvent),
+                terminate: symbol!(c"mpv_terminate_destroy", Terminate),
+                library,
+            })
+        }
+    }
+
+    struct Player {
+        handle: Handle,
+        terminate: Terminate,
+        library: Arc<Library>,
+        surface: Option<Surface>,
+        ready: bool,
+        visible: bool,
+        playing: bool,
+        speed: f32,
+        last_seek: Instant,
+        next_clock_check: Instant,
+    }
+
+    impl Drop for Player {
+        fn drop(&mut self) {
+            if let Some(surface) = &mut self.surface {
+                surface.show(false);
+                #[cfg(target_os = "macos")]
+                surface.release_renderer();
+            }
+            let handle_addr = self.handle as usize;
+            let terminate = self.terminate;
+            let library = Arc::clone(&self.library);
+            #[cfg(windows)]
+            let retired_hwnd = self.surface.as_mut().and_then(Surface::take_raw_hwnd);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let x11_surface = self.surface.take();
+
+            let spawned = thread::Builder::new()
+                .name("cinema-mpv-reaper".into())
+                .spawn(move || {
+                    let _lib = library;
+                    unsafe { terminate(handle_addr as Handle) };
+                    #[cfg(windows)]
+                    if let Some(raw) = retired_hwnd {
+                        platform::retire_hwnd_from_worker(raw);
+                    }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    drop(x11_surface);
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "failed to spawn libmpv reaper thread; terminating synchronously");
+                unsafe { (self.terminate)(self.handle) };
+                #[cfg(windows)]
+                if let Some(raw) = retired_hwnd {
+                    platform::retire_hwnd_from_worker(raw);
+                    platform::drain_retired_surfaces();
+                }
+            }
+        }
+    }
+
+    pub(super) struct MpvBackend {
+        player: Option<Player>,
+        api: Api,
+        requested_seek: Option<u64>,
+    }
+
+    impl Drop for MpvBackend {
+        fn drop(&mut self) {
+            self.player = None;
+            platform::drain_retired_surfaces();
+        }
+    }
+
+    impl MpvBackend {
+        pub(super) fn probe() -> Option<Self> {
+            Some(Self {
+                player: None,
+                api: Api::open()?,
+                requested_seek: None,
+            })
+        }
+
+        fn initialize(
+            &mut self,
+            source: &Source,
+            position: u64,
+            window: &mut Window,
+        ) -> Result<()> {
+            platform::drain_retired_surfaces();
+            let surface = Surface::new(window)?;
+            let handle = unsafe { (self.api.create)() };
+            if handle.is_null() {
+                bail!("libmpv could not create a player")
+            }
+            let now = Instant::now();
+            let player = Player {
+                handle,
+                terminate: self.api.terminate,
+                library: Arc::clone(&self.api.library),
+                surface: Some(surface),
+                ready: false,
+                visible: false,
+                playing: false,
+                speed: 1.0,
+                last_seek: now,
+                next_clock_check: now,
+            };
+            #[cfg(target_os = "macos")]
+            let mut player = player;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let wid = CString::new(
+                    player
+                        .surface
+                        .as_ref()
+                        .expect("x11 or win32 surface")
+                        .id()
+                        .to_string(),
+                )?;
+                check(unsafe { (self.api.set_option)(handle, c"wid".as_ptr(), wid.as_ptr()) })?;
+            }
+            let vo = if cfg!(target_os = "macos") {
+                c"libmpv"
+            } else {
+                c"gpu"
+            };
+            for (name, value) in [
+                (c"hwdec", c"auto-safe"),
+                (c"vo", vo),
+                (c"keep-open", c"yes"),
+                (c"aid", c"no"),
+                (c"sid", c"no"),
+                (c"pause", c"yes"),
+                (c"osc", c"no"),
+                (c"osd-level", c"0"),
+                (c"config", c"no"),
+                (c"load-scripts", c"no"),
+                (c"ytdl", c"no"),
+                (c"input-default-bindings", c"no"),
+                (c"input-vo-keyboard", c"no"),
+                (c"tls-verify", c"yes"),
+                (c"network-timeout", c"10"),
+            ] {
+                check(unsafe { (self.api.set_option)(handle, name.as_ptr(), value.as_ptr()) })?;
+            }
+            if let Some(user_agent) = &source.user_agent {
+                let user_agent = CString::new(user_agent.as_str())?;
+                check(unsafe {
+                    (self.api.set_option)(handle, c"user-agent".as_ptr(), user_agent.as_ptr())
+                })?;
+            }
+            #[cfg(windows)]
+            check(unsafe {
+                (self.api.set_option)(handle, c"gpu-api".as_ptr(), c"d3d11".as_ptr())
+            })?;
+            check(unsafe { (self.api.initialize)(handle) })?;
+            #[cfg(target_os = "macos")]
+            if let Some(surface) = player.surface.as_mut() {
+                surface.initialize(handle, &self.api.library)?;
+            }
+            let url = CString::new(source.url.as_str())?;
+            let start = CString::new(format!("start={}", format_seconds(position)))?;
+            if command(
+                &self.api,
+                handle,
+                &[c"loadfile", &url, c"replace", c"-1", &start],
+            )
+            .is_err()
+            {
+                command(&self.api, handle, &[c"loadfile", &url, c"replace", &start])?;
+            }
+            self.player = Some(player);
+            Ok(())
+        }
+
+        pub(super) fn request_seek(&mut self, position: u64) {
+            self.requested_seek = Some(position);
+        }
+
+        pub(super) fn stop(&mut self) {
+            self.player = None;
+            self.requested_seek = None;
+            platform::drain_retired_surfaces();
+        }
+
+        pub(super) fn sync(
+            &mut self,
+            source: &Source,
+            bounds: Bounds<Pixels>,
+            position: u64,
+            playing: bool,
+            speed: f32,
+            window: &mut Window,
+        ) -> Result<bool> {
+            platform::drain_retired_surfaces();
+            let scale = window.scale_factor();
+            let px = |value: Pixels| (f32::from(value) * scale).round() as i32;
+            let rect = (
+                px(bounds.origin.x),
+                px(bounds.origin.y),
+                px(bounds.size.width),
+                px(bounds.size.height),
+            );
+            let visible = rect.2 > 0 && rect.3 > 0;
+            if self.player.is_none() && visible {
+                self.initialize(source, position, window)?;
+            }
+            let Some(player) = &mut self.player else {
+                return Ok(false);
+            };
+            if visible
+                && let Some(surface) = player.surface.as_mut()
+            {
+                #[cfg(not(target_os = "macos"))]
+                surface.resize(rect)?;
+                #[cfg(target_os = "macos")]
+                surface.resize(rect, window);
+            }
+            let mut just_loaded = false;
+            for _ in 0..32 {
+                let event = unsafe { (self.api.wait_event)(player.handle, 0.0).as_ref() };
+                let Some(event) = event else { break };
+                match event.id {
+                    0 => break,
+                    1 => bail!("libmpv shut down"),
+                    7 if !event.data.is_null() => {
+                        let reason = unsafe { *event.data.cast::<c_int>() };
+                        if reason == 4 {
+                            bail!("libmpv could not decode the stream")
+                        }
+                    }
+                    8 => {
+                        player.ready = true;
+                        just_loaded = true;
+                    }
+                    _ => {}
+                }
+            }
+            let show = visible && player.ready;
+            if player.visible != show {
+                if let Some(surface) = player.surface.as_ref() {
+                    surface.show(show);
+                }
+                player.visible = show;
+            }
+            #[cfg(target_os = "macos")]
+            if show
+                && let Some(surface) = player.surface.as_mut()
+            {
+                surface.render()?;
+            }
+            if player.playing != playing {
+                let pause = if playing { c"no" } else { c"yes" };
+                check(unsafe {
+                    (self.api.set_property)(player.handle, c"pause".as_ptr(), pause.as_ptr())
+                })?;
+                player.playing = playing;
+            }
+            let now = Instant::now();
+            if player.ready
+                && (just_loaded || self.requested_seek.is_some() || now >= player.next_clock_check)
+            {
+                player.next_clock_check = now + Duration::from_millis(80);
+                let mut seconds = 0.0_f64;
+                let queried = unsafe {
+                    (self.api.get_property)(
+                        player.handle,
+                        c"time-pos".as_ptr(),
+                        5,
+                        (&mut seconds as *mut f64).cast(),
+                    )
+                };
+                let video_position = (seconds * 1000.0) as u64;
+                let drift = compute_av_drift_decision(video_position, position);
+                let drifted = queried >= 0
+                    && ((playing && just_loaded && drift != AvDriftDecision::Present)
+                        || (player.last_seek.elapsed() > Duration::from_millis(850)
+                            && drift == AvDriftDecision::Reseek));
+                if let Some(target) = self.requested_seek.take().or(drifted.then_some(position)) {
+                    let target = CString::new(format_seconds(target))?;
+                    command(
+                        &self.api,
+                        player.handle,
+                        &[c"seek", &target, c"absolute+exact"],
+                    )?;
+                    player.last_seek = now;
+                }
+                let correction = if playing && queried >= 0 && !drifted {
+                    match drift {
+                        AvDriftDecision::Drop => 1.04,
+                        AvDriftDecision::Wait => 0.96,
+                        _ => 1.0,
+                    }
+                } else {
+                    1.0
+                };
+                let adjusted = speed * correction;
+                if player.speed != adjusted {
+                    let value = CString::new(adjusted.to_string())?;
+                    check(unsafe {
+                        (self.api.set_property)(player.handle, c"speed".as_ptr(), value.as_ptr())
+                    })?;
+                    player.speed = adjusted;
+                }
+            }
+            Ok(show)
+        }
+    }
+
+    fn command(api: &Api, handle: Handle, args: &[&CStr]) -> Result<()> {
+        let argv = args
+            .iter()
+            .map(|arg| arg.as_ptr())
+            .chain([ptr::null()])
+            .collect::<smallvec::SmallVec<[*const c_char; 8]>>();
+        check(unsafe { (api.command)(handle, argv.as_ptr()) })
+    }
+
+    fn check(status: c_int) -> Result<()> {
+        if status < 0 {
+            bail!("libmpv error {status}")
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain_retired_surfaces() {
+        platform::drain_retired_surfaces();
+    }
+}
+
+pub(crate) fn drain_retired_surfaces() {
+    mpv::drain_retired_surfaces();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webvtt_parses_both_time_forms_multiline_cues_and_markup() {
+        let cues = parse_webvtt(concat!(
+            "\u{feff}WEBVTT - sample\r\n\r\nNOTE skipped\r\n00:01.000 --> 00:04.000\r\nignore\r\n\r\n",
+            "intro\r\n00:01.200 --> 00:03.400 align:start\r\n<v Host><c.green>One &amp; two</c></v>\r\n",
+            "<00:02.000><b>Line</b> &lt;3\r\n\r\n01:02:03.004 --> 01:02:04.567\r\n<i>Later</i>\r\n",
+        ));
+        assert_eq!(cues.len(), 2);
+        assert_eq!(
+            cues[0],
+            CaptionCue {
+                start_ms: 1_200,
+                end_ms: 3_400,
+                text: "One & two\nLine <3".into()
+            }
+        );
+        assert_eq!(cues[1].start_ms, 3_723_004);
+        assert_eq!(cues[1].end_ms, 3_724_567);
+        assert!(active_caption(&cues, 1_199).is_none());
+        assert_eq!(
+            active_caption(&cues, 1_200).as_deref(),
+            Some("One & two\nLine <3")
+        );
+        assert!(active_caption(&cues, 3_400).is_none());
+        assert_eq!(active_caption(&cues, 3_724_000).as_deref(), Some("Later"));
+    }
+
+    #[test]
+    fn webvtt_ignores_malformed_cues_and_keeps_simultaneous_captions() {
+        let cues = parse_webvtt(concat!(
+            "WEBVTT\n\nSTYLE\n::cue { color: lime }\n\n",
+            "00:99.000 --> 01:45.000\nbad\n\n00:02.000 --> 00:01.000\nbackwards\n\n",
+            "00:02.000 --> 00:03.000\nSecond\n\n00:01.000 --> 00:03.000\nFirst\n"
+        ));
+        assert_eq!(cues.len(), 2);
+        assert_eq!(
+            active_caption(&cues, 2_000).as_deref(),
+            Some("First\nSecond")
+        );
+        assert_eq!(
+            strip_caption_tags("<i>Hi</i>&nbsp;&amp;lt; <"),
+            "Hi\u{a0}&lt; <"
+        );
+    }
+
+    #[test]
+    fn drift_distinguishes_present_wait_drop_and_reseek() {
+        use AvDriftDecision::*;
+        for (frame, audio, decision) in [
+            (965, 1000, Present),
+            (1035, 1000, Present),
+            (1036, 1000, Wait),
+            (964, 1000, Drop),
+            (550, 1000, Drop),
+            (1450, 1000, Wait),
+            (549, 1000, Reseek),
+            (1451, 1000, Reseek),
+            (u64::MAX, u64::MAX - 1, Present),
+        ] {
+            assert_eq!(compute_av_drift_decision(frame, audio), decision);
+        }
+    }
+
+    fn segment(category: &str, action: &str, start_ms: u64, end_ms: u64) -> SponsorSegment {
+        SponsorSegment {
+            uuid: start_ms.to_string(),
+            category: category.into(),
+            action_type: action.into(),
+            start_ms,
+            end_ms,
+        }
+    }
+
+    #[test]
+    fn sponsor_skips_chain_and_respect_categories_actions_and_boundaries() {
+        let segments = vec![
+            segment("outro", "skip", 17, 40),
+            segment("sponsor", "skip", 10, 14),
+            segment("intro", "SKIP", 13, 17),
+            segment("intro", "mute", 16, 32),
+            segment("sponsor", "", 17, 18),
+            segment("sponsor", "chapter", 18, 20),
+        ];
+        let enabled = vec!["sponsor".into(), "intro".into()];
+        assert_eq!(next_sponsor_skip_target(9, &segments, &enabled), None);
+        assert_eq!(next_sponsor_skip_target(10, &segments, &enabled), Some(18));
+        assert_eq!(next_sponsor_skip_target(14, &segments, &enabled), Some(18));
+        assert_eq!(next_sponsor_skip_target(18, &segments, &enabled), None);
+        assert_eq!(next_sponsor_skip_target(13, &segments, &[]), None);
+        assert_eq!(
+            next_sponsor_skip_target(15, &segments, &["sponsor".into()]),
+            None
+        );
+    }
+
+    fn format(itag: u32, height: u32, fps: u32, is_muxed: bool) -> VideoFormatInfo {
+        VideoFormatInfo {
+            itag,
+            height,
+            width: height * 16 / 9,
+            fps,
+            is_muxed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quality_selects_highest_matching_format_up_to_4k() {
+        let formats = vec![
+            format(1, 360, 30, true),
+            format(2, 480, 30, false),
+            format(3, 720, 30, false),
+            format(4, 1080, 30, true),
+            format(5, 1080, 60, false),
+            format(6, 1440, 30, false),
+            format(7, 2160, 30, false),
+            format(8, 4320, 30, false),
+            VideoFormatInfo::default(),
+        ];
+        for (quality, itag) in [
+            ("360p", 1),
+            ("480p", 2),
+            ("720p", 3),
+            ("1080p", 5),
+            ("1440p", 6),
+            ("2160p", 7),
+            ("4K", 7),
+            ("auto", 7),
+            ("unknown", 7),
+        ] {
+            assert_eq!(
+                select_video_format_for_quality(&formats, quality).map(|f| f.itag),
+                Some(itag)
+            );
+        }
+        assert_eq!(
+            select_video_format_for_quality(&formats[3..], "720p").map(|f| f.itag),
+            Some(5)
+        );
+        assert!(select_video_format_for_quality(&[], "auto").is_none());
+    }
+
+    #[test]
+    fn local_stream_endpoint_keeps_token_on_loopback_and_encodes_path_and_query() {
+        let url = stream_endpoint(
+            "http://127.0.0.1:4444/extra?discard=yes",
+            "v/id?",
+            "a b&c",
+            137,
+        )
+        .unwrap();
+        assert_eq!(url.path(), "/api/stream/video/v%2Fid%3F");
+        assert_eq!(
+            url.query_pairs().into_owned().collect::<Vec<_>>(),
+            [
+                ("token".into(), "a b&c".into()),
+                ("itag".into(), "137".into())
+            ]
+        );
+        assert!(stream_endpoint("http://[::1]:4444", "id", "token", 1).is_some());
+        for bad in [
+            "https://example.com",
+            "http://127.0.0.1.example.com",
+            "file:///tmp",
+            "http://user@127.0.0.1",
+        ] {
+            assert!(stream_endpoint(bad, "id", "token", 1).is_none());
+        }
+        for bad in [
+            "http://example.com/video.mp4",
+            "https://user:password@example.com/video.mp4",
+            "https://localhost/video.mp4",
+            "https://127.0.0.1/video.mp4",
+            "https://10.0.0.1/video.mp4",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/video.mp4",
+        ] {
+            assert!(validate_direct_url(bad).is_none(), "{bad}");
+        }
+        assert!(validate_direct_url("https://example.com/video.mp4").is_some());
+    }
+
+    #[test]
+    fn ffmpeg_command_clears_proxy_env_vars_and_sets_no_proxy_wildcard() {
+        let cmd = ffmpeg_command(Path::new("ffmpeg"));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            ))
+            .collect();
+        for cleared in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ] {
+            let removed = envs.iter().any(|(k, v)| {
+                let name_matches = if cfg!(windows) {
+                    k.eq_ignore_ascii_case(cleared)
+                } else {
+                    k == cleared
+                };
+                name_matches && v.is_none()
+            });
+            assert!(removed, "{cleared} must be removed from child env");
+            assert!(
+                !envs
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(cleared) && v.is_some()),
+                "{cleared} must not keep a value in child env"
+            );
+        }
+        if cfg!(windows) {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("no_proxy") && v.as_deref() == Some("*"))
+            );
+        } else {
+            assert!(envs.iter().any(|(k, v)| k == "no_proxy" && v.as_deref() == Some("*")));
+            assert!(envs.iter().any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("*")));
+        }
+    }
+
+    #[test]
+    fn trusted_unix_mpv_candidates_are_never_relative() {
+        for candidate in trusted_unix_mpv_candidates() {
+            assert!(
+                candidate.is_absolute() || candidate.to_string_lossy().starts_with('/'),
+                "libmpv candidate must be an absolute trusted path: {:?}",
+                candidate
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local FFmpeg build with network input and libx264"]
+    fn ffmpeg_decodes_4k_over_loopback_to_timestamped_bgra() -> Result<()> {
+        use std::{
+            io::{BufRead as _, BufReader, Write as _},
+            net::TcpListener,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let ffmpeg = resolve_ffmpeg().ok_or_else(|| anyhow::anyhow!("FFmpeg is unavailable"))?;
+        let fixture_file =
+            std::env::temp_dir().join(format!("rytm-ffmpeg-test-{}.mp4", std::process::id()));
+        let generation = ffmpeg_command(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=3840x2160:rate=24:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "6",
+                "-threads",
+                "2",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&fixture_file)
+            .output()?;
+        assert!(
+            generation.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generation.stderr)
+        );
+        let fixture = std::fs::read(&fixture_file);
+        std::fs::remove_file(&fixture_file)?;
+        let fixture = fixture?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        let done = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::clone(&done);
+        let served = thread::spawn(move || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !shutdown.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                socket.set_nonblocking(false)?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if !request.read_line(&mut line).is_ok_and(|read| read > 0) {
+                        break;
+                    }
+                    assert!(line.starts_with("GET /api/stream/video/test?token=fixture&itag=137 "));
+                    let mut start = 0;
+                    while !line.trim().is_empty() {
+                        line.clear();
+                        if request.read_line(&mut line)? == 0 {
+                            break;
+                        }
+                        if let Some((value, _)) = line
+                            .to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .and_then(|range| range.split_once('-'))
+                        {
+                            start = value.parse::<usize>()?;
+                        }
+                    }
+                    let length = fixture.len();
+                    assert!(start < length);
+                    let socket = request.get_mut();
+                    write!(
+                        socket,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{length}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
+                        length - start,
+                        length - 1,
+                    )?;
+                    if socket.write_all(&fixture[start..]).is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        });
+        let source = Source {
+            url: stream_endpoint(&base, "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 2160, 24, false),
+        };
+        let decoder = Decoder::start(&ffmpeg, &source, (192, 108), 0, true)?;
+        let receiver = decoder.receiver.as_ref().unwrap();
+        let first = receiver.recv_timeout(Duration::from_secs(10))?;
+        let second = receiver.recv_timeout(Duration::from_secs(10))?;
+        assert_eq!((first.pts_ms, second.pts_ms), (0, 41));
+        assert_eq!(first.pixels.len(), 192 * 108 * 4);
+        let [blue, green, red, alpha] = first.pixels[..4] else {
+            unreachable!()
+        };
+        assert!(blue < 6 && green < 6 && red > 240 && alpha == 255);
+        drop(decoder);
+        let decoder = Decoder::start(&ffmpeg, &source, (192, 108), 125, false)?;
+        let frame = decoder
+            .receiver
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))?;
+        assert_eq!(frame.pts_ms, 125);
+        drop(decoder);
+        done.store(true, Ordering::Relaxed);
+        served.join().expect("loopback fixture panicked")?;
+        Ok(())
+    }
+}

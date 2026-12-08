@@ -1,0 +1,1265 @@
+use std::{cell::Cell, rc::Rc, time::Instant};
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    Bounds, Context, DispatchPhase, Div, Entity, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
+    linear_gradient, point, px, rgb, size,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Sizable, StyledExt,
+    button::{Button, ButtonVariants},
+    switch::Switch,
+};
+use rytm_core::{EQ_FREQUENCIES_HZ, EqSettings};
+
+use super::stage::active_palette;
+use crate::{app::UltraFastApp, i18n::Text, theme::RytmThemePalette};
+
+const LIMIT: f32 = 12.0;
+const GRAPH_HEIGHT: f32 = 264.0;
+const PLOT_TOP: f32 = 24.0;
+const PLOT_BOTTOM: f32 = 46.0;
+const MARKS: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
+const PRESETS: [(&str, &str, [f32; 10]); 6] = [
+    ("Flat", "フラット", [0.0; 10]),
+    (
+        "Bass Boost",
+        "ベースブースト",
+        [6.0, 5.0, 3.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ),
+    (
+        "Vocal",
+        "ボーカル",
+        [-1.0, -0.5, 0.2, 1.4, 2.8, 3.4, 2.6, 1.2, 0.4, 0.0],
+    ),
+    (
+        "Acoustic",
+        "アコースティック",
+        [2.5, 2.0, 1.5, 0.6, 0.0, 1.0, 2.0, 2.5, 2.0, 1.2],
+    ),
+    (
+        "Electronic",
+        "エレクトロニック",
+        [4.5, 4.0, 2.0, 0.0, -1.5, -0.7, 1.0, 2.5, 3.0, 2.5],
+    ),
+    (
+        "Night Mode",
+        "ナイトモード",
+        [-5.0, -4.0, -2.5, -1.0, 0.0, 1.5, 2.0, 0.7, -1.5, -2.5],
+    ),
+];
+
+#[derive(Default)]
+struct EqEditor {
+    pending: Option<EqSettings>,
+    saving: bool,
+    original_gain: Option<f32>,
+}
+
+pub fn render(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let editor = window.use_state(cx, |_, _| EqEditor::default());
+    if editor.read(cx).original_gain.is_none() {
+        app.store.eq_dragging_band = None;
+    }
+    let eq = editor
+        .read(cx)
+        .pending
+        .clone()
+        .unwrap_or_else(|| app.store.playback.eq.clone());
+    let gains = if app.store.eq_dragging_band.is_some() {
+        app.store.eq_live_gains
+    } else {
+        eq.bands_db
+    }
+    .map(clamp_gain);
+    let selected_band = app.store.eq_dragging_band.or(app.store.eq_hover_band);
+    let side = if app.store.focus_mode || app.store.fullscreen {
+        0.0
+    } else {
+        174.0
+    };
+    let available_width = f32::from(window.viewport_size().width) - side;
+    let p = active_palette(app);
+    let store = &app.store;
+    let preset_name = if let Some(pending) = &editor.read(cx).pending {
+        pending.preset.as_str()
+    } else if store.eq_preset_name.is_empty() {
+        &eq.preset
+    } else {
+        &store.eq_preset_name
+    };
+
+    div()
+        .id("eq-studio")
+        .size_full()
+        .overflow_y_scroll()
+        .bg(rgb(p.canvas))
+        .text_color(rgb(p.foreground))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(1380.0))
+                .mx_auto()
+                .p_4()
+                .pb_12()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_2xl().font_semibold().child(store.tr(Text::Eq)))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(store.t(
+                                            "10-band parametric EQ",
+                                            "10 バンド・パラメトリック EQ",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(eq_switch(
+                                    "eq-pure-direct",
+                                    store.t("Pure Direct", "Pure Direct"),
+                                    eq.pure_direct,
+                                    &editor,
+                                    cx,
+                                    |eq, value| eq.pure_direct = value,
+                                ))
+                                .child(eq_switch(
+                                    "eq-enabled",
+                                    "DSP",
+                                    eq.enabled,
+                                    &editor,
+                                    cx,
+                                    |eq, value| eq.enabled = value,
+                                ))
+                                .child(preset_button(
+                                    "eq-reset",
+                                    store.t("Reset Flat", "フラットに戻す"),
+                                    false,
+                                    "Flat",
+                                    [0.0; 10],
+                                    &editor,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(
+                            PRESETS
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (name, ja, bands))| {
+                                    preset_button(
+                                        ("eq-preset", i),
+                                        store.t(name, ja),
+                                        preset_name == name,
+                                        name,
+                                        bands,
+                                        &editor,
+                                        cx,
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    card(p)
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .child(store.t("Gain curve", "ゲインカーブ")),
+                                )
+                                .when_some(selected_band, |view, band| {
+                                    view.child(badge(
+                                        format!(
+                                            "{}  {:+.1} dB",
+                                            frequency_label(EQ_FREQUENCIES_HZ[band]),
+                                            gains[band]
+                                        ),
+                                        p.accent,
+                                        p,
+                                    ))
+                                }),
+                        )
+                        .child(graph(gains, selected_band, available_width, p, &editor, cx))
+                        .child(band_controls(gains, available_width, app, &editor, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_4()
+                        .when(available_width < 760.0, |row| row.flex_col())
+                        .child(signal_path(app))
+                        .child(loudness(app, window, cx)),
+                )
+                .child(dsp_controls(&eq, available_width, app, &editor, cx)),
+        )
+}
+
+fn card(p: RytmThemePalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .p_4()
+        .rounded(px(f32::from(p.radius_large)))
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.panel))
+}
+
+fn badge(text: impl Into<gpui::SharedString>, color: u32, p: RytmThemePalette) -> Div {
+    div()
+        .flex_none()
+        .rounded_full()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .font_semibold()
+        .bg(rgb(color).alpha(0.12))
+        .border_1()
+        .border_color(rgb(color).alpha(0.25))
+        .text_color(rgb(if p.dark { color } else { p.foreground }))
+        .child(text.into())
+}
+
+fn preset_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    selected: bool,
+    name: &'static str,
+    bands: [f32; 10],
+    editor: &Entity<EqEditor>,
+    cx: &Context<UltraFastApp>,
+) -> Button {
+    let editor = editor.clone();
+    Button::new(id)
+        .label(label)
+        .small()
+        .rounded_full()
+        .when(selected, Button::primary)
+        .on_click(cx.listener(move |app, _, _, cx| {
+            edit_eq(app, &editor, cx, |eq| {
+                eq.preset = name.to_owned();
+                eq.bands_db = bands;
+            });
+        }))
+}
+
+fn eq_switch(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    editor: &Entity<EqEditor>,
+    cx: &Context<UltraFastApp>,
+    change: fn(&mut EqSettings, bool),
+) -> Switch {
+    let editor = editor.clone();
+    Switch::new(id)
+        .label(label)
+        .checked(checked)
+        .small()
+        .on_change(cx.listener(move |app, value, _, cx| {
+            edit_eq(app, &editor, cx, |eq| change(eq, *value));
+        }))
+}
+
+fn edit_eq(
+    app: &mut UltraFastApp,
+    editor: &Entity<EqEditor>,
+    cx: &mut Context<UltraFastApp>,
+    edit: impl FnOnce(&mut EqSettings),
+) {
+    let mut eq = editor
+        .read(cx)
+        .pending
+        .clone()
+        .unwrap_or_else(|| app.store.playback.eq.clone());
+    edit(&mut eq);
+    if app.store.eq_dragging_band.is_none() {
+        app.store.eq_live_gains = eq.bands_db;
+        app.store.eq_preset_name.clone_from(&eq.preset);
+    }
+    editor.update(cx, |editor, _| editor.pending = Some(eq));
+    save_eq(app, editor, cx);
+    cx.notify();
+}
+
+fn save_eq(app: &UltraFastApp, editor: &Entity<EqEditor>, cx: &mut Context<UltraFastApp>) {
+    let Some(eq) = editor.update(cx, |editor, _| {
+        let eq = editor.pending.clone().filter(|_| !editor.saving);
+        editor.saving |= eq.is_some();
+        eq
+    }) else {
+        return;
+    };
+    let sent = eq.clone();
+    let editor = editor.clone();
+    app.run_backend(
+        move |backend| async move { Ok(backend.set_eq(eq).await.map(|snapshot| snapshot.eq)) },
+        move |app, result, cx| {
+            editor.update(cx, |editor, _| {
+                editor.saving = false;
+                if editor.pending.as_ref() == Some(&sent) {
+                    editor.pending = None;
+                }
+            });
+            match result {
+                Ok(eq) => app.store.playback.eq = eq,
+                Err(error) => app.store.toast("error", error.to_string()),
+            }
+            if app.store.eq_dragging_band.is_none() {
+                let eq = editor
+                    .read(cx)
+                    .pending
+                    .as_ref()
+                    .unwrap_or(&app.store.playback.eq);
+                app.store.eq_live_gains = eq.bands_db;
+                app.store.eq_preset_name.clone_from(&eq.preset);
+            }
+            save_eq(app, &editor, cx);
+        },
+        cx,
+    );
+}
+
+fn clamp_gain(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(-LIMIT, LIMIT)
+    } else {
+        0.0
+    }
+}
+
+fn gain_from_unit_y(y: f32) -> f32 {
+    (clamp_gain((0.5 - y) * (2.0 * LIMIT)) * 10.0).round() / 10.0
+}
+
+fn catmull_rom([p0, p1, p2, p3]: [f32; 4], t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * (2.0 * p1
+        + (p2 - p0) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+}
+
+fn sample_gain(gains: &[f32; 10], segment: usize, t: f32) -> f32 {
+    let points = [
+        segment.saturating_sub(1),
+        segment,
+        segment + 1,
+        (segment + 2).min(9),
+    ];
+    clamp_gain(catmull_rom(points.map(|i| gains[i]), t))
+}
+
+fn frequency_label(hz: f32) -> String {
+    if hz >= 1_000.0 {
+        format!("{:.0} kHz", hz / 1_000.0)
+    } else {
+        format!("{hz:.0} Hz")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Plot {
+    area: Bounds<Pixels>,
+}
+
+impl Plot {
+    fn new(bounds: Bounds<Pixels>, gutter: f32) -> Self {
+        Self {
+            area: Bounds::new(
+                bounds.origin + point(px(gutter), px(PLOT_TOP)),
+                size(
+                    (bounds.size.width - px(gutter * 2.0)).max(px(1.0)),
+                    (bounds.size.height - px(PLOT_TOP + PLOT_BOTTOM)).max(px(1.0)),
+                ),
+            ),
+        }
+    }
+
+    fn x(self, index: f32) -> Pixels {
+        self.area.left() + self.area.size.width * (index / (EQ_FREQUENCIES_HZ.len() - 1) as f32)
+    }
+
+    fn y(self, gain: f32) -> Pixels {
+        self.area.top() + self.area.size.height * ((LIMIT - gain) / (LIMIT * 2.0))
+    }
+
+    fn band_at(self, position: Point<Pixels>) -> Option<usize> {
+        let step = f32::from(self.area.size.width) / 9.0;
+        let index = (f32::from(position.x - self.area.left()) / step)
+            .round()
+            .clamp(0.0, 9.0);
+        ((position.x - self.x(index)).abs() <= px((step * 0.48).min(22.0))
+            && position.y >= self.area.top() - px(8.0)
+            && position.y <= self.area.bottom() + px(8.0))
+        .then_some(index as usize)
+    }
+
+    fn gain_at(self, y: Pixels) -> f32 {
+        gain_from_unit_y(f32::from(y - self.area.top()) / f32::from(self.area.size.height))
+    }
+}
+
+fn graph(
+    gains: [f32; 10],
+    selected: Option<usize>,
+    width: f32,
+    p: RytmThemePalette,
+    editor: &Entity<EqEditor>,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let gutter = if width < 600.0 { 32.0 } else { 48.0 };
+    let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let prepaint = bounds.clone();
+    let hit_test = bounds.clone();
+    let drag_editor = editor.clone();
+    let at_release = editor.clone();
+    let drag = cx.listener(move |app, event: &MouseMoveEvent, _, cx| {
+        if let Some(band) = app.store.eq_dragging_band {
+            let gain = Plot::new(bounds.get(), gutter).gain_at(event.position.y);
+            if app.store.eq_live_gains[band] != gain {
+                app.store.eq_live_gains[band] = gain;
+                cx.notify();
+            }
+        }
+    });
+    let release = cx.listener(move |app, event: &MouseUpEvent, _, cx| {
+        let Some(band) = app.store.eq_dragging_band.take() else {
+            return;
+        };
+        let original = at_release.update(cx, |editor, _| editor.original_gain.take());
+        let gain = Plot::new(prepaint.get(), gutter).gain_at(event.position.y);
+        if original.is_some_and(|original| gain != original) {
+            edit_eq(app, &at_release, cx, |eq| set_band(eq, band, gain));
+        } else {
+            cx.notify();
+        }
+    });
+    let canvas_bounds = hit_test.clone();
+    let hover_bounds = hit_test.clone();
+
+    div()
+        .id("eq-graph")
+        .relative()
+        .w_full()
+        .h(px(GRAPH_HEIGHT))
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(rgb(p.well))
+        .child(
+            canvas(
+                move |bounds, _, _| canvas_bounds.set(bounds),
+                move |bounds, (), window, _| {
+                    paint_graph(Plot::new(bounds, gutter), &gains, selected, p, window);
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && event.dragging() {
+                            drag(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            release(event, window, cx);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .children(MARKS.into_iter().enumerate().map(|(i, gain)| {
+            div()
+                .absolute()
+                .left_2()
+                .top(px(
+                    PLOT_TOP - 8.0 + i as f32 * (GRAPH_HEIGHT - PLOT_TOP - PLOT_BOTTOM) / 4.0
+                ))
+                .text_xs()
+                .text_color(rgb(p.muted_text))
+                .child(if gain == 0.0 {
+                    "0".into()
+                } else {
+                    format!("{gain:+.0}")
+                })
+        }))
+        .child(
+            div()
+                .absolute()
+                .left_2()
+                .bottom_3()
+                .text_xs()
+                .text_color(rgb(p.muted_text))
+                .child("dB"),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(gutter))
+                .right(px(gutter))
+                .bottom_3()
+                .h(px(19.0))
+                .children(
+                    EQ_FREQUENCIES_HZ
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(index, _)| width >= 610.0 || index % 2 == 0 || *index == 9)
+                        .filter(|(index, _)| width >= 430.0 || *index != 8)
+                        .map(|(i, hz)| {
+                            div()
+                                .absolute()
+                                .left(gpui::relative(i as f32 / 9.0))
+                                .ml(px(-28.0))
+                                .w(px(56.0))
+                                .text_center()
+                                .text_xs()
+                                .text_color(rgb(p.muted_text))
+                                .child(frequency_label(hz))
+                        }),
+                ),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                let plot = Plot::new(hit_test.get(), gutter);
+                let Some(band) = plot.band_at(event.position) else {
+                    return;
+                };
+                app.store.eq_hover_band = Some(band);
+                if event.click_count > 1 {
+                    edit_eq(app, &drag_editor, cx, |eq| set_band(eq, band, 0.0));
+                    return;
+                }
+                let original = gains[band];
+                drag_editor.update(cx, |editor, _| editor.original_gain = Some(original));
+                app.store.eq_dragging_band = Some(band);
+                app.store.eq_live_gains = gains;
+                app.store.eq_live_gains[band] = plot.gain_at(event.position.y);
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(move |app, event: &MouseMoveEvent, _, cx| {
+            if app.store.eq_dragging_band.is_none() {
+                let band = Plot::new(hover_bounds.get(), gutter).band_at(event.position);
+                if app.store.eq_hover_band != band {
+                    app.store.eq_hover_band = band;
+                    cx.notify();
+                }
+            }
+        }))
+        .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+            if !hovered && app.store.eq_hover_band.take().is_some() {
+                cx.notify();
+            }
+        }))
+}
+
+fn set_band(eq: &mut EqSettings, band: usize, gain: f32) {
+    eq.bands_db[band] = clamp_gain(gain);
+    eq.preset = "Custom".to_owned();
+}
+
+fn paint_graph(
+    plot: Plot,
+    gains: &[f32; 10],
+    selected: Option<usize>,
+    p: RytmThemePalette,
+    window: &mut Window,
+) {
+    let accent: Hsla = rgb(p.accent).into();
+    let border: Hsla = rgb(p.border_strong).into();
+    for gain in MARKS {
+        let color = if gain == 0.0 {
+            accent.opacity(0.46)
+        } else {
+            border.opacity(0.52)
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(plot.area.left(), plot.y(gain)),
+                size(plot.area.size.width, px(1.0)),
+            ),
+            color,
+        ));
+    }
+    for index in 0..gains.len() {
+        let color = if selected == Some(index) {
+            accent.opacity(0.38)
+        } else {
+            border.opacity(0.42)
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(plot.x(index as f32), plot.area.top()),
+                size(px(1.0), plot.area.size.height),
+            ),
+            color,
+        ));
+    }
+    let first = point(plot.x(0.0), plot.y(gains[0]));
+    let baseline = plot.y(0.0);
+    let mut curve = PathBuilder::stroke(px(2.4));
+    let mut under = PathBuilder::fill();
+    curve.move_to(first);
+    under.move_to(point(first.x, baseline));
+    under.line_to(first);
+    for segment in 0..gains.len() - 1 {
+        for slice in 1..=12 {
+            let t = slice as f32 / 12.0;
+            let next = point(
+                plot.x(segment as f32 + t),
+                plot.y(sample_gain(gains, segment, t)),
+            );
+            curve.line_to(next);
+            under.line_to(next);
+        }
+    }
+    under.line_to(point(plot.area.right(), baseline));
+    under.close();
+    if let Ok(path) = under.build() {
+        window.paint_path(path, accent.opacity(0.17));
+    }
+    if let Ok(path) = curve.build() {
+        window.paint_path(path, accent);
+    }
+    for (i, gain) in gains.iter().enumerate() {
+        let at = point(plot.x(i as f32), plot.y(*gain));
+        let active = selected == Some(i);
+        disk(
+            at,
+            if active { 12.0 } else { 8.0 },
+            accent.opacity(if active { 0.23 } else { 0.12 }),
+            window,
+        );
+        disk(at, if active { 6.0 } else { 4.5 }, accent, window);
+        disk(
+            at,
+            if active { 3.0 } else { 2.5 },
+            rgb(p.well).into(),
+            window,
+        );
+    }
+}
+
+fn disk(center: Point<Pixels>, radius: f32, color: Hsla, window: &mut Window) {
+    let radius = px(radius);
+    window.paint_quad(
+        fill(
+            Bounds::new(
+                center - point(radius, radius),
+                size(radius * 2.0, radius * 2.0),
+            ),
+            color,
+        )
+        .corner_radii(radius),
+    );
+}
+
+fn band_controls(
+    gains: [f32; 10],
+    width: f32,
+    app: &UltraFastApp,
+    editor: &Entity<EqEditor>,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let p = active_palette(app);
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .children(EQ_FREQUENCIES_HZ.into_iter().enumerate().map(|(band, hz)| {
+            let frequency = frequency_label(hz);
+            let gain = gains[band];
+            let buttons = [-0.5, 0.5].into_iter().enumerate().map(|(index, step)| {
+                let editor = editor.clone();
+                let label = if index == 0 {
+                    app.store.t("Decrease", "下げる")
+                } else {
+                    app.store.t("Increase", "上げる")
+                };
+                Button::new((
+                    if index == 0 {
+                        "eq-band-minus"
+                    } else {
+                        "eq-band-plus"
+                    },
+                    band,
+                ))
+                .xsmall()
+                .compact()
+                .ghost()
+                .label(if index == 0 { "−" } else { "+" })
+                .accessibility_label(format!("{frequency} · {label}"))
+                .disabled(if index == 0 {
+                    gain <= -LIMIT
+                } else {
+                    gain >= LIMIT
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    edit_eq(app, &editor, cx, |eq| {
+                        let gain = eq.bands_db[band] + step;
+                        set_band(eq, band, gain);
+                    })
+                }))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(if width < 840.0 { 78.0 } else { 68.0 }))
+                .items_center()
+                .gap_1()
+                .p_1()
+                .rounded(px(6.0))
+                .bg(rgb(p.elevated))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.secondary_text))
+                        .child(frequency.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(rgb(p.accent))
+                        .child(format!("{gain:+.1} dB")),
+                )
+                .child(div().flex().gap_1().children(buttons))
+        }))
+}
+
+fn signal_path(app: &UltraFastApp) -> Div {
+    let p = active_palette(app);
+    let store = &app.store;
+    let mut panel = card(p).flex_1().gap_3();
+    let path = store.playback.signal_path.as_ref();
+    let title = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .font_semibold()
+                .child(store.t("Signal Path", "シグナルパス")),
+        )
+        .when_some(path, |view, path| {
+            let (label, color) = match path.overall_tier.as_str() {
+                "lossless" => (store.t("Lossless", "ロスレス"), p.secondary_accent),
+                "enhanced" => (store.t("Enhanced", "高品質 DSP"), p.accent),
+                "high" => (store.t("High", "高品質"), p.accent),
+                _ => (store.t("Source", "ソース"), p.muted_text),
+            };
+            view.child(badge(label, color, p))
+        });
+    panel = panel.child(title);
+    let Some(path) = path else {
+        return panel.child(div().text_sm().text_color(rgb(p.muted_text)).child(store.t(
+            "Play audio to see its signal path.",
+            "音声を再生するとシグナルパスが表示されます。",
+        )));
+    };
+    let endpoint = |label, detail: String| {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .child(div().text_xs().text_color(rgb(p.muted_text)).child(label))
+            .child(div().text_sm().font_semibold().child(detail))
+    };
+    panel
+        .child(endpoint(
+            store.t("Source", "入力"),
+            path.source_summary.clone(),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(path.stages.iter().map(|stage| {
+                    let color = match stage.quality_tier.as_str() {
+                        "lossless" => p.secondary_accent,
+                        "enhanced" | "high" => p.accent,
+                        _ => p.muted_text,
+                    };
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .pt_1()
+                                .text_color(rgb(p.muted_text))
+                                .child("→"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap_1()
+                                .child(badge(stage.name.clone(), color, p))
+                                .child(
+                                    div()
+                                        .max_w(px(210.0))
+                                        .text_xs()
+                                        .text_color(rgb(p.secondary_text))
+                                        .child(stage.detail.clone()),
+                                ),
+                        )
+                })),
+        )
+        .child(endpoint(
+            store.t("Output device", "出力デバイス"),
+            store
+                .playback
+                .output_device
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map_or_else(
+                    || path.output_summary.clone(),
+                    |name| format!("{name} · {}", path.output_summary),
+                ),
+        ))
+}
+
+#[derive(Default)]
+struct LoudnessMotion {
+    previous_frame: Option<Instant>,
+    displayed: [Option<f32>; 5],
+}
+
+impl LoudnessMotion {
+    fn update(
+        &mut self,
+        readings: [Option<f32>; 5],
+        now: Instant,
+        animate: bool,
+    ) -> [Option<f32>; 5] {
+        let elapsed = self
+            .previous_frame
+            .replace(now)
+            .map_or(0.0, |previous| now.duration_since(previous).as_secs_f32());
+        let blend = 1.0 - (-elapsed * 15.0).exp();
+        for (index, (displayed, reading)) in self.displayed.iter_mut().zip(readings).enumerate() {
+            *displayed = reading.map(|reading| match *displayed {
+                Some(previous) if animate && (index != 2 || reading < previous) => {
+                    previous + (reading - previous) * blend
+                }
+                _ => reading,
+            });
+        }
+        self.displayed
+    }
+}
+
+fn loudness(app: &UltraFastApp, window: &mut Window, cx: &mut Context<UltraFastApp>) -> Div {
+    let p = active_palette(app);
+    let store = &app.store;
+    let live = store.playback.loudness;
+    let tracks = [
+        (
+            store.t("Momentary LUFS", "瞬間 LUFS"),
+            live.map(|v| v.momentary_lufs),
+            -60.0,
+            0.0,
+        ),
+        (
+            store.t("Short-term LUFS", "短期 LUFS"),
+            live.map(|v| v.short_term_lufs),
+            -60.0,
+            0.0,
+        ),
+        (
+            store.t("True Peak dBTP", "トゥルーピーク dBTP"),
+            live.map(|v| v.true_peak_dbtp),
+            -24.0,
+            3.0,
+        ),
+        (
+            store.t("Headroom dB", "ヘッドルーム dB"),
+            live.map(|v| v.headroom_db),
+            0.0,
+            24.0,
+        ),
+        (
+            store.t("Track LKFS", "トラック LKFS"),
+            live.and_then(|v| v.track_lkfs),
+            -60.0,
+            0.0,
+        ),
+    ];
+    let motion = window.use_state(cx, |_, _| LoudnessMotion::default());
+    let animate =
+        store.playback.status == rytm_core::PlaybackStatus::Playing && !cx.reduce_motion();
+    let readings = tracks.map(|(_, reading, _, _)| reading.filter(|v| v.is_finite()));
+    let displayed = motion.update(cx, |state, _| {
+        state.update(readings, Instant::now(), animate)
+    });
+    card(p)
+        .flex_1()
+        .gap_3()
+        .child(
+            div()
+                .font_semibold()
+                .child(store.t("EBU R128 Loudness", "EBU R128 ラウドネス")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(
+                    tracks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (label, _, min, max))| {
+                            meter(label, readings[i], displayed[i], min, max, i == 2, p)
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .child(badge("−1.0 dBTP", p.warning, p))
+                .child(badge("0 dBTP", p.danger, p)),
+        )
+}
+
+fn meter(
+    title: &'static str,
+    value: Option<f32>,
+    displayed: Option<f32>,
+    min: f32,
+    max: f32,
+    peak: bool,
+    p: RytmThemePalette,
+) -> Div {
+    let ratio = |reading: f32| ((reading - min) / (max - min)).clamp(0.0, 1.0);
+    let length = displayed.map_or(0.0, ratio);
+    let color = if peak && value.is_some_and(|v| v >= 0.0) {
+        p.danger
+    } else if peak && value.is_some_and(|v| v >= -1.0) {
+        p.warning
+    } else {
+        p.accent
+    };
+    let stops = [(-1.0, p.warning), (0.0, p.danger)].map(|(db, color)| (ratio(db), color));
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(div().text_color(rgb(p.secondary_text)).child(title))
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_color(rgb(color))
+                        .child(value.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"))),
+                ),
+        )
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    window.paint_quad(fill(bounds, rgb(p.well)).corner_radii(px(3.0)));
+                    if length > 0.0 {
+                        let bar = Bounds::new(
+                            bounds.origin,
+                            size(bounds.size.width * length, bounds.size.height),
+                        );
+                        let gradient = linear_gradient(
+                            90.0,
+                            linear_color_stop(rgb(p.secondary_accent).alpha(0.67), 0.0),
+                            linear_color_stop(rgb(color), 1.0),
+                        );
+                        window.paint_quad(fill(bar, gradient).corner_radii(px(3.0)));
+                    }
+                    if peak {
+                        for (ratio, color) in stops {
+                            let marker = Bounds::new(
+                                point(bounds.left() + bounds.size.width * ratio, bounds.top()),
+                                size(px(1.5), bounds.size.height),
+                            );
+                            window.paint_quad(fill(marker, rgb(color)));
+                        }
+                    }
+                },
+            )
+            .w_full()
+            .h(px(6.0)),
+        )
+}
+
+fn dsp_controls(
+    eq: &EqSettings,
+    width: f32,
+    app: &UltraFastApp,
+    editor: &Entity<EqEditor>,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let p = active_palette(app);
+    let store = &app.store;
+    let crossfeed = [
+        ("off", store.t("Off", "オフ")),
+        ("jmeier", "Jan Meier"),
+        ("cmoy", "Chu Moy"),
+    ]
+    .into_iter()
+    .chain(
+        (eq.crossfeed == "default").then_some(("default", store.t("BS2B Default", "BS2B 標準"))),
+    );
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .font_semibold()
+                .child(store.t("DSP Controls", "DSP 設定")),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_4()
+                .when(width < 820.0, |row| row.flex_col())
+                .child(
+                    card(p)
+                        .flex_1()
+                        .gap_4()
+                        .child(eq_switch(
+                            "eq-normalization",
+                            store.t("Loudness Normalization", "ラウドネス正規化"),
+                            eq.loudness_norm,
+                            editor,
+                            cx,
+                            |eq, value| eq.loudness_norm = value,
+                        ))
+                        .child(eq_switch(
+                            "eq-headroom",
+                            store.t("Auto Headroom", "オートヘッドルーム"),
+                            eq.auto_headroom,
+                            editor,
+                            cx,
+                            |eq, value| eq.auto_headroom = value,
+                        ))
+                        .child(eq_switch(
+                            "eq-limiter",
+                            store.t("True-Peak Limiter", "True-Peak リミッター"),
+                            eq.true_peak_limiter,
+                            editor,
+                            cx,
+                            |eq, value| eq.true_peak_limiter = value,
+                        )),
+                )
+                .child(
+                    card(p)
+                        .flex_1()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(store.t("BS2B Crossfeed", "BS2B クロスフィード")),
+                                )
+                                .child(div().flex().flex_wrap().gap_1().children(
+                                    crossfeed.enumerate().map(|(i, (mode, label))| {
+                                        let editor = editor.clone();
+                                        Button::new(("eq-crossfeed", i))
+                                            .small()
+                                            .rounded_full()
+                                            .label(label)
+                                            .when(eq.crossfeed == mode, Button::primary)
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                edit_eq(app, &editor, cx, |eq| {
+                                                    eq.crossfeed = mode.to_owned()
+                                                });
+                                            }))
+                                    }),
+                                )),
+                        )
+                        .child(
+                            card(p)
+                                .flex_1()
+                                .gap_4()
+                                .child(stepper(
+                                    "eq-crossfade",
+                                    store.t("Crossfade", "クロスフェード"),
+                                    "s",
+                                    eq.crossfade_secs,
+                                    |eq| &mut eq.crossfade_secs,
+                                    app,
+                                    editor,
+                                    cx,
+                                ))
+                                .child(stepper(
+                                    "eq-sub-bass",
+                                    store.t("Sub-Bass Boost", "サブベースブースト"),
+                                    "dB",
+                                    eq.bass_boost,
+                                    |eq| &mut eq.bass_boost,
+                                    app,
+                                    editor,
+                                    cx,
+                                )),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stepper(
+    id: &'static str,
+    label: &'static str,
+    unit: &'static str,
+    value: f32,
+    field: fn(&mut EqSettings) -> &mut f32,
+    app: &UltraFastApp,
+    editor: &Entity<EqEditor>,
+    cx: &Context<UltraFastApp>,
+) -> Div {
+    let buttons = [-1.0, 1.0].into_iter().enumerate().map(|(i, delta)| {
+        let editor = editor.clone();
+        let action = if i == 0 {
+            app.store.t("Decrease", "下げる")
+        } else {
+            app.store.t("Increase", "上げる")
+        };
+        Button::new((id, i))
+            .small()
+            .label(if i == 0 { "−" } else { "+" })
+            .accessibility_label(format!("{action} · {label}"))
+            .disabled(if i == 0 { value <= 0.0 } else { value >= LIMIT })
+            .on_click(cx.listener(move |app, _, _, cx| {
+                edit_eq(app, &editor, cx, |eq| {
+                    let value = field(eq);
+                    *value = if value.is_finite() {
+                        (*value + delta).clamp(0.0, LIMIT)
+                    } else {
+                        0.0
+                    };
+                })
+            }))
+    });
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(div().text_sm().font_semibold().child(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(badge(
+                    format!("{value:.1} {unit}"),
+                    active_palette(app).accent,
+                    active_palette(app),
+                ))
+                .children(buttons),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loudness_smoothing_preserves_peak_attack_and_missing_values() {
+        let mut meter = LoudnessMotion::default();
+        let now = Instant::now();
+        let frame = std::time::Duration::from_millis(16);
+        assert_eq!(meter.update([Some(-20.0); 5], now, true), [Some(-20.0); 5]);
+        let next = meter.update(
+            [Some(-10.0), Some(-15.0), Some(0.1), Some(0.0), None],
+            now + frame,
+            true,
+        );
+        assert!((-20.0..-10.0).contains(&next[0].unwrap()));
+        assert_eq!(next[2], Some(0.1));
+        assert_eq!(next[4], None);
+    }
+
+    #[test]
+    fn catmull_rom_hits_every_band_and_keeps_flat_curves_flat() {
+        let gains = [-6.0, -3.0, 1.0, 5.0, -4.0, 6.0, 3.0, 2.0, 0.0, -1.0];
+        for i in 0..9 {
+            assert_eq!(sample_gain(&gains, i, 0.0), gains[i]);
+            assert_eq!(sample_gain(&gains, i, 1.0), gains[i + 1]);
+            assert_eq!(sample_gain(&[3.5; 10], i, 0.37), 3.5);
+        }
+        assert_eq!(catmull_rom([-3.0, -1.0, 1.0, 3.0], 0.5), 0.0);
+    }
+
+    #[test]
+    fn clamps_drag_gains_and_interpolation_overshoot() {
+        let gains = [-12.0, 12.0, 12.0, -12.0, 12.0, -12.0, -12.0, 12.0, 0.0, 0.0];
+        assert!(catmull_rom([-12.0, 12.0, 12.0, -12.0], 0.5) > LIMIT);
+        assert_eq!(sample_gain(&gains, 1, 0.5), LIMIT);
+        assert_eq!(sample_gain(&gains, 5, 0.5), -LIMIT);
+        assert_eq!(gain_from_unit_y(-1.0), LIMIT);
+        assert_eq!(gain_from_unit_y(2.0), -LIMIT);
+        assert_eq!(gain_from_unit_y(0.5), 0.0);
+        assert_eq!(gain_from_unit_y(0.375), 3.0);
+        assert_eq!(clamp_gain(f32::NAN), 0.0);
+    }
+}

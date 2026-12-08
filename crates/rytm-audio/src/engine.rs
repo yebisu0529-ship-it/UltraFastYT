@@ -93,11 +93,12 @@ pub enum AudioInput {
     Url(String),
     /// A remote/streaming URL with a refresh callback invoked on HTTP 403/410.
     UrlWithRefresh { url: String, refresh: UrlRefreshFn },
-    /// A remote/streaming URL with an optional User-Agent and refresh callback.
+    /// A remote/streaming URL with an optional User-Agent, refresh callback, and allowed local origin.
     UrlWithHeaders {
         url: String,
         user_agent: Option<String>,
         refresh: Option<UrlRefreshWithHeadersFn>,
+        allowed_origin: Option<String>,
     },
 }
 
@@ -158,7 +159,14 @@ impl AudioInput {
                 url,
                 user_agent,
                 refresh,
-            } => DecodedSource::open_url_with_headers(url, user_agent, refresh, output_rate),
+                allowed_origin,
+            } => DecodedSource::open_url_with_headers_and_origin(
+                url,
+                user_agent,
+                refresh,
+                allowed_origin,
+                output_rate,
+            ),
         }
     }
 }

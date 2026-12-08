@@ -1,0 +1,1185 @@
+use gpui::prelude::FluentBuilder as _;
+use std::time::Duration;
+
+use futures::future::{Either, select};
+use gpui::{
+    AppContext, Context, Div, InteractiveElement, IntoElement, ParentElement, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+};
+use rytm_core::AppConfig;
+
+use crate::{
+    app::{ControlAction, UltraFastApp},
+    i18n::Text,
+    state::{MusicView, SettingsTab},
+    theme::THEME_REGISTRY,
+};
+
+type AppCx<'a> = Context<'a, UltraFastApp>;
+
+static CONFIG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(super) fn change_config(
+    app: &UltraFastApp,
+    cx: &mut AppCx<'_>,
+    patch: impl FnOnce(&mut AppConfig) + Send + 'static,
+) {
+    app.run_backend(
+        move |backend| async move {
+            let _guard = CONFIG_WRITE.lock().await;
+            let mut config = backend.get_config().await?;
+            let previous_cache_size = config.cache_max_mb;
+            patch(&mut config);
+            let config = backend.update_config(config).await?;
+            let summary = if previous_cache_size != config.cache_max_mb {
+                backend.cache_summary().await.ok()
+            } else {
+                None
+            };
+            Ok((config, summary))
+        },
+        |app, (config, summary), cx| {
+            if config.hide_shorts != app.store.config.hide_shorts {
+                app.store.cinema_hide_shorts = config.hide_shorts;
+            }
+            if config.video_preferred_quality != app.store.config.video_preferred_quality {
+                app.store
+                    .cinema_quality
+                    .clone_from(&config.video_preferred_quality);
+            }
+            app.apply_config(config, cx);
+            if let Some(summary) = summary {
+                app.store.cache_summary = Some(summary);
+            }
+        },
+        cx,
+    );
+}
+
+pub(super) fn row_padding(app: &UltraFastApp) -> gpui::Pixels {
+    px(match app.store.config.ui_density.as_str() {
+        "compact" => 5.,
+        "comfortable" => 12.,
+        _ => 8.,
+    })
+}
+
+pub(super) fn panel_surface(app: &UltraFastApp, cx: &AppCx<'_>) -> gpui::Hsla {
+    let custom = &app.store.config.custom_theme;
+    let opacity = if custom.enabled {
+        custom.surface_alpha.clamp(0.35, 1.)
+    } else {
+        1.
+    };
+    cx.theme().popover.opacity(opacity)
+}
+
+pub(super) fn scrim(id: &'static str, cx: &AppCx<'_>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui::rgba(0x00000066))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|app, _, window, cx| {
+                app.dispatch(ControlAction::CloseOverlay, window, cx);
+            }),
+        )
+}
+
+pub(super) fn close_button(id: &'static str, app: &UltraFastApp, cx: &AppCx<'_>) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(crate::icons::icon(crate::icons::IconName::X))
+        .tooltip(app.store.t("Close", "閉じる"))
+        .on_click(
+            cx.listener(|app, _, window, cx| app.dispatch(ControlAction::CloseOverlay, window, cx)),
+        )
+}
+
+fn group(title: &'static str, body: impl IntoElement, cx: &AppCx<'_>) -> Div {
+    div()
+        .rounded_lg()
+        .border_1()
+        .border_color(cx.theme().border)
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(body)
+}
+
+fn property(label: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(label)
+        .child(control)
+}
+
+fn toggle(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    app: &UltraFastApp,
+    cx: &AppCx<'_>,
+    change: impl Fn(&mut AppConfig) + Copy + Send + 'static,
+) -> Div {
+    property(
+        label,
+        Button::new(id)
+            .small()
+            .selected(checked)
+            .label(if checked {
+                app.store.t("On", "オン")
+            } else {
+                app.store.t("Off", "オフ")
+            })
+            .tooltip(label)
+            .on_click(cx.listener(move |app, _, _, cx| change_config(app, cx, change))),
+    )
+}
+
+fn choices(
+    id: &'static str,
+    label: &'static str,
+    current: &str,
+    options: &[(&'static str, &'static str)],
+    cx: &AppCx<'_>,
+    set: fn(&mut AppConfig, &'static str),
+) -> Div {
+    property(
+        label,
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(options.iter().map(|&(value, title)| {
+                Button::new(format!("{id}-{value}"))
+                    .small()
+                    .selected(current == value)
+                    .label(title)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        change_config(app, cx, move |config| set(config, value))
+                    }))
+            })),
+    )
+}
+
+fn stepper(
+    id: &'static str,
+    label: &'static str,
+    value: String,
+    cx: &AppCx<'_>,
+    can_decrease: bool,
+    can_increase: bool,
+    change: impl Fn(&mut AppConfig, i64) + Copy + Send + 'static,
+) -> Div {
+    property(
+        label,
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new(format!("{id}-minus"))
+                    .small()
+                    .label("−")
+                    .disabled(!can_decrease)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        change_config(app, cx, move |config| change(config, -1))
+                    })),
+            )
+            .child(div().min_w(px(66.)).text_center().child(value))
+            .child(
+                Button::new(format!("{id}-plus"))
+                    .small()
+                    .label("+")
+                    .disabled(!can_increase)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        change_config(app, cx, move |config| change(config, 1))
+                    })),
+            ),
+    )
+}
+
+fn wallpaper_source(app: &mut UltraFastApp, url: &str, cx: &mut AppCx<'_>) {
+    let Some(url) = crate::http_client::image_url(url.trim()) else {
+        app.store.toast(
+            "error",
+            app.store.t(
+                "Enter a valid HTTP or HTTPS image URL.",
+                "有効な HTTP または HTTPS の画像 URL を入力してください。",
+            ),
+        );
+        cx.notify();
+        return;
+    };
+    change_config(app, cx, move |config| {
+        config.custom_theme.enabled = true;
+        config.custom_theme.wallpaper_source = Some(url);
+    });
+}
+
+fn wallpaper_picker(cx: &mut AppCx<'_>) {
+    let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: None,
+    });
+    let invalid = cx.entity().downgrade();
+    cx.spawn(async move |_, cx| {
+        let selection = selection.await;
+        let _ = invalid.update(cx, |app, cx| {
+            match selection {
+                Ok(Ok(Some(paths))) => {
+                    let is_wallpaper = paths
+                        .first()
+                        .and_then(|p| p.extension())
+                        .and_then(|v| v.to_str())
+                        .is_some_and(|extension| {
+                            matches!(
+                                extension.to_ascii_lowercase().as_str(),
+                                "png" | "jpeg" | "jpg" | "gif" | "webp"
+                            )
+                        });
+                    if is_wallpaper {
+                        app.drop_files(paths);
+                    } else {
+                        app.store.toast(
+                            "error",
+                            app.store.t(
+                                "Choose a PNG, JPEG, GIF, or WebP image.",
+                                "PNG、JPEG、GIF、WebP の画像を選択してください。",
+                            ),
+                        );
+                    }
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => app.store.toast("error", error.to_string()),
+                Err(error) => app.store.toast("error", error.to_string()),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
+    let wallpaper = if let Some(wallpaper) = &app.store.wallpaper_url_input {
+        wallpaper.clone()
+    } else {
+        let source = app
+            .store
+            .config
+            .custom_theme
+            .wallpaper_source
+            .as_deref()
+            .filter(|source| *source != "local")
+            .unwrap_or("");
+        let wallpaper = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://")
+                .default_value(source.to_owned())
+        });
+        cx.subscribe_in(&wallpaper, window, |app, input, event, _, cx| {
+            let input = input.read(cx);
+            if matches!(event, InputEvent::PressEnter { .. }) && !input.is_composing() {
+                wallpaper_source(app, &input.value(), cx);
+            }
+        })
+        .detach();
+        app.store.wallpaper_url_input = Some(wallpaper.clone());
+        wallpaper
+    };
+    let apply = wallpaper.clone();
+    let clear = wallpaper.clone();
+    let locale = app.store.locale;
+    let border = cx.theme().border;
+    let current = crate::theme::theme(&app.store.config.theme);
+    let themes = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(THEME_REGISTRY.iter().enumerate().map(|(index, theme)| {
+            let name = theme.name(locale);
+            let id = theme.id;
+            let selected = current.id == id;
+            div()
+                .id(("theme-swatch", index))
+                .w(px(112.))
+                .px_2()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgb(theme.elevated))
+                .text_color(rgb(theme.foreground))
+                .border_1()
+                .border_color(rgb(if selected { theme.accent } else { theme.border }))
+                .hover(|view| view.border_color(rgb(theme.accent)))
+                .child(
+                    div().flex().gap_1().pb_2().children(
+                        [
+                            theme.canvas,
+                            theme.panel,
+                            theme.accent,
+                            theme.secondary_accent,
+                        ]
+                        .map(|color| div().flex_1().h(px(12.)).rounded_sm().bg(rgb(color))),
+                    ),
+                )
+                .child(div().truncate().text_xs().child(name))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    change_config(app, cx, move |config| config.theme = id.into())
+                }))
+        }));
+    let custom = &app.store.config.custom_theme;
+    let wallpaper_controls = div().flex().flex_col().gap_3()
+        .child(toggle("custom-theme", app.store.t("Enable custom theme", "カスタムテーマを有効にする"), custom.enabled, app, cx, |c| c.custom_theme.enabled = !c.custom_theme.enabled))
+        .child(div().flex().gap_2().items_center()
+            .child(div().flex_1().min_w_0().child(Input::new(&wallpaper).aria_label(app.store.t("Wallpaper image URL", "壁紙画像の URL"))))
+            .child(Button::new("wallpaper-apply").small().label(app.store.t("Apply URL", "URL を適用"))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let value = apply.read(cx).value();
+                    wallpaper_source(app, &value, cx);
+                }))))
+        .child(stepper("wallpaper-alpha", app.store.t("Wallpaper opacity", "壁紙の不透明度"),
+            format!("{:.0}%", custom.wallpaper_alpha * 100.), cx, custom.wallpaper_alpha > 0., custom.wallpaper_alpha < 1.,
+            |config, step| config.custom_theme.wallpaper_alpha = (config.custom_theme.wallpaper_alpha + step as f32 * 0.05).clamp(0., 1.)))
+        .child(stepper("wallpaper-surface", app.store.t("Panel opacity", "パネルの不透明度"),
+            format!("{:.0}%", custom.surface_alpha * 100.), cx, custom.surface_alpha > 0.35, custom.surface_alpha < 1.,
+            |config, step| config.custom_theme.surface_alpha = (config.custom_theme.surface_alpha + step as f32 * 0.05).clamp(0.35, 1.)))
+        .child(div().border_t_1().border_color(border).pt_3()
+            .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                .child(app.store.t("Drop a PNG, JPEG, GIF, or WebP image on the window to set it as wallpaper.", "ウィンドウに PNG、JPEG、GIF、WebP 画像をドロップして壁紙に設定できます。")))
+            .child(div().flex().gap_2().pt_2()
+                .child(Button::new("wallpaper-picker").small().label(app.store.t("Choose image…", "画像を選択…"))
+                    .on_click(cx.listener(|_, _, _, cx| wallpaper_picker(cx))))
+                .child(Button::new("wallpaper-clear").small().ghost().label(app.store.t("Clear wallpaper", "壁紙を消去"))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        clear.update(cx, |input, cx| input.set_value("", window, cx));
+                        app.run_backend(
+                            |backend| async move {
+                                let _guard = CONFIG_WRITE.lock().await;
+                                backend.delete_wallpaper().await?;
+                                let mut config = backend.get_config().await?;
+                                config.custom_theme.wallpaper_source = None;
+                                backend.update_config(config).await
+                            },
+                            |app, config, cx| app.apply_config(config, cx),
+                            cx,
+                        );
+                    })))));
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(group(app.store.t("Themes", "テーマ"), themes, cx))
+        .child(group(
+            app.store.t("Interface", "インターフェース"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(choices(
+                    "settings-locale",
+                    app.store.t("Language", "言語"),
+                    &app.store.config.locale,
+                    &[
+                        ("auto", app.store.t("System", "システム設定")),
+                        ("ja", "JA"),
+                        ("en", "EN"),
+                    ],
+                    cx,
+                    |config, value| config.locale = value.into(),
+                ))
+                .child(choices(
+                    "settings-density",
+                    app.store.t("UI density", "表示密度"),
+                    &app.store.config.ui_density,
+                    &[
+                        ("compact", app.store.t("Compact", "コンパクト")),
+                        ("standard", app.store.t("Standard", "標準")),
+                        ("comfortable", app.store.t("Comfortable", "ゆったり")),
+                    ],
+                    cx,
+                    |config, value| config.ui_density = value.into(),
+                ))
+                .child(toggle(
+                    "tray-hibernate",
+                    app.store.t("Hibernate in tray", "トレイ格納時に休止"),
+                    app.store.config.tray_hibernate_webview,
+                    app,
+                    cx,
+                    |config| config.tray_hibernate_webview = !config.tray_hibernate_webview,
+                )),
+            cx,
+        ))
+        .child(group(
+            app.store
+                .t("Custom theme & wallpaper", "カスタムテーマと壁紙"),
+            wallpaper_controls,
+            cx,
+        ))
+}
+
+fn account(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let account = &app.store.account;
+    let signed_in = account.signed_in;
+    let identity = account.name.as_deref().unwrap_or(if signed_in {
+        app.store.t("Signed in", "ログイン済み")
+    } else {
+        app.store.t("Signed out", "未ログイン")
+    });
+    group(
+        "YouTube Music",
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_lg().child(identity.to_owned()))
+            .when_some(account.handle.clone(), |view, handle| view.child(handle))
+            .when(signed_in, |view| {
+                view.child(property(
+                    app.store.t("Authentication source", "認証元"),
+                    account.auth_source.clone(),
+                ))
+            })
+            .when(account.is_premium, |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().primary)
+                        .child("YouTube Premium"),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("account-auth")
+                            .small()
+                            .primary()
+                            .label(app.store.tr(if signed_in {
+                                Text::SwitchAccount
+                            } else {
+                                Text::SignIn
+                            }))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.dispatch(ControlAction::Auth(signed_in), window, cx)
+                            })),
+                    )
+                    .when(signed_in, |view| {
+                        view.child(
+                            Button::new("account-sign-out")
+                                .small()
+                                .label(app.store.t("Sign out", "ログアウト"))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.run_backend(
+                                        |backend| async move { backend.auth_sign_out().await },
+                                        |app, status, _| {
+                                            app.store
+                                                .apply_ws_event(rytm_core::WsEvent::Auth(status));
+                                        },
+                                        cx,
+                                    )
+                                })),
+                        )
+                    }),
+            ),
+        cx,
+    )
+}
+
+fn set_output(app: &UltraFastApp, device: Option<String>, exclusive: bool, cx: &mut AppCx<'_>) {
+    app.run_backend(
+        move |backend| async move {
+            let _guard = CONFIG_WRITE.lock().await;
+            let output = backend.set_audio_output(device, exclusive).await?;
+            Ok((output, backend.get_config().await?))
+        },
+        |app, (output, config), cx| {
+            app.store.audio_output = output;
+            app.apply_config(config, cx);
+        },
+        cx,
+    );
+}
+
+fn audio(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let output = &app.store.audio_output;
+    let exclusive = app.store.config.wasapi_exclusive;
+    let active = app.store.config.audio_output_device.clone();
+    let default = Button::new("audio-system-output")
+        .small()
+        .selected(active.is_none())
+        .label(app.store.t("System default", "システム既定"))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            set_output(app, None, app.store.config.wasapi_exclusive, cx)
+        }));
+    let devices = div().flex().flex_col().gap_2().child(default).children(
+        output.devices.iter().enumerate().map(|(index, device)| {
+            let id = device.id.clone();
+            let rates = device
+                .supported_rates
+                .iter()
+                .map(|hz| format!("{} kHz", f64::from(*hz) / 1000.))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().muted)
+                .child(
+                    Button::new(("audio-output", index))
+                        .small()
+                        .selected(active.as_ref() == Some(&id))
+                        .label(device.name.clone())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            set_output(app, Some(id.clone()), app.store.config.wasapi_exclusive, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(rates)
+                        .when(device.is_default, |view| {
+                            view.child(app.store.t("Default", "既定"))
+                        })
+                        .when(device.supports_exclusive, |view| {
+                            view.child(app.store.t("Exclusive supported", "排他モード対応"))
+                        }),
+                )
+        }),
+    );
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(group(
+            app.store.t("Output devices", "出力デバイス"),
+            devices,
+            cx,
+        ))
+        .child(group(
+            app.store.t("Audio playback", "音声再生"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(property(
+                    app.store.t("WASAPI Exclusive", "WASAPI 排他モード"),
+                    Button::new("audio-exclusive")
+                        .small()
+                        .selected(exclusive)
+                        .label(if exclusive {
+                            app.store.t("On", "オン")
+                        } else {
+                            app.store.t("Off", "オフ")
+                        })
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            set_output(
+                                app,
+                                app.store.config.audio_output_device.clone(),
+                                !app.store.config.wasapi_exclusive,
+                                cx,
+                            )
+                        })),
+                ))
+                .when(exclusive && !output.exclusive_active, |ui| {
+                    ui.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(app.store.t(
+                                "The current output is using shared mode.",
+                                "現在の出力は共有モードです。",
+                            )),
+                    )
+                })
+                .child(choices(
+                    "audio-quality",
+                    app.store.t("Audio quality", "音質"),
+                    &app.store.config.audio_quality,
+                    &[
+                        ("low", app.store.t("Low", "低")),
+                        ("medium", app.store.t("Medium", "中")),
+                        ("high", app.store.t("High", "高")),
+                    ],
+                    cx,
+                    |config, value| config.audio_quality = value.into(),
+                ))
+                .child(
+                    Button::new("audio-eq")
+                        .small()
+                        .label(app.store.t(
+                            "Crossfade and loudness in EQ Studio",
+                            "EQ Studio でクロスフェードとラウドネスを調整",
+                        ))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(ControlAction::CloseOverlay, window, cx);
+                            app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
+                        })),
+                ),
+            cx,
+        ))
+}
+
+fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let config = &app.store.config;
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(group(
+            app.store.t("Video engine", "動画エンジン"),
+            app.store.video_engine_label.clone(),
+            cx,
+        ))
+        .child(group(
+            app.store.t("Video playback", "動画再生"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(choices(
+                    "video-quality",
+                    app.store.t("Preferred quality", "優先画質"),
+                    &config.video_preferred_quality,
+                    &[
+                        ("auto", app.store.t("Auto", "自動")),
+                        ("2160p", "2160p"),
+                        ("1440p", "1440p"),
+                        ("1080p", "1080p"),
+                        ("720p", "720p"),
+                        ("480p", "480p"),
+                        ("360p", "360p"),
+                    ],
+                    cx,
+                    |config, value| config.video_preferred_quality = value.into(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .py_1()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    app.store
+                                        .t("Sync video with native audio", "ネイティブ音声と映像を同期"),
+                                )
+                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                                    app.store.t(
+                                        "Always enabled in the native GPUI shell; browser muxed mode applies only to --web / --legacy-webview.",
+                                        "ネイティブ GPUI シェルでは常に有効です（ブラウザ多重化は --web / --legacy-webview 専用）。",
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_xs()
+                                .bg(cx.theme().secondary)
+                                .text_color(cx.theme().accent)
+                                .child(app.store.t("Active", "有効")),
+                        ),
+                )
+                .child(toggle(
+                    "video-hide-shorts",
+                    app.store.t("Hide Shorts", "ショート動画を非表示"),
+                    config.hide_shorts,
+                    app,
+                    cx,
+                    |config| config.hide_shorts = !config.hide_shorts,
+                )),
+            cx,
+        ))
+        .child(group(
+            "SponsorBlock",
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(toggle(
+                    "sponsorblock-music",
+                    app.store
+                        .t("Skip segments in music", "楽曲内の区間をスキップ"),
+                    config.sponsorblock_music_skip,
+                    app,
+                    cx,
+                    |config| config.sponsorblock_music_skip = !config.sponsorblock_music_skip,
+                ))
+                .child(
+                    div().flex().flex_wrap().gap_1().children(
+                        [
+                            ("sponsor", "Sponsor", "スポンサー"),
+                            ("selfpromo", "Self-promotion", "自己宣伝"),
+                            ("interaction", "Interaction", "視聴者への呼びかけ"),
+                            ("intro", "Intro", "イントロ"),
+                            ("outro", "Outro", "アウトロ"),
+                        ]
+                        .map(|(id, en, ja)| {
+                            Button::new(format!("sponsor-category-{id}"))
+                                .small()
+                                .label(app.store.t(en, ja))
+                                .selected(
+                                    config
+                                        .sponsorblock_video_categories
+                                        .iter()
+                                        .any(|category| category == id),
+                                )
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    change_config(app, cx, move |config| {
+                                        let categories = &mut config.sponsorblock_video_categories;
+                                        if categories.iter().any(|category| category == id) {
+                                            categories.retain(|category| category != id);
+                                        } else {
+                                            categories.push(id.into());
+                                        }
+                                    })
+                                }))
+                        }),
+                    ),
+                ),
+            cx,
+        ))
+}
+
+fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
+    let capacity = app.store.config.cache_max_mb;
+    let cache = super::library::cache_panel(app, "settings-cache-clear", window, cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(cache)
+        .child(group(
+            app.store.t("Cache capacity", "キャッシュ上限"),
+            stepper(
+                "cache-capacity",
+                app.store.t("Maximum size", "最大容量"),
+                format!("{capacity} MiB"),
+                cx,
+                capacity > 256,
+                capacity < 8192,
+                |config, step| {
+                    config.cache_max_mb = config
+                        .cache_max_mb
+                        .saturating_add_signed(step * 256)
+                        .clamp(256, 8192);
+                },
+            ),
+            cx,
+        ))
+        .child(group(
+            app.store.t("Data directory", "データフォルダー"),
+            app.store.data_dir.display().to_string(),
+            cx,
+        ))
+}
+
+fn security(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let config = &app.store.config;
+    group(
+        app.store
+            .t("Locked to config.toml", "config.toml でのみ変更できます"),
+        div().flex().flex_col().gap_3().children(
+            [
+                ("yt_dlp_path", config.yt_dlp_path.as_deref()),
+                ("cookies_path", config.cookies_path.as_deref()),
+                ("invidious_url", config.invidious_url.as_deref()),
+            ]
+            .map(|(field, value)| {
+                div()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(field),
+                    )
+                    .child(
+                        value
+                            .unwrap_or(app.store.t("Not configured", "未設定"))
+                            .to_owned(),
+                    )
+            }),
+        ),
+        cx,
+    )
+}
+
+#[derive(Default)]
+struct SettingsUi {
+    last_tab: Option<SettingsTab>,
+    update_running: bool,
+}
+
+fn run_update(
+    app: &UltraFastApp,
+    version: Option<String>,
+    install: bool,
+    ui: &gpui::Entity<SettingsUi>,
+    cx: &mut AppCx<'_>,
+) {
+    if ui.read(cx).update_running {
+        return;
+    }
+    ui.update(cx, |ui, cx| {
+        ui.update_running = true;
+        cx.notify();
+    });
+    let prerelease = app.store.config.update_include_prereleases;
+    let ui = ui.clone();
+    let mut job = app.store.spawn_backend(move |backend| async move {
+        if install {
+            backend.update_apply(version, Some(prerelease)).await
+        } else {
+            backend.update_check(Some(prerelease)).await
+        }
+    });
+    let runtime = app.store.runtime.clone();
+    let backend = app.store.server_state.backend.clone();
+    cx.spawn(async move |view, cx| {
+        let outcome = loop {
+            let timer = cx.background_executor().timer(Duration::from_millis(250));
+            if let Either::Left((outcome, _)) = select(&mut job, timer).await {
+                break outcome;
+            }
+            let probe = backend.clone();
+            let status = runtime
+                .spawn(async move { probe.update_status().await })
+                .await;
+            if let Ok(Ok(status)) = status {
+                let updated = view.update(cx, |app, cx| {
+                    if app.store.update_status != status {
+                        app.store.update_status = status;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        };
+        let (status, error) = match outcome {
+            Ok(Ok(status)) => (Some(status), None),
+            failure => {
+                let status = runtime
+                    .spawn(async move { backend.update_status().await })
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                let error = failure
+                    .map(|result| result.err().map(|error| error.to_string()))
+                    .unwrap_or_else(|error| Some(error.to_string()));
+                (status, error)
+            }
+        };
+        let _ = view.update(cx, |app, cx| {
+            ui.update(cx, |ui, _| ui.update_running = false);
+            if let Some(status) = status {
+                app.store.update_status = status;
+            }
+            if let Some(error) = error {
+                app.store.toast("error", error);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn updates(app: &UltraFastApp, ui: &gpui::Entity<SettingsUi>, cx: &AppCx<'_>) -> Div {
+    let status = &app.store.update_status;
+    let current = if status.current_version.is_empty() {
+        app.store.server_state.backend.app_version()
+    } else {
+        status.current_version.clone()
+    };
+    let busy = ui.read(cx).update_running
+        || matches!(
+            status.state.as_str(),
+            "checking" | "downloading" | "verifying" | "restarting"
+        );
+    let check = ui.clone();
+    let install = ui.clone();
+    let version = status.latest_version.clone();
+    let verifies = match status.state.as_str() {
+        "verifying" => app.store.t("Verifying SHA-256", "SHA-256 を検証中"),
+        "restarting" => app.store.t("SHA-256 verified", "SHA-256 検証済み"),
+        "error" => app.store.t("Update failed", "更新に失敗しました"),
+        _ => app.store.t(
+            "SHA-256 checked during installation",
+            "インストール時に SHA-256 を検証",
+        ),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(group(
+            app.store.t("Application updates", "アプリの更新"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(property(
+                    app.store.t("Current version", "現在のバージョン"),
+                    current,
+                ))
+                .child(property(
+                    app.store.t("Latest version", "最新バージョン"),
+                    version.clone().unwrap_or_else(|| "—".into()),
+                ))
+                .child(toggle(
+                    "update-prerelease",
+                    app.store
+                        .t("Include prerelease builds", "プレリリースを含める"),
+                    app.store.config.update_include_prereleases,
+                    app,
+                    cx,
+                    |config| config.update_include_prereleases = !config.update_include_prereleases,
+                ))
+                .child(
+                    div()
+                        .rounded_md()
+                        .bg(cx.theme().muted)
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .child(verifies),
+                )
+                .when_some(
+                    status
+                        .error
+                        .clone()
+                        .or_else(|| status.message.clone())
+                        .or_else(|| status.cannot_self_update_reason.clone()),
+                    |view, message| view.child(div().text_sm().child(message)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("update-check")
+                                .small()
+                                .label(app.store.t("Check now", "更新を確認"))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    run_update(app, None, false, &check, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("update-install")
+                                .small()
+                                .primary()
+                                .label(app.store.t("Install & restart", "インストールして再起動"))
+                                .disabled(
+                                    busy || !status.available
+                                        || !status.can_self_update
+                                        || version.is_none(),
+                                )
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    run_update(app, version.clone(), true, &install, cx)
+                                })),
+                        ),
+                ),
+            cx,
+        ))
+        .when_some(status.release_notes.clone(), |view, notes| {
+            view.child(group(
+                app.store.t("Release notes", "リリースノート"),
+                div().text_sm().child(notes),
+                cx,
+            ))
+        })
+}
+
+pub fn render(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> impl IntoElement + use<> {
+    let ui = window.use_keyed_state("settings-studio-ui", cx, |_, _| SettingsUi::default());
+    let tab = app.store.settings_tab;
+    if ui.read(cx).last_tab != Some(tab) {
+        ui.update(cx, |ui, _| ui.last_tab = Some(tab));
+        match tab {
+            SettingsTab::Storage => app.run_backend(
+                |backend| async move { backend.cache_summary().await },
+                |app, summary, _| app.store.cache_summary = Some(summary),
+                cx,
+            ),
+            SettingsTab::Audio => app.run_backend(
+                |backend| async move { backend.audio_devices().await },
+                |app, devices, _| app.store.audio_output = devices,
+                cx,
+            ),
+            SettingsTab::Updates => app.run_backend(
+                |backend| async move { backend.update_status().await },
+                |app, status, _| app.store.update_status = status,
+                cx,
+            ),
+            _ => {}
+        }
+    }
+    let border = cx.theme().border;
+    let surface = panel_surface(app, cx);
+    let content = match tab {
+        SettingsTab::General => general(app, window, cx),
+        SettingsTab::Account => account(app, cx),
+        SettingsTab::Audio => audio(app, cx),
+        SettingsTab::Video => video(app, cx),
+        SettingsTab::Storage => storage(app, window, cx),
+        SettingsTab::Security => security(app, cx),
+        SettingsTab::Updates => updates(app, &ui, cx),
+    };
+    let nav = [
+        (SettingsTab::General, "General", "一般"),
+        (SettingsTab::Account, "Official account", "公式アカウント"),
+        (SettingsTab::Audio, "Audio & output", "音声と出力"),
+        (
+            SettingsTab::Video,
+            "Video & SponsorBlock",
+            "動画と SponsorBlock",
+        ),
+        (SettingsTab::Storage, "Storage & cache", "ストレージ"),
+        (
+            SettingsTab::Security,
+            "Security & paths",
+            "セキュリティとパス",
+        ),
+        (SettingsTab::Updates, "Updates", "更新"),
+    ];
+    let top_inset = if app.store.fullscreen || app.store.focus_mode {
+        0.0
+    } else {
+        44.0
+    };
+    div()
+        .absolute()
+        .top(px(top_inset))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .child(scrim("settings-scrim", cx))
+        .child(
+            div()
+                .occlude()
+                .w(px(880.))
+                .max_w_full()
+                .h(px(600.))
+                .max_h_full()
+                .min_h_0()
+                .rounded_xl()
+                .bg(surface)
+                .border_1()
+                .border_color(border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(border)
+                        .py_3()
+                        .px_5()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(app.store.tr(Text::Settings)),
+                        )
+                        .child(close_button("settings-close", app, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .child(
+                            div()
+                                .id("settings-nav")
+                                .w(px(200.))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_3()
+                                .border_r_1()
+                                .border_color(border)
+                                .overflow_y_scroll()
+                                .children(nav.into_iter().enumerate().map(
+                                    |(index, (section, en, ja))| {
+                                        Button::new(("settings-tab", index))
+                                            .ghost()
+                                            .small()
+                                            .selected(section == tab)
+                                            .label(app.store.t(en, ja))
+                                            .on_click(cx.listener(move |app, _, window, cx| {
+                                                app.dispatch(
+                                                    ControlAction::SettingsTab(section),
+                                                    window,
+                                                    cx,
+                                                )
+                                            }))
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(("settings-body", tab as usize))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(content),
+                        ),
+                ),
+        )
+}

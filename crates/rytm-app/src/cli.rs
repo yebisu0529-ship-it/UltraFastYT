@@ -42,6 +42,16 @@ pub struct CliArgs {
     #[arg(long)]
     pub web: bool,
 
+    /// Open the legacy WebView desktop shell.
+    #[arg(long, conflicts_with = "web")]
+    pub legacy_webview: bool,
+
+    #[arg(long, hide = true, conflicts_with_all = ["web", "legacy_webview"])]
+    pub auth_window: bool,
+
+    #[arg(long, hide = true, requires = "auth_window")]
+    pub auth_switch_account: bool,
+
     /// Localhost TCP port to bind (`0` picks an ephemeral free port).
     #[arg(long, default_value_t = 0)]
     pub port: u16,
@@ -1443,6 +1453,23 @@ mod tests {
                 query: vec!["rust".into(), "audio".into()]
             })
         );
+    }
+
+    #[test]
+    fn parses_desktop_and_private_auth_modes() {
+        let legacy = CliArgs::try_parse_from(["rytm", "--legacy-webview"]).unwrap();
+        assert!(legacy.legacy_webview);
+        let auth = CliArgs::try_parse_from([
+            "rytm",
+            "--portable",
+            "--auth-window",
+            "--auth-switch-account",
+        ])
+        .unwrap();
+        assert!(auth.portable && auth.auth_window && auth.auth_switch_account);
+        assert!(CliArgs::try_parse_from(["rytm", "--auth-switch-account"]).is_err());
+        assert!(CliArgs::try_parse_from(["rytm", "--web", "--auth-window"]).is_err());
+        assert!(CliArgs::try_parse_from(["rytm", "--web", "--legacy-webview"]).is_err());
     }
 
     #[test]

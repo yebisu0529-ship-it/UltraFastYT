@@ -18,6 +18,7 @@
 //!    simultaneously buffered and handed to `RytmBackend::store_cached_audio` once the
 //!    upstream stream completes. Video is never cached.
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
@@ -27,6 +28,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 
 use crate::backend::{BackendError, RytmBackend, StreamResolution};
@@ -81,24 +83,199 @@ fn hls_not_implemented_response() -> Response {
         .into_response()
 }
 
-async fn send_upstream_request(
-    http: &reqwest::Client,
+struct PublicUpstreamDnsResolver;
+
+impl Resolve for PublicUpstreamDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("no addresses resolved for `{host}`"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if resolved
+                .iter()
+                .any(|addr| !rytm_core::is_global_public_ip(addr.ip()))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked upstream host `{host}` resolving to private or local IP"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(resolved.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+pub(crate) fn origin_matches(url: &reqwest::Url, allowed_origin: Option<&str>) -> bool {
+    allowed_origin
+        .is_some_and(|origin| origin.eq_ignore_ascii_case(&url.origin().ascii_serialization()))
+}
+
+fn host_is_explicit_local_name(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    trimmed == "localhost" || trimmed.ends_with(".localhost") || trimmed.ends_with(".local")
+}
+
+pub(crate) fn validate_upstream_url(
+    url: &reqwest::Url,
+    allowed_origin: Option<&str>,
+    allow_loopback_for_tests: bool,
+) -> Result<(), BackendError> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(BackendError::bad_request(
+            "upstream media URL must not carry credentials",
+        ));
+    }
+    let Some(host_str) = url.host_str() else {
+        return Err(BackendError::bad_request("upstream media URL missing host"));
+    };
+    if origin_matches(url, allowed_origin) {
+        return if matches!(url.scheme(), "http" | "https") {
+            Ok(())
+        } else {
+            Err(BackendError::bad_request("unsupported upstream URL scheme"))
+        };
+    }
+
+    let literal_ip = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str)
+        .parse::<IpAddr>()
+        .ok();
+    let is_loopback_literal = match literal_ip {
+        Some(IpAddr::V4(ip)) => ip.is_loopback(),
+        Some(IpAddr::V6(ip)) => ip.to_canonical().is_loopback(),
+        None => host_str.eq_ignore_ascii_case("localhost"),
+    };
+    if allow_loopback_for_tests && url.scheme() == "http" && is_loopback_literal {
+        return Ok(());
+    }
+
+    if url.scheme() != "https" {
+        return Err(BackendError::bad_request(
+            "upstream media URL must use HTTPS",
+        ));
+    }
+    if let Some(ip) = literal_ip {
+        if !rytm_core::is_global_public_ip(ip) {
+            return Err(BackendError::bad_request(
+                "upstream media URL targets non-public IP address",
+            ));
+        }
+    } else if host_is_explicit_local_name(host_str) {
+        return Err(BackendError::bad_request(
+            "upstream media URL targets restricted local hostname",
+        ));
+    }
+    Ok(())
+}
+
+fn base_upstream_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .tcp_keepalive(std::time::Duration::from_secs(15))
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(16)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+pub(crate) fn hardened_upstream_client() -> Result<reqwest::Client, String> {
+    base_upstream_client_builder()
+        .dns_resolver(Arc::new(PublicUpstreamDnsResolver))
+        .build()
+        .map_err(|err| format!("hardened upstream HTTP client init failed: {err}"))
+}
+
+pub(crate) fn allowed_origin_upstream_client() -> Result<reqwest::Client, String> {
+    base_upstream_client_builder()
+        .build()
+        .map_err(|err| format!("allowed-origin upstream HTTP client init failed: {err}"))
+}
+
+pub(crate) async fn send_upstream_request(
+    state: &ServerState,
     url: &str,
     id: &str,
     range_header: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<reqwest::Response, BackendError> {
-    let mut request = http.get(url).header(header::ACCEPT_ENCODING, "identity");
-    if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
-        request = request.header(header::USER_AGENT, ua);
+    let mut current = reqwest::Url::parse(url)
+        .map_err(|e| BackendError::bad_request(format!("invalid upstream URL for `{id}`: {e}")))?;
+    let clean_ua = user_agent.map(str::trim).filter(|s| !s.is_empty());
+
+    for hop in 0..=10 {
+        validate_upstream_url(
+            &current,
+            state.allowed_upstream_origin.as_deref(),
+            state.allow_loopback_upstream,
+        )?;
+        let use_allowed_client = state.allow_loopback_upstream
+            || origin_matches(&current, state.allowed_upstream_origin.as_deref());
+        let client = if use_allowed_client {
+            &state.allowed_origin_http
+        } else {
+            &state.http
+        }
+        .as_ref()
+        .map_err(|err| BackendError::internal(err.clone()))?;
+
+        let mut request = client
+            .get(current.clone())
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(ua) = clean_ua {
+            request = request.header(header::USER_AGENT, ua);
+        }
+        if let Some(range) = range_header {
+            request = request.header(header::RANGE, range);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| BackendError::Upstream(format!("upstream fetch for `{id}` failed: {e}")))?;
+
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            if hop == 10 {
+                return Err(BackendError::Upstream(format!(
+                    "upstream fetch for `{id}` exceeded redirect limit"
+                )));
+            }
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    BackendError::Upstream(format!(
+                        "upstream redirect for `{id}` missing Location header"
+                    ))
+                })?;
+            current = current.join(location).map_err(|e| {
+                BackendError::bad_request(format!("invalid redirect URL for `{id}`: {e}"))
+            })?;
+            continue;
+        }
+        return Ok(response);
     }
-    if let Some(range) = range_header {
-        request = request.header(header::RANGE, range);
-    }
-    request
-        .send()
-        .await
-        .map_err(|e| BackendError::Upstream(format!("upstream fetch for `{id}` failed: {e}")))
+    unreachable!()
 }
 
 /// `GET /api/stream/audio/:id`.
@@ -185,7 +362,7 @@ async fn stream_media(
     }
 
     let mut upstream = send_upstream_request(
-        &state.http,
+        state,
         &resolution.url,
         id,
         range_header.as_deref(),
@@ -225,7 +402,7 @@ async fn stream_media(
             return Ok(hls_not_implemented_response());
         }
         upstream = send_upstream_request(
-            &state.http,
+            state,
             &resolution.url,
             id,
             range_header.as_deref(),
@@ -253,7 +430,7 @@ async fn stream_media(
                 return Ok(hls_not_implemented_response());
             }
             upstream = send_upstream_request(
-                &state.http,
+                state,
                 &resolution.url,
                 id,
                 range_header.as_deref(),
@@ -464,7 +641,7 @@ async fn serve_primer_open(
     // Fetch only the missing tail from upstream.
     let tail_range = format!("bytes={}-", cached.bytes.len());
     let upstream = send_upstream_request(
-        &state.http,
+        state,
         &resolution.url,
         id,
         Some(&tail_range),
@@ -949,7 +1126,10 @@ mod tests {
             .join(uuid::Uuid::new_v4().to_string());
         let mut mock = MockBackend::new(&cache_dir);
         mock.upstream_base = format!("http://127.0.0.1:{port}");
-        let state = Arc::new(ServerState::new(Arc::new(mock), "proxy-test-token"));
+        let state = Arc::new(
+            ServerState::new(Arc::new(mock), "proxy-test-token")
+                .with_allow_loopback_upstream_for_tests(true),
+        );
         (state, cache_dir)
     }
 
@@ -1150,5 +1330,29 @@ mod tests {
         assert!(state.video_primer.lock().is_empty());
 
         let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[test]
+    fn upstream_validator_blocks_private_and_loopback_urls_by_default() {
+        for bad in [
+            "http://127.0.0.1:8080/stream",
+            "https://127.0.0.1/stream",
+            "https://10.0.0.1/stream",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/stream",
+            "https://[::ffff:127.0.0.1]/stream",
+            "https://localhost/stream",
+            "http://googlevideo.com/stream",
+        ] {
+            let parsed = reqwest::Url::parse(bad).unwrap();
+            assert!(
+                validate_upstream_url(&parsed, None, false).is_err(),
+                "{bad} must be blocked"
+            );
+        }
+        let ok = reqwest::Url::parse("https://rr1---sn-a5mlrn7z.googlevideo.com/videoplayback").unwrap();
+        assert!(validate_upstream_url(&ok, None, false).is_ok());
+        let local_inv = reqwest::Url::parse("http://127.0.0.1:3000/videoplayback").unwrap();
+        assert!(validate_upstream_url(&local_inv, Some("http://127.0.0.1:3000"), false).is_ok());
     }
 }

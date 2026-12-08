@@ -1,0 +1,1595 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use gpui::{
+    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, ImageCache,
+    ImageCacheError, ImageCacheItem, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
+    ObjectFit, ParentElement, Pixels, Render, RenderImage, Resource, Size,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, hash, img,
+    prelude::FluentBuilder as _, px, size,
+};
+use gpui_component::{ActiveTheme as _, WindowExt as _};
+use rytm_core::{AppAxis, PlaybackStatus};
+use rytm_server::{BackendResult, RytmBackend};
+use serde_json::{Value, json};
+use smallvec::{SmallVec, smallvec};
+
+use crate::{
+    GpuiDesktopConfig, GpuiSignal, WindowAction,
+    components::{SHORTCUT_CONTEXT, control_button, dock, sidebar, titlebar},
+    http_client::image_url,
+    i18n::Text,
+    icons::IconName,
+    state::{
+        AppStore, LibraryTab, MusicView, PlaybackCommand, SettingsTab, VisualizerMode, YtView,
+    },
+    theme::{RytmThemePalette, sync_gpui_theme},
+    video::{NativeVideoEngine, create_native_video_engine},
+    views,
+};
+
+pub(crate) const NORMAL_SIZE: Size<Pixels> = size(px(1280.0), px(820.0));
+pub(crate) const MINI_SIZE: Size<Pixels> = size(px(360.0), px(112.0));
+const ARTWORK_CACHE_MAX_ENTRIES: usize = 192;
+const ARTWORK_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const ARTWORK_CACHE_MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const ARTWORK_REJECTED_MAX: usize = 256;
+const WALLPAPER_MAX_WIDTH: u32 = 3840;
+const WALLPAPER_MAX_HEIGHT: u32 = 2160;
+
+#[derive(Debug, Default)]
+struct LruBudget {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    entries: HashMap<u64, (usize, u64)>,
+}
+
+impl LruBudget {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn touch(&mut self, key: u64) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries
+            .entry(key)
+            .and_modify(|(_, last_used)| *last_used = tick)
+            .or_insert((0, tick));
+    }
+
+    fn set_bytes(&mut self, key: u64, bytes: usize) {
+        if let Some((old_bytes, _)) = self.entries.get_mut(&key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(*old_bytes)
+                .saturating_add(bytes);
+            *old_bytes = bytes;
+        }
+    }
+
+    fn remove(&mut self, key: u64) {
+        if let Some((old_bytes, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+    }
+
+    fn pop_evictions(&mut self, protect_key: u64) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| **k != protect_key)
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| *k);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some((bytes, _)) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            }
+            evicted.push(victim);
+        }
+        evicted
+    }
+}
+
+pub(crate) struct BoundedImageCache {
+    items: HashMap<u64, ImageCacheItem>,
+    budget: LruBudget,
+    rejected: VecDeque<u64>,
+}
+
+impl BoundedImageCache {
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
+        let cache = cx.new(|_| Self {
+            items: HashMap::new(),
+            budget: LruBudget::new(ARTWORK_CACHE_MAX_ENTRIES, ARTWORK_CACHE_MAX_BYTES),
+            rejected: VecDeque::new(),
+        });
+        cx.observe_release(&cache, |cache, cx| {
+            for (_, item) in cache.items.drain() {
+                if let Some(Ok(image)) = item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+            cache.budget.total_bytes = 0;
+            cache.budget.entries.clear();
+            cache.rejected.clear();
+        })
+        .detach();
+        cache
+    }
+}
+
+impl ImageCache for BoundedImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        let key = hash(resource);
+        if self.rejected.contains(&key) {
+            return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                "artwork exceeds {} MiB decoded budget",
+                ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
+            )))));
+        }
+        self.budget.touch(key);
+        let result = self
+            .items
+            .entry(key)
+            .or_insert_with(|| ImageCacheItem::new(resource, cx))
+            .use_image(window);
+        if let Some(Ok(image)) = &result {
+            let entry_bytes = render_image_bytes(image);
+            if entry_bytes > ARTWORK_CACHE_MAX_ENTRY_BYTES {
+                self.items.remove(&key);
+                self.budget.remove(key);
+                if self.rejected.len() >= ARTWORK_REJECTED_MAX {
+                    self.rejected.pop_front();
+                }
+                self.rejected.push_back(key);
+                cx.drop_image(Arc::clone(image), Some(window));
+                return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                    "artwork exceeds {} MiB decoded budget",
+                    ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
+                )))));
+            }
+            self.budget.set_bytes(key, entry_bytes);
+        }
+        for evicted_key in self.budget.pop_evictions(key) {
+            if let Some(item) = self.items.remove(&evicted_key)
+                && let Some(Ok(old_image)) = item.get()
+            {
+                cx.drop_image(old_image, Some(window));
+            }
+        }
+        result
+    }
+}
+
+fn render_image_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count())
+        .map(|index| image.as_bytes(index).map_or(0, <[u8]>::len))
+        .sum()
+}
+
+fn decode_wallpaper_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut image = image::load_from_memory(bytes).ok()?;
+    if image.width() > WALLPAPER_MAX_WIDTH || image.height() > WALLPAPER_MAX_HEIGHT {
+        image = image.resize(
+            WALLPAPER_MAX_WIDTH,
+            WALLPAPER_MAX_HEIGHT,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let mut rgba = image.into_rgba8();
+    // GPUI RenderImage expects premultiplied/raw BGRA bytes matching ImageAssetLoader.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)])))
+}
+
+pub struct UltraFastApp {
+    pub store: AppStore,
+    pub video_engine: Box<dyn NativeVideoEngine>,
+    pub window_focus: FocusHandle,
+    pub(crate) visible: bool,
+    pub(crate) tray_available: bool,
+    pub(crate) stop_playback: std::sync::Arc<dyn Fn() + Send + Sync>,
+    pub(crate) tasks: Vec<gpui::Task<()>>,
+    normal_size: Size<Pixels>,
+    applied_palette: RytmThemePalette,
+    artwork_cache: Entity<BoundedImageCache>,
+    wallpaper: Option<Arc<RenderImage>>,
+    wallpaper_task: Option<gpui::Task<()>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ControlAction {
+    Playback(PlaybackCommand),
+    Music(MusicView),
+    YouTube(YtView),
+    LibraryTab(LibraryTab),
+    SettingsTab(SettingsTab),
+    Visualizer(VisualizerMode),
+    Toggle(Overlay),
+    CloseOverlay,
+    Auth(bool),
+    Window(WindowAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    Copilot,
+    Palette,
+    Settings,
+    Shortcuts,
+    Queue,
+}
+
+#[derive(Clone, Copy)]
+pub struct Control {
+    pub id: &'static str,
+    pub label: Text,
+    pub icon: IconName,
+    pub action: ControlAction,
+}
+
+impl Control {
+    pub const fn new(id: &'static str, label: Text, icon: IconName, action: ControlAction) -> Self {
+        Self {
+            id,
+            label,
+            icon,
+            action,
+        }
+    }
+}
+
+pub const MINI_CONTROL: Control = Control::new(
+    "mini",
+    Text::MiniPlayer,
+    IconName::Minimize2,
+    ControlAction::Window(WindowAction::ToggleMini),
+);
+const CLOSE_OVERLAY: Control = Control::new(
+    "close-overlay",
+    Text::Close,
+    IconName::X,
+    ControlAction::CloseOverlay,
+);
+
+pub struct Shortcut {
+    pub keys: &'static str,
+    pub label: Text,
+    key: &'static str,
+    modifier: Modifier,
+    action: ControlAction,
+}
+
+impl Shortcut {
+    const fn new(
+        keys: &'static str,
+        label: Text,
+        key: &'static str,
+        modifier: Modifier,
+        action: ControlAction,
+    ) -> Self {
+        Self {
+            keys,
+            label,
+            key,
+            modifier,
+            action,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modifier {
+    None,
+    Shift,
+    Control,
+}
+
+pub static SHORTCUTS: &[Shortcut] = &[
+    Shortcut::new(
+        "M",
+        Text::Mute,
+        "m",
+        Modifier::None,
+        ControlAction::Playback(PlaybackCommand::ToggleMute),
+    ),
+    Shortcut::new(
+        "Shift+M",
+        Text::Music,
+        "m",
+        Modifier::Shift,
+        ControlAction::Music(MusicView::Home),
+    ),
+    Shortcut::new(
+        "V",
+        Text::Cinema,
+        "v",
+        Modifier::None,
+        ControlAction::YouTube(YtView::Cinema),
+    ),
+    Shortcut::new(
+        "Space",
+        Text::Play,
+        "space",
+        Modifier::None,
+        ControlAction::Playback(PlaybackCommand::Toggle),
+    ),
+    Shortcut::new(
+        "←",
+        Text::SeekBackward,
+        "left",
+        Modifier::None,
+        ControlAction::Playback(PlaybackCommand::SeekBy(-5000)),
+    ),
+    Shortcut::new(
+        "→",
+        Text::SeekForward,
+        "right",
+        Modifier::None,
+        ControlAction::Playback(PlaybackCommand::SeekBy(5000)),
+    ),
+    Shortcut::new(
+        "↑",
+        Text::VolumeUp,
+        "up",
+        Modifier::None,
+        ControlAction::Playback(PlaybackCommand::VolumeBy(0.05)),
+    ),
+    Shortcut::new(
+        "↓",
+        Text::VolumeDown,
+        "down",
+        Modifier::None,
+        ControlAction::Playback(PlaybackCommand::VolumeBy(-0.05)),
+    ),
+    Shortcut::new(
+        "L",
+        Text::Stage,
+        "l",
+        Modifier::None,
+        ControlAction::Music(MusicView::Stage),
+    ),
+    Shortcut::new(
+        "E",
+        Text::Eq,
+        "e",
+        Modifier::None,
+        ControlAction::Music(MusicView::Eq),
+    ),
+    Shortcut::new(
+        "Q",
+        Text::Queue,
+        "q",
+        Modifier::None,
+        ControlAction::Toggle(Overlay::Queue),
+    ),
+    Shortcut::new(
+        "F",
+        Text::Fullscreen,
+        "f",
+        Modifier::None,
+        ControlAction::Window(WindowAction::ToggleFullscreen),
+    ),
+    Shortcut::new(
+        "Ctrl+K",
+        Text::CommandPalette,
+        "k",
+        Modifier::Control,
+        ControlAction::Toggle(Overlay::Palette),
+    ),
+    Shortcut::new(
+        "Ctrl+J",
+        Text::Copilot,
+        "j",
+        Modifier::Control,
+        ControlAction::Toggle(Overlay::Copilot),
+    ),
+    Shortcut::new(
+        "?",
+        Text::Shortcuts,
+        "?",
+        Modifier::None,
+        ControlAction::Toggle(Overlay::Shortcuts),
+    ),
+    Shortcut::new(
+        "Escape",
+        Text::Close,
+        "escape",
+        Modifier::None,
+        ControlAction::CloseOverlay,
+    ),
+];
+
+impl UltraFastApp {
+    pub(crate) fn new(
+        cfg: &GpuiDesktopConfig,
+        tray_available: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut store = AppStore::new(cfg);
+        let video_engine = create_native_video_engine();
+        store.video_engine_label = video_engine.label().into();
+        let applied_palette = RytmThemePalette::resolve(&store.config, None);
+        sync_gpui_theme(&applied_palette, cx);
+        let window_focus = cx.focus_handle();
+        window_focus.focus(window, cx);
+        let artwork_cache = BoundedImageCache::new(cx);
+        let mut app = Self {
+            store,
+            video_engine,
+            window_focus,
+            visible: true,
+            tray_available,
+            stop_playback: cfg.stop_playback.clone(),
+            tasks: Vec::new(),
+            normal_size: NORMAL_SIZE,
+            applied_palette,
+            artwork_cache,
+            wallpaper: None,
+            wallpaper_task: None,
+        };
+        cx.observe_window_bounds(window, |app, window, _| {
+            if !app.visible || is_window_minimized(window) {
+                app.video_engine.stop(Some(window));
+            }
+        })
+        .detach();
+        cx.observe_window_visibility(window, |app, visibility, window, cx| {
+            if !app.visible || !visibility.is_visible() || is_window_minimized(window) {
+                app.video_engine.stop(Some(window));
+            } else if app.store.axis == AppAxis::YouTube && app.store.yt_view == YtView::Cinema {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_release(|app, cx| {
+            if let Some(old) = app.wallpaper.take() {
+                cx.drop_image(old, None);
+            }
+        })
+        .detach();
+        app.refresh_wallpaper(cx);
+        app.start_visual_ticker(cx);
+        app
+    }
+
+    fn start_visual_ticker(&mut self, cx: &mut Context<Self>) {
+        let runtime = self.store.runtime.clone();
+        self.tasks.push(cx.spawn(async move |view, cx| {
+            let mut last_tick = std::time::Instant::now();
+            loop {
+                let (delay_ms, needs_spectrum) = cx
+                    .update(|cx| {
+                        view.read_with(cx, |app, _| {
+                            let playing = app.store.playback.status == PlaybackStatus::Playing;
+                            let visual_surface = (app.store.axis == AppAxis::Music
+                                && matches!(app.store.music_view, MusicView::Stage | MusicView::Eq))
+                                || (app.store.axis == AppAxis::YouTube
+                                    && app.store.yt_view == YtView::Cinema);
+                            if app.visible && playing && visual_surface {
+                                (16_u64, app.store.axis == AppAxis::Music)
+                            } else if app.visible && playing {
+                                (200_u64, false)
+                            } else {
+                                (350_u64, false)
+                            }
+                        })
+                    })
+                    .unwrap_or((350_u64, false));
+
+                let sleeper = runtime.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                });
+                let _ = sleeper.await;
+                let dt = last_tick.elapsed().as_secs_f32().min(0.1);
+                last_tick = std::time::Instant::now();
+
+                let keep_going = cx
+                    .update(|cx| {
+                        view.update(cx, |app, cx| {
+                            crate::video::drain_retired_surfaces();
+                            if needs_spectrum {
+                                app.store.step_spectrum_smoothing(dt);
+                            }
+                            if app.visible
+                                && app.store.playback.status == PlaybackStatus::Playing
+                            {
+                                cx.notify();
+                            }
+                        })
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub fn sidebar_controls(&self) -> SmallVec<[Control; 12]> {
+        use ControlAction as Action;
+
+        let mut controls = smallvec![Control::new(
+            "music",
+            Text::Music,
+            IconName::Music,
+            Action::Music(MusicView::Home)
+        )];
+        if self.store.config.youtube_axis_enabled {
+            controls.push(Control::new(
+                "youtube",
+                Text::YouTube,
+                IconName::Monitor,
+                Action::YouTube(YtView::Home),
+            ));
+        }
+        match self.store.axis {
+            AppAxis::Music => controls.extend([
+                Control::new(
+                    "home",
+                    Text::Home,
+                    IconName::House,
+                    Action::Music(MusicView::Home),
+                ),
+                Control::new(
+                    "explore",
+                    Text::Explore,
+                    IconName::Compass,
+                    Action::Music(MusicView::Explore),
+                ),
+                Control::new(
+                    "discover",
+                    Text::Discover,
+                    IconName::Sparkles,
+                    Action::Music(MusicView::Discover),
+                ),
+                Control::new(
+                    "library",
+                    Text::Library,
+                    IconName::Library,
+                    Action::Music(MusicView::Library),
+                ),
+                Control::new(
+                    "stage",
+                    Text::Stage,
+                    IconName::Mic,
+                    Action::Music(MusicView::Stage),
+                ),
+                Control::new(
+                    "eq",
+                    Text::Eq,
+                    IconName::SlidersHorizontal,
+                    Action::Music(MusicView::Eq),
+                ),
+            ]),
+            AppAxis::YouTube => controls.extend([
+                Control::new(
+                    "home",
+                    Text::Home,
+                    IconName::House,
+                    Action::YouTube(YtView::Home),
+                ),
+                Control::new(
+                    "cinema",
+                    Text::Cinema,
+                    IconName::Clapperboard,
+                    Action::YouTube(YtView::Cinema),
+                ),
+                Control::new(
+                    "subscriptions",
+                    Text::Subscriptions,
+                    IconName::Layers,
+                    Action::YouTube(YtView::Subscriptions),
+                ),
+                Control::new(
+                    "watch-later",
+                    Text::WatchLater,
+                    IconName::Clock,
+                    Action::YouTube(YtView::WatchLater),
+                ),
+            ]),
+        }
+        controls.extend([
+            Control::new(
+                "copilot",
+                Text::Copilot,
+                IconName::Bot,
+                Action::Toggle(Overlay::Copilot),
+            ),
+            Control::new(
+                "palette",
+                Text::CommandPalette,
+                IconName::Search,
+                Action::Toggle(Overlay::Palette),
+            ),
+            Control::new(
+                "settings",
+                Text::Settings,
+                IconName::Settings,
+                Action::Toggle(Overlay::Settings),
+            ),
+            MINI_CONTROL,
+        ]);
+        controls
+    }
+
+    pub fn dock_controls(&self) -> [Control; 4] {
+        let (label, icon) = if matches!(
+            self.store.playback.status,
+            PlaybackStatus::Playing | PlaybackStatus::Loading
+        ) {
+            (Text::Pause, IconName::Pause)
+        } else {
+            (Text::Play, IconName::Play)
+        };
+        [
+            Control::new(
+                "prev",
+                Text::Previous,
+                IconName::SkipBack,
+                ControlAction::Playback(PlaybackCommand::Previous),
+            ),
+            Control::new(
+                "play-pause",
+                label,
+                icon,
+                ControlAction::Playback(PlaybackCommand::Toggle),
+            ),
+            Control::new(
+                "next",
+                Text::Next,
+                IconName::SkipForward,
+                ControlAction::Playback(PlaybackCommand::Next),
+            ),
+            Control::new(
+                "queue",
+                Text::Queue,
+                IconName::ListMusic,
+                ControlAction::Toggle(Overlay::Queue),
+            ),
+        ]
+    }
+
+    pub fn auth_control(&self) -> Control {
+        let signed_in = self.store.account.signed_in;
+        let label = if signed_in {
+            Text::SwitchAccount
+        } else {
+            Text::SignIn
+        };
+        Control::new(
+            "auth",
+            label,
+            IconName::CircleUser,
+            ControlAction::Auth(signed_in),
+        )
+    }
+
+    pub fn dispatch(&mut self, action: ControlAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            ControlAction::Playback(command) => self.playback(command, cx),
+            ControlAction::Music(view) => {
+                self.store.close_popovers();
+                self.video_engine.stop(Some(window));
+                self.store.music_view = view;
+                if self.store.axis != AppAxis::Music {
+                    self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
+                }
+            }
+            ControlAction::YouTube(view) => {
+                self.store.close_popovers();
+                if !self.store.config.youtube_axis_enabled {
+                    return;
+                }
+                if view != YtView::Cinema {
+                    self.video_engine.stop(Some(window));
+                }
+                self.store.yt_view = view;
+                if self.store.axis != AppAxis::YouTube {
+                    self.playback(PlaybackCommand::Axis(AppAxis::YouTube), cx);
+                }
+            }
+            ControlAction::LibraryTab(tab) => {
+                self.store.close_popovers();
+                self.video_engine.stop(Some(window));
+                self.store.library_tab = tab;
+                self.store.music_view = MusicView::Library;
+                if self.store.axis != AppAxis::Music {
+                    self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
+                }
+            }
+            ControlAction::SettingsTab(tab) => {
+                self.store.close_popovers();
+                self.store.settings_tab = tab;
+                self.set_overlay(Some(Overlay::Settings));
+            }
+            ControlAction::Visualizer(mode) => {
+                self.store.visualizer_mode = mode;
+            }
+            ControlAction::Toggle(overlay) => {
+                let open = self.overlay() == Some(overlay);
+                self.set_overlay((!open).then_some(overlay));
+                self.window_focus.focus(window, cx);
+            }
+            ControlAction::CloseOverlay => {
+                if self.overlay().is_some() {
+                    self.set_overlay(None);
+                    self.window_focus.focus(window, cx);
+                } else if window.is_fullscreen() {
+                    self.window_action(WindowAction::ToggleFullscreen, window, cx);
+                }
+            }
+            ControlAction::Auth(switch) => (self.store.on_open_auth)(switch),
+            ControlAction::Window(action) => self.window_action(action, window, cx),
+        }
+        cx.notify();
+    }
+
+    pub fn run_backend<F, Fut, T>(
+        &self,
+        operation: F,
+        complete: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(Arc<dyn RytmBackend>) -> Fut + Send + 'static,
+        Fut: Future<Output = BackendResult<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let job = self.store.spawn_backend(operation);
+        cx.spawn(async move |view, cx| {
+            let outcome = job.await;
+            let _ = view.update(cx, |app, cx| {
+                match outcome {
+                    Ok(Ok(value)) => complete(app, value, cx),
+                    Ok(Err(error)) => app.store.toast("error", error.to_string()),
+                    Err(error) => app.store.toast("error", error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn playback(&self, command: PlaybackCommand, cx: &mut Context<Self>) {
+        self.run_backend(
+            move |backend| async move { command.execute(&*backend).await },
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    fn overlay(&self) -> Option<Overlay> {
+        [
+            (self.store.copilot_open, Overlay::Copilot),
+            (self.store.palette_open, Overlay::Palette),
+            (self.store.settings_open, Overlay::Settings),
+            (self.store.shortcuts_open, Overlay::Shortcuts),
+            (self.store.queue_open, Overlay::Queue),
+        ]
+        .into_iter()
+        .find_map(|(open, overlay)| open.then_some(overlay))
+    }
+
+    fn set_overlay(&mut self, overlay: Option<Overlay>) {
+        self.store.copilot_open = overlay == Some(Overlay::Copilot);
+        self.store.palette_open = overlay == Some(Overlay::Palette);
+        self.store.settings_open = overlay == Some(Overlay::Settings);
+        self.store.shortcuts_open = overlay == Some(Overlay::Shortcuts);
+        self.store.queue_open = overlay == Some(Overlay::Queue);
+    }
+
+    pub(crate) fn sync_theme(&mut self, cx: &mut Context<Self>) {
+        let state = &self.store.playback;
+        let art = (state.current_track.is_some() || state.current_video.is_some())
+            .then_some(&state.palette);
+        let theme = RytmThemePalette::resolve(&self.store.config, art);
+        if theme != self.applied_palette {
+            sync_gpui_theme(&theme, cx);
+            self.applied_palette = theme;
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let mods = key.modifiers;
+        let focused_input = window.focused_input(cx);
+        let input_focused = focused_input.is_some();
+        let input_composing = focused_input.as_ref().is_some_and(|state| {
+            state.as_input().is_some_and(|s| s.read(cx).is_composing())
+                || state.as_textarea().is_some_and(|s| s.read(cx).is_composing())
+                || state.as_editor().is_some_and(|s| s.read(cx).is_composing())
+        });
+        if event.prefer_character_input || input_composing {
+            return;
+        }
+
+        // Allow Ctrl+K, Ctrl+J, and non-IME Escape on overlays/popovers even when an input holds focus.
+        if key.key == "escape" && !mods.control && !mods.alt && !mods.platform {
+            if self.overlay().is_some()
+                || self.store.theme_popover_open
+                || self.store.account_popover_open
+                || self.store.speed_popover_open
+                || self.store.sleep_popover_open
+            {
+                self.store.close_popovers();
+                self.dispatch(ControlAction::CloseOverlay, window, cx);
+                cx.stop_propagation();
+            } else if !input_focused && window.is_fullscreen() {
+                self.dispatch(ControlAction::CloseOverlay, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if mods.control && !mods.alt && !mods.shift && !mods.platform {
+            if key.key == "k" {
+                self.dispatch(ControlAction::Toggle(Overlay::Palette), window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key.key == "j" {
+                self.dispatch(ControlAction::Toggle(Overlay::Copilot), window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if input_focused
+            || event.prefer_character_input
+            || (!self.window_focus.is_focused(window)
+                && !window
+                    .context_stack()
+                    .last()
+                    .is_some_and(|context| context.contains(SHORTCUT_CONTEXT)))
+        {
+            return;
+        }
+        if mods.alt || mods.platform || mods.function || (mods.control && mods.shift) {
+            return;
+        }
+        let (key_name, modifier) = if key.key_char.as_deref() == Some("?") && !mods.control {
+            ("?", Modifier::None)
+        } else {
+            (
+                key.key.as_str(),
+                if mods.shift {
+                    Modifier::Shift
+                } else if mods.control {
+                    Modifier::Control
+                } else {
+                    Modifier::None
+                },
+            )
+        };
+        if let Some(shortcut) = SHORTCUTS
+            .iter()
+            .find(|item| item.key == key_name && item.modifier == modifier)
+        {
+            if !event.is_held
+                || matches!(
+                    shortcut.action,
+                    ControlAction::Playback(
+                        PlaybackCommand::SeekBy(_) | PlaybackCommand::VolumeBy(_)
+                    )
+                )
+            {
+                self.dispatch(shortcut.action, window, cx);
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    pub(crate) fn signal(
+        &mut self,
+        signal: GpuiSignal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match signal {
+            GpuiSignal::Window(action) => self.window_action(action, window, cx),
+            GpuiSignal::ConfigChanged(config) => {
+                self.apply_config(*config, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn window_action(
+        &mut self,
+        action: WindowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WindowAction::Show => {
+                set_visible(window, true);
+                self.visible = true;
+            }
+            WindowAction::Hide => {
+                self.video_engine.stop(Some(window));
+                set_visible(window, false);
+                self.visible = false;
+            }
+            WindowAction::Minimize => {
+                self.video_engine.stop(Some(window));
+                window.minimize_window();
+            }
+            WindowAction::Close if self.tray_available => {
+                self.window_action(WindowAction::Hide, window, cx)
+            }
+            WindowAction::Quit | WindowAction::Close => {
+                self.video_engine.stop(Some(window));
+                cx.quit();
+            }
+            WindowAction::ToggleMini => {
+                if window.is_fullscreen() {
+                    return;
+                }
+                if !self.store.mini_mode {
+                    self.video_engine.stop(Some(window));
+                }
+                if self.store.mini_mode {
+                    window.resize(self.normal_size);
+                } else {
+                    self.normal_size = window.window_bounds().get_bounds().size;
+                    window.resize(MINI_SIZE);
+                }
+                self.store.mini_mode = !self.store.mini_mode;
+                set_topmost(window, self.store.mini_mode);
+                self.set_overlay(None);
+                self.window_action(WindowAction::Show, window, cx);
+            }
+            WindowAction::ToggleFullscreen => {
+                if self.store.mini_mode {
+                    return;
+                }
+                self.store.fullscreen = !window.is_fullscreen();
+                window.toggle_fullscreen();
+            }
+        }
+    }
+
+    pub(crate) fn receive_ui_command(
+        &mut self,
+        request_id: String,
+        action: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let limit = action
+            .get("maxElements")
+            .and_then(Value::as_u64)
+            .unwrap_or(120)
+            .clamp(1, 500) as usize;
+        let kind = action
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let controls = self.visible_controls();
+        let outcome = match kind {
+            "snapshot" => Ok(json!({"count": controls.len().min(limit)})),
+            "navigate" => self.navigate(&action, window, cx),
+            "click" => {
+                let target = action
+                    .get("ref")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| index.checked_sub(1))
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| controls.get(index))
+                    .or_else(|| {
+                        action
+                            .get("selector")
+                            .and_then(Value::as_str)
+                            .and_then(|selector| selector.strip_prefix('#'))
+                            .and_then(|id| controls.iter().find(|entry| entry.id == id))
+                    })
+                    .or_else(|| {
+                        action.get("text").and_then(Value::as_str).and_then(|text| {
+                            controls
+                                .iter()
+                                .find(|entry| self.store.tr(entry.label).eq_ignore_ascii_case(text))
+                        })
+                    });
+                match target {
+                    Some(target) => {
+                        self.dispatch(target.action, window, cx);
+                        Ok(json!({"id": target.id}))
+                    }
+                    None => Err("Native control is unavailable"),
+                }
+            }
+            "wait" => Ok(
+                json!({"waitedMs": action.get("ms").and_then(Value::as_u64).unwrap_or(300).min(5000)}),
+            ),
+            _ => Err("This action is unavailable in the native shell"),
+        };
+
+        let snapshot = self.ui_snapshot(limit);
+        let wait_ms = outcome
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("waitedMs"))
+            .and_then(Value::as_u64);
+        let payload = match outcome {
+            Ok(result) => {
+                json!({"request_id": request_id, "ok": true, "result": result, "snapshot": snapshot})
+            }
+            Err(error) => {
+                json!({"request_id": request_id, "ok": false, "error": error, "snapshot": snapshot})
+            }
+        };
+        self.store.spawn_backend(move |backend| async move {
+            if let Some(ms) = wait_ms {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            if let Err(error) = backend.ui_submit_command_result(payload).await {
+                tracing::warn!(%error, "failed to acknowledge native UI command");
+            }
+        });
+    }
+
+    fn navigate(
+        &mut self,
+        action: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, &'static str> {
+        let axis = match action.get("axis").and_then(Value::as_str) {
+            Some("music" | "ytm") => AppAxis::Music,
+            Some("youtube" | "yt" | "cinema") => AppAxis::YouTube,
+            Some(_) => return Err("Unknown axis"),
+            None => self.store.axis,
+        };
+        let view = action.get("view").and_then(Value::as_str).unwrap_or("home");
+        if axis == AppAxis::YouTube && !self.store.config.youtube_axis_enabled {
+            return Err("YouTube is disabled");
+        }
+        let target = match (axis, view) {
+            (AppAxis::Music, "home") => ControlAction::Music(MusicView::Home),
+            (AppAxis::Music, "explore") => ControlAction::Music(MusicView::Explore),
+            (AppAxis::Music, "discover") => ControlAction::Music(MusicView::Discover),
+            (AppAxis::Music, "library" | "liked" | "playlists" | "history") => {
+                ControlAction::Music(MusicView::Library)
+            }
+            (AppAxis::Music, "stage" | "lyrics") => ControlAction::Music(MusicView::Stage),
+            (AppAxis::Music, "eq") => ControlAction::Music(MusicView::Eq),
+            (AppAxis::Music, "search") => ControlAction::Music(MusicView::Search),
+            (AppAxis::YouTube, "home") => ControlAction::YouTube(YtView::Home),
+            (AppAxis::YouTube, "watch" | "cinema") => ControlAction::YouTube(YtView::Cinema),
+            (AppAxis::YouTube, "subscriptions" | "subs") => {
+                ControlAction::YouTube(YtView::Subscriptions)
+            }
+            (AppAxis::YouTube, "watch-later") => ControlAction::YouTube(YtView::WatchLater),
+            (AppAxis::YouTube, "search") => ControlAction::YouTube(YtView::Search),
+            _ => return Err("Unknown native view"),
+        };
+        self.dispatch(target, window, cx);
+        Ok(json!({"axis": axis, "view": view}))
+    }
+
+    fn visible_controls(&self) -> SmallVec<[Control; 16]> {
+        let mut controls = SmallVec::new();
+        if let Some(overlay) = self.overlay() {
+            controls.push(CLOSE_OVERLAY);
+            if overlay == Overlay::Settings {
+                controls.push(self.auth_control());
+            }
+            if overlay == Overlay::Palette {
+                controls.extend(self.sidebar_controls());
+            }
+            return controls;
+        }
+        if self.store.mini_mode {
+            controls.push(MINI_CONTROL);
+        } else if !self.store.fullscreen && !self.store.focus_mode {
+            controls.extend(self.sidebar_controls());
+        }
+        controls.extend(self.dock_controls());
+        controls
+    }
+
+    fn ui_snapshot(&self, limit: usize) -> Value {
+        let view = match self.store.axis {
+            AppAxis::Music => match self.store.music_view {
+                MusicView::Home => "home",
+                MusicView::Explore => "explore",
+                MusicView::Discover => "discover",
+                MusicView::Library => "library",
+                MusicView::Stage => "stage",
+                MusicView::Eq => "eq",
+                MusicView::Search => "search",
+            },
+            AppAxis::YouTube => match self.store.yt_view {
+                YtView::Home => "home",
+                YtView::Cinema => "cinema",
+                YtView::Subscriptions => "subscriptions",
+                YtView::WatchLater => "watch-later",
+                YtView::Search => "search",
+            },
+        };
+        let elements: Vec<_> = self
+            .visible_controls()
+            .iter()
+            .take(limit)
+            .enumerate()
+            .map(|(index, control)| {
+                let label = self.store.tr(control.label);
+                json!({"ref": index + 1, "role": "button", "tag": "button", "id": control.id,
+                "label": label, "text": label, "disabled": false, "dataset": {}})
+            })
+            .collect();
+        let track = self
+            .store
+            .playback
+            .current_track
+            .as_ref()
+            .map(|track| (&track.title, &track.artist));
+        let video = self
+            .store
+            .playback
+            .current_video
+            .as_ref()
+            .map(|video| (&video.title, &video.channel));
+        json!({"axis": self.store.axis, "view": view, "title": "UltraFastYT",
+            "nowPlaying": track.or(video).map(|(title, artist)| json!({"title": title, "artist": artist})),
+            "elements": elements})
+    }
+
+    pub fn apply_config(&mut self, config: rytm_core::AppConfig, cx: &mut Context<Self>) {
+        self.store.set_config(config);
+        self.sync_theme(cx);
+        self.refresh_wallpaper(cx);
+    }
+
+    fn refresh_wallpaper(&mut self, cx: &mut Context<Self>) {
+        self.wallpaper_task = None;
+        let custom = &self.store.config.custom_theme;
+        if !custom.enabled || custom.wallpaper_source.as_deref() != Some("local") {
+            if let Some(old) = self.wallpaper.take() {
+                cx.drop_image(old, None);
+            }
+            return;
+        }
+        let runtime = self.store.runtime.clone();
+        let job = self
+            .store
+            .spawn_backend(|backend| async move { backend.load_wallpaper().await });
+        self.wallpaper_task = Some(cx.spawn(async move |view, cx| {
+            let wallpaper = match job.await {
+                Ok(Ok((bytes, mime)))
+                    if !bytes.is_empty()
+                        && matches!(
+                            mime.as_str(),
+                            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
+                        ) =>
+                {
+                    runtime
+                        .spawn_blocking(move || decode_wallpaper_render_image(&bytes))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            };
+            let _ = view.update(cx, |app, cx| {
+                if let Some(old) = std::mem::replace(&mut app.wallpaper, wallpaper) {
+                    cx.drop_image(old, None);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn wallpaper_source(&self) -> Option<ImageSource> {
+        let custom = &self.store.config.custom_theme;
+        if !custom.enabled {
+            return None;
+        }
+        let source = custom.wallpaper_source.as_deref()?;
+        if source == "local" {
+            self.wallpaper.clone().map(Into::into)
+        } else {
+            image_url(source).map(Into::into)
+        }
+    }
+
+    pub fn drop_files(&self, paths: Vec<PathBuf>) {
+        (self.store.on_drop_files)(paths);
+    }
+}
+
+impl Render for UltraFastApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.store.fullscreen = window.is_fullscreen();
+        let window_hidden = !self.visible || is_window_minimized(window);
+        if window_hidden {
+            self.video_engine.stop(Some(window));
+        }
+        let mut shell = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .image_cache(self.artwork_cache.clone())
+            .track_focus(&self.window_focus)
+            .text_color(cx.theme().foreground)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_drop(cx.listener(|app, paths: &ExternalPaths, _, _| {
+                app.drop_files(paths.paths().to_vec())
+            }));
+        if self.store.mini_mode {
+            shell = shell.child(views::mini_player::render(self, window, cx));
+        } else {
+            let pos_ms = self.store.playback_position_ms();
+            let playing = self.store.playback.status == PlaybackStatus::Playing;
+            let rate = self.store.playback.playback_rate;
+            if !window_hidden
+                && self.store.axis == AppAxis::YouTube
+                && self.store.yt_view == YtView::Cinema
+            {
+                self.video_engine.sync_clock(pos_ms, playing, rate, window);
+            }
+            let main = match self.store.axis {
+                AppAxis::Music => views::music_view(self.store.music_view, self, window, cx),
+                AppAxis::YouTube => views::yt_view(self.store.yt_view, self, window, cx),
+            };
+            let copilot_drawer = (self.overlay() == Some(Overlay::Copilot))
+                .then(|| views::copilot::render(self, window, cx).into_any_element());
+            if !self.store.fullscreen && !self.store.focus_mode {
+                shell = shell.child(titlebar::render(self, window, cx));
+            }
+            shell = shell
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .when_some(self.wallpaper_source(), |view, source| {
+                            let fit = match self.store.config.custom_theme.wallpaper_fit.as_str() {
+                                "contain" => ObjectFit::Contain,
+                                "stretch" => ObjectFit::Fill,
+                                _ => ObjectFit::Cover,
+                            };
+                            view.child(
+                                img(source)
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .object_fit(fit)
+                                    .opacity(
+                                        self.store
+                                            .config
+                                            .custom_theme
+                                            .wallpaper_alpha
+                                            .clamp(0.0, 1.0),
+                                    ),
+                            )
+                        })
+                        .when(!self.store.fullscreen && !self.store.focus_mode, |view| {
+                            view.child(sidebar::render(self, window, cx))
+                        })
+                        .child(div().relative().flex_1().min_w_0().min_h_0().child(main))
+                        .when_some(copilot_drawer, |view, drawer| view.child(drawer)),
+                )
+                .when(!self.store.fullscreen && !self.store.focus_mode, |view| {
+                    view.child(dock::render(self, window, cx))
+                });
+        }
+        if let Some(overlay) = self.overlay() {
+            match overlay {
+                Overlay::Copilot => {
+                    if self.store.mini_mode {
+                        shell = shell.child(views::copilot::render(self, window, cx));
+                    }
+                }
+                Overlay::Palette => {
+                    shell = shell.child(views::palette::render(self, window, cx));
+                }
+                Overlay::Settings => {
+                    shell = shell.child(views::settings::render(self, window, cx));
+                }
+                Overlay::Shortcuts => {
+                    let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
+                    let body = views::shortcuts(self).into_any_element();
+                    let shortcut_title = self.store.tr(Text::Shortcuts);
+                    let border_c = cx.theme().border;
+                    let popover_c = cx.theme().popover;
+                    shell = shell.child(
+                        div()
+                            .id("shortcuts-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui::rgba(0x00000077))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|app, _, window, cx| {
+                                    app.dispatch(ControlAction::CloseOverlay, window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("shortcuts-modal")
+                                    .w(px(460.0))
+                                    .max_w_full()
+                                    .max_h(px(560.0))
+                                    .overflow_y_scroll()
+                                    .p_5()
+                                    .rounded(px(self.applied_palette.radius_large as f32))
+                                    .border_1()
+                                    .border_color(border_c)
+                                    .bg(popover_c)
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .pb_3()
+                                            .mb_3()
+                                            .border_b_1()
+                                            .border_color(border_c)
+                                            .child(div().text_base().child(shortcut_title))
+                                            .child(close_btn),
+                                    )
+                                    .child(body),
+                            ),
+                    );
+                }
+                Overlay::Queue => {
+                    let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
+                    let queue_title = self.store.tr(Text::Queue);
+                    let border_c = cx.theme().border;
+                    let popover_c = cx.theme().popover;
+                    let queue_body =
+                        views::stage::render_queue_drawer(self, window, cx).into_any_element();
+                    shell = shell.child(
+                        div()
+                            .id("queue-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .justify_end()
+                            .bg(gpui::rgba(0x00000055))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|app, _, window, cx| {
+                                    app.dispatch(ControlAction::CloseOverlay, window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("queue-overlay")
+                                    .w(px(360.0))
+                                    .max_w_full()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .p_4()
+                                    .border_l_1()
+                                    .border_color(border_c)
+                                    .bg(popover_c)
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .pb_3()
+                                            .mb_3()
+                                            .border_b_1()
+                                            .border_color(border_c)
+                                            .child(queue_title)
+                                            .child(close_btn),
+                                    )
+                                    .child(queue_body),
+                            ),
+                    );
+                }
+            }
+        }
+        if let Some(toast) = self
+            .store
+            .toasts
+            .back()
+            .filter(|toast| toast.received_at.elapsed() < Duration::from_secs(5))
+        {
+            shell = shell.child(
+                div()
+                    .absolute()
+                    .bottom(px(110.0))
+                    .right_4()
+                    .p_3()
+                    .bg(cx.theme().popover)
+                    .child(toast.message.clone()),
+            );
+        }
+        shell
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn hwnd(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn hwnd(_window: &Window) -> Option<isize> {
+    None
+}
+
+pub(crate) fn is_window_minimized(window: &Window) -> bool {
+    if !window.is_visible() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(raw) = hwnd(window) {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsIconic};
+        // The platform handle belongs to this window and is evaluated on its UI thread.
+        return unsafe { IsIconic(HWND(raw as *mut _)).as_bool() };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let bounds = window.bounds();
+        return bounds.size.width <= px(1.0) || bounds.size.height <= px(1.0);
+    }
+    #[cfg(target_os = "windows")]
+    false
+}
+
+fn set_visible(window: &Window, visible: bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(raw) = hwnd(window) {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+        let handle = HWND(raw as *mut _);
+        // The platform handle belongs to this window and is used on its UI thread.
+        unsafe {
+            if visible {
+                let _ = ShowWindow(
+                    handle,
+                    if IsIconic(handle).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+                let _ = SetForegroundWindow(handle);
+            } else {
+                let _ = ShowWindow(handle, SW_HIDE);
+            }
+        }
+        return;
+    }
+    if visible {
+        window.activate_window();
+    } else {
+        window.minimize_window();
+    }
+}
+
+pub(crate) fn set_topmost(_window: &Window, _topmost: bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(raw) = hwnd(_window) {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+        let order = if _topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // The platform handle belongs to this window and is used on its UI thread.
+        let result = unsafe {
+            SetWindowPos(
+                HWND(raw as *mut _),
+                Some(order),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        if let Err(error) = result {
+            tracing::debug!(%error, "could not change mini-player z-order");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LruBudget, decode_wallpaper_render_image};
+
+    #[test]
+    fn lru_budget_evicts_by_count_and_bytes_while_protecting_active_key() {
+        let mut budget = LruBudget::new(2, 100);
+        budget.touch(1);
+        budget.set_bytes(1, 40);
+        budget.touch(2);
+        budget.set_bytes(2, 40);
+        // Refresh entry 1 so entry 2 becomes least-recently-used.
+        budget.touch(1);
+
+        budget.touch(3);
+        budget.set_bytes(3, 50);
+        let evicted = budget.pop_evictions(3);
+        assert_eq!(evicted, vec![2]);
+        assert_eq!(budget.total_bytes, 90);
+        assert!(!budget.entries.contains_key(&2));
+
+        // Increasing active entry 3 past byte budget evicts 1 while protecting 3.
+        budget.set_bytes(3, 95);
+        let evicted = budget.pop_evictions(3);
+        assert_eq!(evicted, vec![1]);
+        assert_eq!(budget.total_bytes, 95);
+        assert!(budget.entries.contains_key(&3));
+
+        // Over-budget active key alone never evicts itself.
+        budget.set_bytes(3, 150);
+        assert!(budget.pop_evictions(3).is_empty());
+    }
+
+    #[test]
+    fn decode_wallpaper_render_image_converts_rgba_to_bgra() {
+        let img = image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 10, 20, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+
+        let rendered = decode_wallpaper_render_image(png.get_ref()).expect("decode render image");
+        assert_eq!(rendered.frame_count(), 1);
+        assert_eq!(
+            rendered.as_bytes(0),
+            Some(&[20, 10, 255, 255, 20, 10, 255, 255][..])
+        );
+    }
+
+    #[test]
+    fn decode_wallpaper_render_image_downscales_oversized_images_within_4k() {
+        let img = image::RgbaImage::from_pixel(4000, 3000, image::Rgba([0, 128, 255, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode oversized png");
+
+        let rendered = decode_wallpaper_render_image(png.get_ref()).expect("decode downscaled");
+        let size = rendered.size(0);
+        assert!(i32::from(size.width) <= 3840);
+        assert!(i32::from(size.height) <= 2160);
+    }
+}

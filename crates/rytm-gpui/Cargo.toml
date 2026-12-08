@@ -1,0 +1,36 @@
+[package]
+name = "rytm-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rytm-core.workspace = true
+rytm-server.workspace = true
+rytm-win = { workspace = true, features = ["desktop"] }
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets.workspace = true
+raw-window-handle.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+futures-util.workspace = true
+futures.workspace = true
+chrono.workspace = true
+url.workspace = true
+bytes.workspace = true
+http.workspace = true
+anyhow = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"

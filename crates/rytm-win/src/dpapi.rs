@@ -137,6 +137,27 @@ mod ffi {
 }
 
 const SESSION_FILE_NAME: &str = "session.dpapi";
+const SESSION_LOCK_FILE_NAME: &str = "session.dpapi.lock";
+
+fn lock_session_file(data_dir: &Path, create_dir: bool) -> WinResult<Option<std::fs::File>> {
+    if create_dir {
+        std::fs::create_dir_all(data_dir)?;
+    } else if !data_dir.is_dir() {
+        return Ok(None);
+    }
+
+    let lock_path = data_dir.join(SESSION_LOCK_FILE_NAME);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    file.lock()?;
+    Ok(Some(file))
+}
 
 /// Path of the encrypted session blob inside `data_dir`.
 pub fn session_file_path(data_dir: &Path) -> PathBuf {
@@ -232,10 +253,11 @@ pub fn delete_encrypted_blob(data_dir: &Path, file_name: &str) -> WinResult<()> 
 /// [`SESSION_ENTROPY`]) and writes the blob to `<data_dir>/session.dpapi`,
 /// creating `data_dir` when missing.
 ///
-/// The write is atomic enough for a login race: the ciphertext lands in a
-/// `session.dpapi.part` staging file, is flushed, and is then renamed over
-/// the previous blob (a failed staging write is cleaned up).
+/// Acquires an exclusive advisory OS lock on `<data_dir>/session.dpapi.lock`
+/// across concurrent parent / subprocess processes before staging `.part` and
+/// renaming into place.
 pub fn save_encrypted_session(data_dir: &Path, plain_json: &[u8]) -> WinResult<()> {
+    let _lock = lock_session_file(data_dir, true)?;
     save_encrypted_blob(data_dir, SESSION_FILE_NAME, SESSION_ENTROPY, plain_json)
 }
 
@@ -245,6 +267,9 @@ pub fn save_encrypted_session(data_dir: &Path, plain_json: &[u8]) -> WinResult<(
 /// undecryptable blob (corrupt file, different user, changed entropy) is a
 /// hard [`WinError::Ipc`], not a silent "logged out".
 pub fn load_encrypted_session(data_dir: &Path) -> WinResult<Option<Vec<u8>>> {
+    let Some(_lock) = lock_session_file(data_dir, false)? else {
+        return Ok(None);
+    };
     load_encrypted_blob(data_dir, SESSION_FILE_NAME, SESSION_ENTROPY)
 }
 
@@ -253,13 +278,41 @@ pub fn load_encrypted_session(data_dir: &Path) -> WinResult<Option<Vec<u8>>> {
 /// Idempotent: deleting when nothing is stored is success, so callers can
 /// clean up unconditionally.
 pub fn delete_encrypted_session(data_dir: &Path) -> WinResult<()> {
+    let Some(_lock) = lock_session_file(data_dir, false)? else {
+        return Ok(());
+    };
     delete_encrypted_blob(data_dir, SESSION_FILE_NAME)
 }
 
-/// `path` + ".part" — the staging file for the atomic rename.
+/// Atomically inspects `<data_dir>/session.dpapi` under `<data_dir>/session.dpapi.lock`
+/// and deletes it only if `should_delete(plaintext)` returns `true`.
+///
+/// Returns `Ok(true)` if a matching session blob was removed, or `Ok(false)`
+/// when the blob was absent or preserved because the predicate returned `false`.
+pub fn delete_encrypted_session_if<F>(data_dir: &Path, should_delete: F) -> WinResult<bool>
+where
+    F: FnOnce(&[u8]) -> bool,
+{
+    let Some(_lock) = lock_session_file(data_dir, false)? else {
+        return Ok(false);
+    };
+    let Some(plaintext) = load_encrypted_blob(data_dir, SESSION_FILE_NAME, SESSION_ENTROPY)?
+    else {
+        return Ok(false);
+    };
+    if should_delete(&plaintext) {
+        delete_encrypted_blob(data_dir, SESSION_FILE_NAME)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Unique per-write staging path beside `path` for atomic replacement.
 fn part_path(path: &Path) -> PathBuf {
+    static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
-    name.push(".part");
+    name.push(format!(".{}.{}.part", std::process::id(), seq));
     PathBuf::from(name)
 }
 
@@ -1185,6 +1238,111 @@ mod tests {
         delete_encrypted_blob(&dir, file_name).expect("delete blob");
         assert!(!path.exists());
         delete_encrypted_blob(&dir, file_name).expect("idempotent delete");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_encrypted_session_if_matches_only_expected_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-dpapi-cond-del-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !delete_encrypted_session_if(&dir, |_| true).expect("missing dir returns false"),
+            "missing directory must not error"
+        );
+        assert!(
+            !dir.exists(),
+            "conditional delete on missing directory must not create data_dir"
+        );
+
+        let expired = br#"{"access_token":"expired"}"#;
+        let fresh = br#"{"access_token":"fresh"}"#;
+        save_encrypted_session(&dir, fresh).expect("save fresh session");
+        assert!(
+            !delete_encrypted_session_if(&dir, |bytes| bytes == expired)
+                .expect("non-matching predicate preserves blob")
+        );
+        assert_eq!(
+            load_encrypted_session(&dir)
+                .expect("load preserved session")
+                .as_deref(),
+            Some(fresh.as_slice())
+        );
+
+        save_encrypted_session(&dir, expired).expect("save expired session");
+        assert!(
+            delete_encrypted_session_if(&dir, |bytes| bytes == expired)
+                .expect("matching predicate deletes blob")
+        );
+        assert!(
+            load_encrypted_session(&dir)
+                .expect("load deleted session")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_file_lock_serializes_concurrent_save_and_conditional_delete() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-dpapi-lock-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let expired = br#"{"access_token":"expired"}"#.to_vec();
+        let fresh = br#"{"access_token":"fresh"}"#.to_vec();
+        save_encrypted_session(&dir, &expired).expect("seed expired session");
+
+        let lock_file = lock_session_file(&dir, false)
+            .expect("acquire session lock")
+            .expect("dir exists");
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let dir_bg = dir.clone();
+        let expired_bg = expired.clone();
+
+        let deleter = std::thread::spawn(move || {
+            let deleted = delete_encrypted_session_if(&dir_bg, |bytes| bytes == expired_bg.as_slice())
+                .expect("conditional delete under lock");
+            finished_bg.store(true, Ordering::Release);
+            deleted
+        });
+
+        // While the holder owns session.dpapi.lock (simulating --auth-window saving),
+        // conditional delete must block before inspecting or removing the blob.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "delete_encrypted_session_if must wait on session.dpapi.lock"
+        );
+        save_encrypted_blob(&dir, SESSION_FILE_NAME, SESSION_ENTROPY, &fresh)
+            .expect("lock holder replaces blob before unlocking");
+        drop(lock_file);
+
+        let deleted = deleter.join().expect("deleter thread joined");
+        assert!(
+            !deleted,
+            "once unblocked, conditional delete must see fresh session and preserve it"
+        );
+        assert_eq!(
+            load_encrypted_session(&dir)
+                .expect("load session after concurrent save")
+                .as_deref(),
+            Some(fresh.as_slice())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

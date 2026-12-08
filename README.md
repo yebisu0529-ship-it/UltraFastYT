@@ -61,12 +61,14 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 - **Popular Mixes** · Unheard percentage badges and a 60s TTL feed cache.
 - **Explore & Global Charts** · `Top Tracks`, trending music videos, and genres.
 - **Home and library** · Quick Picks, Featured Playlists, and local/cloud playlists.
-- **Official YouTube Music sign-in** · Isolated WebView2 window from `accounts.google.com` to `music.youtube.com`, with Google `AccountChooser` for switching accounts.
-- **Session and library** · Windows DPAPI stores `session.dpapi`. `SAPISIDHASH` authenticates Cloud Library access (**Liked**, **Playlists**, **History**) and two-way like sync.
+- **Official YouTube Music sign-in** · Isolated `--auth-window` sign-in subprocess from `accounts.google.com` to `music.youtube.com`, with Google `AccountChooser` for switching accounts.
+- **Session and library** · Windows DPAPI stores `session.dpapi` (protected by a cross-process lock). `SAPISIDHASH` authenticates Cloud Library access (**Liked**, **Playlists**, **History**) and two-way like sync.
 - **Premium filtering** · `is_premium` determines account tier. Signed-out and non-Premium sessions automatically filter Premium-only and unplayable items.
-- **Cookie isolation** · The app uses the dedicated WebView2 session without accessing external browser cookies.
+- **Cookie isolation** · The app isolates YouTube Music cookies inside its encrypted session store without accessing external browser cookies.
 
-### Themes, Cache & Windows Integration
+### Native GPU Shell, Themes, Cache & Windows Integration
+
+- **Native GPU desktop UI** · Powered by `rytm-gpui` (`gpui-fast` + `gpui-component`) on DirectX 11, Metal, or Vulkan, with a native `libmpv` / `ffmpeg` 4K Cinema video engine. Use `--web` for browser mode or `--legacy-webview` for the WebView fallback.
 
 - **12 WCAG-verified themes** · `studio-noir` (default), `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, `catppuccin-mocha`.
 - **Appearance** · `ui_density` supports `compact`, `standard`, and `comfortable`. Legacy theme IDs migrate automatically. `album_art_adaptive_tint` is opt-in.
@@ -78,7 +80,7 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 - **Console attach** · `--help`, `--version`, `--web`, `--print-url`, and commands such as `play`, `pause`, `next`, `prev`, `status`, `search`, and `yt` attach to the parent console. Shims are `rytm.cmd` and `ryt.cmd`.
 - **Single instance** · Relaunching focuses the existing window. Separate `--web` servers can run alongside it.
 - **Desktop controls** · SMTC media controls, system tray, global hotkeys, Discord RPC, and a 360x112 Mini-Player.
-- **Tray hibernation** · WebView2 hibernation drops the footprint to about 12 MB while native playback continues.
+- **Tray hibernation & footprint** · The 58.3 MiB single native binary settles at **127.4 MB** RAM on Music Home with **0** WebView2 child processes (vs. **454.8 MB** across host + 6 child processes under `--legacy-webview`), and tray hibernation releases heavy UI surfaces while native audio continues.
 
 ### Built-in AI Copilot (`Ctrl+J`) & 19-Tool MCP Server
 
@@ -239,11 +241,11 @@ rytm update
 
 Use stable Rust on all platforms.
 
-- **Windows 10/11** · Install the MSVC toolchain and WebView2.
-- **Debian / Ubuntu** · Install the desktop and audio development libraries.
+- **Windows 10/11** · Install the MSVC toolchain (WebView2 runtime is already included on Windows 11 for `--auth-window` and `--legacy-webview`).
+- **Debian / Ubuntu** · Install the desktop, Vulkan/Wayland/X11, and audio development libraries.
 
 ```sh
-sudo apt-get install pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev
+sudo apt-get install pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev
 ```
 
 ```sh
@@ -263,6 +265,7 @@ The first command builds both axes. The second builds Music only.
 | `rytm --youtube` | Open the YouTube cinema axis |
 | `rytm --mini` | Open the 360x112 Mini-Player |
 | `rytm --web [--port <PORT>]` | Serve the headless web UI (`--port <PORT>` defaults to `0`) |
+| `rytm --legacy-webview` | Open the legacy WebView2 / WebKit desktop shell |
 | `rytm play [QUERY_OR_URL]` | Resume playback, or play a search query or URL |
 | `rytm pause` | Pause playback |
 | `rytm next` | Next track |
@@ -329,7 +332,7 @@ The first command builds both axes. The second builds Music only.
 
 ```mermaid
 flowchart LR
-    UI["UltraFastYT UI<br>WebView2"] <--> SRV["rytm-server<br>Axum + WS"]
+    UI["UltraFastYT Native UI<br>rytm-gpui (GPUI · DX11/Metal/Vulkan)"] <--> SRV["rytm-server<br>Axum + WS"]
     SRV <--> AUD["rytm-audio<br>Symphonia + rusty-opus + Rubato + WASAPI"]
     SRV <--> ITB["rytm-innertube<br>InnerTube / yt-dlp / Invidious"]
     SRV <--> DB["rytm-db<br>SQLite WAL + LRU Cache"]
@@ -343,8 +346,9 @@ flowchart LR
 - `rytm-innertube`: resilient multi-client InnerTube resolver (streams, catalogs, VTT captions, Home Feed), yt-dlp, and Invidious.
 - `rytm-db`: SQLite in WAL mode plus the LRU offline cache.
 - `rytm-services`: LRCLIB lyrics, SponsorBlock segments, Discord RPC, and multi-provider AI client with PKCE S256 OAuth + DPAPI `ai-secrets.dpapi` credential storage (`ai`).
-- `rytm-win`: SMTC, tray, DWM, and global hotkeys.
-- `rytm-app`: desktop WebView2 shell, `LiveBackend`, AI Copilot tool-calling loop (`ai_agent`), MCP JSON-RPC 2.0 server (`mcp`), and CLI (`cli`).
+- `rytm-win`: SMTC, tray, DWM, DPAPI session storage, and global hotkeys.
+- `rytm-gpui`: native GPU desktop shell (`gpui-fast` + `gpui-component`) and two-tier native 4K Cinema engine (`libmpv` + `ffmpeg`).
+- `rytm-app`: desktop host (native GPUI default, `--legacy-webview` fallback, `--auth-window` sign-in subprocess), `LiveBackend`, AI Copilot tool-calling loop (`ai_agent`), MCP JSON-RPC 2.0 server (`mcp`), and CLI (`cli`).
 
 CLI and IPC details: [docs/API_CONTRACT.md](docs/API_CONTRACT.md)
 

@@ -34,7 +34,9 @@ fn cleanup_dir(dir: &PathBuf) {
 }
 
 fn app_with(mock: Arc<MockBackend>) -> axum::Router {
-    build_router(Arc::new(ServerState::new(mock, TOKEN)))
+    build_router(Arc::new(
+        ServerState::new(mock, TOKEN).with_allow_loopback_upstream_for_tests(true),
+    ))
 }
 
 fn app() -> axum::Router {
@@ -1568,7 +1570,9 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
         resolved_calls: parking_lot::Mutex::new(Vec::new()),
         invalidations: AtomicUsize::new(0),
     });
-    let app = build_router(Arc::new(ServerState::new(backend.clone(), TOKEN)));
+    let app = build_router(Arc::new(
+        ServerState::new(backend.clone(), TOKEN).with_allow_loopback_upstream_for_tests(true),
+    ));
 
     // 1. ?itag=137&quality=1080p + 403 self-healing preserving Range header.
     let resp = call_full(
@@ -1828,5 +1832,134 @@ async fn music_charts_accepts_genre_query_params() {
     assert_eq!(body["genre"], "rock");
     assert!(!body["top_tracks"].as_array().unwrap().is_empty());
 
+    cleanup_dir(&cache_dir);
+}
+
+#[tokio::test]
+async fn allowed_upstream_origin_rejects_other_ports_and_cross_origin_loopback_redirects() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let cache_dir = test_cache_dir("origin-redirect-guard");
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_origin = format!("http://{}", primary.local_addr().unwrap());
+    let other_url = format!("http://{}/secret", other.local_addr().unwrap());
+    let primary_ok_url = format!("{primary_origin}/ok");
+    let primary_redir_url = format!("{primary_origin}/redir");
+    let wrong_scheme_url = format!("https://{}/ok", primary.local_addr().unwrap());
+
+    let redirect_target = other_url.clone();
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = primary.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        assert_ne!(s1.read(&mut buf).await.unwrap(), 0);
+        s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+
+        let (mut s2, _) = primary.accept().await.unwrap();
+        let mut buf2 = [0u8; 512];
+        assert_ne!(s2.read(&mut buf2).await.unwrap(), 0);
+        let redir = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        s2.write_all(redir.as_bytes()).await.unwrap();
+    });
+
+    let state = ServerState::new(Arc::new(MockBackend::new(&cache_dir)), TOKEN)
+        .with_allowed_upstream_url(Some(&primary_origin));
+
+    let ok_resp = crate::proxy::send_upstream_request(&state, &primary_ok_url, "v1", None, None)
+        .await
+        .expect("exact allowed origin should succeed");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    assert!(
+        crate::proxy::send_upstream_request(&state, &other_url, "v1", None, None)
+            .await
+            .is_err(),
+        "different port on same host must be rejected"
+    );
+    assert!(
+        crate::proxy::send_upstream_request(&state, &wrong_scheme_url, "v1", None, None)
+            .await
+            .is_err(),
+        "scheme mismatch on same host/port must be rejected"
+    );
+    assert!(
+        crate::proxy::send_upstream_request(&state, &primary_redir_url, "v1", None, None)
+            .await
+            .is_err(),
+        "redirect from allowed origin to other loopback port must be rejected"
+    );
+
+    server.await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(80), other.accept())
+            .await
+            .is_err(),
+        "rejected redirect target must never be dialed"
+    );
+    cleanup_dir(&cache_dir);
+}
+
+#[tokio::test]
+async fn video_primer_streams_and_compacts_at_max_entry_bytes() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    // 1. Direct cache insertion compacts oversized backing storage instead of slice-retaining it.
+    let mut cache = crate::VideoPrimerCache::new();
+    let oversized = bytes::Bytes::from(vec![0x5Au8; crate::VIDEO_PRIMER_MAX_ENTRY_BYTES + 256 * 1024]);
+    let oversized_ptr = oversized.as_ptr();
+    cache.insert(crate::VideoPrimerEntry {
+        video_id: "vid1".into(),
+        itag: Some(137),
+        max_height: None,
+        bytes: oversized,
+        mime_type: "video/mp4".into(),
+        total_length: None,
+        created_at: std::time::Instant::now(),
+    });
+    let entry = cache.get("vid1", Some(137), None).unwrap();
+    assert_eq!(entry.bytes.len(), crate::VIDEO_PRIMER_MAX_ENTRY_BYTES);
+    assert_ne!(entry.bytes.as_ptr(), oversized_ptr);
+
+    // 2. HTTP priming stops reading an oversized 200 OK stream at VIDEO_PRIMER_MAX_ENTRY_BYTES.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cache_dir = test_cache_dir("primer-cap");
+    let mut mock = MockBackend::new(&cache_dir);
+    mock.upstream_base = format!("http://127.0.0.1:{port}");
+    let backend = Arc::new(mock);
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 512];
+        let _ = socket.read(&mut req).await;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            2 * 1024 * 1024
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        let chunk = vec![0x33u8; 64 * 1024];
+        for _ in 0..32 {
+            if socket.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let state = ServerState::new(backend, TOKEN).with_allow_loopback_upstream_for_tests(true);
+    state.prime_video_prefix("vcap", Some(137), None).await;
+    server.await.unwrap();
+
+    let primed = state
+        .video_primer
+        .lock()
+        .get("vcap", Some(137), None)
+        .expect("primed entry stored");
+    assert_eq!(primed.bytes.len(), crate::VIDEO_PRIMER_MAX_ENTRY_BYTES);
     cleanup_dir(&cache_dir);
 }

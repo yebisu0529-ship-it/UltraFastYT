@@ -12,14 +12,20 @@
 //!   used for codecs/container combinations Symphonia cannot decode (WebM/Opus)
 //!   and for remote/streaming URLs.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::future::Future;
+use std::hash::{BuildHasher as _, Hasher as _};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar as ParkingCondvar, Mutex as ParkingMutex};
 
@@ -158,11 +164,282 @@ impl ChunkCache {
 }
 
 struct HttpSharedState {
-    client: reqwest::blocking::Client,
+    public_client: Result<reqwest::blocking::Client, String>,
+    allowed_origin_client: Result<reqwest::blocking::Client, String>,
+    allowed_origin: Option<String>,
+    allow_loopback_for_tests: bool,
     url_state: ParkingMutex<UrlState>,
     cache: ParkingMutex<ChunkCache>,
     cv: ParkingCondvar,
     stop_flag: AtomicBool,
+}
+
+fn build_audio_http_clients(
+    request_timeout: Option<Duration>,
+) -> (
+    Result<reqwest::blocking::Client, String>,
+    Result<reqwest::blocking::Client, String>,
+) {
+    let apply_common = |builder: reqwest::blocking::ClientBuilder| {
+        let b = builder
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(15))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(timeout) = request_timeout {
+            b.timeout(timeout)
+        } else {
+            b
+        }
+    };
+    let public_client = apply_common(
+        reqwest::blocking::Client::builder().dns_resolver(Arc::new(PublicAudioDnsResolver)),
+    )
+    .build()
+    .map_err(|e| format!("http client init: {e}"));
+    let allowed_origin_client = apply_common(reqwest::blocking::Client::builder())
+        .build()
+        .map_err(|e| format!("allowed-origin http client init: {e}"));
+    (public_client, allowed_origin_client)
+}
+
+struct PublicAudioDnsResolver;
+
+impl reqwest::dns::Resolve for PublicAudioDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(BlockingDnsResolve::spawn(host))
+    }
+}
+
+struct BlockingDnsResolve {
+    state: Arc<DnsLookupSlot>,
+}
+
+struct DnsLookupSlot {
+    result: Mutex<Option<Result<Vec<SocketAddr>, String>>>,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl BlockingDnsResolve {
+    fn spawn(host: String) -> Self {
+        let state = Arc::new(DnsLookupSlot {
+            result: Mutex::new(None),
+            waker: Mutex::new(None),
+        });
+        let worker = Arc::clone(&state);
+        if let Err(err) = std::thread::Builder::new()
+            .name("rytm-audio-dns".into())
+            .spawn(move || {
+                let outcome = (host.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<_>>())
+                    .map_err(|e| e.to_string())
+                    .and_then(|addrs| {
+                        if addrs.is_empty() {
+                            Err(format!("no addresses resolved for `{host}`"))
+                        } else if addrs
+                            .iter()
+                            .any(|addr| !rytm_core::is_global_public_ip(addr.ip()))
+                        {
+                            Err(format!(
+                                "blocked audio host `{host}` resolving to private or local IP"
+                            ))
+                        } else {
+                            Ok(addrs)
+                        }
+                    });
+                *worker.result.lock().unwrap() = Some(outcome);
+                if let Some(waker) = worker.waker.lock().unwrap().take() {
+                    waker.wake();
+                }
+            })
+        {
+            *state.result.lock().unwrap() = Some(Err(format!("DNS resolver thread failed: {err}")));
+        }
+        Self { state }
+    }
+}
+
+impl Future for BlockingDnsResolve {
+    type Output = Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut guard = self.state.result.lock().unwrap();
+        if let Some(res) = guard.take() {
+            return Poll::Ready(match res {
+                Ok(addrs) => Ok(Box::new(addrs.into_iter())),
+                Err(msg) => Err(Box::new(std::io::Error::new(ErrorKind::PermissionDenied, msg))),
+            });
+        }
+        *self.state.waker.lock().unwrap() = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+fn audio_origin_matches(url: &reqwest::Url, allowed_origin: Option<&str>) -> bool {
+    allowed_origin
+        .is_some_and(|origin| origin.eq_ignore_ascii_case(&url.origin().ascii_serialization()))
+}
+
+fn audio_host_is_explicit_local_name(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    trimmed == "localhost" || trimmed.ends_with(".localhost") || trimmed.ends_with(".local")
+}
+
+pub(crate) fn validate_audio_url(
+    url: &reqwest::Url,
+    allowed_origin: Option<&str>,
+    allow_loopback_for_tests: bool,
+) -> std::io::Result<()> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "audio URL must not carry credentials",
+        ));
+    }
+    let Some(host_str) = url.host_str() else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "audio URL missing host",
+        ));
+    };
+    if audio_origin_matches(url, allowed_origin) {
+        return if matches!(url.scheme(), "http" | "https") {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "unsupported audio URL scheme",
+            ))
+        };
+    }
+
+    let literal_ip = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str)
+        .parse::<IpAddr>()
+        .ok();
+    let is_loopback_literal = match literal_ip {
+        Some(IpAddr::V4(ip)) => ip.is_loopback(),
+        Some(IpAddr::V6(ip)) => ip.to_canonical().is_loopback(),
+        None => host_str.eq_ignore_ascii_case("localhost"),
+    };
+    if allow_loopback_for_tests && url.scheme() == "http" && is_loopback_literal {
+        return Ok(());
+    }
+    if url.scheme() != "https" {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "audio URL must use HTTPS",
+        ));
+    }
+    if let Some(ip) = literal_ip {
+        if !rytm_core::is_global_public_ip(ip) {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "audio URL targets non-public IP address",
+            ));
+        }
+    } else if audio_host_is_explicit_local_name(host_str) {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "audio URL targets restricted local hostname",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_guarded_audio_request(
+    public_client: &Result<reqwest::blocking::Client, String>,
+    allowed_origin_client: &Result<reqwest::blocking::Client, String>,
+    allowed_origin: Option<&str>,
+    allow_loopback_for_tests: bool,
+    method: reqwest::Method,
+    raw_url: &str,
+    user_agent: &str,
+    range_header: Option<&str>,
+) -> std::io::Result<reqwest::blocking::Response> {
+    let mut current = reqwest::Url::parse(raw_url)
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, format!("invalid audio URL: {e}")))?;
+
+    for hop in 0..=10 {
+        validate_audio_url(&current, allowed_origin, allow_loopback_for_tests)?;
+        let use_allowed_client =
+            allow_loopback_for_tests || audio_origin_matches(&current, allowed_origin);
+        let client = if use_allowed_client {
+            allowed_origin_client
+        } else {
+            public_client
+        }
+        .as_ref()
+        .map_err(|e| {
+            std::io::Error::new(ErrorKind::Other, format!("audio HTTP client unavailable: {e}"))
+        })?;
+
+        let mut req = client
+            .request(method.clone(), current.clone())
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header(reqwest::header::USER_AGENT, user_agent);
+        if let Some(range) = range_header {
+            req = req.header(reqwest::header::RANGE, range);
+        }
+        let resp = req
+            .send()
+            .map_err(|e| std::io::Error::new(ErrorKind::Other, e.to_string()))?;
+
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            if hop == 10 {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "too many HTTP redirects reading audio stream",
+                ));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "audio redirect missing Location header",
+                    )
+                })?;
+            current = current.join(location).map_err(|e| {
+                std::io::Error::new(ErrorKind::InvalidInput, format!("invalid redirect URL: {e}"))
+            })?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    unreachable!()
+}
+
+fn send_guarded_audio_get(
+    shared: &HttpSharedState,
+    raw_url: &str,
+    user_agent: &str,
+    range_header: &str,
+) -> std::io::Result<reqwest::blocking::Response> {
+    send_guarded_audio_request(
+        &shared.public_client,
+        &shared.allowed_origin_client,
+        shared.allowed_origin.as_deref(),
+        shared.allow_loopback_for_tests,
+        reqwest::Method::GET,
+        raw_url,
+        user_agent,
+        Some(range_header),
+    )
 }
 
 enum RangeOutcome {
@@ -248,18 +525,23 @@ fn fetch_range_with_retry(
         let source = refreshed_source
             .clone()
             .unwrap_or_else(|| shared.url_state.lock().source.clone());
-        let resp_res = shared
-            .client
-            .get(&source.url)
-            .timeout(HTTP_RANGE_TIMEOUT)
-            .header(reqwest::header::USER_AGENT, source.effective_user_agent())
-            .header(reqwest::header::RANGE, &range_header)
-            .send();
-
-        let mut resp = match resp_res {
+        let mut resp = match send_guarded_audio_get(
+            shared,
+            &source.url,
+            source.effective_user_agent(),
+            &range_header,
+        ) {
             Ok(r) => r,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::PermissionDenied | ErrorKind::InvalidData
+                ) =>
+            {
+                return Err(e);
+            }
             Err(e) => {
-                last_err = Some(std::io::Error::new(ErrorKind::Other, e.to_string()));
+                last_err = Some(e);
                 if retry_idx < RETRY_BACKOFF_MS.len() {
                     sleep_interruptible(RETRY_BACKOFF_MS[retry_idx], &shared.stop_flag);
                     retry_idx += 1;
@@ -571,16 +853,16 @@ impl HttpRangeMediaSource {
     fn open_with_refresh(
         source: RefreshedUrl,
         refresh_cb: Option<UrlRefreshWithHeadersFn>,
+        allowed_origin: Option<String>,
     ) -> Result<Self, AudioError> {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(HTTP_RANGE_TIMEOUT)
-            .tcp_keepalive(Duration::from_secs(15))
-            .build()
-            .map_err(|e| AudioError::Io(format!("http client init: {e}")))?;
+        let (public_client, allowed_origin_client) =
+            build_audio_http_clients(Some(HTTP_RANGE_TIMEOUT));
 
         let shared = Arc::new(HttpSharedState {
-            client,
+            public_client,
+            allowed_origin_client,
+            allowed_origin,
+            allow_loopback_for_tests: cfg!(test),
             url_state: ParkingMutex::new(UrlState { source, refresh_cb }),
             cache: ParkingMutex::new(ChunkCache {
                 chunks: HashMap::new(),
@@ -1590,6 +1872,7 @@ impl SymphoniaSource {
 
 /// An `ffmpeg` child-process PCM source (`f32le` stereo at the target rate).
 struct FfmpegPcmSource {
+    exe: PathBuf,
     child: Option<Child>,
     stdout: Option<BufReader<ChildStdout>>,
     pump_stop: Arc<std::sync::atomic::AtomicBool>,
@@ -1605,8 +1888,318 @@ struct FfmpegPcmSource {
 
 enum FfmpegInput {
     File,
-    HttpDirect(String),
-    HttpPipe(String),
+    HttpLoopbackBridge {
+        user_agent: String,
+        allowed_origin: Option<String>,
+        allow_loopback_for_tests: bool,
+    },
+    HttpPipe {
+        user_agent: String,
+        allowed_origin: Option<String>,
+        allow_loopback_for_tests: bool,
+    },
+}
+
+const PROXY_ENV_VARS: &[&str] = &[
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
+fn strip_proxy_env(cmd: &mut Command) {
+    for key in PROXY_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env("no_proxy", "*").env("NO_PROXY", "*");
+}
+
+fn ffmpeg_candidates() -> Vec<PathBuf> {
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut raw = Vec::new();
+    if let Some(configured) = std::env::var_os("RYTM_FFMPEG_PATH").map(PathBuf::from) {
+        raw.push(configured);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            raw.push(dir.join(exe));
+        }
+    }
+    #[cfg(unix)]
+    {
+        for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            raw.push(PathBuf::from(p));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            raw.push(PathBuf::from(home).join(".local/bin/ffmpeg"));
+        }
+        raw.push(PathBuf::from("/usr/bin/ffmpeg"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home = PathBuf::from(home);
+        raw.push(home.join(".raea").join("bin").join("ffmpeg.exe"));
+        raw.push(home.join(".raea").join("bin").join("ffmpeg"));
+    }
+
+    let mut candidates = Vec::new();
+    let mut seen = Vec::new();
+    for path in raw {
+        if !path.is_file() {
+            continue;
+        }
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !seen.contains(&canon) {
+            seen.push(canon);
+            candidates.push(path);
+        }
+    }
+    candidates
+}
+
+fn ffmpeg_supports_http(exe: &Path) -> bool {
+    let mut cmd = Command::new(exe);
+    strip_proxy_env(&mut cmd);
+    hide_ffmpeg_window(&mut cmd);
+    cmd.args(["-hide_banner", "-protocols"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .skip_while(|line| line.trim() != "Input:")
+                    .take_while(|line| line.trim() != "Output:")
+                    .any(|line| line.trim().eq_ignore_ascii_case("http"))
+        })
+}
+
+fn generate_bridge_token_path() -> String {
+    static NONCE: AtomicU64 = AtomicU64::new(1);
+    let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq ^ now);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(now.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq);
+    format!("/{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn header_clean(value: &str) -> bool {
+    !value.contains('\r') && !value.contains('\n')
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_bridge_connection(
+    mut stream: TcpStream,
+    token_path: &str,
+    target_url: &str,
+    user_agent: &str,
+    allowed_origin: Option<&str>,
+    allow_loopback_for_tests: bool,
+    clients: &(
+        Result<reqwest::blocking::Client, String>,
+        Result<reqwest::blocking::Client, String>,
+    ),
+    stop_flag: &AtomicBool,
+    stderr_tail: &Mutex<String>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let Ok(read_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method_str = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    let mut range_hdr: Option<String> = None;
+    let mut total_header_bytes = request_line.len();
+    for _ in 0..64 {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap_or(0);
+        total_header_bytes += n;
+        if n == 0 || line == "\r\n" || line == "\n" || total_header_bytes > 16 * 1024 {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("range")
+        {
+            let trimmed = v.trim();
+            if header_clean(trimmed) {
+                range_hdr = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    let method = match method_str {
+        "GET" => reqwest::Method::GET,
+        "HEAD" => reqwest::Method::HEAD,
+        _ => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+    };
+    if target != token_path {
+        let _ = stream.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+
+    let resp = send_guarded_audio_request(
+        &clients.0,
+        &clients.1,
+        allowed_origin,
+        allow_loopback_for_tests,
+        method.clone(),
+        target_url,
+        user_agent,
+        range_hdr.as_deref(),
+    );
+    let mut resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            let mut tail = stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
+            tail.push_str(&format!("\nhttp bridge error: {e}\n"));
+            let _ = stream.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+    };
+
+    let status = resp.status();
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("OK")
+    );
+    let mut has_accept_ranges = false;
+    for name in [
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::CONTENT_LENGTH,
+        reqwest::header::CONTENT_RANGE,
+        reqwest::header::ACCEPT_RANGES,
+    ] {
+        if let Some(val) = resp.headers().get(&name).and_then(|v| v.to_str().ok())
+            && header_clean(val)
+        {
+            if name == reqwest::header::ACCEPT_RANGES {
+                has_accept_ranges = true;
+            }
+            head.push_str(&format!("{}: {}\r\n", name.as_str(), val));
+        }
+    }
+    if !has_accept_ranges {
+        head.push_str("Accept-Ranges: bytes\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    if method == reqwest::Method::HEAD {
+        return;
+    }
+
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        match resp.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let mut tail = stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
+                tail.push_str(&format!("\nhttp bridge read: {e}\n"));
+                break;
+            }
+        }
+    }
+}
+
+fn start_guarded_http_bridge(
+    target_url: String,
+    user_agent: String,
+    allowed_origin: Option<String>,
+    allow_loopback_for_tests: bool,
+    stop_flag: Arc<AtomicBool>,
+    stderr_tail: Arc<Mutex<String>>,
+) -> Result<String, AudioError> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| AudioError::Ffmpeg(format!("http bridge bind: {e}")))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| AudioError::Ffmpeg(format!("http bridge mode: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| AudioError::Ffmpeg(format!("http bridge addr: {e}")))?
+        .port();
+    let token_path = generate_bridge_token_path();
+    let bridge_url = format!("http://127.0.0.1:{port}{token_path}");
+    let clients = Arc::new(build_audio_http_clients(None));
+
+    std::thread::Builder::new()
+        .name("ffmpeg-http-bridge".into())
+        .spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let token_path = token_path.clone();
+                        let target_url = target_url.clone();
+                        let user_agent = user_agent.clone();
+                        let allowed_origin = allowed_origin.clone();
+                        let clients = Arc::clone(&clients);
+                        let stop_flag = Arc::clone(&stop_flag);
+                        let stderr_tail = Arc::clone(&stderr_tail);
+                        let _ = std::thread::Builder::new()
+                            .name("ffmpeg-bridge-conn".into())
+                            .spawn(move || {
+                                handle_bridge_connection(
+                                    stream,
+                                    &token_path,
+                                    &target_url,
+                                    &user_agent,
+                                    allowed_origin.as_deref(),
+                                    allow_loopback_for_tests,
+                                    &clients,
+                                    &stop_flag,
+                                    &stderr_tail,
+                                );
+                            });
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| AudioError::Ffmpeg(format!("http bridge thread: {e}")))?;
+
+    Ok(bridge_url)
 }
 
 #[cfg(windows)]
@@ -1618,24 +2211,6 @@ fn hide_ffmpeg_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_ffmpeg_window(_cmd: &mut Command) {}
 
-fn ffmpeg_supports_url(exe: &Path, url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once("://") else {
-        return false;
-    };
-    let mut cmd = Command::new(exe);
-    hide_ffmpeg_window(&mut cmd);
-    cmd.args(["-hide_banner", "-protocols"])
-        .output()
-        .is_ok_and(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .skip_while(|line| line.trim() != "Input:")
-                    .take_while(|line| line.trim() != "Output:")
-                    .any(|line| line.trim().eq_ignore_ascii_case(scheme))
-        })
-}
-
 /// A freshly spawned ffmpeg process with its PCM stdout and stderr capture.
 struct SpawnedFfmpeg {
     child: Child,
@@ -1645,30 +2220,59 @@ struct SpawnedFfmpeg {
 }
 
 /// Spawn ffmpeg for `input` (a path or URL) producing `f32le` stereo at
-/// `target_rate` on stdout. For `HttpPipe`, Rust fetches the URL via
-/// `reqwest::blocking` and streams it into `ffmpeg -i pipe:0` so `ffmpeg` builds
-/// without `http`/`https` protocol support still decode supported containers.
+/// `target_rate` on stdout. For remote URLs, Rust routes every upstream fetch
+/// through a guarded loopback HTTP Range bridge (so FFmpeg supports Range seeks
+/// on tail-indexed containers while never performing unguarded DNS/HTTP/redirect
+/// resolution) or via `pipe:0` when the local FFmpeg build lacks `http`.
 fn spawn_ffmpeg(
+    exe: &Path,
     input: &str,
     target_rate: u32,
     ss_ms: Option<u64>,
     input_kind: &FfmpegInput,
 ) -> Result<SpawnedFfmpeg, AudioError> {
-    let exe = FfmpegPcmSource::find_ffmpeg().ok_or(AudioError::FfmpegUnavailable)?;
-    let mut cmd = Command::new(&exe);
+    let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let pump_stop = Arc::new(AtomicBool::new(false));
+    let seek = ss_ms.map(|ms| format!("{:.3}", ms as f64 / 1000.0));
+
+    let piped_url = matches!(input_kind, FfmpegInput::HttpPipe { .. });
+    let bridge_url = if let FfmpegInput::HttpLoopbackBridge {
+        user_agent,
+        allowed_origin,
+        allow_loopback_for_tests,
+    } = input_kind
+    {
+        Some(start_guarded_http_bridge(
+            input.to_string(),
+            user_agent.clone(),
+            allowed_origin.clone(),
+            *allow_loopback_for_tests,
+            Arc::clone(&pump_stop),
+            Arc::clone(&stderr_tail),
+        )?)
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new(exe);
+    strip_proxy_env(&mut cmd);
     cmd.arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
         .arg("-nostdin");
-    let piped_url = matches!(input_kind, FfmpegInput::HttpPipe(_));
-    let seek = ss_ms.map(|ms| format!("{:.3}", ms as f64 / 1000.0));
+    if bridge_url.is_some() {
+        cmd.arg("-protocol_whitelist").arg("http,tcp");
+    } else if piped_url {
+        cmd.arg("-protocol_whitelist").arg("pipe");
+    }
     if !piped_url && let Some(seconds) = &seek {
         cmd.arg("-ss").arg(seconds);
     }
-    if let FfmpegInput::HttpDirect(user_agent) = input_kind {
-        cmd.arg("-user_agent").arg(user_agent);
-    }
-    cmd.arg("-i").arg(if piped_url { "pipe:0" } else { input });
+    cmd.arg("-i").arg(match (&bridge_url, piped_url) {
+        (Some(url), _) => url.as_str(),
+        (None, true) => "pipe:0",
+        (None, false) => input,
+    });
     if piped_url && let Some(seconds) = &seek {
         cmd.arg("-ss").arg(seconds);
     }
@@ -1688,16 +2292,16 @@ fn spawn_ffmpeg(
 
     hide_ffmpeg_window(&mut cmd);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AudioError::Ffmpeg(format!("spawn ffmpeg: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        pump_stop.store(true, Ordering::Release);
+        AudioError::Ffmpeg(format!("spawn ffmpeg: {e}"))
+    })?;
     let stdout = child.stdout.take().expect("ffmpeg stdout is piped");
     let stderr = child.stderr.take().expect("ffmpeg stderr is piped");
     let stdin = child.stdin.take();
 
     // Drain stderr on a side thread so the pipe never blocks the decoder,
     // keeping a small tail for error messages.
-    let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let tail_handle = Arc::clone(&stderr_tail);
     if let Err(e) = std::thread::Builder::new()
         .name("ffmpeg-stderr".into())
@@ -1720,30 +2324,39 @@ fn spawn_ffmpeg(
             }
         })
     {
+        pump_stop.store(true, Ordering::Release);
         let _ = child.kill();
         let _ = child.wait();
         return Err(AudioError::Ffmpeg(format!("stderr thread: {e}")));
     }
 
-    let pump_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if piped_url {
+    if let FfmpegInput::HttpPipe {
+        user_agent,
+        allowed_origin,
+        allow_loopback_for_tests,
+    } = input_kind
+    {
         if let Some(mut stdin_pipe) = stdin {
             let url_copy = input.to_string();
-            let FfmpegInput::HttpPipe(user_agent) = input_kind else {
-                unreachable!("only HTTP pipe input has child stdin");
-            };
             let user_agent = user_agent.clone();
+            let allowed_origin = allowed_origin.clone();
+            let allow_loopback_for_tests = *allow_loopback_for_tests;
             let stop_flag = Arc::clone(&pump_stop);
             let tail_for_http = Arc::clone(&stderr_tail);
             if let Err(e) = std::thread::Builder::new()
                 .name("ffmpeg-http-pump".into())
                 .spawn(move || {
-                    let client = reqwest::blocking::Client::builder()
-                        .connect_timeout(Duration::from_secs(10))
-                        .tcp_keepalive(Duration::from_secs(15))
-                        .user_agent(user_agent)
-                        .build();
-                    let resp = client.and_then(|c| c.get(&url_copy).send());
+                    let (public_client, allowed_origin_client) = build_audio_http_clients(None);
+                    let resp = send_guarded_audio_request(
+                        &public_client,
+                        &allowed_origin_client,
+                        allowed_origin.as_deref(),
+                        allow_loopback_for_tests,
+                        reqwest::Method::GET,
+                        &url_copy,
+                        &user_agent,
+                        None,
+                    );
                     match resp {
                         Ok(mut r) if r.status().is_success() => {
                             let mut buf = [0_u8; 64 * 1024];
@@ -1778,6 +2391,7 @@ fn spawn_ffmpeg(
                     drop(stdin_pipe);
                 })
             {
+                pump_stop.store(true, Ordering::Release);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(AudioError::Ffmpeg(format!("http pump thread: {e}")));
@@ -1794,69 +2408,84 @@ fn spawn_ffmpeg(
 }
 
 impl FfmpegPcmSource {
-    /// Locate `ffmpeg` on `PATH` or in platform-specific install locations.
-    pub fn find_ffmpeg() -> Option<PathBuf> {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-            for dir in std::env::split_paths(&path_var) {
-                if dir.as_os_str().is_empty() {
-                    continue;
-                }
-                let candidate = dir.join(exe);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
+    fn find_ffmpeg_with_http() -> Option<(PathBuf, bool)> {
+        let candidates = ffmpeg_candidates();
+        if let Some(http_capable) = candidates.iter().find(|path| ffmpeg_supports_http(path)) {
+            return Some((http_capable.clone(), true));
         }
-        #[cfg(unix)]
-        {
-            let local = std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".local/bin/ffmpeg"));
-            if let Some(candidate) = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
-                .into_iter()
-                .map(PathBuf::from)
-                .chain(local)
-                .chain([PathBuf::from("/usr/bin/ffmpeg")])
-                .find(|path| path.is_file())
-            {
-                return Some(candidate);
-            }
-        }
-        // Canonical fallback: the raea tool bin.
-        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            let home = std::path::PathBuf::from(home);
-            let candidate = home.join(".raea").join("bin").join("ffmpeg.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            let candidate = home.join(".raea").join("bin").join("ffmpeg");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        None
+        candidates.into_iter().next().map(|path| (path, false))
     }
 
-    /// Spawn ffmpeg for a local file or piped HTTP URL.
+    /// Locate `ffmpeg` on `PATH` or in platform-specific install locations,
+    /// preferring a build that supports the `http` input protocol.
+    #[cfg(test)]
+    pub fn find_ffmpeg() -> Option<PathBuf> {
+        Self::find_ffmpeg_with_http().map(|(path, _)| path)
+    }
+
+    /// Spawn ffmpeg for a local file or guarded piped HTTP URL.
     fn open(
         input: &str,
         target_rate: u32,
         ss_ms: Option<u64>,
         user_agent: Option<&str>,
     ) -> Result<Self, AudioError> {
+        Self::open_with_origin(input, target_rate, ss_ms, user_agent, None)
+    }
+
+    /// Spawn ffmpeg for a local file or guarded piped HTTP URL with an explicit allowed origin.
+    fn open_with_origin(
+        input: &str,
+        target_rate: u32,
+        ss_ms: Option<u64>,
+        user_agent: Option<&str>,
+        allowed_origin: Option<String>,
+    ) -> Result<Self, AudioError> {
+        Self::open_with_policy(
+            input,
+            target_rate,
+            ss_ms,
+            user_agent,
+            allowed_origin,
+            cfg!(test),
+        )
+    }
+
+    fn open_with_policy(
+        input: &str,
+        target_rate: u32,
+        ss_ms: Option<u64>,
+        user_agent: Option<&str>,
+        allowed_origin: Option<String>,
+        allow_loopback_for_tests: bool,
+    ) -> Result<Self, AudioError> {
+        let (exe, supports_http) = Self::find_ffmpeg_with_http().ok_or(AudioError::FfmpegUnavailable)?;
         let input_kind = match user_agent {
             Some(user_agent) => {
-                let exe = Self::find_ffmpeg().ok_or(AudioError::FfmpegUnavailable)?;
-                if ffmpeg_supports_url(&exe, input) {
-                    FfmpegInput::HttpDirect(user_agent.to_owned())
+                let parsed = reqwest::Url::parse(input.trim()).map_err(|e| {
+                    AudioError::InvalidInput(format!("invalid ffmpeg audio URL: {e}"))
+                })?;
+                validate_audio_url(&parsed, allowed_origin.as_deref(), allow_loopback_for_tests)
+                    .map_err(|e| AudioError::InvalidInput(e.to_string()))?;
+                if supports_http {
+                    FfmpegInput::HttpLoopbackBridge {
+                        user_agent: user_agent.to_owned(),
+                        allowed_origin,
+                        allow_loopback_for_tests,
+                    }
                 } else {
-                    FfmpegInput::HttpPipe(user_agent.to_owned())
+                    FfmpegInput::HttpPipe {
+                        user_agent: user_agent.to_owned(),
+                        allowed_origin,
+                        allow_loopback_for_tests,
+                    }
                 }
             }
             None => FfmpegInput::File,
         };
-        let spawned = spawn_ffmpeg(input, target_rate, ss_ms, &input_kind)?;
+        let spawned = spawn_ffmpeg(&exe, input, target_rate, ss_ms, &input_kind)?;
         Ok(FfmpegPcmSource {
+            exe,
             child: Some(spawned.child),
             stdout: Some(spawned.stdout),
             pump_stop: spawned.pump_stop,
@@ -1874,7 +2503,7 @@ impl FfmpegPcmSource {
     /// Replace the current child with a fresh spawn (used for seeking).
     fn respawn(&mut self, ss_ms: Option<u64>) -> Result<(), AudioError> {
         self.kill();
-        let spawned = spawn_ffmpeg(&self.input_desc, self.target_rate, ss_ms, &self.input_kind)?;
+        let spawned = spawn_ffmpeg(&self.exe, &self.input_desc, self.target_rate, ss_ms, &self.input_kind)?;
         self.child = Some(spawned.child);
         self.stdout = Some(spawned.stdout);
         self.pump_stop = spawned.pump_stop;
@@ -2098,23 +2727,33 @@ impl DecodedSource {
         refresh: Option<UrlRefreshWithHeadersFn>,
         output_rate: u32,
     ) -> Result<Self, AudioError> {
+        Self::open_url_with_headers_and_origin(url, user_agent, refresh, None, output_rate)
+    }
+
+    /// Open a URL with an optional User-Agent, expiration refresh callback, and allowed custom origin.
+    pub fn open_url_with_headers_and_origin(
+        url: String,
+        user_agent: Option<String>,
+        refresh: Option<UrlRefreshWithHeadersFn>,
+        allowed_origin: Option<String>,
+        output_rate: u32,
+    ) -> Result<Self, AudioError> {
         let target_rate = output_rate;
         if let Some(path) = local_path_from_url(&url) {
             return Self::open_file(&path, target_rate);
         }
         let trimmed = url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if !lower.starts_with("http://") && !lower.starts_with("https://") {
-            return Err(AudioError::InvalidInput(format!(
-                "unsupported audio URL scheme: {trimmed}"
-            )));
-        }
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|e| AudioError::InvalidInput(format!("invalid audio URL `{trimmed}`: {e}")))?;
+        validate_audio_url(&parsed, allowed_origin.as_deref(), cfg!(test))
+            .map_err(|e| AudioError::InvalidInput(e.to_string()))?;
         let http_src = HttpRangeMediaSource::open_with_refresh(
             RefreshedUrl {
                 url: trimmed.to_owned(),
                 user_agent,
             },
             refresh,
+            allowed_origin.clone(),
         )?;
         let ext_hint = http_src.extension_hint();
         let shared = Arc::clone(&http_src.shared);
@@ -2140,11 +2779,17 @@ impl DecodedSource {
             Err(AudioError::Unsupported(reason) | AudioError::Decode(reason)) => {
                 tracing::debug!(error = %reason, "symphonia failed on stream; falling back to ffmpeg");
                 let source = shared.url_state.lock().source.clone();
-                let ff = FfmpegPcmSource::open(
+                let ff_parsed = reqwest::Url::parse(&source.url).map_err(|e| {
+                    AudioError::InvalidInput(format!("invalid fallback audio URL: {e}"))
+                })?;
+                validate_audio_url(&ff_parsed, allowed_origin.as_deref(), cfg!(test))
+                    .map_err(|e| AudioError::InvalidInput(e.to_string()))?;
+                let ff = FfmpegPcmSource::open_with_origin(
                     &source.url,
                     target_rate,
                     None,
                     Some(source.effective_user_agent()),
+                    allowed_origin,
                 )?;
                 let codec = format!("ffmpeg stream f32le {target_rate}Hz 2ch");
                 Ok(Self::wrap(
@@ -2980,6 +3625,7 @@ pub(crate) mod tests {
                 user_agent: None,
             },
             None,
+            None,
         )
         .expect("open range source");
         media.seek(SeekFrom::Start(HTTP_CHUNK_SIZE as u64)).unwrap();
@@ -3019,6 +3665,7 @@ pub(crate) mod tests {
                     user_agent: None,
                 })
             })),
+            None,
         )
         .expect("open before URL expiration");
         source
@@ -3042,6 +3689,7 @@ pub(crate) mod tests {
                 user_agent: None,
             },
             None,
+            None,
         )
         .expect("open first range");
         source
@@ -3064,6 +3712,7 @@ pub(crate) mod tests {
                 url: server.url("fresh"),
                 user_agent: None,
             },
+            None,
             None,
         )
         .expect("open fresh stream");
@@ -3226,6 +3875,269 @@ pub(crate) mod tests {
                 (-1.0..=1.0).contains(&s),
                 "Sinc resampler overshoot clipped outside [-1, 1]: {s}"
             );
+        }
+    }
+
+    #[test]
+    fn validate_audio_url_blocks_private_loopback_and_credentials_unless_allowed_origin() {
+        for bad in [
+            "http://127.0.0.1:8080/audio.m4a",
+            "http://example.com/audio.m4a",
+            "https://user:pass@example.com/audio.m4a",
+            "https://localhost/audio.m4a",
+            "https://foo.local/audio.m4a",
+            "https://10.0.0.1/audio.m4a",
+            "https://100.64.0.1/audio.m4a",
+            "https://169.254.169.254/latest",
+            "https://[::1]/audio.m4a",
+            "https://[::ffff:127.0.0.1]/audio.m4a",
+        ] {
+            let url = reqwest::Url::parse(bad).unwrap();
+            assert!(validate_audio_url(&url, None, false).is_err(), "{bad}");
+        }
+
+        let public = reqwest::Url::parse("https://rr1---sn-test.googlevideo.com/videoplayback").unwrap();
+        assert!(validate_audio_url(&public, None, false).is_ok());
+
+        let allowed = reqwest::Url::parse("http://127.0.0.1:3000/proxy/a").unwrap();
+        assert!(validate_audio_url(&allowed, Some("http://127.0.0.1:3000"), false).is_ok());
+        let wrong_port = reqwest::Url::parse("http://127.0.0.1:9999/proxy/a").unwrap();
+        assert!(validate_audio_url(&wrong_port, Some("http://127.0.0.1:3000"), false).is_err());
+
+        // FFmpeg fallback uses guarded HTTP piping and enforces the same URL policy.
+        let blocked_ff = FfmpegPcmSource::open_with_policy(
+            "http://127.0.0.1:8080/ffmpeg.opus",
+            SR,
+            None,
+            Some(HTTP_AUDIO_UA),
+            None,
+            false,
+        );
+        assert!(blocked_ff.is_err());
+
+        // Redirect from an allowed origin onto another loopback port is blocked before dialing target.
+        let src = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let src_origin = format!("http://{}", src.local_addr().unwrap());
+        let target_url = format!("http://{}/secret", target.local_addr().unwrap());
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = src.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let (public_c, allowed_c) = build_audio_http_clients(None);
+        let redir_res = send_guarded_audio_request(
+            &public_c,
+            &allowed_c,
+            Some(&src_origin),
+            false,
+            reqwest::Method::GET,
+            &format!("{src_origin}/redir"),
+            HTTP_AUDIO_UA,
+            None,
+        );
+        assert!(redir_res.is_err());
+        srv.join().unwrap();
+        assert!(target.accept().is_err(), "redirect target must never be dialed");
+    }
+
+    #[test]
+    fn ffmpeg_loopback_bridge_decodes_tail_indexed_m4a_via_guarded_range_requests() {
+        let Some(ffmpeg_exe) = FfmpegPcmSource::find_ffmpeg() else {
+            return;
+        };
+        if !ffmpeg_supports_http(&ffmpeg_exe) {
+            return;
+        }
+
+        // Generate a real tail-indexed M4A/ALAC fixture (default moov-at-EOF layout, without +faststart).
+        let fixture = temp_wav("tail_indexed_alac.m4a");
+        let fixture_status = std::process::Command::new(&ffmpeg_exe)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-c:a",
+                "alac",
+            ])
+            .arg(&fixture)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run ffmpeg to generate ALAC fixture");
+        if !fixture_status.success() {
+            let _ = std::fs::remove_file(&fixture);
+            return;
+        }
+        let m4a = std::fs::read(&fixture).expect("read ALAC M4A fixture");
+        let _ = std::fs::remove_file(&fixture);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind M4A server");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let ua_seen = Arc::new(AtomicBool::new(false));
+        let ua_srv = Arc::clone(&ua_seen);
+        let range_seen = Arc::new(AtomicBool::new(false));
+        let range_srv = Arc::clone(&range_seen);
+
+        let srv = std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let payload = Arc::new(m4a);
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let data = Arc::clone(&payload);
+                let ua_srv = Arc::clone(&ua_srv);
+                let range_srv = Arc::clone(&range_srv);
+                std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let Ok(clone) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(clone);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let is_head = req_line.starts_with("HEAD ");
+                    let mut range: Option<(usize, usize)> = None;
+                    let total = data.len();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("user-agent") && v.trim() == "BridgeTestUA/1.0" {
+                                ua_srv.store(true, Ordering::Relaxed);
+                            } else if k.eq_ignore_ascii_case("range")
+                                && let Some((s, e)) = v.trim().strip_prefix("bytes=").and_then(|r| r.split_once('-'))
+                                && let Ok(start) = s.parse::<usize>()
+                            {
+                                let end = if e.is_empty() {
+                                    total - 1
+                                } else {
+                                    e.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                                };
+                                range = Some((start, end));
+                                range_srv.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if let Some((start, end)) = range {
+                        if start >= total {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
+                            );
+                            return;
+                        }
+                        let body = &data[start..=end];
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        if !is_head {
+                            let _ = stream.write_all(body);
+                        }
+                    } else {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        if !is_head {
+                            let _ = stream.write_all(&data);
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut ff = FfmpegPcmSource::open(
+            &format!("http://127.0.0.1:{port}/alac.m4a"),
+            SR,
+            None,
+            Some("BridgeTestUA/1.0"),
+        )
+        .expect("open tail-indexed ALAC M4A via guarded loopback HTTP bridge");
+        let mut decoded = Vec::new();
+        while decoded.len() < SR as usize && !ff.decode_next(&mut decoded).unwrap() {}
+        drop(ff);
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(
+            decoded.len() >= SR as usize,
+            "expected tail-indexed ALAC PCM samples via bridge, got {}",
+            decoded.len()
+        );
+        assert!(ua_seen.load(Ordering::Relaxed), "bridge must forward custom User-Agent");
+        assert!(range_seen.load(Ordering::Relaxed), "bridge must service HTTP Range requests for tail moov");
+    }
+
+    #[test]
+    fn strip_proxy_env_clears_proxy_variables_and_sets_no_proxy_wildcard() {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.env("http_proxy", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("all_proxy", "socks5://127.0.0.1:9")
+            .env("ALL_PROXY", "socks5://127.0.0.1:9");
+        strip_proxy_env(&mut cmd);
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            ))
+            .collect();
+        for cleared in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ] {
+            let removed = envs.iter().any(|(k, v)| {
+                let name_matches = if cfg!(windows) {
+                    k.eq_ignore_ascii_case(cleared)
+                } else {
+                    k == cleared
+                };
+                name_matches && v.is_none()
+            });
+            assert!(removed, "{cleared} must be removed from child env");
+            assert!(
+                !envs
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(cleared) && v.is_some()),
+                "{cleared} must not keep a value in child env"
+            );
+        }
+        if cfg!(windows) {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("no_proxy") && v.as_deref() == Some("*"))
+            );
+        } else {
+            assert!(envs.iter().any(|(k, v)| k == "no_proxy" && v.as_deref() == Some("*")));
+            assert!(envs.iter().any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("*")));
         }
     }
 }
