@@ -36,9 +36,23 @@ impl ExclusiveFormat {
 pub struct ExclusiveStreamHandle {
     #[cfg(windows)]
     inner: Option<win_impl::ExclusiveHandleInner>,
+    #[cfg(windows)]
+    buffer_frames: u32,
 }
 
 impl ExclusiveStreamHandle {
+    /// Hardware endpoint buffer size in frames.
+    pub fn buffer_frames(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            self.buffer_frames
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
     pub fn stop(&mut self) {
         #[cfg(windows)]
         if let Some(mut h) = self.inner.take() {
@@ -158,35 +172,37 @@ pub fn open_exclusive_stream(
 #[cfg(windows)]
 mod win_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use windows::core::{w, HSTRING, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_OK, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Media::Audio::{
-        eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
-        AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
+        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        WAVEFORMATEXTENSIBLE_0, eMultimedia, eRender,
     };
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
     };
     use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize,
     };
     use windows::Win32::System::Threading::{
         AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
         WaitForSingleObject,
     };
+    use windows::core::{HSTRING, PWSTR, w};
 
-    use super::{ExclusiveErrorCallback, ExclusiveFormat, ExclusiveRenderCallback, ExclusiveStreamHandle};
+    use super::{
+        ExclusiveErrorCallback, ExclusiveFormat, ExclusiveRenderCallback, ExclusiveStreamHandle,
+    };
     use crate::AudioError;
 
     const DRIVER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -479,8 +495,10 @@ mod win_impl {
                 drop(client);
                 let aligned_hns =
                     ((10_000_000.0 * f64::from(buf_frames) / f64::from(rate)) + 0.5) as i64;
-                let fresh: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-                    .map_err(|e| AudioError::OutputStream(format!("Re-activate IAudioClient: {e}")))?;
+                let fresh: IAudioClient =
+                    unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| {
+                        AudioError::OutputStream(format!("Re-activate IAudioClient: {e}"))
+                    })?;
                 unsafe {
                     fresh
                         .Initialize(
@@ -553,8 +571,7 @@ mod win_impl {
         let dev_id_owned = device_id.map(str::to_owned);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
-        let (tx, rx) =
-            mpsc::sync_channel::<Result<StreamReady, AudioError>>(1);
+        let (tx, rx) = mpsc::sync_channel::<Result<StreamReady, AudioError>>(1);
 
         let (worker_lifetime, finished) = mpsc::channel();
         let join = std::thread::Builder::new()
@@ -575,7 +592,8 @@ mod win_impl {
                         return;
                     }
                 };
-                let probe_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+                let probe_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) }
+                {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = tx.send(Err(AudioError::OutputStream(format!(
@@ -584,7 +602,8 @@ mod win_impl {
                         return;
                     }
                 };
-                let Some((rate, fmt, wfx)) = negotiate_exclusive_format(&probe_client, preferred_rate)
+                let Some((rate, fmt, wfx)) =
+                    negotiate_exclusive_format(&probe_client, preferred_rate)
                 else {
                     let _ = tx.send(Err(AudioError::Unsupported(
                         "device supports no F32/I24/I16 WASAPI Exclusive stereo format".into(),
@@ -604,9 +623,8 @@ mod win_impl {
                 let event = match OwnedEvent::create().map(Arc::new) {
                     Ok(ev) => ev,
                     Err(e) => {
-                        let _ = tx.send(Err(AudioError::OutputStream(format!(
-                            "CreateEventW: {e}"
-                        ))));
+                        let _ =
+                            tx.send(Err(AudioError::OutputStream(format!("CreateEventW: {e}"))));
                         return;
                     }
                 };
@@ -636,9 +654,8 @@ mod win_impl {
                         return;
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(AudioError::OutputStream(format!(
-                            "GetBufferSize: {e}"
-                        ))));
+                        let _ =
+                            tx.send(Err(AudioError::OutputStream(format!("GetBufferSize: {e}"))));
                         return;
                     }
                 };
@@ -673,7 +690,10 @@ mod win_impl {
                 }
                 let _stream_guard = StreamStopGuard(&client);
 
-                if tx.send(Ok((rate, fmt, Arc::clone(&event)))).is_err() {
+                if tx
+                    .send(Ok((rate, fmt, buffer_frames, Arc::clone(&event))))
+                    .is_err()
+                {
                     return;
                 }
 
@@ -752,7 +772,8 @@ mod win_impl {
             })
             .map_err(|e| AudioError::OutputStream(format!("spawn exclusive render thread: {e}")))?;
 
-        let (rate, fmt, wake_event) = wait_for_stream_start(rx, &stop, DRIVER_TIMEOUT)?;
+        let (rate, fmt, buffer_frames, wake_event) =
+            wait_for_stream_start(rx, &stop, DRIVER_TIMEOUT)?;
         Ok((
             rate,
             2,
@@ -764,11 +785,12 @@ mod win_impl {
                     thread: Some(join),
                     finished,
                 }),
+                buffer_frames,
             },
         ))
     }
 
-    type StreamReady = (u32, ExclusiveFormat, Arc<OwnedEvent>);
+    type StreamReady = (u32, ExclusiveFormat, u32, Arc<OwnedEvent>);
 
     fn wait_for_stream_start(
         ready: mpsc::Receiver<Result<StreamReady, AudioError>>,
@@ -865,7 +887,10 @@ mod tests {
         let n = 20_000;
         for _ in 0..n {
             let d = next_tpdf_lsb(&mut rng);
-            assert!(d.is_finite() && d > -1.0 && d < 1.0, "TPDF sample out of (-1, 1): {d}");
+            assert!(
+                d.is_finite() && d > -1.0 && d < 1.0,
+                "TPDF sample out of (-1, 1): {d}"
+            );
             if d > 0.1 {
                 saw_positive = true;
             }
@@ -874,7 +899,10 @@ mod tests {
             }
             sum += d;
         }
-        assert!(saw_positive && saw_negative, "TPDF RNG did not produce bipolar values");
+        assert!(
+            saw_positive && saw_negative,
+            "TPDF RNG did not produce bipolar values"
+        );
         let mean = sum / n as f64;
         assert!(mean.abs() < 0.02, "TPDF mean drifted from 0: {mean}");
     }
@@ -886,21 +914,36 @@ mod tests {
         let mut i24_nonzero = 0;
         for _ in 0..2_000 {
             let s16 = quantize_i16_tpdf(0.0, &mut rng);
-            assert!((-1..=1).contains(&s16), "16-bit silence dither exceeded +-1 LSB: {s16}");
+            assert!(
+                (-1..=1).contains(&s16),
+                "16-bit silence dither exceeded +-1 LSB: {s16}"
+            );
             if s16 != 0 {
                 i16_nonzero += 1;
             }
             let s24 = quantize_i24_tpdf(0.0, &mut rng);
-            assert!((-1..=1).contains(&s24), "24-bit silence dither exceeded +-1 LSB: {s24}");
+            assert!(
+                (-1..=1).contains(&s24),
+                "24-bit silence dither exceeded +-1 LSB: {s24}"
+            );
             if s24 != 0 {
                 i24_nonzero += 1;
             }
             let u16s = quantize_u16_tpdf(0.0, &mut rng);
-            assert!((32_767..=32_769).contains(&u16s), "u16 center dither out of bounds: {u16s}");
+            assert!(
+                (32_767..=32_769).contains(&u16s),
+                "u16 center dither out of bounds: {u16s}"
+            );
             let s32 = quantize_i32_tpdf(0.0, &mut rng);
-            assert!((-1..=1).contains(&s32), "32-bit silence dither exceeded +-1 LSB: {s32}");
+            assert!(
+                (-1..=1).contains(&s32),
+                "32-bit silence dither exceeded +-1 LSB: {s32}"
+            );
         }
-        assert!(i16_nonzero > 100 && i24_nonzero > 100, "TPDF dither must stay active on silence");
+        assert!(
+            i16_nonzero > 100 && i24_nonzero > 100,
+            "TPDF dither must stay active on silence"
+        );
 
         // Extreme / non-finite values clamp safely.
         assert_eq!(quantize_i16_tpdf(2.0, &mut rng), i16::MAX);

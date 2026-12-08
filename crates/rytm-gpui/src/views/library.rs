@@ -794,27 +794,27 @@ fn heatmap(stats: &ListeningStats, app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     .size_full();
     let play_label = app.store.t("plays", "回再生");
     let marks =
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .children(cells.as_chunks::<DAYS>().0.iter().enumerate().map(|(col, week)| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .children(week.iter().enumerate().map(|(row, (date, count))| {
-                        let label = format!("{date} · {count} {play_label}");
-                        div()
-                            .id(("listening-cell", col * DAYS + row))
-                            .h(px(ROW))
-                            .w_full()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(label.clone()).build(window, cx)
-                            })
-                    }))
-            }));
+        div().relative().size_full().flex().children(
+            cells
+                .as_chunks::<DAYS>()
+                .0
+                .iter()
+                .enumerate()
+                .map(|(col, week)| {
+                    div().flex_1().min_w_0().flex().flex_col().children(
+                        week.iter().enumerate().map(|(row, (date, count))| {
+                            let label = format!("{date} · {count} {play_label}");
+                            div()
+                                .id(("listening-cell", col * DAYS + row))
+                                .h(px(ROW))
+                                .w_full()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(label.clone()).build(window, cx)
+                                })
+                        }),
+                    )
+                }),
+        );
     div()
         .p_4()
         .rounded_lg()
@@ -1240,8 +1240,14 @@ pub fn render(
             app.store.anim_phase,
             is_ja,
             &[
-                ("Fetching saved tracks & playlists…", "お気に入りやプレイリストを読み込み中…"),
-                ("Syncing cloud library shelves…", "ライブラリを整理しています…"),
+                (
+                    "Fetching saved tracks & playlists…",
+                    "お気に入りやプレイリストを読み込み中…",
+                ),
+                (
+                    "Syncing cloud library shelves…",
+                    "ライブラリを整理しています…",
+                ),
             ],
         );
         div()
@@ -1250,18 +1256,18 @@ pub fn render(
             .flex()
             .flex_col()
             .gap_4()
-            .child(loading::loading_stage_card(
+            .child(loading::music_loading_card(
                 app.store.anim_phase,
                 &palette,
                 app.store.t("Opening Library", "ライブラリを開いています"),
                 sub,
             ))
-            .children((0..5).map(|idx| {
+            .children((0..5).map(|_| {
                 loading::shimmer_rect(
                     app.store.anim_phase,
-                    idx as f32 * 0.4,
+                    0.0,
                     palette.panel,
-                    palette.accent,
+                    palette.panel,
                     None,
                     44.0,
                     6.0,

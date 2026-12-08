@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS video_progress (
     updated_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS lyrics_offsets (
+    track_id   TEXT PRIMARY KEY,
+    offset_ms  INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_video_progress_updated ON video_progress (updated_at DESC);
 ";
 
@@ -158,6 +164,7 @@ mod tests {
             "yt_watch_later",
             "queue_snapshot",
             "video_progress",
+            "lyrics_offsets",
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",

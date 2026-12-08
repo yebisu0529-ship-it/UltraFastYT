@@ -1,6 +1,6 @@
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder as _, px, rgb,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use rytm_core::{AppAxis, PlaybackStatus};
 
@@ -13,10 +13,12 @@ use crate::{
     theme::RytmThemePalette,
 };
 
+pub const SIDEBAR_WIDTH: f32 = 224.0;
+
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -256,7 +258,11 @@ pub fn render(
                         .child(section_header(
                             cloud_heading,
                             fg_muted,
-                            Some(if signed_in { accent2 } else { fg_muted.alpha(0.45) }),
+                            Some(if signed_in {
+                                accent2
+                            } else {
+                                fg_muted.alpha(0.45)
+                            }),
                         ))
                         .child(nav_item(
                             "nav-cloud-liked",
@@ -364,7 +370,11 @@ pub fn render(
             (!app.store.audio_output.active_device.is_empty())
                 .then(|| app.store.audio_output.active_device.clone())
         })
-        .unwrap_or_else(|| app.store.t("System Default · 48 kHz", "システム既定 · 48 kHz").to_string());
+        .unwrap_or_else(|| {
+            app.store
+                .t("System Default · 48 kHz", "システム既定 · 48 kHz")
+                .to_string()
+        });
 
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = pb.duration_ms;
@@ -396,9 +406,12 @@ pub fn render(
 
     let engine_label = pb.audio_engine.clone();
     let exclusive = pb.wasapi_exclusive_active;
-    let lufs_label = pb
-        .loudness
-        .map(|l| format!("{:.1} LUFS · {:.1} dBTP", l.short_term_lufs, l.true_peak_dbtp));
+    let lufs_label = pb.loudness.map(|l| {
+        format!(
+            "{:.1} LUFS · {:.1} dBTP",
+            l.short_term_lufs, l.true_peak_dbtp
+        )
+    });
 
     let telemetry_footer = div()
         .flex_none()
@@ -578,7 +591,11 @@ pub fn render(
                         .rounded(radius)
                         .bg(bg_panel)
                         .border_1()
-                        .border_color(if app.store.shortcuts_open { accent } else { border })
+                        .border_color(if app.store.shortcuts_open {
+                            accent
+                        } else {
+                            border
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -600,7 +617,7 @@ pub fn render(
         );
 
     div()
-        .w(px(224.0))
+        .w(px(SIDEBAR_WIDTH))
         .h_full()
         .flex_none()
         .flex()

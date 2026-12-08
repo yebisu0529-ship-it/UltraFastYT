@@ -68,7 +68,7 @@ impl BackendError {
 
 impl axum::response::IntoResponse for BackendError {
     fn into_response(self) -> axum::response::Response {
-        use axum::{http::StatusCode, Json};
+        use axum::{Json, http::StatusCode};
 
         let status = match &self {
             Self::YoutubeDisabled => StatusCode::FORBIDDEN,
@@ -333,8 +333,11 @@ pub trait RytmBackend: Send + Sync + 'static {
         self.music_charts(country)
     }
     /// `GET /api/music/search?q=..&filter=..` payload.
-    fn music_search(&self, query: String, filter: String)
-        -> BoxedFut<'_, BackendResult<MusicSearchResults>>;
+    fn music_search(
+        &self,
+        query: String,
+        filter: String,
+    ) -> BoxedFut<'_, BackendResult<MusicSearchResults>>;
     /// `GET /api/music/radio/:id` -> radio tracks seeded from the given media id.
     fn music_radio(&self, id: String) -> BoxedFut<'_, BackendResult<Vec<Track>>>;
     /// `GET /api/music/playlist/:id` payload.
@@ -498,6 +501,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn next(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// `POST /api/player/prev`.
     fn prev(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
+    /// `POST /api/player/queue/jump` — jump playback to `index` in the existing queue.
+    fn play_queue_index(&self, _index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async { Err(BackendError::internal("play_queue_index unsupported")) })
+    }
     /// `POST /api/player/seek`.
     fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     fn sync_position(&self, request: SyncPositionRequest) -> BoxedFut<'_, BackendResult<()>> {
@@ -640,6 +647,18 @@ pub trait RytmBackend: Send + Sync + 'static {
         artist: Option<String>,
         duration_ms: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<LyricsBundle>>;
+    /// `GET /api/lyrics/:id/offset`.
+    fn get_lyrics_offset(&self, _track_id: String) -> BoxedFut<'_, BackendResult<i64>> {
+        Box::pin(async { Ok(0) })
+    }
+    /// `PUT /api/lyrics/:id/offset`.
+    fn set_lyrics_offset(
+        &self,
+        _track_id: String,
+        _offset_ms: i64,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// `GET /api/sponsorblock/:id?axis=..`.
     fn sponsorblock(
         &self,
@@ -647,8 +666,11 @@ pub trait RytmBackend: Send + Sync + 'static {
         axis: Option<AppAxis>,
     ) -> BoxedFut<'_, BackendResult<Vec<SponsorSegment>>>;
     /// Resolve the playable URL for `/api/stream/{audio,video}/:id`.
-    fn resolve_stream(&self, id: String, is_video: bool)
-        -> BoxedFut<'_, BackendResult<StreamResolution>>;
+    fn resolve_stream(
+        &self,
+        id: String,
+        is_video: bool,
+    ) -> BoxedFut<'_, BackendResult<StreamResolution>>;
     /// Resolve the playable URL with optional `itag` / `max_height` constraints.
     fn resolve_stream_ex(
         &self,
@@ -713,7 +735,10 @@ pub trait RytmBackend: Send + Sync + 'static {
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `PUT /api/ai/config` — update AI provider configuration.
-    fn ai_update_config(&self, body: serde_json::Value) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+    fn ai_update_config(
+        &self,
+        body: serde_json::Value,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         let _ = body;
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
@@ -734,7 +759,10 @@ pub trait RytmBackend: Send + Sync + 'static {
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `POST /api/ai/oauth/start` — begin an OAuth flow for an AI provider.
-    fn ai_start_oauth(&self, body: serde_json::Value) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+    fn ai_start_oauth(
+        &self,
+        body: serde_json::Value,
+    ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         let _ = body;
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
@@ -775,7 +803,10 @@ pub trait RytmBackend: Send + Sync + 'static {
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `POST /api/ui/command-result` — deliver the renderer's result for a prior UI command.
-    fn ui_submit_command_result(&self, result: serde_json::Value) -> BoxedFut<'_, BackendResult<()>> {
+    fn ui_submit_command_result(
+        &self,
+        result: serde_json::Value,
+    ) -> BoxedFut<'_, BackendResult<()>> {
         let _ = result;
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }

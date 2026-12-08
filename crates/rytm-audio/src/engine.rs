@@ -10,18 +10,19 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Sample;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::{Mutex, RwLock};
 use rytm_core::{
     AudioDeviceInfo, EqSettings, LoudnessMeterSnapshot, PlaybackStatus, SignalPath, SignalStage,
     VideoSyncFrame,
 };
 
+use crate::AudioError;
 use crate::decoder::{
     DecodedSource, DecoderDescription, ResamplerKind, UrlRefreshFn, UrlRefreshWithHeadersFn,
 };
@@ -31,13 +32,12 @@ use crate::gapless::{
     GaplessController, GaplessPromotion, PullResult, RingBuffer, SourceTap,
     ring_samples_for_crossfade, spawn_standby_predecoder_with_error_hook,
 };
-use crate::meter::{LoudnessMeter, MeterTelemetry, METER_TAP_LABEL};
+use crate::meter::{LoudnessMeter, METER_TAP_LABEL, MeterTelemetry};
 use crate::time_stretch::WsolaTimeStretcher;
 use crate::wasapi_excl::{
-    self, quantize_i16_tpdf, quantize_i24_tpdf, quantize_i32_tpdf, quantize_u16_tpdf,
-    sanitize_unit_f32, ExclusiveStreamHandle,
+    self, ExclusiveStreamHandle, quantize_i16_tpdf, quantize_i24_tpdf, quantize_i32_tpdf,
+    quantize_u16_tpdf, sanitize_unit_f32,
 };
-use crate::AudioError;
 
 const STATUS_STOPPED: u8 = 0;
 const STATUS_LOADING: u8 = 1;
@@ -52,6 +52,10 @@ const PREFILL_MS: usize = 120;
 const DECODER_CHUNK_MS: usize = 10;
 /// Sample rate used until a device (or the headless fallback) is set up.
 const DEFAULT_RATE: u32 = 48_000;
+/// Fallback output buffer latency (ms) when a live OS shared stream reports `BufferSize::Default`.
+const DEFAULT_SHARED_OUTPUT_LATENCY_MS: u32 = 35;
+/// Upper bound on compensated output buffer latency (ms).
+const MAX_OUTPUT_LATENCY_MS: u32 = 250;
 /// Initial volume, matching `rytm_core::PlaybackSnapshot`.
 const DEFAULT_VOLUME: f32 = 0.85;
 /// Capacity of the non-blocking visualizer tap ring (in stereo samples).
@@ -176,6 +180,7 @@ impl AudioInput {
 pub struct AudioMetrics {
     pub status: PlaybackStatus,
     pub position_ms: u64,
+    pub raw_position_ms: u64,
     pub duration_ms: u64,
     pub codec_info: String,
     pub volume: f32,
@@ -342,7 +347,9 @@ impl RateAdapter {
 
         while w < frames {
             self.stretcher.process(output_rate, self.rate, frames - w);
-            w += self.stretcher.pop_output(&mut out[w * STEREO..frames * STEREO]);
+            w += self
+                .stretcher
+                .pop_output(&mut out[w * STEREO..frames * STEREO]);
             if w >= frames {
                 break;
             }
@@ -361,9 +368,9 @@ impl RateAdapter {
                     );
                     if res.promoted && !promoted {
                         promoted = true;
-                        promotion_frame_offset =
-                            (w + (res.promotion_frame_offset as f64 / self.rate).round() as usize)
-                                .min(frames);
+                        promotion_frame_offset = (w
+                            + (res.promotion_frame_offset as f64 / self.rate).round() as usize)
+                            .min(frames);
                         new_track_lkfs = res.new_track_lkfs;
                     }
                     if res.frames_written > 0 {
@@ -465,6 +472,7 @@ struct Inner {
     error: Mutex<Option<String>>,
     stream_error: Mutex<Option<String>>,
     output_rate: AtomicU32,
+    output_latency_ms: AtomicU32,
     output_switching: AtomicBool,
     output_bit_depth: AtomicU32,
     device_channels: AtomicU32,
@@ -534,6 +542,20 @@ impl Inner {
             0.0
         };
         base + (clean_frames * 1000.0 / rate as f64) as u64
+    }
+
+    fn compensated_position_ms(&self) -> u64 {
+        let pos = self.current_position_ms();
+        if self.status.load(Ordering::Acquire) == STATUS_PLAYING
+            && !self.headless.load(Ordering::Relaxed)
+            && self.clock_enabled.load(Ordering::Acquire)
+        {
+            let latency = u64::from(self.output_latency_ms.load(Ordering::Relaxed));
+            let base = self.seek_base_ms.load(Ordering::Relaxed);
+            pos.saturating_sub(latency).max(base)
+        } else {
+            pos
+        }
     }
 
     fn finalize_at_eof(&self, position_ms: u64, active: Option<&Arc<SourceTap>>) {
@@ -676,9 +698,7 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
                 inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
                 if let Some(act) = gapless.active() {
                     let dur = act.decoded_duration_ms.load(Ordering::Relaxed);
-                    inner
-                        .decoded_duration_ms
-                        .store(dur, Ordering::Relaxed);
+                    inner.decoded_duration_ms.store(dur, Ordering::Relaxed);
                     inner
                         .duration_hint_ms
                         .store(act.duration_hint_ms, Ordering::Relaxed);
@@ -926,7 +946,8 @@ fn headless_clock(inner: Arc<Inner>) {
             continue;
         }
         let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1) as f64;
-        let frames = ((elapsed.as_secs_f64() * output_rate).ceil() as usize).clamp(1, MAX_CB_FRAMES);
+        let frames =
+            ((elapsed.as_secs_f64() * output_rate).ceil() as usize).clamp(1, MAX_CB_FRAMES);
         buf.clear();
         buf.resize(frames * STEREO, 0.0);
         let _ = render_stereo(&inner, &mut buf[..]);
@@ -1071,9 +1092,10 @@ fn decoder_thread(
             if status == STATUS_LOADING {
                 drop(seek_req);
                 if tap.ring.is_empty() {
-                    let message = inner.error.lock().clone().unwrap_or_else(|| {
-                        "audio stream ended with no decodable frames".into()
-                    });
+                    let message =
+                        inner.error.lock().clone().unwrap_or_else(|| {
+                            "audio stream ended with no decodable frames".into()
+                        });
                     inner.report_active_tap_error(&tap, message);
                     break;
                 }
@@ -1100,8 +1122,7 @@ fn format_decoder_rate_suffix(codec_str: &str, output_rate: u32) -> String {
             return format!("{from_num}→{to_khz} Rubato");
         }
     }
-    let rate_label =
-        extract_khz_label(codec_str).unwrap_or_else(|| format_rate_khz(output_rate));
+    let rate_label = extract_khz_label(codec_str).unwrap_or_else(|| format_rate_khz(output_rate));
     if codec_str.contains("(1:1)") {
         format!("{rate_label} (1:1)")
     } else {
@@ -1284,10 +1305,26 @@ fn format_cpal_shared_label(fmt: cpal::SampleFormat, host_name: &str) -> (u32, S
     }
 }
 
+fn latency_ms_from_frames(frames: u32, sample_rate: u32) -> u32 {
+    if frames == 0 || sample_rate == 0 {
+        return 0;
+    }
+    ((u64::from(frames) * 1000) / u64::from(sample_rate)).min(u64::from(MAX_OUTPUT_LATENCY_MS))
+        as u32
+}
+
+fn cpal_output_latency_ms(buffer_size: cpal::BufferSize, sample_rate: u32) -> u32 {
+    match buffer_size {
+        cpal::BufferSize::Fixed(frames) => latency_ms_from_frames(frames, sample_rate),
+        cpal::BufferSize::Default => DEFAULT_SHARED_OUTPUT_LATENCY_MS,
+    }
+}
+
 struct SharedOutput {
     rate: u32,
     channels: u16,
     bit_depth: u32,
+    latency_ms: u32,
     id: String,
     name: String,
     format: String,
@@ -1317,7 +1354,7 @@ fn open_cpal_output_stream(
         buffer_size: cpal::BufferSize::Default,
     };
 
-    let (stream, rate, channels, bit_depth, fmt_label) = match build_cpal_stream(
+    let (stream, rate, channels, bit_depth, latency_ms, fmt_label) = match build_cpal_stream(
         &device,
         stereo_f32_cfg,
         cpal::SampleFormat::F32,
@@ -1325,7 +1362,8 @@ fn open_cpal_output_stream(
     ) {
         Ok(stream) => {
             let (bits, lbl) = format_cpal_shared_label(cpal::SampleFormat::F32, host_name);
-            (stream, device_rate, STEREO as u16, bits, lbl)
+            let latency_ms = cpal_output_latency_ms(stereo_f32_cfg.buffer_size, device_rate);
+            (stream, device_rate, STEREO as u16, bits, latency_ms, lbl)
         }
         Err(first_err) => {
             tracing::warn!(error = %first_err, "stereo f32 stream failed; falling back to device default config");
@@ -1333,10 +1371,11 @@ fn open_cpal_output_stream(
             fallback.sample_rate = device_rate;
             let channels = fallback.channels;
             let rate = fallback.sample_rate;
+            let latency_ms = cpal_output_latency_ms(fallback.buffer_size, rate);
             let stream = build_cpal_stream(&device, fallback, default_fmt, Arc::clone(&inner))
                 .map_err(|e| AudioError::OutputStream(format!("{first_err}; {e}")))?;
             let (bits, lbl) = format_cpal_shared_label(default_fmt, host_name);
-            (stream, rate, channels, bits, lbl)
+            (stream, rate, channels, bits, latency_ms, lbl)
         }
     };
 
@@ -1347,6 +1386,7 @@ fn open_cpal_output_stream(
         rate,
         channels,
         bit_depth,
+        latency_ms,
         id: resolved_id,
         name: resolved_name,
         format: fmt_label,
@@ -1371,7 +1411,10 @@ impl fmt::Debug for AudioEngine {
         let status = self.inner.status.load(Ordering::Relaxed);
         f.debug_struct("AudioEngine")
             .field("status", &status)
-            .field("output_rate", &self.inner.output_rate.load(Ordering::Relaxed))
+            .field(
+                "output_rate",
+                &self.inner.output_rate.load(Ordering::Relaxed),
+            )
             .field("headless", &self.inner.headless.load(Ordering::Relaxed))
             .field(
                 "wasapi_exclusive",
@@ -1431,6 +1474,7 @@ impl AudioEngine {
             error: Mutex::new(None),
             stream_error: Mutex::new(None),
             output_rate: AtomicU32::new(DEFAULT_RATE),
+            output_latency_ms: AtomicU32::new(0),
             output_switching: AtomicBool::new(true),
             output_bit_depth: AtomicU32::new(32),
             device_channels: AtomicU32::new(STEREO as u32),
@@ -1852,7 +1896,7 @@ impl AudioEngine {
             media_id,
             sync_epoch: self.inner.sync_epoch.load(Ordering::Acquire),
             seq: self.inner.sync_seq.fetch_add(1, Ordering::AcqRel) + 1,
-            media_pts_ms: self.inner.current_position_ms(),
+            media_pts_ms: self.inner.compensated_position_ms(),
             rate: bits_f32(self.inner.rate_bits.load(Ordering::Relaxed)),
             running: status == STATUS_PLAYING,
         }
@@ -1982,9 +2026,15 @@ impl AudioEngine {
         }
 
         let (mode_label, output_stage_name) = if headless {
-            ("Headless Clock".to_string(), "Output (Headless Clock)".to_string())
+            (
+                "Headless Clock".to_string(),
+                "Output (Headless Clock)".to_string(),
+            )
         } else if exclusive {
-            ("WASAPI Exclusive".to_string(), "WASAPI Exclusive".to_string())
+            (
+                "WASAPI Exclusive".to_string(),
+                "WASAPI Exclusive".to_string(),
+            )
         } else if shared_backend.to_ascii_lowercase().contains("wasapi") {
             (shared_backend.clone(), shared_backend)
         } else {
@@ -2041,10 +2091,7 @@ impl AudioEngine {
         let mut out = Vec::new();
         if let Ok(devices) = host.output_devices() {
             for dev in devices {
-                let id = dev
-                    .id()
-                    .map(|d| d.to_string())
-                    .unwrap_or_default();
+                let id = dev.id().map(|d| d.to_string()).unwrap_or_default();
                 let name = dev
                     .description()
                     .map(|d| d.name().to_string())
@@ -2203,12 +2250,14 @@ impl AudioEngine {
                         .output_bit_depth
                         .store(u32::from(fmt.bit_depth()), Ordering::Relaxed);
                     self.change_output_rate(new_rate);
+                    let latency_ms = latency_ms_from_frames(handle.buffer_frames(), new_rate);
+                    self.inner
+                        .output_latency_ms
+                        .store(latency_ms, Ordering::Relaxed);
 
                     let resolved_name = find_cpal_output_device(&cpal::default_host(), target_id)
                         .map(|(_, _, n)| n)
-                        .unwrap_or_else(|_| {
-                            target_id.unwrap_or("Default Output").to_string()
-                        });
+                        .unwrap_or_else(|_| target_id.unwrap_or("Default Output").to_string());
                     let resolved_id = find_cpal_output_device(&cpal::default_host(), target_id)
                         .map(|(_, id, _)| Some(id))
                         .unwrap_or_else(|_| target_id.map(str::to_owned));
@@ -2248,6 +2297,7 @@ impl AudioEngine {
     fn begin_output_switch(&self, stream: &mut Option<cpal::Stream>) -> bool {
         self.inner.output_switching.store(true, Ordering::Release);
         self.inner.clock_enabled.store(false, Ordering::Release);
+        self.inner.output_latency_ms.store(0, Ordering::Relaxed);
         *stream = None;
         *self.inner.exclusive_stream.lock() = None;
         self.inner
@@ -2282,6 +2332,9 @@ impl AudioEngine {
         self.inner
             .output_bit_depth
             .store(output.bit_depth, Ordering::Relaxed);
+        self.inner
+            .output_latency_ms
+            .store(output.latency_ms, Ordering::Relaxed);
         *self.inner.active_device_id.write() = Some(output.id);
         *self.inner.active_device_name.write() = output.name.clone();
         *self.inner.output_format_label.write() = output.format;
@@ -2295,6 +2348,7 @@ impl AudioEngine {
 
     fn install_headless_output(&self) {
         self.inner.output_bit_depth.store(32, Ordering::Relaxed);
+        self.inner.output_latency_ms.store(0, Ordering::Relaxed);
         *self.inner.active_device_id.write() = None;
         *self.inner.active_device_name.write() = "Headless Clock".to_string();
         *self.inner.output_format_label.write() = "Headless PCM Clock".to_string();
@@ -2386,7 +2440,8 @@ impl AudioEngine {
         let decoded = inner.decoded_duration_ms.load(Ordering::Relaxed);
         AudioMetrics {
             status,
-            position_ms: inner.current_position_ms(),
+            position_ms: inner.compensated_position_ms(),
+            raw_position_ms: inner.current_position_ms(),
             duration_ms: if decoded > 0 {
                 decoded
             } else {
@@ -2940,7 +2995,11 @@ mod tests {
         // Position advances while playing.
         render_frames(&engine, &mut output);
         let p1 = position_of(&engine);
-        assert!(p1 > 0, "position did not advance (headless={})", engine.is_headless());
+        assert!(
+            p1 > 0,
+            "position did not advance (headless={})",
+            engine.is_headless()
+        );
 
         let clock = engine.sync_clock();
         assert_eq!(clock.media_id, "track-440");
@@ -2956,10 +3015,7 @@ mod tests {
         let p2 = position_of(&engine);
         render_stereo(&engine.inner, &mut output);
         let p3 = position_of(&engine);
-        assert!(
-            p3 <= p2,
-            "position advanced while paused: {p2} -> {p3}"
-        );
+        assert!(p3 <= p2, "position advanced while paused: {p2} -> {p3}");
 
         // Resume continues from there.
         engine.resume();
@@ -3139,7 +3195,11 @@ mod tests {
         engine
             .play_source(AudioInput::File(path_a.clone()), 350, "wav-a".into())
             .expect("play a");
-        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(2)));
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Playing,
+            Duration::from_secs(2)
+        ));
 
         engine
             .prepare_next_with_id(
@@ -3194,10 +3254,22 @@ mod tests {
         assert_eq!(engine.sleep_fade_gain(), 0.5);
 
         let mut stereo = vec![1.0_f32; 100 * 2];
-        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut stereo, 100));
+        assert!(apply_output_gain_and_sleep_fade(
+            &engine.inner,
+            &mut stereo,
+            100
+        ));
         // Frame 0 starts near 1.0 (not abruptly 0.5), frame 99 reaches 0.5 monotonically.
-        assert!(stereo[0] > 0.99 && stereo[0] <= 1.0, "first frame {}", stereo[0]);
-        assert!((stereo[198] - 0.5).abs() < 1e-5, "last frame {}", stereo[198]);
+        assert!(
+            stereo[0] > 0.99 && stereo[0] <= 1.0,
+            "first frame {}",
+            stereo[0]
+        );
+        assert!(
+            (stereo[198] - 0.5).abs() < 1e-5,
+            "last frame {}",
+            stereo[198]
+        );
         for f in 1..100 {
             assert!(
                 stereo[f * 2] <= stereo[(f - 1) * 2] + 1e-6,
@@ -3249,7 +3321,13 @@ mod tests {
             .play_source(AudioInput::File(path_a.clone()), 200, "wav-a".into())
             .expect("play_source");
         engine
-            .prepare_next_with_id(AudioInput::File(path_b.clone()), 200, "wav-b".into(), None, None)
+            .prepare_next_with_id(
+                AudioInput::File(path_b.clone()),
+                200,
+                "wav-b".into(),
+                None,
+                None,
+            )
             .expect("prepare_next");
 
         let rate = engine.output_sample_rate();
@@ -3276,14 +3354,22 @@ mod tests {
 
         // First active block initializes gain smoothly at 1.0 (bit-transparent unity).
         let mut init_buf = vec![0.5_f32; 64 * STEREO];
-        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut init_buf, 64));
+        assert!(apply_output_gain_and_sleep_fade(
+            &engine.inner,
+            &mut init_buf,
+            64
+        ));
         assert!((init_buf[0] - 0.5).abs() < 1e-6);
 
         // Dragging volume down to 0.3 mid-stream must ramp smoothly per-sample instead of jumping.
         engine.set_volume(0.3);
         let target_gain = volume_to_linear_gain(0.3);
         let mut ramp_buf = vec![1.0_f32; 1_024 * STEREO];
-        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut ramp_buf, 1_024));
+        assert!(apply_output_gain_and_sleep_fade(
+            &engine.inner,
+            &mut ramp_buf,
+            1_024
+        ));
         assert!(
             ramp_buf[0] > 0.98 && ramp_buf[0] < 1.0,
             "first sample after volume drop jumped abruptly: {}",
@@ -3304,9 +3390,17 @@ mod tests {
         // Mute mid-stream also ramps smoothly down rather than cutting immediately to 0.
         engine.set_muted(true);
         let mut mute_buf = vec![1.0_f32; 1_024 * STEREO];
-        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut mute_buf, 1_024));
+        assert!(apply_output_gain_and_sleep_fade(
+            &engine.inner,
+            &mut mute_buf,
+            1_024
+        ));
         assert!(mute_buf[0] > 0.0, "mute must ramp down from current gain");
-        assert!(mute_buf[1_023 * 2] < 1e-3, "mute did not settle near 0: {}", mute_buf[1_023 * 2]);
+        assert!(
+            mute_buf[1_023 * 2] < 1e-3,
+            "mute did not settle near 0: {}",
+            mute_buf[1_023 * 2]
+        );
     }
 
     #[test]
@@ -3361,12 +3455,17 @@ mod tests {
         assert!(sp.source_summary.contains("24-bit Lossless (FLAC)"));
         assert!(sp.output_summary.contains("Pure Direct: On"));
         assert!(sp.output_summary.contains("-bit"));
-        assert!(sp.stages.iter().any(|s| s.name.contains("Sinc64") && s.detail.contains("Sinc")));
+        assert!(
+            sp.stages
+                .iter()
+                .any(|s| s.name.contains("Sinc64") && s.detail.contains("Sinc"))
+        );
         assert!(sp.stages.iter().any(|s| s.name == "Pure Direct Bypass"));
-        assert!(sp
-            .stages
-            .iter()
-            .any(|s| s.name.contains("Decoder") && s.detail.contains("Symphonia")));
+        assert!(
+            sp.stages
+                .iter()
+                .any(|s| s.name.contains("Decoder") && s.detail.contains("Symphonia"))
+        );
 
         // Check exclusive vs shared mode telemetry toggles cleanly.
         engine
@@ -3402,21 +3501,31 @@ mod tests {
         engine.set_eq(eq2);
         let sp2 = engine.signal_path();
         assert!(sp2.output_summary.contains("Pure Direct: Off"));
-        assert!(sp2
-            .stages
-            .iter()
-            .any(|s| s.name.contains("Bypass 1:1") && s.detail.contains("Bypass")));
-        assert!(sp2
-            .stages
-            .iter()
-            .any(|s| s.name.contains("rusty-opus SIMD")));
+        assert!(
+            sp2.stages
+                .iter()
+                .any(|s| s.name.contains("Bypass 1:1") && s.detail.contains("Bypass"))
+        );
+        assert!(
+            sp2.stages
+                .iter()
+                .any(|s| s.name.contains("rusty-opus SIMD"))
+        );
     }
 
     #[test]
     fn rate_adapter_does_not_reallocate_at_max_rate_and_callback_size() {
         let mut gapless = GaplessController::new();
         let total_frames = RATE_ADAPTER_MAX_SAMPLES / STEREO + 8_192;
-        let tap = SourceTap::new(total_frames * STEREO, 1_000, "pcm".into(), None, None, 1, true);
+        let tap = SourceTap::new(
+            total_frames * STEREO,
+            1_000,
+            "pcm".into(),
+            None,
+            None,
+            1,
+            true,
+        );
         let input: Vec<f32> = (0..total_frames)
             .flat_map(|i| [(i as f32 * 0.003).sin(), (i as f32 * 0.005).cos()])
             .collect();
@@ -3490,5 +3599,102 @@ mod tests {
         *engine.inner.stream_error.lock() = Some("exclusive device invalidated".to_string());
         let _ = engine.recover_output_stream();
         assert!(engine.take_stream_error().is_none());
+    }
+
+    #[test]
+    fn latency_ms_from_frames_and_cpal_config_clamping() {
+        assert_eq!(latency_ms_from_frames(0, 48_000), 0);
+        assert_eq!(latency_ms_from_frames(480, 0), 0);
+        assert_eq!(latency_ms_from_frames(480, 48_000), 10);
+        assert_eq!(
+            latency_ms_from_frames(48_000, 48_000),
+            MAX_OUTPUT_LATENCY_MS
+        );
+        assert_eq!(
+            cpal_output_latency_ms(cpal::BufferSize::Default, 48_000),
+            DEFAULT_SHARED_OUTPUT_LATENCY_MS
+        );
+        assert_eq!(
+            cpal_output_latency_ms(cpal::BufferSize::Fixed(2_400), 48_000),
+            50
+        );
+    }
+
+    #[test]
+    fn output_latency_compensation_applies_to_live_playing_only() {
+        let engine = manually_clocked_engine();
+        engine.inner.clock_enabled.store(true, Ordering::Release);
+        engine.inner.headless.store(false, Ordering::Release);
+        engine.inner.output_latency_ms.store(35, Ordering::Relaxed);
+        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
+        engine.inner.seek_base_ms.store(0, Ordering::Relaxed);
+        engine
+            .inner
+            .src_frames_bits
+            .store(4_800.0_f64.to_bits(), Ordering::Relaxed);
+
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        assert_eq!(engine.snapshot_metrics().position_ms, 65);
+        assert_eq!(engine.sync_clock().media_pts_ms, 65);
+
+        engine.inner.status.store(STATUS_PAUSED, Ordering::Release);
+        assert_eq!(engine.snapshot_metrics().position_ms, 100);
+        assert_eq!(engine.sync_clock().media_pts_ms, 100);
+
+        engine.inner.status.store(STATUS_STOPPED, Ordering::Release);
+        assert_eq!(engine.snapshot_metrics().position_ms, 100);
+        assert_eq!(engine.sync_clock().media_pts_ms, 100);
+
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        {
+            let mut stream_guard = engine.inner.stream.lock();
+            engine.begin_output_switch(&mut stream_guard);
+            engine.install_headless_output();
+        }
+        assert_eq!(engine.inner.output_latency_ms.load(Ordering::Relaxed), 0);
+        assert_eq!(engine.snapshot_metrics().position_ms, 100);
+        assert_eq!(engine.sync_clock().media_pts_ms, 100);
+    }
+
+    #[test]
+    fn compensated_position_is_monotonic_across_seek_transitions() {
+        let engine = manually_clocked_engine();
+        engine.inner.clock_enabled.store(true, Ordering::Release);
+        engine.inner.headless.store(false, Ordering::Release);
+        engine.inner.output_latency_ms.store(40, Ordering::Relaxed);
+        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        engine.inner.seek_base_ms.store(10_000, Ordering::Relaxed);
+        engine
+            .inner
+            .src_frames_bits
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+
+        let p0 = engine.snapshot_metrics().position_ms;
+        assert_eq!(p0, 10_000);
+
+        engine
+            .inner
+            .src_frames_bits
+            .store(960.0_f64.to_bits(), Ordering::Relaxed);
+        let p1 = engine.snapshot_metrics().position_ms;
+        assert_eq!(p1, 10_000);
+        assert!(p1 >= p0);
+
+        engine
+            .inner
+            .src_frames_bits
+            .store(1_920.0_f64.to_bits(), Ordering::Relaxed);
+        let p2 = engine.snapshot_metrics().position_ms;
+        assert_eq!(p2, 10_000);
+        assert!(p2 >= p1);
+
+        engine
+            .inner
+            .src_frames_bits
+            .store(4_800.0_f64.to_bits(), Ordering::Relaxed);
+        let p3 = engine.snapshot_metrics().position_ms;
+        assert_eq!(p3, 10_060);
+        assert!(p3 > p2);
     }
 }

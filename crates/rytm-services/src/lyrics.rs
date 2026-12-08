@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use reqwest::header::USER_AGENT;
-use rytm_core::{LyricLine, LyricsBundle};
+use rytm_core::{LyricLine, LyricWord, LyricsBundle};
 use serde::Deserialize;
 
 use crate::error::{Result, ServiceError};
@@ -82,7 +82,9 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             if let Some(ms) = parse_time_tag(tag) {
                 stamps.push(ms);
                 rest = tail;
-            } else if let Some(value) = tag.strip_prefix("offset:") {
+            } else if let Some((key, value)) = tag.split_once(':')
+                && key.trim().eq_ignore_ascii_case("offset")
+            {
                 if let Ok(shift) = value.trim().parse::<i64>() {
                     offset_ms = shift;
                 }
@@ -98,13 +100,14 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             continue; // untimed lines carry no sync information
         }
 
-        let text = strip_word_tags(rest).trim().to_string();
         for stamp in stamps {
+            let (text, words) = parse_enhanced_words(rest, stamp);
             parsed.push(LyricLine {
                 time_ms: stamp,
                 end_ms: None,
-                text: text.clone(),
+                text,
                 translation: None,
+                words,
             });
         }
     }
@@ -112,21 +115,27 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     if offset_ms != 0 {
         let earlier = offset_ms > 0;
         let shift = offset_ms.unsigned_abs();
-        for entry in &mut parsed {
-            entry.time_ms = if earlier {
-                entry.time_ms.saturating_sub(shift)
+        let shift_ts = |ts: u64| {
+            if earlier {
+                ts.saturating_sub(shift)
             } else {
-                entry.time_ms.saturating_add(shift)
-            };
+                ts.saturating_add(shift)
+            }
+        };
+        for entry in &mut parsed {
+            entry.time_ms = shift_ts(entry.time_ms);
+            for word in &mut entry.words {
+                word.start_ms = shift_ts(word.start_ms);
+                word.end_ms = word.end_ms.map(shift_ts);
+            }
         }
     }
 
     parsed.sort_by_key(|entry| entry.time_ms);
 
     for index in 0..parsed.len() {
-        if let Some(next) = parsed.get(index + 1) {
-            parsed[index].end_ms = Some(next.time_ms);
-        }
+        let next_time = parsed.get(index + 1).map(|next| next.time_ms);
+        parsed[index].end_ms = next_time;
     }
 
     parsed
@@ -145,18 +154,124 @@ fn parse_time_tag(tag: &str) -> Option<u64> {
 
     let fraction_ms = match fraction_raw {
         Some(fraction) if !fraction.is_empty() => {
-            let digits = fraction.len();
-            let value: u64 = fraction.parse().ok()?;
-            if digits >= 3 {
-                value / 10u64.pow(digits as u32 - 3)
-            } else {
-                value * 10u64.pow(3 - digits as u32)
+            if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
+            let clamped = &fraction[..fraction.len().min(3)];
+            let digits = clamped.len();
+            let value: u64 = clamped.parse().ok()?;
+            value * 10u64.pow(3 - digits as u32)
         }
         _ => 0,
     };
 
-    Some(minutes * 60_000 + seconds * 1_000 + fraction_ms)
+    minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(fraction_ms)
+}
+
+/// Parse enhanced-LRC A2 `<mm:ss(.xx|.xxx)>` inline word timestamps.
+///
+/// Returns the cleaned line text and, when at least one valid `<...>` word
+/// timestamp is present, word entries whose concatenated `text` equals the
+/// cleaned line text. Lines without `<...>` timestamp tags return an empty
+/// `words` vector.
+fn parse_enhanced_words(raw: &str, line_time_ms: u64) -> (String, Vec<LyricWord>) {
+    let trimmed = raw.trim();
+    let mut plain_text = String::with_capacity(trimmed.len());
+    let mut segments: Vec<(u64, String)> = Vec::new();
+    let mut current_start: Option<u64> = None;
+    let mut current_buf = String::new();
+    let mut saw_word_tag = false;
+    let mut rest = trimmed;
+
+    while let Some(open) = rest.find('<') {
+        let chunk = &rest[..open];
+        plain_text.push_str(chunk);
+        current_buf.push_str(chunk);
+
+        match rest[open..].find('>') {
+            Some(close) => {
+                let inside = rest[open + 1..open + close].trim();
+                rest = &rest[open + close + 1..];
+                if let Some(ts) = parse_time_tag(inside) {
+                    saw_word_tag = true;
+                    if !current_buf.is_empty() {
+                        segments.push((
+                            current_start.unwrap_or(line_time_ms),
+                            std::mem::take(&mut current_buf),
+                        ));
+                    }
+                    current_start = Some(ts);
+                }
+            }
+            None => {
+                plain_text.push('<');
+                current_buf.push('<');
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+
+    plain_text.push_str(rest);
+    current_buf.push_str(rest);
+    let mut trailing_end_ms: Option<u64> = None;
+    if !current_buf.trim().is_empty() {
+        segments.push((current_start.unwrap_or(line_time_ms), current_buf));
+    } else if !segments.is_empty() {
+        trailing_end_ms = current_start;
+    }
+
+    let text = plain_text.trim().to_string();
+    if !saw_word_tag || text.is_empty() {
+        return (text, Vec::new());
+    }
+
+    // Trim outer line whitespace from the boundary segments so concatenating
+    // `words` reproduces `text` verbatim.
+    while let Some((_, first_text)) = segments.first_mut() {
+        let trimmed_start = first_text.trim_start();
+        if trimmed_start.is_empty() {
+            segments.remove(0);
+        } else {
+            if trimmed_start.len() != first_text.len() {
+                *first_text = trimmed_start.to_string();
+            }
+            break;
+        }
+    }
+    while let Some((_, last_text)) = segments.last_mut() {
+        let trimmed_end = last_text.trim_end();
+        if trimmed_end.is_empty() {
+            segments.pop();
+        } else {
+            if trimmed_end.len() != last_text.len() {
+                *last_text = trimmed_end.to_string();
+            }
+            break;
+        }
+    }
+
+    let mut words: Vec<LyricWord> = segments
+        .into_iter()
+        .map(|(start_ms, word_text)| LyricWord {
+            start_ms,
+            end_ms: None,
+            text: word_text,
+        })
+        .collect();
+
+    for i in 0..words.len().saturating_sub(1) {
+        words[i].end_ms = Some(words[i + 1].start_ms);
+    }
+    if let (Some(end_ms), Some(last_word)) = (trailing_end_ms, words.last_mut())
+        && end_ms >= last_word.start_ms
+    {
+        last_word.end_ms = Some(end_ms);
+    }
+
+    (text, words)
 }
 
 /// Remove enhanced-LRC word tags (`<mm:ss.xx>`) from display text.
@@ -407,11 +522,10 @@ fn strip_trailing_credit(title: &str) -> Option<String> {
     let mut marker_idx: Option<usize> = None;
     for marker in TITLE_CREDIT_MARKERS {
         for (idx, _) in lower.match_indices(marker) {
-            let preceded_by_space =
-                lower[..idx]
-                    .chars()
-                    .last()
-                    .is_some_and(|ch| ch.is_whitespace());
+            let preceded_by_space = lower[..idx]
+                .chars()
+                .last()
+                .is_some_and(|ch| ch.is_whitespace());
             if preceded_by_space {
                 marker_idx = Some(match marker_idx {
                     Some(previous) if previous > idx => previous,
@@ -632,6 +746,7 @@ fn push_vtt_cue(
         end_ms: Some(end_ms.max(start_ms)),
         text,
         translation: None,
+        words: Vec::new(),
     });
 }
 
@@ -655,11 +770,7 @@ fn parse_vtt_timestamp(raw: &str) -> Option<u64> {
     };
     let parts: Vec<&str> = hms_part.split(':').collect();
     let (hours, minutes, seconds) = match parts.as_slice() {
-        [mm, ss] => (
-            0u64,
-            parse_ascii_digits(mm)?,
-            parse_ascii_digits(ss)?,
-        ),
+        [mm, ss] => (0u64, parse_ascii_digits(mm)?, parse_ascii_digits(ss)?),
         [hh, mm, ss] => {
             let h = parse_ascii_digits(hh)?;
             let m = parse_ascii_digits(mm)?;
@@ -726,7 +837,9 @@ fn decode_html_entities(input: &str) -> String {
                         .ok()
                         .and_then(char::from_u32)
                 }
-                _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -747,8 +860,8 @@ fn is_vtt_noise_cue(text: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let non_note = trimmed
-        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '♪' | '♫' | '♬' | '♩'));
+    let non_note =
+        trimmed.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '♪' | '♫' | '♬' | '♩'));
     if non_note.is_empty() {
         return true;
     }
@@ -851,7 +964,9 @@ impl LyricsClient {
         let (clean_title, clean_artist) = normalize_metadata_for_lookup(title, artist);
         if !clean_title.is_empty()
             && (clean_title != title || clean_artist != artist)
-            && let Some(hit) = self.get_lookup(&clean_title, &clean_artist, duration_secs).await
+            && let Some(hit) = self
+                .get_lookup(&clean_title, &clean_artist, duration_secs)
+                .await
             && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
         {
             return Ok(bundle);
@@ -976,7 +1091,9 @@ impl LyricsClient {
         {
             Ok(response) if response.status().is_success() => {
                 match response.json::<LrclibHit>().await {
-                    Ok(hit) => hit_matches_duration(&hit, duration_secs).then_some(hit),
+                    Ok(hit) => lrclib_hit_score(&hit, duration_secs, 6.0, 15.0, true)
+                        .is_some()
+                        .then_some(hit),
                     Err(err) => {
                         tracing::debug!(error = %err, "lrclib /api/get body was not a lyrics object");
                         None
@@ -1062,30 +1179,16 @@ fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<Lyri
 }
 
 /// Pick the best hit from a search response, preferring:
-/// 1. synced lyrics with a duration within ±6s of the track,
-/// 2. synced lyrics within ±15s or with no reported duration,
-/// 3. plain lyrics with a duration within ±6s,
-/// 4. plain lyrics within ±15s or with no reported duration.
+/// 1. synced lyrics closest to `duration_secs` (tiers: ±2.5s, ±6.0s, ±15.0s, unknown),
+/// 2. plain lyrics closest to `duration_secs` (tiers: ±2.5s, ±6.0s, ±15.0s, unknown).
 ///
+/// Hits drifting more than ±15s from a known `duration_secs` are rejected.
 /// Without a track duration, any usable synced lyric beats plain text.
 fn pick_best_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&LrclibHit> {
-    let mut eligible = hits
-        .iter()
-        .filter(|hit| hit_matches_duration(hit, duration_secs));
-    eligible
-        .clone()
-        .find(|hit| has_usable_synced(hit) && duration_within(hit, duration_secs, 6.0))
-        .or_else(|| eligible.clone().find(|hit| has_usable_synced(hit)))
-        .or_else(|| {
-            eligible
-                .clone()
-                .find(|hit| has_usable_plain(hit) && duration_within(hit, duration_secs, 6.0))
-        })
-        .or_else(|| eligible.find(|hit| has_usable_plain(hit)))
-}
-
-fn hit_matches_duration(hit: &LrclibHit, duration_secs: u64) -> bool {
-    duration_secs == 0 || hit.duration.is_none() || duration_within(hit, duration_secs, 15.0)
+    hits.iter()
+        .filter_map(|hit| lrclib_hit_score(hit, duration_secs, 6.0, 15.0, true).map(|k| (hit, k)))
+        .min_by_key(|&(_, key)| key)
+        .map(|(hit, _)| hit)
 }
 
 /// Pick a hit from a title-only search. Such a query matches too broadly,
@@ -1096,11 +1199,62 @@ fn pick_title_only_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&Lrclib
         return pick_best_hit(hits, 0);
     }
     hits.iter()
-        .find(|hit| has_usable_synced(hit) && duration_within(hit, duration_secs, 10.0))
-        .or_else(|| {
-            hits.iter()
-                .find(|hit| has_usable_plain(hit) && duration_within(hit, duration_secs, 10.0))
-        })
+        .filter_map(|hit| lrclib_hit_score(hit, duration_secs, 10.0, 10.0, false).map(|k| (hit, k)))
+        .min_by_key(|&(_, key)| key)
+        .map(|(hit, _)| hit)
+}
+
+/// Deterministic ranking key `(tier, delta_ms)` for LRCLIB search hits:
+/// - Tier 0: usable synced + within ±2.5s
+/// - Tier 1: usable synced + within ±`mid_tolerance_secs`
+/// - Tier 2: usable plain + within ±2.5s
+/// - Tier 3: usable synced + within ±`max_tolerance_secs`
+/// - Tier 4: usable plain + within ±`mid_tolerance_secs`
+/// - Tier 5: usable synced + duration unknown (when `allow_unknown_duration`)
+/// - Tier 6: usable plain + within ±`max_tolerance_secs`
+/// - Tier 7: usable plain + duration unknown (when `allow_unknown_duration`)
+fn lrclib_hit_score(
+    hit: &LrclibHit,
+    duration_secs: u64,
+    mid_tolerance_secs: f64,
+    max_tolerance_secs: f64,
+    allow_unknown_duration: bool,
+) -> Option<(u8, u64)> {
+    let is_synced = if has_usable_synced(hit) {
+        true
+    } else if has_usable_plain(hit) {
+        false
+    } else {
+        return None;
+    };
+
+    if duration_secs == 0 || hit.duration.is_none() {
+        let tier = if is_synced { 5 } else { 7 };
+        return allow_unknown_duration.then_some((tier, 0));
+    }
+
+    let secs = hit.duration?;
+    if !secs.is_finite() {
+        return None;
+    }
+    let delta_secs = (secs - duration_secs as f64).abs();
+    if delta_secs > max_tolerance_secs {
+        return None;
+    }
+    let tier = match (
+        is_synced,
+        delta_secs <= 2.5,
+        delta_secs <= mid_tolerance_secs,
+    ) {
+        (true, true, _) => 0,
+        (true, false, true) => 1,
+        (false, true, _) => 2,
+        (true, false, false) => 3,
+        (false, false, true) => 4,
+        (false, false, false) => 6,
+    };
+    let delta_ms = (delta_secs * 1000.0).round() as u64;
+    Some((tier, delta_ms))
 }
 
 /// Whether the hit carries synced lyrics worth using.
@@ -1115,16 +1269,6 @@ fn has_usable_plain(hit: &LrclibHit) -> bool {
     hit.plain_lyrics
         .as_deref()
         .is_some_and(|plain| !plain.trim().is_empty())
-}
-
-/// Whether the hit's reported duration agrees with the track duration
-/// within `tolerance_secs`. Always false without a track duration or a
-/// reported hit duration.
-fn duration_within(hit: &LrclibHit, duration_secs: u64, tolerance_secs: f64) -> bool {
-    duration_secs > 0
-        && hit
-            .duration
-            .is_some_and(|secs| (secs - duration_secs as f64).abs() <= tolerance_secs)
 }
 
 #[cfg(test)]
@@ -1207,9 +1351,77 @@ mod tests {
         assert_eq!(parse_time_tag("00:12.5"), Some(12_500));
         assert_eq!(parse_time_tag("00:12.05"), Some(12_050));
         assert_eq!(parse_time_tag("00:12.005"), Some(12_005));
-        // 4+ digits are sub-millisecond precision: truncate, don't round.
+        // 4+ digits are sub-millisecond precision: truncate, don't round or overflow.
         assert_eq!(parse_time_tag("00:12.0049"), Some(12_004));
+        assert_eq!(
+            parse_time_tag("00:12.1234567890123456789012345"),
+            Some(12_123)
+        );
+        assert_eq!(
+            parse_time_tag("00:12.9876543210987654321098765"),
+            Some(12_987)
+        );
+        assert_eq!(parse_time_tag("00:12.12a"), None);
         assert_eq!(parse_time_tag("02:03.250"), Some(123_250));
+    }
+
+    #[test]
+    fn parses_enhanced_a2_words_preserving_spacing_and_end_ms() {
+        let lines =
+            parse_lrc("[00:10.00] <00:10.00>Hello <00:10.500>world \n[00:12.00]Plain line\n");
+        assert_eq!(lines.len(), 2);
+
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(
+            lines[0].words,
+            vec![
+                LyricWord {
+                    start_ms: 10_000,
+                    end_ms: Some(10_500),
+                    text: "Hello ".to_string(),
+                },
+                LyricWord {
+                    start_ms: 10_500,
+                    end_ms: None,
+                    text: "world".to_string(),
+                },
+            ]
+        );
+        let joined: String = lines[0].words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(joined, lines[0].text);
+
+        assert_eq!(lines[1].text, "Plain line");
+        assert!(lines[1].words.is_empty());
+    }
+
+    #[test]
+    fn offset_tag_is_case_insensitive_and_shifts_words() {
+        let lines =
+            parse_lrc("[OFFSET:+500]\n[00:00.20]<00:00.20>Hi <00:00.80>there\n[00:02.00]Next\n");
+        assert_eq!(lines[0].time_ms, 0);
+        assert_eq!(lines[0].end_ms, Some(1_500));
+        assert_eq!(
+            lines[0].words,
+            vec![
+                LyricWord {
+                    start_ms: 0,
+                    end_ms: Some(300),
+                    text: "Hi ".to_string(),
+                },
+                LyricWord {
+                    start_ms: 300,
+                    end_ms: None,
+                    text: "there".to_string(),
+                },
+            ]
+        );
+
+        let lines = parse_lrc("[Offset:-250]\n[00:10.00]<00:10.00>A<00:10.50>B\n");
+        assert_eq!(lines[0].time_ms, 10_250);
+        assert_eq!(lines[0].words[0].start_ms, 10_250);
+        assert_eq!(lines[0].words[0].end_ms, Some(10_750));
+        assert_eq!(lines[0].words[1].start_ms, 10_750);
+        assert_eq!(lines[0].words[1].end_ms, None);
     }
 
     #[test]
@@ -1313,7 +1525,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_uses_plain_lyrics_when_unsynced() {
-        let body = serde_json::json!({ "plainLyrics": "just words", "syncedLyrics": null }).to_string();
+        let body =
+            serde_json::json!({ "plainLyrics": "just words", "syncedLyrics": null }).to_string();
         let base = testutil::spawn(vec![(200, body)]);
 
         let bundle = client(&base).fetch_lyrics("id", "T", "A", 0).await.unwrap();
@@ -1326,15 +1539,27 @@ mod tests {
 
     #[test]
     fn clean_track_title_strips_youtube_noise() {
-        assert_eq!(clean_track_title("夜に駆ける (Official Music Video)"), "夜に駆ける");
+        assert_eq!(
+            clean_track_title("夜に駆ける (Official Music Video)"),
+            "夜に駆ける"
+        );
         assert_eq!(clean_track_title("アイドル [Official MV]"), "アイドル");
         assert_eq!(clean_track_title("ブリブリ [MV]"), "ブリブリ");
-        assert_eq!(clean_track_title("歌に形はないけれど 【公式】"), "歌に形はないけれど");
-        assert_eq!(clean_track_title("Silence 【Official Music Video】"), "Silence");
+        assert_eq!(
+            clean_track_title("歌に形はないけれど 【公式】"),
+            "歌に形はないけれど"
+        );
+        assert_eq!(
+            clean_track_title("Silence 【Official Music Video】"),
+            "Silence"
+        );
         assert_eq!(clean_track_title("Rocket (OFFICIAL VIDEO)"), "Rocket");
         assert_eq!(clean_track_title("Song (Lyric Video)"), "Song");
         assert_eq!(clean_track_title("Song (Official Audio)"), "Song");
-        assert_eq!(clean_track_title("Stacked (Official Video) [MV]"), "Stacked");
+        assert_eq!(
+            clean_track_title("Stacked (Official Video) [MV]"),
+            "Stacked"
+        );
     }
 
     #[test]
@@ -1343,10 +1568,19 @@ mod tests {
         assert_eq!(clean_track_title("Song feat. Someone"), "Song");
         assert_eq!(clean_track_title("Song ft. Someone"), "Song");
         assert_eq!(clean_track_title("Song (prod. Beatmaker)"), "Song");
-        assert_eq!(clean_track_title("メフィスト / THE FIRST TAKE"), "メフィスト");
-        assert_eq!(clean_track_title("song / The First Take (Official Video)"), "song");
+        assert_eq!(
+            clean_track_title("メフィスト / THE FIRST TAKE"),
+            "メフィスト"
+        );
+        assert_eq!(
+            clean_track_title("song / The First Take (Official Video)"),
+            "song"
+        );
         assert_eq!(clean_track_title("【公式】夜に駆ける"), "夜に駆ける");
-        assert_eq!(clean_track_title("【公式】夜に駆ける (Official Video)"), "夜に駆ける");
+        assert_eq!(
+            clean_track_title("【公式】夜に駆ける (Official Video)"),
+            "夜に駆ける"
+        );
         // never blank out the whole title
         assert_eq!(clean_track_title("(Official Video)"), "(Official Video)");
         assert_eq!(clean_track_title("feat. Someone"), "feat. Someone");
@@ -1423,7 +1657,7 @@ mod tests {
 
         let hits = vec![
             hit_with(None, Some("plain"), Some(300.0)),
-            hit_with(Some("[00:01.00]synced"), None, Some(315.0)),
+            hit_with(Some("[00:01.00]synced"), None, Some(305.0)),
         ];
         assert!(pick_best_hit(&hits, 300).unwrap().synced_lyrics.is_some());
     }
@@ -1466,6 +1700,30 @@ mod tests {
     }
 
     #[test]
+    fn search_ranking_picks_closest_duration_over_first_hit() {
+        let hits = vec![
+            hit_with(Some("[00:01.00]mid"), None, Some(305.0)),
+            hit_with(Some("[00:01.00]exact"), None, Some(300.5)),
+        ];
+        let best = pick_best_hit(&hits, 300).unwrap();
+        assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]exact"));
+
+        let same_tier = vec![
+            hit_with(Some("[00:01.00]2s-off"), None, Some(302.0)),
+            hit_with(Some("[00:01.00]0.5s-off"), None, Some(300.5)),
+        ];
+        let best = pick_best_hit(&same_tier, 300).unwrap();
+        assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]0.5s-off"));
+
+        let title_hits = vec![
+            hit_with(Some("[00:01.00]far"), None, Some(308.0)),
+            hit_with(Some("[00:01.00]near"), None, Some(301.0)),
+        ];
+        let best = pick_title_only_hit(&title_hits, 300).unwrap();
+        assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]near"));
+    }
+
+    #[test]
     fn lrclib_hit_tolerates_missing_duration() {
         let hit: LrclibHit = serde_json::from_str(
             r#"{"trackName":"T","artistName":"A","syncedLyrics":null,"plainLyrics":"x"}"#,
@@ -1492,7 +1750,12 @@ mod tests {
         let base = testutil::spawn(vec![(404, String::new()), (200, cleaned)]);
 
         let bundle = client(&base)
-            .fetch_lyrics("id", "夜に駆ける (Official Music Video)", "YOASOBI - Topic", 0)
+            .fetch_lyrics(
+                "id",
+                "夜に駆ける (Official Music Video)",
+                "YOASOBI - Topic",
+                0,
+            )
             .await
             .unwrap();
 
@@ -1554,7 +1817,8 @@ mod tests {
     async fn fetch_splits_artist_from_title_when_artist_is_generic() {
         // 1: raw /api/get with the whole "Artist - Song" string → miss.
         // 2: cleaned /api/get after the YouTube split → plain lyrics.
-        let cleaned = serde_json::json!({ "plainLyrics": "just words", "syncedLyrics": null }).to_string();
+        let cleaned =
+            serde_json::json!({ "plainLyrics": "just words", "syncedLyrics": null }).to_string();
         let base = testutil::spawn(vec![(404, String::new()), (200, cleaned)]);
 
         let bundle = client(&base)
@@ -1575,7 +1839,10 @@ mod tests {
         // fail the fetch.
         let base = testutil::spawn(vec![(404, String::new()), (200, "[]".to_string())]);
 
-        let bundle = client(&base).fetch_lyrics("id", "Song", "", 0).await.unwrap();
+        let bundle = client(&base)
+            .fetch_lyrics("id", "Song", "", 0)
+            .await
+            .unwrap();
 
         assert!(!bundle.synced);
         assert!(bundle.lines.is_empty());
@@ -1676,5 +1943,37 @@ mod tests {
         assert_eq!(lines[0].time_ms, 1_000);
         assert_eq!(lines[0].end_ms, Some(2_123));
         assert_eq!(lines[0].text, "Safe cue");
+    }
+
+    #[test]
+    fn parse_lrc_trailing_word_tag_sets_last_word_end_ms_and_untagged_stays_none() {
+        let lrc = "\
+[00:10.00]<00:10.00>Hello <00:10.50>world<00:11.20>
+[00:20.00]<00:20.00>Untagged <00:20.40>final
+[00:30.00]Next line";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 3);
+
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].text, "Hello ");
+        assert_eq!(lines[0].words[0].end_ms, Some(10_500));
+        assert_eq!(lines[0].words[1].text, "world");
+        assert_eq!(lines[0].words[1].start_ms, 10_500);
+        assert_eq!(lines[0].words[1].end_ms, Some(11_200));
+
+        assert_eq!(lines[1].words.len(), 2);
+        assert_eq!(lines[1].words[1].text, "final");
+        assert_eq!(lines[1].words[1].end_ms, None);
+    }
+
+    #[test]
+    fn search_ranking_prefers_exact_plain_over_drifted_or_unknown_synced() {
+        let hits = vec![
+            hit_with(Some("[00:01.00]drifted-synced"), None, Some(312.0)),
+            hit_with(Some("[00:01.00]unknown-synced"), None, None),
+            hit_with(None, Some("exact-plain"), Some(300.5)),
+        ];
+        let best = pick_best_hit(&hits, 300).unwrap();
+        assert_eq!(best.plain_lyrics.as_deref(), Some("exact-plain"));
     }
 }

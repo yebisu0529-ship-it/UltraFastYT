@@ -214,6 +214,9 @@ pub struct AppStore {
     pub last_handoff: Option<HandoffPayload>,
     pub toasts: VecDeque<ToastItem>,
     pub playback_received_at: Instant,
+    clock_anchor_ms: u64,
+    clock_anchor_at: Instant,
+    pub cover_flow_animating: bool,
     pub anim_phase: f32,
     pub home_loading: bool,
     pub explore_loading: bool,
@@ -350,6 +353,9 @@ impl AppStore {
             last_handoff: None,
             toasts: VecDeque::new(),
             playback_received_at: Instant::now(),
+            clock_anchor_ms: 0,
+            clock_anchor_at: Instant::now(),
+            cover_flow_animating: false,
             anim_phase: 0.0,
             home_loading: false,
             explore_loading: false,
@@ -411,7 +417,13 @@ impl AppStore {
         let fall = (dt_secs * 9.0).clamp(0.05, 0.5);
         let peak_decay = dt_secs * 0.45;
         for i in 0..64 {
-            let target = self.spectrum.bands.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let target = self
+                .spectrum
+                .bands
+                .get(i)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
             let cur = self.spectrum_smooth[i];
             self.spectrum_smooth[i] = if target > cur {
                 cur + (target - cur) * rise
@@ -447,6 +459,8 @@ impl AppStore {
     }
 
     pub fn set_playback(&mut self, snapshot: PlaybackSnapshot) {
+        let was_playing = self.playback.status == PlaybackStatus::Playing;
+        let current_predicted = self.playback_position_ms();
         let media_changed = self.playback.audio_media_id != snapshot.audio_media_id
             || self.playback.current_track.as_ref().map(|track| &track.id)
                 != snapshot.current_track.as_ref().map(|track| &track.id)
@@ -469,25 +483,53 @@ impl AppStore {
             self.eq_live_gains = snapshot.eq.bands_db;
             self.eq_preset_name = snapshot.eq.preset.clone();
         }
+        let now = Instant::now();
+        let seek_or_reset = media_changed
+            || snapshot.status != PlaybackStatus::Playing
+            || !was_playing
+            || (snapshot.position_ms as i64 - current_predicted as i64).abs() > 200;
+        if seek_or_reset {
+            self.clock_anchor_ms = snapshot.position_ms;
+            self.clock_anchor_at = now;
+        }
         self.axis = snapshot.axis;
         self.playback = snapshot;
-        self.playback_received_at = Instant::now();
+        self.playback_received_at = now;
+    }
+
+    fn sync_clock_pll(&mut self, target_ms: u64) {
+        let pred_ms = self.playback_position_ms();
+        let err_ms = target_ms as i64 - pred_ms as i64;
+        self.clock_anchor_ms = if err_ms.abs() > 180 {
+            target_ms
+        } else {
+            (pred_ms as i64 + err_ms / 4).max(0) as u64
+        };
+        self.clock_anchor_at = Instant::now();
     }
 
     pub fn playback_position_ms(&self) -> u64 {
-        let position = self.playback.position_ms;
         let duration = self.playback.duration_ms;
         if self.playback.status != PlaybackStatus::Playing {
-            return position;
+            return self.clock_anchor_ms;
         }
-        let elapsed_ms = self.playback_received_at.elapsed().as_secs_f64() * 1_000.0;
-        let extrapolated =
-            position.saturating_add((elapsed_ms * f64::from(self.playback.playback_rate)) as u64);
+        let elapsed_ms = (self.clock_anchor_at.elapsed().as_secs_f64()
+            * 1_000.0
+            * f64::from(self.playback.playback_rate.max(0.0)))
+        .min(600.0);
+        let extrapolated = self
+            .clock_anchor_ms
+            .saturating_add(elapsed_ms.round() as u64);
         if duration == 0 {
             extrapolated
         } else {
             extrapolated.min(duration)
         }
+    }
+
+    pub fn reset_clock(&mut self, position_ms: u64) {
+        self.clock_anchor_ms = position_ms;
+        self.clock_anchor_at = Instant::now();
     }
 
     pub fn toast(&mut self, level: impl Into<String>, message: impl Into<String>) {
@@ -510,11 +552,14 @@ impl AppStore {
                 peak,
                 position_ms,
             } => {
+                if self.playback.status == PlaybackStatus::Playing {
+                    self.sync_clock_pll(position_ms);
+                }
                 self.spectrum = SpectrumFrame {
                     bands,
                     peak,
                     position_ms,
-                }
+                };
             }
             WsEvent::Toast { level, message } => self.toast(level, message),
             WsEvent::Handoff(payload) => {
@@ -544,7 +589,12 @@ impl AppStore {
             }
             WsEvent::Loudness(frame) => self.playback.loudness = Some(frame),
             WsEvent::SignalPath(path) => self.playback.signal_path = Some(path),
-            WsEvent::VideoSync(frame) => self.video_sync = Some(frame),
+            WsEvent::VideoSync(frame) => {
+                if self.playback.status == PlaybackStatus::Playing && frame.running {
+                    self.sync_clock_pll(frame.media_pts_ms);
+                }
+                self.video_sync = Some(frame);
+            }
             WsEvent::SleepTimer(status) => self.sleep_timer = status,
             WsEvent::UiCommand { request_id, action } => return Some((request_id, action)),
             WsEvent::AiStep(step) => {
@@ -582,6 +632,7 @@ pub enum PlaybackCommand {
     Pause,
     Next,
     Previous,
+    JumpQueue(usize),
     Seek(u64),
     SeekBy(i64),
     VolumeBy(f32),
@@ -600,6 +651,7 @@ impl PlaybackCommand {
             Self::Pause => backend.pause().await,
             Self::Next => backend.next().await,
             Self::Previous => backend.prev().await,
+            Self::JumpQueue(index) => backend.play_queue_index(index).await,
             Self::Seek(position) => backend.seek(position).await,
             Self::SeekBy(delta) => {
                 let state = backend.snapshot().await?;
@@ -661,5 +713,89 @@ mod tests {
         assert!((store.anim_phase - 0.5).abs() < 1e-4);
         store.step_anim_phase(700.0);
         assert!(store.anim_phase >= 0.0 && store.anim_phase < std::f32::consts::TAU * 100.0);
+    }
+
+    fn test_store() -> (tokio::runtime::Runtime, AppStore) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let backend = std::sync::Arc::new(rytm_server::MockBackend::new(std::env::temp_dir()));
+        let state = std::sync::Arc::new(rytm_server::ServerState::new(backend, "tok"));
+        let cfg = GpuiDesktopConfig {
+            runtime: rt.handle().clone(),
+            server_state: state,
+            data_dir: std::env::temp_dir(),
+            local_base_url: "http://127.0.0.1:0".into(),
+            initial_axis: AppAxis::Music,
+            initial_config: AppConfig::default(),
+            initial_mini: false,
+            no_tray: true,
+            on_open_auth: std::sync::Arc::new(|_| {}),
+            on_window_action: std::sync::Arc::new(|_| {}),
+            on_drop_files: std::sync::Arc::new(|_| {}),
+            stop_playback: std::sync::Arc::new(|| {}),
+        };
+        let store = AppStore::new(&cfg);
+        (rt, store)
+    }
+
+    #[test]
+    fn spectrum_pll_soft_tracks_and_hard_snaps_on_seek() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(PlaybackSnapshot {
+            status: PlaybackStatus::Playing,
+            position_ms: 10_000,
+            duration_ms: 180_000,
+            playback_rate: 1.0,
+            ..Default::default()
+        });
+        store.apply_ws_event(rytm_core::WsEvent::Spectrum {
+            bands: Vec::new(),
+            peak: 0.0,
+            position_ms: 10_080,
+        });
+        let soft_pos = store.playback_position_ms();
+        assert!(
+            (10_015..=10_050).contains(&soft_pos),
+            "expected soft PLL blend near 10020ms, got {soft_pos}"
+        );
+
+        store.apply_ws_event(rytm_core::WsEvent::Spectrum {
+            bands: Vec::new(),
+            peak: 0.0,
+            position_ms: 45_000,
+        });
+        let snapped_pos = store.playback_position_ms();
+        assert!(
+            (45_000..=45_050).contains(&snapped_pos),
+            "expected hard snap near 45000ms, got {snapped_pos}"
+        );
+    }
+
+    #[test]
+    fn playback_position_bounds_runaway_drift() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(PlaybackSnapshot {
+            status: PlaybackStatus::Playing,
+            position_ms: 5_000,
+            duration_ms: 180_000,
+            playback_rate: 1.0,
+            ..Default::default()
+        });
+        store.clock_anchor_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap();
+        let pos = store.playback_position_ms();
+        assert!(
+            pos <= 5_600,
+            "expected bounded extrapolation <= 5600ms, got {pos}"
+        );
+
+        store.set_playback(PlaybackSnapshot {
+            status: PlaybackStatus::Paused,
+            position_ms: 5_000,
+            duration_ms: 180_000,
+            playback_rate: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(store.playback_position_ms(), 5_000);
     }
 }

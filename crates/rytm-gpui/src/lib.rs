@@ -3,6 +3,7 @@ pub mod components;
 pub mod http_client;
 pub mod i18n;
 pub mod icons;
+pub mod image_hq;
 pub mod state;
 pub mod theme;
 pub mod video;
@@ -167,7 +168,10 @@ fn subscribe(
     cx.spawn_in(window, async move |view, cx| {
         if let Ok((playback, account, output, update, sleep, config)) = initial.await {
             let _ = cx.update(|_, cx| view.update(cx, |app, cx| {
-                if let Ok(playback) = playback { app.store.set_playback(playback); }
+                if let Ok(playback) = playback {
+                    app.store.set_playback(playback);
+                    app.sync_lyrics_offset_for_current_track(cx);
+                }
                 if let Ok(account) = account { app.store.account = account; }
                 if let Ok(output) = output { app.store.audio_output = output; }
                 if let Ok(update) = update { app.store.update_status = update; }
@@ -191,7 +195,9 @@ fn subscribe(
                         if cx.update(|window, cx| view.update(cx, |app, cx| {
                             let palette_changed = matches!(event, WsEvent::State(_));
                             let refresh = match &event {
-                                WsEvent::Spectrum { .. } => app.store.music_view == state::MusicView::Stage,
+                                WsEvent::Spectrum { .. } => {
+                                    app.store.music_view == state::MusicView::Stage || app.store.mini_mode
+                                }
                                 WsEvent::Loudness(_) | WsEvent::SignalPath(_) => app.store.music_view == state::MusicView::Eq,
                                 WsEvent::VideoSync(_) => app.store.axis == AppAxis::YouTube && app.store.yt_view == state::YtView::Cinema,
                                 WsEvent::AiStep(_) => app.store.copilot_open,
@@ -200,7 +206,10 @@ fn subscribe(
                             if let Some((request_id, action)) = app.store.apply_ws_event(event) {
                                 app.receive_ui_command(request_id, action, window, cx);
                             }
-                            if palette_changed { app.sync_theme(cx); }
+                            if palette_changed {
+                                app.sync_theme(cx);
+                                app.sync_lyrics_offset_for_current_track(cx);
+                            }
                             if app.visible && refresh { cx.notify(); }
                         })).is_err() { break; }
                     }
@@ -213,7 +222,10 @@ fn subscribe(
                         }));
                         if let Ok(Ok(refresh)) = refresh && let Ok((state, account, sleep)) = refresh.await {
                             let _ = cx.update(|_, cx| view.update(cx, |app, cx| {
-                                if let Ok(state) = state { app.store.set_playback(state); }
+                                if let Ok(state) = state {
+                                    app.store.set_playback(state);
+                                    app.sync_lyrics_offset_for_current_track(cx);
+                                }
                                 if let Ok(account) = account { app.store.account = account; }
                                 if let Ok(sleep) = sleep { app.store.sleep_timer = sleep; }
                                 app.sync_theme(cx);

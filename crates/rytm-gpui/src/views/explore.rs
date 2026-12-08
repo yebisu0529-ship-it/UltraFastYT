@@ -9,7 +9,7 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 use crate::{
     app::UltraFastApp,
     components::{SHORTCUT_CONTEXT, loading},
-    http_client::image_url,
+    http_client::sized_cover_url,
     i18n::Text,
     icons::{IconName, icon},
     theme::RytmThemePalette,
@@ -25,8 +25,8 @@ const COUNTRIES: &[(&str, &str, &str)] = &[
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -53,10 +53,7 @@ fn fetch_explore(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
             } else {
                 backend.music_charts(country.clone()).await
             };
-            let mixes = backend
-                .music_mixes(None, country)
-                .await
-                .unwrap_or_default();
+            let mixes = backend.music_mixes(None, country).await.unwrap_or_default();
             Ok((charts_res.map_err(|e| e.to_string()), mixes))
         },
         |app, (charts_res, mixes), _| {
@@ -92,7 +89,12 @@ fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) 
     );
 }
 
-fn enqueue_track(app: &UltraFastApp, track: Track, play_next: bool, cx: &mut Context<UltraFastApp>) {
+fn enqueue_track(
+    app: &UltraFastApp,
+    track: Track,
+    play_next: bool,
+    cx: &mut Context<UltraFastApp>,
+) {
     let title = track.title.clone();
     let msg = if play_next {
         format!("{}: {title}", app.store.t("Up next", "次に再生"))
@@ -152,9 +154,10 @@ fn play_mix(app: &UltraFastApp, mix: PopularMix, cx: &mut Context<UltraFastApp>)
 
 pub fn render(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let scale = window.scale_factor();
     if app.store.charts.is_none() && !app.store.explore_loading {
         fetch_explore(app, cx);
     }
@@ -179,7 +182,12 @@ pub fn render(
     let active_genre = app.store.explore_genre.clone();
     let charts = app.store.charts.clone();
     let mixes = app.store.mixes.clone();
-    let current_id = app.store.playback.current_track.as_ref().map(|t| t.id.clone());
+    let current_id = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.id.clone());
 
     let header = div()
         .flex()
@@ -197,15 +205,10 @@ pub fn render(
                         .text_color(fg)
                         .child(app.store.t("Explore & Charts", "探索・チャート")),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .child(app.store.t(
-                            "Regional leaderboards, genre spotlights, and curated mixes",
-                            "地域別トップチャート・ジャンル別ランキング・人気ミックス",
-                        )),
-                ),
+                .child(div().text_xs().text_color(fg_muted).child(app.store.t(
+                    "Regional leaderboards, genre spotlights, and curated mixes",
+                    "地域別トップチャート・ジャンル別ランキング・人気ミックス",
+                ))),
         )
         .child(
             div()
@@ -235,12 +238,8 @@ pub fn render(
         );
 
     // Country selector pills
-    let country_bar = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1p5()
-        .children(COUNTRIES.iter().enumerate().map(|(idx, (code, en, ja))| {
+    let country_bar = div().flex().flex_wrap().items_center().gap_1p5().children(
+        COUNTRIES.iter().enumerate().map(|(idx, (code, en, ja))| {
             let selected = active_country.eq_ignore_ascii_case(code);
             let label = app.store.t(en, ja);
             let code_owned = (*code).to_string();
@@ -278,7 +277,8 @@ pub fn render(
                     cx.notify();
                 }))
                 .child(label)
-        }));
+        }),
+    );
 
     let mut page = div()
         .id("explore-scroll")
@@ -298,13 +298,19 @@ pub fn render(
             phase,
             is_ja,
             &[
-                ("Collecting trending tracks & charts…", "世界のトレンドチャートを集計中…"),
-                ("Loading genre highlights…", "人気ジャンルのランキングを取得中…"),
-                ("Almost there!", "まもなく表示されます！"),
+                (
+                    "Collecting trending tracks & charts…",
+                    "世界のトレンドチャートを集計中…",
+                ),
+                (
+                    "Loading genre highlights…",
+                    "人気ジャンルのランキングを取得中…",
+                ),
+                ("Almost there", "まもなく表示されます"),
             ],
         );
         return page
-            .child(loading::loading_stage_card(
+            .child(loading::music_loading_card(
                 phase,
                 &palette,
                 app.store.t("Exploring Charts", "チャートを読み込み中"),
@@ -320,12 +326,12 @@ pub fn render(
                     .flex()
                     .flex_col()
                     .gap_2p5()
-                    .children((0..6).map(|idx| {
+                    .children((0..6).map(|_| {
                         loading::shimmer_rect(
                             phase,
-                            idx as f32 * 0.4,
+                            0.0,
                             palette.panel,
-                            palette.accent,
+                            palette.panel,
                             None,
                             46.0,
                             6.0,
@@ -382,36 +388,41 @@ pub fn render(
                         }))
                         .child(app.store.t("All Genres", "すべて")),
                 )
-                .children(genre_entries.into_iter().enumerate().map(|(i, (label, params))| {
-                    let selected = active_genre.as_deref() == Some(label.as_str());
-                    let label_click = label.clone();
-                    div()
-                        .id(("explore-genre", i))
-                        .h(px(26.0))
-                        .px_2p5()
-                        .rounded(radius_sm)
-                        .border_1()
-                        .border_color(if selected { accent } else { border })
-                        .bg(if selected {
-                            accent.alpha(0.16)
-                        } else {
-                            bg_elevated
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if selected { accent } else { fg_sec })
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(bg_hover).text_color(fg))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.store.explore_genre = Some(label_click.clone());
-                            app.store.explore_genre_params = params.clone();
-                            fetch_explore(app, cx);
-                            cx.notify();
-                        }))
-                        .child(label)
-                })),
+                .children(
+                    genre_entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (label, params))| {
+                            let selected = active_genre.as_deref() == Some(label.as_str());
+                            let label_click = label.clone();
+                            div()
+                                .id(("explore-genre", i))
+                                .h(px(26.0))
+                                .px_2p5()
+                                .rounded(radius_sm)
+                                .border_1()
+                                .border_color(if selected { accent } else { border })
+                                .bg(if selected {
+                                    accent.alpha(0.16)
+                                } else {
+                                    bg_elevated
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if selected { accent } else { fg_sec })
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(bg_hover).text_color(fg))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.store.explore_genre = Some(label_click.clone());
+                                    app.store.explore_genre_params = params.clone();
+                                    fetch_explore(app, cx);
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        }),
+                ),
         );
     }
 
@@ -498,13 +509,11 @@ pub fn render(
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
-                                            .child(loading::bouncy_eq_bars(
+                                            .child(loading::music_wave_indicator(
                                                 app.store.anim_phase,
                                                 palette.accent,
-                                                palette.secondary_accent,
-                                                4,
-                                                22.0,
-                                                14.0,
+                                                44.0,
+                                                16.0,
                                             ))
                                             .child(
                                                 div()
@@ -550,147 +559,161 @@ pub fn render(
                                 .child(app.store.t("Play Chart", "チャートを再生")),
                         ),
                 )
-                .children(data.top_tracks.iter().take(25).enumerate().map(|(i, track)| {
-                    let rank = i + 1;
-                    let is_cur = current_id.as_deref() == Some(track.id.as_str());
-                    let art = image_url(&track.thumbnail_url);
-                    let t_play = track.clone();
-                    let t_next = track.clone();
-                    let t_queue = track.clone();
-                    let rank_color = match rank {
-                        1 => accent,
-                        2 | 3 => accent2,
-                        _ => fg_muted,
-                    };
-                    div()
-                        .id(("explore-rank-row", i))
-                        .key_context(SHORTCUT_CONTEXT)
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(radius_sm)
-                        .bg(if is_cur {
-                            accent.alpha(0.12)
-                        } else {
-                            gpui::transparent_black().into()
-                        })
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(bg_hover.alpha(0.75)))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            play_track(app, t_play.clone(), cx);
-                        }))
-                        .child(
+                .children(
+                    data.top_tracks
+                        .iter()
+                        .take(25)
+                        .enumerate()
+                        .map(|(i, track)| {
+                            let rank = i + 1;
+                            let is_cur = current_id.as_deref() == Some(track.id.as_str());
+                            let art = sized_cover_url(&track.thumbnail_url, 42.0, scale);
+                            let t_play = track.clone();
+                            let t_next = track.clone();
+                            let t_queue = track.clone();
+                            let rank_color = match rank {
+                                1 => accent,
+                                2 | 3 => accent2,
+                                _ => fg_muted,
+                            };
                             div()
-                                .w(px(26.0))
-                                .flex_none()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rank_color)
-                                .text_right()
-                                .child(format!("{rank:02}")),
-                        )
-                        .child(
-                            div()
-                                .w(px(42.0))
-                                .h(px(42.0))
-                                .flex_none()
-                                .rounded(px(6.0))
-                                .overflow_hidden()
-                                .bg(bg_well)
+                                .id(("explore-rank-row", i))
+                                .key_context(SHORTCUT_CONTEXT)
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(radius_sm)
+                                .bg(if is_cur {
+                                    accent.alpha(0.12)
+                                } else {
+                                    gpui::transparent_black().into()
+                                })
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .map(|el| {
-                                    if let Some(url) = art {
-                                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
-                                    } else {
-                                        el.child(
-                                            icon(IconName::Music)
-                                                .size(px(15.0))
-                                                .text_color(fg_muted),
-                                        )
-                                    }
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
+                                .gap_3()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(bg_hover.alpha(0.75)))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    play_track(app, t_play.clone(), cx);
+                                }))
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if is_cur { accent } else { fg })
-                                        .truncate()
-                                        .child(track.title.clone()),
-                                )
-                                .child(
-                                    div()
+                                        .w(px(26.0))
+                                        .flex_none()
                                         .text_xs()
-                                        .text_color(fg_muted)
-                                        .truncate()
-                                        .child(track.artist.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(48.0))
-                                .flex_none()
-                                .text_xs()
-                                .text_right()
-                                .text_color(fg_muted)
-                                .child(format_duration(track.duration_ms)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id(("exp-next", i))
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(5.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(fg_muted)
-                                        .hover(|s| s.bg(bg_panel).text_color(fg))
-                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                            enqueue_track(app, t_next.clone(), true, cx);
-                                        }))
-                                        .child(icon(IconName::CornerDownRight).size(px(13.0))),
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rank_color)
+                                        .text_right()
+                                        .child(format!("{rank:02}")),
                                 )
                                 .child(
                                     div()
-                                        .id(("exp-queue", i))
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(5.0))
+                                        .w(px(42.0))
+                                        .h(px(42.0))
+                                        .flex_none()
+                                        .rounded(px(6.0))
+                                        .overflow_hidden()
+                                        .bg(bg_well)
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .map(|el| {
+                                            if let Some(url) = art {
+                                                el.child(
+                                                    img(url)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                            } else {
+                                                el.child(
+                                                    icon(IconName::Music)
+                                                        .size(px(15.0))
+                                                        .text_color(fg_muted),
+                                                )
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_cur { accent } else { fg })
+                                                .truncate()
+                                                .child(track.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(fg_muted)
+                                                .truncate()
+                                                .child(track.artist.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(48.0))
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_right()
                                         .text_color(fg_muted)
-                                        .hover(|s| s.bg(bg_panel).text_color(fg))
-                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                            enqueue_track(app, t_queue.clone(), false, cx);
-                                        }))
-                                        .child(icon(IconName::ListPlus).size(px(13.0))),
-                                ),
-                        )
-                })),
+                                        .child(format_duration(track.duration_ms)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("exp-next", i))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(fg_muted)
+                                                .hover(|s| s.bg(bg_panel).text_color(fg))
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    |_, _, cx| cx.stop_propagation(),
+                                                )
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    enqueue_track(app, t_next.clone(), true, cx);
+                                                }))
+                                                .child(
+                                                    icon(IconName::CornerDownRight).size(px(13.0)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("exp-queue", i))
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(px(5.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(fg_muted)
+                                                .hover(|s| s.bg(bg_panel).text_color(fg))
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    |_, _, cx| cx.stop_propagation(),
+                                                )
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    enqueue_track(app, t_queue.clone(), false, cx);
+                                                }))
+                                                .child(icon(IconName::ListPlus).size(px(13.0))),
+                                        ),
+                                )
+                        }),
+                ),
         );
     }
 
@@ -715,113 +738,101 @@ pub fn render(
                                 .child(app.store.t("Popular Mixes", "人気のミックス")),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .children(mixes.into_iter().take(12).enumerate().map(|(i, mix)| {
-                            let art = image_url(&mix.thumbnail_url);
-                            let mood = mix.mood.clone();
-                            let count_badge = mix.track_count_hint.map(|n| format!("{n} tracks"));
-                            let title = mix.title.clone();
-                            let sub = mix.subtitle.clone();
-                            let mix_click = mix;
-                            div()
-                                .id(("explore-mix-card", i))
-                                .key_context(SHORTCUT_CONTEXT)
-                                .w(px(204.0))
-                                .p_2p5()
-                                .rounded(radius_lg)
-                                .bg(bg_elevated)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    play_mix(app, mix_click.clone(), cx);
-                                }))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w_full()
-                                        .h(px(136.0))
-                                        .rounded(px(6.0))
-                                        .overflow_hidden()
-                                        .bg(bg_well)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .map(|el| {
-                                            if let Some(url) = art {
-                                                el.child(
-                                                    img(url)
-                                                        .size_full()
-                                                        .object_fit(ObjectFit::Cover),
-                                                )
-                                            } else {
-                                                el.child(
-                                                    icon(IconName::Radio)
-                                                        .size(px(24.0))
-                                                        .text_color(fg_muted),
-                                                )
-                                            }
-                                        })
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom_2()
-                                                .right_2()
-                                                .w(px(28.0))
-                                                .h(px(28.0))
-                                                .rounded_full()
-                                                .bg(accent)
-                                                .text_color(on_accent)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(icon(IconName::Play).size(px(12.0))),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(fg_muted)
-                                        .truncate()
-                                        .child(sub),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(accent2.alpha(0.16))
-                                                .text_xs()
-                                                .text_color(accent2)
-                                                .child(mood),
-                                        )
-                                        .when_some(count_badge, |row, b| {
-                                            row.child(div().text_xs().text_color(fg_muted).child(b))
-                                        }),
-                                )
-                        })),
-                ),
+                .child(div().flex().flex_wrap().gap_3().children(
+                    mixes.into_iter().take(12).enumerate().map(|(i, mix)| {
+                        let art = sized_cover_url(&mix.thumbnail_url, 184.0, scale);
+                        let mood = mix.mood.clone();
+                        let count_badge = mix.track_count_hint.map(|n| format!("{n} tracks"));
+                        let title = mix.title.clone();
+                        let sub = mix.subtitle.clone();
+                        let mix_click = mix;
+                        div()
+                            .id(("explore-mix-card", i))
+                            .key_context(SHORTCUT_CONTEXT)
+                            .w(px(204.0))
+                            .p_2p5()
+                            .rounded(radius_lg)
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                play_mix(app, mix_click.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .aspect_square()
+                                    .rounded(px(6.0))
+                                    .overflow_hidden()
+                                    .bg(bg_well)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .map(|el| {
+                                        if let Some(url) = art {
+                                            el.child(
+                                                img(url).size_full().object_fit(ObjectFit::Cover),
+                                            )
+                                        } else {
+                                            el.child(
+                                                icon(IconName::Radio)
+                                                    .size(px(24.0))
+                                                    .text_color(fg_muted),
+                                            )
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom_2()
+                                            .right_2()
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded_full()
+                                            .bg(accent)
+                                            .text_color(on_accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(IconName::Play).size(px(12.0))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(fg_muted).truncate().child(sub))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(accent2.alpha(0.16))
+                                            .text_xs()
+                                            .text_color(accent2)
+                                            .child(mood),
+                                    )
+                                    .when_some(count_badge, |row, b| {
+                                        row.child(div().text_xs().text_color(fg_muted).child(b))
+                                    }),
+                            )
+                    }),
+                )),
         );
     }
 

@@ -1,7 +1,7 @@
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px, rgb,
+    BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
 use rytm_core::{AppAxis, MusicHomeData, MusicShelfPlaylist, Track, VideoItem};
 use rytm_server::{EnqueueRequest, PlayRequest};
@@ -9,16 +9,86 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 use crate::{
     app::{ControlAction, UltraFastApp},
     components::{SHORTCUT_CONTEXT, loading},
-    http_client::{card_thumbnail_url, image_url},
+    http_client::{sized_cover_url, video_thumb_url},
     icons::{IconName, icon},
     state::{MusicView, YtView},
-    theme::RytmThemePalette,
+    theme::{RytmThemePalette, mix_accent},
 };
+
+fn card_radii(palette: &RytmThemePalette) -> (f32, f32) {
+    let r_card = (u16::from(palette.radius_large) + 6).clamp(8, 14) as f32;
+    let r_thumb = (r_card - 4.0).max(4.0);
+    (r_card, r_thumb)
+}
+
+fn card_hover_shadow(dark: bool) -> BoxShadow {
+    BoxShadow::new(
+        px(0.0),
+        px(8.0),
+        gpui::black().alpha(if dark { 0.36 } else { 0.14 }),
+    )
+    .blur_radius(px(24.0))
+    .spread_radius(px(-8.0))
+}
+
+fn play_disc_shadow() -> BoxShadow {
+    BoxShadow::new(px(0.0), px(6.0), gpui::black().alpha(0.35)).blur_radius(px(14.0))
+}
+
+fn three_bar_level_glyph(color: Hsla) -> impl IntoElement {
+    div()
+        .flex()
+        .items_end()
+        .justify_center()
+        .gap(px(2.0))
+        .h(px(12.0))
+        .child(div().w(px(2.5)).h(px(7.0)).rounded_full().bg(color))
+        .child(div().w(px(2.5)).h(px(12.0)).rounded_full().bg(color))
+        .child(div().w(px(2.5)).h(px(9.0)).rounded_full().bg(color))
+}
+
+fn art_color(css: &str, fallback: u32) -> Hsla {
+    let parsed = (|| {
+        if let Some(hex) = css.strip_prefix('#').filter(|hex| hex.len() == 6) {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        let mut parts = css
+            .strip_prefix("oklch(")?
+            .strip_suffix(')')?
+            .split_whitespace();
+        let light: f32 = parts.next()?.parse().ok()?;
+        let chroma: f32 = parts.next()?.parse().ok()?;
+        let hue: f32 = parts.next()?.parse().ok()?;
+        if ![light, chroma, hue].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let (sin, cos) = hue.to_radians().sin_cos();
+        let (a, b) = (chroma * cos, chroma * sin);
+        let l = (light + 0.39633778 * a + 0.21580376 * b).powi(3);
+        let m = (light - 0.105561346 * a - 0.06385417 * b).powi(3);
+        let s = (light - 0.08948418 * a - 1.2914855 * b).powi(3);
+        let srgb = [
+            4.0767417 * l - 3.3077116 * m + 0.23096994 * s,
+            -1.268438 * l + 2.6097574 * m - 0.3413194 * s,
+            -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s,
+        ];
+        Some(srgb.into_iter().fold(0u32, |packed, linear| {
+            let clamped = linear.clamp(0.0, 1.0);
+            let encoded = if clamped <= 0.0031308 {
+                12.92 * clamped
+            } else {
+                1.055 * clamped.powf(1.0 / 2.4) - 0.055
+            };
+            (packed << 8) | (encoded * 255.0).round() as u32
+        }))
+    })();
+    rgb(parsed.unwrap_or(fallback)).into()
+}
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -175,6 +245,7 @@ fn render_quick_pick_row(
     idx: usize,
     track: Track,
     is_current: bool,
+    scale: f32,
     palette: &RytmThemePalette,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
@@ -185,9 +256,9 @@ fn render_quick_pick_row(
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
     let fg_muted = rgb(palette.muted_text);
-    let radius = px(palette.radius.max(6) as f32);
+    let (_, r_thumb) = card_radii(palette);
 
-    let art = image_url(&track.thumbnail_url);
+    let art = sized_cover_url(&track.thumbnail_url, 40.0, scale);
     let liked = track.is_liked;
     let title = track.title.clone();
     let artist = track.artist.clone();
@@ -200,11 +271,16 @@ fn render_quick_pick_row(
     div()
         .id(("home-qp-row", idx))
         .key_context(SHORTCUT_CONTEXT)
+        .group("home-qp-row")
+        .h(px(52.0))
         .px_2()
-        .py_1p5()
-        .rounded(radius)
+        .rounded(px(r_thumb))
         .border_1()
-        .border_color(if is_current { accent.alpha(0.6) } else { border.alpha(0.55) })
+        .border_color(if is_current {
+            accent.alpha(0.55)
+        } else {
+            border.alpha(0.55)
+        })
         .bg(if is_current {
             accent.alpha(0.12)
         } else {
@@ -218,10 +294,20 @@ fn render_quick_pick_row(
         .on_click(cx.listener(move |app, _, _, cx| {
             play_track(app, t_play.clone(), cx);
         }))
+        .when(is_current, |row| {
+            row.child(
+                div()
+                    .w(px(3.0))
+                    .h(px(28.0))
+                    .flex_none()
+                    .rounded(px(2.0))
+                    .bg(accent),
+            )
+        })
         .child(
             div()
-                .w(px(38.0))
-                .h(px(38.0))
+                .w(px(40.0))
+                .h(px(40.0))
                 .flex_none()
                 .rounded(px(6.0))
                 .overflow_hidden()
@@ -255,7 +341,8 @@ fn render_quick_pick_row(
                 .flex_col()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_current { accent } else { fg })
                         .truncate()
@@ -263,7 +350,8 @@ fn render_quick_pick_row(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
                         .text_color(fg_muted)
                         .truncate()
                         .child(format!("{artist} · {dur}")),
@@ -275,6 +363,8 @@ fn render_quick_pick_row(
                 .flex()
                 .items_center()
                 .gap_1()
+                .opacity(0.0)
+                .group_hover("home-qp-row", |s| s.opacity(1.0))
                 .child(
                     div()
                         .id(("home-qp-next", idx))
@@ -333,21 +423,23 @@ fn render_track_card(
     key: String,
     track: Track,
     is_current: bool,
+    scale: f32,
     palette: &RytmThemePalette,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let accent = rgb(palette.accent);
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
-    let bg_panel = rgb(palette.panel);
+    let card_hover_bg = rgb(mix_accent(palette.elevated, palette.hover, 0.5));
     let bg_well = rgb(palette.well);
-    let bg_hover = rgb(palette.hover);
     let border = rgb(palette.border);
+    let border_strong = rgb(palette.border_strong);
     let fg = rgb(palette.foreground);
     let fg_muted = rgb(palette.muted_text);
-    let radius = px(palette.radius_large.max(8) as f32);
+    let (r_card, r_thumb) = card_radii(palette);
+    let dark = palette.dark;
 
-    let art = image_url(&track.thumbnail_url);
+    let art = sized_cover_url(&track.thumbnail_url, 164.0, scale);
     let liked = track.is_liked;
     let title = track.title.clone();
     let artist = track.artist.clone();
@@ -360,17 +452,27 @@ fn render_track_card(
     div()
         .id(gpui::ElementId::Name(format!("home-card-{key}").into()))
         .key_context(SHORTCUT_CONTEXT)
+        .group("home-track-card")
         .w(px(184.0))
-        .p_2p5()
-        .rounded(radius)
+        .p(px(10.0))
+        .rounded(px(r_card))
         .bg(bg_elevated)
         .border_1()
-        .border_color(if is_current { accent } else { border })
+        .border_color(if is_current {
+            accent.alpha(0.55)
+        } else {
+            border
+        })
+        .when(is_current, |el| el.shadow(vec![card_hover_shadow(dark)]))
         .flex()
         .flex_col()
         .gap_2()
         .cursor_pointer()
-        .hover(|s| s.bg(bg_hover.alpha(0.75)))
+        .hover(move |s| {
+            s.bg(card_hover_bg)
+                .border_color(border_strong)
+                .shadow(vec![card_hover_shadow(dark)])
+        })
         .on_click(cx.listener(move |app, _, _, cx| {
             play_track(app, t_play.clone(), cx);
         }))
@@ -378,8 +480,8 @@ fn render_track_card(
             div()
                 .relative()
                 .w_full()
-                .h(px(148.0))
-                .rounded(px(6.0))
+                .aspect_square()
+                .rounded(px(r_thumb))
                 .overflow_hidden()
                 .bg(bg_well)
                 .flex()
@@ -402,22 +504,38 @@ fn render_track_card(
                         el.child(icon(IconName::Disc3).size(px(28.0)).text_color(fg_muted))
                     }
                 })
-                .child(
+                .child(if is_current {
                     div()
                         .absolute()
                         .bottom_2()
                         .right_2()
-                        .w(px(30.0))
-                        .h(px(30.0))
+                        .w(px(36.0))
+                        .h(px(36.0))
                         .rounded_full()
                         .bg(accent)
-                        .text_color(on_accent)
-                        .shadow_sm()
+                        .shadow(vec![play_disc_shadow()])
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(IconName::Play).size(px(13.0))),
-                ),
+                        .child(three_bar_level_glyph(on_accent.into()))
+                } else {
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .right_2()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded_full()
+                        .bg(accent)
+                        .text_color(on_accent)
+                        .shadow(vec![play_disc_shadow()])
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.0)
+                        .group_hover("home-track-card", |s| s.opacity(1.0))
+                        .child(icon(IconName::Play).size(px(14.0)))
+                }),
         )
         .child(
             div()
@@ -426,7 +544,8 @@ fn render_track_card(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_current { accent } else { fg })
                         .truncate()
@@ -434,7 +553,8 @@ fn render_track_card(
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
                         .text_color(fg_muted)
                         .truncate()
                         .child(artist),
@@ -442,13 +562,11 @@ fn render_track_card(
         )
         .child(
             div()
+                .h(px(24.0))
                 .flex()
                 .items_center()
                 .justify_between()
-                .pt_1()
-                .border_t_1()
-                .border_color(border.alpha(0.6))
-                .child(div().text_xs().text_color(fg_muted).child(dur))
+                .child(div().text_size(px(11.0)).text_color(fg_muted).child(dur))
                 .child(
                     div()
                         .flex()
@@ -460,11 +578,12 @@ fn render_track_card(
                                 .w(px(22.0))
                                 .h(px(22.0))
                                 .rounded(px(4.0))
-                                .bg(bg_panel)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_color(fg_muted)
+                                .opacity(0.0)
+                                .group_hover("home-track-card", |s| s.opacity(1.0))
                                 .hover(|s| s.text_color(fg))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation()
@@ -480,11 +599,12 @@ fn render_track_card(
                                 .w(px(22.0))
                                 .h(px(22.0))
                                 .rounded(px(4.0))
-                                .bg(bg_panel)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_color(fg_muted)
+                                .opacity(0.0)
+                                .group_hover("home-track-card", |s| s.opacity(1.0))
                                 .hover(|s| s.text_color(fg))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation()
@@ -500,11 +620,12 @@ fn render_track_card(
                                 .w(px(22.0))
                                 .h(px(22.0))
                                 .rounded(px(4.0))
-                                .bg(bg_panel)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_color(if liked { accent } else { fg_muted })
+                                .opacity(if liked { 1.0 } else { 0.0 })
+                                .group_hover("home-track-card", |s| s.opacity(1.0))
                                 .hover(|s| s.text_color(accent))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation()
@@ -521,27 +642,29 @@ fn render_track_card(
 fn render_playlist_card(
     idx: usize,
     pl: MusicShelfPlaylist,
+    scale: f32,
     palette: &RytmThemePalette,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
-    let accent = rgb(palette.accent);
     let bg_elevated = rgb(palette.elevated);
+    let card_hover_bg = rgb(mix_accent(palette.elevated, palette.hover, 0.5));
     let bg_well = rgb(palette.well);
-    let bg_hover = rgb(palette.hover);
     let border = rgb(palette.border);
+    let border_strong = rgb(palette.border_strong);
     let fg = rgb(palette.foreground);
     let fg_muted = rgb(palette.muted_text);
-    let radius = px(palette.radius_large.max(8) as f32);
+    let (r_card, r_thumb) = card_radii(palette);
+    let dark = palette.dark;
 
-    let art = image_url(&pl.thumbnail_url);
+    let art = sized_cover_url(&pl.thumbnail_url, 156.0, scale);
     let pid = pl.id.clone();
 
     div()
         .id(("home-pl-card", idx))
         .key_context(SHORTCUT_CONTEXT)
         .w(px(176.0))
-        .p_2p5()
-        .rounded(radius)
+        .p(px(10.0))
+        .rounded(px(r_card))
         .bg(bg_elevated)
         .border_1()
         .border_color(border)
@@ -549,15 +672,19 @@ fn render_playlist_card(
         .flex_col()
         .gap_2()
         .cursor_pointer()
-        .hover(|s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
+        .hover(move |s| {
+            s.bg(card_hover_bg)
+                .border_color(border_strong)
+                .shadow(vec![card_hover_shadow(dark)])
+        })
         .on_click(cx.listener(move |app, _, _, cx| {
             play_playlist(app, pid.clone(), cx);
         }))
         .child(
             div()
                 .w_full()
-                .h(px(136.0))
-                .rounded(px(6.0))
+                .aspect_square()
+                .rounded(px(r_thumb))
                 .overflow_hidden()
                 .bg(bg_well)
                 .flex()
@@ -577,32 +704,45 @@ fn render_playlist_card(
                                 }),
                         )
                     } else {
-                        el.child(icon(IconName::ListMusic).size(px(26.0)).text_color(fg_muted))
+                        el.child(
+                            icon(IconName::ListMusic)
+                                .size(px(26.0))
+                                .text_color(fg_muted),
+                        )
                     }
                 }),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(13.0))
+                .line_height(px(18.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(fg)
                 .truncate()
                 .child(pl.title),
         )
         .when_some(pl.subtitle, |card, sub| {
-            card.child(div().text_xs().text_color(fg_muted).truncate().child(sub))
+            card.child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(fg_muted)
+                    .truncate()
+                    .child(sub),
+            )
         })
 }
 
 pub fn render(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
     if app.store.home.is_none() && !app.store.home_loading {
         fetch_home(app, cx);
     }
 
+    let scale = window.scale_factor();
     let palette = current_palette(app);
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
@@ -617,12 +757,22 @@ pub fn render(
     let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
     let radius_sm = px(palette.radius.max(6) as f32);
-    let radius_lg = px(palette.radius_large.max(10) as f32);
+    let (r_card, r_thumb) = card_radii(&palette);
+    let radius_lg = px(r_card);
+    let dark = palette.dark;
+    let card_hover_bg = rgb(mix_accent(palette.elevated, palette.hover, 0.5));
+    let luminous = art_color(&app.store.playback.palette.accent_luminous, palette.accent);
+    let ambient_primary = art_color(&app.store.playback.palette.ambient_primary, palette.accent);
 
     let loading = app.store.home_loading;
     let home = app.store.home.clone();
     let yt_home = app.store.yt_home.clone();
-    let current_id = app.store.playback.current_track.as_ref().map(|t| t.id.clone());
+    let current_id = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.id.clone());
     let current_track = app.store.playback.current_track.clone();
 
     let header = div()
@@ -641,15 +791,10 @@ pub fn render(
                         .text_color(fg)
                         .child(app.store.t("Music Studio", "ミュージック・スタジオ")),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .child(app.store.t(
-                            "Curated quick picks, featured playlists, and live shelves",
-                            "クイックピック・注目プレイリスト・おすすめシェルフ",
-                        )),
-                ),
+                .child(div().text_xs().text_color(fg_muted).child(app.store.t(
+                    "Curated quick picks, featured playlists, and live shelves",
+                    "クイックピック・注目プレイリスト・おすすめシェルフ",
+                ))),
         )
         .child(
             div()
@@ -683,10 +828,10 @@ pub fn render(
         .id("home-scroll")
         .size_full()
         .overflow_y_scroll()
-        .p_6()
+        .p(px(24.0))
         .flex()
         .flex_col()
-        .gap_6()
+        .gap(px(28.0))
         .child(header);
 
     if loading && home.is_none() {
@@ -696,161 +841,87 @@ pub fn render(
             phase,
             is_ja,
             &[
-                ("Spinning up your Quick Picks & mixes…", "今日のサウンドをセレクト中…"),
-                ("Warming up hi-fi 48 kHz studio feeds…", "高音質スタジオフィードを準備中…"),
-                ("Almost ready to play!", "まもなく再生の準備が整います！"),
+                (
+                    "Spinning up your Quick Picks & mixes…",
+                    "今日のサウンドをセレクト中…",
+                ),
+                (
+                    "Warming up hi-fi 48 kHz studio feeds…",
+                    "高音質スタジオフィードを準備中…",
+                ),
+                ("Almost ready to play", "まもなく再生の準備が整います"),
             ],
         );
         let skeleton_bento = div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap(px(28.0))
+            .child(loading::music_loading_card(
+                phase,
+                &palette,
+                app.store
+                    .t("Curating Music Studio", "ミュージック・スタジオを準備中"),
+                sub,
+            ))
             .child(
                 div()
-                    .flex()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(210.0))
-                            .rounded(radius_lg)
-                            .bg(bg_elevated)
-                            .border_1()
-                            .border_color(border)
-                            .p_5()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(loading::vinyl_sparkle_mascot(
-                                        phase,
-                                        palette.accent,
-                                        palette.secondary_accent,
-                                        92.0,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2p5()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_base()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(fg)
-                                                            .child(app.store.t(
-                                                                "Curating Music Studio",
-                                                                "ミュージック・スタジオを準備中",
-                                                            )),
-                                                    )
-                                                    .child(loading::bouncy_eq_bars(
-                                                        phase,
-                                                        palette.accent,
-                                                        palette.secondary_accent,
-                                                        7,
-                                                        44.0,
-                                                        24.0,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(fg_muted)
-                                                    .child(sub),
-                                            )
-                                            .child(loading::shimmer_rect(
-                                                phase,
-                                                0.0,
-                                                palette.panel,
-                                                palette.accent,
-                                                Some(210.0),
-                                                18.0,
-                                                6.0,
-                                            ))
-                                            .child(loading::shimmer_rect(
-                                                phase,
-                                                0.4,
-                                                palette.panel,
-                                                palette.secondary_accent,
-                                                Some(150.0),
-                                                12.0,
-                                                6.0,
-                                            )),
-                                    ),
-                            )
-                            .child(loading::energy_progress_bar(
-                                phase,
-                                palette.accent,
-                                palette.secondary_accent,
-                                4.0,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(360.0))
-                            .h(px(210.0))
-                            .rounded(radius_lg)
-                            .bg(bg_elevated)
-                            .border_1()
-                            .border_color(border)
-                            .p_4()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .children((0..4).map(|idx| {
-                                loading::shimmer_rect(
-                                    phase,
-                                    idx as f32 + 0.5,
-                                    palette.panel,
-                                    palette.accent,
-                                    None,
-                                    36.0,
-                                    6.0,
-                                )
-                            })),
-                    ),
-            )
-            .child(div().flex().flex_wrap().gap_3().children((0..5).map(|idx| {
-                div()
-                    .w(px(184.0))
-                    .p_2p5()
+                    .w_full()
+                    .p_4()
                     .rounded(radius_lg)
                     .bg(bg_elevated)
                     .border_1()
                     .border_color(border)
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(loading::shimmer_rect(
-                        phase,
-                        idx as f32 + 1.0,
-                        palette.well,
-                        palette.accent,
-                        None,
-                        148.0,
-                        6.0,
-                    ))
-                    .child(loading::shimmer_rect(
-                        phase,
-                        idx as f32 + 1.3,
-                        palette.panel,
-                        palette.secondary_accent,
-                        Some(132.0),
-                        12.0,
-                        4.0,
-                    ))
-            })));
+                    .gap(px(8.0))
+                    .children((0..4).map(|_| {
+                        loading::shimmer_rect(
+                            phase,
+                            0.0,
+                            palette.panel,
+                            palette.panel,
+                            None,
+                            44.0,
+                            r_thumb,
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(16.0))
+                    .children((0..5).map(|_| {
+                        div()
+                            .w(px(184.0))
+                            .p(px(10.0))
+                            .rounded(radius_lg)
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(loading::shimmer_rect(
+                                phase,
+                                0.0,
+                                palette.well,
+                                palette.well,
+                                None,
+                                164.0,
+                                r_thumb,
+                            ))
+                            .child(loading::shimmer_rect(
+                                phase,
+                                0.0,
+                                palette.panel,
+                                palette.panel,
+                                Some(132.0),
+                                12.0,
+                                4.0,
+                            ))
+                    })),
+            );
         return content.child(skeleton_bento);
     }
 
@@ -922,7 +993,7 @@ pub fn render(
             .border_color(border_strong)
             .bg(linear_gradient(
                 135.0,
-                linear_color_stop(accent.alpha(0.18), 0.0),
+                linear_color_stop(ambient_primary.alpha(0.22), 0.0),
                 linear_color_stop(bg_elevated, 0.72),
             ))
             .flex()
@@ -932,7 +1003,7 @@ pub fn render(
                 let Some(track) = hero_track else {
                     return card;
                 };
-                let art = image_url(&track.thumbnail_url);
+                let art = sized_cover_url(&track.thumbnail_url, 148.0, scale);
                 let title = track.title.clone();
                 let artist = track.artist.clone();
                 let album = track.album.clone().unwrap_or_default();
@@ -946,18 +1017,34 @@ pub fn render(
                 let play_label = app.store.t("Play Now", "今すぐ再生");
                 let queue_label = app.store.t("Add to Queue", "キューに追加");
                 let stage_label = app.store.t("Open Stage", "ステージへ");
+                let hero_shadows = vec![
+                    BoxShadow::new(
+                        px(0.0),
+                        px(18.0),
+                        gpui::black().alpha(if dark { 0.30 } else { 0.132 }),
+                    )
+                    .blur_radius(px(44.0))
+                    .spread_radius(px(-10.0)),
+                    BoxShadow::new(
+                        px(0.0),
+                        px(4.0),
+                        gpui::black().alpha(if dark { 0.21 } else { 0.084 }),
+                    )
+                    .blur_radius(px(12.0))
+                    .spread_radius(px(-2.0)),
+                ];
 
                 card.child(
                     div()
-                        .w(px(124.0))
-                        .h(px(124.0))
+                        .w(px(148.0))
+                        .h(px(148.0))
                         .flex_none()
-                        .rounded(px(12.0))
+                        .rounded(px(10.0))
                         .overflow_hidden()
                         .bg(bg_well)
                         .border_1()
-                        .border_color(accent.alpha(0.45))
-                        .shadow_md()
+                        .border_color(luminous.opacity(0.28))
+                        .shadow(hero_shadows)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -977,21 +1064,17 @@ pub fn render(
                         .flex_col()
                         .gap_2()
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(accent.alpha(0.2))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(accent)
-                                        .child(badge_text),
-                                ),
+                            div().flex().items_center().gap_1p5().child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(accent.alpha(0.2))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child(badge_text),
+                            ),
                         )
                         .child(
                             div()
@@ -1001,17 +1084,13 @@ pub fn render(
                                 .truncate()
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(fg_sec)
-                                .truncate()
-                                .child(if album.is_empty() {
-                                    artist
-                                } else {
-                                    format!("{artist} · {album}")
-                                }),
-                        )
+                        .child(div().text_xs().text_color(fg_sec).truncate().child(
+                            if album.is_empty() {
+                                artist
+                            } else {
+                                format!("{artist} · {album}")
+                            },
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -1086,7 +1165,9 @@ pub fn render(
                                                 cx,
                                             );
                                         }))
-                                        .child(icon(IconName::Mic).size(px(12.0)).text_color(accent2))
+                                        .child(
+                                            icon(IconName::Mic).size(px(12.0)).text_color(accent2),
+                                        )
                                         .child(stage_label),
                                 ),
                         ),
@@ -1123,53 +1204,59 @@ pub fn render(
                                     .child(app.store.t("Quick Picks", "クイックピック")),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(fg_muted)
-                            .child(format!("{} tracks", data.quick_picks.len())),
-                    ),
+                    .child(div().text_xs().text_color(fg_muted).child(format!(
+                        "{} {}",
+                        data.quick_picks.len(),
+                        app.store.t("tracks", "曲")
+                    ))),
             )
             .children(data.quick_picks.iter().take(4).enumerate().map(|(i, t)| {
                 let is_cur = current_id.as_deref() == Some(t.id.as_str());
-                render_quick_pick_row(i, t.clone(), is_cur, &palette, cx)
+                render_quick_pick_row(i, t.clone(), is_cur, scale, &palette, cx)
             }));
 
-        content = content.child(div().flex().flex_wrap().gap_4().child(hero_left).child(qp_panel));
+        content = content.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(16.0))
+                .child(hero_left)
+                .child(qp_panel),
+        );
 
         // Remaining Quick Picks grid if more than 4
         if data.quick_picks.len() > 4 {
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(app.store.t("More Quick Picks", "その他のクイックピック")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .children(data.quick_picks.iter().skip(4).take(12).enumerate().map(
-                                |(i, t)| {
-                                    let is_cur = current_id.as_deref() == Some(t.id.as_str());
-                                    render_track_card(
-                                        format!("qp-{i}"),
-                                        t.clone(),
-                                        is_cur,
-                                        &palette,
-                                        cx,
-                                    )
-                                },
-                            )),
-                    ),
-            );
+            content =
+                content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(app.store.t("More Quick Picks", "その他のクイックピック")),
+                        )
+                        .child(
+                            div().flex().flex_wrap().gap(px(16.0)).children(
+                                data.quick_picks.iter().skip(4).take(12).enumerate().map(
+                                    |(i, t)| {
+                                        let is_cur = current_id.as_deref() == Some(t.id.as_str());
+                                        render_track_card(
+                                            format!("qp-{i}"),
+                                            t.clone(),
+                                            is_cur,
+                                            scale,
+                                            &palette,
+                                            cx,
+                                        )
+                                    },
+                                ),
+                            ),
+                        ),
+                );
         }
 
         // Featured Playlists shelf
@@ -1178,7 +1265,7 @@ pub fn render(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
@@ -1194,13 +1281,15 @@ pub fn render(
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .children(data.featured_playlists.iter().take(10).enumerate().map(
-                                |(i, pl)| render_playlist_card(i, pl.clone(), &palette, cx),
-                            )),
+                        div().flex().flex_wrap().gap(px(16.0)).children(
+                            data.featured_playlists
+                                .iter()
+                                .take(10)
+                                .enumerate()
+                                .map(|(i, pl)| {
+                                    render_playlist_card(i, pl.clone(), scale, &palette, cx)
+                                }),
+                        ),
                     ),
             );
         }
@@ -1214,7 +1303,7 @@ pub fn render(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
@@ -1234,22 +1323,19 @@ pub fn render(
                                     .child(format!("{}", section.items.len())),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .children(section.items.iter().take(12).enumerate().map(|(i, t)| {
-                                let is_cur = current_id.as_deref() == Some(t.id.as_str());
-                                render_track_card(
-                                    format!("sec-{sec_idx}-{i}"),
-                                    t.clone(),
-                                    is_cur,
-                                    &palette,
-                                    cx,
-                                )
-                            })),
-                    ),
+                    .child(div().flex().flex_wrap().gap(px(16.0)).children(
+                        section.items.iter().take(12).enumerate().map(|(i, t)| {
+                            let is_cur = current_id.as_deref() == Some(t.id.as_str());
+                            render_track_card(
+                                format!("sec-{sec_idx}-{i}"),
+                                t.clone(),
+                                is_cur,
+                                scale,
+                                &palette,
+                                cx,
+                            )
+                        }),
+                    )),
             );
         }
     }
@@ -1266,7 +1352,7 @@ pub fn render(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
@@ -1281,79 +1367,77 @@ pub fn render(
                                     .child(sec.title.clone()),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .children(sec.items.iter().take(8).enumerate().map(|(i, vid)| {
-                                let v_play = vid.clone();
-                                let art = card_thumbnail_url(&vid.thumbnail_url);
-                                let w = palette.well;
-                                let b = palette.border;
-                                let a = palette.accent;
-                                div()
-                                    .id(gpui::ElementId::Name(
-                                        format!("home-yt-{s_idx}-{i}").into(),
-                                    ))
-                                    .w(px(220.0))
-                                    .p_2()
-                                    .rounded(radius_lg)
-                                    .bg(bg_elevated)
-                                    .border_1()
-                                    .border_color(border)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(bg_hover))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        play_video(app, v_play.clone(), cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(116.0))
-                                            .rounded(px(6.0))
-                                            .overflow_hidden()
-                                            .bg(bg_well)
-                                            .map(|el| {
-                                                if let Some(url) = art {
-                                                    el.child(
-                                                        img(url)
-                                                            .size_full()
-                                                            .object_fit(ObjectFit::Cover)
-                                                            .with_loading(move || {
-                                                                loading::thumb_placeholder(
-                                                                    w,
-                                                                    b,
-                                                                    a,
-                                                                    IconName::Clapperboard,
-                                                                )
-                                                            }),
-                                                    )
-                                                } else {
-                                                    el
-                                                }
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg)
-                                            .truncate()
-                                            .child(vid.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(fg_muted)
-                                            .truncate()
-                                            .child(vid.channel.clone()),
-                                    )
-                            })),
-                    ),
+                    .child(div().flex().flex_wrap().gap(px(16.0)).children(
+                        sec.items.iter().take(8).enumerate().map(|(i, vid)| {
+                            let v_play = vid.clone();
+                            let art = video_thumb_url(&vid.thumbnail_url, scale);
+                            let w = palette.well;
+                            let b = palette.border;
+                            let a = palette.accent;
+                            div()
+                                .id(gpui::ElementId::Name(format!("home-yt-{s_idx}-{i}").into()))
+                                .w(px(220.0))
+                                .p(px(10.0))
+                                .rounded(radius_lg)
+                                .bg(bg_elevated)
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(card_hover_bg)
+                                        .border_color(border_strong)
+                                        .shadow(vec![card_hover_shadow(dark)])
+                                })
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    play_video(app, v_play.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .aspect_ratio(16.0 / 9.0)
+                                        .rounded(px(r_thumb))
+                                        .overflow_hidden()
+                                        .bg(bg_well)
+                                        .map(|el| {
+                                            if let Some(url) = art {
+                                                el.child(
+                                                    img(url)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover)
+                                                        .with_loading(move || {
+                                                            loading::thumb_placeholder(
+                                                                w,
+                                                                b,
+                                                                a,
+                                                                IconName::Clapperboard,
+                                                            )
+                                                        }),
+                                                )
+                                            } else {
+                                                el
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(vid.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg_muted)
+                                        .truncate()
+                                        .child(vid.channel.clone()),
+                                )
+                        }),
+                    )),
             );
         }
     }

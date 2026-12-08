@@ -9,7 +9,7 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 use crate::{
     app::UltraFastApp,
     components::{SHORTCUT_CONTEXT, loading},
-    http_client::image_url,
+    http_client::sized_cover_url,
     i18n::Text,
     icons::{IconName, icon},
     theme::RytmThemePalette,
@@ -34,8 +34,8 @@ const MOODS: &[(Option<&str>, &str, &str)] = &[
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -83,7 +83,12 @@ fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) 
     );
 }
 
-fn enqueue_track(app: &UltraFastApp, track: Track, play_next: bool, cx: &mut Context<UltraFastApp>) {
+fn enqueue_track(
+    app: &UltraFastApp,
+    track: Track,
+    play_next: bool,
+    cx: &mut Context<UltraFastApp>,
+) {
     let title = track.title.clone();
     let msg = if play_next {
         format!("{}: {title}", app.store.t("Up next", "次に再生"))
@@ -143,9 +148,10 @@ fn play_mix(app: &UltraFastApp, mix: PopularMix, cx: &mut Context<UltraFastApp>)
 
 pub fn render(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let scale = window.scale_factor();
     if app.store.discover.is_none() && !app.store.discover_loading {
         fetch_discover(app, cx);
     }
@@ -170,7 +176,12 @@ pub fn render(
     let active_mood = app.store.discover_mood.clone();
     let new_artists = app.store.discover_new_artists;
     let feed = app.store.discover.clone();
-    let current_id = app.store.playback.current_track.as_ref().map(|t| t.id.clone());
+    let current_id = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.id.clone());
 
     let excluded_note = feed
         .as_ref()
@@ -218,15 +229,10 @@ pub fn render(
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .child(app.store.t(
-                            "Break out of your loop with unheard cuts, seed-matched gems, and mood mixes",
-                            "未聴トラック・新規アーティスト・ムード別ミックスで新しい音楽に出会う",
-                        )),
-                ),
+                .child(div().text_xs().text_color(fg_muted).child(app.store.t(
+                    "Break out of your loop with unheard cuts, seed-matched gems, and mood mixes",
+                    "未聴トラック・新規アーティスト・ムード別ミックスで新しい音楽に出会う",
+                ))),
         )
         .child(
             div()
@@ -342,46 +348,47 @@ pub fn render(
         );
 
     // Mood chips
-    let mood_row = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1p5()
-        .children(MOODS.iter().enumerate().map(|(i, (mood_key, en, ja))| {
-            let selected = active_mood.as_deref() == *mood_key;
-            let mood_owned = mood_key.map(str::to_string);
-            let label = app.store.t(en, ja);
-            div()
-                .id(("discover-mood", i))
-                .key_context(SHORTCUT_CONTEXT)
-                .h(px(26.0))
-                .px_2p5()
-                .rounded_full()
-                .border_1()
-                .border_color(if selected { accent2 } else { border })
-                .bg(if selected {
-                    accent2.alpha(0.16)
-                } else {
-                    bg_elevated
-                })
-                .text_xs()
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected { accent2 } else { fg_sec })
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.store.discover_mood = mood_owned.clone();
-                    fetch_discover(app, cx);
-                    cx.notify();
-                }))
-                .child(label)
-        }));
+    let mood_row =
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .children(MOODS.iter().enumerate().map(|(i, (mood_key, en, ja))| {
+                let selected = active_mood.as_deref() == *mood_key;
+                let mood_owned = mood_key.map(str::to_string);
+                let label = app.store.t(en, ja);
+                div()
+                    .id(("discover-mood", i))
+                    .key_context(SHORTCUT_CONTEXT)
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if selected { accent2 } else { border })
+                    .bg(if selected {
+                        accent2.alpha(0.16)
+                    } else {
+                        bg_elevated
+                    })
+                    .text_xs()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected { accent2 } else { fg_sec })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover).text_color(fg))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.store.discover_mood = mood_owned.clone();
+                        fetch_discover(app, cx);
+                        cx.notify();
+                    }))
+                    .child(label)
+            }));
 
     let mut page = div()
         .id("discover-scroll")
@@ -402,13 +409,19 @@ pub fn render(
             phase,
             is_ja,
             &[
-                ("Digging up unheard gems for you…", "まだ見ぬ名曲を発掘しています…"),
-                ("Blending moods and taste bridges…", "ムードに合うミックスを組み立て中…"),
-                ("Almost ready to spin!", "まもなく一覧が届きます！"),
+                (
+                    "Digging up unheard gems for you…",
+                    "まだ見ぬ名曲を発掘しています…",
+                ),
+                (
+                    "Blending moods and taste bridges…",
+                    "ムードに合うミックスを組み立て中…",
+                ),
+                ("Almost ready to spin", "まもなく一覧が届きます"),
             ],
         );
         return page
-            .child(loading::loading_stage_card(
+            .child(loading::music_loading_card(
                 phase,
                 &palette,
                 app.store.t("Discovery Lab", "ディスカバリー・ラボ"),
@@ -421,23 +434,17 @@ pub fn render(
                     .bg(bg_elevated)
                     .border_1()
                     .border_color(border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .children((0..6).map(|idx| {
-                                loading::shimmer_rect(
-                                    phase,
-                                    idx as f32 * 0.45,
-                                    palette.panel,
-                                    palette.accent,
-                                    Some(320.0),
-                                    96.0,
-                                    8.0,
-                                )
-                            })),
-                    ),
+                    .child(div().flex().flex_wrap().gap_3().children((0..6).map(|_| {
+                        loading::shimmer_rect(
+                            phase,
+                            0.0,
+                            palette.panel,
+                            palette.panel,
+                            Some(320.0),
+                            96.0,
+                            8.0,
+                        )
+                    }))),
             );
     }
 
@@ -519,13 +526,11 @@ pub fn render(
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
-                                            .child(loading::bouncy_eq_bars(
+                                            .child(loading::music_wave_indicator(
                                                 app.store.anim_phase,
                                                 palette.accent,
-                                                palette.secondary_accent,
-                                                4,
-                                                22.0,
-                                                14.0,
+                                                44.0,
+                                                16.0,
                                             ))
                                             .child(
                                                 div()
@@ -574,211 +579,218 @@ pub fn render(
                         ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .children(data.tracks.into_iter().take(24).enumerate().map(|(i, item)| {
-                            let is_cur = current_id.as_deref() == Some(item.track.id.as_str());
-                            let art = image_url(&item.track.thumbnail_url);
-                            let t_play = item.track.clone();
-                            let t_next = item.track.clone();
-                            let t_queue = item.track.clone();
-                            let reason = item.reason;
-                            let seed_label = item.seed_label;
-                            let is_new = item.is_new_artist;
-                            let new_badge = app.store.t("NEW ARTIST", "新規");
+                    div().flex().flex_wrap().gap_3().children(
+                        data.tracks
+                            .into_iter()
+                            .take(24)
+                            .enumerate()
+                            .map(|(i, item)| {
+                                let is_cur = current_id.as_deref() == Some(item.track.id.as_str());
+                                let art = sized_cover_url(&item.track.thumbnail_url, 52.0, scale);
+                                let t_play = item.track.clone();
+                                let t_next = item.track.clone();
+                                let t_queue = item.track.clone();
+                                let reason = item.reason;
+                                let seed_label = item.seed_label;
+                                let is_new = item.is_new_artist;
+                                let new_badge = app.store.t("NEW ARTIST", "新規");
 
-                            div()
-                                .id(("discover-track-card", i))
-                                .key_context(SHORTCUT_CONTEXT)
-                                .w(px(316.0))
-                                .p_3()
-                                .rounded(radius_lg)
-                                .bg(bg_elevated)
-                                .border_1()
-                                .border_color(if is_cur { accent } else { border })
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_hover.alpha(0.75)))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    play_track(app, t_play.clone(), cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2p5()
-                                        .child(
-                                            div()
-                                                .w(px(52.0))
-                                                .h(px(52.0))
-                                                .flex_none()
-                                                .rounded(px(8.0))
-                                                .overflow_hidden()
-                                                .bg(bg_well)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .map(|el| {
-                                                    if let Some(url) = art {
-                                                        el.child(
-                                                            img(url)
-                                                                .size_full()
-                                                                .object_fit(ObjectFit::Cover),
-                                                        )
-                                                    } else {
-                                                        el.child(
-                                                            icon(IconName::Disc3)
-                                                                .size(px(18.0))
-                                                                .text_color(fg_muted),
-                                                        )
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(
+                                div()
+                                    .id(("discover-track-card", i))
+                                    .key_context(SHORTCUT_CONTEXT)
+                                    .w(px(316.0))
+                                    .p_3()
+                                    .rounded(radius_lg)
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(if is_cur { accent } else { border })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bg_hover.alpha(0.75)))
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        play_track(app, t_play.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .w(px(52.0))
+                                                    .h(px(52.0))
+                                                    .flex_none()
+                                                    .rounded(px(8.0))
+                                                    .overflow_hidden()
+                                                    .bg(bg_well)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .map(|el| {
+                                                        if let Some(url) = art {
+                                                            el.child(
+                                                                img(url)
+                                                                    .size_full()
+                                                                    .object_fit(ObjectFit::Cover),
+                                                            )
+                                                        } else {
+                                                            el.child(
+                                                                icon(IconName::Disc3)
+                                                                    .size(px(18.0))
+                                                                    .text_color(fg_muted),
+                                                            )
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(if is_cur {
+                                                                accent
+                                                            } else {
+                                                                fg
+                                                            })
+                                                            .truncate()
+                                                            .child(item.track.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(fg_muted)
+                                                            .truncate()
+                                                            .child(item.track.artist),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .id(("disc-next", i))
+                                                            .w(px(24.0))
+                                                            .h(px(24.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(bg_panel)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_color(fg_muted)
+                                                            .hover(|s| s.text_color(fg))
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |app, _, _, cx| {
+                                                                    enqueue_track(
+                                                                        app,
+                                                                        t_next.clone(),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                icon(IconName::CornerDownRight)
+                                                                    .size(px(12.0)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("disc-q", i))
+                                                            .w(px(24.0))
+                                                            .h(px(24.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(bg_panel)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_color(fg_muted)
+                                                            .hover(|s| s.text_color(fg))
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |app, _, _, cx| {
+                                                                    enqueue_track(
+                                                                        app,
+                                                                        t_queue.clone(),
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                icon(IconName::ListPlus)
+                                                                    .size(px(12.0)),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .when(is_new, |badges| {
+                                                badges.child(
                                                     div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if is_cur { accent } else { fg })
-                                                        .truncate()
-                                                        .child(item.track.title),
-                                                )
-                                                .child(
-                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(accent.alpha(0.18))
                                                         .text_xs()
-                                                        .text_color(fg_muted)
-                                                        .truncate()
-                                                        .child(item.track.artist),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .id(("disc-next", i))
-                                                        .w(px(24.0))
-                                                        .h(px(24.0))
-                                                        .rounded(px(5.0))
-                                                        .bg(bg_panel)
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_color(fg_muted)
-                                                        .hover(|s| s.text_color(fg))
-                                                        .on_mouse_down(
-                                                            gpui::MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |app, _, _, cx| {
-                                                                enqueue_track(
-                                                                    app,
-                                                                    t_next.clone(),
-                                                                    true,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            icon(IconName::CornerDownRight)
-                                                                .size(px(12.0)),
-                                                        ),
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(accent)
+                                                        .child(new_badge),
                                                 )
-                                                .child(
+                                            })
+                                            .when(!reason.is_empty(), |badges| {
+                                                badges.child(
                                                     div()
-                                                        .id(("disc-q", i))
-                                                        .w(px(24.0))
-                                                        .h(px(24.0))
-                                                        .rounded(px(5.0))
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
                                                         .bg(bg_panel)
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_color(fg_muted)
-                                                        .hover(|s| s.text_color(fg))
-                                                        .on_mouse_down(
-                                                            gpui::MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |app, _, _, cx| {
-                                                                enqueue_track(
-                                                                    app,
-                                                                    t_queue.clone(),
-                                                                    false,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            icon(IconName::ListPlus).size(px(12.0)),
-                                                        ),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_1()
-                                        .when(is_new, |badges| {
-                                            badges.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_full()
-                                                    .bg(accent.alpha(0.18))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(accent)
-                                                    .child(new_badge),
-                                            )
-                                        })
-                                        .when(!reason.is_empty(), |badges| {
-                                            badges.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_full()
-                                                    .bg(bg_panel)
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .text_xs()
-                                                    .text_color(fg_sec)
-                                                    .truncate()
-                                                    .child(reason),
-                                            )
-                                        })
-                                        .when_some(seed_label, |badges, seed| {
-                                            badges.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_full()
-                                                    .bg(accent2.alpha(0.14))
-                                                    .text_xs()
-                                                    .text_color(accent2)
-                                                    .truncate()
-                                                    .child(seed),
-                                            )
-                                        }),
-                                )
-                        })),
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .text_xs()
+                                                        .text_color(fg_sec)
+                                                        .truncate()
+                                                        .child(reason),
+                                                )
+                                            })
+                                            .when_some(seed_label, |badges, seed| {
+                                                badges.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(accent2.alpha(0.14))
+                                                        .text_xs()
+                                                        .text_color(accent2)
+                                                        .truncate()
+                                                        .child(seed),
+                                                )
+                                            }),
+                                    )
+                            }),
+                    ),
                 ),
         );
     }
@@ -801,118 +813,111 @@ pub fn render(
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg)
-                                .child(app.store.t("Mood & Discovery Mixes", "ムード・ディスカバリーミックス")),
+                                .child(
+                                    app.store.t(
+                                        "Mood & Discovery Mixes",
+                                        "ムード・ディスカバリーミックス",
+                                    ),
+                                ),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .children(data.mixes.into_iter().take(12).enumerate().map(|(i, mix)| {
-                            let art = image_url(&mix.thumbnail_url);
-                            let unheard = mix
-                                .unheard_ratio
-                                .map(|r| format!("{:.0}% new", (r * 100.0).clamp(0.0, 100.0)));
-                            let title = mix.title.clone();
-                            let sub = mix.subtitle.clone();
-                            let mood = mix.mood.clone();
-                            let mix_click = mix;
-                            div()
-                                .id(("discover-mix-card", i))
-                                .key_context(SHORTCUT_CONTEXT)
-                                .w(px(208.0))
-                                .p_2p5()
-                                .rounded(radius_lg)
-                                .bg(bg_elevated)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    play_mix(app, mix_click.clone(), cx);
-                                }))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w_full()
-                                        .h(px(130.0))
-                                        .rounded(px(6.0))
-                                        .overflow_hidden()
-                                        .bg(bg_well)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .map(|el| {
-                                            if let Some(url) = art {
-                                                el.child(
-                                                    img(url)
-                                                        .size_full()
-                                                        .object_fit(ObjectFit::Cover),
-                                                )
-                                            } else {
-                                                el.child(
-                                                    icon(IconName::Radio)
-                                                        .size(px(24.0))
-                                                        .text_color(fg_muted),
-                                                )
-                                            }
-                                        })
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom_2()
-                                                .right_2()
-                                                .w(px(28.0))
-                                                .h(px(28.0))
-                                                .rounded_full()
-                                                .bg(accent)
-                                                .text_color(on_accent)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(icon(IconName::Play).size(px(12.0))),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(fg_muted)
-                                        .truncate()
-                                        .child(sub),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.0))
-                                                .rounded_full()
-                                                .bg(accent2.alpha(0.16))
-                                                .text_xs()
-                                                .text_color(accent2)
-                                                .child(mood),
-                                        )
-                                        .when_some(unheard, |row, u| {
-                                            row.child(div().text_xs().text_color(accent).child(u))
-                                        }),
-                                )
-                        })),
-                ),
+                .child(div().flex().flex_wrap().gap_3().children(
+                    data.mixes.into_iter().take(12).enumerate().map(|(i, mix)| {
+                        let art = sized_cover_url(&mix.thumbnail_url, 188.0, scale);
+                        let unheard = mix
+                            .unheard_ratio
+                            .map(|r| format!("{:.0}% new", (r * 100.0).clamp(0.0, 100.0)));
+                        let title = mix.title.clone();
+                        let sub = mix.subtitle.clone();
+                        let mood = mix.mood.clone();
+                        let mix_click = mix;
+                        div()
+                            .id(("discover-mix-card", i))
+                            .key_context(SHORTCUT_CONTEXT)
+                            .w(px(208.0))
+                            .p_2p5()
+                            .rounded(radius_lg)
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bg_hover.alpha(0.75)).border_color(accent.alpha(0.6)))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                play_mix(app, mix_click.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .aspect_square()
+                                    .rounded(px(6.0))
+                                    .overflow_hidden()
+                                    .bg(bg_well)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .map(|el| {
+                                        if let Some(url) = art {
+                                            el.child(
+                                                img(url).size_full().object_fit(ObjectFit::Cover),
+                                            )
+                                        } else {
+                                            el.child(
+                                                icon(IconName::Radio)
+                                                    .size(px(24.0))
+                                                    .text_color(fg_muted),
+                                            )
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom_2()
+                                            .right_2()
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .rounded_full()
+                                            .bg(accent)
+                                            .text_color(on_accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(IconName::Play).size(px(12.0))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(fg_muted).truncate().child(sub))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(accent2.alpha(0.16))
+                                            .text_xs()
+                                            .text_color(accent2)
+                                            .child(mood),
+                                    )
+                                    .when_some(unheard, |row, u| {
+                                        row.child(div().text_xs().text_color(accent).child(u))
+                                    }),
+                            )
+                    }),
+                )),
         );
     }
 

@@ -5,23 +5,47 @@ use gpui::{
     Window, anchored, canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _, px, rgb, size,
 };
-use rytm_core::{AppAxis, PlaybackStatus, RepeatMode, SponsorSegment};
+use gpui_component::tooltip::Tooltip;
+use rytm_core::{AppAxis, PlaybackSnapshot, PlaybackStatus, RepeatMode, SponsorSegment, Track};
 use rytm_server::EnqueueRequest;
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{SHORTCUT_CONTEXT, loading},
-    http_client::image_url,
+    http_client::sized_cover_url,
     i18n::Text,
     icons::{IconName, icon},
     state::{MusicView, PlaybackCommand},
     theme::{RytmThemePalette, mix_accent},
 };
 
+pub(crate) fn next_queued_track(pb: &PlaybackSnapshot) -> Option<&Track> {
+    if let Some(next_id) = pb.next_track_id.as_deref()
+        && let Some(track) = pb.queue.items.iter().find(|t| t.id == next_id)
+    {
+        return Some(track);
+    }
+    if pb.queue.shuffle || pb.queue.items.is_empty() {
+        return None;
+    }
+    let current_idx = pb.queue.current_index.or_else(|| {
+        pb.current_track
+            .as_ref()
+            .and_then(|cur| pb.queue.items.iter().position(|t| t.id == cur.id))
+    })?;
+    if current_idx + 1 < pb.queue.items.len() {
+        pb.queue.items.get(current_idx + 1)
+    } else if pb.queue.repeat == RepeatMode::All && pb.queue.items.len() > 1 {
+        pb.queue.items.first()
+    } else {
+        None
+    }
+}
+
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -98,7 +122,11 @@ fn render_scrub_canvas(
         .playback
         .current_track
         .as_ref()
-        .map(|t| t.id.as_bytes().iter().fold(17u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64)))
+        .map(|t| {
+            t.id.as_bytes()
+                .iter()
+                .fold(17u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64))
+        })
         .or_else(|| {
             app.store.playback.current_video.as_ref().map(|v| {
                 v.id.as_bytes()
@@ -154,7 +182,12 @@ fn render_scrub_canvas(
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add((i as u64).wrapping_mul(1442695040888963407));
                 let norm = ((hash >> 33) as f32) / (u32::MAX as f32);
-                let amp = (0.25 + norm * 0.75) * if is_playing { 1.0 + spectrum_peak * 0.15 } else { 0.8 };
+                let amp = (0.25 + norm * 0.75)
+                    * if is_playing {
+                        1.0 + spectrum_peak * 0.15
+                    } else {
+                        0.8
+                    };
                 let bar_h = (amp * (h - 6.0)).clamp(3.0, h - 4.0);
                 let bx = bounds.origin.x + px(i as f32 * step + (step - bar_w) * 0.5);
                 let by = bounds.origin.y + px((h - bar_h) * 0.5);
@@ -218,15 +251,29 @@ fn render_scrub_canvas(
                     accent,
                 ));
             } else if is_loading {
-                let pos = (anim_phase * 0.72).rem_euclid(1.0);
-                let bounce = if pos < 0.5 { pos * 2.0 } else { (1.0 - pos) * 2.0 };
-                let pulse_w = (w * 0.24).clamp(24.0, w);
-                let px0 = f32::from(bounds.origin.x) + bounce * (w - pulse_w).max(0.0);
-                window.paint_quad(rounded_quad(
-                    Bounds::new(point(px(px0), rail_y), size(px(pulse_w), px(rail_h))),
-                    px(rail_h * 0.5),
-                    accent.alpha(0.85),
-                ));
+                let cycle = 2.8_f32;
+                let move_s = 1.6_f32;
+                let t = anim_phase.rem_euclid(cycle);
+                if t < move_s {
+                    let u = (t / move_s).clamp(0.0, 1.0);
+                    let eased = 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+                    let sweep_w = (w * 0.22).clamp(24.0, w);
+                    let px0 = f32::from(bounds.origin.x) - sweep_w + eased * (w + sweep_w);
+                    let clip_left = f32::from(bounds.origin.x);
+                    let clip_right = clip_left + w;
+                    let vis_left = px0.max(clip_left);
+                    let vis_right = (px0 + sweep_w).min(clip_right);
+                    if vis_right > vis_left {
+                        window.paint_quad(rounded_quad(
+                            Bounds::new(
+                                point(px(vis_left), rail_y),
+                                size(px(vis_right - vis_left), px(rail_h)),
+                            ),
+                            px(rail_h * 0.5),
+                            accent.alpha(0.55),
+                        ));
+                    }
+                }
             }
 
             // A-B Loop highlight + tick markers
@@ -248,7 +295,10 @@ fn render_scrub_canvas(
                 for frac in [a_frac, b_frac] {
                     window.paint_quad(rounded_quad(
                         Bounds::new(
-                            point(bounds.origin.x + px(frac * w - 1.0), bounds.origin.y + px(2.0)),
+                            point(
+                                bounds.origin.x + px(frac * w - 1.0),
+                                bounds.origin.y + px(2.0),
+                            ),
                             size(px(2.5), px(h - 4.0)),
                         ),
                         px(1.0),
@@ -258,7 +308,8 @@ fn render_scrub_canvas(
             }
 
             // Hover seek ghost hairline
-            if hovered && !dragging
+            if hovered
+                && !dragging
                 && let Some(hr) = hover_ratio
             {
                 let hx = bounds.origin.x + px(hr * w);
@@ -275,7 +326,8 @@ fn render_scrub_canvas(
             // Luminous playhead thumb
             if dur_ms > 0 {
                 let thumb_d = if hovered { 12.0 } else { 8.0 };
-                let cx_pos = bounds.origin.x + px((display_ratio * w).clamp(thumb_d * 0.5, w - thumb_d * 0.5));
+                let cx_pos = bounds.origin.x
+                    + px((display_ratio * w).clamp(thumb_d * 0.5, w - thumb_d * 0.5));
                 let cy_pos = bounds.origin.y + px(h * 0.5);
                 if hovered {
                     let halo_d = thumb_d + 6.0;
@@ -450,7 +502,8 @@ fn render_volume_canvas(
             let e_move = entity;
             let hb_move = hitbox;
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left) {
+                if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left)
+                {
                     return;
                 }
                 if !hb_move.is_hovered(window) || w <= 1.0 {
@@ -480,9 +533,10 @@ fn render_volume_canvas(
 
 pub fn render(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let scale = window.scale_factor();
     let palette = current_palette(app);
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
@@ -519,7 +573,9 @@ pub fn render(
         .as_ref()
         .map(|t| t.thumbnail_url.as_str())
         .or_else(|| current_video.as_ref().map(|v| v.thumbnail_url.as_str()))
-        .and_then(image_url);
+        .and_then(|raw| sized_cover_url(raw, 48.0, scale));
+    let next_tooltip =
+        next_queued_track(pb).map(|t| format!("{}: {}", app.store.t("Next", "次"), t.title));
     let media_id = current_track
         .as_ref()
         .map(|t| t.id.clone())
@@ -684,7 +740,11 @@ pub fn render(
                     .gap_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if axis == AppAxis::YouTube { accent } else { fg_sec })
+                    .text_color(if axis == AppAxis::YouTube {
+                        accent
+                    } else {
+                        fg_sec
+                    })
                     .cursor_pointer()
                     .hover(|s| s.bg(bg_hover).text_color(fg).border_color(border_strong))
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -828,15 +888,8 @@ pub fn render(
                             );
                         }))
                         .child(if is_playback_loading {
-                            loading::bouncy_eq_bars(
-                                anim_phase,
-                                palette.on_accent,
-                                palette.on_accent,
-                                3,
-                                18.0,
-                                14.0,
-                            )
-                            .into_any_element()
+                            loading::music_wave_indicator(anim_phase, palette.on_accent, 20.0, 12.0)
+                                .into_any_element()
                         } else {
                             icon(if is_playing {
                                 IconName::Pause
@@ -867,6 +920,11 @@ pub fn render(
                                 cx,
                             );
                         }))
+                        .when_some(next_tooltip, |btn, label| {
+                            btn.tooltip(move |window, cx| {
+                                Tooltip::new(label.clone()).build(window, cx)
+                            })
+                        })
                         .child(icon(IconName::SkipForward).size(px(16.0))),
                 )
                 .child(
@@ -954,7 +1012,11 @@ pub fn render(
                         .flex_none()
                         .text_xs()
                         .text_right()
-                        .text_color(if hover_pos_ms.is_some() { accent } else { fg_muted })
+                        .text_color(if hover_pos_ms.is_some() {
+                            accent
+                        } else {
+                            fg_muted
+                        })
                         .child(format_mmss(hover_pos_ms.unwrap_or(pos_ms))),
                 )
                 .child(render_scrub_canvas(app, &palette, cx))
@@ -1012,121 +1074,112 @@ pub fn render(
         )
         .when(speed_open, |wrap| {
             wrap.child(
-                div()
-                    .absolute()
-                    .bottom_full()
-                    .right_0()
-                    .child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::BottomRight)
-                                .offset(point(px(0.0), px(-8.0)))
-                                .snap_to_window_with_margin(px(10.0))
-                                .child(
-                                    div()
-                                        .id("dock-speed-popover")
-                                        .w(px(208.0))
-                                        .p_2p5()
-                                        .rounded(radius_lg)
-                                        .bg(bg_elevated)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .shadow_lg()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_mouse_down_out(cx.listener(|app, _, _, cx| {
-                                            app.store.speed_popover_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(fg)
-                                                .child(speed_title),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_1()
-                                                .children(
-                                                    [0.5f32, 0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0]
-                                                        .into_iter()
-                                                        .map(|preset| {
-                                                            let active = (rate - preset).abs() < 0.02;
-                                                            let label = format_rate(preset);
-                                                            div()
-                                                                .id(("speed-opt", (preset * 100.0) as usize))
-                                                                .w(px(58.0))
-                                                                .h(px(26.0))
-                                                                .rounded(radius_sm)
-                                                                .border_1()
-                                                                .border_color(if active {
-                                                                    accent
-                                                                } else {
-                                                                    border
-                                                                })
-                                                                .bg(if active {
-                                                                    accent.alpha(0.18)
-                                                                } else {
-                                                                    bg_panel
-                                                                })
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .text_xs()
-                                                                .font_weight(if active {
-                                                                    FontWeight::SEMIBOLD
-                                                                } else {
-                                                                    FontWeight::MEDIUM
-                                                                })
-                                                                .text_color(if active {
-                                                                    accent
-                                                                } else {
-                                                                    fg_sec
-                                                                })
-                                                                .cursor_pointer()
-                                                                .hover(|s| {
-                                                                    s.bg(bg_hover).text_color(fg)
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |app, _, _, cx| {
-                                                                        app.store.speed_popover_open =
-                                                                            false;
-                                                                        app.run_backend(
-                                                                            move |backend| async move {
-                                                                                backend
-                                                                                    .set_volume(
-                                                                                        None,
-                                                                                        None,
-                                                                                        Some(preset),
-                                                                                    )
-                                                                                    .await
-                                                                            },
-                                                                            |app, snap, _| {
-                                                                                app.store
-                                                                                    .set_playback(
-                                                                                        snap,
-                                                                                    );
-                                                                            },
-                                                                            cx,
-                                                                        );
-                                                                        cx.notify();
+                div().absolute().bottom_full().right_0().child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::BottomRight)
+                            .offset(point(px(0.0), px(-8.0)))
+                            .snap_to_window_with_margin(px(10.0))
+                            .child(
+                                div()
+                                    .id("dock-speed-popover")
+                                    .w(px(208.0))
+                                    .p_2p5()
+                                    .rounded(radius_lg)
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(border_strong)
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                        app.store.speed_popover_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(speed_title),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap_1().children(
+                                            [0.5f32, 0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0]
+                                                .into_iter()
+                                                .map(|preset| {
+                                                    let active = (rate - preset).abs() < 0.02;
+                                                    let label = format_rate(preset);
+                                                    div()
+                                                        .id((
+                                                            "speed-opt",
+                                                            (preset * 100.0) as usize,
+                                                        ))
+                                                        .w(px(58.0))
+                                                        .h(px(26.0))
+                                                        .rounded(radius_sm)
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            accent
+                                                        } else {
+                                                            border
+                                                        })
+                                                        .bg(if active {
+                                                            accent.alpha(0.18)
+                                                        } else {
+                                                            bg_panel
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_weight(if active {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if active {
+                                                            accent
+                                                        } else {
+                                                            fg_sec
+                                                        })
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(bg_hover).text_color(fg))
+                                                        .on_click(cx.listener(
+                                                            move |app, _, _, cx| {
+                                                                app.store.speed_popover_open =
+                                                                    false;
+                                                                app.run_backend(
+                                                                    move |backend| async move {
+                                                                        backend
+                                                                            .set_volume(
+                                                                                None,
+                                                                                None,
+                                                                                Some(preset),
+                                                                            )
+                                                                            .await
                                                                     },
-                                                                ))
-                                                                .child(label)
-                                                        }),
-                                                ),
+                                                                    |app, snap, _| {
+                                                                        app.store
+                                                                            .set_playback(snap);
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(label)
+                                                }),
                                         ),
-                                ),
-                        )
-                        .with_priority(20),
-                    ),
+                                    ),
+                            ),
+                    )
+                    .with_priority(20),
+                ),
             )
         });
 
@@ -1143,9 +1196,24 @@ pub fn render(
 
     let sleep_options: [(&'static str, &'static str, &'static str, Option<u32>); 5] = [
         ("sleep-off", app.store.t("Off", "オフ"), "off", None),
-        ("sleep-15", app.store.t("15 minutes", "15分"), "minutes", Some(15)),
-        ("sleep-30", app.store.t("30 minutes", "30分"), "minutes", Some(30)),
-        ("sleep-60", app.store.t("60 minutes", "60分"), "minutes", Some(60)),
+        (
+            "sleep-15",
+            app.store.t("15 minutes", "15分"),
+            "minutes",
+            Some(15),
+        ),
+        (
+            "sleep-30",
+            app.store.t("30 minutes", "30分"),
+            "minutes",
+            Some(30),
+        ),
+        (
+            "sleep-60",
+            app.store.t("60 minutes", "60分"),
+            "minutes",
+            Some(60),
+        ),
         (
             "sleep-eot",
             app.store.t("End of track", "この曲の終了時"),
@@ -1196,108 +1264,100 @@ pub fn render(
         )
         .when(sleep_open, |wrap| {
             wrap.child(
-                div()
-                    .absolute()
-                    .bottom_full()
-                    .right_0()
-                    .child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::BottomRight)
-                                .offset(point(px(0.0), px(-8.0)))
-                                .snap_to_window_with_margin(px(10.0))
-                                .child(
-                                    div()
-                                        .id("dock-sleep-popover")
-                                        .w(px(188.0))
-                                        .p_2p5()
-                                        .rounded(radius_lg)
-                                        .bg(bg_elevated)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .shadow_lg()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_mouse_down_out(cx.listener(|app, _, _, cx| {
-                                            app.store.sleep_popover_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(
+                div().absolute().bottom_full().right_0().child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::BottomRight)
+                            .offset(point(px(0.0), px(-8.0)))
+                            .snap_to_window_with_margin(px(10.0))
+                            .child(
+                                div()
+                                    .id("dock-sleep-popover")
+                                    .w(px(188.0))
+                                    .p_2p5()
+                                    .rounded(radius_lg)
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(border_strong)
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                        app.store.sleep_popover_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .pb_1()
+                                            .mb_1()
+                                            .border_b_1()
+                                            .border_color(border)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child(sleep_title),
+                                            )
+                                            .when_some(sleep_badge, |hdr, b| {
+                                                hdr.child(
+                                                    div().text_xs().text_color(accent).child(b),
+                                                )
+                                            }),
+                                    )
+                                    .children(sleep_options.into_iter().map(
+                                        |(id, label, mode, mins)| {
+                                            let active = (!sleep_timer.active && mode == "off")
+                                                || (sleep_timer.active
+                                                    && sleep_timer.mode == mode
+                                                    && mins.is_none());
                                             div()
+                                                .id(id)
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(radius_sm)
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .pb_1()
-                                                .mb_1()
-                                                .border_b_1()
-                                                .border_color(border)
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(fg)
-                                                        .child(sleep_title),
-                                                )
-                                                .when_some(sleep_badge, |hdr, b| {
-                                                    hdr.child(
-                                                        div().text_xs().text_color(accent).child(b),
-                                                    )
-                                                }),
-                                        )
-                                        .children(sleep_options.into_iter().map(
-                                            |(id, label, mode, mins)| {
-                                                let active = (!sleep_timer.active && mode == "off")
-                                                    || (sleep_timer.active
-                                                        && sleep_timer.mode == mode
-                                                        && mins.is_none());
-                                                div()
-                                                    .id(id)
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded(radius_sm)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .text_xs()
-                                                    .text_color(if active { accent } else { fg_sec })
-                                                    .bg(if active {
-                                                        accent.alpha(0.14)
-                                                    } else {
-                                                        gpui::transparent_black().into()
-                                                    })
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(bg_hover).text_color(fg))
-                                                    .on_click(cx.listener(
-                                                        move |app, _, _, cx| {
-                                                            app.store.sleep_popover_open = false;
-                                                            let mode_str = mode.to_string();
-                                                            app.run_backend(
-                                                                move |backend| async move {
-                                                                    backend
-                                                                        .set_sleep_timer(
-                                                                            mode_str, mins,
-                                                                        )
-                                                                        .await
-                                                                },
-                                                                |app, status, _| {
-                                                                    app.store.sleep_timer = status;
-                                                                },
-                                                                cx,
-                                                            );
-                                                            cx.notify();
+                                                .text_xs()
+                                                .text_color(if active { accent } else { fg_sec })
+                                                .bg(if active {
+                                                    accent.alpha(0.14)
+                                                } else {
+                                                    gpui::transparent_black().into()
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(bg_hover).text_color(fg))
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    app.store.sleep_popover_open = false;
+                                                    let mode_str = mode.to_string();
+                                                    app.run_backend(
+                                                        move |backend| async move {
+                                                            backend
+                                                                .set_sleep_timer(mode_str, mins)
+                                                                .await
                                                         },
-                                                    ))
-                                                    .child(label)
-                                            },
-                                        )),
-                                ),
-                        )
-                        .with_priority(20),
-                    ),
+                                                        |app, status, _| {
+                                                            app.store.sleep_timer = status;
+                                                        },
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        },
+                                    )),
+                            ),
+                    )
+                    .with_priority(20),
+                ),
             )
         });
 

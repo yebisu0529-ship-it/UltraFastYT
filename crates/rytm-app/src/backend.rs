@@ -261,7 +261,10 @@ struct UpdateOperation<'a>(&'a RwLock<UpdateStatus>);
 impl Drop for UpdateOperation<'_> {
     fn drop(&mut self) {
         let mut status = self.0.write();
-        if matches!(status.state.as_str(), "checking" | "downloading" | "verifying") {
+        if matches!(
+            status.state.as_str(),
+            "checking" | "downloading" | "verifying"
+        ) {
             status.state = "error".into();
             status.message = None;
             status.error = Some("The update operation was interrupted.".into());
@@ -323,8 +326,12 @@ impl LiveBackend {
             config.youtube_axis_enabled = false;
         }
 
-        std::fs::create_dir_all(&data_dir)
-            .map_err(|e| format!("failed to create data directory {}: {e}", data_dir.display()))?;
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            format!(
+                "failed to create data directory {}: {e}",
+                data_dir.display()
+            )
+        })?;
 
         let db_path = data_dir.join("library.db");
         let db = LibraryDb::open(&db_path)
@@ -343,41 +350,41 @@ impl LiveBackend {
         let ai_settings = load_ai_settings(&data_dir);
 
         let innertube = Arc::new(build_innertube(&config));
-        let (restored_session, initial_account_status) = match rytm_win::dpapi::load_encrypted_session(&data_dir) {
-            Ok(Some(bytes)) => match serde_json::from_slice::<YouTubeAuthSession>(&bytes) {
-                Ok(session) if session.is_authenticated() => {
-                    innertube.set_auth(Some(session.clone()));
-                    let provisional = AccountStatus {
-                        signed_in: true,
-                        auth_source: "dpapi_restoring".to_string(),
-                        ..Default::default()
-                    };
-                    (Some(session), provisional)
-                }
-                Ok(_) => {
-                    tracing::warn!("stored DPAPI session contained no valid SAPISID cookies");
-                    (None, AccountStatus::default())
-                }
+        let (restored_session, initial_account_status) =
+            match rytm_win::dpapi::load_encrypted_session(&data_dir) {
+                Ok(Some(bytes)) => match serde_json::from_slice::<YouTubeAuthSession>(&bytes) {
+                    Ok(session) if session.is_authenticated() => {
+                        innertube.set_auth(Some(session.clone()));
+                        let provisional = AccountStatus {
+                            signed_in: true,
+                            auth_source: "dpapi_restoring".to_string(),
+                            ..Default::default()
+                        };
+                        (Some(session), provisional)
+                    }
+                    Ok(_) => {
+                        tracing::warn!("stored DPAPI session contained no valid SAPISID cookies");
+                        (None, AccountStatus::default())
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to deserialize restored DPAPI session");
+                        (None, AccountStatus::default())
+                    }
+                },
+                Ok(None) => (None, AccountStatus::default()),
                 Err(err) => {
-                    tracing::warn!(error = %err, "failed to deserialize restored DPAPI session");
+                    tracing::warn!(error = %err, "failed to load encrypted DPAPI session; starting signed out");
                     (None, AccountStatus::default())
                 }
-            },
-            Ok(None) => (None, AccountStatus::default()),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to load encrypted DPAPI session; starting signed out");
-                (None, AccountStatus::default())
-            }
-        };
+            };
 
         let audio = AudioEngine::new();
         audio.set_eq(config.eq.clone());
         let native_enabled = !web_only && config.audio_engine.eq_ignore_ascii_case("native");
         if native_enabled && (config.audio_output_device.is_some() || config.wasapi_exclusive) {
-            if let Err(err) = audio.set_output_device(
-                config.audio_output_device.clone(),
-                config.wasapi_exclusive,
-            ) {
+            if let Err(err) =
+                audio.set_output_device(config.audio_output_device.clone(), config.wasapi_exclusive)
+            {
                 tracing::warn!(error = %err, "failed to apply configured audio output device at startup");
             }
         }
@@ -870,16 +877,19 @@ impl LiveBackend {
             return false;
         }
         tracing::info!("restored DPAPI YouTube Music session expired; clearing auth state");
-        let deleted = match rytm_win::dpapi::delete_encrypted_session_if(
-            &self.inner.data_dir,
-            |bytes| serde_json::from_slice::<YouTubeAuthSession>(bytes).ok().as_ref() == restored_session,
-        ) {
-            Ok(deleted) => deleted,
-            Err(error) => {
-                tracing::warn!(%error, "failed checking or deleting expired encrypted session");
-                false
-            }
-        };
+        let deleted =
+            match rytm_win::dpapi::delete_encrypted_session_if(&self.inner.data_dir, |bytes| {
+                serde_json::from_slice::<YouTubeAuthSession>(bytes)
+                    .ok()
+                    .as_ref()
+                    == restored_session
+            }) {
+                Ok(deleted) => deleted,
+                Err(error) => {
+                    tracing::warn!(%error, "failed checking or deleting expired encrypted session");
+                    false
+                }
+            };
         self.apply_auth_session(None);
         self.innertube().set_premium(false);
         let signed_out = AccountStatus::default();
@@ -921,7 +931,8 @@ impl LiveBackend {
                 if self.auth_epoch() != start_epoch {
                     return;
                 }
-                let still_restoring = self.inner.account_status.read().auth_source == "dpapi_restoring";
+                let still_restoring =
+                    self.inner.account_status.read().auth_source == "dpapi_restoring";
                 if still_restoring && self.innertube().is_authenticated() {
                     self.innertube().set_premium(false);
                     let fallback = AccountStatus {
@@ -996,7 +1007,9 @@ impl LiveBackend {
         self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
         self.reset_music_recovery();
         self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
-        self.inner.pending_pause_while_loading.store(false, Ordering::Release);
+        self.inner
+            .pending_pause_while_loading
+            .store(false, Ordering::Release);
         self.inner.audio.stop();
         *self.inner.audio_media_id.write() = None;
         *self.inner.video_mode.write() = None;
@@ -1278,7 +1291,7 @@ impl LiveBackend {
                         if b > a
                             && !pause_enforced
                             && metrics.status == PlaybackStatus::Playing
-                            && metrics.position_ms >= b
+                            && metrics.raw_position_ms >= b
                         {
                             ab_wrap_to = Some(a);
                             player.snapshot.position_ms = a;
@@ -1292,9 +1305,11 @@ impl LiveBackend {
                         }
                     } else {
                         let play_gen = self.inner.play_generation.load(Ordering::Acquire);
-                        let should_handle =
-                            self.inner.last_error_handled_gen.swap(play_gen, Ordering::AcqRel)
-                                != play_gen;
+                        let should_handle = self
+                            .inner
+                            .last_error_handled_gen
+                            .swap(play_gen, Ordering::AcqRel)
+                            != play_gen;
                         if player.snapshot.status != metrics.status {
                             if let PlaybackStatus::Error(ref msg) = metrics.status {
                                 error_toast = Some(msg.clone());
@@ -1396,23 +1411,25 @@ impl LiveBackend {
                         if sponsors.media_id == media_id {
                             if let Some(seg) = rytm_services::find_active_segment(
                                 &sponsors.segments,
-                                metrics.position_ms,
+                                metrics.raw_position_ms,
                             ) {
                                 let target_ms = rytm_services::sponsorblock::skip_target_ms(
                                     &sponsors.segments,
-                                    metrics.position_ms,
+                                    metrics.raw_position_ms,
                                 )
                                 .unwrap_or(seg.end_ms);
-                                if target_ms > metrics.position_ms + 250
+                                if target_ms > metrics.raw_position_ms + 250
                                     && !sponsors.skipped_uuids.contains(&seg.uuid)
                                 {
                                     let category = seg.category.clone();
-                                    let saved_ms = target_ms.saturating_sub(metrics.position_ms);
+                                    let saved_ms =
+                                        target_ms.saturating_sub(metrics.raw_position_ms);
                                     let covered_uuids: Vec<String> = sponsors
                                         .segments
                                         .iter()
                                         .filter(|s| {
-                                            s.start_ms < target_ms && s.end_ms > metrics.position_ms
+                                            s.start_ms < target_ms
+                                                && s.end_ms > metrics.raw_position_ms
                                         })
                                         .map(|s| s.uuid.clone())
                                         .collect();
@@ -1496,7 +1513,10 @@ impl LiveBackend {
                         bg.inner.eof_in_flight.store(false, Ordering::Release);
                     });
                 } else {
-                    self.inner.player.write().set_status(PlaybackStatus::Stopped);
+                    self.inner
+                        .player
+                        .write()
+                        .set_status(PlaybackStatus::Stopped);
                     if self.disarm_end_of_track_sleep_timer() {
                         self.inner.audio.set_sleep_fade_gain(1.0);
                         self.emit_ws(WsEvent::Toast {
@@ -1524,7 +1544,8 @@ impl LiveBackend {
                 let snap = self.current_snapshot();
                 self.refresh_smtc_state(&snap);
                 self.maybe_update_discord(&snap);
-                if state_changed || (metrics.status == PlaybackStatus::Playing && tick_count % 10 == 0)
+                if state_changed
+                    || (metrics.status == PlaybackStatus::Playing && tick_count % 10 == 0)
                 {
                     self.emit_ws(WsEvent::State(snap));
                 }
@@ -1564,7 +1585,11 @@ impl LiveBackend {
             Some(Some(gain)) => {
                 self.inner.audio.set_sleep_fade_gain(gain);
                 let status = self.compute_sleep_status();
-                let key = (status.mode.clone(), status.remaining_ms / 1000, status.fading);
+                let key = (
+                    status.mode.clone(),
+                    status.remaining_ms / 1000,
+                    status.fading,
+                );
                 let should_emit = {
                     let mut last = self.inner.last_sleep_emit.lock();
                     if last.as_ref() != Some(&key) {
@@ -1661,7 +1686,11 @@ impl LiveBackend {
         if listen_ms == 0 {
             return;
         }
-        match self.inner.db.update_latest_play_listen_ms(&track.id, listen_ms) {
+        match self
+            .inner
+            .db
+            .update_latest_play_listen_ms(&track.id, listen_ms)
+        {
             Ok(true) => {}
             Ok(false) | Err(_) => {
                 let _ = self.inner.db.record_play(track, listen_ms);
@@ -1745,7 +1774,8 @@ impl LiveBackend {
                     if !sleep_triggered {
                         let _ = self.inner.db.record_play(&track, 0);
                     }
-                    let thumb = (!track.thumbnail_url.is_empty()).then(|| track.thumbnail_url.clone());
+                    let thumb =
+                        (!track.thumbnail_url.is_empty()).then(|| track.thumbnail_url.clone());
                     self.spawn_palette_update(track.id.clone(), thumb);
                     if track.source != MediaSource::Local
                         && self.inner.config.read().sponsorblock_music_skip
@@ -1767,7 +1797,8 @@ impl LiveBackend {
         }
         let is_music_axis_or_bg = {
             let axis = self.inner.player.read().snapshot.axis;
-            axis == AppAxis::Music || (axis == AppAxis::YouTube && self.inner.video_mode.read().is_none())
+            axis == AppAxis::Music
+                || (axis == AppAxis::YouTube && self.inner.video_mode.read().is_none())
         };
         if !is_music_axis_or_bg {
             return;
@@ -1788,7 +1819,11 @@ impl LiveBackend {
             if prepared.as_deref() == Some(next_track.id.as_str()) {
                 return;
             }
-            if self.inner.gapless_prepare_in_flight.swap(true, Ordering::AcqRel) {
+            if self
+                .inner
+                .gapless_prepare_in_flight
+                .swap(true, Ordering::AcqRel)
+            {
                 return;
             }
             *prepared = Some(next_track.id.clone());
@@ -1836,7 +1871,9 @@ impl LiveBackend {
                         tracing::debug!(track_id = %next_id, error = %err, "gapless prepare local next failed");
                     }
                 }
-                bg.inner.gapless_prepare_in_flight.store(false, Ordering::Release);
+                bg.inner
+                    .gapless_prepare_in_flight
+                    .store(false, Ordering::Release);
                 return;
             }
 
@@ -1854,7 +1891,9 @@ impl LiveBackend {
                         tracing::debug!(track_id = %next_id, error = %err, "gapless prepare cached next failed");
                     }
                 }
-                bg.inner.gapless_prepare_in_flight.store(false, Ordering::Release);
+                bg.inner
+                    .gapless_prepare_in_flight
+                    .store(false, Ordering::Release);
                 return;
             }
 
@@ -1880,7 +1919,9 @@ impl LiveBackend {
                     tracing::debug!(track_id = %next_id, error = %err, "gapless pre-resolve failed");
                 }
             }
-            bg.inner.gapless_prepare_in_flight.store(false, Ordering::Release);
+            bg.inner
+                .gapless_prepare_in_flight
+                .store(false, Ordering::Release);
         });
     }
 
@@ -1941,7 +1982,8 @@ impl LiveBackend {
 
     fn should_use_synced_cinema_audio(&self) -> bool {
         self.inner.native_gpui_shell.load(Ordering::Acquire)
-            || (!self.should_use_browser_audio() && self.inner.config.read().video_sync_native_audio)
+            || (!self.should_use_browser_audio()
+                && self.inner.config.read().video_sync_native_audio)
     }
 
     fn is_native_playback_active(&self, axis: AppAxis) -> bool {
@@ -2032,12 +2074,7 @@ impl LiveBackend {
 
     fn hydrate_track(&self, track: &mut Track) {
         track.is_liked = self.inner.db.is_liked(&track.id).unwrap_or(false);
-        track.is_cached = self
-            .inner
-            .cache
-            .read()
-            .get_cached_file(&track.id)
-            .is_some();
+        track.is_cached = self.inner.cache.read().get_cached_file(&track.id).is_some();
     }
 
     fn hydrate_tracks(&self, tracks: &mut [Track]) {
@@ -2053,6 +2090,7 @@ impl LiveBackend {
             let player = self.inner.player.read();
             let mut snap = player.snapshot.clone();
             snap.next_track_id = player.peek_next().map(|track| track.id);
+            snap.prev_track_id = player.peek_prev().map(|track| track.id);
             snap
         };
         let native = self.should_use_native_audio();
@@ -2109,8 +2147,7 @@ impl LiveBackend {
                     guard.title = track.title.clone();
                     guard.artist = Some(track.artist.clone()).filter(|s| !s.is_empty());
                     guard.album = track.album.clone();
-                    guard.cover_url =
-                        Some(track.thumbnail_url.clone()).filter(|s| !s.is_empty());
+                    guard.cover_url = Some(track.thumbnail_url.clone()).filter(|s| !s.is_empty());
                     guard.duration_ms = (snap.duration_ms > 0).then_some(snap.duration_ms);
                 } else {
                     guard.media_id = None;
@@ -2127,8 +2164,7 @@ impl LiveBackend {
                     guard.title = video.title.clone();
                     guard.artist = Some(video.channel.clone()).filter(|s| !s.is_empty());
                     guard.album = Some("YouTube".to_string());
-                    guard.cover_url =
-                        Some(video.thumbnail_url.clone()).filter(|s| !s.is_empty());
+                    guard.cover_url = Some(video.thumbnail_url.clone()).filter(|s| !s.is_empty());
                     guard.duration_ms = (snap.duration_ms > 0).then_some(snap.duration_ms);
                 } else {
                     guard.media_id = None;
@@ -2255,12 +2291,16 @@ impl LiveBackend {
                 let matches_current = {
                     let mut player = bg.inner.player.write();
                     let active_id = match player.snapshot.axis {
-                        AppAxis::Music => {
-                            player.snapshot.current_track.as_ref().map(|t| t.id.as_str())
-                        }
-                        AppAxis::YouTube => {
-                            player.snapshot.current_video.as_ref().map(|v| v.id.as_str())
-                        }
+                        AppAxis::Music => player
+                            .snapshot
+                            .current_track
+                            .as_ref()
+                            .map(|t| t.id.as_str()),
+                        AppAxis::YouTube => player
+                            .snapshot
+                            .current_video
+                            .as_ref()
+                            .map(|v| v.id.as_str()),
                     };
                     if active_id == Some(id.as_str()) {
                         player.set_palette(palette);
@@ -2413,174 +2453,180 @@ impl LiveBackend {
         resume_pos_ms: u64,
     ) -> BoxedFut<'_, ()> {
         Box::pin(async move {
-        if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
-            return;
-        }
-
-        if failed_track.source != MediaSource::Local && resume_pos_ms >= 2_000 {
-            let should_retry = {
-                let mut retry = self.inner.midtrack_retry.lock();
-                let available = retry
-                    .as_ref()
-                    .is_none_or(|attempt| attempt.media_id != failed_track.id);
-                if available {
-                    *retry = Some(MidtrackRetry {
-                        media_id: failed_track.id.clone(),
-                        position_ms: resume_pos_ms,
-                    });
-                }
-                available
-            };
-            if should_retry {
-                self.emit_ws(WsEvent::Toast {
-                    level: "info".to_string(),
-                    message: "Reconnecting audio stream…".to_string(),
-                });
-                self.start_music_track_inner(
-                    failed_track,
-                    MusicStart::Recovery {
-                        position_ms: resume_pos_ms,
-                        play_gen,
-                    },
-                    allow_counterpart,
-                )
-                .await;
+            if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
                 return;
             }
-        }
 
-        if failed_track.source != MediaSource::Local
-            && !self.innertube().is_premium()
-            && Self::is_unplayable_failure(&err_msg)
-        {
-            self.inner
-                .unplayable_ids
-                .write()
-                .insert(failed_track.id.clone());
-        }
-
-        if allow_counterpart
-            && failed_track.source != MediaSource::Local
-            && !failed_track.title.trim().is_empty()
-        {
-            let query = if failed_track.artist.trim().is_empty()
-                || failed_track.artist.eq_ignore_ascii_case("YouTube Music")
-            {
-                failed_track.title.trim().to_string()
-            } else {
-                format!(
-                    "{} {}",
-                    failed_track.title.trim(),
-                    failed_track.artist.trim()
-                )
-            };
-            if let Ok(results) = self.innertube().music_search(&query).await {
-                if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
-                    return;
-                }
-                let is_premium = self.innertube().is_premium();
-                let candidate = {
-                    let unplayable = self.inner.unplayable_ids.read();
-                    results.tracks.into_iter().find(|t| {
-                        t.id != failed_track.id && (is_premium || !unplayable.contains(&t.id))
-                    })
-                };
-                if let Some(mut alt) = candidate {
-                    self.hydrate_track(&mut alt);
-                    {
-                        let mut player = self.inner.player.write();
-                        if let Some(idx) = player.snapshot.queue.current_index {
-                            if player
-                                .snapshot
-                                .queue
-                                .items
-                                .get(idx)
-                                .is_some_and(|t| t.id == failed_track.id)
-                            {
-                                player.snapshot.queue.items[idx] = alt.clone();
-                            }
-                        }
-                        player.snapshot.current_track = Some(alt.clone());
-                        player.snapshot.duration_ms = alt.duration_ms;
+            if failed_track.source != MediaSource::Local && resume_pos_ms >= 2_000 {
+                let should_retry = {
+                    let mut retry = self.inner.midtrack_retry.lock();
+                    let available = retry
+                        .as_ref()
+                        .is_none_or(|attempt| attempt.media_id != failed_track.id);
+                    if available {
+                        *retry = Some(MidtrackRetry {
+                            media_id: failed_track.id.clone(),
+                            position_ms: resume_pos_ms,
+                        });
                     }
-                    self.persist_queue_best_effort();
+                    available
+                };
+                if should_retry {
                     self.emit_ws(WsEvent::Toast {
                         level: "info".to_string(),
-                        message: format!("Playing alternate version: {}", alt.title),
+                        message: "Reconnecting audio stream…".to_string(),
                     });
-                    self.start_music_track_inner(alt, MusicStart::Requested(Some(0)), false)
-                        .await;
+                    self.start_music_track_inner(
+                        failed_track,
+                        MusicStart::Recovery {
+                            position_ms: resume_pos_ms,
+                            play_gen,
+                        },
+                        allow_counterpart,
+                    )
+                    .await;
                     return;
                 }
             }
-        }
 
-        if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
-            return;
-        }
-
-        let fails = self
-            .inner
-            .consecutive_skip_failures
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
-        if fails >= MAX_CONSECUTIVE_SKIP_FAILURES {
-            self.inner
-                .consecutive_skip_failures
-                .store(0, Ordering::Release);
-            self.inner
-                .pending_pause_while_loading
-                .store(false, Ordering::Release);
-            self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
-            self.reset_music_recovery();
-            self.inner.audio.stop();
-            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-            *self.inner.audio_media_id.write() = None;
-            self.inner.player.write().set_status(PlaybackStatus::Stopped);
-            self.emit_ws(WsEvent::Toast {
-                level: "warn".to_string(),
-                message: "Stopped playback after 5 consecutive unplayable tracks.".to_string(),
-            });
-            let snap = self.current_snapshot();
-            self.refresh_smtc_state(&snap);
-            self.maybe_update_discord(&snap);
-            self.emit_ws(WsEvent::State(snap));
-            return;
-        }
-
-        let next_track = {
-            let mut player = self.inner.player.write();
-            match player.next() {
-                Advance::Advanced => player.snapshot.current_track.clone(),
-                Advance::Restarted | Advance::Stopped => None,
+            if failed_track.source != MediaSource::Local
+                && !self.innertube().is_premium()
+                && Self::is_unplayable_failure(&err_msg)
+            {
+                self.inner
+                    .unplayable_ids
+                    .write()
+                    .insert(failed_track.id.clone());
             }
-        };
 
-        if let Some(next) = next_track {
-            self.persist_queue_best_effort();
-            self.emit_ws(WsEvent::Toast {
-                level: "warn".to_string(),
-                message: format!("Skipped unplayable track: {}", failed_track.title),
-            });
-            self.start_music_track(next, Some(0)).await;
-        } else {
-            self.inner
+            if allow_counterpart
+                && failed_track.source != MediaSource::Local
+                && !failed_track.title.trim().is_empty()
+            {
+                let query = if failed_track.artist.trim().is_empty()
+                    || failed_track.artist.eq_ignore_ascii_case("YouTube Music")
+                {
+                    failed_track.title.trim().to_string()
+                } else {
+                    format!(
+                        "{} {}",
+                        failed_track.title.trim(),
+                        failed_track.artist.trim()
+                    )
+                };
+                if let Ok(results) = self.innertube().music_search(&query).await {
+                    if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                        return;
+                    }
+                    let is_premium = self.innertube().is_premium();
+                    let candidate = {
+                        let unplayable = self.inner.unplayable_ids.read();
+                        results.tracks.into_iter().find(|t| {
+                            t.id != failed_track.id && (is_premium || !unplayable.contains(&t.id))
+                        })
+                    };
+                    if let Some(mut alt) = candidate {
+                        self.hydrate_track(&mut alt);
+                        {
+                            let mut player = self.inner.player.write();
+                            if let Some(idx) = player.snapshot.queue.current_index {
+                                if player
+                                    .snapshot
+                                    .queue
+                                    .items
+                                    .get(idx)
+                                    .is_some_and(|t| t.id == failed_track.id)
+                                {
+                                    player.snapshot.queue.items[idx] = alt.clone();
+                                }
+                            }
+                            player.snapshot.current_track = Some(alt.clone());
+                            player.snapshot.duration_ms = alt.duration_ms;
+                        }
+                        self.persist_queue_best_effort();
+                        self.emit_ws(WsEvent::Toast {
+                            level: "info".to_string(),
+                            message: format!("Playing alternate version: {}", alt.title),
+                        });
+                        self.start_music_track_inner(alt, MusicStart::Requested(Some(0)), false)
+                            .await;
+                        return;
+                    }
+                }
+            }
+
+            if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                return;
+            }
+
+            let fails = self
+                .inner
                 .consecutive_skip_failures
-                .store(0, Ordering::Release);
-            self.inner
-                .pending_pause_while_loading
-                .store(false, Ordering::Release);
-            self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
-            self.reset_music_recovery();
-            self.inner.audio.stop();
-            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-            *self.inner.audio_media_id.write() = None;
-            self.inner.player.write().set_status(PlaybackStatus::Stopped);
-            let snap = self.current_snapshot();
-            self.refresh_smtc_state(&snap);
-            self.maybe_update_discord(&snap);
-            self.emit_ws(WsEvent::State(snap));
-        }
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            if fails >= MAX_CONSECUTIVE_SKIP_FAILURES {
+                self.inner
+                    .consecutive_skip_failures
+                    .store(0, Ordering::Release);
+                self.inner
+                    .pending_pause_while_loading
+                    .store(false, Ordering::Release);
+                self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+                self.reset_music_recovery();
+                self.inner.audio.stop();
+                *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+                *self.inner.audio_media_id.write() = None;
+                self.inner
+                    .player
+                    .write()
+                    .set_status(PlaybackStatus::Stopped);
+                self.emit_ws(WsEvent::Toast {
+                    level: "warn".to_string(),
+                    message: "Stopped playback after 5 consecutive unplayable tracks.".to_string(),
+                });
+                let snap = self.current_snapshot();
+                self.refresh_smtc_state(&snap);
+                self.maybe_update_discord(&snap);
+                self.emit_ws(WsEvent::State(snap));
+                return;
+            }
+
+            let next_track = {
+                let mut player = self.inner.player.write();
+                match player.next() {
+                    Advance::Advanced => player.snapshot.current_track.clone(),
+                    Advance::Restarted | Advance::Stopped => None,
+                }
+            };
+
+            if let Some(next) = next_track {
+                self.persist_queue_best_effort();
+                self.emit_ws(WsEvent::Toast {
+                    level: "warn".to_string(),
+                    message: format!("Skipped unplayable track: {}", failed_track.title),
+                });
+                self.start_music_track(next, Some(0)).await;
+            } else {
+                self.inner
+                    .consecutive_skip_failures
+                    .store(0, Ordering::Release);
+                self.inner
+                    .pending_pause_while_loading
+                    .store(false, Ordering::Release);
+                self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+                self.reset_music_recovery();
+                self.inner.audio.stop();
+                *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+                *self.inner.audio_media_id.write() = None;
+                self.inner
+                    .player
+                    .write()
+                    .set_status(PlaybackStatus::Stopped);
+                let snap = self.current_snapshot();
+                self.refresh_smtc_state(&snap);
+                self.maybe_update_discord(&snap);
+                self.emit_ws(WsEvent::State(snap));
+            }
         })
     }
 
@@ -2626,303 +2672,313 @@ impl LiveBackend {
                     (play_gen + 1, position_ms, true)
                 }
             };
-        self.inner
-            .current_play_allow_counterpart
-            .store(allow_counterpart, Ordering::Release);
-        self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
-        self.inner.audio.cancel_next();
-        *self.inner.gapless_prepared_id.lock() = None;
-        *self.inner.video_mode.write() = None;
-        self.hydrate_track(&mut track);
-
-        let thumb_url = (!track.thumbnail_url.is_empty()).then(|| track.thumbnail_url.clone());
-
-        {
-            let mut sponsors = self.inner.active_sponsors.write();
-            sponsors.media_id = track.id.clone();
-            sponsors.segments.clear();
-            sponsors.skipped_uuids.clear();
-        }
-
-        if !recovering && let Err(err) = self.inner.db.record_play(&track, 0) {
-            tracing::debug!(error = %err, track_id = %track.id, "failed to record play history");
-        }
-
-        self.spawn_palette_update(track.id.clone(), thumb_url);
-        if track.source != MediaSource::Local && self.inner.config.read().sponsorblock_music_skip {
-            self.spawn_sponsor_prefetch(track.id.clone(), AppAxis::Music);
-        }
-
-        if !self.should_use_native_audio() {
             self.inner
-                .consecutive_skip_failures
-                .store(0, Ordering::Release);
-            *self.inner.audio_media_id.write() = None;
+                .current_play_allow_counterpart
+                .store(allow_counterpart, Ordering::Release);
+            self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
+            self.inner.audio.cancel_next();
+            *self.inner.gapless_prepared_id.lock() = None;
+            *self.inner.video_mode.write() = None;
+            self.hydrate_track(&mut track);
+
+            let thumb_url = (!track.thumbnail_url.is_empty()).then(|| track.thumbnail_url.clone());
+
             {
-                let mut player = self.inner.player.write();
-                if self.inner.play_generation.load(Ordering::Acquire) != play_gen
-                    || !player.snapshot.current_track.as_ref().is_some_and(|t| t.id == track.id)
+                let mut sponsors = self.inner.active_sponsors.write();
+                sponsors.media_id = track.id.clone();
+                sponsors.segments.clear();
+                sponsors.skipped_uuids.clear();
+            }
+
+            if !recovering && let Err(err) = self.inner.db.record_play(&track, 0) {
+                tracing::debug!(error = %err, track_id = %track.id, "failed to record play history");
+            }
+
+            self.spawn_palette_update(track.id.clone(), thumb_url);
+            if track.source != MediaSource::Local
+                && self.inner.config.read().sponsorblock_music_skip
+            {
+                self.spawn_sponsor_prefetch(track.id.clone(), AppAxis::Music);
+            }
+
+            if !self.should_use_native_audio() {
+                self.inner
+                    .consecutive_skip_failures
+                    .store(0, Ordering::Release);
+                *self.inner.audio_media_id.write() = None;
                 {
-                    return;
-                }
-                player.snapshot.position_ms = initial_pos;
-                player.snapshot.cache_hit = track.is_cached;
-                player.snapshot.codec_info = "Browser Stream".to_string();
-                self.bump_sync_epoch();
-                let paused = self
-                    .inner
-                    .pending_pause_while_loading
-                    .swap(false, Ordering::AcqRel);
-                player.set_status(if paused {
-                    PlaybackStatus::Paused
-                } else {
-                    PlaybackStatus::Playing
-                });
-            }
-            let snap = self.current_snapshot();
-            self.refresh_smtc_state(&snap);
-            self.maybe_update_discord(&snap);
-            self.emit_ws(WsEvent::State(snap));
-            return;
-        }
-
-        // Stop any previous native audio stream immediately so track switches never overlap.
-        self.inner.audio.set_sleep_fade_gain(1.0);
-        self.inner.audio.stop();
-        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-        self.inner.audio.set_active_media_id(Some(track.id.clone()));
-        *self.inner.audio_media_id.write() = Some(track.id.clone());
-        self.bump_sync_epoch();
-
-        // Play MediaSource::Local directly from local_path without calling InnerTube.
-        if track.source == MediaSource::Local {
-            if let Some(ref local_path_str) = track.local_path {
-                let path = PathBuf::from(local_path_str);
-                if path.is_file() {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_uppercase())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "FILE".to_string());
-                    let codec = format!("Local · {ext}");
-                    self.inner.audio.set_track_loudness_lkfs(None);
-                    match self.inner.audio.play_source(
-                        AudioInput::File(path),
-                        track.duration_ms,
-                        codec.clone(),
-                    ) {
-                        Ok(()) => {
-                            if initial_pos > 0 {
-                                self.inner.audio.seek_ms(initial_pos);
-                            }
-                            let paused_while_loading = self
-                                .inner
-                                .pending_pause_while_loading
-                                .swap(false, Ordering::AcqRel);
-                            if paused_while_loading {
-                                self.inner.audio.pause();
-                            }
-                            let mut player = self.inner.player.write();
-                            player.snapshot.cache_hit = false;
-                            player.snapshot.codec_info = codec;
-                            player.snapshot.position_ms = initial_pos;
-                            player.set_status(if paused_while_loading {
-                                PlaybackStatus::Paused
-                            } else {
-                                PlaybackStatus::Loading
-                            });
-                            drop(player);
-                            let snap = self.current_snapshot();
-                            self.refresh_smtc_state(&snap);
-                            self.emit_ws(WsEvent::State(snap));
-                            return;
-                        }
-                        Err(err) => {
-                            let msg = format!("local audio playback failed: {err}");
-                            tracing::warn!(%msg);
-                            self.emit_ws(WsEvent::Toast {
-                                level: "error".to_string(),
-                                message: msg.clone(),
-                            });
-                            self.handle_music_playback_failure(
-                                track, msg, play_gen, false, 0,
-                            )
-                            .await;
-                            return;
-                        }
+                    let mut player = self.inner.player.write();
+                    if self.inner.play_generation.load(Ordering::Acquire) != play_gen
+                        || !player
+                            .snapshot
+                            .current_track
+                            .as_ref()
+                            .is_some_and(|t| t.id == track.id)
+                    {
+                        return;
                     }
-                } else {
-                    let msg = format!("local audio file missing: {local_path_str}");
-                    tracing::warn!(%msg);
-                    self.emit_ws(WsEvent::Toast {
-                        level: "error".to_string(),
-                        message: msg.clone(),
-                    });
-                    self.handle_music_playback_failure(track, msg, play_gen, false, 0)
-                        .await;
-                    return;
-                }
-            }
-        }
-
-        // Check local LRU audio cache first for instant playback.
-        let cached = if recovering {
-            None
-        } else {
-            self.inner.cache.read().get_cached_file(&track.id)
-        };
-        if let Some((path, mime)) = cached {
-            let codec = format!("Cached · {mime}");
-            self.inner.audio.set_track_loudness_lkfs(None);
-            match self
-                .inner
-                .audio
-                .play_source(AudioInput::File(path), track.duration_ms, codec.clone())
-            {
-                Ok(()) => {
-                    if initial_pos > 0 {
-                        self.inner.audio.seek_ms(initial_pos);
-                    }
-                    let paused_while_loading = self
+                    player.snapshot.position_ms = initial_pos;
+                    player.snapshot.cache_hit = track.is_cached;
+                    player.snapshot.codec_info = "Browser Stream".to_string();
+                    self.bump_sync_epoch();
+                    let paused = self
                         .inner
                         .pending_pause_while_loading
                         .swap(false, Ordering::AcqRel);
-                    if paused_while_loading {
-                        self.inner.audio.pause();
-                    }
-                    let mut player = self.inner.player.write();
-                    player.snapshot.cache_hit = true;
-                    player.snapshot.codec_info = codec;
-                    player.snapshot.position_ms = initial_pos;
-                    player.set_status(if paused_while_loading {
+                    player.set_status(if paused {
                         PlaybackStatus::Paused
                     } else {
-                        PlaybackStatus::Loading
+                        PlaybackStatus::Playing
                     });
                 }
-                Err(err) => {
-                    let msg = format!("cached audio playback failed: {err}");
-                    tracing::warn!(%msg);
-                    self.inner
-                        .player
-                        .write()
-                        .set_status(PlaybackStatus::Error(msg.clone()));
-                    self.emit_ws(WsEvent::Toast {
-                        level: "error".to_string(),
-                        message: msg,
-                    });
-                }
+                let snap = self.current_snapshot();
+                self.refresh_smtc_state(&snap);
+                self.maybe_update_discord(&snap);
+                self.emit_ws(WsEvent::State(snap));
+                return;
             }
-            let snap = self.current_snapshot();
-            self.refresh_smtc_state(&snap);
-            self.emit_ws(WsEvent::State(snap));
-            return;
-        }
 
-        {
-            let mut player = self.inner.player.write();
-            player.snapshot.cache_hit = false;
-            player.snapshot.position_ms = initial_pos;
-            player.snapshot.codec_info = "Resolving...".to_string();
-            player.set_status(PlaybackStatus::Loading);
-        }
-        let resolving_snap = self.current_snapshot();
-        self.refresh_smtc_state(&resolving_snap);
-        self.emit_ws(WsEvent::State(resolving_snap));
+            // Stop any previous native audio stream immediately so track switches never overlap.
+            self.inner.audio.set_sleep_fade_gain(1.0);
+            self.inner.audio.stop();
+            *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+            self.inner.audio.set_active_media_id(Some(track.id.clone()));
+            *self.inner.audio_media_id.write() = Some(track.id.clone());
+            self.bump_sync_epoch();
 
-        // Resolve upstream audio stream asynchronously without blocking the HTTP response.
-        let bg = self.clone();
-        let track_id = track.id.clone();
-        let duration_ms = track.duration_ms;
-        tokio::spawn(async move {
-            let innertube = bg.innertube();
-            match innertube.resolve_audio(&track_id).await {
-                Ok(stream) => {
-                    if bg.inner.play_generation.load(Ordering::Acquire) != play_gen {
-                        return;
-                    }
-                    bg.spawn_offline_cache_population(track_id.clone(), &stream);
-                    let codec_info = format_codec_info(&stream);
-                    bg.inner.audio.set_track_loudness_lkfs(stream.loudness_lkfs);
-                    let input =
-                        bg.url_input_with_refresh(&track_id, stream.url, stream.user_agent);
-                    match bg.inner.audio.play_source(
-                        input,
-                        duration_ms,
-                        codec_info.clone(),
-                    ) {
-                        Ok(()) => {
-                            if initial_pos > 0 {
-                                bg.inner.audio.seek_ms(initial_pos);
+            // Play MediaSource::Local directly from local_path without calling InnerTube.
+            if track.source == MediaSource::Local {
+                if let Some(ref local_path_str) = track.local_path {
+                    let path = PathBuf::from(local_path_str);
+                    if path.is_file() {
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_uppercase())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "FILE".to_string());
+                        let codec = format!("Local · {ext}");
+                        self.inner.audio.set_track_loudness_lkfs(None);
+                        match self.inner.audio.play_source(
+                            AudioInput::File(path),
+                            track.duration_ms,
+                            codec.clone(),
+                        ) {
+                            Ok(()) => {
+                                if initial_pos > 0 {
+                                    self.inner.audio.seek_ms(initial_pos);
+                                }
+                                let paused_while_loading = self
+                                    .inner
+                                    .pending_pause_while_loading
+                                    .swap(false, Ordering::AcqRel);
+                                if paused_while_loading {
+                                    self.inner.audio.pause();
+                                }
+                                let mut player = self.inner.player.write();
+                                player.snapshot.cache_hit = false;
+                                player.snapshot.codec_info = codec;
+                                player.snapshot.position_ms = initial_pos;
+                                player.set_status(if paused_while_loading {
+                                    PlaybackStatus::Paused
+                                } else {
+                                    PlaybackStatus::Loading
+                                });
+                                drop(player);
+                                let snap = self.current_snapshot();
+                                self.refresh_smtc_state(&snap);
+                                self.emit_ws(WsEvent::State(snap));
+                                return;
                             }
-                            let paused_while_loading = bg
-                                .inner
-                                .pending_pause_while_loading
-                                .swap(false, Ordering::AcqRel);
-                            if paused_while_loading {
-                                bg.inner.audio.pause();
-                            }
-                            let mut player = bg.inner.player.write();
-                            player.snapshot.cache_hit = false;
-                            player.snapshot.codec_info = codec_info;
-                            player.snapshot.position_ms = initial_pos;
-                            if paused_while_loading {
-                                player.set_status(PlaybackStatus::Paused);
+                            Err(err) => {
+                                let msg = format!("local audio playback failed: {err}");
+                                tracing::warn!(%msg);
+                                self.emit_ws(WsEvent::Toast {
+                                    level: "error".to_string(),
+                                    message: msg.clone(),
+                                });
+                                self.handle_music_playback_failure(track, msg, play_gen, false, 0)
+                                    .await;
+                                return;
                             }
                         }
-                        Err(err) => {
-                            let msg = format!("audio engine error: {err}");
-                            tracing::warn!(track_id = %track_id, %msg);
-                            bg.inner
-                                .last_error_handled_gen
-                                .store(play_gen, Ordering::Release);
-                            bg.inner
-                                .player
-                                .write()
-                                .set_status(PlaybackStatus::Error(msg.clone()));
-                            bg.emit_ws(WsEvent::Toast {
-                                level: "error".to_string(),
-                                message: msg.clone(),
-                            });
-                            bg.handle_music_playback_failure(
-                                track,
-                                msg,
-                                play_gen,
-                                allow_counterpart,
-                                0,
-                            )
+                    } else {
+                        let msg = format!("local audio file missing: {local_path_str}");
+                        tracing::warn!(%msg);
+                        self.emit_ws(WsEvent::Toast {
+                            level: "error".to_string(),
+                            message: msg.clone(),
+                        });
+                        self.handle_music_playback_failure(track, msg, play_gen, false, 0)
                             .await;
+                        return;
+                    }
+                }
+            }
+
+            // Check local LRU audio cache first for instant playback.
+            let cached = if recovering {
+                None
+            } else {
+                self.inner.cache.read().get_cached_file(&track.id)
+            };
+            if let Some((path, mime)) = cached {
+                let codec = format!("Cached · {mime}");
+                self.inner.audio.set_track_loudness_lkfs(None);
+                match self.inner.audio.play_source(
+                    AudioInput::File(path),
+                    track.duration_ms,
+                    codec.clone(),
+                ) {
+                    Ok(()) => {
+                        if initial_pos > 0 {
+                            self.inner.audio.seek_ms(initial_pos);
+                        }
+                        let paused_while_loading = self
+                            .inner
+                            .pending_pause_while_loading
+                            .swap(false, Ordering::AcqRel);
+                        if paused_while_loading {
+                            self.inner.audio.pause();
+                        }
+                        let mut player = self.inner.player.write();
+                        player.snapshot.cache_hit = true;
+                        player.snapshot.codec_info = codec;
+                        player.snapshot.position_ms = initial_pos;
+                        player.set_status(if paused_while_loading {
+                            PlaybackStatus::Paused
+                        } else {
+                            PlaybackStatus::Loading
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("cached audio playback failed: {err}");
+                        tracing::warn!(%msg);
+                        self.inner
+                            .player
+                            .write()
+                            .set_status(PlaybackStatus::Error(msg.clone()));
+                        self.emit_ws(WsEvent::Toast {
+                            level: "error".to_string(),
+                            message: msg,
+                        });
+                    }
+                }
+                let snap = self.current_snapshot();
+                self.refresh_smtc_state(&snap);
+                self.emit_ws(WsEvent::State(snap));
+                return;
+            }
+
+            {
+                let mut player = self.inner.player.write();
+                player.snapshot.cache_hit = false;
+                player.snapshot.position_ms = initial_pos;
+                player.snapshot.codec_info = "Resolving...".to_string();
+                player.set_status(PlaybackStatus::Loading);
+            }
+            let resolving_snap = self.current_snapshot();
+            self.refresh_smtc_state(&resolving_snap);
+            self.emit_ws(WsEvent::State(resolving_snap));
+
+            // Resolve upstream audio stream asynchronously without blocking the HTTP response.
+            let bg = self.clone();
+            let track_id = track.id.clone();
+            let duration_ms = track.duration_ms;
+            tokio::spawn(async move {
+                let innertube = bg.innertube();
+                match innertube.resolve_audio(&track_id).await {
+                    Ok(stream) => {
+                        if bg.inner.play_generation.load(Ordering::Acquire) != play_gen {
                             return;
                         }
+                        bg.spawn_offline_cache_population(track_id.clone(), &stream);
+                        let codec_info = format_codec_info(&stream);
+                        bg.inner.audio.set_track_loudness_lkfs(stream.loudness_lkfs);
+                        let input =
+                            bg.url_input_with_refresh(&track_id, stream.url, stream.user_agent);
+                        match bg
+                            .inner
+                            .audio
+                            .play_source(input, duration_ms, codec_info.clone())
+                        {
+                            Ok(()) => {
+                                if initial_pos > 0 {
+                                    bg.inner.audio.seek_ms(initial_pos);
+                                }
+                                let paused_while_loading = bg
+                                    .inner
+                                    .pending_pause_while_loading
+                                    .swap(false, Ordering::AcqRel);
+                                if paused_while_loading {
+                                    bg.inner.audio.pause();
+                                }
+                                let mut player = bg.inner.player.write();
+                                player.snapshot.cache_hit = false;
+                                player.snapshot.codec_info = codec_info;
+                                player.snapshot.position_ms = initial_pos;
+                                if paused_while_loading {
+                                    player.set_status(PlaybackStatus::Paused);
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("audio engine error: {err}");
+                                tracing::warn!(track_id = %track_id, %msg);
+                                bg.inner
+                                    .last_error_handled_gen
+                                    .store(play_gen, Ordering::Release);
+                                bg.inner
+                                    .player
+                                    .write()
+                                    .set_status(PlaybackStatus::Error(msg.clone()));
+                                bg.emit_ws(WsEvent::Toast {
+                                    level: "error".to_string(),
+                                    message: msg.clone(),
+                                });
+                                bg.handle_music_playback_failure(
+                                    track,
+                                    msg,
+                                    play_gen,
+                                    allow_counterpart,
+                                    0,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                        let snap = bg.current_snapshot();
+                        bg.refresh_smtc_state(&snap);
+                        bg.emit_ws(WsEvent::State(snap));
                     }
-                    let snap = bg.current_snapshot();
-                    bg.refresh_smtc_state(&snap);
-                    bg.emit_ws(WsEvent::State(snap));
-                }
-                Err(err) => {
-                    if bg.inner.play_generation.load(Ordering::Acquire) != play_gen {
-                        return;
-                    }
-                    let msg = format!("stream resolution failed for {track_id}: {err}");
-                    tracing::warn!(%msg);
-                    bg.inner
-                        .last_error_handled_gen
-                        .store(play_gen, Ordering::Release);
-                    bg.inner
-                        .player
-                        .write()
-                        .set_status(PlaybackStatus::Error(msg.clone()));
-                    bg.emit_ws(WsEvent::Toast {
-                        level: "error".to_string(),
-                        message: msg.clone(),
-                    });
-                    bg.emit_ws(WsEvent::State(bg.current_snapshot()));
-                    bg.handle_music_playback_failure(track, msg, play_gen, allow_counterpart, 0)
+                    Err(err) => {
+                        if bg.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                            return;
+                        }
+                        let msg = format!("stream resolution failed for {track_id}: {err}");
+                        tracing::warn!(%msg);
+                        bg.inner
+                            .last_error_handled_gen
+                            .store(play_gen, Ordering::Release);
+                        bg.inner
+                            .player
+                            .write()
+                            .set_status(PlaybackStatus::Error(msg.clone()));
+                        bg.emit_ws(WsEvent::Toast {
+                            level: "error".to_string(),
+                            message: msg.clone(),
+                        });
+                        bg.emit_ws(WsEvent::State(bg.current_snapshot()));
+                        bg.handle_music_playback_failure(
+                            track,
+                            msg,
+                            play_gen,
+                            allow_counterpart,
+                            0,
+                        )
                         .await;
+                    }
                 }
-            }
-        });
+            });
         })
     }
 
@@ -3283,14 +3339,15 @@ impl LiveBackend {
                 PlaybackStatus::Stopped | PlaybackStatus::Error(_)
             ) && self.inner.audio.is_carrying(&track.id);
             if can_seek_live {
-                self.inner
-                    .audio
-                    .set_active_media_id(Some(track.id.clone()));
+                self.inner.audio.set_active_media_id(Some(track.id.clone()));
                 *self.inner.audio_media_id.write() = Some(track.id.clone());
                 self.bump_sync_epoch();
                 self.inner.audio.seek_ms(0);
                 self.inner.audio.resume();
-                self.inner.player.write().set_status(PlaybackStatus::Playing);
+                self.inner
+                    .player
+                    .write()
+                    .set_status(PlaybackStatus::Playing);
             } else {
                 self.start_music_track(track, Some(0)).await;
             }
@@ -3306,11 +3363,7 @@ impl LiveBackend {
 
         let (outcome, next_track, seed_id, autoplay_radio, is_music_axis) = {
             let mut player = self.inner.player.write();
-            let seed_id = player
-                .snapshot
-                .current_track
-                .as_ref()
-                .map(|t| t.id.clone());
+            let seed_id = player.snapshot.current_track.as_ref().map(|t| t.id.clone());
             let autoplay = player.snapshot.queue.autoplay_radio;
             let is_music = player.snapshot.axis == AppAxis::Music;
             let outcome = player.next();
@@ -3383,11 +3436,7 @@ impl LiveBackend {
 
         let (outcome, seed_id, autoplay_radio) = {
             let mut player = self.inner.player.write();
-            let seed_id = player
-                .snapshot
-                .current_track
-                .as_ref()
-                .map(|t| t.id.clone());
+            let seed_id = player.snapshot.current_track.as_ref().map(|t| t.id.clone());
             let autoplay = player.snapshot.queue.autoplay_radio;
             let outcome = player.advance_next_user();
             (outcome, seed_id, autoplay)
@@ -3410,12 +3459,12 @@ impl LiveBackend {
                     }
                 }
                 self.inner
-                .consecutive_skip_failures
-                .store(0, Ordering::Release);
-            self.inner
-                .pending_pause_while_loading
-                .store(false, Ordering::Release);
-            self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+                    .consecutive_skip_failures
+                    .store(0, Ordering::Release);
+                self.inner
+                    .pending_pause_while_loading
+                    .store(false, Ordering::Release);
+                self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
                 self.inner.audio.stop();
                 *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                 *self.inner.audio_media_id.write() = None;
@@ -3576,10 +3625,7 @@ fn mood_search_queries(mood: Option<&str>) -> (&'static str, Vec<String>) {
         ),
         Some(custom) => (
             "custom",
-            vec![
-                format!("{custom} discovery"),
-                format!("{custom} mix"),
-            ],
+            vec![format!("{custom} discovery"), format!("{custom} mix")],
         ),
     }
 }
@@ -3954,11 +4000,7 @@ fn sniff_wallpaper_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn write_wallpaper_atomically(
-    wallpapers_dir: &Path,
-    ext: &str,
-    bytes: &[u8],
-) -> BackendResult<()> {
+fn write_wallpaper_atomically(wallpapers_dir: &Path, ext: &str, bytes: &[u8]) -> BackendResult<()> {
     std::fs::create_dir_all(wallpapers_dir).map_err(|e| {
         BackendError::internal(format!(
             "failed to create wallpapers directory {}: {e}",
@@ -3966,7 +4008,10 @@ fn write_wallpaper_atomically(
         ))
     })?;
     let dest_path = wallpapers_dir.join(format!("custom.{ext}"));
-    let part_path = wallpapers_dir.join(format!("custom.{ext}.part.{}", uuid::Uuid::new_v4().simple()));
+    let part_path = wallpapers_dir.join(format!(
+        "custom.{ext}.part.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
 
     {
         use std::io::Write as _;
@@ -4008,9 +4053,7 @@ fn write_wallpaper_atomically(
 
 fn map_db_err(err: rytm_db::DbError) -> BackendError {
     match err {
-        rytm_db::DbError::PlaylistNotFound(id) => {
-            BackendError::not_found(format!("playlist {id}"))
-        }
+        rytm_db::DbError::PlaylistNotFound(id) => BackendError::not_found(format!("playlist {id}")),
         other => BackendError::internal(other.to_string()),
     }
 }
@@ -4303,12 +4346,7 @@ impl RytmBackend for LiveBackend {
             }
             config.theme = normalize_config_theme(&config.theme);
 
-            let (
-                prev,
-                live_eq,
-                eq_was_set,
-                is_stale_baseline,
-            ) = {
+            let (prev, live_eq, eq_was_set, is_stale_baseline) = {
                 let prev = self.inner.config.read().clone();
                 let live_eq = self.inner.player.read().snapshot.eq.clone();
                 let eq_was_set = self.inner.eq_from_set_eq.load(Ordering::Acquire);
@@ -4397,10 +4435,11 @@ impl RytmBackend for LiveBackend {
                 self.inner.audio.stop();
                 *self.inner.audio_media_id.write() = None;
             } else if (output_changed || (engine_changed && new_native)) && new_native {
-                if let Err(err) = self.inner.audio.set_output_device(
-                    config.audio_output_device.clone(),
-                    config.wasapi_exclusive,
-                ) {
+                if let Err(err) = self
+                    .inner
+                    .audio
+                    .set_output_device(config.audio_output_device.clone(), config.wasapi_exclusive)
+                {
                     tracing::warn!(error = %err, "failed to switch audio output device in update_config");
                 }
             }
@@ -4584,11 +4623,7 @@ impl RytmBackend for LiveBackend {
             if !it.is_authenticated() {
                 return Ok(Vec::new());
             }
-            let mut tracks = it
-                .music
-                .library_liked()
-                .await
-                .map_err(map_innertube_err)?;
+            let mut tracks = it.music.library_liked().await.map_err(map_innertube_err)?;
             self.hydrate_tracks(&mut tracks);
             for track in &mut tracks {
                 track.is_liked = true;
@@ -4803,9 +4838,7 @@ impl RytmBackend for LiveBackend {
             }
 
             let mut search_set = tokio::task::JoinSet::new();
-            let mood_label = mood_clean
-                .clone()
-                .unwrap_or_else(|| canon_mood.to_string());
+            let mood_label = mood_clean.clone().unwrap_or_else(|| canon_mood.to_string());
             for q in queries.into_iter().take(3) {
                 let client = it.clone();
                 let reason = if canon_mood == "all" {
@@ -5075,7 +5108,10 @@ impl RytmBackend for LiveBackend {
                 avatar_url,
                 subscribed_at: Utc::now().to_rfc3339(),
             };
-            self.inner.db.upsert_subscription(&sub).map_err(map_db_err)?;
+            self.inner
+                .db
+                .upsert_subscription(&sub)
+                .map_err(map_db_err)?;
             Ok(sub)
         })
     }
@@ -5123,7 +5159,7 @@ impl RytmBackend for LiveBackend {
                             return Ok(rytm_core::filter_shorts(
                                 merge_videos_dedup(cloud, items),
                                 hide_shorts,
-                            ))
+                            ));
                         }
                         Err(err) => {
                             tracing::debug!(
@@ -5239,11 +5275,7 @@ impl RytmBackend for LiveBackend {
     fn youtube_list_progress(&self) -> BoxedFut<'_, BackendResult<Vec<VideoProgressItem>>> {
         Box::pin(async move {
             self.ensure_youtube_enabled()?;
-            let rows = self
-                .inner
-                .db
-                .list_video_progress(200)
-                .map_err(map_db_err)?;
+            let rows = self.inner.db.list_video_progress(200).map_err(map_db_err)?;
             Ok(rows
                 .into_iter()
                 .map(|row| VideoProgressItem {
@@ -5305,7 +5337,9 @@ impl RytmBackend for LiveBackend {
                     self.inner
                         .audio
                         .set_output_device(normalized_id.clone(), exclusive)
-                        .map_err(|e| BackendError::internal(format!("audio output switch failed: {e}")))?;
+                        .map_err(|e| {
+                            BackendError::internal(format!("audio output switch failed: {e}"))
+                        })?;
                 }
             }
 
@@ -5438,12 +5472,12 @@ impl RytmBackend for LiveBackend {
                     }
                 } else {
                     self.inner
-                .consecutive_skip_failures
-                .store(0, Ordering::Release);
-            self.inner
-                .pending_pause_while_loading
-                .store(false, Ordering::Release);
-            self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+                        .consecutive_skip_failures
+                        .store(0, Ordering::Release);
+                    self.inner
+                        .pending_pause_while_loading
+                        .store(false, Ordering::Release);
+                    self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
                     self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
                     self.inner.audio.stop();
                     *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
@@ -5572,7 +5606,8 @@ impl RytmBackend for LiveBackend {
             let snap = self.current_snapshot();
             self.refresh_smtc_state(&snap);
             self.maybe_update_discord(&snap);
-            if snap.axis == AppAxis::YouTube && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+            if snap.axis == AppAxis::YouTube
+                && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
             {
                 let mut frame = self.inner.audio.sync_clock();
                 frame.sync_epoch = snap.sync_epoch;
@@ -5637,7 +5672,12 @@ impl RytmBackend for LiveBackend {
                                     self.start_music_track(track, Some(position_ms)).await;
                                 }
                             } else if let Some(video) = current_video {
-                                self.start_youtube_synced_audio(video, Some(position_ms), false, false);
+                                self.start_youtube_synced_audio(
+                                    video,
+                                    Some(position_ms),
+                                    false,
+                                    false,
+                                );
                             }
                         }
                     },
@@ -5652,7 +5692,8 @@ impl RytmBackend for LiveBackend {
             let snap = self.current_snapshot();
             self.refresh_smtc_state(&snap);
             self.maybe_update_discord(&snap);
-            if snap.axis == AppAxis::YouTube && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+            if snap.axis == AppAxis::YouTube
+                && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
             {
                 let mut frame = self.inner.audio.sync_clock();
                 frame.sync_epoch = snap.sync_epoch;
@@ -5730,6 +5771,59 @@ impl RytmBackend for LiveBackend {
         })
     }
 
+    fn play_queue_index(&self, index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let (prev_track, prev_pos, len) = {
+                let player = self.inner.player.read();
+                (
+                    player.snapshot.current_track.clone(),
+                    player.snapshot.position_ms,
+                    player.snapshot.queue.items.len(),
+                )
+            };
+            if index >= len {
+                return Err(BackendError::bad_request(format!(
+                    "queue index {index} out of bounds"
+                )));
+            }
+
+            self.reset_music_recovery();
+            if let Some(prev) = prev_track {
+                self.record_listen_duration(&prev, prev_pos);
+            }
+
+            self.inner
+                .consecutive_skip_failures
+                .store(0, Ordering::Release);
+            self.inner
+                .pending_pause_while_loading
+                .store(false, Ordering::Release);
+            self.inner.audio.cancel_next();
+            *self.inner.gapless_prepared_id.lock() = None;
+
+            let track = {
+                let mut player = self.inner.player.write();
+                if index >= player.snapshot.queue.items.len() {
+                    return Err(BackendError::bad_request(format!(
+                        "queue index {index} out of bounds"
+                    )));
+                }
+                player.jump_to_index(index)
+            };
+
+            if let Some(track) = track {
+                self.start_music_track(track, Some(0)).await;
+            }
+
+            self.persist_queue_best_effort();
+            let snap = self.current_snapshot();
+            self.refresh_smtc_state(&snap);
+            self.maybe_update_discord(&snap);
+            self.emit_ws(WsEvent::State(snap.clone()));
+            Ok(snap)
+        })
+    }
+
     fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             self.on_music_seek(position_ms);
@@ -5749,7 +5843,8 @@ impl RytmBackend for LiveBackend {
             self.refresh_smtc_state(&snap);
             *self.inner.last_discord.lock() = DiscordSyncKey::default();
             self.maybe_update_discord(&snap);
-            if snap.axis == AppAxis::YouTube && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
+            if snap.axis == AppAxis::YouTube
+                && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
             {
                 let mut frame = self.inner.audio.sync_clock();
                 frame.sync_epoch = snap.sync_epoch;
@@ -5871,11 +5966,7 @@ impl RytmBackend for LiveBackend {
                             player.set_ab_loop(Some((a, b)));
                         }
                         (None, Some(b)) => {
-                            let a = player
-                                .snapshot
-                                .ab_loop
-                                .map(|(old_a, _)| old_a)
-                                .unwrap_or(0);
+                            let a = player.snapshot.ab_loop.map(|(old_a, _)| old_a).unwrap_or(0);
                             player.set_ab_loop(Some((a, b)));
                         }
                         (None, None) => {}
@@ -5965,7 +6056,11 @@ impl RytmBackend for LiveBackend {
         to_index: usize,
     ) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            let ok = self.inner.player.write().reorder_queue(from_index, to_index);
+            let ok = self
+                .inner
+                .player
+                .write()
+                .reorder_queue(from_index, to_index);
             if !ok {
                 let len = self.inner.player.read().queue_len();
                 if from_index >= len || to_index >= len {
@@ -6215,7 +6310,9 @@ impl RytmBackend for LiveBackend {
                             let bg = self.clone();
                             let vid = target_id.clone();
                             tokio::spawn(async move {
-                                if let Ok(details) = bg.innertube().youtube_video_details(&vid).await {
+                                if let Ok(details) =
+                                    bg.innertube().youtube_video_details(&vid).await
+                                {
                                     if bg.inner.active_video_seq.load(Ordering::Acquire) != seq {
                                         return;
                                     }
@@ -6331,7 +6428,12 @@ impl RytmBackend for LiveBackend {
                         && !was_playing;
 
                     if self.should_use_synced_cinema_audio() {
-                        self.start_youtube_synced_audio(video, Some(target_pos), start_paused, true);
+                        self.start_youtube_synced_audio(
+                            video,
+                            Some(target_pos),
+                            start_paused,
+                            true,
+                        );
                     } else {
                         self.handoff_to_muxed_cinema(video, target_pos, was_playing);
                     }
@@ -6353,8 +6455,13 @@ impl RytmBackend for LiveBackend {
 
                     {
                         let mut player = self.inner.player.write();
-                        let ab_loop = player.snapshot.current_video.as_ref()
-                            .filter(|video| video.id == track.id && player.snapshot.axis == AppAxis::YouTube)
+                        let ab_loop = player
+                            .snapshot
+                            .current_video
+                            .as_ref()
+                            .filter(|video| {
+                                video.id == track.id && player.snapshot.axis == AppAxis::YouTube
+                            })
                             .and(player.snapshot.ab_loop);
                         player.play_track(track.clone());
                         player.snapshot.ab_loop = ab_loop;
@@ -6639,7 +6746,11 @@ impl RytmBackend for LiveBackend {
         duration_ms: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
         Box::pin(async move {
-            if let Ok(Some(cached)) = self.inner.db.get_cached_lyrics(&id) {
+            let cache_key = format!("v2:{id}");
+            if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key)
+                && bundle_has_lyrics(&cached)
+            {
+                cached.track_id = id;
                 return Ok(cached);
             }
 
@@ -6677,9 +6788,44 @@ impl RytmBackend for LiveBackend {
             .await;
 
             if bundle_has_lyrics(&bundle) {
-                let _ = self.inner.db.put_cached_lyrics(&bundle);
+                let mut cached_bundle = bundle.clone();
+                cached_bundle.track_id = cache_key;
+                let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
             }
             Ok(bundle)
+        })
+    }
+
+    fn get_lyrics_offset(&self, track_id: String) -> BoxedFut<'_, BackendResult<i64>> {
+        Box::pin(async move {
+            if track_id.trim().is_empty() {
+                return Err(BackendError::bad_request("empty track id"));
+            }
+            let offset = self
+                .inner
+                .db
+                .get_lyrics_offset(&track_id)
+                .map_err(map_db_err)?
+                .unwrap_or(0)
+                .clamp(-30_000, 30_000);
+            Ok(offset)
+        })
+    }
+
+    fn set_lyrics_offset(
+        &self,
+        track_id: String,
+        offset_ms: i64,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            if track_id.trim().is_empty() {
+                return Err(BackendError::bad_request("empty track id"));
+            }
+            let clamped = offset_ms.clamp(-30_000, 30_000);
+            self.inner
+                .db
+                .set_lyrics_offset(&track_id, clamped)
+                .map_err(map_db_err)
         })
     }
 
@@ -6762,7 +6908,7 @@ impl RytmBackend for LiveBackend {
                 _ => {
                     return Err(BackendError::bad_request(format!(
                         "invalid sleep timer mode: {mode}"
-                    )))
+                    )));
                 }
             };
 
@@ -6992,11 +7138,7 @@ impl RytmBackend for LiveBackend {
         Box::pin(async move {
             self.require_cloud_auth()?;
             self.innertube()
-                .music_remove_from_cloud_playlist(
-                    &playlist_id,
-                    &video_id,
-                    set_video_id.as_deref(),
-                )
+                .music_remove_from_cloud_playlist(&playlist_id, &video_id, set_video_id.as_deref())
                 .await
                 .map_err(map_innertube_err)?;
             Ok(())
@@ -7020,7 +7162,11 @@ impl RytmBackend for LiveBackend {
             } else {
                 None
             };
-            Ok(sanitized_ai_config_json(&settings, &store, codex_status.as_ref()))
+            Ok(sanitized_ai_config_json(
+                &settings,
+                &store,
+                codex_status.as_ref(),
+            ))
         })
     }
 
@@ -7048,7 +7194,11 @@ impl RytmBackend for LiveBackend {
             } else {
                 None
             };
-            Ok(sanitized_ai_config_json(&updated, &store, codex_status.as_ref()))
+            Ok(sanitized_ai_config_json(
+                &updated,
+                &store,
+                codex_status.as_ref(),
+            ))
         })
     }
 
@@ -7093,11 +7243,7 @@ impl RytmBackend for LiveBackend {
         provider: Option<String>,
     ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         Box::pin(async move {
-            let target = match provider
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let target = match provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => Some(AiProviderKind::parse_loose(raw).ok_or_else(|| {
                     BackendError::bad_request(format!("unknown AI provider: {raw}"))
                 })?),
@@ -7198,7 +7344,8 @@ impl RytmBackend for LiveBackend {
 
                 let bg = self.clone();
                 let handle = tokio::spawn(async move {
-                    let wait_res = tokio::time::timeout(OAUTH_FLOW_TIMEOUT, child.wait_with_output()).await;
+                    let wait_res =
+                        tokio::time::timeout(OAUTH_FLOW_TIMEOUT, child.wait_with_output()).await;
                     match wait_res {
                         Ok(Ok(out)) if out.status.success() => {
                             let fresh = crate::ai_agent::probe_codex_status().await;
@@ -7599,7 +7746,8 @@ impl RytmBackend for LiveBackend {
                                     &secrets,
                                 ));
                             }
-                            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) else {
+                            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body)
+                            else {
                                 return Ok(build_ai_test_response(
                                     &settings,
                                     started,
@@ -7705,7 +7853,14 @@ impl RytmBackend for LiveBackend {
                     if let Some(secret) = auth_secret.as_deref() {
                         req = req.bearer_auth(secret);
                     }
-                    probe_models_request(req, &settings, started, &secrets, extract_openai_model_ids).await
+                    probe_models_request(
+                        req,
+                        &settings,
+                        started,
+                        &secrets,
+                        extract_openai_model_ids,
+                    )
+                    .await
                 }
                 AiProviderKind::GeminiApi => {
                     let Some(api_key) = auth_secret.as_deref() else {
@@ -7726,7 +7881,14 @@ impl RytmBackend for LiveBackend {
                     let probe_url = format!("{root}/v1beta/models");
                     let client = build_probe_http_client(&probe_url, Duration::from_secs(8))?;
                     let req = client.get(&probe_url).header("x-goog-api-key", api_key);
-                    probe_models_request(req, &settings, started, &secrets, extract_gemini_model_ids).await
+                    probe_models_request(
+                        req,
+                        &settings,
+                        started,
+                        &secrets,
+                        extract_gemini_model_ids,
+                    )
+                    .await
                 }
                 AiProviderKind::AnthropicApi => {
                     let Some(api_key) = auth_secret.as_deref() else {
@@ -7749,11 +7911,18 @@ impl RytmBackend for LiveBackend {
                         .unwrap_or(base);
                     let probe_url = format!("{root}/v1/models");
                     let client = build_probe_http_client(&probe_url, Duration::from_secs(8))?;
-                    let req = client
-                        .get(&probe_url)
-                        .header("x-api-key", api_key)
-                        .header("anthropic-version", rytm_services::ai::ANTHROPIC_API_VERSION);
-                    probe_models_request(req, &settings, started, &secrets, extract_openai_model_ids).await
+                    let req = client.get(&probe_url).header("x-api-key", api_key).header(
+                        "anthropic-version",
+                        rytm_services::ai::ANTHROPIC_API_VERSION,
+                    );
+                    probe_models_request(
+                        req,
+                        &settings,
+                        started,
+                        &secrets,
+                        extract_openai_model_ids,
+                    )
+                    .await
                 }
             }
         })
@@ -7867,7 +8036,9 @@ impl RytmBackend for LiveBackend {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| BackendError::bad_request("missing request_id in UI command result"))?;
+                .ok_or_else(|| {
+                    BackendError::bad_request("missing request_id in UI command result")
+                })?;
 
             if let Some(tx) = self.inner.pending_ui_commands.lock().remove(request_id) {
                 let _ = tx.send(result);
@@ -7882,7 +8053,9 @@ impl RytmBackend for LiveBackend {
     ) -> BoxedFut<'_, BackendResult<Option<serde_json::Value>>> {
         Box::pin(async move {
             let client = match self.inner.local_endpoint.read().clone() {
-                Some((base_url, api_token)) => crate::mcp::McpBridgeClient::new(base_url, api_token),
+                Some((base_url, api_token)) => {
+                    crate::mcp::McpBridgeClient::new(base_url, api_token)
+                }
                 None => crate::mcp::McpBridgeClient::discover_or_lazy(
                     Some(&self.inner.data_dir),
                     None,
@@ -8017,9 +8190,8 @@ fn save_ai_settings(data_dir: &Path, settings: &AiProviderSettings) -> BackendRe
 fn load_ai_secret_store(data_dir: &Path) -> BackendResult<AiSecretStore> {
     match load_encrypted_blob(data_dir, AI_SECRETS_FILE, AI_SECRETS_ENTROPY) {
         Ok(None) => Ok(AiSecretStore::default()),
-        Ok(Some(bytes)) => serde_json::from_slice::<AiSecretStore>(&bytes).map_err(|e| {
-            BackendError::internal(format!("failed to parse AI secret store: {e}"))
-        }),
+        Ok(Some(bytes)) => serde_json::from_slice::<AiSecretStore>(&bytes)
+            .map_err(|e| BackendError::internal(format!("failed to parse AI secret store: {e}"))),
         Err(e) => Err(BackendError::internal(format!(
             "failed to decrypt AI secret store: {e}"
         ))),
@@ -8239,10 +8411,68 @@ async fn resolve_lyrics_cascade(
     artist: &str,
     duration_ms: u64,
 ) -> LyricsBundle {
+    resolve_lyrics_cascade_with(
+        lyrics_client,
+        innertube.is_some(),
+        || async move {
+            let Some(it) = innertube else {
+                return Ok(None);
+            };
+            it.music_lyrics(id).await.map_err(|e| e.to_string())
+        },
+        || async move {
+            let Some(it) = innertube else {
+                return Err("innertube unavailable".to_string());
+            };
+            it.fetch_captions_vtt(id, None)
+                .await
+                .map_err(|e| e.to_string())
+        },
+        id,
+        title,
+        artist,
+        duration_ms,
+    )
+    .await
+}
+
+async fn resolve_lyrics_cascade_with<M, MFut, C, CFut>(
+    lyrics_client: &LyricsClient,
+    has_yt_source: bool,
+    fetch_music_lyrics: M,
+    fetch_captions_vtt: C,
+    id: &str,
+    title: &str,
+    artist: &str,
+    duration_ms: u64,
+) -> LyricsBundle
+where
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<Option<LyricsBundle>, String>>,
+    C: FnOnce() -> CFut,
+    CFut: std::future::Future<Output = Result<String, String>>,
+{
     let has_meta = !(title.trim().is_empty() && artist.trim().is_empty());
     let has_yt_id = !id.trim().is_empty() && !id.starts_with("local:");
 
-    // Stage 1: LRCLIB
+    // Stage 1: YouTube Music native timed/plain lyrics (exact video_id cues).
+    let mut yt_plain_fallback: Option<LyricsBundle> = None;
+    if has_yt_id && has_yt_source {
+        match fetch_music_lyrics().await {
+            Ok(Some(yt_bundle)) if yt_bundle.synced && !yt_bundle.lines.is_empty() => {
+                return yt_bundle;
+            }
+            Ok(Some(yt_bundle)) if bundle_has_lyrics(&yt_bundle) => {
+                yt_plain_fallback = Some(yt_bundle);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(track_id = %id, error = %err, "ytmusic lyrics fetch failed");
+            }
+        }
+    }
+
+    // Stage 2: LRCLIB (with duration-proximity scoring).
     let mut bundle = if !has_meta {
         LyricsBundle {
             track_id: id.to_string(),
@@ -8270,20 +8500,14 @@ async fn resolve_lyrics_cascade(
         }
     };
 
-    // Stage 2: YouTube Music timed/plain lyrics
-    if !bundle_has_lyrics(&bundle) && has_yt_id && let Some(it) = innertube {
-        match it.music_lyrics(id).await {
-            Ok(Some(yt_bundle)) if bundle_has_lyrics(&yt_bundle) => {
-                bundle = yt_bundle;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::debug!(track_id = %id, error = %err, "ytmusic lyrics fallback failed");
-            }
-        }
+    // Stage 3: Plain YouTube Music lyrics fallback.
+    if !bundle_has_lyrics(&bundle)
+        && let Some(yt_plain) = yt_plain_fallback
+    {
+        bundle = yt_plain;
     }
 
-    // Stage 3: Lyrics.ovh
+    // Stage 4: Lyrics.ovh
     if !bundle_has_lyrics(&bundle) && has_meta {
         match lyrics_client.fetch_lyrics_ovh(id, title, artist).await {
             Ok(Some(ovh_bundle)) if bundle_has_lyrics(&ovh_bundle) => {
@@ -8296,9 +8520,9 @@ async fn resolve_lyrics_cascade(
         }
     }
 
-    // Stage 4: YouTube Captions (WEBVTT)
-    if !bundle_has_lyrics(&bundle) && has_yt_id && let Some(it) = innertube {
-        match it.fetch_captions_vtt(id, None).await {
+    // Stage 5: YouTube Captions (WEBVTT)
+    if !bundle_has_lyrics(&bundle) && has_yt_id && has_yt_source {
+        match fetch_captions_vtt().await {
             Ok(vtt) => {
                 let lines = rytm_services::lyrics::parse_vtt(&vtt);
                 if !lines.is_empty() {
@@ -8394,7 +8618,11 @@ fn extract_upstream_error_detail(status: u16, body: &str) -> String {
         .ok()
         .and_then(|v| {
             v.get("error")
-                .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| e.as_str())
+                })
                 .or_else(|| v.get("message").and_then(|m| m.as_str()))
                 .map(|s| s.trim().to_string())
         })
@@ -8635,7 +8863,8 @@ fn launch_oauth_browser(_url: &str) {}
 /// in portable mode, or `rytm_win::ipc::default_data_dir()` otherwise).
 pub fn resolve_data_dir(portable: bool) -> PathBuf {
     if portable {
-        rytm_core::config::resolve_config_dir(true).unwrap_or_else(|_| PathBuf::from("rytm-portable"))
+        rytm_core::config::resolve_config_dir(true)
+            .unwrap_or_else(|_| PathBuf::from("rytm-portable"))
     } else {
         rytm_win::ipc::default_data_dir()
     }
@@ -9009,8 +9238,13 @@ mod tests {
         let bytes = serde_json::to_vec(&sample_session()).expect("serialize session");
         rytm_win::dpapi::save_encrypted_session(&dir, &bytes).expect("save DPAPI session");
 
-        let backend = LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-            .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let status = backend.auth_status().await.expect("auth status");
         assert!(status.signed_in);
@@ -9019,7 +9253,11 @@ mod tests {
 
         // Trigger an InnerTube client rebuild via locale change; auth must survive.
         let mut cfg = backend.get_config().await.expect("get config");
-        cfg.locale = if cfg.locale == "ja" { "en".to_string() } else { "ja".to_string() };
+        cfg.locale = if cfg.locale == "ja" {
+            "en".to_string()
+        } else {
+            "ja".to_string()
+        };
         backend.update_config(cfg).await.expect("update config");
         assert!(
             backend.innertube().is_authenticated(),
@@ -9057,17 +9295,40 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend = LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-            .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let hint = backend.auth_sign_in().await.expect("web_hint sign-in");
         assert!(!hint.ok);
         assert_eq!(hint.mode, "web_hint");
 
         // Unauthenticated cloud endpoints return empty lists cleanly.
-        assert!(backend.music_cloud_liked().await.expect("cloud liked").is_empty());
-        assert!(backend.music_cloud_playlists().await.expect("cloud playlists").is_empty());
-        assert!(backend.music_cloud_history().await.expect("cloud history").is_empty());
+        assert!(
+            backend
+                .music_cloud_liked()
+                .await
+                .expect("cloud liked")
+                .is_empty()
+        );
+        assert!(
+            backend
+                .music_cloud_playlists()
+                .await
+                .expect("cloud playlists")
+                .is_empty()
+        );
+        assert!(
+            backend
+                .music_cloud_history()
+                .await
+                .expect("cloud history")
+                .is_empty()
+        );
 
         let opened = Arc::new(AtomicUsize::new(0));
         let opened_clone = opened.clone();
@@ -9121,9 +9382,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let mut cfg = backend.get_config().await.expect("get_config");
         assert_eq!(cfg.theme, "studio-noir");
@@ -9282,9 +9547,13 @@ mod tests {
             .save_queue(&queue)
             .unwrap();
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .unwrap();
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .unwrap();
         let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "test"));
         backend.attach_server_state(&state);
         let mut events = state.ws.subscribe();
@@ -9507,9 +9776,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .expect("construct backend");
 
         let snap = backend.snapshot().await.expect("snapshot");
         assert!(snap.signal_path.is_some());
@@ -9591,6 +9864,7 @@ mod tests {
         let mut metrics = AudioMetrics {
             status: PlaybackStatus::Playing,
             position_ms: 5_000,
+            raw_position_ms: 5_000,
             duration_ms: 20_000,
             codec_info: String::new(),
             volume: 1.0,
@@ -9720,9 +9994,13 @@ mod tests {
         let wav_path = dir.join("tone.wav");
         write_test_wav(&wav_path);
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .expect("construct backend");
 
         let media_id = "CnlMTBwsBHs";
         let track = Track {
@@ -9785,7 +10063,10 @@ mod tests {
         assert!(backend.inner.audio.is_carrying(media_id));
 
         // Clear AB loop and test video_ended + dedup on YouTube axis.
-        backend.set_ab_loop(None, None, true).await.expect("clear ab");
+        backend
+            .set_ab_loop(None, None, true)
+            .await
+            .expect("clear ab");
         let yt_again = backend
             .handoff(AppAxis::YouTube, Some(media_id.to_string()), None)
             .await
@@ -9818,9 +10099,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let init = backend.sleep_timer_status().await.expect("initial status");
         assert!(!init.active);
@@ -9894,9 +10179,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let saved = backend
             .youtube_save_progress("vid_abc".to_string(), 42_000, 180_000)
@@ -9906,7 +10195,10 @@ mod tests {
         assert_eq!(saved.video_id, "vid_abc");
         assert_eq!(saved.position_ms, 42_000);
 
-        let list = backend.youtube_list_progress().await.expect("list progress");
+        let list = backend
+            .youtube_list_progress()
+            .await
+            .expect("list progress");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].video_id, "vid_abc");
 
@@ -9916,11 +10208,13 @@ mod tests {
             .await
             .expect("clear near end");
         assert!(cleared.is_none());
-        assert!(backend
-            .youtube_list_progress()
-            .await
-            .expect("list after clear")
-            .is_empty());
+        assert!(
+            backend
+                .youtube_list_progress()
+                .await
+                .expect("list after clear")
+                .is_empty()
+        );
 
         assert!(matches!(
             backend.youtube_comments("   ".to_string(), 10).await,
@@ -9948,16 +10242,22 @@ mod tests {
         let wav_path = dir.join("local_sample.wav");
         write_test_wav(&wav_path);
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .expect("construct backend");
 
         assert!(matches!(
             backend.play_local_file("  ".to_string()).await,
             Err(BackendError::BadRequest(_))
         ));
         assert!(matches!(
-            backend.play_local_file(txt_path.to_string_lossy().to_string()).await,
+            backend
+                .play_local_file(txt_path.to_string_lossy().to_string())
+                .await,
             Err(BackendError::BadRequest(_))
         ));
 
@@ -9996,9 +10296,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         assert!(matches!(
             backend
@@ -10078,7 +10382,10 @@ mod tests {
             backend.load_wallpaper().await,
             Err(BackendError::NotFound(_))
         ));
-        backend.delete_wallpaper().await.expect("delete 2 idempotent");
+        backend
+            .delete_wallpaper()
+            .await
+            .expect("delete 2 idempotent");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10095,10 +10402,17 @@ mod tests {
         let wav_path = dir.join("axis_tone.wav");
         write_test_wav(&wav_path);
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
-                .expect("construct backend");
-        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok".to_string()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .expect("construct backend");
+        let state = Arc::new(ServerState::new(
+            Arc::new(backend.clone()),
+            "tok".to_string(),
+        ));
         backend.attach_server_state(&state);
         let mut rx = state.ws.subscribe();
 
@@ -10158,14 +10472,34 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
-        let t1 = Track { id: "t1".into(), title: "One".into(), ..Default::default() };
-        let t2 = Track { id: "t2".into(), title: "Two".into(), ..Default::default() };
-        let t3 = Track { id: "t3".into(), title: "Three".into(), ..Default::default() };
-        let t4 = Track { id: "t4".into(), title: "Four".into(), ..Default::default() };
+        let t1 = Track {
+            id: "t1".into(),
+            title: "One".into(),
+            ..Default::default()
+        };
+        let t2 = Track {
+            id: "t2".into(),
+            title: "Two".into(),
+            ..Default::default()
+        };
+        let t3 = Track {
+            id: "t3".into(),
+            title: "Three".into(),
+            ..Default::default()
+        };
+        let t4 = Track {
+            id: "t4".into(),
+            title: "Four".into(),
+            ..Default::default()
+        };
 
         let q1 = backend
             .enqueue(EnqueueRequest {
@@ -10212,9 +10546,13 @@ mod tests {
         write_test_wav(&wav1);
         write_test_wav(&wav2);
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, false)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .expect("construct backend");
 
         let t1 = Track {
             id: local_track_id(&wav1),
@@ -10247,7 +10585,10 @@ mod tests {
         let after_user_next = backend.next().await.expect("user next");
         assert_eq!(after_user_next.queue.current_index, Some(1));
         assert_eq!(
-            after_user_next.current_track.as_ref().map(|t| t.id.as_str()),
+            after_user_next
+                .current_track
+                .as_ref()
+                .map(|t| t.id.as_str()),
             Some(t2.id.as_str())
         );
 
@@ -10270,10 +10611,17 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
-        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok".to_string()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+        let state = Arc::new(ServerState::new(
+            Arc::new(backend.clone()),
+            "tok".to_string(),
+        ));
         backend.attach_server_state(&state);
         let mut rx = state.ws.subscribe();
 
@@ -10330,12 +10678,24 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
-        let t1 = Track { id: "t1".into(), title: "One".into(), ..Default::default() };
-        let t2 = Track { id: "t2".into(), title: "Two".into(), ..Default::default() };
+        let t1 = Track {
+            id: "t1".into(),
+            title: "One".into(),
+            ..Default::default()
+        };
+        let t2 = Track {
+            id: "t2".into(),
+            title: "Two".into(),
+            ..Default::default()
+        };
         let pl = backend
             .create_playlist("Mix".to_string(), None, vec![t1.clone(), t2.clone()])
             .await
@@ -10361,7 +10721,10 @@ mod tests {
             player.snapshot.current_track = Some(player.snapshot.queue.items[0].clone());
             player.set_status(PlaybackStatus::Paused);
         }
-        let q = backend.remove_queue_item(0).await.expect("remove paused current");
+        let q = backend
+            .remove_queue_item(0)
+            .await
+            .expect("remove paused current");
         assert_eq!(q.items.len(), 1);
         let snap = backend.snapshot().await.expect("snapshot");
         assert_eq!(snap.status, PlaybackStatus::Paused);
@@ -10373,7 +10736,12 @@ mod tests {
         }
         let paused = backend.pause().await.expect("pause while loading");
         assert_eq!(paused.status, PlaybackStatus::Paused);
-        assert!(backend.inner.pending_pause_while_loading.load(Ordering::Acquire));
+        assert!(
+            backend
+                .inner
+                .pending_pause_while_loading
+                .load(Ordering::Acquire)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10387,9 +10755,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let init_cfg = backend.ai_get_config().await.expect("initial ai config");
         assert_eq!(init_cfg["provider"], "codex_cli");
@@ -10421,9 +10793,13 @@ mod tests {
         assert_eq!(updated["confirm_destructive"], false);
         assert!(dir.join(AI_CONFIG_FILE).is_file());
 
-        let reloaded =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("reload backend");
+        let reloaded = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("reload backend");
         let reloaded_cfg = reloaded.ai_get_config().await.expect("reloaded ai config");
         assert_eq!(reloaded_cfg["provider"], "anthropic_api");
         assert_eq!(reloaded_cfg["max_steps"], 16);
@@ -10454,7 +10830,11 @@ mod tests {
         let cfg_disk = std::fs::read_to_string(dir.join(AI_CONFIG_FILE)).expect("read ai-config");
         assert!(!cfg_disk.contains(secret_key));
         let dpapi_disk = std::fs::read(dir.join(AI_SECRETS_FILE)).expect("read dpapi blob");
-        assert!(!dpapi_disk.windows(secret_key.len()).any(|w| w == secret_key.as_bytes()));
+        assert!(
+            !dpapi_disk
+                .windows(secret_key.len())
+                .any(|w| w == secret_key.as_bytes())
+        );
 
         let cleared_provider = backend
             .ai_clear_credentials(Some("anthropic-api".to_string()))
@@ -10462,7 +10842,10 @@ mod tests {
             .expect("clear specific provider");
         assert_eq!(cleared_provider["has_credentials"], false);
         assert_eq!(cleared_provider["has_api_key"], false);
-        assert_eq!(cleared_provider["providers_configured"], serde_json::json!([]));
+        assert_eq!(
+            cleared_provider["providers_configured"],
+            serde_json::json!([])
+        );
         assert!(!dir.join(AI_SECRETS_FILE).exists());
 
         backend
@@ -10492,10 +10875,17 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
-        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok".to_string()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+        let state = Arc::new(ServerState::new(
+            Arc::new(backend.clone()),
+            "tok".to_string(),
+        ));
         backend.attach_server_state(&state);
         let mut rx = state.ws.subscribe();
 
@@ -10551,7 +10941,10 @@ mod tests {
             )
             .await
             .expect_err("must time out");
-        assert!(err.to_string().contains("timed out waiting for UI command result"));
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for UI command result")
+        );
         assert!(backend.inner.pending_ui_commands.lock().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -10566,9 +10959,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let tools_resp = backend
             .mcp_handle_rpc(serde_json::json!({
@@ -10594,7 +10991,9 @@ mod tests {
             .expect("mcp resources/list")
             .expect("jsonrpc response");
         assert_eq!(
-            resources_resp["result"]["resources"].as_array().map(Vec::len),
+            resources_resp["result"]["resources"]
+                .as_array()
+                .map(Vec::len),
             Some(4)
         );
 
@@ -10621,9 +11020,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         for bad_url in [
             "https://example.com",
@@ -10651,7 +11054,10 @@ mod tests {
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).await.expect("read request");
             let req_str = String::from_utf8_lossy(&buf[..n]);
-            assert!(req_str.starts_with("GET /api/tags "), "unexpected request: {req_str}");
+            assert!(
+                req_str.starts_with("GET /api/tags "),
+                "unexpected request: {req_str}"
+            );
 
             let body = r#"{"models":[{"name":"llama3.2:latest"},{"name":"qwen2.5:7b"}]}"#;
             let resp = format!(
@@ -10659,7 +11065,10 @@ mod tests {
                 body.len(),
                 body
             );
-            stream.write_all(resp.as_bytes()).await.expect("write response");
+            stream
+                .write_all(resp.as_bytes())
+                .await
+                .expect("write response");
             let _ = stream.shutdown().await;
         });
 
@@ -10700,9 +11109,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
-        let backend =
-            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-                .expect("construct backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -10727,7 +11140,10 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).await.expect("read req 1");
                 let req_str = String::from_utf8_lossy(&buf[..n]);
-                assert!(req_str.starts_with("GET /v1/models "), "unexpected req 1: {req_str}");
+                assert!(
+                    req_str.starts_with("GET /v1/models "),
+                    "unexpected req 1: {req_str}"
+                );
                 assert!(
                     req_str
                         .to_ascii_lowercase()
@@ -10740,7 +11156,10 @@ mod tests {
                     body.len(),
                     body
                 );
-                stream.write_all(resp.as_bytes()).await.expect("write resp 1");
+                stream
+                    .write_all(resp.as_bytes())
+                    .await
+                    .expect("write resp 1");
                 let _ = stream.shutdown().await;
             }
             // 2nd request: 401 echoing the secret in error body to verify redaction.
@@ -10754,28 +11173,46 @@ mod tests {
                     body.len(),
                     body
                 );
-                stream.write_all(resp.as_bytes()).await.expect("write resp 2");
+                stream
+                    .write_all(resp.as_bytes())
+                    .await
+                    .expect("write resp 2");
                 let _ = stream.shutdown().await;
             }
         });
 
-        let ok_res = backend.ai_test_connection().await.expect("first test probe");
+        let ok_res = backend
+            .ai_test_connection()
+            .await
+            .expect("first test probe");
         assert_eq!(ok_res["ok"], true);
         assert_eq!(ok_res["provider"], "custom_openai_compatible");
         assert_eq!(ok_res["model"], "gpt-test");
         assert_eq!(ok_res["status_code"], 200);
-        assert_eq!(ok_res["models"], serde_json::json!(["gpt-test", "gpt-other"]));
+        assert_eq!(
+            ok_res["models"],
+            serde_json::json!(["gpt-test", "gpt-other"])
+        );
         assert!(!serde_json::to_string(&ok_res).unwrap().contains(secret));
 
-        let err_res = backend.ai_test_connection().await.expect("second test probe");
+        let err_res = backend
+            .ai_test_connection()
+            .await
+            .expect("second test probe");
         server_task.await.expect("mock server task");
 
         assert_eq!(err_res["ok"], false);
         assert_eq!(err_res["status_code"], 401);
         assert_eq!(err_res["models"], serde_json::json!([]));
         let err_msg = err_res["message"].as_str().expect("error message string");
-        assert!(!err_msg.contains(secret), "secret leaked in message: {err_msg}");
-        assert!(err_msg.contains("[REDACTED]"), "expected [REDACTED] marker in: {err_msg}");
+        assert!(
+            !err_msg.contains(secret),
+            "secret leaked in message: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("[REDACTED]"),
+            "expected [REDACTED] marker in: {err_msg}"
+        );
         assert!(!serde_json::to_string(&err_res).unwrap().contains(secret));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -10811,11 +11248,7 @@ mod tests {
         }
 
         // 1: raw /api/get miss; 2: cleaned /api/search empty -> LRCLIB misses completely.
-        let lrclib_base = spawn_seq_http(vec![
-            (404, String::new()),
-            (200, "[]".to_string()),
-        ])
-        .await;
+        let lrclib_base = spawn_seq_http(vec![(404, String::new()), (200, "[]".to_string())]).await;
         let ovh_base = spawn_seq_http(vec![(
             200,
             serde_json::json!({ "lyrics": "Stage 3 OVH lyrics line 1\nLine 2" }).to_string(),
@@ -10826,15 +11259,7 @@ mod tests {
             .with_base_url(lrclib_base)
             .with_lyrics_ovh_base_url(ovh_base);
 
-        let bundle = resolve_lyrics_cascade(
-            &client,
-            None,
-            "vid-ovh-1",
-            "Song",
-            "Artist",
-            0,
-        )
-        .await;
+        let bundle = resolve_lyrics_cascade(&client, None, "vid-ovh-1", "Song", "Artist", 0).await;
         assert!(!bundle.synced);
         assert_eq!(bundle.source, "lyrics.ovh");
         assert_eq!(
@@ -10855,22 +11280,25 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("create dir");
-        let backend = LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), AppAxis::Music, true)
-            .expect("backend");
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("backend");
         let epoch_before_sign_out = backend.auth_epoch();
 
         // Simulate a stale harvested DPAPI session saved just as sign-out happens.
         let session = YouTubeAuthSession {
-            cookies: vec![
-                rytm_innertube::AuthCookie {
-                    name: "SAPISID".into(),
-                    value: "stale-sapisid".into(),
-                    domain: ".youtube.com".into(),
-                    path: "/".into(),
-                    secure: true,
-                    expires: None,
-                },
-            ],
+            cookies: vec![rytm_innertube::AuthCookie {
+                name: "SAPISID".into(),
+                value: "stale-sapisid".into(),
+                domain: ".youtube.com".into(),
+                path: "/".into(),
+                secure: true,
+                expires: None,
+            }],
             auth_user: 0,
         };
         rytm_win::dpapi::save_encrypted_session(&dir, &serde_json::to_vec(&session).unwrap())
@@ -10952,7 +11380,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_gpui_shell_keeps_synced_native_on_update_config_and_errors_without_muxed_fallback() {
+    async fn native_gpui_shell_keeps_synced_native_on_update_config_and_errors_without_muxed_fallback()
+     {
         let dir = std::env::temp_dir().join(format!(
             "rytm-native-fallback-guard-{}-{}",
             std::process::id(),
@@ -11140,13 +11569,23 @@ mod tests {
             .expect("load dpapi")
             .expect("fresh subprocess DPAPI blob must remain intact");
         let decoded: YouTubeAuthSession = serde_json::from_slice(&persisted).unwrap();
-        assert_eq!(decoded.cookie_value("SAPISID"), Some("fresh-subprocess-sapisid"));
+        assert_eq!(
+            decoded.cookie_value("SAPISID"),
+            Some("fresh-subprocess-sapisid")
+        );
 
         // The pending subprocess reload for start_epoch still activates fresh_session.
-        backend.reload_dpapi_session_if_epoch(Some(start_epoch)).await;
+        backend
+            .reload_dpapi_session_if_epoch(Some(start_epoch))
+            .await;
         assert!(backend.innertube().is_authenticated());
         assert_eq!(
-            backend.inner.auth_session.read().as_ref().and_then(|s| s.cookie_value("SAPISID")),
+            backend
+                .inner
+                .auth_session
+                .read()
+                .as_ref()
+                .and_then(|s| s.cookie_value("SAPISID")),
             Some("fresh-subprocess-sapisid")
         );
 
@@ -11173,6 +11612,283 @@ mod tests {
                 .is_none()
         );
         assert!(!backend.innertube().is_authenticated());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn play_queue_index_preserves_queue_and_advances_current_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-queue-jump-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+
+        let t1 = Track {
+            id: "t1".into(),
+            title: "One".into(),
+            ..Default::default()
+        };
+        let t2 = Track {
+            id: "t2".into(),
+            title: "Two".into(),
+            ..Default::default()
+        };
+        let t3 = Track {
+            id: "t3".into(),
+            title: "Three".into(),
+            ..Default::default()
+        };
+
+        backend
+            .enqueue(EnqueueRequest {
+                tracks: vec![t1, t2, t3],
+                play_now: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("enqueue");
+
+        let jumped = backend.play_queue_index(2).await.expect("jump to index 2");
+        let ids: Vec<&str> = jumped.queue.items.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1", "t2", "t3"]);
+        assert_eq!(jumped.queue.current_index, Some(2));
+        assert_eq!(
+            jumped.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("t3")
+        );
+
+        let err = backend
+            .play_queue_index(99)
+            .await
+            .expect_err("out-of-bounds index must fail");
+        assert!(matches!(err, BackendError::BadRequest(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lyrics_offset_clamps_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-lyrics-offset-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+
+        assert_eq!(
+            backend
+                .get_lyrics_offset("track-1".to_string())
+                .await
+                .expect("default offset"),
+            0
+        );
+
+        backend
+            .set_lyrics_offset("track-1".to_string(), 90_000)
+            .await
+            .expect("set positive clamped");
+        assert_eq!(
+            backend
+                .get_lyrics_offset("track-1".to_string())
+                .await
+                .expect("get positive clamped"),
+            30_000
+        );
+
+        backend
+            .set_lyrics_offset("track-1".to_string(), -90_000)
+            .await
+            .expect("set negative clamped");
+        assert_eq!(
+            backend
+                .get_lyrics_offset("track-1".to_string())
+                .await
+                .expect("get negative clamped"),
+            -30_000
+        );
+
+        backend
+            .set_lyrics_offset("track-1".to_string(), 0)
+            .await
+            .expect("reset offset");
+        assert_eq!(
+            backend
+                .get_lyrics_offset("track-1".to_string())
+                .await
+                .expect("get reset offset"),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_lyrics_cascade_prefers_synced_ytmusic_over_lrclib() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn spawn_lrclib_synced() -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock listener");
+            let port = listener.local_addr().expect("local addr").port();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "syncedLyrics": "[00:01.00] LRCLIB line",
+                        "plainLyrics": "LRCLIB line"
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            format!("http://127.0.0.1:{port}")
+        }
+
+        let lrclib_base = spawn_lrclib_synced().await;
+        let client = LyricsClient::new(reqwest::Client::new()).with_base_url(lrclib_base);
+
+        // 1. Synced YTM lyrics win immediately without falling back to LRCLIB.
+        let synced_yt = LyricsBundle {
+            track_id: "yt-1".into(),
+            synced: true,
+            source: "ytmusic:synced".into(),
+            lines: vec![rytm_core::LyricLine {
+                time_ms: 1000,
+                end_ms: Some(3000),
+                text: "YTM synced line".into(),
+                translation: None,
+                words: Vec::new(),
+            }],
+            plain: Some("YTM synced line".into()),
+        };
+        let bundle = resolve_lyrics_cascade_with(
+            &client,
+            true,
+            || async { Ok(Some(synced_yt)) },
+            || async { Err("unused".to_string()) },
+            "yt-1",
+            "Song",
+            "Artist",
+            180_000,
+        )
+        .await;
+        assert!(bundle.synced);
+        assert_eq!(bundle.source, "ytmusic:synced");
+        assert_eq!(bundle.lines.len(), 1);
+        assert_eq!(bundle.lines[0].text, "YTM synced line");
+
+        // 2. Plain YTM lyrics do NOT block LRCLIB synced lyrics.
+        let plain_yt = LyricsBundle {
+            track_id: "yt-2".into(),
+            synced: false,
+            source: "ytmusic".into(),
+            lines: Vec::new(),
+            plain: Some("YTM plain line".into()),
+        };
+        let bundle = resolve_lyrics_cascade_with(
+            &client,
+            true,
+            || async { Ok(Some(plain_yt)) },
+            || async { Err("unused".to_string()) },
+            "yt-2",
+            "Song",
+            "Artist",
+            180_000,
+        )
+        .await;
+        assert!(bundle.synced);
+        assert!(
+            bundle.source.starts_with("lrclib"),
+            "unexpected source: {}",
+            bundle.source
+        );
+    }
+
+    #[tokio::test]
+    async fn lyrics_cache_v2_key_bypasses_pre_v4_unversioned_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-lyrics-v2-cache-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+
+        let track_id = "local:cache-v2-test".to_string();
+        let stale = LyricsBundle {
+            track_id: track_id.clone(),
+            synced: false,
+            source: "lrclib".into(),
+            lines: Vec::new(),
+            plain: Some("stale pre-v4".into()),
+        };
+        backend
+            .inner
+            .db
+            .put_cached_lyrics(&stale)
+            .expect("seed unversioned cache");
+
+        // Unversioned pre-v4 entry must be bypassed.
+        let bypassed = backend
+            .lyrics(track_id.clone(), None, None, None)
+            .await
+            .expect("lyrics call");
+        assert_eq!(bypassed.track_id, track_id);
+        assert_eq!(bypassed.plain, None);
+
+        // Versioned v2: entry hits and restores track_id to the unprefixed id.
+        let fresh = LyricsBundle {
+            track_id: format!("v2:{track_id}"),
+            synced: false,
+            source: "lrclib".into(),
+            lines: Vec::new(),
+            plain: Some("fresh v2".into()),
+        };
+        backend
+            .inner
+            .db
+            .put_cached_lyrics(&fresh)
+            .expect("seed v2 cache");
+
+        let hit = backend
+            .lyrics(track_id.clone(), None, None, None)
+            .await
+            .expect("lyrics v2 cache hit");
+        assert_eq!(hit.track_id, track_id);
+        assert_eq!(hit.plain.as_deref(), Some("fresh v2"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

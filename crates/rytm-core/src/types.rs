@@ -283,6 +283,8 @@ pub struct PlaybackSnapshot {
     pub queue: QueueState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_track_id: Option<String>,
     #[serde(default)]
     pub signal_path: Option<SignalPath>,
     #[serde(default)]
@@ -382,6 +384,7 @@ impl Default for PlaybackSnapshot {
             eq: EqSettings::default(),
             queue: QueueState::default(),
             next_track_id: None,
+            prev_track_id: None,
             signal_path: None,
             loudness: None,
             video_mode: None,
@@ -394,11 +397,21 @@ impl Default for PlaybackSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LyricWord {
+    pub start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LyricLine {
     pub time_ms: u64,
     pub end_ms: Option<u64>,
     pub text: String,
     pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<LyricWord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -792,13 +805,16 @@ mod tests {
         let mut snapshot = PlaybackSnapshot::default();
         let original = serde_json::to_value(&snapshot).unwrap();
         assert!(original.get("next_track_id").is_none());
+        assert!(original.get("prev_track_id").is_none());
         assert_eq!(
             serde_json::from_value::<PlaybackSnapshot>(original).unwrap(),
             snapshot
         );
         snapshot.next_track_id = Some("next".to_string());
+        snapshot.prev_track_id = Some("prev".to_string());
         let json = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(json["next_track_id"], "next");
+        assert_eq!(json["prev_track_id"], "prev");
         assert_eq!(
             serde_json::from_value::<PlaybackSnapshot>(json).unwrap(),
             snapshot

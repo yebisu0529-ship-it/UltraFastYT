@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ArtistCount, AudioDeviceInfo,
-    CacheSummary, CaptionTrack, ChannelSubscription, ChannelVideosPage, CinemaVideoMode,
-    DailyListenCount, DiscoveryFeed, DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle,
-    MediaSource, MusicChartsData, MusicGenreChip, MusicHomeData, MusicHomeSection,
-    MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist,
-    PopularMix, QueueState, RepeatMode, SleepTimerStatus, SponsorSegment, Track, TrackCount,
-    VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent,
-    YouTubeComment, YouTubeHomeData, YouTubeSection,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ArtistCount, AudioDeviceInfo, CacheSummary,
+    CaptionTrack, ChannelSubscription, ChannelVideosPage, CinemaVideoMode, DailyListenCount,
+    DiscoveryFeed, DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle, MediaSource,
+    MusicChartsData, MusicGenreChip, MusicHomeData, MusicHomeSection, MusicSearchResults,
+    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PopularMix, QueueState,
+    RepeatMode, SleepTimerStatus, SponsorSegment, Track, TrackCount, VideoDetails, VideoFormatInfo,
+    VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData,
+    YouTubeSection,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::backend::{
@@ -145,6 +145,7 @@ struct Inner {
     wallpaper: Option<(Vec<u8>, String)>,
     ai: MockAiState,
     ui_command_results: Vec<Value>,
+    lyrics_offsets: HashMap<String, i64>,
 }
 
 fn default_mock_devices() -> Vec<AudioDeviceInfo> {
@@ -211,6 +212,7 @@ impl MockBackend {
                 wallpaper: None,
                 ai: MockAiState::default(),
                 ui_command_results: Vec::new(),
+                lyrics_offsets: HashMap::new(),
             }),
             cache_dir: cache_dir.into(),
             events: None,
@@ -343,9 +345,11 @@ fn stub_video(id: &str) -> VideoItem {
 
 fn apply_play(inner: &mut Inner, request: PlayRequest) {
     let wants_video = request.video.is_some() || request.video_id.is_some();
-    let axis = request
-        .axis
-        .unwrap_or(if wants_video { AppAxis::YouTube } else { AppAxis::Music });
+    let axis = request.axis.unwrap_or(if wants_video {
+        AppAxis::YouTube
+    } else {
+        AppAxis::Music
+    });
     inner.snapshot.axis = axis;
 
     let track = request.track;
@@ -476,7 +480,11 @@ fn apply_prev(inner: &mut Inner) {
 
 fn apply_enqueue(inner: &mut Inner, request: EnqueueRequest) {
     let start = inner.snapshot.queue.items.len();
-    inner.snapshot.queue.items.extend(request.tracks.iter().cloned());
+    inner
+        .snapshot
+        .queue
+        .items
+        .extend(request.tracks.iter().cloned());
     if let Some(shuffle) = request.shuffle {
         inner.snapshot.queue.shuffle = shuffle;
     }
@@ -598,10 +606,7 @@ fn render_m3u8(playlist: &Playlist) -> String {
             "#EXTINF:{},{} - {}\n",
             track.duration_ms, track.artist, track.title
         ));
-        out.push_str(&format!(
-            "https://music.youtube.com/watch?v={}\n",
-            track.id
-        ));
+        out.push_str(&format!("https://music.youtube.com/watch?v={}\n", track.id));
     }
     out
 }
@@ -951,14 +956,13 @@ impl RytmBackend for MockBackend {
 
     fn music_playlist(&self, id: String) -> BoxedFut<'_, BackendResult<Playlist>> {
         Box::pin(async move {
-            let local = self
-                .with_inner(|inner| {
-                    inner
-                        .playlists
-                        .iter()
-                        .find(|playlist| playlist.id == id)
-                        .cloned()
-                });
+            let local = self.with_inner(|inner| {
+                inner
+                    .playlists
+                    .iter()
+                    .find(|playlist| playlist.id == id)
+                    .cloned()
+            });
             if let Some(playlist) = local {
                 return Ok(playlist);
             }
@@ -1117,7 +1121,11 @@ impl RytmBackend for MockBackend {
                     tracks: seeds,
                 },
             ];
-            if let Some(m) = mood.as_deref().map(str::trim).filter(|m| !m.is_empty() && *m != "all") {
+            if let Some(m) = mood
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "all")
+            {
                 let m_lower = m.to_ascii_lowercase();
                 mixes.retain(|mix| mix.mood.to_ascii_lowercase() == m_lower);
             }
@@ -1192,9 +1200,7 @@ impl RytmBackend for MockBackend {
     }
 
     fn youtube_subscriptions(&self) -> BoxedFut<'_, BackendResult<Vec<ChannelSubscription>>> {
-        Box::pin(async move {
-            Ok(self.with_inner(|inner| inner.subscriptions.clone()))
-        })
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.subscriptions.clone())) })
     }
 
     fn youtube_subscribe(
@@ -1435,7 +1441,8 @@ impl RytmBackend for MockBackend {
                     author: "@UltraFastStudio".to_string(),
                     author_channel_id: Some("ch-studio".to_string()),
                     avatar_url: Some("https://i.ytimg.com/mock/studio.jpg".to_string()),
-                    text: "Mastered at 48 kHz Opus — let us know how the Cinema sync feels!".to_string(),
+                    text: "Mastered at 48 kHz Opus — let us know how the Cinema sync feels!"
+                        .to_string(),
                     like_count_text: "420".to_string(),
                     published_text: "1 day ago".to_string(),
                     reply_count_text: Some("12".to_string()),
@@ -1509,7 +1516,8 @@ impl RytmBackend for MockBackend {
                 return Err(BackendError::bad_request("empty video_id"));
             }
             Ok(self.with_inner(|inner| {
-                let completed = duration_ms > 0 && position_ms.saturating_mul(100) >= duration_ms.saturating_mul(95);
+                let completed = duration_ms > 0
+                    && position_ms.saturating_mul(100) >= duration_ms.saturating_mul(95);
                 if position_ms == 0 || completed {
                     inner.video_progress.remove(&video_id);
                     None
@@ -1554,9 +1562,7 @@ impl RytmBackend for MockBackend {
                     .iter()
                     .find(|d| d.id == target_id)
                     .cloned()
-                    .ok_or_else(|| {
-                        BackendError::not_found(format!("audio device {target_id}"))
-                    })?;
+                    .ok_or_else(|| BackendError::not_found(format!("audio device {target_id}")))?;
                 let exclusive_active = exclusive && chosen.supports_exclusive;
                 inner.active_device = chosen.id.clone();
                 inner.exclusive_active = exclusive_active;
@@ -1632,6 +1638,32 @@ impl RytmBackend for MockBackend {
                 apply_prev(inner);
                 inner.snapshot.clone()
             });
+            self.emit_state(&snapshot);
+            Ok(snapshot)
+        })
+    }
+
+    fn play_queue_index(&self, index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| -> BackendResult<PlaybackSnapshot> {
+                let len = inner.snapshot.queue.items.len();
+                if index >= len {
+                    return Err(BackendError::bad_request(format!(
+                        "queue index {index} out of bounds"
+                    )));
+                }
+                inner.snapshot.queue.current_index = Some(index);
+                if let Some(track) = inner.snapshot.queue.items.get(index).cloned() {
+                    inner.snapshot.axis = AppAxis::Music;
+                    inner.snapshot.current_track = Some(track.clone());
+                    inner.snapshot.current_video = None;
+                    inner.snapshot.duration_ms = track.duration_ms;
+                    inner.history.push(track);
+                }
+                inner.snapshot.position_ms = 0;
+                inner.snapshot.status = PlaybackStatus::Playing;
+                Ok(inner.snapshot.clone())
+            })?;
             self.emit_state(&snapshot);
             Ok(snapshot)
         })
@@ -2037,14 +2069,15 @@ impl RytmBackend for MockBackend {
         track: Track,
     ) -> BoxedFut<'_, BackendResult<Playlist>> {
         Box::pin(async move {
-            self.with_inner(|inner| match inner.playlists.iter_mut().find(|p| p.id == playlist_id)
-            {
-                Some(playlist) => {
-                    playlist.tracks.push(track.clone());
-                    playlist.updated_at = now_iso();
-                    Ok(playlist.clone())
+            self.with_inner(|inner| {
+                match inner.playlists.iter_mut().find(|p| p.id == playlist_id) {
+                    Some(playlist) => {
+                        playlist.tracks.push(track.clone());
+                        playlist.updated_at = now_iso();
+                        Ok(playlist.clone())
+                    }
+                    None => Err(BackendError::not_found(format!("playlist {playlist_id}"))),
                 }
-                None => Err(BackendError::not_found(format!("playlist {playlist_id}"))),
             })
         })
     }
@@ -2111,8 +2144,9 @@ impl RytmBackend for MockBackend {
                 .ok_or_else(|| BackendError::not_found(format!("playlist {playlist_id}")))?;
             Ok(match format {
                 ExportFormat::M3u8 => render_m3u8(&playlist),
-                ExportFormat::Json => serde_json::to_string_pretty(&playlist)
-                    .unwrap_or_else(|_| "{}".to_string()),
+                ExportFormat::Json => {
+                    serde_json::to_string_pretty(&playlist).unwrap_or_else(|_| "{}".to_string())
+                }
             })
         })
     }
@@ -2129,13 +2163,14 @@ impl RytmBackend for MockBackend {
                 let mut total_listen_ms = 0u64;
                 for track in &inner.history {
                     total_listen_ms += track.duration_ms;
-                    let artist = artists
-                        .entry(track.artist.clone())
-                        .or_insert_with(|| ArtistCount {
-                            artist: track.artist.clone(),
-                            play_count: 0,
-                            total_ms: 0,
-                        });
+                    let artist =
+                        artists
+                            .entry(track.artist.clone())
+                            .or_insert_with(|| ArtistCount {
+                                artist: track.artist.clone(),
+                                play_count: 0,
+                                total_ms: 0,
+                            });
                     artist.play_count += 1;
                     artist.total_ms += track.duration_ms;
 
@@ -2245,6 +2280,7 @@ impl RytmBackend for MockBackend {
                     },
                     text: text.clone(),
                     translation: None,
+                    words: Vec::new(),
                 })
                 .collect();
             Ok(LyricsBundle {
@@ -2254,6 +2290,44 @@ impl RytmBackend for MockBackend {
                 lines,
                 plain: Some(texts.join("\n")),
             })
+        })
+    }
+
+    fn get_lyrics_offset(&self, track_id: String) -> BoxedFut<'_, BackendResult<i64>> {
+        Box::pin(async move {
+            if track_id.trim().is_empty() {
+                return Err(BackendError::bad_request("empty track id"));
+            }
+            let offset = self.with_inner(|inner| {
+                inner
+                    .lyrics_offsets
+                    .get(&track_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(-30_000, 30_000)
+            });
+            Ok(offset)
+        })
+    }
+
+    fn set_lyrics_offset(
+        &self,
+        track_id: String,
+        offset_ms: i64,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            if track_id.trim().is_empty() {
+                return Err(BackendError::bad_request("empty track id"));
+            }
+            let clamped = offset_ms.clamp(-30_000, 30_000);
+            self.with_inner(|inner| {
+                if clamped == 0 {
+                    inner.lyrics_offsets.remove(&track_id);
+                } else {
+                    inner.lyrics_offsets.insert(track_id, clamped);
+                }
+            });
+            Ok(())
         })
     }
 
@@ -2304,7 +2378,11 @@ impl RytmBackend for MockBackend {
             };
             let (mime_type, codec, bitrate) = match (is_video, itag) {
                 (true, Some(313)) => ("video/webm".to_string(), "vp9".to_string(), 18_500_000),
-                (true, Some(137)) => ("video/mp4".to_string(), "avc1.640028".to_string(), 3_400_000),
+                (true, Some(137)) => (
+                    "video/mp4".to_string(),
+                    "avc1.640028".to_string(),
+                    3_400_000,
+                ),
                 (true, _) => ("video/mp4".to_string(), "h264".to_string(), 2_500_000),
                 (false, _) => ("audio/mp4".to_string(), "aac".to_string(), 128_000),
             };
@@ -2354,7 +2432,11 @@ impl RytmBackend for MockBackend {
             let dir = self.cache_dir.clone();
             std::fs::create_dir_all(&dir)
                 .map_err(|e| BackendError::Internal(format!("cache mkdir failed: {e}")))?;
-            let path = dir.join(format!("{}.{}", sanitize_cache_id(&id), ext_for_mime(&mime_type)));
+            let path = dir.join(format!(
+                "{}.{}",
+                sanitize_cache_id(&id),
+                ext_for_mime(&mime_type)
+            ));
             std::fs::write(&path, &bytes)
                 .map_err(|e| BackendError::Internal(format!("cache write failed: {e}")))?;
             self.with_inner(|inner| {
@@ -2514,10 +2596,7 @@ impl RytmBackend for MockBackend {
         })
     }
 
-    fn ai_clear_credentials(
-        &self,
-        provider: Option<String>,
-    ) -> BoxedFut<'_, BackendResult<Value>> {
+    fn ai_clear_credentials(&self, provider: Option<String>) -> BoxedFut<'_, BackendResult<Value>> {
         Box::pin(async move {
             Ok(self.with_inner(|inner| {
                 let matches_active = provider

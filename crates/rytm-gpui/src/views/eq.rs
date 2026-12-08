@@ -82,7 +82,7 @@ pub fn render(
     let side = if app.store.focus_mode || app.store.fullscreen {
         0.0
     } else {
-        174.0
+        crate::components::sidebar::SIDEBAR_WIDTH
     };
     let available_width = f32::from(window.viewport_size().width) - side;
     let p = active_palette(app);

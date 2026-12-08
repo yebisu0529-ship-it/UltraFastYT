@@ -28,21 +28,21 @@ use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
     components::loading,
-    http_client::{card_thumbnail_url, image_url},
+    http_client::{hero_cover_url, image_url, video_thumb_url},
     i18n::Text,
-    icons::IconName,
+    icons::{IconName, icon},
     state::YtView,
     theme::RytmThemePalette,
     video::{
-        StubVideoEngine, VideoBackendKind, create_native_video_engine,
-        next_sponsor_skip_target, select_video_format_for_quality, stream_endpoint,
+        StubVideoEngine, VideoBackendKind, create_native_video_engine, next_sponsor_skip_target,
+        select_video_format_for_quality, stream_endpoint,
     },
 };
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -75,6 +75,9 @@ struct CinemaState {
     pending_seek: bool,
     seek_override: Option<(u64, u64, Instant)>,
     sponsor_retry_after: Option<Instant>,
+    search_loading: bool,
+    subs_loading: bool,
+    watch_later_loading: bool,
 }
 
 pub fn render(
@@ -149,11 +152,11 @@ pub fn render(
         });
         match app.store.yt_view {
             YtView::Home if app.store.yt_home.is_none() => load_home(app, &ui, None, cx),
-            YtView::Subscriptions => load_subscriptions(app, cx),
-            YtView::WatchLater => load_watch_later(app, cx),
+            YtView::Subscriptions => load_subscriptions(app, &ui, cx),
+            YtView::WatchLater => load_watch_later(app, &ui, cx),
             YtView::Cinema => {
-                load_subscriptions(app, cx);
-                load_watch_later(app, cx);
+                load_subscriptions(app, &ui, cx);
+                load_watch_later(app, &ui, cx);
             }
             _ => {}
         }
@@ -179,30 +182,42 @@ pub fn render(
     let fullscreen = view == YtView::Cinema && window.is_fullscreen();
     let mut root = div().size_full().min_h_0().flex().flex_col();
     if !fullscreen {
-        root = root.child(navigation(app, window, cx));
+        root = root.child(navigation(app, &ui, window, cx));
     }
     if view != YtView::Cinema {
         ensure_stopped(app, &ui, window, cx);
     }
     let body = match view {
-        YtView::Home => home(app, &ui, cx).into_any_element(),
-        YtView::Subscriptions => subscriptions(app, &ui, cx).into_any_element(),
-        YtView::WatchLater => watch_later(app, &ui, cx).into_any_element(),
-        YtView::Search => search_results(app, &ui, cx).into_any_element(),
+        YtView::Home => home(app, &ui, window, cx).into_any_element(),
+        YtView::Subscriptions => subscriptions(app, &ui, window, cx).into_any_element(),
+        YtView::WatchLater => watch_later(app, &ui, window, cx).into_any_element(),
+        YtView::Search => search_results(app, &ui, window, cx).into_any_element(),
         YtView::Cinema => watch(app, &ui, window, cx).into_any_element(),
     };
     root.child(body)
 }
 
-fn navigation(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<UltraFastApp>) -> Div {
+fn navigation(
+    app: &mut UltraFastApp,
+    ui: &Entity<CinemaState>,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> Div {
     let input = if let Some(input) = &app.store.cinema_search_input {
         input.clone()
     } else {
         let placeholder = app.store.t("Search YouTube", "YouTube を検索");
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        cx.subscribe_in(&input, window, |app, input, event, window, cx| {
+        let submit_state = ui.clone();
+        cx.subscribe_in(&input, window, move |app, input, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && !input.read(cx).is_composing() {
-                submit_search(app, input.read(cx).value().to_string(), window, cx);
+                submit_search(
+                    app,
+                    &submit_state,
+                    input.read(cx).value().to_string(),
+                    window,
+                    cx,
+                );
             }
         })
         .detach();
@@ -210,6 +225,7 @@ fn navigation(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<Ultr
         input
     };
     let search_input = input.clone();
+    let search_state = ui.clone();
     let tabs = [
         (YtView::Home, Text::Home),
         (YtView::Subscriptions, Text::Subscriptions),
@@ -262,6 +278,7 @@ fn navigation(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<Ultr
                         cx.listener(move |app, _, window, cx| {
                             submit_search(
                                 app,
+                                &search_state,
                                 search_input.read(cx).value().to_string(),
                                 window,
                                 cx,
@@ -274,6 +291,7 @@ fn navigation(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<Ultr
 
 fn submit_search(
     app: &mut UltraFastApp,
+    ui: &Entity<CinemaState>,
     query: String,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
@@ -281,17 +299,22 @@ fn submit_search(
     let query = query.trim().to_owned();
     app.store.cinema_search_query.clone_from(&query);
     app.store.yt_search_results.clear();
+    ui.update(cx, |ui, _| ui.search_loading = !query.is_empty());
     app.dispatch(ControlAction::YouTube(YtView::Search), window, cx);
     if query.is_empty() {
         return;
     }
     let requested = query.clone();
     let hide = app.store.cinema_hide_shorts;
+    let state = ui.downgrade();
     app.run_backend(
         move |backend| async move { backend.youtube_search(query, hide).await },
-        move |app, results, _| {
+        move |app, results, cx| {
             if app.store.cinema_search_query == requested && app.store.cinema_hide_shorts == hide {
                 app.store.yt_search_results = results;
+                if let Some(state) = state.upgrade() {
+                    state.update(cx, |ui, _| ui.search_loading = false);
+                }
             }
         },
         cx,
@@ -395,6 +418,7 @@ fn load_home(
 fn home(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let hide = app.store.cinema_hide_shorts;
@@ -430,7 +454,15 @@ fn home(
                     .flex_col()
                     .gap_2()
                     .children((!section.title.is_empty()).then(|| title(section.title.clone())))
-                    .child(grid(app, ui, section.items.iter(), index, false, cx)),
+                    .child(grid(
+                        app,
+                        ui,
+                        section.items.iter(),
+                        index,
+                        false,
+                        window,
+                        cx,
+                    )),
             );
         }
         if let Some(token) = home.continuation.clone() {
@@ -508,8 +540,10 @@ fn home(
             app.store.anim_phase,
             &palette,
             is_ja,
-            app.store.t("Tuning up YouTube Home", "YouTube ホームを準備中"),
-            12,
+            app.store
+                .t("Tuning up YouTube Home", "YouTube ホームを準備中"),
+            8,
+            grid_card_width(app, window),
         ));
     }
     content.when(app.store.yt_home_loading, |content| {
@@ -525,23 +559,30 @@ fn home(
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .child(loading::bouncy_eq_bars(
+                    .child(loading::cinema_dots_indicator(
                         app.store.anim_phase,
-                        palette.accent,
-                        palette.secondary_accent,
-                        5,
-                        32.0,
-                        18.0,
+                        palette.secondary_text,
                     ))
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(palette.secondary_text))
-                            .child(app.store.t("Fetching more videos…", "もっと動画を探しています…")),
+                            .child(app.store.t("Loading more", "さらに読み込み中")),
                     ),
             ),
         )
     })
+}
+
+fn grid_card_width(app: &UltraFastApp, window: &Window) -> f32 {
+    let sidebar = if app.store.focus_mode || app.store.fullscreen || window.is_fullscreen() {
+        0.0
+    } else {
+        crate::components::sidebar::SIDEBAR_WIDTH
+    };
+    let avail = (f32::from(window.viewport_size().width) - sidebar - 32.0).max(240.0);
+    let n = ((avail + 16.0) / 240.0).floor().max(1.0);
+    ((avail - 16.0 * (n - 1.0)) / n).floor().max(180.0)
 }
 
 fn grid<'a>(
@@ -550,114 +591,169 @@ fn grid<'a>(
     videos: impl Iterator<Item = &'a VideoItem>,
     section: usize,
     removable: bool,
+    window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> Div {
     let palette = current_palette(app);
-    div().flex().flex_wrap().gap_3().children(
+    let card_w = grid_card_width(app, window);
+    let inner_w = (card_w - 12.0).max(120.0);
+    let thumb_h = (inner_w * 9.0 / 16.0).round();
+    let r_card = (u16::from(palette.radius_large) + 6).clamp(8, 14) as f32;
+    let r_thumb = r_card - 4.0;
+    let scale_factor = window.scale_factor();
+    div().flex().flex_wrap().gap(px(16.0)).children(
         videos
             .filter(|video| !app.store.cinema_hide_shorts || !video.is_short)
             .enumerate()
             .map(|(index, video)| {
                 let item = video.clone();
                 let progress = ui.read(cx).progress.get(&video.id).copied();
-                let thumbnail = card_thumbnail_url(&video.thumbnail_url);
+                let thumbnail = video_thumb_url(&video.thumbnail_url, scale_factor);
                 let channel = video.channel.clone();
                 let duration = time(video.duration_ms);
                 let thumb_bg = palette.well;
                 let thumb_border = palette.border;
                 let thumb_accent = palette.accent;
-                let card =
-                    div()
-                        .id(format!("youtube-card-{section}-{index}"))
-                        .cursor_pointer()
-                        .rounded_lg()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .hover(|card| card.bg(cx.theme().secondary).border_color(cx.theme().primary))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            play_video(
-                                app,
-                                item.clone(),
-                                progress.map(|(position, _)| position),
-                                window,
-                                cx,
-                            )
-                        }))
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(px(126.0))
-                                .bg(cx.theme().secondary)
-                                .children(thumbnail.map(|source| {
-                                    img(source)
-                                        .size_full()
-                                        .object_fit(ObjectFit::Cover)
-                                        .with_loading(move || {
-                                            loading::thumb_placeholder(
-                                                thumb_bg,
-                                                thumb_border,
-                                                thumb_accent,
-                                                IconName::Clapperboard,
-                                            )
-                                        })
-                                }))
-                                .when(video.duration_ms > 0, |thumb| {
-                                    thumb.child(
-                                        div()
-                                            .absolute()
-                                            .bottom_2()
-                                            .right_2()
-                                            .bg(rgba(0x080c14ee))
-                                            .rounded_sm()
-                                            .px_1()
-                                            .text_xs()
-                                            .text_color(gpui::white())
-                                            .child(duration),
-                                    )
-                                })
-                                .children(progress.filter(|(_, duration)| *duration > 0).map(
-                                    |(position, duration)| {
-                                        div()
-                                            .absolute()
-                                            .bottom_0()
-                                            .left_0()
-                                            .right_0()
-                                            .h(px(3.0))
-                                            .bg(rgba(0xffffff33))
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(ratio(position, duration)))
-                                                    .bg(rgb(0xfa5272)),
-                                            )
-                                    },
-                                )),
+                let hover_bg = palette.elevated;
+                let hover_border = palette.border_strong;
+                let card_group: SharedString = format!("youtube-card-{section}-{index}").into();
+                let card = div()
+                    .id(card_group.clone())
+                    .group(card_group.clone())
+                    .cursor_pointer()
+                    .p(px(6.0))
+                    .rounded(px(r_card))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .hover(move |card| card.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        play_video(
+                            app,
+                            item.clone(),
+                            progress.map(|(position, _)| position),
+                            window,
+                            cx,
                         )
-                        .child(
-                            div()
-                                .p_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(thumb_h))
+                            .rounded(px(r_thumb))
+                            .overflow_hidden()
+                            .bg(rgb(palette.well))
+                            .children(thumbnail.map(|source| {
+                                img(source)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .with_loading(move || {
+                                        loading::thumb_placeholder(
+                                            thumb_bg,
+                                            thumb_border,
+                                            thumb_accent,
+                                            IconName::Clapperboard,
+                                        )
+                                    })
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(r_thumb))
+                                    .border_1()
+                                    .border_color(gpui::white().alpha(0.06)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(gpui::black().alpha(0.18))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.0)
+                                    .group_hover(card_group, |style| style.opacity(1.0))
+                                    .child(
+                                        div()
+                                            .size(px(44.0))
+                                            .rounded_full()
+                                            .bg(gpui::black().alpha(0.55))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                icon(IconName::Play)
+                                                    .size(px(18.0))
+                                                    .text_color(gpui::white()),
+                                            ),
+                                    ),
+                            )
+                            .when(video.duration_ms > 0, |thumb| {
+                                thumb.child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(video.title.clone()),
+                                        .absolute()
+                                        .bottom(px(6.0))
+                                        .right(px(6.0))
+                                        .h(px(18.0))
+                                        .px(px(5.0))
+                                        .rounded(px(4.0))
+                                        .bg(gpui::black().alpha(0.78))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(gpui::white())
+                                        .child(duration),
                                 )
-                                .child(
+                            })
+                            .children(progress.filter(|(_, duration)| *duration > 0).map(
+                                |(position, duration)| {
                                     div()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(channel),
-                                ),
-                        );
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(3.0))
+                                        .bg(gpui::white().alpha(0.20))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(ratio(position, duration)))
+                                                .bg(rgb(palette.accent)),
+                                        )
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .pt(px(8.0))
+                            .px(px(2.0))
+                            .pb(px(2.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .h(px(36.0))
+                                    .text_size(px(13.0))
+                                    .line_height(px(18.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.foreground))
+                                    .overflow_hidden()
+                                    .line_clamp(2)
+                                    .child(video.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .truncate()
+                                    .text_color(rgb(palette.muted_text))
+                                    .child(channel),
+                            ),
+                    );
                 div()
-                    .w(px(224.0))
+                    .w(px(card_w))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -679,16 +775,27 @@ fn grid<'a>(
     )
 }
 
-fn load_subscriptions(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+fn load_subscriptions(
+    app: &UltraFastApp,
+    ui: &Entity<CinemaState>,
+    cx: &mut Context<UltraFastApp>,
+) {
     app.run_backend(
         |backend| async move { backend.youtube_subscriptions().await },
         |app, channels, _| app.store.yt_subs = channels,
         cx,
     );
     if app.store.yt_view == YtView::Subscriptions {
+        ui.update(cx, |ui, _| ui.subs_loading = true);
+        let state = ui.downgrade();
         app.run_backend(
             |backend| async move { backend.youtube_feed().await },
-            |app, feed, _| app.store.yt_feed = feed,
+            move |app, feed, cx| {
+                app.store.yt_feed = feed;
+                if let Some(state) = state.upgrade() {
+                    state.update(cx, |ui, _| ui.subs_loading = false);
+                }
+            },
             cx,
         );
     }
@@ -697,10 +804,14 @@ fn load_subscriptions(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
 fn subscriptions(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let all = ui.clone();
     let selected = ui.read(cx).channel.as_deref();
+    let subs_loading = ui.read(cx).subs_loading;
+    let palette = current_palette(app);
+    let is_ja = app.store.t("", "1") == "1";
     scroll("youtube-subscriptions").child(
         div()
             .flex()
@@ -767,30 +878,51 @@ fn subscriptions(
                             )
                     })),
             )
-            .child(grid(
-                app,
-                ui,
-                app.store
-                    .yt_feed
-                    .iter()
-                    .filter(|video| selected.is_none() || video.channel_id.as_deref() == selected),
-                0,
-                false,
-                cx,
-            ))
-            .when(app.store.yt_feed.is_empty(), |content| {
-                content.child(
+            .when(subs_loading && app.store.yt_feed.is_empty(), |content| {
+                content.child(loading::youtube_skeleton_grid(
+                    app.store.anim_phase,
+                    &palette,
+                    is_ja,
                     app.store
-                        .t("No subscription videos", "登録チャンネルの動画はありません"),
-                )
+                        .t("Loading subscriptions", "登録チャンネルを読み込み中"),
+                    8,
+                    grid_card_width(app, window),
+                ))
+            })
+            .when(!(subs_loading && app.store.yt_feed.is_empty()), |content| {
+                content
+                    .child(grid(
+                        app,
+                        ui,
+                        app.store.yt_feed.iter().filter(|video| {
+                            selected.is_none() || video.channel_id.as_deref() == selected
+                        }),
+                        0,
+                        false,
+                        window,
+                        cx,
+                    ))
+                    .when(app.store.yt_feed.is_empty(), |content| {
+                        content.child(
+                            app.store
+                                .t("No subscription videos", "登録チャンネルの動画はありません"),
+                        )
+                    })
             }),
     )
 }
 
-fn load_watch_later(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+fn load_watch_later(app: &UltraFastApp, ui: &Entity<CinemaState>, cx: &mut Context<UltraFastApp>) {
+    ui.update(cx, |ui, _| ui.watch_later_loading = true);
+    let state = ui.downgrade();
     app.run_backend(
         |backend| async move { backend.youtube_watch_later().await },
-        |app, videos, _| app.store.yt_watch_later = videos,
+        move |app, videos, cx| {
+            app.store.yt_watch_later = videos;
+            if let Some(state) = state.upgrade() {
+                state.update(cx, |ui, _| ui.watch_later_loading = false);
+            }
+        },
         cx,
     );
 }
@@ -798,26 +930,62 @@ fn load_watch_later(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
 fn watch_later(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
+    let watch_later_loading = ui.read(cx).watch_later_loading;
+    let palette = current_palette(app);
+    let is_ja = app.store.t("", "1") == "1";
     scroll("youtube-watch-later").child(
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(title(app.store.tr(Text::WatchLater)))
-            .child(grid(app, ui, app.store.yt_watch_later.iter(), 0, true, cx))
-            .when(app.store.yt_watch_later.is_empty(), |content| {
-                content.child(app.store.t("No saved videos", "保存済みの動画はありません"))
-            }),
+            .when(
+                watch_later_loading && app.store.yt_watch_later.is_empty(),
+                |content| {
+                    content.child(loading::youtube_skeleton_grid(
+                        app.store.anim_phase,
+                        &palette,
+                        is_ja,
+                        app.store.t("Loading Watch later", "後で見るを読み込み中"),
+                        8,
+                        grid_card_width(app, window),
+                    ))
+                },
+            )
+            .when(
+                !(watch_later_loading && app.store.yt_watch_later.is_empty()),
+                |content| {
+                    content
+                        .child(grid(
+                            app,
+                            ui,
+                            app.store.yt_watch_later.iter(),
+                            0,
+                            true,
+                            window,
+                            cx,
+                        ))
+                        .when(app.store.yt_watch_later.is_empty(), |content| {
+                            content
+                                .child(app.store.t("No saved videos", "保存済みの動画はありません"))
+                        })
+                },
+            ),
     )
 }
 
 fn search_results(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
+    window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
+    let search_loading = ui.read(cx).search_loading;
+    let palette = current_palette(app);
+    let is_ja = app.store.t("", "1") == "1";
     scroll("youtube-search-results").child(
         div()
             .flex()
@@ -828,14 +996,33 @@ fn search_results(
             } else {
                 app.store.cinema_search_query.clone()
             }))
-            .child(grid(
-                app,
-                ui,
-                app.store.yt_search_results.iter(),
-                0,
-                false,
-                cx,
-            )),
+            .when(
+                search_loading && app.store.yt_search_results.is_empty(),
+                |content| {
+                    content.child(loading::youtube_skeleton_grid(
+                        app.store.anim_phase,
+                        &palette,
+                        is_ja,
+                        app.store.t("Searching YouTube", "YouTube を検索中"),
+                        8,
+                        grid_card_width(app, window),
+                    ))
+                },
+            )
+            .when(
+                !(search_loading && app.store.yt_search_results.is_empty()),
+                |content| {
+                    content.child(grid(
+                        app,
+                        ui,
+                        app.store.yt_search_results.iter(),
+                        0,
+                        false,
+                        window,
+                        cx,
+                    ))
+                },
+            ),
     )
 }
 
@@ -865,6 +1052,7 @@ fn play_video(
     app.store.playback.current_video = Some(video.clone());
     app.store.playback.status = PlaybackStatus::Loading;
     app.store.playback.position_ms = progress.unwrap_or(0);
+    app.store.reset_clock(progress.unwrap_or(0));
     app.store.playback.duration_ms = video.duration_ms;
     app.store.yt_watch_loading = true;
     cx.notify();
@@ -1375,7 +1563,7 @@ fn watch(
         .child(stage)
         .child(hud);
     if !fullscreen {
-        body = body.child(metadata(app, ui, display_video, details, cx));
+        body = body.child(metadata(app, ui, display_video, details, window, cx));
     }
     body
 }
@@ -1414,6 +1602,8 @@ fn stage(
         PlaybackStatus::Error(message) if !message.trim().is_empty() => Some(message.as_str()),
         _ => None,
     };
+    let video_frame = engine.current_frame();
+    let has_frame = video_frame.is_some();
     let status = if audio_only {
         Some(app.store.t("Audio only", "音声のみ"))
     } else if let Some(message) = playback_error {
@@ -1428,12 +1618,11 @@ fn stage(
             if app.store.yt_watch_loading {
                 return Some(app.store.tr(Text::Loading));
             }
-            (engine.current_frame().is_none() && !native_child)
-                .then_some(app.store.tr(Text::Loading))
+            (!has_frame && !native_child).then_some(app.store.tr(Text::Loading))
         })
     };
     if !audio_only {
-        if let Some(frame) = engine.current_frame() {
+        if let Some(frame) = video_frame {
             content = content.child(
                 img(frame.image)
                     .absolute()
@@ -1442,17 +1631,17 @@ fn stage(
                     .object_fit(ObjectFit::Contain),
             );
         } else {
-            content = content.children(image_url(&video.thumbnail_url).map(|source| {
+            content = content.children(hero_cover_url(&video.thumbnail_url).map(|source| {
                 img(source)
                     .absolute()
                     .inset_0()
                     .size_full()
                     .object_fit(ObjectFit::Contain)
-                    .opacity(0.45)
+                    .opacity(0.35)
             }));
         }
     } else {
-        content = content.children(image_url(&video.thumbnail_url).map(|source| {
+        content = content.children(hero_cover_url(&video.thumbnail_url).map(|source| {
             img(source)
                 .absolute()
                 .inset_0()
@@ -1462,42 +1651,32 @@ fn stage(
         }));
     }
     let palette = current_palette(app);
-    let is_ja = app.store.t("", "1") == "1";
-    let show_cute_loader = !audio_only
+    let show_viewfinder = !audio_only
         && error.is_none()
         && playback_error.is_none()
         && app.store.playback.video_mode != Some(CinemaVideoMode::MuxedBrowser)
+        && !has_frame
         && status.is_some();
-    if show_cute_loader {
-        let subtitle = loading::rotating_message(
-            app.store.anim_phase,
-            is_ja,
-            &[
-                ("Tuning 4K streams & Opus audio…", "4K 映像と高音質オーディオを準備中…"),
-                ("Syncing Cinema timeline…", "シネマステージと音声を同期中…"),
-                ("Almost showtime!", "まもなく幕が上がります！"),
-            ],
-        );
-        content = content.child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(
-                    div()
-                        .w(px(390.0))
-                        .max_w_full()
-                        .child(loading::loading_stage_card(
-                            app.store.anim_phase,
-                            &palette,
-                            video.title.clone(),
-                            subtitle,
-                        )),
-                ),
-        );
+    if show_viewfinder {
+        let status_line = if app.store.yt_watch_loading || app.store.yt_streams.is_none() {
+            app.store.t("Resolving streams…", "ストリーム準備中…")
+        } else {
+            engine
+                .status()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    app.store
+                        .t("Buffering video frames…", "映像フレームをバッファ中…")
+                })
+        };
+        content = content.child(div().absolute().inset_0().child(
+            loading::cinema_viewfinder_overlay(
+                app.store.anim_phase,
+                &palette,
+                video.title.clone(),
+                status_line,
+            ),
+        ));
     } else if let Some(status) = status {
         content = content.child(
             div()
@@ -2024,7 +2203,10 @@ fn scrub_bar(
         app.window_focus.focus(window, cx);
         cx.notify();
     };
+    let palette = current_palette(app);
+    let accent = palette.accent;
     div()
+        .group("cinema-scrub-bar")
         .relative()
         .flex()
         .items_center()
@@ -2077,7 +2259,8 @@ fn scrub_bar(
         .child(
             div()
                 .relative()
-                .h(px(5.0))
+                .h(px(4.0))
+                .group_hover("cinema-scrub-bar", |style| style.h(px(6.0)))
                 .w_full()
                 .bg(cx.theme().muted)
                 .rounded_full()
@@ -2088,7 +2271,7 @@ fn scrub_bar(
                         .top_0()
                         .bottom_0()
                         .w(relative(display))
-                        .bg(rgb(0xfa5272))
+                        .bg(rgb(accent))
                         .rounded_full(),
                 )
                 .children(
@@ -2119,21 +2302,24 @@ fn scrub_bar(
                             div()
                                 .absolute()
                                 .left(relative(ratio(chapter.start_ms, duration)))
-                                .top(px(-2.0))
-                                .h(px(9.0))
-                                .w(px(1.0))
-                                .bg(gpui::white())
+                                .top_0()
+                                .bottom_0()
+                                .w(px(1.5))
+                                .bg(gpui::white().alpha(0.85))
                         }),
                 )
                 .child(
                     div()
                         .absolute()
                         .left(relative(display))
-                        .top(px(-3.5))
-                        .ml(px(-5.5))
-                        .size(px(11.0))
+                        .top(px(-3.0))
+                        .ml(px(-6.0))
+                        .size(px(12.0))
                         .rounded_full()
-                        .bg(rgb(0xfa5272)),
+                        .bg(rgb(accent))
+                        .opacity(0.0)
+                        .when(app.store.scrub_dragging, |thumb| thumb.opacity(1.0))
+                        .group_hover("cinema-scrub-bar", |style| style.opacity(1.0)),
                 ),
         )
 }
@@ -2152,6 +2338,7 @@ fn metadata(
     ui: &Entity<CinemaState>,
     video: &VideoItem,
     details: Option<&VideoDetails>,
+    window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let mut actions = div().flex().flex_wrap().gap_1();
@@ -2365,7 +2552,7 @@ fn metadata(
     if let Some(details) = details.filter(|details| !details.related.is_empty()) {
         info = info
             .child(title(app.store.t("Related videos", "関連動画")))
-            .child(grid(app, ui, details.related.iter(), 0, false, cx));
+            .child(grid(app, ui, details.related.iter(), 0, false, window, cx));
     }
     scroll("youtube-video-details").child(info)
 }

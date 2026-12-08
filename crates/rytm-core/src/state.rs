@@ -252,6 +252,46 @@ impl PlayerEngineState {
         self.snapshot.queue.items.get(next_index).cloned()
     }
 
+    /// Non-mutating lookahead returning the previous track that [`Self::prev`]
+    /// would select (ignoring the 3-second restart-current threshold), honouring
+    /// `repeat`, `shuffle`, and the queue cursor.
+    pub fn peek_prev(&self) -> Option<Track> {
+        let queue_len = self.snapshot.queue.items.len();
+        if queue_len == 0 || self.snapshot.current_track.is_none() {
+            return None;
+        }
+        let current = self.snapshot.queue.current_index?;
+        let target = if self.snapshot.queue.shuffle {
+            let position = self
+                .shuffle_order
+                .iter()
+                .position(|&index| index == current)?;
+            if position == 0 {
+                None
+            } else {
+                self.shuffle_order.get(position - 1).copied()
+            }
+        } else if current == 0 {
+            None
+        } else {
+            Some(current - 1)
+        };
+        let prev_index = match target {
+            Some(index) => Some(index),
+            None => match self.snapshot.queue.repeat {
+                RepeatMode::All => {
+                    if self.snapshot.queue.shuffle {
+                        self.shuffle_order.last().copied()
+                    } else {
+                        Some(queue_len - 1)
+                    }
+                }
+                _ => None,
+            },
+        }?;
+        self.snapshot.queue.items.get(prev_index).cloned()
+    }
+
     /// Advance to the next queue item (automatic transition, e.g. at
     /// end-of-track).
     ///
@@ -560,6 +600,29 @@ impl PlayerEngineState {
         true
     }
 
+    /// Focus `index` in the existing queue and start loading it without
+    /// rebuilding `shuffle_order` when the queue items are unchanged.
+    pub fn jump_to_index(&mut self, index: usize) -> Option<Track> {
+        let len = self.snapshot.queue.items.len();
+        if index >= len {
+            return None;
+        }
+        self.snapshot.queue.current_index = Some(index);
+        if self.shuffle_order.len() != len || !self.shuffle_order.contains(&index) {
+            self.rebuild_order();
+        }
+        self.snapshot.axis = AppAxis::Music;
+        self.snapshot.current_video = None;
+        let track = self.snapshot.queue.items[index].clone();
+        self.snapshot.duration_ms = track.duration_ms;
+        self.snapshot.current_track = Some(track.clone());
+        self.reset_transport();
+        self.snapshot.status = PlaybackStatus::Loading;
+        self.snapshot.next_track_id = self.peek_next().map(|t| t.id);
+        self.snapshot.prev_track_id = self.peek_prev().map(|t| t.id);
+        Some(track)
+    }
+
     /// Replace the whole queue with `tracks` and start playing the item at
     /// `start_index` (clamped to the last item when out of range).
     ///
@@ -614,6 +677,7 @@ impl PlayerEngineState {
         self.snapshot.queue.current_index = None;
         self.shuffle_order.clear();
         self.snapshot.next_track_id = None;
+        self.snapshot.prev_track_id = None;
         self.snapshot.current_track = None;
         self.snapshot.duration_ms = 0;
         self.reset_transport();
@@ -742,7 +806,11 @@ impl PlayerEngineState {
             self.shuffle_order = (0..len).collect();
             return;
         }
-        let current = self.snapshot.queue.current_index.filter(|&index| index < len);
+        let current = self
+            .snapshot
+            .queue
+            .current_index
+            .filter(|&index| index < len);
         let mut rest: Vec<usize> = (0..len).filter(|&index| Some(index) != current).collect();
         self.shuffle_slice(&mut rest);
         let mut order = Vec::with_capacity(len);
@@ -1286,7 +1354,10 @@ mod tests {
         let mut unstarted = PlayerEngineState::new(36);
         unstarted.enqueue(track("a", 10_000));
         unstarted.enqueue(track("b", 20_000));
-        assert_eq!(unstarted.peek_next().as_ref().map(|t| t.id.as_str()), Some("a"));
+        assert_eq!(
+            unstarted.peek_next().as_ref().map(|t| t.id.as_str()),
+            Some("a")
+        );
         assert_eq!(unstarted.current_index(), None);
 
         let mut seq = playing_queue(37);
@@ -1665,5 +1736,56 @@ mod tests {
         let mut state = playing_queue(55);
         state.enqueue(track("z", 5_000));
         assert_eq!(state.shuffle_order(), &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn jump_to_index_preserves_shuffle_order_and_queue_items() {
+        for shuffle in [false, true] {
+            let mut state = playing_queue(77);
+            state.set_shuffle(shuffle);
+            let order_before = state.shuffle_order().to_vec();
+            let items_before: Vec<String> = state
+                .snapshot
+                .queue
+                .items
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+
+            let jumped = state.jump_to_index(2).expect("valid index");
+            assert_eq!(jumped.id, "c");
+            assert_eq!(state.current_index(), Some(2));
+            assert_eq!(
+                state.snapshot.current_track.as_ref().map(|t| t.id.as_str()),
+                Some("c")
+            );
+            assert_eq!(state.snapshot.status, PlaybackStatus::Loading);
+            assert_eq!(state.shuffle_order(), order_before.as_slice());
+            let items_after: Vec<String> = state
+                .snapshot
+                .queue
+                .items
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+            assert_eq!(items_after, items_before);
+            assert!(state.jump_to_index(99).is_none());
+        }
+    }
+
+    #[test]
+    fn peek_prev_follows_shuffle_order_and_repeat_mode() {
+        let mut state = playing_queue(36);
+        state.set_shuffle(true);
+        assert_eq!(state.shuffle_order(), &[0, 2, 1]);
+        assert!(state.peek_prev().is_none());
+
+        state.set_repeat(RepeatMode::All);
+        assert_eq!(state.peek_prev().as_ref().map(|t| t.id.as_str()), Some("b"));
+
+        state.set_repeat(RepeatMode::Off);
+        assert_eq!(state.next(), Advance::Advanced);
+        assert_eq!(state.current_index(), Some(2));
+        assert_eq!(state.peek_prev().as_ref().map(|t| t.id.as_str()), Some("a"));
     }
 }

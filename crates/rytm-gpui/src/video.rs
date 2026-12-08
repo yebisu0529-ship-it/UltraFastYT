@@ -566,19 +566,24 @@ impl NativeVideoEngine for HybridVideoEngine {
                 // Allow background probe to complete on upcoming ticks; preserve source load cleanly.
                 let format = select_video_format_for_quality(&streams.formats, quality)
                     .ok_or_else(|| anyhow::anyhow!("No playable video formats are available."))?;
-                let (url, user_agent) = stream_endpoint(base, &streams.video_id, token, format.itag)
-                    .map(|url| (url, None))
-                    .or_else(|| {
-                        let direct = direct?;
-                        let url = validate_direct_url(direct.url)?;
-                        let user_agent = direct
-                            .user_agent
-                            .map(str::trim)
-                            .filter(|agent| !agent.is_empty() && !agent.chars().any(char::is_control))
-                            .map(str::to_owned);
-                        Some((url, user_agent))
-                    })
-                    .ok_or_else(|| anyhow::anyhow!("The video stream endpoint is unavailable."))?;
+                let (url, user_agent) =
+                    stream_endpoint(base, &streams.video_id, token, format.itag)
+                        .map(|url| (url, None))
+                        .or_else(|| {
+                            let direct = direct?;
+                            let url = validate_direct_url(direct.url)?;
+                            let user_agent = direct
+                                .user_agent
+                                .map(str::trim)
+                                .filter(|agent| {
+                                    !agent.is_empty() && !agent.chars().any(char::is_control)
+                                })
+                                .map(str::to_owned);
+                            Some((url, user_agent))
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("The video stream endpoint is unavailable.")
+                        })?;
                 self.source = Some(Source {
                     url,
                     user_agent,
@@ -769,7 +774,8 @@ fn ffmpeg_supports_streams(path: &Path) -> bool {
         }
     };
     let out = if exited_ok {
-        rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default()
+        rx.recv_timeout(Duration::from_millis(250))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -842,17 +848,47 @@ fn trusted_unix_mpv_candidates() -> Vec<PathBuf> {
 }
 
 fn decode_size(format: &VideoFormatInfo, bounds: Bounds<Pixels>, scale_factor: f32) -> (u32, u32) {
+    let (max_w, max_h) = if format.fps > 30 {
+        (1920.0, 1080.0)
+    } else {
+        (2560.0, 1440.0)
+    };
+    let viewport_width = f64::from((f32::from(bounds.size.width) * scale_factor).clamp(2.0, max_w));
+    let viewport_height =
+        f64::from((f32::from(bounds.size.height) * scale_factor).clamp(2.0, max_h));
+    let even = |size: f64| ((size / 2.0).floor() as u32 * 2).max(2);
+    if format.width == 0 || format.height == 0 {
+        let w = viewport_width.min(viewport_height * (16.0 / 9.0));
+        let h = w * (9.0 / 16.0);
+        return (even(w), even(h));
+    }
     let width = f64::from(format.width);
     let height = f64::from(format.height);
-    let viewport_width =
-        f64::from((f32::from(bounds.size.width) * scale_factor).clamp(2.0, 1920.0));
-    let viewport_height =
-        f64::from((f32::from(bounds.size.height) * scale_factor).clamp(2.0, 1080.0));
     let scale = (viewport_width / width)
         .min(viewport_height / height)
         .min(1.0);
-    let even = |size: f64| ((size * scale / 2.0).floor() as u32 * 2).max(2);
-    (even(width), even(height))
+    (even(width * scale), even(height * scale))
+}
+
+fn build_video_filter_graph(
+    width: u32,
+    height: u32,
+    fps: u32,
+    source_width: u32,
+    source_height: u32,
+) -> String {
+    let scaling_down = source_width > width || source_height > height;
+    let mut filters = if width <= 1920 && height <= 1080 {
+        let mut f = format!("scale={width}:{height}:flags=lanczos+accurate_rnd+full_chroma_int");
+        if scaling_down && width >= 640 {
+            f.push_str(",unsharp=3:3:0.22:3:3:0.0");
+        }
+        f
+    } else {
+        format!("scale={width}:{height}:flags=bicubic+accurate_rnd")
+    };
+    filters.push_str(&format!(",fps={fps}"));
+    filters
 }
 
 static NEXT_DECODER_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -891,7 +927,13 @@ impl Decoder {
         };
         let frame_bytes = width as usize * height as usize * 4;
         let seconds = format_seconds(position);
-        let filters = format!("scale={width}:{height}:flags=fast_bilinear,fps={fps}");
+        let filters = build_video_filter_graph(
+            width,
+            height,
+            fps,
+            source.format.width,
+            source.format.height,
+        );
         let mut command = ffmpeg_command(binary);
         command.args([
             "-hide_banner",
@@ -899,9 +941,9 @@ impl Decoder {
             "error",
             "-nostdin",
             "-filter_threads",
-            "1",
-            "-threads",
             "2",
+            "-threads",
+            "4",
         ]);
         if hardware {
             command.args(["-hwaccel", "auto"]);
@@ -1099,9 +1141,7 @@ impl FfmpegFrameBackend {
             self.pending = None;
             self.restart = false;
             self.failed = false;
-            if !resized
-                && let Some(frame) = self.current.take()
-            {
+            if !resized && let Some(frame) = self.current.take() {
                 let _ = window.drop_image(frame.image);
             }
         }
@@ -1427,7 +1467,9 @@ mod mpv {
                     let Ok(canonical) = candidate.canonicalize() else {
                         continue;
                     };
-                    let Ok(c_path) = std::ffi::CString::new(canonical.as_os_str().as_encoded_bytes()) else {
+                    let Ok(c_path) =
+                        std::ffi::CString::new(canonical.as_os_str().as_encoded_bytes())
+                    else {
                         continue;
                     };
                     if let Some(lib) = Self::named(&c_path) {
@@ -2155,9 +2197,7 @@ mod mpv {
             let Some(player) = &mut self.player else {
                 return Ok(false);
             };
-            if visible
-                && let Some(surface) = player.surface.as_mut()
-            {
+            if visible && let Some(surface) = player.surface.as_mut() {
                 #[cfg(not(target_os = "macos"))]
                 surface.resize(rect)?;
                 #[cfg(target_os = "macos")]
@@ -2191,9 +2231,7 @@ mod mpv {
                 player.visible = show;
             }
             #[cfg(target_os = "macos")]
-            if show
-                && let Some(surface) = player.surface.as_mut()
-            {
+            if show && let Some(surface) = player.surface.as_mut() {
                 surface.render()?;
             }
             if player.playing != playing {
@@ -2470,10 +2508,12 @@ mod tests {
         let cmd = ffmpeg_command(Path::new("ffmpeg"));
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
-            .map(|(k, v)| (
-                k.to_string_lossy().into_owned(),
-                v.map(|val| val.to_string_lossy().into_owned()),
-            ))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
             .collect();
         for cleared in [
             "http_proxy",
@@ -2505,9 +2545,81 @@ mod tests {
                     .any(|(k, v)| k.eq_ignore_ascii_case("no_proxy") && v.as_deref() == Some("*"))
             );
         } else {
-            assert!(envs.iter().any(|(k, v)| k == "no_proxy" && v.as_deref() == Some("*")));
-            assert!(envs.iter().any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("*")));
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == "no_proxy" && v.as_deref() == Some("*"))
+            );
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("*"))
+            );
         }
+    }
+
+    #[test]
+    fn decode_size_supports_4k_and_hidpi_without_upscaling_small_streams() {
+        let viewport = |w: f32, h: f32| {
+            Bounds::new(
+                gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                gpui::size(gpui::px(w), gpui::px(h)),
+            )
+        };
+        let uhd_60 = format(313, 2160, 60, false);
+        assert_eq!(
+            decode_size(&uhd_60, viewport(1920.0, 1080.0), 2.0),
+            (1920, 1080)
+        );
+        assert_eq!(
+            decode_size(&uhd_60, viewport(2560.0, 1440.0), 1.0),
+            (1920, 1080)
+        );
+
+        let uhd_30 = format(313, 2160, 30, false);
+        assert_eq!(
+            decode_size(&uhd_30, viewport(2560.0, 1440.0), 1.0),
+            (2560, 1440)
+        );
+        assert_eq!(
+            decode_size(&uhd_30, viewport(5120.0, 2880.0), 1.5),
+            (2560, 1440)
+        );
+
+        let hd = format(136, 720, 30, false);
+        assert_eq!(decode_size(&hd, viewport(3840.0, 2160.0), 1.0), (1280, 720));
+
+        let unknown = VideoFormatInfo::default();
+        assert_eq!(
+            decode_size(&unknown, viewport(1000.0, 900.0), 1.0),
+            (1000, 562)
+        );
+        assert_eq!(
+            decode_size(&unknown, viewport(1920.0, 1200.0), 2.0),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn build_video_filter_graph_uses_lanczos_and_conditional_unsharp() {
+        assert_eq!(
+            build_video_filter_graph(1920, 1080, 30, 3840, 2160),
+            "scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,unsharp=3:3:0.22:3:3:0.0,fps=30"
+        );
+        assert_eq!(
+            build_video_filter_graph(640, 360, 60, 1920, 1080),
+            "scale=640:360:flags=lanczos+accurate_rnd+full_chroma_int,unsharp=3:3:0.22:3:3:0.0,fps=60"
+        );
+        assert_eq!(
+            build_video_filter_graph(480, 270, 30, 1920, 1080),
+            "scale=480:270:flags=lanczos+accurate_rnd+full_chroma_int,fps=30"
+        );
+        assert_eq!(
+            build_video_filter_graph(2560, 1440, 30, 3840, 2160),
+            "scale=2560:1440:flags=bicubic+accurate_rnd,fps=30"
+        );
+        assert_eq!(
+            build_video_filter_graph(3840, 2160, 60, 3840, 2160),
+            "scale=3840:2160:flags=bicubic+accurate_rnd,fps=60"
+        );
     }
 
     #[test]

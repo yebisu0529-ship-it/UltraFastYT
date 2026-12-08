@@ -7,11 +7,10 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, ImageCache,
-    ImageCacheError, ImageCacheItem, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    ObjectFit, ParentElement, Pixels, Render, RenderImage, Resource, Size,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, hash, img,
-    prelude::FluentBuilder as _, px, size,
+    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, ImageCache, ImageCacheError,
+    ImageCacheItem, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
+    ParentElement, Pixels, Render, RenderImage, Resource, Size, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, hash, img, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{ActiveTheme as _, WindowExt as _};
 use rytm_core::{AppAxis, PlaybackStatus};
@@ -186,6 +185,11 @@ impl BoundedImageCache {
     pub(crate) fn begin_frame(&mut self) {
         self.paint_gen = self.paint_gen.saturating_add(1);
     }
+
+    pub(crate) fn peek(&self, resource: &Resource) -> Option<Arc<RenderImage>> {
+        let key = hash(resource);
+        self.items.get(&key)?.get()?.ok()
+    }
 }
 
 impl ImageCache for BoundedImageCache {
@@ -243,20 +247,19 @@ fn render_image_bytes(image: &RenderImage) -> usize {
 }
 
 fn decode_wallpaper_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let mut image = image::load_from_memory(bytes).ok()?;
-    if image.width() > WALLPAPER_MAX_WIDTH || image.height() > WALLPAPER_MAX_HEIGHT {
-        image = image.resize(
-            WALLPAPER_MAX_WIDTH,
-            WALLPAPER_MAX_HEIGHT,
-            image::imageops::FilterType::Triangle,
-        );
+    let mut rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (src_w, src_h) = rgba.dimensions();
+    if src_w > WALLPAPER_MAX_WIDTH || src_h > WALLPAPER_MAX_HEIGHT {
+        let scale = (f64::from(WALLPAPER_MAX_WIDTH) / f64::from(src_w))
+            .min(f64::from(WALLPAPER_MAX_HEIGHT) / f64::from(src_h));
+        let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+        let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+        rgba =
+            crate::image_hq::resize_rgba(&rgba, dst_w, dst_h, crate::image_hq::HqFilter::Lanczos3)
+                .ok()?;
+        crate::image_hq::sharpen_luma_cas_inplace(&mut rgba, 0.18, 6);
     }
-    let mut rgba = image.into_rgba8();
-    // GPUI RenderImage expects premultiplied/raw BGRA bytes matching ImageAssetLoader.
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)])))
+    Some(crate::image_hq::rgba_to_render_image(rgba))
 }
 
 pub struct UltraFastApp {
@@ -272,6 +275,7 @@ pub struct UltraFastApp {
     artwork_cache: Entity<BoundedImageCache>,
     wallpaper: Option<Arc<RenderImage>>,
     wallpaper_task: Option<gpui::Task<()>>,
+    lyrics_offset_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -505,6 +509,7 @@ impl UltraFastApp {
             artwork_cache,
             wallpaper: None,
             wallpaper_task: None,
+            lyrics_offset_seq: 0,
         };
         cx.observe_window_bounds(window, |app, window, _| {
             if !app.visible || is_window_minimized(window) {
@@ -536,12 +541,15 @@ impl UltraFastApp {
         self.tasks.push(cx.spawn(async move |view, cx| {
             let mut last_tick = std::time::Instant::now();
             loop {
-                let (delay_ms, needs_spectrum, playing, loading_anim) = cx
+                let (delay_ms, needs_spectrum, playing, loading_anim, cover_flow_anim) = cx
                     .update(|cx| {
                         view.read_with(cx, |app, _| {
                             let playing = app.store.playback.status == PlaybackStatus::Playing;
                             let visual_surface = (app.store.axis == AppAxis::Music
-                                && matches!(app.store.music_view, MusicView::Stage | MusicView::Eq))
+                                && matches!(
+                                    app.store.music_view,
+                                    MusicView::Stage | MusicView::Eq
+                                ))
                                 || (app.store.axis == AppAxis::YouTube
                                     && app.store.yt_view == YtView::Cinema);
                             let cinema_buffering = app.store.axis == AppAxis::YouTube
@@ -550,19 +558,32 @@ impl UltraFastApp {
                                 && !app.store.cinema_audio_only
                                 && !matches!(app.store.playback.status, PlaybackStatus::Error(_))
                                 && app.video_engine.current_frame().is_none()
-                                && app.video_engine.backend_kind() != crate::video::VideoBackendKind::Mpv;
+                                && app.video_engine.backend_kind()
+                                    != crate::video::VideoBackendKind::Mpv;
                             let loading_anim = app.store.is_loading_any() || cinema_buffering;
-                            let delay = if app.visible && ((playing && visual_surface) || loading_anim) {
+                            let cover_flow_anim = app.store.cover_flow_animating
+                                && app.store.axis == AppAxis::Music
+                                && app.store.music_view == MusicView::Stage
+                                && !app.store.mini_mode;
+                            let delay = if app.visible
+                                && (cover_flow_anim || loading_anim || (playing && visual_surface))
+                            {
                                 16_u64
                             } else if app.visible && playing {
                                 200_u64
                             } else {
                                 350_u64
                             };
-                            (delay, app.store.axis == AppAxis::Music, app.visible && playing, app.visible && loading_anim)
+                            (
+                                delay,
+                                app.store.axis == AppAxis::Music,
+                                app.visible && playing,
+                                app.visible && loading_anim,
+                                app.visible && cover_flow_anim,
+                            )
                         })
                     })
-                    .unwrap_or((350_u64, false, false, false));
+                    .unwrap_or((350_u64, false, false, false, false));
 
                 let sleeper = runtime.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -578,7 +599,7 @@ impl UltraFastApp {
                             if needs_spectrum {
                                 app.store.step_spectrum_smoothing(dt);
                             }
-                            if playing || loading_anim {
+                            if playing || loading_anim || cover_flow_anim {
                                 app.store.step_anim_phase(dt);
                                 cx.notify();
                             }
@@ -757,6 +778,9 @@ impl UltraFastApp {
             ControlAction::Music(view) => {
                 self.store.close_popovers();
                 self.video_engine.stop(Some(window));
+                if view != MusicView::Stage {
+                    self.store.cover_flow_animating = false;
+                }
                 self.store.music_view = view;
                 if self.store.axis != AppAxis::Music {
                     self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
@@ -767,6 +791,7 @@ impl UltraFastApp {
                 if !self.store.config.youtube_axis_enabled {
                     return;
                 }
+                self.store.cover_flow_animating = false;
                 if view != YtView::Cinema {
                     self.video_engine.stop(Some(window));
                 }
@@ -778,6 +803,7 @@ impl UltraFastApp {
             ControlAction::LibraryTab(tab) => {
                 self.store.close_popovers();
                 self.video_engine.stop(Some(window));
+                self.store.cover_flow_animating = false;
                 self.store.library_tab = tab;
                 self.store.music_view = MusicView::Library;
                 if self.store.axis != AppAxis::Music {
@@ -786,6 +812,7 @@ impl UltraFastApp {
             }
             ControlAction::SettingsTab(tab) => {
                 self.store.close_popovers();
+                self.store.cover_flow_animating = false;
                 self.store.settings_tab = tab;
                 self.set_overlay(Some(Overlay::Settings));
             }
@@ -811,10 +838,46 @@ impl UltraFastApp {
         cx.notify();
     }
 
+    pub(crate) fn load_cached_image(
+        &self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        self.artwork_cache
+            .update(cx, |cache, cx| {
+                ImageCache::load(cache, &Resource::Uri(url.to_string().into()), window, cx)
+            })?
+            .ok()
+    }
+
+    pub(crate) fn peek_cached_image(
+        &self,
+        url: &str,
+        cx: &Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let resource = Resource::Uri(url.to_string().into());
+        self.artwork_cache.read(cx).peek(&resource)
+    }
+
     pub fn run_backend<F, Fut, T>(
         &self,
         operation: F,
         complete: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(Arc<dyn RytmBackend>) -> Fut + Send + 'static,
+        Fut: Future<Output = BackendResult<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run_backend_with_err(operation, complete, |_, _| {}, cx);
+    }
+
+    fn run_backend_with_err<F, Fut, T>(
+        &self,
+        operation: F,
+        complete: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        on_error: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) where
         F: FnOnce(Arc<dyn RytmBackend>) -> Fut + Send + 'static,
@@ -827,8 +890,14 @@ impl UltraFastApp {
             let _ = view.update(cx, |app, cx| {
                 match outcome {
                     Ok(Ok(value)) => complete(app, value, cx),
-                    Ok(Err(error)) => app.store.toast("error", error.to_string()),
-                    Err(error) => app.store.toast("error", error.to_string()),
+                    Ok(Err(error)) => {
+                        app.store.toast("error", error.to_string());
+                        on_error(app, cx);
+                    }
+                    Err(error) => {
+                        app.store.toast("error", error.to_string());
+                        on_error(app, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -842,6 +911,78 @@ impl UltraFastApp {
             |_, _, _| {},
             cx,
         );
+    }
+
+    pub(crate) fn playback_with_err(
+        &self,
+        command: PlaybackCommand,
+        on_error: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_backend_with_err(
+            move |backend| async move { command.execute(&*backend).await },
+            |_, _, _| {},
+            on_error,
+            cx,
+        );
+    }
+
+    pub(crate) fn sync_lyrics_offset_for_current_track(&mut self, cx: &mut Context<Self>) {
+        let Some(track_id) = self
+            .store
+            .playback
+            .current_track
+            .as_ref()
+            .map(|track| track.id.clone())
+        else {
+            return;
+        };
+        if self.store.lyrics_offset.media_id.as_deref() == Some(track_id.as_str()) {
+            return;
+        }
+        self.store.lyrics_offset.media_id = Some(track_id.clone());
+        self.lyrics_offset_seq = self.lyrics_offset_seq.wrapping_add(1);
+        let expected_seq = self.lyrics_offset_seq;
+        let expected_id = track_id.clone();
+        self.run_backend(
+            move |backend| async move { backend.get_lyrics_offset(track_id).await },
+            move |app, offset_ms, _| {
+                if app.lyrics_offset_seq == expected_seq
+                    && app
+                        .store
+                        .playback
+                        .current_track
+                        .as_ref()
+                        .map(|track| track.id.as_str())
+                        == Some(expected_id.as_str())
+                {
+                    app.store.lyrics_offset.media_id = Some(expected_id);
+                    app.store.lyrics_offset.offset_ms = offset_ms.clamp(-30_000, 30_000);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn save_lyrics_offset(&mut self, offset_ms: i64, cx: &mut Context<Self>) {
+        let clamped = offset_ms.clamp(-30_000, 30_000);
+        self.store.lyrics_offset.offset_ms = clamped;
+        self.lyrics_offset_seq = self.lyrics_offset_seq.wrapping_add(1);
+        if let Some(track_id) = self
+            .store
+            .playback
+            .current_track
+            .as_ref()
+            .map(|track| track.id.clone())
+        {
+            self.store.lyrics_offset.media_id = Some(track_id.clone());
+            self.run_backend(
+                move |backend| async move { backend.set_lyrics_offset(track_id, clamped).await },
+                |_, _, _| {},
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     fn overlay(&self) -> Option<Overlay> {
@@ -882,7 +1023,9 @@ impl UltraFastApp {
         let input_focused = focused_input.is_some();
         let input_composing = focused_input.as_ref().is_some_and(|state| {
             state.as_input().is_some_and(|s| s.read(cx).is_composing())
-                || state.as_textarea().is_some_and(|s| s.read(cx).is_composing())
+                || state
+                    .as_textarea()
+                    .is_some_and(|s| s.read(cx).is_composing())
                 || state.as_editor().is_some_and(|s| s.read(cx).is_composing())
         });
         if event.prefer_character_input || input_composing {
@@ -1012,6 +1155,7 @@ impl UltraFastApp {
                 }
                 if !self.store.mini_mode {
                     self.video_engine.stop(Some(window));
+                    self.store.cover_flow_animating = false;
                 }
                 if self.store.mini_mode {
                     window.resize(self.normal_size);
@@ -1285,7 +1429,8 @@ impl UltraFastApp {
 
 impl Render for UltraFastApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.artwork_cache.update(cx, |cache, _| cache.begin_frame());
+        self.artwork_cache
+            .update(cx, |cache, _| cache.begin_frame());
         self.store.fullscreen = window.is_fullscreen();
         let window_hidden = !self.visible || is_window_minimized(window);
         if window_hidden {

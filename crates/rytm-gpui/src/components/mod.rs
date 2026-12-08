@@ -1,5 +1,7 @@
+pub mod cover_flow;
 pub mod dock;
 pub mod loading;
+pub mod motion;
 pub mod sidebar;
 pub mod titlebar;
 

@@ -309,7 +309,10 @@ impl LibraryDb {
         }
 
         if let Some(rowid) = target_rowid {
-            tx.execute("DELETE FROM playlist_tracks WHERE rowid = ?1", params![rowid])?;
+            tx.execute(
+                "DELETE FROM playlist_tracks WHERE rowid = ?1",
+                params![rowid],
+            )?;
             let needs_normalization = remaining
                 .iter()
                 .enumerate()
@@ -359,7 +362,10 @@ impl LibraryDb {
     pub fn delete_playlist(&self, id: &str) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )?;
         let removed = tx.execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(removed > 0)
@@ -449,9 +455,8 @@ impl LibraryDb {
     /// Lists the most recent plays, newest first.
     pub fn list_history(&self, limit: usize) -> Result<Vec<Track>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
         let rows = stmt
             .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
                 row.get::<_, String>(0)
@@ -600,6 +605,41 @@ impl LibraryDb {
                 cached_at = excluded.cached_at",
             params![bundle.track_id, json, now_iso()],
         )?;
+        Ok(())
+    }
+
+    /// Reads the saved lyrics timing offset in milliseconds for one track, if any.
+    pub fn get_lyrics_offset(&self, track_id: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock();
+        let offset_ms: Option<i64> = conn
+            .query_row(
+                "SELECT offset_ms FROM lyrics_offsets WHERE track_id = ?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(offset_ms)
+    }
+
+    /// Stores (or replaces) the lyrics timing offset in milliseconds for one track,
+    /// or deletes the row when `offset_ms == 0`.
+    pub fn set_lyrics_offset(&self, track_id: &str, offset_ms: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        if offset_ms == 0 {
+            conn.execute(
+                "DELETE FROM lyrics_offsets WHERE track_id = ?1",
+                params![track_id],
+            )?;
+        } else {
+            let updated_at = Utc::now().timestamp();
+            conn.execute(
+                "INSERT INTO lyrics_offsets (track_id, offset_ms, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (track_id) DO UPDATE SET
+                    offset_ms = excluded.offset_ms,
+                    updated_at = excluded.updated_at",
+                params![track_id, offset_ms, updated_at],
+            )?;
+        }
         Ok(())
     }
 
@@ -1237,7 +1277,11 @@ mod tests {
         assert_eq!(created.cover_url, None);
         assert_eq!(created.created_at, created.updated_at);
         assert_eq!(
-            created.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            created
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["t1", "t2"]
         );
 
@@ -1515,6 +1559,7 @@ mod tests {
                 end_ms: Some(4_000),
                 text: "First line".to_string(),
                 translation: None,
+                words: Vec::new(),
             }],
             plain: Some("First line".to_string()),
         };
@@ -1860,10 +1905,7 @@ mod tests {
 
         // an unknown duration never triggers the finish rule
         assert!(db.upsert_video_progress("v2", 500_000, 0)?.is_some());
-        assert_eq!(
-            db.get_video_progress("v2")?.map(|p| p.duration_ms),
-            Some(0)
-        );
+        assert_eq!(db.get_video_progress("v2")?.map(|p| p.duration_ms), Some(0));
         Ok(())
     }
 
@@ -1963,6 +2005,34 @@ mod tests {
         assert!(!ids.contains("H1"));
         assert_eq!(ids.len(), 4);
         assert_eq!(artists.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn lyrics_offset_defaults_none_and_upserts_positive_and_negative() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        assert_eq!(db.get_lyrics_offset("t1")?, None);
+
+        db.set_lyrics_offset("t1", 350)?;
+        assert_eq!(db.get_lyrics_offset("t1")?, Some(350));
+        assert_eq!(db.get_lyrics_offset("other")?, None);
+
+        db.set_lyrics_offset("t1", -1_250)?;
+        assert_eq!(db.get_lyrics_offset("t1")?, Some(-1_250));
+        Ok(())
+    }
+
+    #[test]
+    fn lyrics_offset_deletes_row_when_set_to_zero() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        db.set_lyrics_offset("t1", 0)?;
+        assert_eq!(db.get_lyrics_offset("t1")?, None);
+
+        db.set_lyrics_offset("t1", 500)?;
+        assert_eq!(db.get_lyrics_offset("t1")?, Some(500));
+
+        db.set_lyrics_offset("t1", 0)?;
+        assert_eq!(db.get_lyrics_offset("t1")?, None);
         Ok(())
     }
 }

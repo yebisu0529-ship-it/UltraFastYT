@@ -6,18 +6,18 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, QueueState, UpdateStatus, WsEvent};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::backend::{
     AudioOutputState, BackendError, EnqueueRequest, ExportFormat, PlayRequest, SignInResponse,
 };
-use crate::{proxy, ServerState};
+use crate::{ServerState, proxy};
 
 /// Engine label reported by `/api/health`.
 pub const AUDIO_ENGINE: &str = "rust-cpal-symphonia";
@@ -129,6 +129,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
                 .put(player_reorder)
                 .delete(player_clear_queue),
         )
+        .route("/api/player/queue/jump", post(player_queue_jump))
         .route("/api/player/queue/{index}", delete(player_dequeue))
         .route("/api/handoff", post(handoff))
         // Streaming proxy
@@ -143,12 +144,18 @@ pub fn api_router() -> Router<Arc<ServerState>> {
             "/api/library/playlists",
             get(library_playlists).post(library_create_playlist),
         )
-        .route("/api/library/playlists/{id}/tracks", post(library_add_track))
+        .route(
+            "/api/library/playlists/{id}/tracks",
+            post(library_add_track),
+        )
         .route(
             "/api/library/playlists/{id}/tracks/{track_id}",
             delete(library_remove_track),
         )
-        .route("/api/library/playlists/{id}", delete(library_delete_playlist))
+        .route(
+            "/api/library/playlists/{id}",
+            delete(library_delete_playlist),
+        )
         .route(
             "/api/library/playlists/{id}/export",
             get(library_export_playlist),
@@ -160,6 +167,10 @@ pub fn api_router() -> Router<Arc<ServerState>> {
             get(library_cache).delete(library_clear_cache),
         )
         .route("/api/lyrics/{id}", get(lyrics))
+        .route(
+            "/api/lyrics/{id}/offset",
+            get(lyrics_offset).put(set_lyrics_offset),
+        )
         .route("/api/sponsorblock/{id}", get(sponsorblock))
         // Cloud playlists
         .route(
@@ -207,7 +218,9 @@ struct HealthResponse {
     audio_engine: String,
 }
 
-async fn health(State(state): State<Arc<ServerState>>) -> Result<Json<HealthResponse>, BackendError> {
+async fn health(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<HealthResponse>, BackendError> {
     let ram_mb = state.backend.ram_mb().await?;
     let rustyoutube_compiled = state.backend.rustyoutube_compiled().await?;
     let config = state.backend.get_config().await?;
@@ -490,12 +503,7 @@ async fn music_palette(
     Path(id): Path<String>,
     Query(params): Query<PaletteParams>,
 ) -> Result<Json<rytm_core::AdaptivePalette>, BackendError> {
-    Ok(Json(
-        state
-            .backend
-            .palette_for_url(id, params.url)
-            .await?,
-    ))
+    Ok(Json(state.backend.palette_for_url(id, params.url).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -580,10 +588,12 @@ async fn youtube_home(
         .filter(|token| !token.is_empty())
     {
         // A non-empty `continuation` token pages the next home items.
-        Some(token) => state
-            .backend
-            .youtube_home_continuation(token.to_string(), hide_shorts)
-            .await?,
+        Some(token) => {
+            state
+                .backend
+                .youtube_home_continuation(token.to_string(), hide_shorts)
+                .await?
+        }
         None => state.backend.youtube_home(hide_shorts).await?,
     };
     if hide_shorts {
@@ -766,9 +776,7 @@ async fn youtube_unsubscribe(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn youtube_feed(
-    State(state): State<Arc<ServerState>>,
-) -> Result<Json<Value>, BackendError> {
+async fn youtube_feed(State(state): State<Arc<ServerState>>) -> Result<Json<Value>, BackendError> {
     require_youtube_axis(&state).await?;
     let cfg = state.backend.get_config().await?;
     let items = rytm_core::filter_shorts(state.backend.youtube_feed().await?, cfg.hide_shorts);
@@ -954,7 +962,9 @@ async fn player_prefetch(
         let primer_state = state.clone();
         let primer_id = body.id.clone();
         tokio::spawn(async move {
-            primer_state.prime_video_prefix(&primer_id, None, None).await;
+            primer_state
+                .prime_video_prefix(&primer_id, None, None)
+                .await;
         });
     }
     Ok(Json(json!({
@@ -1081,6 +1091,18 @@ async fn player_dequeue(
     Ok(Json(state.backend.remove_queue_item(index).await?))
 }
 
+#[derive(Debug, Deserialize)]
+struct QueueJumpBody {
+    index: usize,
+}
+
+async fn player_queue_jump(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<QueueJumpBody>,
+) -> Result<Json<PlaybackSnapshot>, BackendError> {
+    Ok(Json(state.backend.play_queue_index(body.index).await?))
+}
+
 /// `DELETE /api/player/queue` — clears every queued item and `current_index`.
 async fn player_clear_queue(
     State(state): State<Arc<ServerState>>,
@@ -1112,9 +1134,7 @@ async fn handoff(
 // Library & external services
 // ---------------------------------------------------------------------------------------
 
-async fn library_liked(
-    State(state): State<Arc<ServerState>>,
-) -> Result<Json<Value>, BackendError> {
+async fn library_liked(State(state): State<Arc<ServerState>>) -> Result<Json<Value>, BackendError> {
     let tracks = state.backend.list_liked().await?;
     Ok(Json(json!({ "tracks": tracks })))
 }
@@ -1164,7 +1184,9 @@ async fn library_add_track(
     Path(id): Path<String>,
     Json(body): Json<LikeBody>,
 ) -> Result<Json<rytm_core::Playlist>, BackendError> {
-    Ok(Json(state.backend.add_playlist_track(id, body.track).await?))
+    Ok(Json(
+        state.backend.add_playlist_track(id, body.track).await?,
+    ))
 }
 
 /// `DELETE /api/library/playlists/:id/tracks/:track_id` — removes one track and
@@ -1174,10 +1196,7 @@ async fn library_remove_track(
     Path((id, track_id)): Path<(String, String)>,
 ) -> Result<Json<rytm_core::Playlist>, BackendError> {
     Ok(Json(
-        state
-            .backend
-            .remove_playlist_track(id, track_id)
-            .await?,
+        state.backend.remove_playlist_track(id, track_id).await?,
     ))
 }
 
@@ -1230,7 +1249,11 @@ async fn library_export_playlist(
         .collect();
     let filename = format!(
         "playlist-{}.{}",
-        if safe_id.is_empty() { "export" } else { &safe_id },
+        if safe_id.is_empty() {
+            "export"
+        } else {
+            &safe_id
+        },
         format.as_str()
     );
     response_headers.insert(
@@ -1285,6 +1308,28 @@ async fn lyrics(
             .lyrics(id, params.title, params.artist, params.duration_ms)
             .await?,
     ))
+}
+
+async fn lyrics_offset(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, BackendError> {
+    let offset_ms = state.backend.get_lyrics_offset(id).await?;
+    Ok(Json(json!({ "offset_ms": offset_ms })))
+}
+
+#[derive(Debug, Deserialize)]
+struct LyricsOffsetBody {
+    offset_ms: i64,
+}
+
+async fn set_lyrics_offset(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(body): Json<LyricsOffsetBody>,
+) -> Result<Json<Value>, BackendError> {
+    state.backend.set_lyrics_offset(id, body.offset_ms).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1385,9 +1430,7 @@ async fn library_remove_cloud_playlist_track(
 // AI assistant & credentials
 // ---------------------------------------------------------------------------------------
 
-async fn ai_get_config(
-    State(state): State<Arc<ServerState>>,
-) -> Result<Json<Value>, BackendError> {
+async fn ai_get_config(State(state): State<Arc<ServerState>>) -> Result<Json<Value>, BackendError> {
     Ok(Json(state.backend.ai_get_config().await?))
 }
 
@@ -1475,7 +1518,9 @@ async fn ai_list_ollama_models(
     State(state): State<Arc<ServerState>>,
     Query(query): Query<OllamaModelsQuery>,
 ) -> Result<Json<Value>, BackendError> {
-    Ok(Json(state.backend.ai_list_ollama_models(query.base_url).await?))
+    Ok(Json(
+        state.backend.ai_list_ollama_models(query.base_url).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1517,7 +1562,10 @@ pub async fn index(State(state): State<Arc<ServerState>>) -> Response {
 }
 
 /// `GET /{path}` — serves `js/*`, `styles/*`, `assets/*` and any other static asset.
-pub async fn static_asset(State(state): State<Arc<ServerState>>, Path(path): Path<String>) -> Response {
+pub async fn static_asset(
+    State(state): State<Arc<ServerState>>,
+    Path(path): Path<String>,
+) -> Response {
     serve_asset(&state, &path)
 }
 
@@ -1556,18 +1604,20 @@ pub fn broadcast_toast(state: &ServerState, level: &str, message: &str) {
 mod route_tests {
     use std::sync::Arc;
 
-    use axum::body::{to_bytes, Body};
-    use axum::http::{header, Request, StatusCode};
-    use serde_json::{json, Value};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use crate::{build_router, MockBackend, ServerState};
+    use crate::{MockBackend, ServerState, build_router};
 
     const TOKEN: &str = "routes-test-token";
 
     fn app() -> axum::Router {
         build_router(Arc::new(ServerState::new(
-            Arc::new(MockBackend::new(std::env::temp_dir().join("rytm-routes-tests"))),
+            Arc::new(MockBackend::new(
+                std::env::temp_dir().join("rytm-routes-tests"),
+            )),
             TOKEN,
         )))
     }
@@ -1581,12 +1631,7 @@ mod route_tests {
             .unwrap()
     }
 
-    fn raw_req(
-        method: &str,
-        uri: &str,
-        content_type: &str,
-        payload: Vec<u8>,
-    ) -> Request<Body> {
+    fn raw_req(method: &str, uri: &str, content_type: &str, payload: Vec<u8>) -> Request<Body> {
         Request::builder()
             .method(method)
             .uri(uri)
@@ -1597,14 +1642,23 @@ mod route_tests {
     }
 
     fn json_req(method: &str, uri: &str, value: &Value) -> Request<Body> {
-        raw_req(method, uri, "application/json", value.to_string().into_bytes())
+        raw_req(
+            method,
+            uri,
+            "application/json",
+            value.to_string().into_bytes(),
+        )
     }
 
     async fn call(
         app: &axum::Router,
         request: Request<Body>,
     ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
-        let response = app.clone().oneshot(request).await.expect("service responds");
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("service responds");
         let (parts, body) = response.into_parts();
         let bytes = to_bytes(body, 64 * 1024 * 1024).await.expect("body reads");
         (parts.status, parts.headers, bytes)
@@ -1701,14 +1755,21 @@ mod route_tests {
         // Unsupported content types are rejected.
         let (status, _, bytes) = call(
             &app,
-            raw_req("POST", "/api/theme/wallpaper", "text/plain", b"nope".to_vec()),
+            raw_req(
+                "POST",
+                "/api/theme/wallpaper",
+                "text/plain",
+                b"nope".to_vec(),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(json_of(&bytes)["error"]
-            .as_str()
-            .unwrap()
-            .contains("unsupported wallpaper content-type"));
+        assert!(
+            json_of(&bytes)["error"]
+                .as_str()
+                .unwrap()
+                .contains("unsupported wallpaper content-type")
+        );
 
         // Empty raw uploads are rejected.
         let (status, _, _) = call(
@@ -1750,10 +1811,12 @@ mod route_tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(json_of(&bytes)["error"]
-            .as_str()
-            .unwrap()
-            .contains("wallpaper too large"));
+        assert!(
+            json_of(&bytes)["error"]
+                .as_str()
+                .unwrap()
+                .contains("wallpaper too large")
+        );
     }
 
     #[tokio::test]
@@ -1911,7 +1974,11 @@ mod route_tests {
         // Play a track (queue = [t1], current_index = Some(0)) and append another.
         let (status, _, _) = call(
             &app,
-            json_req("POST", "/api/player/play", &json!({ "track": track_json("t1") })),
+            json_req(
+                "POST",
+                "/api/player/play",
+                &json!({ "track": track_json("t1") }),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -2012,18 +2079,17 @@ mod route_tests {
         // hide_shorts defaults to true, so the continuation short is filtered out.
         let items = sections[0]["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        assert!(items[0]["id"]
-            .as_str()
-            .unwrap()
-            .contains("tok-page-2"));
+        assert!(items[0]["id"].as_str().unwrap().contains("tok-page-2"));
 
         // An empty continuation token falls back to the regular home payload.
         let (status, _, bytes) = call(&app, req("GET", "/api/youtube/home?continuation=")).await;
         assert_eq!(status, StatusCode::OK);
         let sections = json_of(&bytes)["sections"].as_array().unwrap().to_vec();
-        assert!(sections
-            .iter()
-            .any(|section| section["title"] == "Studio Sessions & 4K Live"));
+        assert!(
+            sections
+                .iter()
+                .any(|section| section["title"] == "Studio Sessions & 4K Live")
+        );
     }
 
     #[tokio::test]
@@ -2039,7 +2105,11 @@ mod route_tests {
         // Empty title is rejected with 400.
         let (status, _, _) = call(
             &app,
-            json_req("POST", "/api/library/cloud-playlists", &json!({ "title": "   " })),
+            json_req(
+                "POST",
+                "/api/library/cloud-playlists",
+                &json!({ "title": "   " }),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2174,7 +2244,11 @@ mod route_tests {
 
         let (status, _, bytes) = call(
             &app,
-            json_req("POST", "/api/ai/run", &json!({ "prompt": "Play Neon Rainfall" })),
+            json_req(
+                "POST",
+                "/api/ai/run",
+                &json!({ "prompt": "Play Neon Rainfall" }),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -2218,7 +2292,11 @@ mod route_tests {
         assert_eq!(ollama_res["ok"], true);
         assert_eq!(ollama_res["reachable"], true);
         assert_eq!(ollama_res["base_url"], "http://127.0.0.1:11434/v1");
-        assert!(ollama_res["models"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(
+            ollama_res["models"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
     }
 
     #[tokio::test]
@@ -2310,7 +2388,12 @@ mod route_tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!json_of(&bytes)["result"]["tools"].as_array().unwrap().is_empty());
+        assert!(
+            !json_of(&bytes)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
 
         // Notification (no id) returns 204 No Content with empty body.
         let (status, _, bytes) = call(

@@ -51,6 +51,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+fast_image_resize = { version = "6.2", features = ["image"] }
 symphonia = { version = "0.5", features = ["aiff", "isomp4", "aac", "mkv", "ogg", "vorbis", "mp3", "flac", "pcm", "wav"] }
 cpal = "0.18"
 rubato = "5.1"

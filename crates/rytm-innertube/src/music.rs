@@ -13,18 +13,18 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use rytm_core::{
-    AccountStatus, LyricsBundle, LyricLine, MediaSource, MusicChartsData, MusicGenreChip,
+    AccountStatus, LyricLine, LyricsBundle, MediaSource, MusicChartsData, MusicGenreChip,
     MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist, Track,
 };
 
 use crate::auth::{SharedAuth, YouTubeAuthSession};
 use crate::error::{InnerTubeError, Result};
 use crate::util::{
-    best_thumbnail_url, collect_by_keys, innertube_post, is_time_like, parse_hms_to_ms,
-    runs_text, split_bullet, value_u64, walk, DESKTOP_UA, split_locale,
+    DESKTOP_UA, best_thumbnail_url, collect_by_keys, innertube_post, is_time_like, parse_hms_to_ms,
+    runs_text, split_bullet, split_locale, value_u64, walk,
 };
 
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -162,7 +162,10 @@ impl MusicClient {
             HeaderValue::from_static(CLIENT_VERSION),
         );
         let _ = h.insert("X-Origin", HeaderValue::from_static(ORIGIN));
-        let _ = h.insert("Referer", HeaderValue::from_static("https://music.youtube.com/"));
+        let _ = h.insert(
+            "Referer",
+            HeaderValue::from_static("https://music.youtube.com/"),
+        );
         h
     }
 
@@ -193,7 +196,8 @@ impl MusicClient {
         body: Value,
         gl_override: Option<&str>,
     ) -> Result<Value> {
-        self.post_with_locale(endpoint, body, gl_override, None).await
+        self.post_with_locale(endpoint, body, gl_override, None)
+            .await
     }
 
     /// [`MusicClient::post_with_gl`] with an optional `hl` override, so
@@ -278,8 +282,11 @@ impl MusicClient {
             }),
             Some(&cc),
         );
-        let explore_fut =
-            self.post_with_gl("browse", json!({ "browseId": "FEmusic_explore" }), Some(&cc));
+        let explore_fut = self.post_with_gl(
+            "browse",
+            json!({ "browseId": "FEmusic_explore" }),
+            Some(&cc),
+        );
         let (charts_res, explore_res) = tokio::join!(charts_fut, explore_fut);
 
         let mut last_err: Option<InnerTubeError> = None;
@@ -328,16 +335,21 @@ impl MusicClient {
 
         if !self.is_premium() {
             // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
-            let locked = charts_root.as_ref().map(locked_video_ids).unwrap_or_default();
+            let locked = charts_root
+                .as_ref()
+                .map(locked_video_ids)
+                .unwrap_or_default();
             data.top_tracks.retain(|t| !locked.contains(&t.id));
             data.trending_videos.retain(|t| !locked.contains(&t.id));
         }
 
         // Hydrate the chart playlists when the inline shelves came back empty.
         let top_pid = if data.top_tracks.is_empty() {
-            top_pid
-                .clone()
-                .or_else(|| trending_pid.clone().filter(|_| data.trending_videos.is_empty()))
+            top_pid.clone().or_else(|| {
+                trending_pid
+                    .clone()
+                    .filter(|_| data.trending_videos.is_empty())
+            })
         } else {
             None
         };
@@ -416,7 +428,11 @@ impl MusicClient {
         } else {
             let mut found = None;
             if let Ok(explore_root) = self
-                .post_with_gl("browse", json!({ "browseId": "FEmusic_explore" }), Some(&cc))
+                .post_with_gl(
+                    "browse",
+                    json!({ "browseId": "FEmusic_explore" }),
+                    Some(&cc),
+                )
                 .await
             {
                 let cats = parse_mood_category_endpoints(&explore_root);
@@ -475,7 +491,8 @@ impl MusicClient {
             let mut pl_set: tokio::task::JoinSet<(usize, Vec<Track>)> = tokio::task::JoinSet::new();
             for (idx, pid) in playlist_candidates.into_iter().take(2).enumerate() {
                 let client = self.clone();
-                pl_set.spawn(async move { (idx, fetch_chart_playlist_tracks(&client, &pid).await) });
+                pl_set
+                    .spawn(async move { (idx, fetch_chart_playlist_tracks(&client, &pid).await) });
             }
             let mut batches = Vec::new();
             while let Some(joined) = pl_set.join_next().await {
@@ -567,7 +584,9 @@ impl MusicClient {
         } else {
             format!("VL{id}")
         };
-        let root = self.post("browse", json!({ "browseId": browse_id })).await?;
+        let root = self
+            .post("browse", json!({ "browseId": browse_id }))
+            .await?;
         let mut out = parse_playlist_response(&root, id);
         if !self.is_premium() {
             // Signed-out and free accounts cannot play Premium-only / greyed-out cards.
@@ -595,7 +614,9 @@ impl MusicClient {
         let Some(browse_id) = find_lyrics_browse_id(&next_root) else {
             return Ok(None);
         };
-        let root = self.post("browse", json!({ "browseId": browse_id })).await?;
+        let root = self
+            .post("browse", json!({ "browseId": browse_id }))
+            .await?;
         Ok(parse_ytmusic_lyrics(video_id, &root))
     }
 
@@ -668,7 +689,11 @@ impl MusicClient {
         if video_id.is_empty() {
             return Err(InnerTubeError::InvalidUrl("empty video id".into()));
         }
-        let endpoint = if liked { "like/like" } else { "like/removelike" };
+        let endpoint = if liked {
+            "like/like"
+        } else {
+            "like/removelike"
+        };
         self.post(endpoint, json!({ "target": { "videoId": video_id } }))
             .await?;
         Ok(())
@@ -897,9 +922,7 @@ pub fn parse_home_response(root: &Value) -> MusicHomeData {
     for shelf in shelves {
         let title = shelf_title(shelf);
         let lower = title.to_lowercase();
-        if lower.contains("quick pick")
-            || title.contains("クイック")
-            || title.contains("スピード")
+        if lower.contains("quick pick") || title.contains("クイック") || title.contains("スピード")
         {
             for item in shelf_items(shelf) {
                 if let Some(t) = track_from_item(item) {
@@ -950,7 +973,10 @@ pub fn parse_charts_response(root: &Value) -> MusicChartsData {
     for shelf in shelves {
         let title = shelf_title(shelf);
         let lower = title.to_lowercase();
-        let tracks: Vec<Track> = shelf_items(shelf).into_iter().filter_map(track_from_item).collect();
+        let tracks: Vec<Track> = shelf_items(shelf)
+            .into_iter()
+            .filter_map(track_from_item)
+            .collect();
         if tracks.is_empty() {
             continue;
         }
@@ -1158,7 +1184,11 @@ fn is_top_nav_tab(label: &str) -> bool {
 #[cfg(test)]
 fn merge_explore_genre_chips(genres: &mut Vec<String>, explore_root: &Value) {
     let mut buttons = Vec::new();
-    collect_by_keys(explore_root, &["musicNavigationButtonRenderer"], &mut buttons);
+    collect_by_keys(
+        explore_root,
+        &["musicNavigationButtonRenderer"],
+        &mut buttons,
+    );
     for button in buttons {
         let label = walk(button, &["buttonText", "runs", "0", "text"])
             .and_then(Value::as_str)
@@ -1284,6 +1314,7 @@ pub fn parse_ytmusic_lyrics(video_id: &str, root: &Value) -> Option<LyricsBundle
                 end_ms,
                 text,
                 translation: None,
+                words: Vec::new(),
             });
         }
     }
@@ -1381,7 +1412,10 @@ pub fn parse_search_response(root: &Value) -> MusicSearchResults {
 pub fn parse_radio_response(root: &Value) -> Vec<Track> {
     let mut renderers = Vec::new();
     collect_by_keys(root, &["playlistPanelVideoRenderer"], &mut renderers);
-    renderers.into_iter().filter_map(track_from_panel_video).collect()
+    renderers
+        .into_iter()
+        .filter_map(track_from_panel_video)
+        .collect()
 }
 
 /// Parse a `VL...` playlist browse response.
@@ -1824,7 +1858,11 @@ pub fn track_from_panel_video(v: &Value) -> Option<Track> {
         .get("longBylineText")
         .map(runs_text)
         .filter(|s| !s.is_empty())
-        .or_else(|| v.get("shortBylineText").map(runs_text).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            v.get("shortBylineText")
+                .map(runs_text)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_default();
     let (artist, _album) = split_bullet(&byline);
     let duration_ms = v
@@ -1933,7 +1971,12 @@ fn push_unique_mixes(
 
 fn mix_playlist_from_item(v: &Value) -> Option<MusicShelfPlaylist> {
     if let Some(id) = walk(v, &["navigationEndpoint", "browseEndpoint", "browseId"])
-        .or_else(|| walk(v, &["navigationEndpoint", "watchPlaylistEndpoint", "playlistId"]))
+        .or_else(|| {
+            walk(
+                v,
+                &["navigationEndpoint", "watchPlaylistEndpoint", "playlistId"],
+            )
+        })
         .and_then(Value::as_str)
         .filter(|id| is_playable_mix_id(id))
     {
@@ -1969,8 +2012,8 @@ pub fn playlist_from_item(v: &Value) -> Option<MusicShelfPlaylist> {
 }
 
 fn playlist_from_two_row(v: &Value) -> Option<MusicShelfPlaylist> {
-    let browse_id = walk(v, &["navigationEndpoint", "browseEndpoint", "browseId"])
-        .and_then(Value::as_str)?;
+    let browse_id =
+        walk(v, &["navigationEndpoint", "browseEndpoint", "browseId"]).and_then(Value::as_str)?;
     if browse_id.starts_with("UC") {
         return None;
     }
@@ -2080,8 +2123,8 @@ fn header_title(root: &Value) -> String {
 
 fn header_subtitle_parts(root: &Value) -> Vec<String> {
     for key in ["musicDetailHeaderRenderer", "musicImmersiveHeaderRenderer"] {
-        if let Some(runs) = walk(root, &["header", key, "subtitle", "runs"])
-            .and_then(Value::as_array)
+        if let Some(runs) =
+            walk(root, &["header", key, "subtitle", "runs"]).and_then(Value::as_array)
         {
             let parts: Vec<String> = runs
                 .iter()
@@ -2127,7 +2170,14 @@ fn header_thumbnail(root: &Value) -> Option<String> {
     ] {
         if let Some(v) = walk(
             root,
-            &["header", key, "thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"],
+            &[
+                "header",
+                key,
+                "thumbnail",
+                "musicThumbnailRenderer",
+                "thumbnail",
+                "thumbnails",
+            ],
         ) {
             if let Some(u) = best_thumbnail_url(v) {
                 return Some(u);
@@ -2189,8 +2239,11 @@ fn run_browse_id(
 ) -> Option<String> {
     let cols = item.get("flexColumns")?.as_array()?;
     let col = cols.get(flex_idx)?;
-    let runs = walk(col, &["musicResponsiveListItemFlexColumnRenderer", "text", "runs"])?
-        .as_array()?;
+    let runs = walk(
+        col,
+        &["musicResponsiveListItemFlexColumnRenderer", "text", "runs"],
+    )?
+    .as_array()?;
     for run in runs {
         if let Some(id) = walk(run, &["navigationEndpoint", "browseEndpoint", "browseId"])
             .and_then(Value::as_str)
@@ -2242,7 +2295,9 @@ const LOCKED_ICON_MARKERS: [&str; 5] = [
 /// True for InnerTube icon types that signal a locked / unplayable item.
 fn icon_type_is_locked(icon_type: &str) -> bool {
     let upper = icon_type.to_ascii_uppercase();
-    LOCKED_ICON_MARKERS.iter().any(|marker| upper.contains(marker))
+    LOCKED_ICON_MARKERS
+        .iter()
+        .any(|marker| upper.contains(marker))
 }
 
 /// True when a shelf item is greyed out, Premium-only, members-only or
@@ -2662,7 +2717,10 @@ mod tests {
         assert_eq!(out.tracks[0].duration_ms, 185_000);
         assert_eq!(out.tracks[1].id, "RzXTe-QfWTw");
         assert_eq!(out.tracks[1].artist, "YOASOBI");
-        assert_eq!(out.tracks[1].artist_id.as_deref(), Some("UCI6B8NkZKqlFWoiC_xE-hzA"));
+        assert_eq!(
+            out.tracks[1].artist_id.as_deref(),
+            Some("UCI6B8NkZKqlFWoiC_xE-hzA")
+        );
         assert_eq!(out.tracks[1].duration_ms, 293_000);
     }
 
@@ -2997,7 +3055,11 @@ mod tests {
                 ] } }
             ] } } } } ] } } });
         let (top, trending) = extract_chart_playlist_ids(&root);
-        assert_eq!(top.as_deref(), Some("VLPLdaily-top-jp"), "first keyword hit wins");
+        assert_eq!(
+            top.as_deref(),
+            Some("VLPLdaily-top-jp"),
+            "first keyword hit wins"
+        );
         assert_eq!(trending.as_deref(), Some("VLRDtrending-jp"));
     }
 
@@ -3033,7 +3095,11 @@ mod tests {
         ] });
         let (top, trending) = extract_chart_playlist_ids(&root);
         assert_eq!(top.as_deref(), Some("VLRDtop"));
-        assert_eq!(trending.as_deref(), Some("VLRDviral"), "trending skips the top id");
+        assert_eq!(
+            trending.as_deref(),
+            Some("VLRDviral"),
+            "trending skips the top id"
+        );
 
         // A title hitting both hint sets counts as top, not trending.
         let both = json!({ "contents": [
@@ -3282,7 +3348,10 @@ mod tests {
             extract_created_playlist_id(&json!({ "playlistId": " PLcreated123 " })),
             Some("PLcreated123".to_string())
         );
-        assert_eq!(extract_created_playlist_id(&json!({ "playlistId": "   " })), None);
+        assert_eq!(
+            extract_created_playlist_id(&json!({ "playlistId": "   " })),
+            None
+        );
         assert_eq!(extract_created_playlist_id(&json!({})), None);
     }
 
@@ -3398,7 +3467,10 @@ mod tests {
         assert_eq!(parsed.trending_videos[0].id, "mv_b_0000002");
         assert_eq!(
             pls,
-            vec!["VLRDCLAK5uy_jhits".to_string(), "VLPLcommunity123".to_string()]
+            vec![
+                "VLRDCLAK5uy_jhits".to_string(),
+                "VLPLcommunity123".to_string()
+            ]
         );
     }
 }

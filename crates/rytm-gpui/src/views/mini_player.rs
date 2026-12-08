@@ -1,26 +1,35 @@
+use std::time::Instant;
+
 use gpui::{
     Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ObjectFit, PaintQuad, ParentElement, Pixels,
     StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, canvas, div, fill,
     img, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb, size,
 };
+use gpui_component::tooltip::Tooltip;
 use rytm_core::PlaybackStatus;
 
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
-    components::SHORTCUT_CONTEXT,
-    http_client::image_url,
+    components::{SHORTCUT_CONTEXT, dock::next_queued_track, motion},
+    http_client::sized_cover_url,
     i18n::Text,
     icons::{IconName, icon},
     state::PlaybackCommand,
     theme::{RytmThemePalette, mix_accent},
 };
 
+struct MiniPeekState {
+    hovered: bool,
+    hover_spring: motion::Spring,
+    last_tick: Instant,
+}
+
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -105,9 +114,10 @@ fn render_mini_progress(
 
 pub fn render(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let scale = window.scale_factor();
     let palette = current_palette(app);
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
@@ -134,7 +144,7 @@ pub fn render(
             (
                 t.title.clone(),
                 t.artist.clone(),
-                image_url(&t.thumbnail_url),
+                sized_cover_url(&t.thumbnail_url, 58.0, scale),
             )
         })
         .or_else(|| {
@@ -142,7 +152,7 @@ pub fn render(
                 (
                     v.title.clone(),
                     v.channel.clone(),
-                    image_url(&v.thumbnail_url),
+                    sized_cover_url(&v.thumbnail_url, 58.0, scale),
                 )
             })
         })
@@ -153,6 +163,46 @@ pub fn render(
                 None,
             )
         });
+
+    let next_track = next_queued_track(pb).cloned();
+    let next_art = next_track
+        .as_ref()
+        .and_then(|t| sized_cover_url(&t.thumbnail_url, 46.0, scale));
+    let next_tooltip = next_track
+        .as_ref()
+        .map(|t| format!("{}: {}", app.store.t("Next", "次"), t.title));
+
+    let peek_state = window.use_state(cx, |_, _| MiniPeekState {
+        hovered: false,
+        hover_spring: motion::Spring::new(motion::SpringConfig::HOVER, 0.0, false),
+        last_tick: Instant::now(),
+    });
+    let (cover_hovered, hover_t, needs_frame) = peek_state.update(cx, |state, _| {
+        let now = Instant::now();
+        let dt = (now - state.last_tick).as_secs_f32().clamp(0.0, 0.1);
+        state.last_tick = now;
+        let target = if state.hovered && next_track.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        if (state.hover_spring.target - target).abs() > 0.001 {
+            state.hover_spring.set_target(target);
+        }
+        let active = state.hover_spring.step(dt);
+        (
+            state.hovered,
+            state.hover_spring.value.clamp(0.0, 1.0),
+            active,
+        )
+    });
+    if needs_frame {
+        window.request_animation_frame();
+    }
+    let peek_px = 10.0 + 6.0 * hover_t;
+    let cover_block_w = if next_track.is_some() { 74.0 } else { 58.0 };
+    let ending_soon = next_track.is_some() && dur_ms > 10_000 && pos_ms + 10_000 >= dur_ms;
+    let show_next_sub = next_track.is_some() && (ending_soon || cover_hovered || hover_t > 0.05);
 
     let time_text = if dur_ms > 0 {
         format!("{} / {}", format_mmss(pos_ms), format_mmss(dur_ms))
@@ -250,7 +300,10 @@ pub fn render(
                         .justify_center()
                         .text_color(fg_muted)
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(palette.danger).alpha(0.2)).text_color(rgb(palette.danger)))
+                        .hover(|s| {
+                            s.bg(rgb(palette.danger).alpha(0.2))
+                                .text_color(rgb(palette.danger))
+                        })
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
                             cx.stop_propagation();
@@ -271,27 +324,106 @@ pub fn render(
         .flex()
         .items_center()
         .gap_3()
-        .child(
+        .child({
+            let peek_entity = peek_state.clone();
+            let veil_color = rgb(palette.canvas).alpha(0.45);
             div()
-                .w(px(58.0))
+                .id("mini-cover-block")
+                .relative()
+                .w(px(cover_block_w))
                 .h(px(58.0))
                 .flex_none()
-                .rounded(px(8.0))
-                .overflow_hidden()
-                .bg(bg_well)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .map(|el| {
-                    if let Some(url) = art {
-                        el.child(img(url).size_full().object_fit(ObjectFit::Cover))
-                    } else {
-                        el.child(icon(IconName::Disc3).size(px(22.0)).text_color(fg_muted))
-                    }
-                }),
-        )
+                .on_hover(move |hovered, _, cx| {
+                    peek_entity.update(cx, |state, cx| {
+                        if state.hovered != *hovered {
+                            state.hovered = *hovered;
+                            cx.notify();
+                        }
+                    });
+                })
+                .when_some(next_track.as_ref(), |block, _| {
+                    let sliver_left = 58.0 + peek_px - 46.0;
+                    block.child(
+                        div()
+                            .absolute()
+                            .left(px(sliver_left.round()))
+                            .top(px(6.0))
+                            .w(px(46.0))
+                            .h(px(46.0))
+                            .rounded(px(4.0))
+                            .overflow_hidden()
+                            .bg(bg_well)
+                            .border_1()
+                            .border_color(border)
+                            .map(|el| {
+                                if let Some(url) = next_art {
+                                    el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                                } else {
+                                    el.child(
+                                        div()
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                icon(IconName::SkipForward)
+                                                    .size(px(14.0))
+                                                    .text_color(fg_muted),
+                                            ),
+                                    )
+                                }
+                            })
+                            .child(div().absolute().inset_0().bg(veil_color)),
+                    )
+                })
+                .child(
+                    div()
+                        .id("mini-cover-art")
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .w(px(58.0))
+                        .h(px(58.0))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .bg(bg_well)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .map(|el| {
+                            if let Some(url) = art {
+                                el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                            } else {
+                                el.child(icon(IconName::Disc3).size(px(22.0)).text_color(fg_muted))
+                            }
+                        }),
+                )
+                .when_some(next_track.as_ref(), |block, next_item| {
+                    let tip = format!("{}: {}", app.store.t("Next", "次"), next_item.title);
+                    block.child(
+                        div()
+                            .id("mini-next-peek")
+                            .key_context(SHORTCUT_CONTEXT)
+                            .absolute()
+                            .left(px(58.0))
+                            .top(px(6.0))
+                            .w(px(16.0))
+                            .h(px(46.0))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.dispatch(
+                                    ControlAction::Playback(PlaybackCommand::Next),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+        })
         .child(
             div()
                 .flex_1()
@@ -312,13 +444,40 @@ pub fn render(
                                 .truncate()
                                 .child(title),
                         )
-                        .child(
+                        .child(if show_next_sub {
+                            let next_title = next_track
+                                .as_ref()
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .flex_none()
+                                        .child(format!("{} ·", app.store.t("Next", "次"))),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg_sec)
+                                        .truncate()
+                                        .child(next_title),
+                                )
+                                .into_any_element()
+                        } else {
                             div()
                                 .text_xs()
                                 .text_color(fg_muted)
                                 .truncate()
-                                .child(artist),
-                        ),
+                                .child(artist)
+                                .into_any_element()
+                        }),
                 )
                 .child(
                     div()
@@ -406,6 +565,11 @@ pub fn render(
                                                 cx,
                                             );
                                         }))
+                                        .when_some(next_tooltip, |btn, tip| {
+                                            btn.tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                        })
                                         .child(icon(IconName::SkipForward).size(px(14.0))),
                                 ),
                         )

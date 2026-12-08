@@ -401,13 +401,11 @@ fn chat(
                             .py_3()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(loading::bouncy_eq_bars(
+                            .child(loading::music_wave_indicator(
                                 app.store.anim_phase,
                                 palette.accent,
-                                palette.secondary_accent,
-                                4,
-                                24.0,
-                                14.0,
+                                44.0,
+                                16.0,
                             ))
                             .child(app.store.t("Thinking up ideas…", "アイデアを組み立て中…")),
                     )
