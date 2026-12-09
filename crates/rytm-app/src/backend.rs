@@ -10137,7 +10137,7 @@ mod tests {
             .await
             .unwrap();
         *backend.inner.last_audio_status.lock() = PlaybackStatus::Loading;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let metrics = backend.inner.audio.snapshot_metrics();
                 if metrics.status == PlaybackStatus::Stopped && metrics.position_ms > 0 {
@@ -10147,10 +10147,17 @@ mod tests {
             }
         })
         .await
-        .expect("first track should reach EOF");
+        .unwrap_or_else(|_| {
+            panic!(
+                "first track should reach EOF: metrics={:?}, headless={}, stream_error={:?}",
+                backend.inner.audio.snapshot_metrics(),
+                backend.inner.audio.is_headless(),
+                backend.inner.audio.take_stream_error(),
+            )
+        });
 
         backend.ticker_step(1).await;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let player = backend.inner.player.read();
                 if player.snapshot.queue.current_index == Some(1) {

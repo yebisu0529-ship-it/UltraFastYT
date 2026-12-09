@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::Sample;
@@ -496,6 +496,8 @@ struct Inner {
     headless: AtomicBool,
     clock_enabled: AtomicBool,
     headless_thread_started: AtomicBool,
+    handles: AtomicUsize,
+    shutdown: AtomicBool,
     underruns: AtomicU64,
     // Active output device state.
     active_device_id: RwLock<Option<String>>,
@@ -959,8 +961,11 @@ fn audio_callback<S: SampleSink>(inner: &Inner, mut data: S) {
 fn headless_clock(inner: Arc<Inner>) {
     let mut last = Instant::now();
     let mut buf: Vec<f32> = Vec::with_capacity(MAX_CB_FRAMES * STEREO);
-    loop {
+    while !inner.shutdown.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(5));
+        if inner.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(last);
         last = now;
@@ -1451,6 +1456,10 @@ impl fmt::Debug for AudioEngine {
 
 impl Clone for AudioEngine {
     fn clone(&self) -> Self {
+        let prev = self.inner.handles.fetch_add(1, Ordering::Relaxed);
+        if cfg!(debug_assertions) {
+            assert!(prev > 0, "cloned AudioEngine after final handle dropped");
+        }
         AudioEngine {
             inner: Arc::clone(&self.inner),
         }
@@ -1506,6 +1515,8 @@ impl AudioEngine {
             headless: AtomicBool::new(false),
             clock_enabled: AtomicBool::new(false),
             headless_thread_started: AtomicBool::new(false),
+            handles: AtomicUsize::new(1),
+            shutdown: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             active_device_id: RwLock::new(None),
             active_device_name: RwLock::new("Default Output".to_string()),
@@ -2554,17 +2565,20 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) <= 1 {
+        if self.inner.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.shutdown.store(true, Ordering::Release);
+            self.inner.output_switching.store(true, Ordering::Release);
+            self.inner.status.store(STATUS_STOPPED, Ordering::Release);
             let _ = self.inner.generation.fetch_add(1, Ordering::AcqRel);
             let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
             self.inner.clock_enabled.store(false, Ordering::Release);
+            *self.inner.stream.lock() = None;
+            *self.inner.exclusive_stream.lock() = None;
             {
                 let mut pipe = self.inner.pipeline.lock();
                 pipe.gapless.cancel_next();
                 pipe.gapless.set_active(None);
             }
-            *self.inner.stream.lock() = None;
-            *self.inner.exclusive_stream.lock() = None;
         }
     }
 }
@@ -4048,5 +4062,47 @@ mod tests {
         let _ = std::fs::remove_file(&first);
         let _ = std::fs::remove_file(&second);
         let _ = std::fs::remove_file(&third);
+    }
+
+    #[test]
+    fn audio_engine_drop_breaks_stream_and_headless_cycles() {
+        let engine = AudioEngine::new();
+        let weak = Arc::downgrade(&engine.inner);
+        assert_eq!(engine.inner.handles.load(Ordering::Relaxed), 1);
+
+        let clone = engine.clone();
+        assert_eq!(engine.inner.handles.load(Ordering::Relaxed), 2);
+        drop(clone);
+        assert_eq!(engine.inner.handles.load(Ordering::Relaxed), 1);
+        assert!(weak.upgrade().is_some());
+
+        drop(engine);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && weak.upgrade().is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "dropping final AudioEngine handle should release Inner and stream cycle"
+        );
+
+        let headless_engine = AudioEngine::new();
+        let weak_headless = Arc::downgrade(&headless_engine.inner);
+        {
+            let mut stream_guard = headless_engine.inner.stream.lock();
+            headless_engine.begin_output_switch(&mut stream_guard);
+            headless_engine.install_headless_output();
+        }
+        assert!(headless_engine.is_headless());
+
+        drop(headless_engine);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && weak_headless.upgrade().is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            weak_headless.upgrade().is_none(),
+            "dropping headless AudioEngine should stop headless clock thread and release Inner"
+        );
     }
 }
