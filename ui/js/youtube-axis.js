@@ -2900,7 +2900,7 @@
       if (this.currentVideo) {
         this.syncCinemaMetaDom();
       }
-      if (this.activeTab !== "cinema") {
+      if (this.activeTab !== "cinema" || !this.currentVideo) {
         this.renderActiveTab();
       }
     }

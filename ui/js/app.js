@@ -2120,7 +2120,7 @@
     state.repeatOptimisticValue = nextRep;
     state.repeatOptimisticUntil = Date.now() + 1200;
     syncDockUI();
-    syncFallbackAudio(state.snapshot);
+    syncAudioElement(state.snapshot);
     if (state.view === "stage") updateStageMeta();
     try {
       const next = await RYTM.api.updateQueue({ tracks: [], repeat: nextRep });
@@ -2132,7 +2132,7 @@
           state.repeatOptimisticValue = null;
         }
         syncDockUI();
-        syncFallbackAudio(state.snapshot);
+        syncAudioElement(state.snapshot);
         if (state.view === "stage") updateStageMeta();
         if (notifyToast) {
           const tipKey = nextRep === "one" ? "repeat_one" : (nextRep === "all" ? "repeat_all" : "repeat_off");
@@ -2145,6 +2145,7 @@
         state.repeatOptimisticUntil = 0;
         state.repeatOptimisticValue = null;
         syncDockUI();
+        syncAudioElement(state.snapshot);
         if (state.view === "stage") updateStageMeta();
       }
       showToast("error", err?.message || RYTM.i18n.t("err_playback"));
@@ -5353,10 +5354,18 @@
       applyCurrentCustomTheme(effective.custom_theme);
       applyDensitySetting(effective.ui_density, { persist: false });
       setAdaptiveTintEnabled(effective.album_art_adaptive_tint, { persist: false });
+      const prevLocale = RYTM.i18n.getLocale();
       RYTM.i18n.setLocale(effective.locale);
       RYTM.youtubeAxis.setConfig(effective);
       syncAxisVisibility();
       updateLangButton();
+      if (RYTM.i18n.getLocale() !== prevLocale) {
+        if (state.axis === "youtube") {
+          RYTM.youtubeAxis.refreshShellI18n?.();
+        } else {
+          navigateView(state.view);
+        }
+      }
       showToast("info", RYTM.i18n.t("settings_saved"));
       closeSettingsModal();
     });
