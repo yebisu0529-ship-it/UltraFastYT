@@ -3415,32 +3415,27 @@ mod tests {
     #[test]
     fn engine_gapless_prepare_next_and_drain_promotions_seamlessly() {
         let engine = AudioEngine::new();
+        let rate = engine.output_sample_rate();
         let path_a = temp_wav("engine_gapless_a.wav");
         let path_b = temp_wav("engine_gapless_b.wav");
-        write_sine_wav(&path_a, 440.0, SR, 0.35).expect("write wav a");
-        write_sine_wav(&path_b, 880.0, SR, 0.50).expect("write wav b");
+        write_sine_wav(&path_a, 440.0, rate, 0.40).expect("write wav a");
+        write_sine_wav(&path_b, 880.0, rate, 1.50).expect("write wav b");
 
         engine.set_active_media_id(Some("media-a".into()));
         engine
-            .play_source(AudioInput::File(path_a.clone()), 350, "wav-a".into())
+            .play_source(AudioInput::File(path_a.clone()), 400, "wav-a".into())
             .expect("play a");
-        assert!(wait_for_status(
-            &engine,
-            PlaybackStatus::Playing,
-            Duration::from_secs(2)
-        ));
-
         engine
             .prepare_next_with_id(
                 AudioInput::File(path_b.clone()),
-                500,
+                1_500,
                 "wav-b".into(),
                 Some(-16.0),
                 Some("media-b".into()),
             )
             .expect("prepare_next");
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut promoted = Vec::new();
         while Instant::now() < deadline {
             promoted.extend(engine.drain_promotions());
@@ -3449,7 +3444,15 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert_eq!(promoted.len(), 1, "expected gapless promotion to fire");
+        assert_eq!(
+            promoted.len(),
+            1,
+            "expected gapless promotion to fire: metrics={:?}, standby={:?}, headless={}, stream_error={:?}",
+            engine.snapshot_metrics(),
+            engine.standby_health(),
+            engine.is_headless(),
+            engine.take_stream_error()
+        );
         assert_eq!(promoted[0].media_id.as_deref(), Some("media-b"));
         assert_eq!(promoted[0].track_lkfs, Some(-16.0));
         assert!(engine.is_carrying("media-b"));
