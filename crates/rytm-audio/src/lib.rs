@@ -23,6 +23,7 @@ pub mod engine;
 pub mod fft;
 pub mod gapless;
 pub mod meter;
+pub mod mix;
 pub(crate) mod time_stretch;
 pub mod wasapi_excl;
 

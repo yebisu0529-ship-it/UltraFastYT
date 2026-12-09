@@ -21,6 +21,11 @@ souvlaki = { workspace = true, optional = true }
 reqwest.workspace = true
 tokio.workspace = true
 dirs.workspace = true
+sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+windows-core.workspace = true
+
+[lints]
+workspace = true

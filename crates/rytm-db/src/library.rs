@@ -3,12 +3,14 @@
 //! queue snapshots and the audio cache index.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use rytm_core::{
     ArtistCount, ChannelSubscription, DailyListenCount, ListeningStats, LyricsBundle, MediaSource,
@@ -46,25 +48,77 @@ pub struct AudioCacheEntry {
     pub created_at: String,
 }
 
-/// Library persistence. Clones share one mutex-guarded SQLite connection, so
-/// every handle is cheap and all writes stay serialized.
+/// Number of dedicated read-only WAL reader connections per file-backed DB.
+const WAL_READER_POOL_SIZE: usize = 3;
+
+struct ReaderPool {
+    readers: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+impl ReaderPool {
+    fn open(db_path: &Path) -> Result<Self> {
+        let mut readers = Vec::with_capacity(WAL_READER_POOL_SIZE);
+        for _ in 0..WAL_READER_POOL_SIZE {
+            let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(Duration::from_millis(5_000))?;
+            conn.pragma_update(None, "query_only", true)?;
+            conn.pragma_update(None, "foreign_keys", true)?;
+            readers.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            readers,
+            next: AtomicUsize::new(0),
+        })
+    }
+}
+
+fn should_create_parent_dir(db_path: &Path) -> bool {
+    let raw = db_path.to_string_lossy();
+    !(raw.is_empty() || raw.eq_ignore_ascii_case(":memory:") || raw.starts_with("file:"))
+}
+
+fn main_db_file(conn: &Connection) -> Result<Option<PathBuf>> {
+    let mut stmt = conn.prepare("PRAGMA database_list")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "main" {
+            let file: String = row.get(2)?;
+            return Ok((!file.is_empty()).then(|| PathBuf::from(file)));
+        }
+    }
+    Ok(None)
+}
+
+/// Library persistence. Clones share one mutex-guarded write connection plus
+/// a bounded read-only WAL reader pool on file-backed databases so writes stay
+/// serialized without stalling concurrent reads.
 #[derive(Clone)]
 pub struct LibraryDb {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<ReaderPool>>,
 }
 
 impl LibraryDb {
     /// Opens (creating if needed) the database file at `db_path` and migrates it.
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+        if should_create_parent_dir(db_path) {
+            if let Some(parent) = db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
             }
         }
         let conn = Connection::open(db_path)?;
         schema::migrate(&conn)?;
+        let readers = match main_db_file(&conn)? {
+            Some(file_path) => Some(Arc::new(ReaderPool::open(&file_path)?)),
+            None => None,
+        };
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers,
         })
     }
 
@@ -74,7 +128,24 @@ impl LibraryDb {
         schema::migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
         })
+    }
+
+    fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if let Some(pool) = &self.readers {
+            let start = pool.next.fetch_add(1, Ordering::Relaxed) % pool.readers.len();
+            for offset in 0..pool.readers.len() {
+                let idx = (start + offset) % pool.readers.len();
+                if let Some(guard) = pool.readers[idx].try_lock() {
+                    return f(&guard);
+                }
+            }
+            let guard = pool.readers[start].lock();
+            return f(&guard);
+        }
+        let guard = self.conn.lock();
+        f(&guard)
     }
 
     // ------------------------------------------------------------- likes
@@ -121,67 +192,71 @@ impl LibraryDb {
 
     /// Returns whether the track id currently carries a like.
     pub fn is_liked(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let liked: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)",
-            params![id],
-            |row| row.get(0),
-        )?;
-        Ok(liked)
+        self.with_reader(|conn| {
+            let liked: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )?;
+            Ok(liked)
+        })
     }
 
     /// Lists every liked track, most recently liked first.
     pub fn list_liked(&self) -> Result<Vec<Track>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, title, artist, artist_id, album, album_id, duration_ms,
-                    thumbnail_url, is_explicit, source, local_path
-             FROM liked_tracks
-             ORDER BY liked_at DESC, rowid DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![], liked_row_tuple)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, artist, artist_id, album, album_id, duration_ms,
+                        thumbnail_url, is_explicit, source, local_path
+                 FROM liked_tracks
+                 ORDER BY liked_at DESC, rowid DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![], liked_row_tuple)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut tracks = Vec::with_capacity(rows.len());
-        for (mut track, source_raw) in rows {
-            track.source = source_from_str(&source_raw)?;
-            tracks.push(track);
-        }
-        hydrate_flags(&conn, &mut tracks)?;
-        Ok(tracks)
+            let mut tracks = Vec::with_capacity(rows.len());
+            for (mut track, source_raw) in rows {
+                track.source = source_from_str(&source_raw)?;
+                tracks.push(track);
+            }
+            hydrate_flags(conn, &mut tracks)?;
+            Ok(tracks)
+        })
     }
 
     // --------------------------------------------------------- playlists
 
     /// Lists every playlist, most recently updated first, tracks included.
     pub fn list_playlists(&self) -> Result<Vec<Playlist>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, description, cover_url, created_at, updated_at
-             FROM playlists
-             ORDER BY updated_at DESC, rowid DESC",
-        )?;
-        let mut playlists = stmt
-            .query_map(params![], playlist_row_mapper)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for playlist in &mut playlists {
-            playlist.tracks = playlist_tracks(&conn, &playlist.id)?;
-            hydrate_flags(&conn, &mut playlist.tracks)?;
-        }
-        Ok(playlists)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, description, cover_url, created_at, updated_at
+                 FROM playlists
+                 ORDER BY updated_at DESC, rowid DESC",
+            )?;
+            let mut playlists = stmt
+                .query_map(params![], playlist_row_mapper)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for playlist in &mut playlists {
+                playlist.tracks = playlist_tracks(conn, &playlist.id)?;
+                hydrate_flags(conn, &mut playlist.tracks)?;
+            }
+            Ok(playlists)
+        })
     }
 
     /// Reads one playlist with its tracks, or `None` when the id is unknown.
     pub fn get_playlist(&self, id: &str) -> Result<Option<Playlist>> {
-        let conn = self.conn.lock();
-        let mut playlist = match playlist_row(&conn, id)? {
-            Some(playlist) => playlist,
-            None => return Ok(None),
-        };
-        playlist.tracks = playlist_tracks(&conn, id)?;
-        hydrate_flags(&conn, &mut playlist.tracks)?;
-        Ok(Some(playlist))
+        self.with_reader(|conn| {
+            let mut playlist = match playlist_row(conn, id)? {
+                Some(playlist) => playlist,
+                None => return Ok(None),
+            };
+            playlist.tracks = playlist_tracks(conn, id)?;
+            hydrate_flags(conn, &mut playlist.tracks)?;
+            Ok(Some(playlist))
+        })
     }
 
     /// Creates a playlist, optionally seeded with tracks in order.
@@ -455,110 +530,111 @@ impl LibraryDb {
 
     /// Lists the most recent plays, newest first.
     pub fn list_history(&self, limit: usize) -> Result<Vec<Track>> {
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
-        let rows = stmt
-            .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.with_reader(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
+            let rows = stmt
+                .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut tracks = Vec::with_capacity(rows.len());
-        for json in rows {
-            tracks.push(serde_json::from_str(&json)?);
-        }
-        hydrate_flags(&conn, &mut tracks)?;
-        Ok(tracks)
+            let mut tracks = Vec::with_capacity(rows.len());
+            for json in rows {
+                tracks.push(serde_json::from_str(&json)?);
+            }
+            hydrate_flags(conn, &mut tracks)?;
+            Ok(tracks)
+        })
     }
 
     /// Aggregates the play history into totals, top artists, top tracks and
     /// per-day counts.
     pub fn listening_stats(&self) -> Result<ListeningStats> {
-        let conn = self.conn.lock();
+        self.with_reader(|conn| {
+            let (total_plays, total_listen_ms): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(listen_ms), 0) FROM play_history",
+                params![],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
 
-        let (total_plays, total_listen_ms): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(listen_ms), 0) FROM play_history",
-            params![],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+            // Grouping by `track_id` collapses every play of the same media; the
+            // stored JSON carries the same track on each of its rows.
+            let mut stmt = conn.prepare(
+                "SELECT track_json, COUNT(*) AS play_count, SUM(listen_ms) AS total_ms
+                 FROM play_history
+                 GROUP BY track_id",
+            )?;
+            let grouped = stmt
+                .query_map(params![], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        // Grouping by `track_id` collapses every play of the same media; the
-        // stored JSON carries the same track on each of its rows.
-        let mut stmt = conn.prepare(
-            "SELECT track_json, COUNT(*) AS play_count, SUM(listen_ms) AS total_ms
-             FROM play_history
-             GROUP BY track_id",
-        )?;
-        let grouped = stmt
-            .query_map(params![], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut artist_totals: HashMap<String, (u64, u64)> = HashMap::new();
+            let mut top_tracks: Vec<TrackCount> = Vec::new();
+            for (json, play_count, listen_ms) in grouped {
+                let track: Track = serde_json::from_str(&json)?;
+                let play_count = play_count.max(0) as u64;
+                let listen_ms = listen_ms.max(0) as u64;
+                let entry = artist_totals.entry(track.artist.clone()).or_default();
+                entry.0 += play_count;
+                entry.1 += listen_ms;
+                top_tracks.push(TrackCount { track, play_count });
+            }
 
-        let mut artist_totals: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut top_tracks: Vec<TrackCount> = Vec::new();
-        for (json, play_count, listen_ms) in grouped {
-            let track: Track = serde_json::from_str(&json)?;
-            let play_count = play_count.max(0) as u64;
-            let listen_ms = listen_ms.max(0) as u64;
-            let entry = artist_totals.entry(track.artist.clone()).or_default();
-            entry.0 += play_count;
-            entry.1 += listen_ms;
-            top_tracks.push(TrackCount { track, play_count });
-        }
-
-        let mut top_artists: Vec<ArtistCount> = artist_totals
-            .into_iter()
-            .map(|(artist, (play_count, total_ms))| ArtistCount {
-                artist,
-                play_count,
-                total_ms,
-            })
-            .collect();
-        top_artists.sort_by(|a, b| {
-            b.play_count
-                .cmp(&a.play_count)
-                .then(b.total_ms.cmp(&a.total_ms))
-                .then(a.artist.cmp(&b.artist))
-        });
-        top_artists.truncate(TOP_LIST_LIMIT);
-        top_tracks.sort_by(|a, b| {
-            b.play_count
-                .cmp(&a.play_count)
-                .then(a.track.id.cmp(&b.track.id))
-        });
-        top_tracks.truncate(TOP_LIST_LIMIT);
-
-        // All timestamps are RFC 3339 UTC, so the first ten characters are the
-        // calendar date.
-        let mut daily_stmt = conn.prepare(
-            "SELECT substr(played_at, 1, 10) AS day, COUNT(*) AS play_count,
-                    COALESCE(SUM(listen_ms), 0) AS total_ms
-             FROM play_history
-             GROUP BY day
-             ORDER BY day ASC",
-        )?;
-        let daily_counts = daily_stmt
-            .query_map(params![], |row| {
-                Ok(DailyListenCount {
-                    date: row.get(0)?,
-                    play_count: row.get::<_, i64>(1)?.max(0) as u64,
-                    total_ms: row.get::<_, i64>(2)?.max(0) as u64,
+            let mut top_artists: Vec<ArtistCount> = artist_totals
+                .into_iter()
+                .map(|(artist, (play_count, total_ms))| ArtistCount {
+                    artist,
+                    play_count,
+                    total_ms,
                 })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+                .collect();
+            top_artists.sort_by(|a, b| {
+                b.play_count
+                    .cmp(&a.play_count)
+                    .then(b.total_ms.cmp(&a.total_ms))
+                    .then(a.artist.cmp(&b.artist))
+            });
+            top_artists.truncate(TOP_LIST_LIMIT);
+            top_tracks.sort_by(|a, b| {
+                b.play_count
+                    .cmp(&a.play_count)
+                    .then(a.track.id.cmp(&b.track.id))
+            });
+            top_tracks.truncate(TOP_LIST_LIMIT);
 
-        Ok(ListeningStats {
-            total_plays: total_plays.max(0) as u64,
-            total_listen_ms: total_listen_ms.max(0) as u64,
-            top_artists,
-            top_tracks,
-            daily_counts,
+            // All timestamps are RFC 3339 UTC, so the first ten characters are the
+            // calendar date.
+            let mut daily_stmt = conn.prepare(
+                "SELECT substr(played_at, 1, 10) AS day, COUNT(*) AS play_count,
+                        COALESCE(SUM(listen_ms), 0) AS total_ms
+                 FROM play_history
+                 GROUP BY day
+                 ORDER BY day ASC",
+            )?;
+            let daily_counts = daily_stmt
+                .query_map(params![], |row| {
+                    Ok(DailyListenCount {
+                        date: row.get(0)?,
+                        play_count: row.get::<_, i64>(1)?.max(0) as u64,
+                        total_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            Ok(ListeningStats {
+                total_plays: total_plays.max(0) as u64,
+                total_listen_ms: total_listen_ms.max(0) as u64,
+                top_artists,
+                top_tracks,
+                daily_counts,
+            })
         })
     }
 
@@ -611,15 +687,16 @@ impl LibraryDb {
 
     /// Reads the saved lyrics timing offset in milliseconds for one track, if any.
     pub fn get_lyrics_offset(&self, track_id: &str) -> Result<Option<i64>> {
-        let conn = self.conn.lock();
-        let offset_ms: Option<i64> = conn
-            .query_row(
-                "SELECT offset_ms FROM lyrics_offsets WHERE track_id = ?1",
-                params![track_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(offset_ms)
+        self.with_reader(|conn| {
+            let offset_ms: Option<i64> = conn
+                .query_row(
+                    "SELECT offset_ms FROM lyrics_offsets WHERE track_id = ?1",
+                    params![track_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(offset_ms)
+        })
     }
 
     /// Stores (or replaces) the lyrics timing offset in milliseconds for one track,
@@ -646,18 +723,19 @@ impl LibraryDb {
 
     /// Reads the cached SponsorBlock segments for one cache key, if any.
     pub fn get_cached_sponsorblock(&self, cache_key: &str) -> Result<Option<Vec<SponsorSegment>>> {
-        let conn = self.conn.lock();
-        let json: Option<String> = conn
-            .query_row(
-                "SELECT segments_json FROM sponsorblock_cache WHERE cache_key = ?1",
-                params![cache_key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match json {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-            None => Ok(None),
-        }
+        self.with_reader(|conn| {
+            let json: Option<String> = conn
+                .query_row(
+                    "SELECT segments_json FROM sponsorblock_cache WHERE cache_key = ?1",
+                    params![cache_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match json {
+                Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// Stores (or replaces) the SponsorBlock segments for one cache key.
@@ -683,23 +761,24 @@ impl LibraryDb {
 
     /// Lists subscriptions ordered by channel name.
     pub fn list_subscriptions(&self) -> Result<Vec<ChannelSubscription>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT channel_id, name, avatar_url, subscribed_at
-             FROM yt_subscriptions
-             ORDER BY name COLLATE NOCASE ASC, channel_id ASC",
-        )?;
-        let subs = stmt
-            .query_map(params![], |row| {
-                Ok(ChannelSubscription {
-                    channel_id: row.get(0)?,
-                    name: row.get(1)?,
-                    avatar_url: row.get(2)?,
-                    subscribed_at: row.get(3)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(subs)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT channel_id, name, avatar_url, subscribed_at
+                 FROM yt_subscriptions
+                 ORDER BY name COLLATE NOCASE ASC, channel_id ASC",
+            )?;
+            let subs = stmt
+                .query_map(params![], |row| {
+                    Ok(ChannelSubscription {
+                        channel_id: row.get(0)?,
+                        name: row.get(1)?,
+                        avatar_url: row.get(2)?,
+                        subscribed_at: row.get(3)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(subs)
+        })
     }
 
     /// Inserts or replaces one subscription.
@@ -734,20 +813,21 @@ impl LibraryDb {
 
     /// Lists the watch-later videos, most recently added first.
     pub fn list_watch_later(&self) -> Result<Vec<VideoItem>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT video_json FROM yt_watch_later
-             ORDER BY added_at DESC, rowid DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT video_json FROM yt_watch_later
+                 ORDER BY added_at DESC, rowid DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut videos = Vec::with_capacity(rows.len());
-        for json in rows {
-            videos.push(serde_json::from_str(&json)?);
-        }
-        Ok(videos)
+            let mut videos = Vec::with_capacity(rows.len());
+            for json in rows {
+                videos.push(serde_json::from_str(&json)?);
+            }
+            Ok(videos)
+        })
     }
 
     /// Adds (or re-adds) one video; a fresh insert moves it to the top.
@@ -789,18 +869,19 @@ impl LibraryDb {
 
     /// Loads the persisted queue snapshot, if one was ever saved.
     pub fn load_queue(&self) -> Result<Option<QueueState>> {
-        let conn = self.conn.lock();
-        let json: Option<String> = conn
-            .query_row(
-                "SELECT queue_json FROM queue_snapshot WHERE id = 'active'",
-                params![],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match json {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
-            None => Ok(None),
-        }
+        self.with_reader(|conn| {
+            let json: Option<String> = conn
+                .query_row(
+                    "SELECT queue_json FROM queue_snapshot WHERE id = 'active'",
+                    params![],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match json {
+                Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+                None => Ok(None),
+            }
+        })
     }
 
     // -------------------------------------------- audio cache index (LRU)
@@ -838,16 +919,17 @@ impl LibraryDb {
 
     /// Reads one index row.
     pub(crate) fn cache_entry(&self, id: &str) -> Result<Option<AudioCacheEntry>> {
-        let conn = self.conn.lock();
-        Ok(conn
-            .query_row(
-                "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
-                 FROM audio_cache_index
-                 WHERE id = ?1",
-                params![id],
-                Self::cache_entry_row,
-            )
-            .optional()?)
+        self.with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
+                     FROM audio_cache_index
+                     WHERE id = ?1",
+                    params![id],
+                    Self::cache_entry_row,
+                )
+                .optional()?)
+        })
     }
 
     /// Refreshes `last_accessed_at` for one entry; returns whether it existed.
@@ -876,16 +958,17 @@ impl LibraryDb {
 
     /// Lists all entries, least-recently-accessed first.
     pub(crate) fn cache_entries_lru(&self) -> Result<Vec<AudioCacheEntry>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
-             FROM audio_cache_index
-             ORDER BY last_accessed_at ASC, created_at ASC, id ASC",
-        )?;
-        let entries = stmt
-            .query_map(params![], Self::cache_entry_row)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(entries)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_name, size_bytes, mime_type, last_accessed_at, created_at
+                 FROM audio_cache_index
+                 ORDER BY last_accessed_at ASC, created_at ASC, id ASC",
+            )?;
+            let entries = stmt
+                .query_map(params![], Self::cache_entry_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(entries)
+        })
     }
 
     fn cache_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AudioCacheEntry> {
@@ -962,34 +1045,36 @@ impl LibraryDb {
 
     /// Reads the stored resume position of one video, if any.
     pub fn get_video_progress(&self, video_id: &str) -> Result<Option<VideoProgress>> {
-        let conn = self.conn.lock();
-        Ok(conn
-            .query_row(
-                "SELECT video_id, position_ms, duration_ms, updated_at
-                 FROM video_progress
-                 WHERE video_id = ?1",
-                params![video_id.trim()],
-                Self::video_progress_row,
-            )
-            .optional()?)
+        self.with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT video_id, position_ms, duration_ms, updated_at
+                     FROM video_progress
+                     WHERE video_id = ?1",
+                    params![video_id.trim()],
+                    Self::video_progress_row,
+                )
+                .optional()?)
+        })
     }
 
     /// Lists stored resume positions, most recently updated first.
     pub fn list_video_progress(&self, limit: usize) -> Result<Vec<VideoProgress>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT video_id, position_ms, duration_ms, updated_at
-             FROM video_progress
-             ORDER BY updated_at DESC, video_id ASC
-             LIMIT ?1",
-        )?;
-        let entries = stmt
-            .query_map(
-                params![i64::try_from(limit).unwrap_or(i64::MAX)],
-                Self::video_progress_row,
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(entries)
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, position_ms, duration_ms, updated_at
+                 FROM video_progress
+                 ORDER BY updated_at DESC, video_id ASC
+                 LIMIT ?1",
+            )?;
+            let entries = stmt
+                .query_map(
+                    params![i64::try_from(limit).unwrap_or(i64::MAX)],
+                    Self::video_progress_row,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(entries)
+        })
     }
 
     /// Removes one video's resume position; returns whether it existed.
@@ -1010,41 +1095,41 @@ impl LibraryDb {
         &self,
         history_limit: usize,
     ) -> Result<(HashSet<String>, HashSet<String>)> {
-        let conn = self.conn.lock();
+        self.with_reader(|conn| {
+            let mut track_ids = HashSet::new();
+            let mut artists = HashSet::new();
 
-        let mut track_ids = HashSet::new();
-        let mut artists = HashSet::new();
-
-        let mut liked_stmt = conn.prepare("SELECT id, artist FROM liked_tracks")?;
-        let liked = liked_stmt
-            .query_map(params![], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (id, artist) in liked {
-            track_ids.insert(id);
-            if !artist.is_empty() {
-                artists.insert(artist.to_lowercase());
+            let mut liked_stmt = conn.prepare("SELECT id, artist FROM liked_tracks")?;
+            let liked = liked_stmt
+                .query_map(params![], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (id, artist) in liked {
+                track_ids.insert(id);
+                if !artist.is_empty() {
+                    artists.insert(artist.to_lowercase());
+                }
             }
-        }
 
-        let mut history_stmt =
-            conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
-        let rows = history_stmt
-            .query_map(
-                params![i64::try_from(history_limit).unwrap_or(i64::MAX)],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for json in rows {
-            let played: Track = serde_json::from_str(&json)?;
-            track_ids.insert(played.id);
-            if !played.artist.is_empty() {
-                artists.insert(played.artist.to_lowercase());
+            let mut history_stmt =
+                conn.prepare("SELECT track_json FROM play_history ORDER BY seq DESC LIMIT ?1")?;
+            let rows = history_stmt
+                .query_map(
+                    params![i64::try_from(history_limit).unwrap_or(i64::MAX)],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for json in rows {
+                let played: Track = serde_json::from_str(&json)?;
+                track_ids.insert(played.id);
+                if !played.artist.is_empty() {
+                    artists.insert(played.artist.to_lowercase());
+                }
             }
-        }
 
-        Ok((track_ids, artists))
+            Ok((track_ids, artists))
+        })
     }
 
     fn video_progress_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoProgress> {
@@ -2049,6 +2134,60 @@ mod tests {
 
         db.set_lyrics_offset("t1", 0)?;
         assert_eq!(db.get_lyrics_offset("t1")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_reader_pool_reads_without_waiting_on_writer_mutex() -> Result<()> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = LibraryDb::open(&dir.path().join("library.db"))?;
+        db.toggle_like(&track("W1", "WAL Song", "WAL Artist"))?;
+        db.record_play(&track("W1", "WAL Song", "WAL Artist"), 12_000)?;
+
+        let writer_guard = db.conn.lock();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let db = db.clone();
+                std::thread::spawn(move || -> Result<()> {
+                    assert!(db.is_liked("W1")?);
+                    assert_eq!(db.list_liked()?.len(), 1);
+                    assert_eq!(db.list_history(5)?.len(), 1);
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("reader thread joined")?;
+        }
+        drop(writer_guard);
+
+        // Read-only pool connections reject write statements at SQLite level.
+        let pool = db.readers.as_ref().expect("file-backed reader pool");
+        let reader_conn = pool.readers[0].lock();
+        let write_attempt = reader_conn.execute(
+            "DELETE FROM liked_tracks WHERE id = 'W1'",
+            params![],
+        );
+        assert!(write_attempt.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn open_memory_path_uses_single_connection_and_sees_writes() -> Result<()> {
+        for mem_path in [":memory:", "", "file:probe?mode=me%6Dory"] {
+            let db = LibraryDb::open(Path::new(mem_path))?;
+            assert!(
+                db.readers.is_none(),
+                "expected no reader pool for in-memory path {mem_path:?}"
+            );
+            db.toggle_like(&track("M1", "Mem Song", "Mem Artist"))?;
+            assert!(db.is_liked("M1")?);
+            assert_eq!(db.list_liked()?.len(), 1);
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_db = LibraryDb::open(&dir.path().join("file_backed.db"))?;
+        assert!(file_db.readers.is_some());
         Ok(())
     }
 }

@@ -3,16 +3,16 @@ use std::{
     future::Future,
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
     App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, ImageCache, ImageCacheError,
     ImageCacheItem, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
     ParentElement, Pixels, Render, RenderImage, Resource, Size, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, hash, img, prelude::FluentBuilder as _, px, size,
+    StyledImage, Window, WindowBounds, div, hash, img, prelude::FluentBuilder as _, px, size,
 };
-use gpui_component::{ActiveTheme as _, WindowExt as _};
+use gpui_component::{ActiveTheme as _, WindowExt as _, notification::Notification};
 use rytm_core::{AppAxis, PlaybackStatus};
 use rytm_server::{BackendResult, RytmBackend};
 use serde_json::{Value, json};
@@ -40,9 +40,12 @@ const ARTWORK_CACHE_HARD_MAX_ENTRIES: usize = 1024;
 const ARTWORK_CACHE_HARD_MAX_BYTES: usize = 512 * 1024 * 1024;
 const ARTWORK_CACHE_MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const ARTWORK_REJECTED_MAX: usize = 256;
+const ARTWORK_FAILURE_RETRY_TTL: Duration = Duration::from_secs(30);
 const ARTWORK_MAX_CONCURRENT_DECODES: usize = 16;
 const WALLPAPER_MAX_WIDTH: u32 = 3840;
 const WALLPAPER_MAX_HEIGHT: u32 = 2160;
+const HIBERNATE_IDLE_DURATION: Duration = Duration::from_secs(30);
+const PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 
 pub(crate) fn finite_clamped_alpha(value: f32, min: f32, max: f32, default: f32) -> f32 {
     if value.is_finite() {
@@ -157,10 +160,69 @@ impl LruBudget {
     }
 }
 
+fn handle_failed_artwork_key<T>(
+    items: &mut HashMap<u64, T>,
+    budget: &mut LruBudget,
+    failed: &mut FailedArtworkTracker,
+    key: u64,
+    now: Instant,
+) {
+    items.remove(&key);
+    budget.remove(key);
+    failed.record(key, now);
+}
+
+#[derive(Debug)]
+struct FailedArtworkTracker {
+    ttl: Duration,
+    max_entries: usize,
+    entries: HashMap<u64, Instant>,
+}
+
+impl FailedArtworkTracker {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_fresh(&mut self, key: u64, now: Instant) -> bool {
+        let Some(&recorded) = self.entries.get(&key) else {
+            return false;
+        };
+        if now.saturating_duration_since(recorded) < self.ttl {
+            true
+        } else {
+            self.entries.remove(&key);
+            false
+        }
+    }
+
+    fn record(&mut self, key: u64, now: Instant) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, now);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub(crate) struct BoundedImageCache {
     items: HashMap<u64, ImageCacheItem>,
     budget: LruBudget,
-    rejected: VecDeque<u64>,
+    rejected_oversize: VecDeque<u64>,
+    failed: FailedArtworkTracker,
     paint_gen: u64,
 }
 
@@ -174,7 +236,8 @@ impl BoundedImageCache {
                 ARTWORK_CACHE_HARD_MAX_ENTRIES,
                 ARTWORK_CACHE_HARD_MAX_BYTES,
             ),
-            rejected: VecDeque::new(),
+            rejected_oversize: VecDeque::new(),
+            failed: FailedArtworkTracker::new(ARTWORK_FAILURE_RETRY_TTL, ARTWORK_REJECTED_MAX),
             paint_gen: 0,
         });
         cx.observe_release(&cache, |cache, cx| {
@@ -185,7 +248,8 @@ impl BoundedImageCache {
             }
             cache.budget.total_bytes = 0;
             cache.budget.entries.clear();
-            cache.rejected.clear();
+            cache.rejected_oversize.clear();
+            cache.failed.clear();
         })
         .detach();
         cache
@@ -199,6 +263,31 @@ impl BoundedImageCache {
         let key = hash(resource);
         self.items.get(&key)?.get()?.ok()
     }
+
+    pub(crate) fn drop_non_active(
+        &mut self,
+        keep_keys: &[u64],
+        mut window: Option<&mut Window>,
+        cx: &mut App,
+    ) -> usize {
+        let drop_keys: Vec<u64> = self
+            .items
+            .keys()
+            .copied()
+            .filter(|key| !keep_keys.contains(key))
+            .collect();
+        let mut dropped = 0;
+        for key in drop_keys {
+            if let Some(item) = self.items.remove(&key) {
+                if let Some(Ok(image)) = item.get() {
+                    cx.drop_image(image, window.as_deref_mut());
+                }
+                self.budget.remove(key);
+                dropped += 1;
+            }
+        }
+        dropped
+    }
 }
 
 impl ImageCache for BoundedImageCache {
@@ -209,10 +298,16 @@ impl ImageCache for BoundedImageCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let key = hash(resource);
-        if self.rejected.contains(&key) {
+        if self.rejected_oversize.contains(&key) {
             return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
                 "artwork exceeds {} MiB decoded budget",
                 ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
+            )))));
+        }
+        let now = Instant::now();
+        if self.failed.check_fresh(key, now) {
+            return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                "artwork fetch failed recently; retrying after cooldown"
             )))));
         }
         if !self.items.contains_key(&key) {
@@ -236,10 +331,10 @@ impl ImageCache for BoundedImageCache {
             if entry_bytes > ARTWORK_CACHE_MAX_ENTRY_BYTES {
                 self.items.remove(&key);
                 self.budget.remove(key);
-                if self.rejected.len() >= ARTWORK_REJECTED_MAX {
-                    self.rejected.pop_front();
+                if self.rejected_oversize.len() >= ARTWORK_REJECTED_MAX {
+                    self.rejected_oversize.pop_front();
                 }
-                self.rejected.push_back(key);
+                self.rejected_oversize.push_back(key);
                 cx.drop_image(Arc::clone(image), Some(window));
                 return Some(Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
                     "artwork exceeds {} MiB decoded budget",
@@ -247,6 +342,8 @@ impl ImageCache for BoundedImageCache {
                 )))));
             }
             self.budget.set_bytes(key, entry_bytes);
+        } else if let Some(Err(_)) = &result {
+            handle_failed_artwork_key(&mut self.items, &mut self.budget, &mut self.failed, key, now);
         }
         for evicted_key in self.budget.pop_evictions(key, self.paint_gen) {
             if let Some(item) = self.items.remove(&evicted_key)
@@ -298,8 +395,14 @@ pub struct UltraFastApp {
     normal_size: Size<Pixels>,
     applied_palette: RytmThemePalette,
     artwork_cache: Entity<BoundedImageCache>,
+    pub(crate) queue_scroll: gpui::UniformListScrollHandle,
     wallpaper: Option<Arc<RenderImage>>,
     wallpaper_task: Option<gpui::Task<()>>,
+    placement_save_task: Option<gpui::Task<()>>,
+    last_dwm_dark: Option<bool>,
+    last_pushed_toast_seq: u64,
+    hidden_since: Option<Instant>,
+    hibernated: bool,
     lyrics_offset_seq: u64,
     ui_snapshot_seq: u64,
     last_ui_controls: Option<(u64, Vec<Control>)>,
@@ -535,26 +638,41 @@ impl UltraFastApp {
             tray_available,
             stop_playback: cfg.stop_playback.clone(),
             tasks: Vec::new(),
-            normal_size: NORMAL_SIZE,
+            normal_size: initial_normal_size(&cfg.initial_config),
             applied_palette,
             artwork_cache,
+            queue_scroll: gpui::UniformListScrollHandle::new(),
             wallpaper: None,
             wallpaper_task: None,
+            placement_save_task: None,
+            last_dwm_dark: None,
+            last_pushed_toast_seq: 0,
+            hidden_since: None,
+            hibernated: false,
             lyrics_offset_seq: 0,
             ui_snapshot_seq: 0,
             last_ui_controls: None,
         };
-        cx.observe_window_bounds(window, |app, window, _| {
+        app.sync_dwm_backdrop(window);
+        cx.observe_window_bounds(window, |app, window, cx| {
             if !app.visible || is_window_minimized(window) {
+                app.note_hidden_or_minimized();
                 app.video_engine.stop(Some(window));
+            } else {
+                app.clear_hibernate_idle();
+                app.record_window_placement(window, cx);
             }
         })
         .detach();
         cx.observe_window_visibility(window, |app, visibility, window, cx| {
             if !app.visible || !visibility.is_visible() || is_window_minimized(window) {
+                app.note_hidden_or_minimized();
                 app.video_engine.stop(Some(window));
-            } else if app.store.axis == AppAxis::YouTube && app.store.yt_view == YtView::Cinema {
-                cx.notify();
+            } else {
+                app.clear_hibernate_idle();
+                if app.store.axis == AppAxis::YouTube && app.store.yt_view == YtView::Cinema {
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -1087,6 +1205,10 @@ impl UltraFastApp {
         self.store.queue_open = overlay == Some(Overlay::Queue);
     }
 
+    pub(crate) fn active_palette(&self) -> RytmThemePalette {
+        self.applied_palette
+    }
+
     pub(crate) fn sync_theme(&mut self, cx: &mut Context<Self>) {
         let state = &self.store.playback;
         let art = (state.current_track.is_some() || state.current_video.is_some())
@@ -1096,6 +1218,162 @@ impl UltraFastApp {
             sync_gpui_theme(&theme, cx);
             self.applied_palette = theme;
         }
+    }
+
+    pub(crate) fn sync_dwm_backdrop(&mut self, window: &Window) {
+        let dark = self.applied_palette.dark;
+        if self.last_dwm_dark == Some(dark) {
+            return;
+        }
+        self.last_dwm_dark = Some(dark);
+        if let Some(raw) = hwnd(window)
+            && let Err(error) = rytm_win::dwm::apply_windows_backdrop(raw, dark)
+        {
+            tracing::debug!(%error, dark, "DWM backdrop update failed");
+        }
+    }
+
+    pub(crate) fn flush_toast_notifications(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending: Vec<_> = self
+            .store
+            .toasts
+            .iter()
+            .filter(|toast| toast.seq > self.last_pushed_toast_seq)
+            .map(|toast| (toast.seq, toast.level.clone(), toast.message.clone()))
+            .collect();
+        for (seq, level, message) in pending {
+            self.last_pushed_toast_seq = seq;
+            let note = match level.as_str() {
+                "error" => Notification::error(message),
+                "warn" | "warning" => Notification::warning(message),
+                "success" => Notification::success(message),
+                _ => Notification::info(message),
+            };
+            window.push_notification(note, cx);
+        }
+    }
+
+    pub(crate) fn note_hidden_or_minimized(&mut self) {
+        self.hidden_since.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn clear_hibernate_idle(&mut self) {
+        self.hidden_since = None;
+        self.hibernated = false;
+    }
+
+    pub(crate) fn maybe_hibernate_after_idle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.hibernated
+            && self
+                .hidden_since
+                .is_some_and(|since| since.elapsed() >= HIBERNATE_IDLE_DURATION)
+        {
+            self.hibernate(window, cx);
+        }
+    }
+
+    pub(crate) fn hibernate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hibernated = true;
+        self.video_engine.stop(Some(window));
+        self.last_ui_controls = None;
+        self.store.spectrum_peaks = [0.0; 64];
+        self.store.spectrum_smooth = [0.0; 64];
+        let mut keep_keys = Vec::new();
+        let active_cover = match self.store.axis {
+            AppAxis::Music => self
+                .store
+                .playback
+                .current_track
+                .as_ref()
+                .map(|track| track.thumbnail_url.as_str()),
+            AppAxis::YouTube => self
+                .store
+                .playback
+                .current_video
+                .as_ref()
+                .map(|video| video.thumbnail_url.as_str()),
+        };
+        if let Some(cover) = active_cover.filter(|s| !s.is_empty()) {
+            for url in [
+                crate::http_client::image_url(cover),
+                crate::http_client::card_thumbnail_url(cover),
+                crate::http_client::hero_cover_url(cover),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let resource = Resource::Uri(gpui::SharedUri::from(url));
+                keep_keys.push(hash(&resource));
+            }
+        }
+        let dropped = self
+            .artwork_cache
+            .update(cx, |cache, cx| cache.drop_non_active(&keep_keys, Some(window), cx));
+        if dropped > 0 {
+            tracing::debug!(dropped, "hibernated non-active decoded artwork images");
+        }
+    }
+
+    fn record_window_placement(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if window.is_fullscreen() {
+            return;
+        }
+        let wb = window.window_bounds();
+        let (bounds, maximized) = match wb {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) => (bounds, true),
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let rect = crate::rect_from_bounds(bounds);
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w < 100.0
+            || rect.h < 60.0
+        {
+            return;
+        }
+        let mut next_wp = self.store.config.window_placement.clone();
+        if self.store.mini_mode {
+            next_wp.mini_x = Some(rect.x.round());
+            next_wp.mini_y = Some(rect.y.round());
+        } else {
+            next_wp.x = Some(rect.x.round());
+            next_wp.y = Some(rect.y.round());
+            next_wp.width = Some(rect.w.round());
+            next_wp.height = Some(rect.h.round());
+            next_wp.maximized = maximized;
+        }
+        if next_wp == self.store.config.window_placement {
+            return;
+        }
+        self.store.config.window_placement = next_wp;
+        let runtime = self.store.runtime.clone();
+        self.placement_save_task = Some(cx.spawn(async move |view, cx| {
+            let sleep = runtime.spawn(async move {
+                tokio::time::sleep(PLACEMENT_SAVE_DEBOUNCE).await;
+            });
+            let _ = sleep.await;
+            cx.update(|cx| {
+                let _ = view.update(cx, |app, _| {
+                    let placement = app.store.config.window_placement.clone();
+                    app.store.spawn_backend(|backend| async move {
+                        let mut config = backend.get_config().await?;
+                        config.window_placement = placement;
+                        backend.update_config(config).await
+                    });
+                });
+            });
+        }));
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1214,13 +1492,16 @@ impl UltraFastApp {
             WindowAction::Show => {
                 set_visible(window, true);
                 self.visible = true;
+                self.clear_hibernate_idle();
             }
             WindowAction::Hide => {
+                self.note_hidden_or_minimized();
                 self.video_engine.stop(Some(window));
                 set_visible(window, false);
                 self.visible = false;
             }
             WindowAction::Minimize => {
+                self.note_hidden_or_minimized();
                 self.video_engine.stop(Some(window));
                 window.minimize_window();
             }
@@ -1239,12 +1520,14 @@ impl UltraFastApp {
                     self.video_engine.stop(Some(window));
                     self.store.cover_flow_animating = false;
                 }
-                if self.store.mini_mode {
-                    window.resize(self.normal_size);
+                let target_size = if self.store.mini_mode {
+                    self.normal_size
                 } else {
                     self.normal_size = window.window_bounds().get_bounds().size;
-                    window.resize(MINI_SIZE);
-                }
+                    MINI_SIZE
+                };
+                window.resize(target_size);
+                clamp_resized_window_origin(window, target_size, cx);
                 self.store.mini_mode = !self.store.mini_mode;
                 self.last_ui_controls = None;
                 set_topmost(window, self.store.mini_mode);
@@ -1762,10 +2045,12 @@ impl Render for UltraFastApp {
                             .child(
                                 div()
                                     .id("queue-overlay")
+                                    .flex()
+                                    .flex_col()
                                     .w(px(360.0))
                                     .max_w_full()
                                     .h_full()
-                                    .overflow_y_scroll()
+                                    .min_h_0()
                                     .p_4()
                                     .border_l_1()
                                     .border_color(border_c)
@@ -1791,23 +2076,74 @@ impl Render for UltraFastApp {
                 }
             }
         }
-        if let Some(toast) = self
-            .store
-            .toasts
-            .back()
-            .filter(|toast| toast.received_at.elapsed() < Duration::from_secs(5))
-        {
-            shell = shell.child(
-                div()
-                    .absolute()
-                    .bottom(px(110.0))
-                    .right_4()
-                    .p_3()
-                    .bg(cx.theme().popover)
-                    .child(toast.message.clone()),
-            );
-        }
         shell
+    }
+}
+
+fn initial_normal_size(config: &rytm_core::AppConfig) -> Size<Pixels> {
+    match (config.window_placement.width, config.window_placement.height) {
+        (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w >= 360.0 && h >= 112.0 => {
+            size(px(w), px(h))
+        }
+        _ => NORMAL_SIZE,
+    }
+}
+
+fn clamp_resized_window_origin(
+    window: &Window,
+    target_size: Size<Pixels>,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let displays: Vec<crate::RectF32> = cx
+        .displays()
+        .into_iter()
+        .map(|d| crate::rect_from_bounds(d.visible_bounds()))
+        .collect();
+    let origin = window.window_bounds().get_bounds().origin;
+    let desired = crate::RectF32 {
+        x: f32::from(origin.x),
+        y: f32::from(origin.y),
+        w: f32::from(target_size.width),
+        h: f32::from(target_size.height),
+    };
+    let Some(clamped) = crate::clamp_window_rect(
+        desired,
+        &displays,
+        f32::from(MINI_SIZE.width),
+        f32::from(MINI_SIZE.height),
+    ) else {
+        return;
+    };
+    let dx = clamped.x - desired.x;
+    let dy = clamped.y - desired.y;
+    if dx.abs() < 1.0 && dy.abs() < 1.0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(raw) = hwnd(window) {
+        use windows::Win32::{
+            Foundation::{HWND, RECT},
+            UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos},
+        };
+        let handle = HWND(raw as *mut _);
+        let scale = window.scale_factor();
+        let mut rect = RECT::default();
+        // SAFETY: `handle` belongs to the application's live window on the UI thread.
+        if unsafe { GetWindowRect(handle, &mut rect) }.is_ok() {
+            let new_x = rect.left + (dx * scale).round() as i32;
+            let new_y = rect.top + (dy * scale).round() as i32;
+            let _ = unsafe {
+                SetWindowPos(
+                    handle,
+                    None,
+                    new_x,
+                    new_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
     }
 }
 
@@ -2205,5 +2541,54 @@ mod tests {
         assert_eq!(finite_clamped_alpha(f32::NEG_INFINITY, 0.0, 1.0, 0.5), 0.5);
         assert_eq!(finite_clamped_alpha(0.1, 0.35, 1.0, 0.8), 0.35);
         assert_eq!(finite_clamped_alpha(1.5, 0.0, 1.0, 0.5), 1.0);
+    }
+
+    #[test]
+    fn failed_artwork_entry_retries_after_ttl() {
+        use super::FailedArtworkTracker;
+        use std::time::{Duration, Instant};
+
+        let mut tracker = FailedArtworkTracker::new(Duration::from_secs(30), 2);
+        let t0 = Instant::now();
+        tracker.record(101, t0);
+        assert!(tracker.check_fresh(101, t0 + Duration::from_secs(10)));
+        assert!(!tracker.check_fresh(101, t0 + Duration::from_secs(31)));
+        // Second call immediately after expiry also stays false (entry was evicted on expiry).
+        assert!(!tracker.check_fresh(101, t0 + Duration::from_secs(31)));
+
+        // Capacity bound evicts the oldest recorded failure.
+        tracker.record(1, t0);
+        tracker.record(2, t0 + Duration::from_secs(1));
+        tracker.record(3, t0 + Duration::from_secs(2));
+        assert!(!tracker.check_fresh(1, t0 + Duration::from_secs(3)));
+        assert!(tracker.check_fresh(2, t0 + Duration::from_secs(3)));
+        assert!(tracker.check_fresh(3, t0 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn failed_artwork_observation_records_cooldown_before_eviction_and_allows_retry_after_ttl() {
+        use super::{FailedArtworkTracker, LruBudget, handle_failed_artwork_key};
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let mut items: HashMap<u64, Result<(), &'static str>> = HashMap::new();
+        let mut budget = LruBudget::new_with_hard(4, 1024, 8, 2048);
+        let mut failed = FailedArtworkTracker::new(Duration::from_secs(30), 8);
+        let key = 42_u64;
+        let t0 = Instant::now();
+
+        // Pending decode later settles to Err: pre-check is false so the caller observes Err,
+        // removes the failed slot, and arms the cooldown TTL.
+        items.insert(key, Err("decode failed"));
+        assert!(!failed.check_fresh(key, t0));
+        assert!(items.contains_key(&key));
+        handle_failed_artwork_key(&mut items, &mut budget, &mut failed, key, t0);
+        assert!(!items.contains_key(&key));
+
+        // Within TTL, cooldown blocks retries immediately.
+        assert!(failed.check_fresh(key, t0 + Duration::from_secs(10)));
+        // Past TTL, cooldown expires and `items` does not hold the old Err entry, allowing retry.
+        assert!(!failed.check_fresh(key, t0 + Duration::from_secs(31)));
+        assert!(!items.contains_key(&key));
     }
 }

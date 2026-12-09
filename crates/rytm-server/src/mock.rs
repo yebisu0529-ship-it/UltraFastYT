@@ -164,6 +164,8 @@ fn default_mock_devices() -> Vec<AudioDeviceInfo> {
             is_default: true,
             supported_rates: vec![44_100, 48_000, 96_000],
             supports_exclusive: false,
+            device_kind: "system".to_string(),
+            interface_kind: "wasapi".to_string(),
         },
         AudioDeviceInfo {
             id: "wasapi-dac".to_string(),
@@ -171,6 +173,8 @@ fn default_mock_devices() -> Vec<AudioDeviceInfo> {
             is_default: false,
             supported_rates: vec![44_100, 48_000, 96_000, 192_000],
             supports_exclusive: true,
+            device_kind: "dac".to_string(),
+            interface_kind: "usb".to_string(),
         },
     ]
 }

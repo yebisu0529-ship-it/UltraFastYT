@@ -326,6 +326,7 @@ mod tests {
                 cookies_path: Some("cookies.txt".into()),
                 invidious_url: Some("https://inv.example".into()),
                 cache_ttl: Some(std::time::Duration::from_secs(60)),
+                cookie_export_dir: None,
             },
         );
         assert!(client.resolver.config().yt_dlp_path.is_some());

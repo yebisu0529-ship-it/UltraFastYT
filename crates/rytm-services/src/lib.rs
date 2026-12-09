@@ -10,6 +10,7 @@ pub mod ai;
 pub mod discord;
 pub mod error;
 pub mod lyrics;
+pub mod request_policy;
 pub mod sponsorblock;
 
 #[cfg(test)]

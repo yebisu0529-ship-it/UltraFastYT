@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use rytm_core::AppAxis;
 use rytm_server::ServerState;
 use rytm_win::ipc::{
-    InstanceCommand, InstanceInfo, clear_instance_info, forward_command, is_process_alive,
-    read_instance_info, write_instance_info,
+    InstanceCommand, InstanceGuard, InstanceInfo, clear_instance_info, forward_command,
+    is_process_alive, read_instance_info, write_instance_info,
 };
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::Notify;
@@ -289,23 +289,79 @@ pub fn run_app(args: CliArgs, default_axis: AppAxis) -> Result<(), String> {
         }
     }
 
-    // Single-instance guard (Fable P0-6): when an instance is already running,
-    // forward `Show` to it and exit quietly instead of opening a second
-    // window. `--web` servers may run alongside an existing instance.
+    // Single-instance guard: acquire atomic OS lock per data_dir first. When
+    // another process holds the lock, retry forwarding `Show` up to 5 seconds
+    // while waiting for the primary's IPC listener to initialize (or reclaim if
+    // the exiting primary just released its lock). `--web` servers may run
+    // alongside an existing desktop instance.
+    let mut _instance_guard: Option<InstanceGuard> = None;
     if !args.web {
-        match runtime.block_on(forward_command(&data_dir, &InstanceCommand::Show)) {
-            Ok(reply) if reply.ok => {
-                tracing::info!("forwarded show to existing instance");
-                return Ok(());
+        let mut lock_contended = false;
+        let mut guard = match InstanceGuard::claim(&data_dir) {
+            Ok(Some(g)) => Some(g),
+            Ok(None) => {
+                lock_contended = true;
+                None
             }
-            // No reachable instance: continue the normal cold start.
-            _ => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "single-instance lock probe failed; falling back to IPC check");
+                None
+            }
+        };
+
+        if guard.is_none() && lock_contended {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match runtime.block_on(forward_command(&data_dir, &InstanceCommand::Show)) {
+                    Ok(reply) if reply.ok => {
+                        tracing::info!("forwarded show to existing instance");
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                if let Ok(Some(reclaimed)) = InstanceGuard::claim(&data_dir) {
+                    guard = Some(reclaimed);
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            if guard.is_none() {
+                return Err(
+                    "another UltraFastYT instance is already running for this data directory"
+                        .to_string(),
+                );
+            }
+        } else if guard.is_none() {
+            match runtime.block_on(forward_command(&data_dir, &InstanceCommand::Show)) {
+                Ok(reply) if reply.ok => {
+                    tracing::info!("forwarded show to existing instance");
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
+        _instance_guard = guard;
+
         #[cfg(not(feature = "desktop"))]
         return Err(
             "native desktop window is disabled in this headless build (compiled without the `desktop` feature). Re-run with `--web` for the HTTP/WebSocket web UI, `mcp` for the MCP stdio server, or `--help` for CLI subcommands."
                 .to_string(),
         );
+    }
+
+    // Both desktop and `--web` share `data_dir/auth_exports`: always enforce
+    // private ACLs on startup and sweep only jars whose creating PID exited.
+    let auth_exports = data_dir.join("auth_exports");
+    if let Err(err) = rytm_win::dpapi::ensure_private_dir(&auth_exports) {
+        tracing::warn!(error = %err, "failed to harden auth_exports directory");
+    } else {
+        let swept = rytm_win::dpapi::sweep_stale_pid_files(&auth_exports, "rytm-cookies-", ".txt");
+        if swept > 0 {
+            tracing::debug!(swept, "removed stale exported cookie jars on startup");
+        }
     }
 
     let initial_axis = args.resolve_initial_axis(default_axis);

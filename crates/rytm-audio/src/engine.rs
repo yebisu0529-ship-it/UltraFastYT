@@ -255,6 +255,7 @@ impl RateAdapter {
                 promoted: false,
                 promotion_frame_offset: 0,
                 new_track_lkfs: None,
+                new_track_peak: None,
             };
         }
         if even_len <= MAX_CB_FRAMES * STEREO {
@@ -270,6 +271,7 @@ impl RateAdapter {
         let mut any_promoted = false;
         let mut first_promo_offset = 0usize;
         let mut last_lkfs = None;
+        let mut last_peak = None;
         for chunk in out[..even_len].chunks_mut(MAX_CB_FRAMES * STEREO) {
             let chunk_frames = chunk.len() / STEREO;
             let res = self.pull_chunk_from_gapless(gapless, chunk, output_rate, crossfade_secs);
@@ -279,6 +281,9 @@ impl RateAdapter {
             }
             if res.new_track_lkfs.is_some() {
                 last_lkfs = res.new_track_lkfs;
+            }
+            if res.new_track_peak.is_some() {
+                last_peak = res.new_track_peak;
             }
             total_written += res.frames_written;
             if res.frames_written < chunk_frames {
@@ -293,6 +298,7 @@ impl RateAdapter {
             promoted: any_promoted,
             promotion_frame_offset: first_promo_offset,
             new_track_lkfs: last_lkfs,
+            new_track_peak: last_peak,
         }
     }
 
@@ -310,6 +316,7 @@ impl RateAdapter {
                 promoted: false,
                 promotion_frame_offset: 0,
                 new_track_lkfs: None,
+                new_track_peak: None,
             };
         }
 
@@ -343,6 +350,7 @@ impl RateAdapter {
                         0
                     },
                     new_track_lkfs: res.new_track_lkfs,
+                    new_track_peak: res.new_track_peak,
                 };
             }
             return PullResult {
@@ -350,12 +358,14 @@ impl RateAdapter {
                 promoted: false,
                 promotion_frame_offset: 0,
                 new_track_lkfs: None,
+                new_track_peak: None,
             };
         }
 
         let mut promoted = false;
         let mut promotion_frame_offset = 0usize;
         let mut new_track_lkfs = None;
+        let mut new_track_peak = None;
         let mut w = 0usize;
         let mut gapless_exhausted = false;
         let stage_max_frames = self.stage.len() / STEREO;
@@ -389,6 +399,7 @@ impl RateAdapter {
                             + (res.promotion_frame_offset as f64 / self.rate).round() as usize)
                             .min(frames);
                         new_track_lkfs = res.new_track_lkfs;
+                        new_track_peak = res.new_track_peak;
                     }
                     if res.frames_written > 0 {
                         let _ = self
@@ -447,6 +458,7 @@ impl RateAdapter {
             promoted,
             promotion_frame_offset,
             new_track_lkfs,
+            new_track_peak,
         }
     }
 }
@@ -466,10 +478,17 @@ struct Inner {
     muted: AtomicBool,
     sleep_fade_target_bits: AtomicU32,
     sleep_fade_current_bits: AtomicU32,
+    last_sample_bits: [AtomicU32; 2],
+    pause_fade_pos: AtomicU32,
+    pause_fade_total: AtomicU32,
+    resume_fade_pos: AtomicU32,
+    resume_fade_total: AtomicU32,
     rate_bits: AtomicU32,
     crossfade_secs_bits: AtomicU32,
     pending_lkfs_bits: AtomicU32,
     lkfs_dirty: AtomicBool,
+    pending_peak_bits: AtomicU32,
+    peak_dirty: AtomicBool,
     eq: RwLock<EqSettings>,
     eq_dirty: AtomicBool,
     eq_stages: RwLock<Vec<SignalStage>>,
@@ -609,9 +628,11 @@ impl Inner {
     fn refresh_eq_stages_snapshot(&self) {
         let eq = self.eq.read().clone();
         let lkfs = self.telemetry.snapshot().track_lkfs;
+        let peak_raw = f32::from_bits(self.pending_peak_bits.load(Ordering::Relaxed));
+        let peak = (peak_raw.is_finite() && peak_raw > 0.0).then_some(peak_raw);
         let rate = self.output_rate.load(Ordering::Relaxed).max(8_000);
         let mut tmp = EqProcessor::new(rate);
-        tmp.set_track_loudness_lkfs(lkfs);
+        tmp.set_track_loudness_with_peak(lkfs, peak);
         tmp.apply_settings(&eq);
         *self.eq_stages.write() = tmp.describe();
     }
@@ -702,6 +723,7 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
         promoted: false,
         promotion_frame_offset: 0,
         new_track_lkfs: None,
+        new_track_peak: None,
     };
 
     if status == STATUS_PLAYING {
@@ -762,19 +784,31 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
                     inner.eq_dirty.store(false, Ordering::Release);
                 }
             }
-            if inner.lkfs_dirty.swap(false, Ordering::AcqRel) {
-                let raw = f32::from_bits(inner.pending_lkfs_bits.load(Ordering::Relaxed));
-                let lkfs = if raw.is_finite() { Some(raw) } else { None };
-                eq_proc.set_track_loudness_lkfs(lkfs);
+            if inner.lkfs_dirty.swap(false, Ordering::AcqRel)
+                || inner.peak_dirty.swap(false, Ordering::AcqRel)
+            {
+                let raw_lkfs = f32::from_bits(inner.pending_lkfs_bits.load(Ordering::Relaxed));
+                let lkfs = if raw_lkfs.is_finite() { Some(raw_lkfs) } else { None };
+                let raw_peak = f32::from_bits(inner.pending_peak_bits.load(Ordering::Relaxed));
+                let peak = (raw_peak.is_finite() && raw_peak > 0.0).then_some(raw_peak);
+                eq_proc.set_track_loudness_with_peak(lkfs, peak);
             }
             if pull_res.promoted {
                 let split = (pull_res.promotion_frame_offset.min(played)) * STEREO;
                 if split > 0 {
                     eq_proc.process(&mut stereo[..split]);
                 }
-                if let Some(lkfs) = pull_res.new_track_lkfs {
-                    eq_proc.set_track_loudness_lkfs(lkfs);
+                if pull_res.new_track_lkfs.is_some() || pull_res.new_track_peak.is_some() {
+                    let lkfs = pull_res.new_track_lkfs.flatten();
+                    let peak = pull_res.new_track_peak;
+                    eq_proc.set_track_loudness_with_peak(lkfs, peak);
                     inner.telemetry.set_track_lkfs(lkfs);
+                    inner
+                        .pending_lkfs_bits
+                        .store(lkfs.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
+                    inner
+                        .pending_peak_bits
+                        .store(peak.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
                 }
                 if split < played * STEREO {
                     eq_proc.process(&mut stereo[split..played * STEREO]);
@@ -792,6 +826,41 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
             meter.process_stereo_and_publish(&stereo[..frames * STEREO], &inner.telemetry);
         }
         let _ = inner.viz_ring.try_push(&stereo[..frames * STEREO]);
+    }
+
+    if status == STATUS_PLAYING && played > 0 {
+        let idx = (played - 1) * STEREO;
+        inner.last_sample_bits[0].store(f32_bits(stereo[idx]), Ordering::Relaxed);
+        inner.last_sample_bits[1].store(f32_bits(stereo[idx + 1]), Ordering::Relaxed);
+        return played;
+    }
+
+    if status == STATUS_PAUSED {
+        let total = inner.pause_fade_total.load(Ordering::Acquire);
+        let pos = inner.pause_fade_pos.load(Ordering::Acquire);
+        if total > 0 && pos < total {
+            let last_l = bits_f32(inner.last_sample_bits[0].load(Ordering::Relaxed));
+            let last_r = bits_f32(inner.last_sample_bits[1].load(Ordering::Relaxed));
+            if (last_l != 0.0 || last_r != 0.0) && last_l.is_finite() && last_r.is_finite() {
+                let fade_frames = frames.min((total - pos) as usize);
+                for f in 0..fade_frames {
+                    let t = (total.saturating_sub(pos + f as u32 + 1)) as f32 / total as f32;
+                    stereo[f * STEREO] = last_l * t;
+                    stereo[f * STEREO + 1] = last_r * t;
+                }
+                if fade_frames < frames {
+                    stereo[fade_frames * STEREO..].fill(0.0);
+                }
+                let next_pos = pos.saturating_add(fade_frames as u32);
+                inner.pause_fade_pos.store(next_pos, Ordering::Release);
+                if next_pos >= total {
+                    inner.last_sample_bits[0].store(f32_bits(0.0), Ordering::Relaxed);
+                    inner.last_sample_bits[1].store(f32_bits(0.0), Ordering::Relaxed);
+                }
+                return fade_frames;
+            }
+            inner.pause_fade_pos.store(total, Ordering::Release);
+        }
     }
 
     played
@@ -840,7 +909,15 @@ fn apply_output_gain_and_sleep_fade(inner: &Inner, stereo: &mut [f32], played: u
         return false;
     }
 
-    let base_settled = (target_base - cur_base).abs() <= 1e-6;
+    if (target_base - cur_base).abs() <= 1e-6 {
+        cur_base = target_base;
+    }
+
+    let resume_total = inner.resume_fade_total.load(Ordering::Acquire);
+    let resume_pos = inner.resume_fade_pos.load(Ordering::Acquire);
+    let resume_active = resume_total > 0 && resume_pos < resume_total;
+
+    let base_settled = (target_base - cur_base).abs() <= 1e-6 && !resume_active;
     let sleep_settled = (target_sleep - cur_sleep).abs() <= 1e-6;
 
     if base_settled && sleep_settled {
@@ -877,9 +954,19 @@ fn apply_output_gain_and_sleep_fade(inner: &Inner, stereo: &mut [f32], played: u
             } else {
                 (cur_sleep + sleep_step * (f as f32 + 1.0)).clamp(0.0, 1.0)
             };
-            let g = cur_base * sleep_g;
+            let resume_g = if resume_active {
+                let step = resume_pos.saturating_add(f as u32 + 1);
+                (step as f32 / resume_total as f32).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let g = cur_base * sleep_g * resume_g;
             stereo[f * STEREO] *= g;
             stereo[f * STEREO + 1] *= g;
+        }
+        if resume_active {
+            let next_pos = resume_pos.saturating_add(active_frames as u32).min(resume_total);
+            inner.resume_fade_pos.store(next_pos, Ordering::Release);
         }
         if (target_base - cur_base).abs() <= 1e-6 {
             cur_base = target_base;
@@ -1032,6 +1119,22 @@ fn decoder_thread(
             .is_some_and(|active| Arc::ptr_eq(active, &tap))
         {
             return;
+        }
+        let peak = decoded.track_peak();
+        tap.set_track_peak(peak);
+        if let Some(p) = peak {
+            inner.pending_peak_bits.store(p.to_bits(), Ordering::Relaxed);
+            inner.peak_dirty.store(true, Ordering::Release);
+        }
+        let container_lkfs = decoded.track_lkfs();
+        if let Some(lkfs) = container_lkfs {
+            tap.set_track_lkfs_if_unset(Some(lkfs));
+            let existing = f32::from_bits(inner.pending_lkfs_bits.load(Ordering::Relaxed));
+            if !existing.is_finite() {
+                inner.pending_lkfs_bits.store(lkfs.to_bits(), Ordering::Relaxed);
+                inner.lkfs_dirty.store(true, Ordering::Release);
+                inner.telemetry.set_track_lkfs(Some(lkfs));
+            }
         }
         let duration = decoded.duration_ms();
         if duration > 0 {
@@ -1309,8 +1412,10 @@ fn commit_output_rate_change(inner: &Inner, new_rate: u32) {
     if old_rate != new_rate {
         let eq = inner.eq.read().clone();
         let lkfs = inner.telemetry.snapshot().track_lkfs;
+        let peak_raw = f32::from_bits(inner.pending_peak_bits.load(Ordering::Relaxed));
+        let peak = (peak_raw.is_finite() && peak_raw > 0.0).then_some(peak_raw);
         let mut new_eq = EqProcessor::new(new_rate);
-        new_eq.set_track_loudness_lkfs(lkfs);
+        new_eq.set_track_loudness_with_peak(lkfs, peak);
         new_eq.apply_settings(&eq);
         *inner.eq_proc.lock() = new_eq;
         *inner.meter.lock() = LoudnessMeter::new(new_rate);
@@ -1486,10 +1591,17 @@ impl AudioEngine {
             muted: AtomicBool::new(false),
             sleep_fade_target_bits: AtomicU32::new(f32_bits(1.0)),
             sleep_fade_current_bits: AtomicU32::new(f32_bits(1.0)),
+            last_sample_bits: [AtomicU32::new(f32_bits(0.0)), AtomicU32::new(f32_bits(0.0))],
+            pause_fade_pos: AtomicU32::new(0),
+            pause_fade_total: AtomicU32::new(0),
+            resume_fade_pos: AtomicU32::new(0),
+            resume_fade_total: AtomicU32::new(0),
             rate_bits: AtomicU32::new(f32_bits(1.0)),
             crossfade_secs_bits: AtomicU32::new(f32_bits(eq_default.crossfade_secs)),
             pending_lkfs_bits: AtomicU32::new(f32::NAN.to_bits()),
             lkfs_dirty: AtomicBool::new(false),
+            pending_peak_bits: AtomicU32::new(f32::NAN.to_bits()),
+            peak_dirty: AtomicBool::new(false),
             eq: RwLock::new(eq_default),
             eq_dirty: AtomicBool::new(false),
             eq_stages: RwLock::new(initial_stages),
@@ -1757,8 +1869,10 @@ impl AudioEngine {
         promotions
     }
 
-    /// Pause playback (position freezes, output goes silent).
+    /// Pause playback (position freezes, 15ms click-free fade-out to silence).
     pub fn pause(&self) {
+        let rate = self.inner.output_rate.load(Ordering::Relaxed).max(8_000);
+        let fade_frames = (rate * 15 / 1_000).max(1);
         for from in [STATUS_PLAYING, STATUS_LOADING] {
             if self
                 .inner
@@ -1766,6 +1880,9 @@ impl AudioEngine {
                 .compare_exchange(from, STATUS_PAUSED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.inner.resume_fade_total.store(0, Ordering::Release);
+                self.inner.pause_fade_pos.store(0, Ordering::Release);
+                self.inner.pause_fade_total.store(fade_frames, Ordering::Release);
                 break;
             }
         }
@@ -1774,14 +1891,25 @@ impl AudioEngine {
         }
     }
 
-    /// Resume from a pause.
+    /// Resume from a pause with a click-free 15ms gain ramp-in.
     pub fn resume(&self) {
-        let _ = self.inner.status.compare_exchange(
-            STATUS_PAUSED,
-            STATUS_PLAYING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let rate = self.inner.output_rate.load(Ordering::Relaxed).max(8_000);
+        let fade_frames = (rate * 15 / 1_000).max(1);
+        if self
+            .inner
+            .status
+            .compare_exchange(
+                STATUS_PAUSED,
+                STATUS_PLAYING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.inner.pause_fade_total.store(0, Ordering::Release);
+            self.inner.resume_fade_pos.store(0, Ordering::Release);
+            self.inner.resume_fade_total.store(fade_frames, Ordering::Release);
+        }
         if let Some(act) = self.inner.pipeline.lock().gapless.active() {
             act.notify_pump();
         }
@@ -1800,9 +1928,15 @@ impl AudioEngine {
         }
         {
             let mut eq = self.inner.eq_proc.lock();
-            eq.set_track_loudness_lkfs(None);
+            eq.set_track_loudness_with_peak(None, None);
             eq.reset_state();
         }
+        self.inner
+            .pending_lkfs_bits
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
+        self.inner
+            .pending_peak_bits
+            .store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.inner.telemetry.set_track_lkfs(None);
         self.inner.telemetry.request_reset();
         self.inner.viz_ring.clear();
@@ -1925,11 +2059,21 @@ impl AudioEngine {
 
     /// Supply static track loudness in LKFS for the current stream (or `None`).
     pub fn set_track_loudness_lkfs(&self, lkfs: Option<f32>) {
+        self.set_track_loudness_with_peak(lkfs, None);
+    }
+
+    /// Supply static track loudness (LKFS) and ReplayGain peak amplitude for the current stream.
+    pub fn set_track_loudness_with_peak(&self, lkfs: Option<f32>, peak: Option<f32>) {
         let cleaned = lkfs.filter(|v| v.is_finite());
+        let cleaned_peak = peak.filter(|p| p.is_finite() && *p > 0.0);
         self.inner
             .pending_lkfs_bits
             .store(cleaned.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
+        self.inner
+            .pending_peak_bits
+            .store(cleaned_peak.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
         self.inner.lkfs_dirty.store(true, Ordering::Release);
+        self.inner.peak_dirty.store(true, Ordering::Release);
         self.inner.telemetry.set_track_lkfs(cleaned);
         self.inner.refresh_eq_stages_snapshot();
     }
@@ -2210,6 +2354,8 @@ impl AudioEngine {
                     is_default,
                     supported_rates: rates,
                     supports_exclusive,
+                    device_kind: String::new(),
+                    interface_kind: String::new(),
                 });
             }
         }
@@ -2226,6 +2372,8 @@ impl AudioEngine {
                 is_default: true,
                 supported_rates: default_rates,
                 supports_exclusive: default_exclusive,
+                device_kind: "system".into(),
+                interface_kind: if cfg!(windows) { "wasapi" } else { "system" }.into(),
             },
         );
         out
@@ -2469,7 +2617,7 @@ impl AudioEngine {
                 ring_samples,
                 previous.duration_hint_ms,
                 previous.input_label.clone(),
-                previous.track_lkfs,
+                previous.track_lkfs(),
                 previous.media_id.clone(),
                 generation,
                 true,
@@ -2491,7 +2639,7 @@ impl AudioEngine {
                 ring_samples,
                 previous.duration_hint_ms,
                 previous.input_label.clone(),
-                previous.track_lkfs,
+                previous.track_lkfs(),
                 previous.media_id.clone(),
                 standby_generation,
                 false,
@@ -4104,5 +4252,77 @@ mod tests {
             weak_headless.upgrade().is_none(),
             "dropping headless AudioEngine should stop headless clock thread and release Inner"
         );
+    }
+
+    #[test]
+    fn pause_and_resume_apply_click_free_15ms_gain_ramps() {
+        let engine = manually_clocked_engine();
+        let path = test_wav(&engine, "engine_pause_ramp.wav", 1.0);
+        engine
+            .play_source(AudioInput::File(path.clone()), 1_000, "test-wav".into())
+            .expect("play");
+        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+
+        let mut buf = vec![0.0_f32; 1_024 * STEREO];
+        let played = render_stereo(&engine.inner, &mut buf);
+        assert!(played > 0);
+        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut buf, played));
+        let idx = (played - 1) * STEREO;
+        if buf[idx].abs() < 1e-4 {
+            engine.inner.last_sample_bits[0].store(f32_bits(0.5), Ordering::Relaxed);
+        }
+
+        engine.pause();
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Paused);
+        let mut paused_buf = vec![0.0_f32; 1_024 * STEREO];
+        let paused_frames = render_stereo(&engine.inner, &mut paused_buf);
+        assert!(paused_frames > 0, "pause should emit short fade-out tail");
+        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut paused_buf, paused_frames));
+        assert!(paused_buf[0].abs() >= paused_buf[(paused_frames - 1) * STEREO].abs());
+
+        engine.resume();
+        let mut resume_buf = vec![0.0_f32; 1_024 * STEREO];
+        let resumed_frames = render_stereo(&engine.inner, &mut resume_buf);
+        assert!(resumed_frames > 100);
+        assert!(apply_output_gain_and_sleep_fade(&engine.inner, &mut resume_buf, resumed_frames));
+        assert!(resume_buf[0].abs() < 0.05, "resume sample 0 jumped: {}", resume_buf[0]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn replaygain_track_peak_caps_loudness_boost_in_engine_render() {
+        let engine = manually_clocked_engine();
+        let path = test_wav(&engine, "engine_rg_peak.wav", 0.5);
+        engine
+            .set_track_loudness_with_peak(Some(-24.0), Some(0.8));
+        engine
+            .play_source(AudioInput::File(path.clone()), 1_000, "test-wav".into())
+            .expect("play");
+        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+
+        let mut buf = vec![0.0_f32; 512 * STEREO];
+        let played = render_stereo(&engine.inner, &mut buf);
+        assert!(played > 0);
+        // -24 -> -14 LUFS is +10 dB (3.162x), but peak=0.8 caps gain at 1.25x,
+        // so an amplitude-0.5 wave stays around <= 0.63 rather than clipping near 1.0+.
+        let peak = buf[..played * STEREO]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(peak < 0.70, "expected peak-clamped output <= 0.65, got {peak}");
+
+        // Switching via `set_track_loudness_lkfs` resets prior peak cap cleanly.
+        engine.set_track_loudness_lkfs(Some(-24.0));
+        let played2 = render_stereo(&engine.inner, &mut buf);
+        assert!(played2 > 0);
+        let uncapped_peak = buf[..played2 * STEREO]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            uncapped_peak > 0.85,
+            "expected cleared peak cap to lift boost, got {uncapped_peak}"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

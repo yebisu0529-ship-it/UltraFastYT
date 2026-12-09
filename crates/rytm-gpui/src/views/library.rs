@@ -1,15 +1,17 @@
 use gpui::prelude::FluentBuilder as _;
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use chrono::{Days, NaiveDate, Utc};
 use gpui::{
     AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, canvas, div, point, px, quad, rgb, size,
+    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, canvas, div,
+    point, px, quad, rgb, size, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    scroll::Scrollbar,
     tooltip::Tooltip,
 };
 use rytm_core::{AccountStatus, ListeningStats, Playlist, Track};
@@ -20,7 +22,7 @@ use crate::{
     components::loading,
     i18n::Text,
     state::LibraryTab,
-    theme::{RytmThemePalette, mix_accent, theme},
+    theme::{mix_accent, theme},
 };
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
@@ -33,6 +35,10 @@ struct LibraryUi {
     loaded: Option<(LibraryTab, Option<AccountStatus>)>,
     revision: u64,
     loading: bool,
+    liked_scroll: UniformListScrollHandle,
+    history_scroll: UniformListScrollHandle,
+    playlist_scroll: UniformListScrollHandle,
+    cloud_scroll: UniformListScrollHandle,
 }
 
 fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
@@ -166,13 +172,14 @@ fn track_row(track: &Track, row: usize, app: &UltraFastApp, cx: &AppCx<'_>) -> D
     let (play, queue) = (track.clone(), track.clone());
     let theme = cx.theme();
     let queued = app.store.t("Added to the queue", "キューに追加しました");
+    let row_height = px(40.) + super::settings::row_padding(app) * 2.0;
     div()
+        .h(row_height)
         .flex()
         .gap_2()
         .items_center()
         .border_b_1()
         .border_color(theme.border)
-        .py(super::settings::row_padding(app))
         .child(
             div()
                 .flex_1()
@@ -230,17 +237,42 @@ fn empty(label: &'static str, cx: &AppCx<'_>) -> Div {
         .child(label)
 }
 
-fn simple_tracks(tracks: &[Track], app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+fn simple_tracks(
+    list_id: impl Into<SharedString>,
+    tracks: &[Track],
+    scroll: &UniformListScrollHandle,
+    app: &UltraFastApp,
+    cx: &AppCx<'_>,
+) -> Div {
+    if tracks.is_empty() {
+        return div().child(empty(app.store.t("No tracks yet", "楽曲がありません"), cx));
+    }
+    let items: Arc<Vec<Track>> = Arc::new(tracks.to_vec());
+    let list_id: SharedString = list_id.into();
     div()
-        .children(
-            tracks
-                .iter()
-                .enumerate()
-                .map(|(index, track)| track_row(track, index, app, cx)),
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            uniform_list(
+                list_id,
+                items.len(),
+                cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+                    let items = &items;
+                    range
+                        .filter_map(|index| {
+                            items.get(index).map(|track| track_row(track, index, app, cx))
+                        })
+                        .collect()
+                }),
+            )
+            .size_full()
+            .track_scroll(scroll),
         )
-        .when(tracks.is_empty(), |view| {
-            view.child(empty(app.store.t("No tracks yet", "楽曲がありません"), cx))
-        })
+        .child(Scrollbar::vertical(scroll).viewport_from_layout())
 }
 
 fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
@@ -261,8 +293,9 @@ fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
 
 fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
     let state = ui.read(cx);
+    let liked_scroll = state.liked_scroll.clone();
     let filter = state.filter.read(cx).value().to_lowercase();
-    let mut view = div().flex().flex_col().gap_3().child(
+    let mut view = div().flex().flex_col().flex_1().min_h_0().gap_3().child(
         div().max_w(px(360.)).child(
             Input::new(&state.filter).cleanable(true).aria_label(
                 app.store
@@ -343,65 +376,95 @@ fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                 ),
         );
     }
-    let matches: Vec<_> = app
-        .store
-        .liked
-        .iter()
-        .filter(|track| {
-            let text = format!(
-                "{} {} {}",
-                track.title,
-                track.artist,
-                track.album.as_deref().unwrap_or("")
-            )
-            .to_lowercase();
-            filter.split_whitespace().all(|part| text.contains(part))
-        })
-        .collect();
+    let matches: Arc<Vec<Track>> = Arc::new(
+        app.store
+            .liked
+            .iter()
+            .filter(|track| {
+                let text = format!(
+                    "{} {} {}",
+                    track.title,
+                    track.artist,
+                    track.album.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                filter.split_whitespace().all(|part| text.contains(part))
+            })
+            .cloned()
+            .collect(),
+    );
+    if matches.is_empty() {
+        return view.child(empty(
+            app.store
+                .t("No matching tracks", "一致する楽曲がありません"),
+            cx,
+        ));
+    }
+    let ui = ui.clone();
     view.child(
         div()
-            .when(matches.is_empty(), |view| {
-                view.child(empty(
-                    app.store
-                        .t("No matching tracks", "一致する楽曲がありません"),
-                    cx,
-                ))
-            })
-            .children(matches.into_iter().enumerate().map(|(index, track)| {
-                let (unlike, add, ui) = (track.clone(), track.clone(), ui.clone());
-                track_row(track, index, app, cx)
-                    .child(
-                        action(
-                            ("liked-unlike", index),
-                            app.store.t("Unlike", "高評価を取り消す"),
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let track = unlike.clone();
-                            let id = track.id.clone();
-                            app.run_backend(
-                                move |backend| async move { backend.toggle_like(track).await },
-                                move |app, liked, _| {
-                                    if !liked {
-                                        app.store.liked.retain(|track| track.id != id);
-                                    }
-                                },
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        action(
-                            ("liked-add", index),
-                            app.store.t("Add to playlist", "プレイリストに追加"),
-                        )
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            ui.update(cx, |state, cx| {
-                                state.adding = Some(add.clone());
-                                cx.notify();
-                            });
-                        })),
-                    )
-            })),
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                uniform_list(
+                    "library-liked-list",
+                    matches.len(),
+                    cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+                        let matches = &matches;
+                        range
+                            .filter_map(|index| {
+                                let track = matches.get(index)?;
+                                let (unlike, add, ui) =
+                                    (track.clone(), track.clone(), ui.clone());
+                                Some(
+                                    track_row(track, index, app, cx)
+                                        .child(
+                                            action(
+                                                ("liked-unlike", index),
+                                                app.store.t("Unlike", "高評価を取り消す"),
+                                            )
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                let track = unlike.clone();
+                                                let id = track.id.clone();
+                                                app.run_backend(
+                                                    move |backend| async move {
+                                                        backend.toggle_like(track).await
+                                                    },
+                                                    move |app, liked, _| {
+                                                        if !liked {
+                                                            app.store
+                                                                .liked
+                                                                .retain(|track| track.id != id);
+                                                        }
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .child(
+                                            action(
+                                                ("liked-add", index),
+                                                app.store
+                                                    .t("Add to playlist", "プレイリストに追加"),
+                                            )
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                ui.update(cx, |state, cx| {
+                                                    state.adding = Some(add.clone());
+                                                    cx.notify();
+                                                });
+                                            })),
+                                        ),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
+                .size_full()
+                .track_scroll(&liked_scroll),
+            )
+            .child(Scrollbar::vertical(&liked_scroll).viewport_from_layout()),
     )
 }
 
@@ -427,7 +490,13 @@ fn create_playlist(
     );
 }
 
-fn playlists(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
+fn playlists(
+    app: &mut UltraFastApp,
+    ui: &Entity<LibraryUi>,
+    window: &mut Window,
+    cx: &mut AppCx<'_>,
+) -> Div {
+    let playlist_scroll = ui.read(cx).playlist_scroll.clone();
     let input = if let Some(input) = &app.store.new_playlist_input {
         input.clone()
     } else {
@@ -445,8 +514,12 @@ fn playlists(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) ->
     let create = input.clone();
     let master =
         div()
+            .id("library-playlist-master")
             .w(px(220.))
             .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
             .pr_3()
             .border_r_1()
             .border_color(cx.theme().border)
@@ -486,20 +559,28 @@ fn playlists(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) ->
                             }))
                     }),
             );
-    let detail = div().flex_1().min_w_0();
+    let detail = div().flex_1().min_w_0().min_h_0();
     let Some(playlist) = &app.store.selected_playlist else {
-        return div().flex().gap_4().child(master).child(detail.child(empty(
-            app.store.t(
-                "Select a playlist or create one",
-                "プレイリストを選択するか、新しく作成してください",
-            ),
-            cx,
-        )));
+        return div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .gap_4()
+            .child(master)
+            .child(detail.child(empty(
+                app.store.t(
+                    "Select a playlist or create one",
+                    "プレイリストを選択するか、新しく作成してください",
+                ),
+                cx,
+            )));
     };
     let id = playlist.id.clone();
     let delete_id = id.clone();
     let tracks = playlist.tracks.clone();
-    div().flex().gap_4().child(master).child(
+    let tracks_arc = Arc::new(tracks.clone());
+    let list_id: SharedString = format!("library-playlist-tracks-{}", id).into();
+    div().flex().flex_1().min_h_0().gap_4().child(master).child(
         detail
             .flex()
             .flex_col()
@@ -551,28 +632,63 @@ fn playlists(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) ->
                         ),
                     ),
             )
-            .child(
-                div().children(playlist.tracks.iter().enumerate().map(|(index, track)| {
-                    let (playlist_id, track_id) = (id.clone(), track.id.clone());
-                    track_row(track, index, app, cx).child(
-                        action(("playlist-remove", index), app.store.t("Remove", "削除")).on_click(
-                            cx.listener(move |app, _, _, cx| {
-                                let (playlist_id, track_id) =
-                                    (playlist_id.clone(), track_id.clone());
-                                app.run_backend(
-                                    move |backend| async move {
-                                        backend.remove_playlist_track(playlist_id, track_id).await
-                                    },
-                                    |app, playlist, _| update_playlist(app, playlist),
-                                    cx,
-                                );
-                            }),
-                        ),
-                    )
-                })),
-            )
-            .when(playlist.tracks.is_empty(), |view| {
+            .when(tracks_arc.is_empty(), |view| {
                 view.child(empty(app.store.t("No tracks yet", "楽曲がありません"), cx))
+            })
+            .when(!tracks_arc.is_empty(), |view| {
+                let playlist_id = id.clone();
+                view.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            uniform_list(
+                                list_id,
+                                tracks_arc.len(),
+                                cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+                                    let tracks = &tracks_arc;
+                                    range
+                                        .filter_map(|index| {
+                                            let track = tracks.get(index)?;
+                                            let (playlist_id, track_id) =
+                                                (playlist_id.clone(), track.id.clone());
+                                            Some(
+                                                track_row(track, index, app, cx).child(
+                                                    action(
+                                                        ("playlist-remove", index),
+                                                        app.store.t("Remove", "削除"),
+                                                    )
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        let (playlist_id, track_id) =
+                                                            (playlist_id.clone(), track_id.clone());
+                                                        app.run_backend(
+                                                            move |backend| async move {
+                                                                backend
+                                                                    .remove_playlist_track(
+                                                                        playlist_id,
+                                                                        track_id,
+                                                                    )
+                                                                    .await
+                                                            },
+                                                            |app, playlist, _| {
+                                                                update_playlist(app, playlist)
+                                                            },
+                                                            cx,
+                                                        );
+                                                    })),
+                                                ),
+                                            )
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .size_full()
+                            .track_scroll(&playlist_scroll),
+                        )
+                        .child(Scrollbar::vertical(&playlist_scroll).viewport_from_layout()),
+                )
             }),
     )
 }
@@ -984,14 +1100,29 @@ fn cloud(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                     })),
             );
     }
+    let cloud_scroll = &ui.read(cx).cloud_scroll;
     match app.store.library_tab {
-        LibraryTab::CloudLiked => simple_tracks(&app.store.cloud_liked, app, cx),
-        LibraryTab::CloudHistory => simple_tracks(&app.store.cloud_history, app, cx),
+        LibraryTab::CloudLiked => simple_tracks(
+            "library-cloud-liked",
+            &app.store.cloud_liked,
+            cloud_scroll,
+            app,
+            cx,
+        ),
+        LibraryTab::CloudHistory => simple_tracks(
+            "library-cloud-history",
+            &app.store.cloud_history,
+            cloud_scroll,
+            app,
+            cx,
+        ),
         _ => {
-            let mut detail = div().flex_1().min_w_0();
+            let mut detail = div().flex().flex_col().flex_1().min_w_0().min_h_0();
             let state = ui.read(cx);
             if let Some(playlist) = &state.cloud_playlist {
                 let tracks = playlist.tracks.clone();
+                let list_id: SharedString =
+                    format!("library-cloud-playlist-{}", playlist.id).into();
                 detail = detail
                     .child(div().text_lg().pb_2().child(playlist.name.clone()))
                     .child(
@@ -1004,15 +1135,27 @@ fn cloud(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                                 play_tracks(app, tracks.clone(), cx)
                             })),
                     )
-                    .child(simple_tracks(&playlist.tracks, app, cx));
+                    .child(simple_tracks(
+                        list_id,
+                        &playlist.tracks,
+                        &state.cloud_scroll,
+                        app,
+                        cx,
+                    ));
             }
             div()
                 .flex()
+                .flex_1()
+                .min_h_0()
                 .gap_4()
                 .child(
                     div()
+                        .id("cloud-playlist-master")
                         .w(px(220.))
                         .flex_shrink_0()
+                        .h_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -1205,6 +1348,10 @@ pub fn render(
             loaded: None,
             revision: 0,
             loading: false,
+            liked_scroll: UniformListScrollHandle::new(),
+            history_scroll: UniformListScrollHandle::new(),
+            playlist_scroll: UniformListScrollHandle::new(),
+            cloud_scroll: UniformListScrollHandle::new(),
         }
     });
     refresh(app, &ui, cx);
@@ -1233,7 +1380,17 @@ pub fn render(
     ];
     let border = cx.theme().border;
     let loading = ui.read(cx).loading;
-    let palette = RytmThemePalette::resolve(&app.store.config, None);
+    let palette = app.active_palette();
+    let is_virtualized = !loading
+        && matches!(
+            tab,
+            LibraryTab::Liked
+                | LibraryTab::History
+                | LibraryTab::Playlists
+                | LibraryTab::CloudLiked
+                | LibraryTab::CloudPlaylists
+                | LibraryTab::CloudHistory
+        );
     let is_ja = app.store.t("", "1") == "1";
     let body = if loading {
         let sub = loading::rotating_message(
@@ -1276,8 +1433,14 @@ pub fn render(
     } else {
         match tab {
             LibraryTab::Liked => liked(app, &ui, cx),
-            LibraryTab::Playlists => playlists(app, window, cx),
-            LibraryTab::History => simple_tracks(&app.store.history, app, cx),
+            LibraryTab::Playlists => playlists(app, &ui, window, cx),
+            LibraryTab::History => simple_tracks(
+                "library-history-list",
+                &app.store.history,
+                &ui.read(cx).history_scroll,
+                app,
+                cx,
+            ),
             LibraryTab::Stats => stats(app, cx),
             LibraryTab::CloudLiked | LibraryTab::CloudPlaylists | LibraryTab::CloudHistory => {
                 cloud(app, &ui, cx)
@@ -1333,7 +1496,8 @@ pub fn render(
                 .id("library-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .when(!is_virtualized, |view| view.overflow_y_scroll())
+                .when(is_virtualized, |view| view.flex().flex_col())
                 .p_4()
                 .child(body),
         )

@@ -780,6 +780,8 @@ pub struct EqProcessor {
     true_peak_limiter: bool,
     // Optional per-track YouTube metadata loudness (`trackAbsoluteLoudnessLkfs`).
     track_loudness_lkfs: Option<f32>,
+    // Optional linear track peak amplitude (0..=1+); caps positive ReplayGain boost.
+    track_peak: Option<f32>,
     // Smooth 10 ms ramps for zipper-free gain, headroom, and loudness transitions.
     has_processed_audio: bool,
     static_gain: LinearRamp,
@@ -819,6 +821,7 @@ impl EqProcessor {
             auto_headroom_gain: 1.0,
             true_peak_limiter: true,
             track_loudness_lkfs: None,
+            track_peak: None,
             has_processed_audio: false,
             static_gain: LinearRamp::new(1.0),
             headroom_ramp: LinearRamp::new(1.0),
@@ -841,14 +844,37 @@ impl EqProcessor {
     /// When updated mid-stream (e.g. at a gapless seam), smoothly ramps over
     /// 10 ms to avoid clicks.
     pub fn set_track_loudness_lkfs(&mut self, lkfs: Option<f32>) {
+        self.set_track_loudness_with_peak(lkfs, self.track_peak);
+    }
+
+    /// Supply optional ReplayGain linear peak amplitude (`0 < peak`), capping any
+    /// positive loudness normalization boost so `gain * peak <= 1.0`.
+    pub fn set_track_peak(&mut self, peak: Option<f32>) {
+        let cleaned_peak = peak.filter(|p| p.is_finite() && *p > 0.0);
+        self.set_track_loudness_with_peak(self.track_loudness_lkfs, cleaned_peak);
+    }
+
+    fn compute_static_loudness_gain(lkfs: f32, peak: Option<f32>) -> f64 {
+        let mut gain = 10f64
+            .powf((TARGET_LUFS - f64::from(lkfs)) / 20.0)
+            .clamp(GAIN_MIN, GAIN_MAX);
+        if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
+            let peak_cap = (1.0 / f64::from(p)).clamp(GAIN_MIN, GAIN_MAX);
+            gain = gain.min(peak_cap);
+        }
+        gain
+    }
+
+    /// Supply both static loudness (LKFS) and optional peak amplitude together.
+    pub fn set_track_loudness_with_peak(&mut self, lkfs: Option<f32>, peak: Option<f32>) {
         let cleaned = lkfs.filter(|v| v.is_finite());
+        let cleaned_peak = peak.filter(|p| p.is_finite() && *p > 0.0);
         let was_static = self.track_loudness_lkfs.is_some();
         self.track_loudness_lkfs = cleaned;
+        self.track_peak = cleaned_peak;
 
         if let Some(v) = cleaned {
-            let new_target = 10f64
-                .powf((TARGET_LUFS - f64::from(v)) / 20.0)
-                .clamp(GAIN_MIN, GAIN_MAX);
+            let new_target = Self::compute_static_loudness_gain(v, cleaned_peak);
             if !self.has_processed_audio {
                 self.static_gain.snap(new_target);
             } else {
@@ -1025,11 +1051,7 @@ impl EqProcessor {
         self.has_processed_audio = false;
         let reset_static = self
             .track_loudness_lkfs
-            .map(|v| {
-                10f64
-                    .powf((TARGET_LUFS - f64::from(v)) / 20.0)
-                    .clamp(GAIN_MIN, GAIN_MAX)
-            })
+            .map(|v| Self::compute_static_loudness_gain(v, self.track_peak))
             .unwrap_or(1.0);
         self.static_gain.snap(reset_static);
         let target_headroom = if self.auto_headroom {
@@ -1714,5 +1736,52 @@ mod tests {
         let mut buf = sine(1_000.0, 0.5, 0.1, 8_000);
         proc.process(&mut buf);
         assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    }
+
+    #[test]
+    fn replaygain_peak_headroom_clamp_caps_excessive_boost() {
+        let mut eq = settings([0.0; 10], 0.0, true);
+        eq.auto_headroom = false;
+        eq.true_peak_limiter = false;
+        let mut proc = EqProcessor::new(SR);
+        proc.apply_settings(&eq);
+        // -24 LUFS wants +10 dB (3.162x), but a track peak of 0.8 caps gain at 1.25x.
+        proc.set_track_loudness_with_peak(Some(-24.0), Some(0.8));
+
+        let mut buf = sine(1_000.0, 0.8, 0.1, SR);
+        proc.process(&mut buf);
+        let peak_out = buf
+            .iter()
+            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak_out <= 1.02,
+            "ReplayGain boost with peak clamp should not clip past unity: {peak_out}"
+        );
+    }
+
+    #[test]
+    fn replaygain_peak_cap_persists_across_reset_state() {
+        let mut eq = settings([0.0; 10], 0.0, true);
+        eq.auto_headroom = false;
+        eq.true_peak_limiter = false;
+        let mut proc = EqProcessor::new(SR);
+        proc.apply_settings(&eq);
+        proc.set_track_loudness_with_peak(Some(-24.0), Some(0.8));
+
+        let input = sine(1_000.0, 0.2, 0.05, SR);
+        let mut before = input.clone();
+        proc.process(&mut before);
+        let peak_before = before.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+
+        proc.reset_state();
+        let mut after = input;
+        proc.process(&mut after);
+        let peak_after = after.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+
+        // Expected peak is 0.2 * min(3.162, 1/0.8=1.25) ~= 0.25 (+ DC blocker settles similarly).
+        assert!(
+            (peak_before - peak_after).abs() < 0.01 && peak_after <= 0.28,
+            "peak cap dropped on reset_state: before={peak_before}, after={peak_after}"
+        );
     }
 }

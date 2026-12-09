@@ -104,7 +104,7 @@ try {
         Copy-Item -LiteralPath $rytShim -Destination $stageBin -Force
     }
 
-    foreach ($fileName in @('README.md', 'README.ja.md', 'LICENSE')) {
+    foreach ($fileName in @('README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         $src = Join-Path $Root $fileName
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination $Stage -Force

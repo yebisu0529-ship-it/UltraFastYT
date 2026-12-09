@@ -65,6 +65,11 @@ pub struct SmtcMetadata {
     pub album: Option<String>,
     /// Cover-art URL (Windows SMTC loads it itself; `file://` also works).
     pub cover_url: Option<String>,
+    /// Pre-validated cover-art bytes (PNG/JPEG) uploaded directly to WinRT
+    /// `InMemoryRandomAccessStream` when available.
+    pub artwork_png: Option<Vec<u8>>,
+    /// Whether the active item is a video rather than an audio track.
+    pub is_video: bool,
     /// Track duration in milliseconds.
     pub duration_ms: Option<u64>,
 }
@@ -74,6 +79,8 @@ pub struct SmtcMetadata {
 pub struct SmtcController {
     controls: Option<MediaControls>,
     rx: Receiver<SmtcAction>,
+    #[cfg(windows)]
+    hwnd_raw: Option<isize>,
 }
 
 #[cfg(feature = "desktop")]
@@ -122,6 +129,8 @@ impl SmtcController {
         Ok(Self {
             controls: Some(controls),
             rx,
+            #[cfg(windows)]
+            hwnd_raw,
         })
     }
 
@@ -152,12 +161,24 @@ impl SmtcController {
             title: Some(metadata.title.as_str()),
             artist: metadata.artist.as_deref(),
             album: metadata.album.as_deref(),
-            cover_url: metadata.cover_url.as_deref(),
+            // Avoid letting WinRT re-fetch remote artwork when Windows uploads
+            // validated image bytes directly via InMemoryRandomAccessStream.
+            // Keep `cover_url` on non-Windows OSes (e.g. MPRIS / macOS).
+            cover_url: souvlaki_cover_url_for_platform(metadata, cfg!(windows)),
             duration: metadata.duration_ms.map(Duration::from_millis),
         };
         controls
             .set_metadata(md)
-            .map_err(|e| WinError::Smtc(format!("updating metadata failed: {e}")))
+            .map_err(|e| WinError::Smtc(format!("updating metadata failed: {e}")))?;
+
+        #[cfg(windows)]
+        if let Some(hwnd_raw) = self.hwnd_raw.filter(|&raw| raw != 0)
+            && let Err(err) = apply_windows_smtc_extras(hwnd_raw, metadata)
+        {
+            tracing::debug!(%err, "WinRT SMTC extended metadata update failed");
+        }
+
+        Ok(())
     }
 
     /// Publishes the playback state plus current position. No-op when the
@@ -256,6 +277,84 @@ impl SmtcController {
     }
 }
 
+#[cfg(all(feature = "desktop", windows))]
+fn apply_windows_smtc_extras(hwnd_raw: isize, metadata: &SmtcMetadata) -> windows_core::Result<()> {
+    use windows::{
+        Media::{MediaPlaybackType, SystemMediaTransportControls},
+        Storage::Streams::{
+            DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
+        },
+        Win32::{Foundation::HWND, System::WinRT::ISystemMediaTransportControlsInterop},
+        core::{HSTRING, factory},
+    };
+
+    let interop: ISystemMediaTransportControlsInterop =
+        factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
+    // SAFETY: `hwnd_raw` identifies the main app window on the UI thread.
+    let smtc: SystemMediaTransportControls =
+        unsafe { interop.GetForWindow(HWND(hwnd_raw as *mut _)) }?;
+    let updater = smtc.DisplayUpdater()?;
+    let mut updated = false;
+
+    let current_type = updater.Type()?;
+    if metadata.is_video {
+        if current_type != MediaPlaybackType::Video {
+            updater.SetType(MediaPlaybackType::Video)?;
+        }
+        let video = updater.VideoProperties()?;
+        video.SetTitle(&HSTRING::from(metadata.title.as_str()))?;
+        if let Some(artist) = metadata.artist.as_deref() {
+            video.SetSubtitle(&HSTRING::from(artist))?;
+        }
+        updated = true;
+    } else if current_type != MediaPlaybackType::Music {
+        updater.SetType(MediaPlaybackType::Music)?;
+        let music = updater.MusicProperties()?;
+        music.SetTitle(&HSTRING::from(metadata.title.as_str()))?;
+        if let Some(artist) = metadata.artist.as_deref() {
+            music.SetArtist(&HSTRING::from(artist))?;
+        }
+        if let Some(album) = metadata.album.as_deref() {
+            music.SetAlbumTitle(&HSTRING::from(album))?;
+        }
+        updated = true;
+    }
+
+    if let Some(png_bytes) = metadata
+        .artwork_png
+        .as_deref()
+        .filter(|bytes| !bytes.is_empty())
+    {
+        let stream = InMemoryRandomAccessStream::new()?;
+        let writer = DataWriter::CreateDataWriter(&stream)?;
+        writer.WriteBytes(png_bytes)?;
+        writer.StoreAsync()?.join()?;
+        writer.FlushAsync()?.join()?;
+        let _ = writer.DetachStream()?;
+        stream.Seek(0)?;
+        let thumb = RandomAccessStreamReference::CreateFromStream(&stream)?;
+        updater.SetThumbnail(&thumb)?;
+        updated = true;
+    }
+
+    if updated {
+        updater.Update()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+fn souvlaki_cover_url_for_platform(
+    metadata: &SmtcMetadata,
+    windows_upload_supported: bool,
+) -> Option<&str> {
+    if windows_upload_supported && metadata.artwork_png.is_some() {
+        None
+    } else {
+        metadata.cover_url.as_deref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +396,30 @@ mod tests {
         assert!(ctrl.set_metadata(&SmtcMetadata::default()).is_ok());
         assert!(ctrl.set_state(true, 1_000).is_ok());
         assert!(ctrl.set_stopped().is_ok());
+    }
+
+    #[test]
+    #[cfg(feature = "desktop")]
+    fn souvlaki_cover_url_omits_url_only_when_windows_uploads_artwork() {
+        let with_bytes = SmtcMetadata {
+            title: "Song".into(),
+            cover_url: Some("https://lh3.googleusercontent.com/cover.png".into()),
+            artwork_png: Some(vec![0x89, 0x50, 0x4e, 0x47]),
+            ..SmtcMetadata::default()
+        };
+        assert_eq!(souvlaki_cover_url_for_platform(&with_bytes, true), None);
+        assert_eq!(
+            souvlaki_cover_url_for_platform(&with_bytes, false),
+            Some("https://lh3.googleusercontent.com/cover.png")
+        );
+
+        let without_bytes = SmtcMetadata {
+            artwork_png: None,
+            ..with_bytes
+        };
+        assert_eq!(
+            souvlaki_cover_url_for_platform(&without_bytes, true),
+            Some("https://lh3.googleusercontent.com/cover.png")
+        );
     }
 }

@@ -26,3 +26,6 @@ bytes.workspace = true
 mime_guess.workspace = true
 uuid.workspace = true
 urlencoding.workspace = true
+
+[lints]
+workspace = true

@@ -38,6 +38,10 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
     pub supported_rates: Vec<u32>,
     pub supports_exclusive: bool,
+    #[serde(default)]
+    pub device_kind: String,
+    #[serde(default)]
+    pub interface_kind: String,
 }
 
 /// Video or muxed stream format entry from InnerTube player metadata.

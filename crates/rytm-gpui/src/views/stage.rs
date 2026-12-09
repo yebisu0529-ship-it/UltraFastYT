@@ -12,11 +12,12 @@ use gpui::{
     Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels, Point,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     StyledText, WeakEntity, Window, canvas, div, fill, img, linear_color_stop, linear_gradient,
-    point, px, rgb, size, svg,
+    point, px, rgb, size, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
+    scroll::Scrollbar,
     tooltip::Tooltip,
 };
 use rytm_core::{AppAxis, LyricLine, LyricWord, LyricsBundle, PlaybackStatus, Track};
@@ -1664,193 +1665,232 @@ fn plain_lyrics(bundle: &LyricsBundle) -> Option<String> {
 
 pub fn render_queue_drawer(
     app: &mut UltraFastApp,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> AnyElement {
     let p = active_palette(app);
-    let scale_factor = window.scale_factor();
-    let queue = &app.store.playback.queue;
+    let item_count = app.store.playback.queue.items.len();
+    if item_count == 0 {
+        return div()
+            .id("stage-queue-list")
+            .p_3()
+            .text_sm()
+            .text_color(rgb(p.muted_text))
+            .child(
+                app.store
+                    .t("The queue is empty.", "キューに曲がありません。"),
+            )
+            .into_any_element();
+    }
+    let scroll_handle = app.queue_scroll.clone();
     div()
         .id("stage-queue-list")
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_1()
-        .overflow_y_scroll()
-        .when(queue.items.is_empty(), |list| {
-            list.child(
-                div().p_3().text_sm().text_color(rgb(p.muted_text)).child(
-                    app.store
-                        .t("The queue is empty.", "キューに曲がありません。"),
-                ),
-            )
-        })
-        .children(queue.items.iter().enumerate().map(|(index, track)| {
-            let current = queue.current_index == Some(index);
-            let art = crate::http_client::sized_cover_url(&track.thumbnail_url, 30.0, scale_factor);
-            let track = track.clone();
-            let play_label = format!("{} {}", app.store.tr(Text::Play), track.title);
-            let move_up = app.store.t("Move up", "上へ移動");
-            let move_down = app.store.t("Move down", "下へ移動");
-            let remove = app.store.t("Remove from queue", "キューから削除");
-            div()
-                .flex()
-                .flex_none()
-                .min_w_0()
-                .items_center()
-                .gap_1()
-                .p_1()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(
-                    rgb(if current { p.accent } else { p.border }).alpha(if current {
-                        0.44
-                    } else {
-                        0.55
-                    }),
-                )
-                .bg(
-                    rgb(if current { p.accent } else { p.elevated }).alpha(if current {
-                        0.13
-                    } else {
-                        0.72
-                    }),
-                )
-                .when(current, |row| row.shadow_sm())
-                .child(
-                    Button::new(("stage-queue-play", index))
-                        .ghost()
-                        .h_auto()
-                        .flex_1()
-                        .min_w_0()
-                        .px_1()
-                        .py_1()
-                        .accessibility_label(play_label)
-                        .child(
-                            div()
-                                .flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .gap_2()
-                                .text_left()
-                                .child(
+        .w_full()
+        .child(
+            uniform_list(
+                "stage-queue-virtual",
+                item_count,
+                cx.processor(|app, range: std::ops::Range<usize>, window, cx| {
+                    let p = active_palette(app);
+                    let scale_factor = window.scale_factor();
+                    let queue = &app.store.playback.queue;
+                    range
+                        .filter_map(|index| {
+                            let track = queue.items.get(index)?;
+                            let current = queue.current_index == Some(index);
+                            let art = crate::http_client::sized_cover_url(
+                                &track.thumbnail_url,
+                                30.0,
+                                scale_factor,
+                            );
+                            let track = track.clone();
+                            let play_label =
+                                format!("{} {}", app.store.tr(Text::Play), track.title);
+                            let move_up = app.store.t("Move up", "上へ移動");
+                            let move_down = app.store.t("Move down", "下へ移動");
+                            let remove = app.store.t("Remove from queue", "キューから削除");
+                            let can_move_down = index + 1 < queue.items.len();
+                            Some(
+                                div().h(px(48.0)).pb_1().child(
                                     div()
-                                        .size(px(30.0))
-                                        .flex_none()
-                                        .overflow_hidden()
-                                        .rounded(px(4.0))
-                                        .bg(rgb(p.well))
-                                        .when_some(art, |view, art| {
-                                            view.child(
-                                                img(art).size_full().object_fit(ObjectFit::Cover),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
                                         .flex()
-                                        .flex_col()
+                                        .size_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .p_1()
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(
+                                            rgb(if current { p.accent } else { p.border }).alpha(
+                                                if current { 0.44 } else { 0.55 },
+                                            ),
+                                        )
+                                        .bg(
+                                            rgb(if current { p.accent } else { p.elevated }).alpha(
+                                                if current { 0.13 } else { 0.72 },
+                                            ),
+                                        )
+                                        .when(current, |row| row.shadow_sm())
                                         .child(
-                                            div()
-                                                .truncate()
-                                                .text_sm()
-                                                .text_color(rgb(if current {
-                                                    p.accent
-                                                } else {
-                                                    p.foreground
+                                            Button::new(("stage-queue-play", index))
+                                                .ghost()
+                                                .h_auto()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px_1()
+                                                .py_1()
+                                                .accessibility_label(play_label)
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .text_left()
+                                                        .child(
+                                                            div()
+                                                                .size(px(30.0))
+                                                                .flex_none()
+                                                                .overflow_hidden()
+                                                                .rounded(px(4.0))
+                                                                .bg(rgb(p.well))
+                                                                .when_some(art, |view, art| {
+                                                                    view.child(
+                                                                        img(art)
+                                                                            .size_full()
+                                                                            .object_fit(
+                                                                                ObjectFit::Cover,
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_sm()
+                                                                        .text_color(rgb(if current {
+                                                                            p.accent
+                                                                        } else {
+                                                                            p.foreground
+                                                                        }))
+                                                                        .child(track.title.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_xs()
+                                                                        .text_color(rgb(
+                                                                            p.muted_text,
+                                                                        ))
+                                                                        .child(
+                                                                            track.artist.clone(),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    let request = PlayRequest {
+                                                        track: Some(track.clone()),
+                                                        axis: Some(AppAxis::Music),
+                                                        ..Default::default()
+                                                    };
+                                                    app.run_backend(
+                                                        move |backend| async move {
+                                                            backend.play(request).await
+                                                        },
+                                                        |_, _, _| {},
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .children(
+                                            [
+                                                (index.checked_sub(1), IconName::ChevronUp, move_up),
+                                                (
+                                                    can_move_down.then_some(index + 1),
+                                                    IconName::ChevronDown,
+                                                    move_down,
+                                                ),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(direction, (target, glyph, label))| {
+                                                Button::new((
+                                                    if direction == 0 {
+                                                        "stage-queue-up"
+                                                    } else {
+                                                        "stage-queue-down"
+                                                    },
+                                                    index,
+                                                ))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .icon(glyph)
+                                                .disabled(target.is_none())
+                                                .tooltip(label)
+                                                .accessibility_label(label)
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    if let Some(target) = target {
+                                                        app.run_backend(
+                                                            move |backend| async move {
+                                                                backend
+                                                                    .reorder_queue(index, target)
+                                                                    .await
+                                                            },
+                                                            |_, _, _| {},
+                                                            cx,
+                                                        );
+                                                    }
                                                 }))
-                                                .child(track.title.clone()),
+                                            }),
                                         )
                                         .child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(rgb(p.muted_text))
-                                                .child(track.artist.clone()),
+                                            Button::new(("stage-queue-remove", index))
+                                                .ghost()
+                                                .xsmall()
+                                                .compact()
+                                                .accessibility_label(remove)
+                                                .tooltip(remove)
+                                                .child(
+                                                    svg()
+                                                        .data(TRASH2)
+                                                        .size(px(13.0))
+                                                        .text_color(rgb(p.muted_text)),
+                                                )
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    app.run_backend(
+                                                        move |backend| async move {
+                                                            backend.remove_queue_item(index).await
+                                                        },
+                                                        |_, _, _| {},
+                                                        cx,
+                                                    );
+                                                })),
                                         ),
                                 ),
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let request = PlayRequest {
-                                track: Some(track.clone()),
-                                axis: Some(AppAxis::Music),
-                                ..Default::default()
-                            };
-                            app.run_backend(
-                                move |backend| async move { backend.play(request).await },
-                                |_, _, _| {},
-                                cx,
-                            );
-                        })),
-                )
-                .children(
-                    [
-                        (index.checked_sub(1), IconName::ChevronUp, move_up),
-                        (
-                            (index + 1 < queue.items.len()).then_some(index + 1),
-                            IconName::ChevronDown,
-                            move_down,
-                        ),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(direction, (target, glyph, label))| {
-                        Button::new((
-                            if direction == 0 {
-                                "stage-queue-up"
-                            } else {
-                                "stage-queue-down"
-                            },
-                            index,
-                        ))
-                        .ghost()
-                        .xsmall()
-                        .compact()
-                        .icon(glyph)
-                        .disabled(target.is_none())
-                        .tooltip(label)
-                        .accessibility_label(label)
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if let Some(target) = target {
-                                app.run_backend(
-                                    move |backend| async move {
-                                        backend.reorder_queue(index, target).await
-                                    },
-                                    |_, _, _| {},
-                                    cx,
-                                );
-                            }
-                        }))
-                    }),
-                )
-                .child(
-                    Button::new(("stage-queue-remove", index))
-                        .ghost()
-                        .xsmall()
-                        .compact()
-                        .accessibility_label(remove)
-                        .tooltip(remove)
-                        .child(
-                            svg()
-                                .data(TRASH2)
-                                .size(px(13.0))
-                                .text_color(rgb(p.muted_text)),
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.run_backend(
-                                        move |backend| async move {
-                                            backend.remove_queue_item(index).await
-                                        },
-                                        |_, _, _| {},
-                                        cx,
-                                    );
-                        })),
-                )
-        }))
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .size_full()
+            .track_scroll(&scroll_handle),
+        )
+        .child(Scrollbar::vertical(&scroll_handle).viewport_from_layout())
         .into_any_element()
 }
 
@@ -2223,10 +2263,7 @@ fn paint_trace(
 }
 
 pub(super) fn active_palette(app: &UltraFastApp) -> RytmThemePalette {
-    let playback = &app.store.playback;
-    let art = (playback.current_track.is_some() || playback.current_video.is_some())
-        .then_some(&playback.palette);
-    RytmThemePalette::resolve(&app.store.config, art)
+    app.active_palette()
 }
 
 #[cfg(test)]

@@ -54,3 +54,16 @@ jobs:
               throw "$name differs from scripts/$name"
             }
           }
+
+      - name: Verify THIRD_PARTY_NOTICES staging parity
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'THIRD_PARTY_NOTICES.md')) {
+            throw 'Missing THIRD_PARTY_NOTICES.md at repo root'
+          }
+          foreach ($file in 'scripts/package.ps1', 'scripts/package-unix.sh', 'scripts/install.ps1', 'install.ps1', 'scripts/install.sh', 'install.sh') {
+            $raw = Get-Content -LiteralPath $file -Raw
+            if ($raw -notmatch 'THIRD_PARTY_NOTICES\.md') {
+              throw "$file does not stage THIRD_PARTY_NOTICES.md"
+            }
+          }

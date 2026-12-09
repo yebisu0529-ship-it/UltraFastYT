@@ -83,6 +83,64 @@ fn sponsor_skip_allowed(
         && active_ab_loop.is_none_or(|(a, b)| target_ms >= a && target_ms < b)
 }
 
+fn parse_content_range_header(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        other => Some(other.parse().ok()?),
+    };
+    Some((start, end, total))
+}
+
+fn validate_ranged_cache_response(
+    status: reqwest::StatusCode,
+    offset: u64,
+    expected_total: u64,
+    content_range: Option<&str>,
+) -> Option<Option<u64>> {
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let (start, end, total) = parse_content_range_header(content_range?)?;
+        if start != offset || end >= expected_total {
+            return None;
+        }
+        if let Some(t) = total
+            && t != expected_total
+        {
+            return None;
+        }
+        let slice_len = end.checked_sub(start)?.checked_add(1)?;
+        return Some(Some(slice_len));
+    }
+    if offset == 0 && status == reqwest::StatusCode::OK {
+        return Some(None);
+    }
+    None
+}
+
+fn validate_unranged_cache_response(
+    status: reqwest::StatusCode,
+    content_range: Option<&str>,
+) -> Option<Option<u64>> {
+    if status == reqwest::StatusCode::OK {
+        return Some(None);
+    }
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let (start, end, total) = parse_content_range_header(content_range?)?;
+        let total = total?;
+        if start == 0 && total > 0 && end.checked_add(1) == Some(total) {
+            return Some(Some(total));
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GaplessInFlight {
     track_id: String,
@@ -346,6 +404,7 @@ struct LiveInner {
     charts_cache: RwLock<HashMap<(String, Option<String>), (Instant, u64, MusicChartsData)>>,
     feed_cache_gen: AtomicU64,
     home_fetch_lock: Arc<tokio::sync::Mutex<()>>,
+    audio_watcher: Mutex<rytm_win::AudioOutputWatcher>,
 }
 
 struct UpdateOperation<'a>(&'a RwLock<UpdateStatus>);
@@ -441,7 +500,7 @@ impl LiveBackend {
             .map_err(|e| format!("failed to build AI HTTP client: {e}"))?;
         let ai_settings = load_ai_settings(&data_dir);
 
-        let innertube = Arc::new(build_innertube(&config));
+        let innertube = Arc::new(build_innertube(&config, &data_dir));
         let (restored_session, initial_account_status) =
             match rytm_win::dpapi::load_encrypted_session(&data_dir) {
                 Ok(Some(bytes)) => match serde_json::from_slice::<YouTubeAuthSession>(&bytes) {
@@ -592,6 +651,7 @@ impl LiveBackend {
                 charts_cache: RwLock::new(HashMap::new()),
                 feed_cache_gen: AtomicU64::new(1),
                 home_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                audio_watcher: Mutex::new(rytm_win::AudioOutputWatcher::start()),
             }),
         })
     }
@@ -1183,8 +1243,16 @@ impl LiveBackend {
         *last = Some(now);
         drop(last);
 
-        match self.inner.audio.recover_output_stream() {
-            Ok(()) => tracing::info!(%stream_error, "handled audio output interruption"),
+        let (configured_device, wasapi_exclusive) = {
+            let cfg = self.inner.config.read();
+            (cfg.audio_output_device.clone(), cfg.wasapi_exclusive)
+        };
+        match self
+            .inner
+            .audio
+            .set_output_device(configured_device, wasapi_exclusive)
+        {
+            Ok((device, exclusive)) => tracing::info!(%stream_error, %device, exclusive, "handled audio output interruption"),
             Err(error) => {
                 tracing::warn!(%stream_error, %error, "audio output recovery failed");
                 self.emit_ws(WsEvent::Toast {
@@ -1291,6 +1359,25 @@ impl LiveBackend {
         let use_native = self.should_use_native_audio();
         if use_native {
             self.recover_errored_output();
+        }
+        let audio_events = self.inner.audio_watcher.lock().poll();
+        if !audio_events.is_empty() {
+            let default_changed = audio_events
+                .iter()
+                .any(|ev| matches!(ev, rytm_win::AudioOutputEvent::DefaultChanged(_)));
+            let (configured_device, wasapi_exclusive) = {
+                let cfg = self.inner.config.read();
+                (cfg.audio_output_device.clone(), cfg.wasapi_exclusive)
+            };
+            if default_changed && use_native && configured_device.is_none() {
+                let bg = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err) = bg.inner.audio.set_output_device(None, wasapi_exclusive) {
+                        tracing::debug!(%err, "failed to follow default audio output change");
+                    }
+                });
+            }
+            self.emit_ws(WsEvent::State(self.current_snapshot()));
         }
 
         let (axis, video_mode, audio_media_id) = {
@@ -2260,7 +2347,14 @@ impl LiveBackend {
 
     fn current_audio_output_state(&self) -> AudioOutputState {
         let (dev_id, dev_name, exclusive_active) = self.inner.audio.active_output_info();
-        let devices = self.inner.audio.list_output_devices();
+        let mut devices = self.inner.audio.list_output_devices();
+        for dev in &mut devices {
+            if dev.id != "default" && dev.device_kind.is_empty() {
+                let (kind, iface) = rytm_win::classify_audio_device(&dev.name);
+                dev.device_kind = kind.to_string();
+                dev.interface_kind = iface.to_string();
+            }
+        }
         AudioOutputState {
             active_device: dev_id.unwrap_or(dev_name),
             exclusive_active,
@@ -2587,6 +2681,7 @@ impl LiveBackend {
         } else {
             stream.mime_type.clone()
         };
+        let expected_total_len = stream.content_length.filter(|&len| len > 0);
         tokio::spawn(async move {
             struct InFlightGuard {
                 inner: Arc<LiveInner>,
@@ -2602,46 +2697,204 @@ impl LiveBackend {
                 id: track_id.clone(),
             };
 
-            let mut request = bg
+            const CACHE_RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+            let mut part = match bg
                 .inner
-                .http
-                .get(&url)
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .timeout(Duration::from_secs(60));
-            if let Some(user_agent) = user_agent {
-                request = request.header(reqwest::header::USER_AGENT, user_agent);
-            }
-            let mut resp = match request.send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    tracing::debug!(track_id = %track_id, status = %r.status(), "offline cache fetch non-success");
-                    return;
-                }
+                .cache
+                .read()
+                .begin_streaming_part(&track_id, &mime_type)
+            {
+                Ok(part) => part,
                 Err(err) => {
-                    tracing::debug!(track_id = %track_id, error = %err, "offline cache fetch failed");
+                    tracing::debug!(track_id = %track_id, error = %err, "failed to open streaming cache part");
                     return;
                 }
             };
 
-            let mut buf = Vec::new();
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                if buf.len().saturating_add(chunk.len()) > byte_limit {
-                    tracing::debug!(track_id = %track_id, "offline cache skipped: exceeds byte limit");
+            let mut total_written = 0usize;
+            if let Some(expected_total) = expected_total_len {
+                let mut offset = 0u64;
+                while offset < expected_total {
+                    let end = offset
+                        .saturating_add(CACHE_RANGE_CHUNK_BYTES - 1)
+                        .min(expected_total - 1);
+                    let mut request = bg
+                        .inner
+                        .http
+                        .get(&url)
+                        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                        .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+                        .timeout(Duration::from_secs(60));
+                    if let Some(ref ua) = user_agent {
+                        request = request.header(reqwest::header::USER_AGENT, ua);
+                    }
+                    let mut resp = match request.send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            tracing::debug!(track_id = %track_id, status = %r.status(), "offline cache range fetch non-success");
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::debug!(track_id = %track_id, error = %err, "offline cache range fetch failed");
+                            return;
+                        }
+                    };
+                    let content_range = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok());
+                    let Some(expected_slice) = validate_ranged_cache_response(
+                        resp.status(),
+                        offset,
+                        expected_total,
+                        content_range,
+                    ) else {
+                        tracing::debug!(
+                            track_id = %track_id,
+                            status = %resp.status(),
+                            offset,
+                            expected_total,
+                            ?content_range,
+                            "offline cache aborting due to mismatched range response"
+                        );
+                        return;
+                    };
+                    let mut chunk_written = 0u64;
+                    while let Some(bytes) = match resp.chunk().await {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            tracing::debug!(track_id = %track_id, error = %err, "offline cache range body failed");
+                            return;
+                        }
+                    } {
+                        if total_written.saturating_add(bytes.len()) > byte_limit {
+                            tracing::debug!(track_id = %track_id, "offline cache skipped: exceeds byte limit");
+                            return;
+                        }
+                        if let Err(err) = part.write_chunk(&bytes) {
+                            tracing::debug!(track_id = %track_id, error = %err, "offline cache part write failed");
+                            return;
+                        }
+                        total_written += bytes.len();
+                        chunk_written += bytes.len() as u64;
+                    }
+                    if let Some(expected_len) = expected_slice {
+                        if chunk_written != expected_len || chunk_written == 0 {
+                            tracing::debug!(
+                                track_id = %track_id,
+                                chunk_written,
+                                expected_len,
+                                "offline cache aborting truncated or empty 206 chunk"
+                            );
+                            return;
+                        }
+                        offset += chunk_written;
+                    } else {
+                        if chunk_written != expected_total {
+                            tracing::debug!(
+                                track_id = %track_id,
+                                chunk_written,
+                                expected_total,
+                                "offline cache aborting incomplete full-body response"
+                            );
+                            return;
+                        }
+                        break;
+                    }
+                }
+                if total_written as u64 != expected_total {
+                    tracing::debug!(
+                        track_id = %track_id,
+                        total_written,
+                        expected_total,
+                        "offline cache aborting mismatched final byte count"
+                    );
                     return;
                 }
-                buf.extend_from_slice(&chunk);
+            } else {
+                let mut request = bg
+                    .inner
+                    .http
+                    .get(&url)
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .timeout(Duration::from_secs(60));
+                if let Some(ref ua) = user_agent {
+                    request = request.header(reqwest::header::USER_AGENT, ua);
+                }
+                let mut resp = match request.send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        tracing::debug!(track_id = %track_id, status = %r.status(), "offline cache fetch non-success");
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(track_id = %track_id, error = %err, "offline cache fetch failed");
+                        return;
+                    }
+                };
+                let content_range = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok());
+                let Some(expected_range_total) =
+                    validate_unranged_cache_response(resp.status(), content_range)
+                else {
+                    tracing::debug!(
+                        track_id = %track_id,
+                        status = %resp.status(),
+                        ?content_range,
+                        "offline cache aborting unexpected unranged status or partial 206 slice"
+                    );
+                    return;
+                };
+                let expected_cl = resp.content_length();
+                if let Some(total) = expected_range_total
+                    && expected_cl.is_some_and(|cl| cl != total)
+                {
+                    tracing::debug!(
+                        track_id = %track_id,
+                        total,
+                        expected_cl,
+                        "offline cache aborting 206 total vs content-length mismatch"
+                    );
+                    return;
+                }
+                while let Some(bytes) = match resp.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        tracing::debug!(track_id = %track_id, error = %err, "offline cache body read failed");
+                        return;
+                    }
+                } {
+                    if total_written.saturating_add(bytes.len()) > byte_limit {
+                        tracing::debug!(track_id = %track_id, "offline cache skipped: exceeds byte limit");
+                        return;
+                    }
+                    if let Err(err) = part.write_chunk(&bytes) {
+                        tracing::debug!(track_id = %track_id, error = %err, "offline cache part write failed");
+                        return;
+                    }
+                    total_written += bytes.len();
+                }
+                if expected_range_total.is_some_and(|total| total_written as u64 != total)
+                    || expected_cl.is_some_and(|cl| total_written as u64 != cl)
+                {
+                    tracing::debug!(
+                        track_id = %track_id,
+                        total_written,
+                        expected_cl,
+                        expected_range_total,
+                        "offline cache aborting content-length or total mismatch"
+                    );
+                    return;
+                }
             }
-            if buf.is_empty() {
+
+            if total_written == 0 {
                 return;
             }
-            let ext = extension_for_mime(&mime_type);
-            if let Err(err) = bg
-                .inner
-                .cache
-                .read()
-                .write_cached_bytes(&track_id, ext, &mime_type, &buf)
-            {
-                tracing::debug!(track_id = %track_id, error = %err, "failed to store offline cache entry");
+            if let Err(err) = part.finish() {
+                tracing::debug!(track_id = %track_id, error = %err, "failed to commit offline cache entry");
             }
         });
     }
@@ -3938,10 +4191,18 @@ fn stream_resolution_from_resolved(resolved: ResolvedStream) -> StreamResolution
     }
 }
 
-fn build_innertube(config: &AppConfig) -> InnerTubeClient {
+fn build_innertube(config: &AppConfig, data_dir: &Path) -> InnerTubeClient {
     let locale = match Locale::resolve(&config.locale) {
         Locale::Ja => "ja-JP",
         Locale::En => "en-US",
+    };
+    let export_dir = data_dir.join("auth_exports");
+    let cookie_export_dir = match rytm_win::dpapi::ensure_private_dir(&export_dir) {
+        Ok(()) => Some(export_dir),
+        Err(err) => {
+            tracing::warn!(error = %err, "disabling cookie export jar because auth_exports could not be hardened");
+            None
+        }
     };
     let resolver_cfg = ResolverConfig {
         yt_dlp_path: config
@@ -3953,6 +4214,7 @@ fn build_innertube(config: &AppConfig) -> InnerTubeClient {
         cookies_path: config.cookies_path.clone(),
         invidious_url: config.invidious_url.clone(),
         cache_ttl: None,
+        cookie_export_dir,
     };
     InnerTubeClient::with_config(locale, resolver_cfg)
 }
@@ -4636,7 +4898,7 @@ impl RytmBackend for LiveBackend {
             let sync_pref_changed = prev.video_sync_native_audio != config.video_sync_native_audio;
 
             if rebuild_innertube {
-                let new_it = Arc::new(build_innertube(&config));
+                let new_it = Arc::new(build_innertube(&config, &self.inner.data_dir));
                 let mut it_guard = self.inner.innertube.write();
                 let active_session = self.inner.auth_session.read().clone();
                 new_it.set_auth(active_session);
@@ -6963,11 +7225,12 @@ impl RytmBackend for LiveBackend {
     ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
         Box::pin(async move {
             let cache_key = format!("v2:{id}");
-            if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key)
-                && bundle_has_lyrics(&cached)
-            {
-                cached.track_id = id;
-                return Ok(cached);
+            if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
+                cached.sanitize();
+                if bundle_has_lyrics(&cached) {
+                    cached.track_id = id;
+                    return Ok(cached);
+                }
             }
 
             let fallback = self
@@ -8761,6 +9024,7 @@ where
         }
     }
 
+    bundle.sanitize();
     bundle
 }
 
@@ -12766,5 +13030,89 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ranged_cache_validation_rejects_mismatched_and_200_followup_responses() {
+        use reqwest::StatusCode;
+        // Valid 206 partial chunk for offset 0..1023 of 2048.
+        assert_eq!(
+            super::validate_ranged_cache_response(
+                StatusCode::PARTIAL_CONTENT,
+                0,
+                2048,
+                Some("bytes 0-1023/2048")
+            ),
+            Some(Some(1024))
+        );
+        // Offset > 0 receiving 200 OK must be rejected (prevents appending full body after prefix).
+        assert_eq!(
+            super::validate_ranged_cache_response(StatusCode::OK, 1024, 2048, None),
+            None
+        );
+        // Offset mismatch or total mismatch in Content-Range must be rejected.
+        assert_eq!(
+            super::validate_ranged_cache_response(
+                StatusCode::PARTIAL_CONTENT,
+                1024,
+                2048,
+                Some("bytes 0-1023/2048")
+            ),
+            None
+        );
+        assert_eq!(
+            super::validate_ranged_cache_response(
+                StatusCode::PARTIAL_CONTENT,
+                1024,
+                2048,
+                Some("bytes 1024-2047/9999")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unranged_cache_validation_rejects_partial_206_and_204() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            super::validate_unranged_cache_response(StatusCode::OK, None),
+            Some(None)
+        );
+        assert_eq!(
+            super::validate_unranged_cache_response(
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 0-199/200")
+            ),
+            Some(Some(200))
+        );
+        assert_eq!(
+            super::validate_unranged_cache_response(
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 0-99/200")
+            ),
+            None
+        );
+        assert_eq!(
+            super::validate_unranged_cache_response(
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 10-199/200")
+            ),
+            None
+        );
+        assert_eq!(
+            super::validate_unranged_cache_response(
+                StatusCode::PARTIAL_CONTENT,
+                Some("bytes 0-199/*")
+            ),
+            None
+        );
+        assert_eq!(
+            super::validate_unranged_cache_response(StatusCode::PARTIAL_CONTENT, None),
+            None
+        );
+        assert_eq!(
+            super::validate_unranged_cache_response(StatusCode::NO_CONTENT, None),
+            None
+        );
     }
 }

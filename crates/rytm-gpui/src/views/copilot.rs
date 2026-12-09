@@ -27,7 +27,6 @@ use crate::{
     components::loading,
     icons::{IconName, icon},
     state::{AiUiMessage, CopilotTab},
-    theme::RytmThemePalette,
 };
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
@@ -392,7 +391,7 @@ fn chat(
                 })
                 .child(message_stack(app, drawer, cx))
                 .when(app.store.ai_busy, |view| {
-                    let palette = RytmThemePalette::resolve(&app.store.config, None);
+                    let palette = app.active_palette();
                     view.child(
                         div()
                             .flex()

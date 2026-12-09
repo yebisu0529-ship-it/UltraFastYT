@@ -306,7 +306,7 @@ try {
         }
     }
 
-    foreach ($file in @('uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE')) {
+    foreach ($file in @('uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
         $source = Join-Path $payload $file
         if ($repoRoot -and -not (Test-Path -LiteralPath $source -PathType Leaf)) {
             $source = if ($file -eq 'uninstall.ps1') { Join-Path $repoRoot "scripts\$file" } else { Join-Path $repoRoot $file }
@@ -340,7 +340,7 @@ try {
         }
     }
     Get-ChildItem -LiteralPath $stage -File | Where-Object {
-        $_.Name -in @('uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE')
+        $_.Name -in @('uninstall.ps1', 'README.md', 'README.ja.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
     } | Copy-Item -Destination $InstallDir -Force
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

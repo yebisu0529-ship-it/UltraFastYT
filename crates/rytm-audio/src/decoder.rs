@@ -22,7 +22,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,7 +45,7 @@ use symphonia::core::codecs::{
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, Value as MetaValue};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
@@ -77,6 +77,8 @@ const FFMPEG_BLOCK_FRAMES: usize = 2_048;
 const FFMPEG_STDERR_CAP: usize = 4_096;
 /// HTTP Range fetch chunk size (2 MiB).
 const HTTP_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+/// Minimum HTTP Range chunk size before falling back to URL refresh on 403 (256 KiB).
+const HTTP_MIN_ADAPTIVE_CHUNK_SIZE: usize = 256 * 1024;
 const HTTP_RANGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum cached HTTP Range chunks (16 * 2 MiB = 32 MiB).
 const HTTP_MAX_CACHED_CHUNKS: usize = 16;
@@ -172,6 +174,8 @@ struct HttpSharedState {
     cache: ParkingMutex<ChunkCache>,
     cv: ParkingCondvar,
     stop_flag: AtomicBool,
+    adaptive_chunk_bytes: AtomicUsize,
+    cooldown: rytm_core::request_policy::HostCooldown,
 }
 
 fn build_audio_http_clients(
@@ -509,12 +513,20 @@ fn fetch_range_with_retry(
     start: u64,
     end: u64,
 ) -> std::io::Result<RangeOutcome> {
-    let range_header = format!("bytes={start}-{end}");
+    let mut target_end = end.max(start);
+    let mut cursor = start;
+    let mut sub_chunk = shared
+        .adaptive_chunk_bytes
+        .load(Ordering::Relaxed)
+        .clamp(HTTP_MIN_ADAPTIVE_CHUNK_SIZE, HTTP_CHUNK_SIZE);
+    let mut assembled = Vec::new();
+    let mut known_total: Option<u64> = None;
+    let mut last_content_type = String::new();
     let mut refreshed_source = None;
     let mut last_err: Option<std::io::Error>;
     let mut retry_idx = 0usize;
 
-    loop {
+    while cursor <= target_end {
         if shared.stop_flag.load(Ordering::Acquire) {
             return Err(std::io::Error::new(
                 ErrorKind::Interrupted,
@@ -522,9 +534,28 @@ fn fetch_range_with_retry(
             ));
         }
 
+        let req_end = target_end.min(cursor.saturating_add(sub_chunk as u64 - 1));
+        let req_span = req_end.saturating_sub(cursor).saturating_add(1) as usize;
+        let range_header = format!("bytes={cursor}-{req_end}");
         let source = refreshed_source
             .clone()
             .unwrap_or_else(|| shared.url_state.lock().source.clone());
+
+        if let Some(host_key) = rytm_core::request_policy::cooldown_key_for_url(&source.url) {
+            while let Some(wait) = shared.cooldown.remaining(&host_key) {
+                if shared.stop_flag.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        ErrorKind::Interrupted,
+                        "audio range request interrupted",
+                    ));
+                }
+                let step_ms = u64::try_from(wait.as_millis())
+                    .unwrap_or(5_000)
+                    .clamp(1, 5_000);
+                sleep_interruptible(step_ms, &shared.stop_flag);
+            }
+        }
+
         let mut resp = match send_guarded_audio_get(
             shared,
             &source.url,
@@ -547,7 +578,9 @@ fn fetch_range_with_retry(
                     retry_idx += 1;
                     continue;
                 }
-                break;
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(ErrorKind::Other, "HTTP range read failed")
+                }));
             }
         };
 
@@ -562,6 +595,14 @@ fn fetch_range_with_retry(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+
+        if status == reqwest::StatusCode::FORBIDDEN && req_span > HTTP_MIN_ADAPTIVE_CHUNK_SIZE {
+            sub_chunk = (req_span / 2).max(HTTP_MIN_ADAPTIVE_CHUNK_SIZE);
+            shared
+                .adaptive_chunk_bytes
+                .store(sub_chunk, Ordering::Relaxed);
+            continue;
+        }
 
         if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
             if refreshed_source.is_none() {
@@ -581,16 +622,35 @@ fn fetch_range_with_retry(
         }
 
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    rytm_core::request_policy::parse_retry_after(v, std::time::SystemTime::now())
+                });
+            if let Some(host_key) = rytm_core::request_policy::cooldown_key_for_url(&source.url)
+                && (status == reqwest::StatusCode::TOO_MANY_REQUESTS || retry_after.is_some())
+            {
+                shared.cooldown.record_retry_after(
+                    &host_key,
+                    retry_after.unwrap_or(Duration::from_millis(RETRY_BACKOFF_MS[retry_idx.min(RETRY_BACKOFF_MS.len() - 1)])),
+                );
+            }
             last_err = Some(std::io::Error::new(
                 ErrorKind::Other,
                 format!("HTTP {} reading range {range_header}", status.as_u16()),
             ));
             if retry_idx < RETRY_BACKOFF_MS.len() {
-                sleep_interruptible(RETRY_BACKOFF_MS[retry_idx], &shared.stop_flag);
+                if retry_after.is_none() {
+                    sleep_interruptible(RETRY_BACKOFF_MS[retry_idx], &shared.stop_flag);
+                }
                 retry_idx += 1;
                 continue;
             }
-            break;
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(ErrorKind::Other, "HTTP range read failed")
+            }));
         }
 
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
@@ -601,6 +661,14 @@ fn fetch_range_with_retry(
                 .and_then(parse_content_range_total);
             if refreshed_source.is_some() {
                 check_refreshed_length(shared, total_len)?;
+            }
+            if cursor > start && !assembled.is_empty() {
+                return Ok(RangeOutcome::Chunk {
+                    data: assembled,
+                    total_len: total_len.or(known_total).or(Some(cursor)),
+                    content_type: last_content_type,
+                    truncated_hint: false,
+                });
             }
             if shared.cache.lock().total_len.is_some_and(|len| start < len) {
                 return Err(std::io::Error::new(
@@ -634,7 +702,7 @@ fn fetch_range_with_retry(
             if refreshed_source.is_some() {
                 check_refreshed_length(shared, total_len)?;
             }
-            let mut data = Vec::with_capacity(HTTP_CHUNK_SIZE);
+            let mut data = Vec::with_capacity(req_span);
             match resp.read_to_end(&mut data) {
                 Ok(_) => {
                     let expected_by_header = bounds
@@ -654,19 +722,39 @@ fn fetch_range_with_retry(
                                 retry_idx += 1;
                                 continue;
                             }
-                            break;
+                            return Err(last_err.unwrap_or_else(|| {
+                                std::io::Error::new(ErrorKind::BrokenPipe, "HTTP chunk truncated")
+                            }));
                         }
                     }
-                    if let Some(source) = refreshed_source {
-                        shared.url_state.lock().source = source;
+                    if let Some(ref new_src) = refreshed_source {
+                        shared.url_state.lock().source = new_src.clone();
                     }
-                    let truncated_hint = data.len() < HTTP_CHUNK_SIZE && total_len.is_none();
-                    return Ok(RangeOutcome::Chunk {
-                        data,
-                        total_len,
-                        content_type,
-                        truncated_hint,
-                    });
+                    if last_content_type.is_empty() && !content_type.is_empty() {
+                        last_content_type = content_type;
+                    }
+                    if let Some(t) = total_len {
+                        known_total = Some(t);
+                        if t == 0 {
+                            target_end = 0;
+                        } else {
+                            target_end = target_end.min(t - 1);
+                        }
+                    }
+                    let got = data.len();
+                    let short_unknown = got < req_span && known_total.is_none();
+                    assembled.extend_from_slice(&data);
+                    if got == 0 || short_unknown {
+                        return Ok(RangeOutcome::Chunk {
+                            data: assembled,
+                            total_len: known_total,
+                            content_type: last_content_type,
+                            truncated_hint: short_unknown,
+                        });
+                    }
+                    cursor = cursor.saturating_add(got as u64);
+                    retry_idx = 0;
+                    continue;
                 }
                 Err(e) => {
                     last_err = Some(http_body_error(e));
@@ -675,10 +763,12 @@ fn fetch_range_with_retry(
                         retry_idx += 1;
                         continue;
                     }
-                    break;
+                    return Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(ErrorKind::Other, "HTTP range body failed")
+                    }));
                 }
             }
-        } else {
+        } else if cursor == start {
             // Origin returned 200 OK instead of 206 Partial Content: buffer bounded response.
             if refreshed_source.is_some() {
                 check_refreshed_length(shared, resp.content_length())?;
@@ -708,13 +798,28 @@ fn fetch_range_with_retry(
                         retry_idx += 1;
                         continue;
                     }
-                    break;
+                    return Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(ErrorKind::Other, "HTTP body read failed")
+                    }));
                 }
             }
+        } else {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "HTTP origin stopped honouring Range mid-chunk",
+            ));
         }
     }
 
-    Err(last_err.unwrap_or_else(|| std::io::Error::new(ErrorKind::Other, "HTTP range read failed")))
+    if let Some(source) = refreshed_source {
+        shared.url_state.lock().source = source;
+    }
+    Ok(RangeOutcome::Chunk {
+        data: assembled,
+        total_len: known_total,
+        content_type: last_content_type,
+        truncated_hint: false,
+    })
 }
 
 fn prefetch_worker(shared: Arc<HttpSharedState>) {
@@ -875,6 +980,8 @@ impl HttpRangeMediaSource {
             }),
             cv: ParkingCondvar::new(),
             stop_flag: AtomicBool::new(false),
+            adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
+            cooldown: rytm_core::request_policy::HostCooldown::new(),
         });
 
         let end = HTTP_CHUNK_SIZE as u64 - 1;
@@ -1572,6 +1679,62 @@ enum PacketDecoder {
 
 /// A decoded symphonia container stream (with native pure-Rust SIMD Opus via
 /// `rusty-opus` whenever a WebM/Ogg track carries `CODEC_TYPE_OPUS`).
+fn parse_replaygain_db(val: &MetaValue) -> Option<f32> {
+    match val {
+        MetaValue::Float(f) => (*f).is_finite().then_some(*f as f32),
+        MetaValue::String(s) => s
+            .trim()
+            .trim_end_matches("dB")
+            .trim_end_matches("db")
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn parse_replaygain_peak(val: &MetaValue) -> Option<f32> {
+    match val {
+        MetaValue::Float(f) => (*f > 0.0 && f.is_finite()).then_some(*f as f32),
+        MetaValue::String(s) => s
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|p| p.is_finite() && *p > 0.0),
+        _ => None,
+    }
+}
+
+fn extract_replaygain_revision(rev: &MetadataRevision) -> (Option<f32>, Option<f32>) {
+    let mut track_lkfs = None;
+    let mut track_peak = None;
+    let mut album_peak = None;
+    for tag in rev.tags() {
+        let key_upper = tag.key.to_ascii_uppercase();
+        if tag.std_key == Some(StandardTagKey::ReplayGainTrackPeak)
+            || key_upper == "REPLAYGAIN_TRACK_PEAK"
+        {
+            if let Some(p) = parse_replaygain_peak(&tag.value) {
+                track_peak = Some(p);
+            }
+        } else if (tag.std_key == Some(StandardTagKey::ReplayGainAlbumPeak)
+            || key_upper == "REPLAYGAIN_ALBUM_PEAK")
+            && album_peak.is_none()
+        {
+            album_peak = parse_replaygain_peak(&tag.value);
+        } else if (tag.std_key == Some(StandardTagKey::ReplayGainTrackGain)
+            || key_upper == "REPLAYGAIN_TRACK_GAIN")
+            && track_lkfs.is_none()
+            && let Some(gain_db) = parse_replaygain_db(&tag.value)
+        {
+            // ReplayGain 1.0 reference is -18.0 LUFS.
+            track_lkfs = Some((-18.0 - gain_db).clamp(-60.0, 0.0));
+        }
+    }
+    (track_lkfs, track_peak.or(album_peak))
+}
+
 struct SymphoniaSource {
     format: Box<dyn FormatReader>,
     decoder: PacketDecoder,
@@ -1581,6 +1744,8 @@ struct SymphoniaSource {
     bit_note: String,
     codec_name: String,
     duration_ms: u64,
+    track_peak: Option<f32>,
+    track_lkfs: Option<f32>,
     eof: bool,
 }
 
@@ -1609,10 +1774,24 @@ impl SymphoniaSource {
             }
         }
         let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
-        let probed = symphonia::default::get_probe()
+        let mut probed = symphonia::default::get_probe()
             .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
             .map_err(map_symphonia("probe"))?;
-        let format = probed.format;
+        let (probe_lkfs, probe_peak) = probed
+            .metadata
+            .get()
+            .as_mut()
+            .and_then(|meta| meta.skip_to_latest())
+            .map(extract_replaygain_revision)
+            .unwrap_or((None, None));
+        let mut format = probed.format;
+        let (fmt_lkfs, fmt_peak) = format
+            .metadata()
+            .skip_to_latest()
+            .map(extract_replaygain_revision)
+            .unwrap_or((None, None));
+        let track_lkfs = fmt_lkfs.or(probe_lkfs);
+        let track_peak = fmt_peak.or(probe_peak);
 
         let track = format
             .tracks()
@@ -1707,6 +1886,8 @@ impl SymphoniaSource {
             bit_note,
             codec_name,
             duration_ms,
+            track_peak,
+            track_lkfs,
             eof: false,
         })
     }
@@ -1817,29 +1998,8 @@ impl SymphoniaSource {
                     buf.copy_interleaved_ref(decoded);
                     let samples = &buf.samples()[..frames * channels];
 
-                    // Downmix / expand to interleaved stereo.
-                    out.reserve(frames * 2);
-                    match channels {
-                        1 => {
-                            for f in 0..frames {
-                                let v = samples[f];
-                                out.push(v);
-                                out.push(v);
-                            }
-                        }
-                        2 => out.extend_from_slice(samples),
-                        n => {
-                            let half = n / 2;
-                            for f in 0..frames {
-                                let base = f * n;
-                                let l = samples[base..base + half].iter().sum::<f32>() / half as f32;
-                                let r =
-                                    samples[base + half..base + n].iter().sum::<f32>() / (n - half) as f32;
-                                out.push(l);
-                                out.push(r);
-                            }
-                        }
-                    }
+                    // Downmix / expand to interleaved stereo using speaker positions.
+                    crate::mix::downmix_interleaved_with_channels(samples, spec.channels, out);
                     return Ok(false);
                 }
             }
@@ -2682,6 +2842,8 @@ pub struct DecodedSource {
     target_rate: u32,
     codec_info: String,
     duration_ms: u64,
+    track_peak: Option<f32>,
+    track_lkfs: Option<f32>,
     eof: bool,
     error: Option<AudioError>,
 }
@@ -2712,7 +2874,8 @@ impl DecodedSource {
                 let bit_note = s.bit_note.clone();
                 let codec = format_decoded_codec(&s.codec_name, rate, target_rate);
                 let duration = s.duration_ms;
-                Ok(Self::wrap(
+                let (track_peak, track_lkfs) = (s.track_peak, s.track_lkfs);
+                let mut dec = Self::wrap(
                     SourceKind::Symphonia(s),
                     source_codec,
                     rate,
@@ -2721,7 +2884,10 @@ impl DecodedSource {
                     target_rate,
                     codec,
                     duration,
-                ))
+                );
+                dec.track_peak = track_peak;
+                dec.track_lkfs = track_lkfs;
+                Ok(dec)
             }
             Err(err @ AudioError::Io(_)) => Err(err),
             Err(err) => {
@@ -2752,7 +2918,8 @@ impl DecodedSource {
                 let bit_note = s.bit_note.clone();
                 let codec = format_decoded_codec(&s.codec_name, rate, target_rate);
                 let duration = s.duration_ms;
-                Ok(Self::wrap(
+                let (track_peak, track_lkfs) = (s.track_peak, s.track_lkfs);
+                let mut dec = Self::wrap(
                     SourceKind::Symphonia(s),
                     source_codec,
                     rate,
@@ -2761,7 +2928,10 @@ impl DecodedSource {
                     target_rate,
                     codec,
                     duration,
-                ))
+                );
+                dec.track_peak = track_peak;
+                dec.track_lkfs = track_lkfs;
+                Ok(dec)
             }
             Err(err) => {
                 tracing::debug!(error = %err, "symphonia failed on bytes; no ffmpeg fallback for memory input");
@@ -2841,7 +3011,8 @@ impl DecodedSource {
                 let bit_note = s.bit_note.clone();
                 let codec = format_decoded_codec(&s.codec_name, rate, target_rate);
                 let duration = s.duration_ms;
-                Ok(Self::wrap(
+                let (track_peak, track_lkfs) = (s.track_peak, s.track_lkfs);
+                let mut dec = Self::wrap(
                     SourceKind::Symphonia(s),
                     source_codec,
                     rate,
@@ -2850,7 +3021,10 @@ impl DecodedSource {
                     target_rate,
                     codec,
                     duration,
-                ))
+                );
+                dec.track_peak = track_peak;
+                dec.track_lkfs = track_lkfs;
+                Ok(dec)
             }
             Err(AudioError::Unsupported(reason) | AudioError::Decode(reason)) => {
                 tracing::debug!(error = %reason, "symphonia failed on stream; falling back to ffmpeg");
@@ -2904,9 +3078,21 @@ impl DecodedSource {
             target_rate,
             codec_info,
             duration_ms,
+            track_peak: None,
+            track_lkfs: None,
             eof: false,
             error: None,
         }
+    }
+
+    /// Optional ReplayGain linear peak amplitude (`> 0.0`) read from container metadata.
+    pub fn track_peak(&self) -> Option<f32> {
+        self.track_peak
+    }
+
+    /// Optional ReplayGain-derived loudness in LKFS when present in container metadata.
+    pub fn track_lkfs(&self) -> Option<f32> {
+        self.track_lkfs
     }
 
     /// Structured decoder description for SignalPath inspection.
@@ -4347,5 +4533,206 @@ pub(crate) mod tests {
         assert_eq!(deduped, vec![abs_ffmpeg]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn http_range_shrinks_chunk_size_on_403_without_refreshing_when_small_ranges_succeed() {
+        let total_bytes = 512usize * 1024;
+        let payload: Vec<u8> = (0..total_bytes).map(|i| (i % 251) as u8).collect();
+        let server_payload = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .expect("Range header");
+                let spec = range_line
+                    .split_once(':')
+                    .unwrap()
+                    .1
+                    .trim()
+                    .strip_prefix("bytes=")
+                    .unwrap();
+                let (s_str, e_str) = spec.split_once('-').unwrap();
+                let s: usize = s_str.parse().unwrap();
+                let e: usize = e_str.parse().unwrap();
+                let span = e - s + 1;
+                if span > HTTP_MIN_ADAPTIVE_CHUNK_SIZE {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let end_incl = e.min(server_payload.len() - 1);
+                    let slice = &server_payload[s..=end_incl];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes {s}-{end_incl}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_count = Arc::clone(&refresh_calls);
+        let refresh_cb: UrlRefreshWithHeadersFn = Arc::new(move || {
+            refresh_count.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        let (public_client, allowed_origin_client) = build_audio_http_clients(Some(HTTP_RANGE_TIMEOUT));
+        let shared = Arc::new(HttpSharedState {
+            public_client,
+            allowed_origin_client,
+            allowed_origin: None,
+            allow_loopback_for_tests: true,
+            url_state: ParkingMutex::new(UrlState {
+                source: RefreshedUrl {
+                    url: format!("http://127.0.0.1:{port}/audio.m4a"),
+                    user_agent: None,
+                },
+                refresh_cb: Some(refresh_cb),
+            }),
+            cache: ParkingMutex::new(ChunkCache {
+                chunks: HashMap::new(),
+                chunk_order: VecDeque::new(),
+                total_len: None,
+                full_body: None,
+                in_flight: None,
+                pending_prefetch: None,
+                stop: false,
+            }),
+            cv: ParkingCondvar::new(),
+            stop_flag: AtomicBool::new(false),
+            adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
+            cooldown: rytm_core::request_policy::HostCooldown::new(),
+        });
+
+        let outcome =
+            fetch_range_with_retry(&shared, 0, (HTTP_CHUNK_SIZE - 1) as u64).expect("assembled chunk");
+        server.join().expect("server thread");
+
+        assert_eq!(refresh_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            shared.adaptive_chunk_bytes.load(Ordering::Relaxed),
+            HTTP_MIN_ADAPTIVE_CHUNK_SIZE
+        );
+        match outcome {
+            RangeOutcome::Chunk {
+                data, total_len, ..
+            } => {
+                assert_eq!(total_len, Some(total_bytes as u64));
+                assert_eq!(data, payload);
+            }
+            _ => panic!("expected assembled RangeOutcome::Chunk"),
+        }
+    }
+
+    #[test]
+    fn retry_after_cooldown_honors_full_duration_and_stop_flag_interrupts() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().take(2).enumerate() {
+                let Ok(mut stream) = stream else { break };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                if i == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD",
+                    );
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let (public_client, allowed_origin_client) =
+            build_audio_http_clients(Some(HTTP_RANGE_TIMEOUT));
+        let shared = Arc::new(HttpSharedState {
+            public_client,
+            allowed_origin_client,
+            allowed_origin: None,
+            allow_loopback_for_tests: true,
+            url_state: ParkingMutex::new(UrlState {
+                source: RefreshedUrl {
+                    url: format!("http://127.0.0.1:{port}/retry.m4a"),
+                    user_agent: None,
+                },
+                refresh_cb: None,
+            }),
+            cache: ParkingMutex::new(ChunkCache {
+                chunks: HashMap::new(),
+                chunk_order: VecDeque::new(),
+                total_len: None,
+                full_body: None,
+                in_flight: None,
+                pending_prefetch: None,
+                stop: false,
+            }),
+            cv: ParkingCondvar::new(),
+            stop_flag: AtomicBool::new(false),
+            adaptive_chunk_bytes: AtomicUsize::new(HTTP_CHUNK_SIZE),
+            cooldown: rytm_core::request_policy::HostCooldown::new(),
+        });
+
+        let start = Instant::now();
+        let outcome = fetch_range_with_retry(&shared, 0, 3).expect("succeeds after Retry-After");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(850),
+            "retry fired too early: {elapsed:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(matches!(outcome, RangeOutcome::Chunk { data, .. } if data == b"ABCD"));
+        server.join().unwrap();
+
+        // Long Retry-After exits promptly when stop_flag is raised.
+        let host_key = format!("127.0.0.1:{port}");
+        shared
+            .cooldown
+            .record_retry_after(&host_key, Duration::from_secs(60));
+        shared.stop_flag.store(true, Ordering::Release);
+        let stop_start = Instant::now();
+        let stopped = fetch_range_with_retry(&shared, 0, 3);
+        assert!(stopped.is_err());
+        assert!(stop_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn replaygain_tag_parser_reads_track_peak_and_gain() {
+        use symphonia::core::meta::{MetadataBuilder, StandardTagKey, Tag};
+        let mut builder = MetadataBuilder::new();
+        builder.add_tag(Tag::new(
+            Some(StandardTagKey::ReplayGainTrackPeak),
+            "REPLAYGAIN_TRACK_PEAK",
+            MetaValue::String("0.8125".into()),
+        ));
+        builder.add_tag(Tag::new(
+            Some(StandardTagKey::ReplayGainTrackGain),
+            "REPLAYGAIN_TRACK_GAIN",
+            MetaValue::String("-4.5 dB".into()),
+        ));
+        let rev = builder.metadata();
+        let (lkfs, peak) = extract_replaygain_revision(&rev);
+        assert_eq!(peak, Some(0.8125));
+        assert!((lkfs.unwrap() - (-13.5)).abs() < 1e-4);
     }
 }

@@ -39,3 +39,6 @@ axum.workspace = true
 chrono.workspace = true
 semver.workspace = true
 sha2.workspace = true
+
+[lints]
+workspace = true

@@ -169,6 +169,9 @@ fi
 uninstaller="$source_dir/uninstall.sh"
 if [[ ! -f $uninstaller && $local_mode == 1 && -n $repo ]]; then uninstaller="$repo/scripts/uninstall.sh"; fi
 [[ -f $uninstaller ]] || fail 'The payload does not contain uninstall.sh.'
+notices="$source_dir/THIRD_PARTY_NOTICES.md"
+if [[ ! -f $notices && $local_mode == 1 && -n $repo ]]; then notices="$repo/THIRD_PARTY_NOTICES.md"; fi
+[[ -f $notices ]] || fail 'The payload does not contain THIRD_PARTY_NOTICES.md.'
 
 icon="$source_dir/share/icons/hicolor/scalable/apps/ultrafastyt.svg"
 if [[ $local_mode == 1 && -n $repo && ! -f $icon ]]; then icon="$repo/ui/favicon.svg"; fi
@@ -285,6 +288,8 @@ else
 fi
 install -m 755 -- "$uninstaller" "$stage/uninstall.sh"
 mv -f -- "$stage/uninstall.sh" "$support_dir/uninstall.sh"
+install -m 644 -- "$notices" "$stage/THIRD_PARTY_NOTICES.md"
+mv -f -- "$stage/THIRD_PARTY_NOTICES.md" "$support_dir/THIRD_PARTY_NOTICES.md"
 if [[ -n $prefix ]]; then printf '%s\n' 'RustYouTubeMusic' > "$support_dir/.ultrafastyt-install"; fi
 
 if [[ $add_path == 1 && :$PATH: != *":$bin_dir:"* ]]; then

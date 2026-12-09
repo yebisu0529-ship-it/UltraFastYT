@@ -14,6 +14,7 @@
 //! - a `yt-dlp --cookies` fallback generated on the fly for signed-in
 //!   streams.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,7 +31,7 @@ const SAPISID_1P: &str = "__Secure-1PAPISID";
 const SAPISID_3P: &str = "__Secure-3PAPISID";
 
 /// One session cookie harvested by the caller's own sign-in flow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthCookie {
     pub name: String,
     pub value: String,
@@ -41,12 +42,35 @@ pub struct AuthCookie {
     pub expires: Option<i64>,
 }
 
+impl fmt::Debug for AuthCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCookie")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .field("secure", &self.secure)
+            .field("expires", &self.expires)
+            .finish()
+    }
+}
+
 /// The complete signed-in snapshot shared by every rytm client.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YouTubeAuthSession {
     pub cookies: Vec<AuthCookie>,
     /// InnerTube account index (`X-Goog-AuthUser`); almost always `0`.
     pub auth_user: u8,
+}
+
+impl fmt::Debug for YouTubeAuthSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YouTubeAuthSession")
+            .field("cookies", &self.cookies.len())
+            .field("authenticated", &self.is_authenticated())
+            .field("auth_user", &self.auth_user)
+            .finish()
+    }
 }
 
 /// Live, shareable auth slot: sign-in / sign-out writes it once and every
@@ -118,7 +142,8 @@ impl YouTubeAuthSession {
         }
         let cookie = self.cookie_header();
         if !cookie.is_empty() {
-            if let Ok(value) = HeaderValue::from_str(&cookie) {
+            if let Ok(mut value) = HeaderValue::from_str(&cookie) {
+                value.set_sensitive(true);
                 headers.insert(reqwest::header::COOKIE, value);
             }
         }
@@ -131,7 +156,8 @@ impl YouTubeAuthSession {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         if let Some(authorization) = self.sapisidhash_header(origin, unix_secs) {
-            if let Ok(value) = HeaderValue::from_str(&authorization) {
+            if let Ok(mut value) = HeaderValue::from_str(&authorization) {
+                value.set_sensitive(true);
                 headers.insert(reqwest::header::AUTHORIZATION, value);
             }
         }
@@ -630,6 +656,42 @@ mod tests {
                 .filter(|l| l.starts_with(".youtube.com\tTRUE\t/\tTRUE\t1800000000\tSAPISID"))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn debug_and_headers_redact_credentials() {
+        let secret = "super-secret-sapisid-sentinel-98765";
+        let cookie = host_cookie("SAPISID", secret, ".youtube.com");
+        let session = YouTubeAuthSession {
+            cookies: vec![cookie.clone()],
+            auth_user: 0,
+        };
+
+        for formatted in [
+            format!("{cookie:?}"),
+            format!("{cookie:#?}"),
+            format!("{session:?}"),
+            format!("{session:#?}"),
+        ] {
+            assert!(
+                !formatted.contains(secret),
+                "debug output leaked secret: {formatted}"
+            );
+        }
+
+        let mut headers = HeaderMap::new();
+        session.apply_auth_headers(&mut headers, "https://music.youtube.com");
+        let cookie_hdr = headers.get(reqwest::header::COOKIE).expect("cookie header");
+        let auth_hdr = headers
+            .get(reqwest::header::AUTHORIZATION)
+            .expect("authorization header");
+        assert!(cookie_hdr.is_sensitive());
+        assert!(auth_hdr.is_sensitive());
+        let map_debug = format!("{headers:?}");
+        assert!(
+            !map_debug.contains(secret),
+            "HeaderMap debug output leaked secret: {map_debug}"
         );
     }
 }

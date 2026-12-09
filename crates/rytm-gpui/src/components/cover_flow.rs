@@ -458,10 +458,7 @@ fn paint_line_path(
 }
 
 fn active_palette(app: &UltraFastApp) -> RytmThemePalette {
-    let playback = &app.store.playback;
-    let art = (playback.current_track.is_some() || playback.current_video.is_some())
-        .then_some(&playback.palette);
-    RytmThemePalette::resolve(&app.store.config, art)
+    app.active_palette()
 }
 
 pub fn render(

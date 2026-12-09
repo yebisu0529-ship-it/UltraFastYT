@@ -1326,6 +1326,7 @@ pub fn run_desktop(
                             album: current.album.clone(),
                             cover_url: current.cover_url.clone(),
                             duration_ms: current.duration_ms,
+                            ..Default::default()
                         };
                         let _ = smtc_ctrl.set_metadata(&md);
                     }
@@ -1584,6 +1585,10 @@ fn open_or_focus_login_window(
     };
     #[cfg(target_os = "macos")]
     let builder = WebViewBuilder::new().with_incognito(true);
+    let builder = builder
+        .with_devtools(false)
+        .with_navigation_handler(|url| is_allowed_login_nav_url(&url))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny);
     match build_platform_webview(builder.with_url(&login_url), &win) {
         Ok(wv) => {
             let win_id = win.id();
@@ -1621,6 +1626,67 @@ fn is_music_youtube_url(raw: &str) -> bool {
                 .map(|host| host.eq_ignore_ascii_case("music.youtube.com"))
         })
         .unwrap_or(false)
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn is_allowed_login_nav_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "accounts.google.com"
+            | "accounts.google.co.jp"
+            | "accounts.google.co.uk"
+            | "accounts.google.de"
+            | "accounts.google.fr"
+            | "accounts.google.ca"
+            | "accounts.google.com.au"
+            | "accounts.google.co.kr"
+            | "accounts.google.com.tw"
+            | "accounts.google.com.hk"
+            | "accounts.google.co.in"
+            | "accounts.google.com.br"
+            | "accounts.google.es"
+            | "accounts.google.it"
+            | "accounts.google.nl"
+            | "accounts.google.pl"
+            | "accounts.google.se"
+            | "accounts.youtube.com"
+            | "music.youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "consent.youtube.com"
+            | "consent.google.com"
+            | "myaccount.google.com"
+            | "gds.google.com"
+            | "ogs.google.com"
+    ) {
+        return true;
+    }
+    let is_google_or_yt_sub = host.ends_with(".youtube.com") || host.ends_with(".google.com");
+    if is_google_or_yt_sub {
+        let path = url.path().to_ascii_lowercase();
+        return path.starts_with("/signin")
+            || path.starts_with("/servicelogin")
+            || path.starts_with("/checkcookie")
+            || path.starts_with("/challenge")
+            || path.starts_with("/o/oauth2")
+            || path.starts_with("/v3/signin")
+            || path.contains("consent");
+    }
+    false
 }
 
 #[cfg(feature = "desktop")]
@@ -2508,5 +2574,28 @@ mod tests {
         .expect_err("headless run_desktop must return guidance");
         assert!(err.contains("--web"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_login_nav_url_enforces_https_and_auth_allowlist() {
+        assert!(is_allowed_login_nav_url("about:blank"));
+        assert!(is_allowed_login_nav_url(
+            "https://accounts.google.com/ServiceLogin?service=youtube"
+        ));
+        assert!(is_allowed_login_nav_url("https://accounts.google.co.jp/v3/signin"));
+        assert!(is_allowed_login_nav_url("https://music.youtube.com/"));
+        assert!(is_allowed_login_nav_url("https://consent.youtube.com/m?continue=1"));
+        assert!(is_allowed_login_nav_url("https://myaccount.google.com/"));
+        assert!(is_allowed_login_nav_url("https://foo.google.com/ServiceLogin"));
+
+        assert!(!is_allowed_login_nav_url("http://accounts.google.com/ServiceLogin"));
+        assert!(!is_allowed_login_nav_url("file:///etc/passwd"));
+        assert!(!is_allowed_login_nav_url("javascript:alert(1)"));
+        assert!(!is_allowed_login_nav_url("data:text/html,<h1>x</h1>"));
+        assert!(!is_allowed_login_nav_url("https://evil.example/accounts.google.com"));
+        assert!(!is_allowed_login_nav_url("https://accounts.google.com@evil.example/"));
+        assert!(!is_allowed_login_nav_url("https://accounts.google.evil/signin"));
+        assert!(!is_allowed_login_nav_url("https://accounts.google.a.b/signin"));
+        assert!(!is_allowed_login_nav_url("https://docs.google.com/document/d/1"));
     }
 }

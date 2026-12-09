@@ -114,6 +114,7 @@ pub struct RytmHttpClient {
     local_http: reqwest::Client,
     allowed_local_origin: Option<String>,
     cache: Arc<Mutex<ImageCache>>,
+    disk_cache: Option<Arc<rytm_db::ArtworkCache>>,
     fetch_semaphore: Arc<Semaphore>,
     #[cfg(test)]
     allow_loopback_external_for_test: bool,
@@ -121,6 +122,14 @@ pub struct RytmHttpClient {
 
 impl RytmHttpClient {
     pub fn new(runtime: Handle, local_base_url: &str) -> Result<Self> {
+        Self::with_disk_cache(runtime, local_base_url, None)
+    }
+
+    pub fn with_disk_cache(
+        runtime: Handle,
+        local_base_url: &str,
+        disk_cache: Option<Arc<rytm_db::ArtworkCache>>,
+    ) -> Result<Self> {
         let allowed_local_origin = parse_local_origin(local_base_url);
         let external_http = Self::upstream_client()?;
         let external_no_redirects = client_builder()
@@ -137,6 +146,7 @@ impl RytmHttpClient {
             local_http,
             allowed_local_origin,
             cache: Arc::new(Mutex::new(ImageCache::new(MAX_CACHE_BYTES, MAX_ENTRIES))),
+            disk_cache,
             fetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_FETCHES)),
             #[cfg(test)]
             allow_loopback_external_for_test: false,
@@ -145,6 +155,14 @@ impl RytmHttpClient {
 
     #[cfg(test)]
     fn new_for_external_test(runtime: Handle) -> Result<Self> {
+        Self::new_for_external_test_with_disk_cache(runtime, None)
+    }
+
+    #[cfg(test)]
+    fn new_for_external_test_with_disk_cache(
+        runtime: Handle,
+        disk_cache: Option<Arc<rytm_db::ArtworkCache>>,
+    ) -> Result<Self> {
         let external_http = client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -161,6 +179,7 @@ impl RytmHttpClient {
             local_http,
             allowed_local_origin: None,
             cache: Arc::new(Mutex::new(ImageCache::new(MAX_CACHE_BYTES, MAX_ENTRIES))),
+            disk_cache,
             fetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_FETCHES)),
             allow_loopback_external_for_test: true,
         })
@@ -212,6 +231,27 @@ impl RytmHttpClient {
             let mut res = Response::new(image.bytes.into());
             *res.headers_mut() = image.headers;
             return Ok(res);
+        }
+        if cacheable && let Some(disk) = self.disk_cache.clone() {
+            let url_key = url.to_string();
+            if let Ok(Some((content_type, raw_bytes))) =
+                self.runtime.spawn_blocking(move || disk.get(&url_key)).await
+                && let Ok(ct_header) = HeaderValue::from_str(&content_type)
+            {
+                let mut hit_headers = HeaderMap::new();
+                hit_headers.insert(header::CONTENT_TYPE, ct_header);
+                let shared_bytes = Bytes::from(raw_bytes);
+                self.cache.lock().insert(
+                    url.clone(),
+                    CachedImage {
+                        headers: hit_headers.clone(),
+                        bytes: shared_bytes.clone(),
+                    },
+                );
+                let mut res = Response::new(shared_bytes.into());
+                *res.headers_mut() = hit_headers;
+                return Ok(res);
+            }
         }
 
         let mut request = reqwest::Request::new(parts.method, url.clone());
@@ -274,6 +314,18 @@ impl RytmHttpClient {
             headers = updated_headers;
         }
         if can_store {
+            if let Some(disk) = self.disk_cache.clone() {
+                let url_key = url.to_string();
+                let content_type = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let bytes_for_disk = bytes.clone();
+                self.runtime.spawn_blocking(move || {
+                    disk.put(&url_key, &content_type, &bytes_for_disk);
+                });
+            }
             self.cache.lock().insert(
                 url,
                 CachedImage {
@@ -1543,6 +1595,81 @@ mod tests {
             assert!(read_response(resp2, 15).await.is_err());
 
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn disk_artwork_cache_serves_validated_bytes_across_client_restarts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 0, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let expected_png = png.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(
+            rytm_db::ArtworkCache::with_default_cap(dir.path().join("artwork_cache")).unwrap(),
+        );
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_server = Arc::clone(&hits);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&png).await.unwrap();
+            });
+
+            let url = format!("http://{addr}/cover.png");
+            let client1 = RytmHttpClient::new_for_external_test_with_disk_cache(
+                Handle::current(),
+                Some(Arc::clone(&disk)),
+            )
+            .unwrap();
+            let resp1 = client1.get(&url, AsyncBody::empty(), true).await.unwrap();
+            assert_eq!(resp1.status(), StatusCode::OK);
+            let mut body1 = Vec::new();
+            resp1.into_body().read_to_end(&mut body1).await.unwrap();
+            assert_eq!(body1, expected_png);
+            server.await.unwrap();
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            for _ in 0..100 {
+                if disk.get(&url).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(disk.get(&url).is_some(), "disk artwork entry should persist");
+
+            let client2 =
+                RytmHttpClient::new_for_external_test_with_disk_cache(Handle::current(), Some(disk))
+                    .unwrap();
+            let resp2 = client2.get(&url, AsyncBody::empty(), true).await.unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            assert_eq!(
+                resp2.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("image/png")
+            );
+            let mut body2 = Vec::new();
+            resp2.into_body().read_to_end(&mut body2).await.unwrap();
+            assert_eq!(body2, expected_png);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
         });
     }
 }

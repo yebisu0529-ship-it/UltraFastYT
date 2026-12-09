@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rytm-core.workspace = true
+rytm-db.workspace = true
 rytm-server.workspace = true
 rytm-win = { workspace = true, features = ["desktop"] }
 gpui.workspace = true
@@ -36,3 +37,9 @@ windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -79,6 +79,8 @@ struct LyricsOvhResponse {
 /// One LRCLIB hit (used by both `/api/get` and `/api/search`).
 #[derive(Debug, Deserialize)]
 struct LrclibHit {
+    #[serde(default, rename = "trackName")]
+    track_name: Option<String>,
     #[serde(rename = "syncedLyrics")]
     synced_lyrics: Option<String>,
     #[serde(rename = "plainLyrics")]
@@ -86,6 +88,8 @@ struct LrclibHit {
     /// Track length in whole seconds; absent on some responses.
     #[serde(default)]
     duration: Option<f64>,
+    #[serde(default)]
+    instrumental: Option<bool>,
 }
 
 /// Parse an `.lrc` document into chronologically sorted [`LyricLine`]s.
@@ -950,6 +954,7 @@ pub struct LyricsClient {
     http: reqwest::Client,
     base_url: String,
     lyrics_ovh_base_url: String,
+    cooldown: std::sync::Arc<crate::request_policy::HostCooldown>,
 }
 
 impl LyricsClient {
@@ -959,6 +964,7 @@ impl LyricsClient {
             http,
             base_url: LRCLIB_BASE.to_string(),
             lyrics_ovh_base_url: LYRICS_OVH_BASE.to_string(),
+            cooldown: std::sync::Arc::new(crate::request_policy::HostCooldown::new()),
         }
     }
 
@@ -999,6 +1005,7 @@ impl LyricsClient {
         //    seconds, as the API expects, and omitted when unknown.
         let duration_secs = duration_ms / 1000;
         if let Some(hit) = self.get_lookup(title, artist, duration_secs).await
+            && !has_version_mismatch(title, &hit)
             && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
         {
             return Ok(bundle);
@@ -1014,6 +1021,7 @@ impl LyricsClient {
             && let Some(hit) = self
                 .get_lookup(&clean_title, &clean_artist, duration_secs)
                 .await
+            && !has_version_mismatch(title, &hit)
             && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
         {
             return Ok(bundle);
@@ -1024,7 +1032,7 @@ impl LyricsClient {
         let query = format!("{clean_artist} {clean_title}").trim().to_string();
         if !query.is_empty() {
             let hits = self.search_hits(&query).await?;
-            if let Some(hit) = pick_best_hit(&hits, duration_secs)
+            if let Some(hit) = pick_best_hit(&hits, title, duration_secs)
                 && let Some(bundle) = bundle_from_hit(track_id, hit, "lrclib:search")
             {
                 return Ok(bundle);
@@ -1037,7 +1045,7 @@ impl LyricsClient {
         //    title).
         if !clean_title.is_empty() && query != clean_title {
             let hits = self.search_hits(&clean_title).await?;
-            if let Some(hit) = pick_title_only_hit(&hits, duration_secs)
+            if let Some(hit) = pick_title_only_hit(&hits, title, duration_secs)
                 && let Some(bundle) = bundle_from_hit(track_id, hit, "lrclib:search")
             {
                 return Ok(bundle);
@@ -1074,10 +1082,19 @@ impl LyricsClient {
             urlencoding::encode(&clean_artist),
             urlencoding::encode(&clean_title)
         );
+        let cooldown_key = crate::request_policy::cooldown_key_for_url(&url);
+        if cooldown_key
+            .as_deref()
+            .and_then(|key| self.cooldown.remaining(key))
+            .is_some()
+        {
+            tracing::debug!("lyrics.ovh skipped during Retry-After cooldown");
+            return Ok(None);
+        }
 
         match self
             .http
-            .get(url)
+            .get(&url)
             .header(USER_AGENT, USER_AGENT_VALUE)
             .timeout(LYRICS_OVH_TIMEOUT)
             .send()
@@ -1092,12 +1109,16 @@ impl LyricsClient {
                             .lyrics
                             .map(|raw| raw.replace("\r\n", "\n").trim().to_string())
                             .filter(|s| !s.is_empty());
-                        Ok(plain.map(|text| LyricsBundle {
-                            track_id: track_id.to_string(),
-                            synced: false,
-                            source: "lyrics.ovh".to_string(),
-                            lines: Vec::new(),
-                            plain: Some(text),
+                        Ok(plain.and_then(|text| {
+                            let mut bundle = LyricsBundle {
+                                track_id: track_id.to_string(),
+                                synced: false,
+                                source: "lyrics.ovh".to_string(),
+                                lines: Vec::new(),
+                                plain: Some(text),
+                            };
+                            bundle.sanitize();
+                            bundle.plain.is_some().then_some(bundle)
                         }))
                     }
                     Err(err) => {
@@ -1107,6 +1128,12 @@ impl LyricsClient {
                 }
             }
             Ok(response) => {
+                record_response_cooldown(
+                    &self.cooldown,
+                    cooldown_key.as_deref(),
+                    response.status().as_u16(),
+                    response.headers(),
+                );
                 tracing::debug!(status = %response.status(), "lyrics.ovh miss");
                 Ok(None)
             }
@@ -1129,9 +1156,20 @@ impl LyricsClient {
             params.push(("duration", duration_secs.to_string()));
         }
 
+        let url = format!("{}/api/get", self.base_url);
+        let cooldown_key = crate::request_policy::cooldown_key_for_url(&url);
+        if cooldown_key
+            .as_deref()
+            .and_then(|key| self.cooldown.remaining(key))
+            .is_some()
+        {
+            tracing::debug!("lrclib /api/get skipped during Retry-After cooldown");
+            return None;
+        }
+
         match self
             .http
-            .get(format!("{}/api/get", self.base_url))
+            .get(&url)
             .header(USER_AGENT, USER_AGENT_VALUE)
             .query(&params)
             .timeout(GET_TIMEOUT)
@@ -1140,7 +1178,7 @@ impl LyricsClient {
         {
             Ok(response) if response.status().is_success() => {
                 match read_bounded_json::<LrclibHit>(response, MAX_LYRICS_RESPONSE_BYTES).await {
-                    Ok(hit) => lrclib_hit_score(&hit, duration_secs, 6.0, 15.0, true)
+                    Ok(hit) => lrclib_hit_score(&hit, title, duration_secs, 6.0, 15.0, true)
                         .is_some()
                         .then_some(hit),
                     Err(err) => {
@@ -1150,6 +1188,12 @@ impl LyricsClient {
                 }
             }
             Ok(response) => {
+                record_response_cooldown(
+                    &self.cooldown,
+                    cooldown_key.as_deref(),
+                    response.status().as_u16(),
+                    response.headers(),
+                );
                 tracing::debug!(status = %response.status(), "lrclib /api/get miss");
                 None
             }
@@ -1164,9 +1208,20 @@ impl LyricsClient {
     /// miss (non-success status, unparsable body) degrades to an empty hit
     /// list.
     async fn search_hits(&self, query: &str) -> Result<Vec<LrclibHit>> {
+        let url = format!("{}/api/search", self.base_url);
+        let cooldown_key = crate::request_policy::cooldown_key_for_url(&url);
+        if cooldown_key
+            .as_deref()
+            .and_then(|key| self.cooldown.remaining(key))
+            .is_some()
+        {
+            tracing::debug!("lrclib /api/search skipped during Retry-After cooldown");
+            return Ok(Vec::new());
+        }
+
         match self
             .http
-            .get(format!("{}/api/search", self.base_url))
+            .get(&url)
             .header(USER_AGENT, USER_AGENT_VALUE)
             .query(&[("q", query)])
             .timeout(SEARCH_TIMEOUT)
@@ -1184,6 +1239,12 @@ impl LyricsClient {
                 }
             }
             Ok(response) => {
+                record_response_cooldown(
+                    &self.cooldown,
+                    cooldown_key.as_deref(),
+                    response.status().as_u16(),
+                    response.headers(),
+                );
                 tracing::debug!(status = %response.status(), "lrclib /api/search miss");
                 Ok(Vec::new())
             }
@@ -1195,6 +1256,24 @@ impl LyricsClient {
     }
 }
 
+fn record_response_cooldown(
+    cooldown: &crate::request_policy::HostCooldown,
+    host_key: Option<&str>,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) {
+    let Some(host) = host_key else {
+        return;
+    };
+    let explicit = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| crate::request_policy::parse_retry_after(v, std::time::SystemTime::now()));
+    if status == 429 || (status == 503 && explicit.is_some()) {
+        cooldown.record_retry_after(host, explicit.unwrap_or(std::time::Duration::from_secs(5)));
+    }
+}
+
 /// Turn an LRCLIB hit into a [`LyricsBundle`], preferring synced lyrics and
 /// falling back to plain text. `None` when the hit carries no usable lyrics.
 fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<LyricsBundle> {
@@ -1202,7 +1281,7 @@ fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<Lyri
         if !lrc.trim().is_empty() {
             let lines = parse_lrc(lrc);
             if !lines.is_empty() {
-                return Some(LyricsBundle {
+                let mut bundle = LyricsBundle {
                     track_id: track_id.to_string(),
                     synced: true,
                     source: source.to_string(),
@@ -1211,7 +1290,11 @@ fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<Lyri
                         .plain_lyrics
                         .clone()
                         .filter(|plain| !plain.trim().is_empty()),
-                });
+                };
+                bundle.sanitize();
+                if !bundle.lines.is_empty() || bundle.plain.is_some() {
+                    return Some(bundle);
+                }
             }
         }
     }
@@ -1219,24 +1302,87 @@ fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<Lyri
     hit.plain_lyrics
         .as_deref()
         .filter(|plain| !plain.trim().is_empty())
-        .map(|plain| LyricsBundle {
-            track_id: track_id.to_string(),
-            synced: false,
-            source: source.to_string(),
-            lines: Vec::new(),
-            plain: Some(plain.to_string()),
+        .and_then(|plain| {
+            let mut bundle = LyricsBundle {
+                track_id: track_id.to_string(),
+                synced: false,
+                source: source.to_string(),
+                lines: Vec::new(),
+                plain: Some(plain.to_string()),
+            };
+            bundle.sanitize();
+            bundle.plain.is_some().then_some(bundle)
         })
+}
+
+const QUAL_ACOUSTIC: u8 = 1 << 0;
+const QUAL_LIVE: u8 = 1 << 1;
+const QUAL_REMIX: u8 = 1 << 2;
+const QUAL_INSTRUMENTAL: u8 = 1 << 3;
+const QUAL_KARAOKE: u8 = 1 << 4;
+const QUAL_SPED_UP: u8 = 1 << 5;
+const QUAL_SLOWED: u8 = 1 << 6;
+
+/// Extract version qualifier flags (`acoustic`, `live`, `remix`, `instrumental`,
+/// `karaoke`, `sped up`, `slowed`) using ASCII word boundaries.
+fn version_qualifier_flags(text: &str) -> u8 {
+    let lower = text.to_ascii_lowercase();
+    let mut flags = 0u8;
+    let mut prev = "";
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        match token {
+            "acoustic" => flags |= QUAL_ACOUSTIC,
+            "live" => flags |= QUAL_LIVE,
+            "remix" => flags |= QUAL_REMIX,
+            "instrumental" => flags |= QUAL_INSTRUMENTAL,
+            "karaoke" => flags |= QUAL_KARAOKE,
+            "slowed" => flags |= QUAL_SLOWED,
+            "up" if prev == "sped" => flags |= QUAL_SPED_UP,
+            _ => {}
+        }
+        prev = token;
+    }
+    flags
+}
+
+/// Reject hits that introduce an unwanted version qualifier (or instrumental flag)
+/// absent from the query title, or lack a qualifier explicitly present in the query
+/// when the hit exposes `trackName`.
+fn has_version_mismatch(query_title: &str, hit: &LrclibHit) -> bool {
+    let query_flags = version_qualifier_flags(query_title);
+    let mut hit_flags = hit
+        .track_name
+        .as_deref()
+        .map(version_qualifier_flags)
+        .unwrap_or(0);
+    if hit.instrumental == Some(true) {
+        hit_flags |= QUAL_INSTRUMENTAL;
+    }
+    if (hit_flags & !query_flags) != 0 {
+        return true;
+    }
+    hit.track_name.is_some() && (query_flags & !hit_flags) != 0
 }
 
 /// Pick the best hit from a search response, preferring:
 /// 1. synced lyrics closest to `duration_secs` (tiers: ±2.5s, ±6.0s, ±15.0s, unknown),
 /// 2. plain lyrics closest to `duration_secs` (tiers: ±2.5s, ±6.0s, ±15.0s, unknown).
 ///
-/// Hits drifting more than ±15s from a known `duration_secs` are rejected.
+/// Hits drifting more than ±15s from a known `duration_secs`, or carrying
+/// mismatched version qualifiers, are rejected.
 /// Without a track duration, any usable synced lyric beats plain text.
-fn pick_best_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&LrclibHit> {
+fn pick_best_hit<'a>(
+    hits: &'a [LrclibHit],
+    query_title: &str,
+    duration_secs: u64,
+) -> Option<&'a LrclibHit> {
     hits.iter()
-        .filter_map(|hit| lrclib_hit_score(hit, duration_secs, 6.0, 15.0, true).map(|k| (hit, k)))
+        .filter_map(|hit| {
+            lrclib_hit_score(hit, query_title, duration_secs, 6.0, 15.0, true).map(|k| (hit, k))
+        })
         .min_by_key(|&(_, key)| key)
         .map(|(hit, _)| hit)
 }
@@ -1244,12 +1390,18 @@ fn pick_best_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&LrclibHit> {
 /// Pick a hit from a title-only search. Such a query matches too broadly,
 /// so a hit is only accepted when its duration agrees with the track within
 /// ±10s; without a track duration, fall back to the regular ranking.
-fn pick_title_only_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&LrclibHit> {
+fn pick_title_only_hit<'a>(
+    hits: &'a [LrclibHit],
+    query_title: &str,
+    duration_secs: u64,
+) -> Option<&'a LrclibHit> {
     if duration_secs == 0 {
-        return pick_best_hit(hits, 0);
+        return pick_best_hit(hits, query_title, 0);
     }
     hits.iter()
-        .filter_map(|hit| lrclib_hit_score(hit, duration_secs, 10.0, 10.0, false).map(|k| (hit, k)))
+        .filter_map(|hit| {
+            lrclib_hit_score(hit, query_title, duration_secs, 10.0, 10.0, false).map(|k| (hit, k))
+        })
         .min_by_key(|&(_, key)| key)
         .map(|(hit, _)| hit)
 }
@@ -1265,11 +1417,15 @@ fn pick_title_only_hit(hits: &[LrclibHit], duration_secs: u64) -> Option<&Lrclib
 /// - Tier 7: usable plain + duration unknown (when `allow_unknown_duration`)
 fn lrclib_hit_score(
     hit: &LrclibHit,
+    query_title: &str,
     duration_secs: u64,
     mid_tolerance_secs: f64,
     max_tolerance_secs: f64,
     allow_unknown_duration: bool,
 ) -> Option<(u8, u64)> {
+    if has_version_mismatch(query_title, hit) {
+        return None;
+    }
     let is_synced = if has_usable_synced(hit) {
         true
     } else if has_usable_plain(hit) {
@@ -1333,9 +1489,11 @@ mod tests {
     /// Build a search/get hit with an optional synced/plain body and length.
     fn hit_with(synced: Option<&str>, plain: Option<&str>, duration: Option<f64>) -> LrclibHit {
         LrclibHit {
+            track_name: None,
             synced_lyrics: synced.map(str::to_string),
             plain_lyrics: plain.map(str::to_string),
             duration,
+            instrumental: None,
         }
     }
 
@@ -1510,7 +1668,7 @@ mod tests {
         assert_eq!(bundle.lines[0].text, "夜に");
         assert_eq!(bundle.lines[0].time_ms, 1_000);
         assert_eq!(bundle.lines[0].end_ms, Some(3_500));
-        assert_eq!(bundle.plain.as_deref(), Some("夜に\n駆ける\n"));
+        assert_eq!(bundle.plain.as_deref(), Some("夜に\n駆ける"));
     }
 
     #[tokio::test]
@@ -1688,7 +1846,7 @@ mod tests {
             hit_with(Some("[00:01.00]synced"), None, Some(305.0)),
             hit_with(Some("[00:01.00]other"), None, Some(400.0)),
         ];
-        let best = pick_best_hit(&hits, 300).unwrap();
+        let best = pick_best_hit(&hits, "", 300).unwrap();
         assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]synced"));
 
         // Without a track duration, any synced hit still beats plain text.
@@ -1696,20 +1854,20 @@ mod tests {
             hit_with(None, Some("plain"), None),
             hit_with(Some("[00:01.00]synced"), None, None),
         ];
-        assert!(pick_best_hit(&hits, 0).unwrap().synced_lyrics.is_some());
+        assert!(pick_best_hit(&hits, "", 0).unwrap().synced_lyrics.is_some());
     }
 
     #[test]
     fn search_ranking_falls_back_to_duration_matched_plain() {
         let hits = vec![hit_with(None, Some("plain"), Some(302.0))];
-        let best = pick_best_hit(&hits, 300).unwrap();
+        let best = pick_best_hit(&hits, "", 300).unwrap();
         assert_eq!(best.plain_lyrics.as_deref(), Some("plain"));
 
         let hits = vec![
             hit_with(None, Some("plain"), Some(300.0)),
             hit_with(Some("[00:01.00]synced"), None, Some(305.0)),
         ];
-        assert!(pick_best_hit(&hits, 300).unwrap().synced_lyrics.is_some());
+        assert!(pick_best_hit(&hits, "", 300).unwrap().synced_lyrics.is_some());
     }
 
     #[test]
@@ -1718,14 +1876,17 @@ mod tests {
             hit_with(Some("[00:01.00]synced"), None, Some(315.1)),
             hit_with(None, Some("plain"), Some(284.9)),
         ];
-        assert!(pick_best_hit(&hits, 300).is_none());
+        assert!(pick_best_hit(&hits, "", 300).is_none());
 
         let hits = [
             hit_with(Some("[00:01.00]synced"), None, Some(999.0)),
             hit_with(None, Some("plain"), None),
         ];
         assert_eq!(
-            pick_best_hit(&hits, 300).unwrap().plain_lyrics.as_deref(),
+            pick_best_hit(&hits, "", 300)
+                .unwrap()
+                .plain_lyrics
+                .as_deref(),
             Some("plain")
         );
     }
@@ -1736,16 +1897,16 @@ mod tests {
             hit_with(None, Some("plain"), Some(999.0)),
             hit_with(Some("[00:01.00]synced"), None, Some(254.0)),
         ];
-        let best = pick_title_only_hit(&hits, 254).unwrap();
+        let best = pick_title_only_hit(&hits, "", 254).unwrap();
         assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]synced"));
 
         // Nothing within ±10s: reject everything, even synced lyrics.
         let hits = vec![hit_with(Some("[00:01.00]synced"), None, Some(999.0))];
-        assert!(pick_title_only_hit(&hits, 254).is_none());
+        assert!(pick_title_only_hit(&hits, "", 254).is_none());
 
         // Unknown track duration: fall back to the regular ranking.
         let hits = vec![hit_with(None, Some("plain"), None)];
-        let best = pick_title_only_hit(&hits, 0).unwrap();
+        let best = pick_title_only_hit(&hits, "", 0).unwrap();
         assert_eq!(best.plain_lyrics.as_deref(), Some("plain"));
     }
 
@@ -1755,21 +1916,21 @@ mod tests {
             hit_with(Some("[00:01.00]mid"), None, Some(305.0)),
             hit_with(Some("[00:01.00]exact"), None, Some(300.5)),
         ];
-        let best = pick_best_hit(&hits, 300).unwrap();
+        let best = pick_best_hit(&hits, "", 300).unwrap();
         assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]exact"));
 
         let same_tier = vec![
             hit_with(Some("[00:01.00]2s-off"), None, Some(302.0)),
             hit_with(Some("[00:01.00]0.5s-off"), None, Some(300.5)),
         ];
-        let best = pick_best_hit(&same_tier, 300).unwrap();
+        let best = pick_best_hit(&same_tier, "", 300).unwrap();
         assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]0.5s-off"));
 
         let title_hits = vec![
             hit_with(Some("[00:01.00]far"), None, Some(308.0)),
             hit_with(Some("[00:01.00]near"), None, Some(301.0)),
         ];
-        let best = pick_title_only_hit(&title_hits, 300).unwrap();
+        let best = pick_title_only_hit(&title_hits, "", 300).unwrap();
         assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]near"));
     }
 
@@ -2023,8 +2184,124 @@ mod tests {
             hit_with(Some("[00:01.00]unknown-synced"), None, None),
             hit_with(None, Some("exact-plain"), Some(300.5)),
         ];
-        let best = pick_best_hit(&hits, 300).unwrap();
+        let best = pick_best_hit(&hits, "", 300).unwrap();
         assert_eq!(best.plain_lyrics.as_deref(), Some("exact-plain"));
+    }
+
+    #[test]
+    fn lyrics_bundle_sanitize_enforces_limits_control_chars_and_monotonicity() {
+        let long_text = "a".repeat(800);
+        let mut many_words = Some(
+            (0..120)
+                .map(|i| rytm_core::types::LyricWord {
+                    start_ms: if i % 2 == 0 { 5_000 } else { 4_000 },
+                    end_ms: Some(3_000),
+                    text: format!("w{i}\x07"),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut lines = Vec::new();
+        for idx in 0..1_050 {
+            lines.push(LyricLine {
+                time_ms: if idx == 0 { 2_000 } else { 1_000 },
+                end_ms: Some(500),
+                text: if idx == 0 {
+                    format!("{long_text}\x00\x1b[31m")
+                } else {
+                    format!("Line {idx}\t\x08")
+                },
+                translation: None,
+                words: if idx == 0 {
+                    many_words.take().unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        let mut bundle = LyricsBundle {
+            track_id: "t".to_string(),
+            synced: true,
+            source: "lrclib".to_string(),
+            lines,
+            plain: Some(format!("Hello\x00\nWorld\x1b{}", "z".repeat(200_000))),
+        };
+        bundle.sanitize();
+
+        assert_eq!(bundle.lines.len(), 1_000);
+        assert!(bundle.lines[0].text.chars().count() <= 500);
+        assert!(!bundle.lines[0].text.contains('\x00'));
+        assert!(!bundle.lines[0].text.contains('\x1b'));
+        assert_eq!(bundle.lines[0].words.len(), 100);
+        assert!(bundle.lines[1].time_ms >= bundle.lines[0].time_ms);
+        assert_eq!(bundle.lines[0].end_ms, Some(bundle.lines[0].time_ms));
+        assert!(bundle.lines[0].words[1].start_ms >= bundle.lines[0].words[0].start_ms);
+        let plain = bundle.plain.as_deref().unwrap();
+        assert!(!plain.contains('\x00'));
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains('\n'));
+    }
+
+    #[test]
+    fn pick_best_hit_rejects_version_qualifier_mismatches() {
+        let studio_hit = LrclibHit {
+            track_name: Some("Midnight Song".to_string()),
+            synced_lyrics: Some("[00:01.00]studio".to_string()),
+            plain_lyrics: None,
+            duration: Some(200.0),
+            instrumental: Some(false),
+        };
+        let remix_hit = LrclibHit {
+            track_name: Some("Midnight Song (Club Remix)".to_string()),
+            synced_lyrics: Some("[00:01.00]remix".to_string()),
+            plain_lyrics: None,
+            duration: Some(200.0),
+            instrumental: None,
+        };
+        let instrumental_hit = LrclibHit {
+            track_name: Some("Midnight Song".to_string()),
+            synced_lyrics: Some("[00:01.00]la la".to_string()),
+            plain_lyrics: None,
+            duration: Some(200.0),
+            instrumental: Some(true),
+        };
+        for qualifier in [
+            "Acoustic",
+            "Live",
+            "Remix",
+            "Instrumental",
+            "Karaoke",
+            "Sped Up",
+            "Slowed",
+        ] {
+            let qualified = LrclibHit {
+                track_name: Some(format!("Midnight Song ({qualifier})")),
+                synced_lyrics: Some("[00:01.00]variant".to_string()),
+                plain_lyrics: None,
+                duration: Some(200.0),
+                instrumental: None,
+            };
+            assert!(
+                pick_best_hit(&[qualified], "Midnight Song", 200).is_none(),
+                "expected {qualifier} hit to be rejected for plain studio query"
+            );
+        }
+        assert!(pick_best_hit(&[instrumental_hit], "Midnight Song", 200).is_none());
+
+        let binding = [remix_hit, studio_hit];
+        let picks_studio = pick_best_hit(&binding, "Midnight Song", 200).unwrap();
+        assert_eq!(picks_studio.synced_lyrics.as_deref(), Some("[00:01.00]studio"));
+
+        let acoustic_hit = LrclibHit {
+            track_name: Some("Midnight Song (Acoustic Version)".to_string()),
+            synced_lyrics: Some("[00:01.00]acoustic".to_string()),
+            plain_lyrics: None,
+            duration: Some(200.0),
+            instrumental: None,
+        };
+        assert!(
+            pick_best_hit(&[acoustic_hit], "Midnight Song (Acoustic)", 200).is_some(),
+            "matching acoustic qualifier should be accepted"
+        );
     }
 
     #[test]

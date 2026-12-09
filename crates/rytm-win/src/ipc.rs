@@ -33,6 +33,85 @@ use rytm_core::AppAxis;
 
 use crate::error::{WinError, WinResult};
 
+/// Held by the primary running KODAMA instance so concurrent launches wait and
+/// forward commands cleanly without racing startup.
+#[derive(Debug)]
+pub struct InstanceGuard {
+    #[cfg(windows)]
+    mutex_handle: isize,
+    #[cfg(not(windows))]
+    _lock_file: std::fs::File,
+}
+
+impl InstanceGuard {
+    /// Claims the per-`data_dir` single-instance lock. Returns `Ok(Some(guard))`
+    /// if this process owns the lock, or `Ok(None)` if another process already
+    /// holds it.
+    pub fn claim(data_dir: &Path) -> WinResult<Option<Self>> {
+        crate::dpapi::ensure_private_dir(data_dir)?;
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+
+        #[cfg(windows)]
+        {
+            use sha2::{Digest as _, Sha256};
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+            use windows::Win32::System::Threading::CreateMutexW;
+
+            let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+            let mut prefix = String::with_capacity(16);
+            for byte in &digest[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(prefix, "{byte:02x}");
+            }
+            let name = format!("Local\\UltraFastYT-{prefix}");
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+                .map_err(|e| WinError::Ipc(format!("CreateMutexW failed: {e}")))?;
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Ok(None);
+            }
+            Ok(Some(Self {
+                mutex_handle: handle.0 as isize,
+            }))
+        }
+
+        #[cfg(not(windows))]
+        {
+            let lock_path = canonical.join("instance.lock");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&lock_path)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(Self { _lock_file: file })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(err)) => Err(WinError::Io(err)),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if self.mutex_handle != 0 {
+            let handle = windows::Win32::Foundation::HANDLE(self.mutex_handle as *mut _);
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+            self.mutex_handle = 0;
+        }
+    }
+}
+
 /// Hard cap on `<data_dir>/instance.json` before parsing into memory.
 const MAX_INSTANCE_INFO_BYTES: u64 = 16 * 1024;
 /// Hard cap on the `/cli` JSON reply body before parsing.
@@ -495,6 +574,30 @@ mod tests {
             read_instance_info(&dir).expect("read after cleanup").is_none(),
             "stale instance.json must be removed"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_guard_excludes_second_claim_until_dropped() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-instance-guard-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let first = InstanceGuard::claim(&dir)
+            .expect("first claim succeeds")
+            .expect("first caller owns lock");
+        let second = InstanceGuard::claim(&dir).expect("second claim returns Ok");
+        assert!(second.is_none(), "second concurrent claim must return None");
+
+        drop(first);
+        let third = InstanceGuard::claim(&dir)
+            .expect("third claim succeeds after drop")
+            .expect("lock available once first guard drops");
+        drop(third);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

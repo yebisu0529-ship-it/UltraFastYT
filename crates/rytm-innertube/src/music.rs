@@ -64,6 +64,7 @@ pub struct MusicClient {
     http: reqwest::Client,
     hl: String,
     gl: String,
+    api_base: String,
     /// Live sign-in slot; shared with the other rytm clients when wired
     /// through [`crate::client::InnerTubeClient`].
     auth: SharedAuth,
@@ -91,9 +92,16 @@ impl MusicClient {
             http,
             hl,
             gl,
+            api_base: API_BASE.to_string(),
             auth,
             is_premium: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_api_base(mut self, base: impl Into<String>) -> Self {
+        self.api_base = base.into().trim_end_matches('/').to_string();
+        self
     }
 
     /// Replace the live auth session (sign-in / sign-out). Signing out also
@@ -217,7 +225,7 @@ impl MusicClient {
         };
         innertube_post(
             &self.http,
-            API_BASE,
+            &self.api_base,
             API_KEY,
             &self.headers(),
             endpoint,
@@ -665,12 +673,38 @@ impl MusicClient {
     }
 
     /// Playlists saved or created by the signed-in user
-    /// (`browseId: FEmusic_liked_playlists`).
+    /// (`browseId: FEmusic_liked_playlists`), following continuation tokens with
+    /// deduplication and cycle/page bounds.
     pub async fn library_playlists(&self) -> Result<Vec<MusicShelfPlaylist>> {
-        let root = self
+        const MAX_PLAYLIST_PAGES: usize = 20;
+        let first = self
             .post("browse", json!({ "browseId": "FEmusic_liked_playlists" }))
             .await?;
-        Ok(parse_library_playlists(&root))
+        let (mut playlists, mut next_token) = parse_library_playlists_page(&first);
+
+        let mut seen_ids: std::collections::HashSet<String> =
+            playlists.iter().map(|p| p.id.clone()).collect();
+        let mut seen_tokens = std::collections::HashSet::new();
+
+        for _ in 1..MAX_PLAYLIST_PAGES {
+            let Some(token) = next_token.take() else {
+                break;
+            };
+            if !seen_tokens.insert(token.clone()) {
+                break;
+            }
+            let page = self
+                .post("browse", json!({ "continuation": token }))
+                .await?;
+            let (page_items, cont) = parse_library_playlists_page(&page);
+            for pl in page_items {
+                if seen_ids.insert(pl.id.clone()) {
+                    playlists.push(pl);
+                }
+            }
+            next_token = cont;
+        }
+        Ok(playlists)
     }
 
     /// Recently played history for the signed-in user
@@ -1325,13 +1359,15 @@ pub fn parse_ytmusic_lyrics(video_id: &str, root: &Value) -> Option<LyricsBundle
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        return Some(LyricsBundle {
+        let mut bundle = LyricsBundle {
             track_id,
             synced: true,
             source: "ytmusic".to_string(),
             lines,
             plain: Some(plain),
-        });
+        };
+        bundle.sanitize();
+        return Some(bundle);
     }
 
     let mut shelves = Vec::new();
@@ -1346,13 +1382,15 @@ pub fn parse_ytmusic_lyrics(video_id: &str, root: &Value) -> Option<LyricsBundle
     if plain.is_empty() {
         return None;
     }
-    Some(LyricsBundle {
+    let mut bundle = LyricsBundle {
         track_id,
         synced: false,
         source: "ytmusic".to_string(),
         lines: Vec::new(),
         plain: Some(plain),
-    })
+    };
+    bundle.sanitize();
+    Some(bundle)
 }
 
 /// Find the lyrics tab browse id (`MPLYt...`) on a `/next` response.
@@ -1547,6 +1585,29 @@ pub fn parse_library_playlists(root: &Value) -> Vec<MusicShelfPlaylist> {
         .filter_map(playlist_from_item)
         .filter(|p| seen.insert(p.id.clone()))
         .collect()
+}
+
+/// Parse one library playlists browse/continuation page together with its next
+/// continuation token (if any).
+pub fn parse_library_playlists_page(root: &Value) -> (Vec<MusicShelfPlaylist>, Option<String>) {
+    (parse_library_playlists(root), extract_continuation_token(root))
+}
+
+fn extract_continuation_token(root: &Value) -> Option<String> {
+    let mut nodes = Vec::new();
+    collect_by_keys(
+        root,
+        &["nextContinuationData", "continuationCommand"],
+        &mut nodes,
+    );
+    nodes.into_iter().find_map(|v| {
+        v.get("continuation")
+            .or_else(|| v.get("token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// Normalize a caller privacy label into InnerTube's `PUBLIC` / `UNLISTED` / `PRIVATE`.
@@ -3472,5 +3533,70 @@ mod tests {
                 "VLPLcommunity123".to_string()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn library_playlists_paginates_continuations_and_breaks_cycles() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let page1 = json!({
+            "contents": { "sectionListRenderer": {
+                "contents": [{ "gridRenderer": { "items": [
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist One" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLpage1" } }
+                    } },
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist Two" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLpage2" } }
+                    } }
+                ] } }],
+                "continuations": [{ "nextContinuationData": { "continuation": "tok-page-2" } }]
+            } }
+        });
+        let page2 = json!({
+            "continuationContents": { "gridContinuation": {
+                "items": [
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist Two Duplicate" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLpage2" } }
+                    } },
+                    { "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Playlist Three" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLpage3" } }
+                    } },
+                    { "continuationItemRenderer": {
+                        "continuationEndpoint": { "continuationCommand": { "token": "tok-page-2" } }
+                    } }
+                ]
+            } }
+        });
+
+        let server = tokio::spawn(async move {
+            for payload in [page1, page2] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = payload.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = MusicClient::new("en-US").with_api_base(format!("http://127.0.0.1:{port}"));
+        let all = client.library_playlists().await.expect("paginated playlists");
+        server.await.expect("mock server done");
+
+        let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["VLPLpage1", "VLPLpage2", "VLPLpage3"]);
     }
 }

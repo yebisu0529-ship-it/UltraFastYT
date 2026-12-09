@@ -280,6 +280,272 @@ pub fn delete_encrypted_blob(data_dir: &Path, file_name: &str) -> WinResult<()> 
     }
 }
 
+/// Ensures `path` exists as a directory restricted to the current user (and
+/// LocalSystem on Windows). On Unix sets `0o700`; on Windows applies a protected
+/// DACL granting full access only to `SY` and the current process user SID.
+pub fn ensure_private_dir(path: &Path) -> WinResult<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(WinError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlinked private directory {}", path.display()),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        if !path.exists() {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path)?;
+        }
+        let meta = std::fs::symlink_metadata(path)?;
+        if !is_regular_non_reparse_dir(&meta) {
+            return Err(WinError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("private path is not a regular directory {}", path.display()),
+            )));
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o777 != 0o700 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !is_regular_non_reparse_dir(&meta) {
+            return Err(WinError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("private path is not a regular directory {}", path.display()),
+            )));
+        }
+        #[cfg(windows)]
+        apply_windows_private_dir_dacl(path)?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn is_safe_windows_dir_attrs(attrs: u32, is_symlink: bool, is_dir: bool) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    !is_symlink && is_dir && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
+fn is_regular_non_reparse_dir(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        is_safe_windows_dir_attrs(
+            meta.file_attributes(),
+            meta.file_type().is_symlink(),
+            meta.is_dir(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        !meta.file_type().is_symlink() && meta.is_dir()
+    }
+}
+
+/// Removes stale regular files matching `<prefix><pid>-*<suffix>` whose owning
+/// `<pid>` is no longer alive (preserving files created by the current or any
+/// live sibling instance such as `--web`).
+pub fn sweep_stale_pid_files(dir: &Path, prefix: &str, suffix: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let own_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else {
+            continue;
+        };
+        let Some(pid_token) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_token.parse::<u32>() else {
+            continue;
+        };
+        if pid == own_pid || crate::ipc::is_process_alive(pid) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Removes stale regular files ending with `suffix` from `dir`, returning the
+/// count deleted. Missing directories or per-file removal errors are skipped.
+pub fn sweep_stale_files(dir: &Path, suffix: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let matches = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(suffix));
+        if matches && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(windows)]
+fn apply_windows_private_dir_dacl(path: &Path) -> WinResult<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalAllocGuard(HLOCAL);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(self.0));
+                }
+            }
+        }
+    }
+
+    let mut raw_token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }
+        .map_err(|e| WinError::Io(std::io::Error::other(format!("OpenProcessToken: {e}"))))?;
+    let token = HandleGuard(raw_token);
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return Err(WinError::Io(std::io::Error::other(
+            "GetTokenInformation returned empty length for TokenUser",
+        )));
+    }
+    let mut token_buf = vec![0u8; needed as usize];
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(token_buf.as_mut_ptr().cast::<c_void>()),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(|e| WinError::Io(std::io::Error::other(format!("GetTokenInformation: {e}"))))?;
+
+    let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_pwstr = windows::core::PWSTR::null();
+    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }
+        .map_err(|e| WinError::Io(std::io::Error::other(format!("ConvertSidToStringSidW: {e}"))))?;
+    let _sid_guard = LocalAllocGuard(HLOCAL(sid_pwstr.0.cast::<c_void>()));
+    let sid_str = unsafe { sid_pwstr.to_string() }.map_err(|e| {
+        WinError::Io(std::io::Error::other(format!(
+            "ConvertSidToStringSidW UTF-16 decode failed: {e}"
+        )))
+    })?;
+
+    let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid_str})");
+    let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide_sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| {
+        WinError::Io(std::io::Error::other(format!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW: {e}"
+        )))
+    })?;
+    let _sd_guard = LocalAllocGuard(HLOCAL(sd.0));
+
+    let mut dacl_present = windows::core::BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = windows::core::BOOL(0);
+    unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        .map_err(|e| {
+            WinError::Io(std::io::Error::other(format!(
+                "GetSecurityDescriptorDacl: {e}"
+            )))
+        })?;
+    if !dacl_present.as_bool() || dacl.is_null() {
+        return Err(WinError::Io(std::io::Error::other(
+            "Security descriptor contained no DACL",
+        )));
+    }
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl.cast_const()),
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(WinError::Io(std::io::Error::other(format!(
+            "SetNamedSecurityInfoW failed with code {}",
+            status.0
+        ))));
+    }
+    Ok(())
+}
+
 /// Encrypts `plain_json` with DPAPI (current Windows user +
 /// [`SESSION_ENTROPY`]) and writes the blob to `<data_dir>/session.dpapi`,
 /// creating `data_dir` when missing.
@@ -1442,6 +1708,63 @@ mod tests {
                 .as_deref(),
             Some(initial.as_slice())
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_private_dir_and_sweep_stale_files_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-private-dir-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        ensure_private_dir(&dir).expect("create private dir");
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        std::fs::write(dir.join("stale-a.txt"), "a").expect("write stale a");
+        std::fs::write(dir.join("stale-b.txt"), "b").expect("write stale b");
+        std::fs::write(dir.join("keep.dat"), "k").expect("write keep");
+        std::fs::create_dir_all(dir.join("nested.txt")).expect("create dir named .txt");
+
+        let removed = sweep_stale_files(&dir, ".txt");
+        assert_eq!(removed, 2);
+        assert!(!dir.join("stale-a.txt").exists());
+        assert!(!dir.join("stale-b.txt").exists());
+        assert!(dir.join("keep.dat").exists());
+        assert!(dir.join("nested.txt").is_dir());
+
+        let live_jar = dir.join(format!("rytm-cookies-{}-1-1.txt", std::process::id()));
+        let dead_jar = dir.join("rytm-cookies-999999999-1-1.txt");
+        std::fs::write(&live_jar, "live").expect("write live jar");
+        std::fs::write(&dead_jar, "dead").expect("write dead jar");
+        assert_eq!(sweep_stale_pid_files(&dir, "rytm-cookies-", ".txt"), 1);
+        assert!(live_jar.exists(), "must preserve jar owned by live PID");
+        assert!(!dead_jar.exists(), "must delete jar from dead PID");
+
+        #[cfg(windows)]
+        {
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            assert!(is_safe_windows_dir_attrs(
+                FILE_ATTRIBUTE_DIRECTORY,
+                false,
+                true
+            ));
+            assert!(!is_safe_windows_dir_attrs(
+                FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                false,
+                true
+            ));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

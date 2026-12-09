@@ -15,6 +15,7 @@ rustfft.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+rtrb.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
@@ -25,3 +26,6 @@ windows = { workspace = true, features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
 ] }
+
+[lints]
+workspace = true

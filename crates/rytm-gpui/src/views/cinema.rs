@@ -40,10 +40,7 @@ use crate::{
 };
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
-    let state = &app.store.playback;
-    let art =
-        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
-    RytmThemePalette::resolve(&app.store.config, art)
+    app.active_palette()
 }
 
 const QUALITIES: [&str; 7] = ["auto", "2160p", "1440p", "1080p", "720p", "480p", "360p"];

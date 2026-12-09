@@ -8,11 +8,13 @@
 //! [`VideoProgress`] rows keep per-video YouTube resume positions in the same
 //! database, so playback can continue where it left off.
 
+pub mod artwork_cache;
 pub mod cache;
 pub mod error;
 pub mod library;
 pub mod schema;
 
+pub use artwork_cache::ArtworkCache;
 pub use cache::AudioCacheManager;
 pub use error::{DbError, Result};
 pub use library::{AudioCacheEntry, LibraryDb, VideoProgress};

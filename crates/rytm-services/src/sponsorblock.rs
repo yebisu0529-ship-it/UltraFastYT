@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use rytm_core::SponsorSegment;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::error::{Result, ServiceError};
 
@@ -28,10 +29,21 @@ struct SkipSegmentDto {
     segment: Vec<f64>,
 }
 
-/// HTTP client for the SponsorBlock community API.
+/// One video bucket returned by the k-anonymous `/api/skipSegments/{hashPrefix}`
+/// endpoint.
+#[derive(Debug, Deserialize)]
+struct VideoSegmentsBucketDto {
+    #[serde(default, rename = "videoID")]
+    video_id: String,
+    #[serde(default)]
+    segments: Vec<SkipSegmentDto>,
+}
+
+/// Client for the SponsorBlock community API.
 pub struct SponsorBlockClient {
     http: reqwest::Client,
     base_url: String,
+    cooldown: std::sync::Arc<crate::request_policy::HostCooldown>,
 }
 
 impl SponsorBlockClient {
@@ -40,6 +52,7 @@ impl SponsorBlockClient {
         Self {
             http,
             base_url: SPONSORBLOCK_BASE.to_string(),
+            cooldown: std::sync::Arc::new(crate::request_policy::HostCooldown::new()),
         }
     }
 
@@ -68,6 +81,16 @@ impl SponsorBlockClient {
         }
 
         let url = build_skip_segments_url(&self.base_url, video_id, categories)?;
+        let cooldown_key = crate::request_policy::cooldown_key_for_url(&url);
+        if cooldown_key
+            .as_deref()
+            .and_then(|key| self.cooldown.remaining(key))
+            .is_some()
+        {
+            tracing::debug!("sponsorblock skipped during Retry-After cooldown");
+            return Ok(Vec::new());
+        }
+
         let response = match self.http.get(&url).timeout(REQUEST_TIMEOUT).send().await {
             Ok(response) => response,
             Err(err) => return Err(ServiceError::Http(err)),
@@ -78,6 +101,19 @@ impl SponsorBlockClient {
             return Ok(Vec::new());
         }
         if !(200..300).contains(&status) {
+            if let Some(host) = cooldown_key.as_deref() {
+                let explicit = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        crate::request_policy::parse_retry_after(v, std::time::SystemTime::now())
+                    });
+                if status == 429 || (status == 503 && explicit.is_some()) {
+                    self.cooldown
+                        .record_retry_after(host, explicit.unwrap_or(std::time::Duration::from_secs(5)));
+                }
+            }
             let body = crate::lyrics::read_bounded_text(response, MAX_SPONSORBLOCK_ERROR_BYTES)
                 .await
                 .unwrap_or_default();
@@ -89,33 +125,55 @@ impl SponsorBlockClient {
 
         let body =
             crate::lyrics::read_bounded_text(response, MAX_SPONSORBLOCK_RESPONSE_BYTES).await?;
-        parse_segments_json(&body)
+        parse_hash_segments_json(&body, video_id)
     }
 }
 
-/// Build the `skipSegments` request URL with the categories JSON-encoded and
-/// percent-escaped, e.g.
-/// `.../api/skipSegments?videoID=dQw4&categories=%5B%22sponsor%22%5D`.
+/// Compute the 4-character lowercase SHA-256 hex prefix of `video_id` used for
+/// k-anonymous SponsorBlock lookups.
+pub fn video_id_hash_prefix(video_id: &str) -> String {
+    let digest = Sha256::digest(video_id.trim().as_bytes());
+    format!("{:02x}{:02x}", digest[0], digest[1])
+}
+
+/// Build the k-anonymous `skipSegments/{sha256Prefix}` request URL with
+/// JSON-encoded categories, e.g.
+/// `.../api/skipSegments/a1b2?categories=%5B%22sponsor%22%5D`.
 pub fn build_skip_segments_url(
     base_url: &str,
     video_id: &str,
     categories: &[String],
 ) -> Result<String> {
-    let video_id = video_id.trim();
+    let prefix = video_id_hash_prefix(video_id);
     let categories_json = serde_json::to_string(categories)?;
     Ok(format!(
-        "{}/api/skipSegments?videoID={}&categories={}",
+        "{}/api/skipSegments/{}?categories={}",
         base_url.trim_end_matches('/'),
-        urlencoding::encode(video_id),
+        prefix,
         urlencoding::encode(&categories_json),
     ))
 }
 
-/// Parse the JSON array returned by `/api/skipSegments`, converting the
-/// seconds-based segment windows into milliseconds.
+/// Parse the JSON array returned by `/api/skipSegments` for a single video,
+/// converting seconds-based segment windows into milliseconds.
 pub fn parse_segments_json(body: &str) -> Result<Vec<SponsorSegment>> {
     let items: Vec<SkipSegmentDto> = serde_json::from_str(body)?;
     Ok(items.into_iter().map(to_segment).collect())
+}
+
+/// Parse the k-anonymous `/api/skipSegments/{hashPrefix}` bucket array and
+/// extract only the segments belonging to `video_id`.
+pub fn parse_hash_segments_json(body: &str, video_id: &str) -> Result<Vec<SponsorSegment>> {
+    let target = video_id.trim();
+    if target.is_empty() {
+        return Ok(Vec::new());
+    }
+    let buckets: Vec<VideoSegmentsBucketDto> = serde_json::from_str(body)?;
+    Ok(buckets
+        .into_iter()
+        .filter(|bucket| bucket.video_id == target)
+        .flat_map(|bucket| bucket.segments.into_iter().map(to_segment))
+        .collect())
 }
 
 fn is_skippable(segment: &SponsorSegment) -> bool {
@@ -218,6 +276,27 @@ mod tests {
         .to_string()
     }
 
+    fn sample_hash_bucket(video_id: &str) -> String {
+        serde_json::json!([
+            {
+                "videoID": "other-id",
+                "segments": [
+                    {
+                        "category": "sponsor",
+                        "actionType": "skip",
+                        "segment": [1.0, 2.0],
+                        "UUID": "other-1"
+                    }
+                ]
+            },
+            {
+                "videoID": video_id,
+                "segments": serde_json::from_str::<serde_json::Value>(&sample_body()).unwrap()
+            }
+        ])
+        .to_string()
+    }
+
     fn seg(uuid: &str, start_ms: u64, end_ms: u64) -> SponsorSegment {
         SponsorSegment {
             uuid: uuid.to_string(),
@@ -293,9 +372,14 @@ mod tests {
         )
         .unwrap();
 
+        let prefix = video_id_hash_prefix("dQw4w9WgXcQ");
+        assert_eq!(prefix.len(), 4);
+        assert!(!url.contains("dQw4w9WgXcQ"));
         assert_eq!(
             url,
-            "https://sponsor.ajay.app/api/skipSegments?videoID=dQw4w9WgXcQ&categories=%5B%22sponsor%22%2C%22selfpromo%22%5D"
+            format!(
+                "https://sponsor.ajay.app/api/skipSegments/{prefix}?categories=%5B%22sponsor%22%2C%22selfpromo%22%5D"
+            )
         );
     }
 
@@ -324,7 +408,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_parses_segments() {
-        let base = testutil::spawn(vec![(200, sample_body())]);
+        let base = testutil::spawn(vec![(200, sample_hash_bucket("vid"))]);
 
         let segments = SponsorBlockClient::new(reqwest::Client::new())
             .with_base_url(base.clone())
@@ -334,6 +418,37 @@ mod tests {
 
         assert_eq!(segments.len(), 3);
         assert_eq!(segments[0].start_ms, 11_230);
+    }
+
+    #[tokio::test]
+    async fn fetch_ignores_bucket_without_requested_video_id_and_rejects_oversized_reply() {
+        let miss_body = serde_json::json!([
+            {
+                "videoID": "different-video",
+                "segments": [
+                    { "category": "sponsor", "actionType": "skip", "segment": [0.0, 5.0], "UUID": "x" }
+                ]
+            }
+        ])
+        .to_string();
+        let base = testutil::spawn(vec![(200, miss_body)]);
+        let segments = SponsorBlockClient::new(reqwest::Client::new())
+            .with_base_url(base)
+            .fetch_segments("vid", &[])
+            .await
+            .unwrap();
+        assert!(segments.is_empty());
+
+        let pad = "a".repeat(MAX_SPONSORBLOCK_RESPONSE_BYTES + 64);
+        let oversized_body = format!(r#"[{{"videoID":"vid","segments":[],"extra":"{pad}"}}]"#);
+        let base_big = testutil::spawn(vec![(200, oversized_body)]);
+        assert!(
+            SponsorBlockClient::new(reqwest::Client::new())
+                .with_base_url(base_big)
+                .fetch_segments("vid", &[])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -422,15 +537,18 @@ mod tests {
             &["sponsor".to_string()],
         )
         .unwrap();
+        let prefix = video_id_hash_prefix("dQw4w9WgXcQ");
         assert_eq!(
             url,
-            "https://sponsor.ajay.app/api/skipSegments?videoID=dQw4w9WgXcQ&categories=%5B%22sponsor%22%5D"
+            format!(
+                "https://sponsor.ajay.app/api/skipSegments/{prefix}?categories=%5B%22sponsor%22%5D"
+            )
         );
     }
 
     #[tokio::test]
     async fn fetch_accepts_whitespace_padded_video_id() {
-        let base = testutil::spawn(vec![(200, sample_body())]);
+        let base = testutil::spawn(vec![(200, sample_hash_bucket("vid"))]);
         let segments = SponsorBlockClient::new(reqwest::Client::new())
             .with_base_url(base)
             .fetch_segments("  vid \t", &[])

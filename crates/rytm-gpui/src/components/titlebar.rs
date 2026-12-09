@@ -18,10 +18,7 @@ use crate::{
 };
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
-    let state = &app.store.playback;
-    let art =
-        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
-    RytmThemePalette::resolve(&app.store.config, art)
+    app.active_palette()
 }
 
 fn swallow_titlebar_drag(_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut gpui::App) {

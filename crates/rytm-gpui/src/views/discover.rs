@@ -35,10 +35,7 @@ const MOODS: &[(Option<&str>, &str, &str)] = &[
 ];
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
-    let state = &app.store.playback;
-    let art =
-        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
-    RytmThemePalette::resolve(&app.store.config, art)
+    app.active_palette()
 }
 
 static DISCOVER_REQUEST_GEN: AtomicU64 = AtomicU64::new(0);

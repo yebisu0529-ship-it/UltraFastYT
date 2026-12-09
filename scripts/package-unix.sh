@@ -141,7 +141,7 @@ DESKTOP
 fi
 
 install -m 755 scripts/install.sh scripts/uninstall.sh "$payload/"
-install -m 644 README.md README.ja.md LICENSE "$payload/"
+install -m 644 README.md README.ja.md LICENSE THIRD_PARTY_NOTICES.md "$payload/"
 archive="UltraFastYT-v$version-$target$suffix.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$stage/$archive" -C "$payload" .
 mv -f "$stage/$archive" "dist/$archive"

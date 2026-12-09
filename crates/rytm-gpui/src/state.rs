@@ -101,6 +101,7 @@ pub struct AiUiMessage {
 
 #[derive(Debug, Clone)]
 pub struct ToastItem {
+    pub seq: u64,
     pub level: String,
     pub message: String,
     pub received_at: Instant,
@@ -288,6 +289,7 @@ pub struct AppStore {
     pub video_sync: Option<VideoSyncFrame>,
     pub last_handoff: Option<HandoffPayload>,
     pub toasts: VecDeque<ToastItem>,
+    next_toast_seq: u64,
     pub playback_received_at: Instant,
     clock_anchor_ms: u64,
     clock_anchor_at: Instant,
@@ -427,6 +429,7 @@ impl AppStore {
             video_sync: None,
             last_handoff: None,
             toasts: VecDeque::new(),
+            next_toast_seq: 0,
             playback_received_at: Instant::now(),
             clock_anchor_ms: 0,
             clock_anchor_at: Instant::now(),
@@ -615,7 +618,9 @@ impl AppStore {
         if self.toasts.len() >= MAX_TOASTS {
             self.toasts.pop_front();
         }
+        self.next_toast_seq = self.next_toast_seq.saturating_add(1);
         self.toasts.push_back(ToastItem {
+            seq: self.next_toast_seq,
             level: level.into(),
             message: message.into(),
             received_at: Instant::now(),

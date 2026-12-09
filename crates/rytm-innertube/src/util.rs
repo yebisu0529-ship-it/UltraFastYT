@@ -257,12 +257,42 @@ pub(crate) async fn innertube_post(
         session.apply_auth_headers(&mut headers, origin);
     }
     let url = format!("{api_base}/{endpoint}?key={api_key}&prettyPrint=false");
+    let cooldown_key = rytm_core::request_policy::cooldown_key_for_url(&url);
+    if cooldown_key
+        .as_deref()
+        .and_then(|key| innertube_host_cooldown().remaining(key))
+        .is_some()
+    {
+        return Err(InnerTubeError::HttpStatus(429));
+    }
     let resp = http.post(url).headers(headers).json(&body).send().await?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(InnerTubeError::HttpStatus(status.as_u16()));
+        let code = status.as_u16();
+        if let Some(host) = cooldown_key.as_deref() {
+            let explicit = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    rytm_core::request_policy::parse_retry_after(v, std::time::SystemTime::now())
+                });
+            if code == 429 || (code == 503 && explicit.is_some()) {
+                innertube_host_cooldown().record_retry_after(
+                    host,
+                    explicit.unwrap_or(std::time::Duration::from_secs(5)),
+                );
+            }
+        }
+        return Err(InnerTubeError::HttpStatus(code));
     }
     read_bounded_json(resp, MAX_INNERTUBE_RESPONSE_BYTES).await
+}
+
+fn innertube_host_cooldown() -> &'static rytm_core::request_policy::HostCooldown {
+    static COOLDOWN: std::sync::OnceLock<rytm_core::request_policy::HostCooldown> =
+        std::sync::OnceLock::new();
+    COOLDOWN.get_or_init(rytm_core::request_policy::HostCooldown::new)
 }
 
 #[cfg(test)]

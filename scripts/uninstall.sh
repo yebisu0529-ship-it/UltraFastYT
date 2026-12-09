@@ -80,7 +80,7 @@ for profile in "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.bash_login" "${ZDO
     fi
 done
 
-rm -f -- "$support_dir/uninstall.sh"
+rm -f -- "$support_dir/uninstall.sh" "$support_dir/THIRD_PARTY_NOTICES.md"
 if [[ -n $prefix ]]; then rm -f -- "$support_dir/.ultrafastyt-install"; fi
 rmdir -- "$bin_dir" "$support_dir" 2>/dev/null || true
 printf '%s\n' 'UltraFastYT uninstalled. Your settings and library are preserved.'

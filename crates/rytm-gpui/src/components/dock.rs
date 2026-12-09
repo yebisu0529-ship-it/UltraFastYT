@@ -43,10 +43,7 @@ pub(crate) fn next_queued_track(pb: &PlaybackSnapshot) -> Option<&Track> {
 }
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
-    let state = &app.store.playback;
-    let art =
-        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
-    RytmThemePalette::resolve(&app.store.config, art)
+    app.active_palette()
 }
 
 fn format_mmss(ms: u64) -> String {

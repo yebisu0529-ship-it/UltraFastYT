@@ -83,6 +83,8 @@ pub struct ResolverConfig {
     pub invidious_url: Option<String>,
     /// Cache TTL override.
     pub cache_ttl: Option<Duration>,
+    /// Private directory for ephemeral Netscape cookie exports passed to `yt-dlp`.
+    pub cookie_export_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -1107,7 +1109,7 @@ impl StreamResolver {
             .is_none()
             .then(|| auth.as_ref())
             .flatten()
-            .and_then(TempCookieJar::write);
+            .and_then(|session| TempCookieJar::write(session, self.config.cookie_export_dir.as_deref()));
 
         let cookie_arg = temp_jar
             .as_ref()
@@ -1256,36 +1258,102 @@ struct TempCookieJar {
 }
 
 impl TempCookieJar {
-    /// Serialise `session` into a unique temp file; `None` on write failure.
-    fn write(session: &YouTubeAuthSession) -> Option<Self> {
+    /// Serialise `session` into a unique private file inside a hardened
+    /// `export_dir`; returns `None` (fail closed) if no hardened directory is
+    /// configured or writing fails.
+    fn write(session: &YouTubeAuthSession, export_dir: Option<&Path>) -> Option<Self> {
+        use std::io::Write;
+
         static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base_dir = export_dir
+            .filter(|dir| ensure_private_export_dir(dir))?
+            .to_path_buf();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = base_dir.join(format!(
             "rytm-cookies-{}-{}-{}.txt",
             std::process::id(),
             nanos,
             seq
         ));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .ok()?;
-            file.write_all(session.to_netscape_cookies().as_bytes())
-                .ok()?;
+            opts.mode(0o600);
         }
-        #[cfg(not(unix))]
-        std::fs::write(&path, session.to_netscape_cookies()).ok()?;
-        Some(Self { path })
+        let mut file = opts.open(&path).ok()?;
+        let jar = Self { path };
+        file.write_all(session.to_netscape_cookies().as_bytes())
+            .ok()?;
+        let _ = file.flush();
+        Some(jar)
+    }
+}
+
+fn ensure_private_export_dir(dir: &Path) -> bool {
+    if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        if !dir.exists()
+            && std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(dir)
+                .is_err()
+        {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if !is_regular_non_reparse_dir(&meta) {
+            return false;
+        }
+        if meta.permissions().mode() & 0o777 != 0o700
+            && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err()
+        {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        // Note: on Windows `rytm_win::dpapi::ensure_private_dir` applies owner+SY
+        // protected DACLs before passing `cookie_export_dir`; here we verify an
+        // existing non-reparse regular directory and refuse creating unhardened
+        // dirs if absent.
+        std::fs::symlink_metadata(dir).is_ok_and(|meta| is_regular_non_reparse_dir(&meta))
+    }
+}
+
+#[cfg(windows)]
+fn is_safe_windows_dir_attrs(attrs: u32, is_symlink: bool, is_dir: bool) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    !is_symlink && is_dir && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
+fn is_regular_non_reparse_dir(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        is_safe_windows_dir_attrs(
+            meta.file_attributes(),
+            meta.file_type().is_symlink(),
+            meta.is_dir(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        !meta.file_type().is_symlink() && meta.is_dir()
     }
 }
 
@@ -1541,6 +1609,16 @@ async fn probe_ytdlp(exe: &Path) -> Result<()> {
 // Candidate extraction + selection (pure, unit-testable)
 // ---------------------------------------------------------------------------
 
+/// Priority classification for InnerTube multi-track audio streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AudioTrackKind {
+    Descriptive = 0,
+    Dubbed = 1,
+    Unspecified = 2,
+    Default = 3,
+    Original = 4,
+}
+
 /// One playable-format candidate extracted from any tier's metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StreamCandidate {
@@ -1558,7 +1636,7 @@ pub(crate) struct StreamCandidate {
     pub is_hls: bool,
     pub sample_rate: Option<u32>,
     pub loudness_lkfs: Option<f32>,
-    pub audio_is_default: bool,
+    pub audio_track_kind: AudioTrackKind,
     pub user_agent: Option<String>,
 }
 
@@ -1586,18 +1664,39 @@ fn extract_player_loudness_lkfs(root: &Value) -> Option<f32> {
         })
 }
 
-fn parse_audio_is_default(f: &Value) -> bool {
-    match f.get("audioTrack") {
-        None => true,
-        Some(track) => track
-            .get("audioIsDefault")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                track
-                    .get("displayName")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.to_ascii_lowercase().contains("original"))
-            }),
+fn parse_audio_track_kind(f: &Value) -> AudioTrackKind {
+    let Some(track) = f.get("audioTrack") else {
+        return AudioTrackKind::Unspecified;
+    };
+    let id = track
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = track
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let track_type = track
+        .get("audioTrackType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_default = track.get("audioIsDefault").and_then(Value::as_bool);
+
+    if name.contains("descriptive") || track_type.contains("descriptive") || id.ends_with(".2") {
+        AudioTrackKind::Descriptive
+    } else if name.contains("dub") || track_type.contains("dub") || id.ends_with(".3") {
+        AudioTrackKind::Dubbed
+    } else if name.contains("original") || track_type.contains("original") || id.ends_with(".4") {
+        AudioTrackKind::Original
+    } else if is_default == Some(true) {
+        AudioTrackKind::Default
+    } else if is_default == Some(false) {
+        AudioTrackKind::Dubbed
+    } else {
+        AudioTrackKind::Unspecified
     }
 }
 
@@ -1828,7 +1927,7 @@ pub(crate) fn candidates_from_player_with_ua(
                 is_hls: false,
                 sample_rate: f.get("audioSampleRate").and_then(value_u32),
                 loudness_lkfs,
-                audio_is_default: parse_audio_is_default(f),
+                audio_track_kind: parse_audio_track_kind(f),
                 user_agent: ua.clone(),
             });
         }
@@ -1921,7 +2020,7 @@ fn ytdlp_format_candidate(f: &Value, default_ua: Option<&str>) -> Option<StreamC
         is_hls: protocol.contains("m3u8") || protocol.contains("dash"),
         sample_rate: f.get("asr").and_then(value_u32),
         loudness_lkfs: None,
-        audio_is_default: true,
+        audio_track_kind: AudioTrackKind::Unspecified,
         user_agent,
     })
 }
@@ -1997,7 +2096,7 @@ pub(crate) fn candidates_from_invidious(root: &Value) -> Vec<StreamCandidate> {
                 is_hls: false,
                 sample_rate: f.get("audioSampleRate").and_then(value_u32),
                 loudness_lkfs: None,
-                audio_is_default: true,
+                audio_track_kind: AudioTrackKind::Unspecified,
                 user_agent: None,
             });
         }
@@ -2010,7 +2109,7 @@ fn resolution_height(s: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u8, u64, u32) {
+fn audio_fidelity_score(c: &StreamCandidate) -> (AudioTrackKind, u8, u64, u32) {
     let mime = c.mime_type.to_ascii_lowercase();
     let codec = c.codec.to_ascii_lowercase();
     // Normalise kbps-reported yt-dlp `tbr`/`abr` (< 10_000) into bps so ranking
@@ -2057,7 +2156,7 @@ fn audio_fidelity_score(c: &StreamCandidate) -> (u8, u8, u64, u32) {
         1
     };
     (
-        u8::from(c.audio_is_default),
+        c.audio_track_kind,
         tier,
         eff_bps,
         c.sample_rate.unwrap_or(0),
@@ -2098,7 +2197,7 @@ fn direct_or_hls_pool<'a>(
 }
 
 fn pick_first_max_audio<'a>(pool: Vec<&'a StreamCandidate>) -> Option<&'a StreamCandidate> {
-    let mut best: Option<(&'a StreamCandidate, (u8, u8, u64, u32))> = None;
+    let mut best: Option<(&'a StreamCandidate, (AudioTrackKind, u8, u64, u32))> = None;
     for c in pool {
         let s = audio_fidelity_score(c);
         if best.is_none_or(|(_, bs)| s > bs) {
@@ -2121,7 +2220,7 @@ fn find_candidate_by_itag(candidates: &[StreamCandidate], target_itag: u32) -> O
     candidates
         .iter()
         .filter(|c| !c.url.is_empty() && c.itag == target_itag)
-        .min_by_key(|c| (c.is_hls, !c.audio_is_default))
+        .min_by_key(|c| (c.is_hls, std::cmp::Reverse(c.audio_track_kind)))
 }
 
 pub(crate) fn select_video_with_max_height(
@@ -2428,7 +2527,7 @@ mod tests {
             is_hls,
             sample_rate: Some(48_000),
             loudness_lkfs: None,
-            audio_is_default: true,
+            audio_track_kind: AudioTrackKind::Unspecified,
             user_agent: None,
         };
 
@@ -2583,7 +2682,7 @@ mod tests {
             is_hls: false,
             sample_rate: None,
             loudness_lkfs: None,
-            audio_is_default: true,
+            audio_track_kind: AudioTrackKind::Unspecified,
             user_agent: None,
         }];
         assert!(select_stream(&cands, false).is_none());
@@ -2657,7 +2756,16 @@ mod tests {
 
     #[test]
     fn temp_cookie_jar_writes_then_deletes() {
-        let jar = TempCookieJar::write(&auth_session()).expect("jar written");
+        let export_dir = std::env::temp_dir().join(format!(
+            "rytm-cookie-export-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&export_dir);
+        std::fs::create_dir_all(&export_dir).expect("create test dir");
+
+        let jar = TempCookieJar::write(&auth_session(), Some(&export_dir)).expect("jar written");
+        assert!(jar.path.starts_with(&export_dir));
         assert!(jar.path.exists());
         let text = std::fs::read_to_string(&jar.path).expect("readable");
         assert!(text.starts_with("# Netscape HTTP Cookie File"));
@@ -2665,15 +2773,37 @@ mod tests {
         let path = jar.path.clone();
         drop(jar);
         assert!(!path.exists(), "RAII drop removed the temp jar");
+
+        let _ = std::fs::remove_dir_all(&export_dir);
     }
 
     #[test]
-    fn temp_jar_names_are_unique_per_call() {
-        let a = TempCookieJar::write(&auth_session()).expect("jar a");
-        let b = TempCookieJar::write(&auth_session()).expect("jar b");
+    fn temp_jar_names_are_unique_per_call_and_fail_closed_without_dir() {
+        assert!(TempCookieJar::write(&auth_session(), None).is_none());
+        let missing_dir = std::env::temp_dir().join(format!(
+            "rytm-missing-export-dir-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        #[cfg(not(unix))]
+        assert!(TempCookieJar::write(&auth_session(), Some(&missing_dir)).is_none());
+
+        let export_dir = std::env::temp_dir().join(format!(
+            "rytm-cookie-unique-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&export_dir);
+        std::fs::create_dir_all(&export_dir).expect("create unique test dir");
+        let a = TempCookieJar::write(&auth_session(), Some(&export_dir)).expect("jar a");
+        let b = TempCookieJar::write(&auth_session(), Some(&export_dir)).expect("jar b");
         assert_ne!(a.path, b.path);
         assert!(a.path.exists());
         assert!(b.path.exists());
+        drop(a);
+        drop(b);
+        let _ = std::fs::remove_dir_all(&export_dir);
     }
 
     #[test]
@@ -3017,7 +3147,7 @@ mod tests {
             is_hls,
             sample_rate: Some(48_000),
             loudness_lkfs: None,
-            audio_is_default: true,
+            audio_track_kind: AudioTrackKind::Unspecified,
             user_agent: None,
         };
 
@@ -3075,7 +3205,7 @@ mod tests {
             is_hls: false,
             sample_rate: None,
             loudness_lkfs: None,
-            audio_is_default: true,
+            audio_track_kind: AudioTrackKind::Unspecified,
             user_agent: None,
         };
         let hls_audio = StreamCandidate {
@@ -3093,7 +3223,7 @@ mod tests {
             is_hls: true,
             sample_rate: Some(44_100),
             loudness_lkfs: None,
-            audio_is_default: true,
+            audio_track_kind: AudioTrackKind::Unspecified,
             user_agent: None,
         };
         let picked = select_stream(&[video_only, hls_audio], false).expect("hls audio fallback");
@@ -3176,7 +3306,7 @@ mod tests {
             is_hls: false,
             sample_rate: None,
             loudness_lkfs: None,
-            audio_is_default: true,
+            audio_track_kind: AudioTrackKind::Unspecified,
             user_agent: ua.map(str::to_string),
         };
 
@@ -3239,5 +3369,92 @@ mod tests {
         assert!(matches!(invidious_err, InnerTubeError::Io(_)));
 
         let _ = server.await;
+    }
+
+    #[test]
+    fn audio_selection_prefers_original_over_higher_bitrate_dubbed() {
+        let player = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 256_000,
+                        "audioSampleRate": "48000",
+                        "audioTrack": { "displayName": "Spanish (auto-dubbed)", "id": "es.3", "audioIsDefault": false },
+                        "url": "https://dubbed-high-bitrate-opus"
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128_000,
+                        "audioSampleRate": "44100",
+                        "audioTrack": { "displayName": "Japanese original", "id": "ja.4", "audioIsDefault": true },
+                        "url": "https://original-aac"
+                    },
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 220_000,
+                        "audioSampleRate": "48000",
+                        "audioTrack": { "displayName": "English descriptive", "id": "en.2", "audioIsDefault": false },
+                        "url": "https://descriptive-opus"
+                    }
+                ]
+            }
+        });
+        let cands = candidates_from_player(&player);
+        let picked = select_stream(&cands, false).expect("original audio");
+        assert_eq!(picked.url, "https://original-aac");
+    }
+
+    #[test]
+    fn audio_selection_orders_original_default_unspecified_dubbed_descriptive() {
+        let mk = |url: &str, kind: AudioTrackKind| StreamCandidate {
+            itag: 251,
+            url: url.into(),
+            mime_type: "audio/webm".into(),
+            codec: "opus".into(),
+            bitrate: 128_000,
+            content_length: None,
+            has_audio: true,
+            has_video: false,
+            height: None,
+            width: None,
+            fps: None,
+            is_hls: false,
+            sample_rate: Some(48_000),
+            loudness_lkfs: None,
+            audio_track_kind: kind,
+            user_agent: None,
+        };
+        let desc = mk("https://desc", AudioTrackKind::Descriptive);
+        let dub = mk("https://dub", AudioTrackKind::Dubbed);
+        let unspec = mk("https://unspec", AudioTrackKind::Unspecified);
+        let def = mk("https://def", AudioTrackKind::Default);
+        let orig = mk("https://orig", AudioTrackKind::Original);
+
+        assert_eq!(select_stream(&[desc.clone(), dub.clone()], false).unwrap().url, "https://dub");
+        assert_eq!(select_stream(&[dub.clone(), unspec.clone()], false).unwrap().url, "https://unspec");
+        assert_eq!(select_stream(&[unspec, def.clone()], false).unwrap().url, "https://def");
+        assert_eq!(select_stream(&[def, orig], false).unwrap().url, "https://orig");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reparse_point_directory_attrs_are_rejected() {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        assert!(is_safe_windows_dir_attrs(
+            FILE_ATTRIBUTE_DIRECTORY,
+            false,
+            true
+        ));
+        assert!(!is_safe_windows_dir_attrs(
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+            false,
+            true
+        ));
     }
 }

@@ -17,13 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{AppContext as _, Bounds, Context, Window, WindowBounds};
+use gpui::{AppContext as _, Bounds, Context, Pixels, Size, Window, WindowBounds, point, px, size};
 use gpui_component::{Root, TitleBar};
 use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, PlaybackStatus, WsEvent};
 use rytm_server::ServerState;
 use rytm_win::{
-    HotkeyAction, HotkeyController, SmtcAction, SmtcController, SmtcMetadata, TrayAction,
-    TrayController, TrayLocale,
+    HotkeyAction, HotkeyController, SmtcAction, SmtcController, SmtcMetadata, TaskbarProgress,
+    TaskbarProgressState, TrayAction, TrayController, TrayLocale, WakeGuard,
 };
 use tokio::{
     runtime::Handle,
@@ -34,7 +34,117 @@ use crate::{
     app::{MINI_SIZE, NORMAL_SIZE, UltraFastApp, hwnd, set_topmost},
     http_client::RytmHttpClient,
     state::PlaybackCommand,
+    theme::RytmThemePalette,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RectF32 {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub(crate) fn rect_from_bounds(bounds: Bounds<Pixels>) -> RectF32 {
+    RectF32 {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        w: f32::from(bounds.size.width),
+        h: f32::from(bounds.size.height),
+    }
+}
+
+pub(crate) fn bounds_from_rect(rect: RectF32) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(rect.x), px(rect.y)),
+        size(px(rect.w), px(rect.h)),
+    )
+}
+
+pub(crate) fn clamp_window_rect(
+    desired: RectF32,
+    displays: &[RectF32],
+    min_w: f32,
+    min_h: f32,
+) -> Option<RectF32> {
+    if displays.is_empty()
+        || !desired.x.is_finite()
+        || !desired.y.is_finite()
+        || !desired.w.is_finite()
+        || !desired.h.is_finite()
+        || desired.w <= 0.0
+        || desired.h <= 0.0
+    {
+        return None;
+    }
+    let best_display = displays
+        .iter()
+        .copied()
+        .filter(|d| d.x.is_finite() && d.y.is_finite() && d.w > 0.0 && d.h > 0.0)
+        .max_by(|a, b| {
+            let area_a = intersection_area(desired, *a);
+            let area_b = intersection_area(desired, *b);
+            area_a.total_cmp(&area_b)
+        })?;
+    let w = desired.w.clamp(min_w.min(best_display.w), best_display.w);
+    let h = desired.h.clamp(min_h.min(best_display.h), best_display.h);
+    let max_x = (best_display.x + best_display.w - w).max(best_display.x);
+    let max_y = (best_display.y + best_display.h - h).max(best_display.y);
+    Some(RectF32 {
+        x: desired.x.clamp(best_display.x, max_x),
+        y: desired.y.clamp(best_display.y, max_y),
+        w,
+        h,
+    })
+}
+
+fn intersection_area(a: RectF32, b: RectF32) -> f32 {
+    let x_overlap = ((a.x + a.w).min(b.x + b.w) - a.x.max(b.x)).max(0.0);
+    let y_overlap = ((a.y + a.h).min(b.y + b.h) - a.y.max(b.y)).max(0.0);
+    x_overlap * y_overlap
+}
+
+fn initial_window_bounds(
+    config: &AppConfig,
+    initial_mini: bool,
+    displays: &[RectF32],
+    fallback_size: Size<Pixels>,
+) -> Option<WindowBounds> {
+    let wp = &config.window_placement;
+    if initial_mini {
+        let desired = RectF32 {
+            x: wp.mini_x?,
+            y: wp.mini_y?,
+            w: f32::from(fallback_size.width),
+            h: f32::from(fallback_size.height),
+        };
+        let clamped = clamp_window_rect(
+            desired,
+            displays,
+            f32::from(MINI_SIZE.width),
+            f32::from(MINI_SIZE.height),
+        )?;
+        return Some(WindowBounds::Windowed(bounds_from_rect(clamped)));
+    }
+    let desired = RectF32 {
+        x: wp.x?,
+        y: wp.y?,
+        w: wp.width?,
+        h: wp.height?,
+    };
+    let clamped = clamp_window_rect(
+        desired,
+        displays,
+        f32::from(MINI_SIZE.width),
+        f32::from(MINI_SIZE.height),
+    )?;
+    let bounds = bounds_from_rect(clamped);
+    Some(if wp.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowAction {
@@ -72,7 +182,20 @@ pub fn run_gpui_desktop(
     signals: mpsc::UnboundedReceiver<GpuiSignal>,
     on_ready: impl FnOnce() + 'static,
 ) -> anyhow::Result<()> {
-    let http = RytmHttpClient::new(config.runtime.clone(), &config.local_base_url)?;
+    let artwork_cache = match rytm_db::ArtworkCache::with_default_cap(
+        config.data_dir.join("artwork_cache"),
+    ) {
+        Ok(cache) => Some(Arc::new(cache)),
+        Err(error) => {
+            tracing::warn!(%error, "artwork disk cache is unavailable");
+            None
+        }
+    };
+    let http = RytmHttpClient::with_disk_cache(
+        config.runtime.clone(),
+        &config.local_base_url,
+        artwork_cache.clone(),
+    )?;
     let result = Rc::new(RefCell::new(Ok(())));
     let launch_result = result.clone();
     gpui_platform::application()
@@ -87,11 +210,21 @@ pub fn run_gpui_desktop(
             } else {
                 NORMAL_SIZE
             };
-            options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(None, size, cx)));
+            let displays: Vec<RectF32> = cx
+                .displays()
+                .into_iter()
+                .map(|display| rect_from_bounds(display.visible_bounds()))
+                .collect();
+            let restored =
+                initial_window_bounds(&config.initial_config, config.initial_mini, &displays, size);
+            options.window_bounds = Some(restored.unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size, cx))
+            }));
             options.window_min_size = Some(MINI_SIZE);
             if let Some(titlebar) = options.titlebar.as_mut() {
                 titlebar.title = Some("UltraFastYT".into());
             }
+            let initial_dark = RytmThemePalette::resolve(&config.initial_config, None).dark;
             let runtime = config.runtime.clone();
             let shutdown = config.server_state.clone();
             let stop = config.stop_playback.clone();
@@ -109,12 +242,12 @@ pub fn run_gpui_desktop(
 
             let opened = cx.open_window(options, move |window, cx| {
                 if let Some(raw) = hwnd(window)
-                    && let Err(error) = rytm_win::dwm::apply_windows_backdrop(raw, true)
+                    && let Err(error) = rytm_win::dwm::apply_windows_backdrop(raw, initial_dark)
                 {
                     tracing::debug!(%error, "DWM backdrop unavailable");
                 }
                 set_topmost(window, config.initial_mini);
-                let integrations = Integrations::new(&config, window);
+                let integrations = Integrations::new(&config, artwork_cache.clone(), window);
                 let view = cx.new(|cx| {
                     let mut app =
                         UltraFastApp::new(&config, integrations.tray.is_some(), window, cx);
@@ -209,8 +342,10 @@ fn subscribe(
                             if let Some((request_id, action)) = app.store.apply_ws_event(event) {
                                 app.receive_ui_command(request_id, action, window, cx);
                             }
+                            app.flush_toast_notifications(window, cx);
                             if palette_changed {
                                 app.sync_theme(cx);
+                                app.sync_dwm_backdrop(window);
                                 app.sync_lyrics_offset_for_current_track(cx);
                             }
                             if app.visible && refresh { cx.notify(); }
@@ -247,6 +382,10 @@ struct Integrations {
     tray: Option<TrayController>,
     hotkeys: Option<HotkeyController>,
     smtc: Option<SmtcController>,
+    taskbar: Option<TaskbarProgress>,
+    wake_guard: WakeGuard,
+    #[cfg(windows)]
+    artwork_cache: Option<Arc<rytm_db::ArtworkCache>>,
     metadata: SmtcMetadata,
     smtc_metadata_retry_after: Option<Instant>,
     last_status: PlaybackStatus,
@@ -255,17 +394,29 @@ struct Integrations {
 }
 
 impl Integrations {
-    fn new(config: &GpuiDesktopConfig, window: &Window) -> Self {
+    fn new(
+        config: &GpuiDesktopConfig,
+        artwork_cache: Option<Arc<rytm_db::ArtworkCache>>,
+        window: &Window,
+    ) -> Self {
         let tray_locale = tray_locale(i18n::Locale::resolve(&config.initial_config.locale));
         let tray = (!config.no_tray && init_tray_platform())
             .then(|| optional_integration("system tray", TrayController::new(tray_locale)))
             .flatten();
         let hotkeys = optional_integration("global hotkeys", HotkeyController::new());
-        let smtc = optional_integration("media controls", SmtcController::new(hwnd(window)));
+        let window_hwnd = hwnd(window);
+        let smtc = optional_integration("media controls", SmtcController::new(window_hwnd));
+        let taskbar = optional_integration("taskbar progress", TaskbarProgress::new(window_hwnd));
+        #[cfg(not(windows))]
+        let _ = artwork_cache;
         Self {
             tray,
             hotkeys,
             smtc,
+            taskbar,
+            wake_guard: WakeGuard::new(),
+            #[cfg(windows)]
+            artwork_cache,
             metadata: SmtcMetadata::default(),
             smtc_metadata_retry_after: None,
             last_status: PlaybackStatus::Stopped,
@@ -334,6 +485,37 @@ impl Integrations {
                 }
             }
         }
+        let keep_awake = app.visible
+            && !crate::app::is_window_minimized(window)
+            && app.store.axis == AppAxis::YouTube
+            && app.store.yt_view == state::YtView::Cinema
+            && !app.store.cinema_audio_only
+            && app.store.playback.status == PlaybackStatus::Playing;
+        self.wake_guard.set_keep_display_awake(keep_awake);
+
+        if let Some(taskbar) = self.taskbar.as_mut() {
+            let result = match &app.store.playback.status {
+                PlaybackStatus::Stopped => taskbar.clear(),
+                PlaybackStatus::Loading => taskbar.set_state(TaskbarProgressState::Indeterminate),
+                PlaybackStatus::Error(_) => taskbar.set_state(TaskbarProgressState::Error),
+                PlaybackStatus::Playing => taskbar.set_progress(
+                    app.store.playback_position_ms(),
+                    app.store.playback.duration_ms,
+                    false,
+                ),
+                PlaybackStatus::Paused => taskbar.set_progress(
+                    app.store.playback_position_ms(),
+                    app.store.playback.duration_ms,
+                    true,
+                ),
+            };
+            if let Err(err) = result {
+                tracing::debug!(%err, "taskbar progress update failed");
+            }
+        }
+
+        #[cfg(windows)]
+        let artwork_cache = self.artwork_cache.as_ref();
         if let Some(smtc) = self.smtc.as_mut() {
             for action in smtc.poll() {
                 let command = match action {
@@ -372,7 +554,22 @@ impl Integrations {
                     &mut self.smtc_metadata_retry_after,
                     &metadata,
                     Instant::now(),
-                    |next| smtc.set_metadata(next),
+                    |next| {
+                        #[cfg(windows)]
+                        {
+                            let mut with_art = next.clone();
+                            if let Some(cover) = next.cover_url.as_deref()
+                                && let Some(cache) = artwork_cache
+                            {
+                                with_art.artwork_png = load_smtc_artwork_bytes(cache, cover);
+                            }
+                            smtc.set_metadata(&with_art)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            smtc.set_metadata(next)
+                        }
+                    },
                 );
                 if self.last_status == PlaybackStatus::Stopped {
                     let _ = smtc.set_stopped();
@@ -423,6 +620,14 @@ fn poll_integrations(
             let alive = cx.update(|window, cx| {
                 view.update(cx, |app, cx| {
                     integrations.poll(app, window, cx);
+                    app.flush_toast_notifications(window, cx);
+                    app.sync_dwm_backdrop(window);
+                    if !app.visible || crate::app::is_window_minimized(window) {
+                        app.note_hidden_or_minimized();
+                        app.maybe_hibernate_after_idle(window, cx);
+                    } else {
+                        app.clear_hibernate_idle();
+                    }
                     let expired =
                         app.store.toasts.front().is_some_and(|toast| {
                             toast.received_at.elapsed() >= Duration::from_secs(5)
@@ -461,15 +666,43 @@ fn media_metadata(state: &PlaybackSnapshot) -> SmtcMetadata {
             .as_ref()
             .map(|video| (&video.title, &video.channel, None, &video.thumbnail_url)),
     };
+    let is_video = state.axis == AppAxis::YouTube;
     media.map_or_else(SmtcMetadata::default, |(title, artist, album, cover)| {
         SmtcMetadata {
             title: title.clone(),
             artist: Some(artist.clone()),
             album,
             cover_url: (!cover.is_empty()).then(|| cover.clone()),
+            artwork_png: None,
+            is_video,
             duration_ms: (state.duration_ms > 0).then_some(state.duration_ms),
         }
     })
+}
+
+#[cfg(windows)]
+fn load_smtc_artwork_bytes(cache: &rytm_db::ArtworkCache, url: &str) -> Option<Vec<u8>> {
+    let candidates = [
+        Some(url.to_string()),
+        crate::http_client::hero_cover_url(url),
+        crate::http_client::card_thumbnail_url(url),
+        crate::http_client::image_url(url),
+    ];
+    let (content_type, bytes) = candidates
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| cache.get(&candidate))?;
+    if content_type.eq_ignore_ascii_case("image/png")
+        || content_type.eq_ignore_ascii_case("image/jpeg")
+    {
+        return Some(bytes);
+    }
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
 }
 
 fn tray_locale(locale: i18n::Locale) -> TrayLocale {
@@ -500,9 +733,81 @@ fn init_tray_platform() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::sync_smtc_metadata;
+    use super::{RectF32, clamp_window_rect, sync_smtc_metadata};
     use rytm_win::SmtcMetadata;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn clamp_window_rect_handles_disconnected_monitors_oversize_and_nan() {
+        let displays = [
+            RectF32 {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            RectF32 {
+                x: 1920.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+        ];
+        // On-screen placement on secondary monitor stays untouched.
+        assert_eq!(
+            clamp_window_rect(
+                RectF32 {
+                    x: 2000.0,
+                    y: 120.0,
+                    w: 1280.0,
+                    h: 820.0,
+                },
+                &displays,
+                360.0,
+                112.0,
+            ),
+            Some(RectF32 {
+                x: 2000.0,
+                y: 120.0,
+                w: 1280.0,
+                h: 820.0,
+            })
+        );
+        // Disconnected third monitor (-2500, 100) clamps back onto primary monitor.
+        let single_display = [displays[0]];
+        let clamped = clamp_window_rect(
+            RectF32 {
+                x: -2500.0,
+                y: 5000.0,
+                w: 3000.0,
+                h: 2000.0,
+            },
+            &single_display,
+            360.0,
+            112.0,
+        )
+        .expect("clamped");
+        assert_eq!(clamped.x, 0.0);
+        assert_eq!(clamped.y, 0.0);
+        assert_eq!(clamped.w, 1920.0);
+        assert_eq!(clamped.h, 1080.0);
+
+        // Non-finite inputs return None instead of poisoning bounds.
+        assert_eq!(
+            clamp_window_rect(
+                RectF32 {
+                    x: f32::NAN,
+                    y: 10.0,
+                    w: 800.0,
+                    h: 600.0,
+                },
+                &single_display,
+                360.0,
+                112.0,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn sync_smtc_metadata_retains_prior_state_and_sets_backoff_on_error() {

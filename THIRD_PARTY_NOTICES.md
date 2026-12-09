@@ -25,3 +25,15 @@ This project incorporates or adapts algorithms and libraries from the following 
 - **`lrc_rs`** — `MIT`
   - Repository: <https://github.com/tpaau/lrc_rs>
   - Context: Enhanced LRC `[offset:]` and A2 `<mm:ss.xx>` format semantics reference in `crates/rytm-services/src/lyrics.rs`.
+
+- **`rtrb`** — `MIT OR Apache-2.0`
+  - Repository: <https://github.com/mgeier/rtrb>
+  - Context: Lock-free wait-free SPSC PCM ring buffer backing `RingBuffer` in `crates/rytm-audio/src/gapless.rs`.
+
+- **`sha2`** — `MIT OR Apache-2.0`
+  - Repository: <https://github.com/RustCrypto/hashes>
+  - Context: SHA-256 content addressing for encrypted fallback envelopes, disk artwork cache keys, and PKCE challenges.
+
+- **`windows-core`** — `MIT OR Apache-2.0`
+  - Repository: <https://github.com/microsoft/windows-rs>
+  - Context: Windows COM/WinRT error handling and interface bindings in `crates/rytm-win`.

@@ -429,6 +429,206 @@ pub struct LyricsBundle {
     pub plain: Option<String>,
 }
 
+const MAX_LYRIC_LINES: usize = 1_000;
+const MAX_LYRIC_LINE_CHARS: usize = 500;
+const MAX_LYRIC_LINE_WORDS: usize = 100;
+const MAX_LYRIC_TOTAL_TEXT_BYTES: usize = 128 * 1024;
+
+enum TagScan {
+    End(usize),
+    Unterminated,
+    NoMoreGt,
+}
+
+fn find_html_tag_end(s: &str, start: usize) -> TagScan {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut saw_gt = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(start + 1) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            } else if b == b'>' {
+                saw_gt = true;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return TagScan::End(idx + 1);
+        } else if b == b'<' {
+            // An unquoted `<` starts another candidate, so stop scanning here
+            // instead of re-walking the suffix for every unterminated `<`.
+            return TagScan::Unterminated;
+        }
+    }
+    if saw_gt {
+        TagScan::Unterminated
+    } else {
+        TagScan::NoMoreGt
+    }
+}
+
+fn find_closing_tag_end(lower: &str, from: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let close_prefix = format!("</{tag_name}");
+    let mut search = from;
+    while search < lower.len() {
+        let rel = lower[search..].find(&close_prefix)?;
+        let close_start = search + rel;
+        let after_idx = close_start + close_prefix.len();
+        let tail = &lower.as_bytes()[after_idx..];
+        let ws_len = tail.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if tail.get(ws_len) == Some(&b'>') {
+            return Some((close_start, after_idx + ws_len + 1));
+        }
+        search = after_idx;
+    }
+    None
+}
+
+fn strip_html_markup(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut no_more_comment_close = false;
+    let mut no_more_gt = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        if bytes[i] == b'<' {
+            if raw[i..].starts_with("<!--") {
+                if !no_more_comment_close {
+                    if let Some(rel) = raw[i + 4..].find("-->") {
+                        i = i + 4 + rel + 3;
+                        continue;
+                    }
+                    no_more_comment_close = true;
+                }
+            } else if !no_more_gt
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|b| *b == b'/' || *b == b'!' || b.is_ascii_alphabetic())
+            {
+                match find_html_tag_end(raw, i) {
+                    TagScan::End(tag_end) => {
+                        let tag_name = lower[i + 1..tag_end]
+                            .split(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                            .next()
+                            .unwrap_or("");
+                        if (tag_name == "script" || tag_name == "style")
+                            && !raw[i..tag_end].trim_end().ends_with("/>")
+                        {
+                            if let Some((_, close_end)) =
+                                find_closing_tag_end(&lower, tag_end, tag_name)
+                            {
+                                i = close_end;
+                                continue;
+                            }
+                            break;
+                        }
+                        i = tag_end;
+                        continue;
+                    }
+                    TagScan::NoMoreGt => {
+                        no_more_gt = true;
+                    }
+                    TagScan::Unterminated => {}
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_lyric_text(raw: &str, allow_newlines: bool, max_chars: usize) -> String {
+    let stripped = strip_html_markup(raw);
+    let mut out = String::with_capacity(stripped.len().min(max_chars * 4));
+    let mut count = 0usize;
+    for ch in stripped.chars() {
+        if ch.is_control() && !(allow_newlines && ch == '\n') {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+impl LyricsBundle {
+    /// Enforce strict structural and byte budgets on untrusted lyric payloads:
+    /// at most 1,000 lines, 500 characters per line, 100 words per line, and
+    /// 128 KiB total text, stripping control characters and keeping timestamps
+    /// monotonically non-decreasing.
+    pub fn sanitize(&mut self) {
+        self.lines.truncate(MAX_LYRIC_LINES);
+
+        let mut remaining_bytes = MAX_LYRIC_TOTAL_TEXT_BYTES;
+        let mut prev_line_ms = 0u64;
+        let mut kept = Vec::with_capacity(self.lines.len());
+
+        for mut line in std::mem::take(&mut self.lines) {
+            line.time_ms = line.time_ms.max(prev_line_ms);
+            prev_line_ms = line.time_ms;
+            if let Some(end) = line.end_ms {
+                line.end_ms = Some(end.max(line.time_ms));
+            }
+
+            line.text = clean_lyric_text(line.text.trim(), false, MAX_LYRIC_LINE_CHARS);
+            if line.text.len() > remaining_bytes {
+                break;
+            }
+            remaining_bytes -= line.text.len();
+
+            if let Some(tr) = line.translation.take() {
+                let cleaned = clean_lyric_text(tr.trim(), false, MAX_LYRIC_LINE_CHARS);
+                if !cleaned.is_empty() && cleaned.len() <= remaining_bytes {
+                    remaining_bytes -= cleaned.len();
+                    line.translation = Some(cleaned);
+                }
+            }
+
+            line.words.truncate(MAX_LYRIC_LINE_WORDS);
+            let mut prev_word_ms = line.time_ms;
+            let mut kept_words = Vec::with_capacity(line.words.len());
+            for mut word in std::mem::take(&mut line.words) {
+                word.start_ms = word.start_ms.max(prev_word_ms);
+                prev_word_ms = word.start_ms;
+                if let Some(end) = word.end_ms {
+                    word.end_ms = Some(end.max(word.start_ms));
+                }
+                word.text = clean_lyric_text(&word.text, false, MAX_LYRIC_LINE_CHARS);
+                if !word.text.is_empty() && word.text.len() <= remaining_bytes {
+                    remaining_bytes -= word.text.len();
+                    kept_words.push(word);
+                }
+            }
+            line.words = kept_words;
+            kept.push(line);
+        }
+        self.lines = kept;
+
+        if let Some(plain) = self.plain.take() {
+            let max_plain_chars = remaining_bytes.min(MAX_LYRIC_TOTAL_TEXT_BYTES);
+            let mut cleaned = clean_lyric_text(&plain.replace("\r\n", "\n"), true, max_plain_chars);
+            while cleaned.len() > remaining_bytes {
+                cleaned.pop();
+            }
+            let trimmed = cleaned.trim().to_string();
+            if !trimmed.is_empty() {
+                self.plain = Some(trimmed);
+            }
+        }
+
+        if self.lines.is_empty() {
+            self.synced = false;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SponsorSegment {
     pub uuid: String,
@@ -540,6 +740,24 @@ impl Default for CustomThemeConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WindowPlacementConfig {
+    #[serde(default)]
+    pub x: Option<f32>,
+    #[serde(default)]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub mini_x: Option<f32>,
+    #[serde(default)]
+    pub mini_y: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub locale: String,
@@ -576,6 +794,8 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub update_include_prereleases: bool,
+    #[serde(default)]
+    pub window_placement: WindowPlacementConfig,
 }
 
 impl Default for AppConfig {
@@ -611,6 +831,7 @@ impl Default for AppConfig {
             custom_theme: CustomThemeConfig::default(),
             auto_check_updates: true,
             update_include_prereleases: true,
+            window_placement: WindowPlacementConfig::default(),
         }
     }
 }
@@ -784,6 +1005,7 @@ mod tests {
         let loaded: AppConfig = toml::from_str(&toml::to_string(&opted_out).unwrap()).unwrap();
         assert!(!loaded.auto_check_updates);
         assert!(!loaded.update_include_prereleases);
+        assert_eq!(loaded.window_placement, WindowPlacementConfig::default());
     }
     use crate::signal::{
         CinemaVideoMode, LoudnessMeterSnapshot, SignalPath, SignalStage, VideoSyncFrame,
@@ -1011,5 +1233,72 @@ mod tests {
             let decoded: WsEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, event);
         }
+    }
+
+    #[test]
+    fn lyrics_sanitize_strips_html_markup_but_preserves_math_and_hearts() {
+        let mut bundle = LyricsBundle {
+            track_id: "t-html".to_string(),
+            synced: true,
+            source: "lrclib".to_string(),
+            lines: vec![
+                LyricLine {
+                    time_ms: 1000,
+                    end_ms: None,
+                    text: "<b>Hello</b> <script>alert(1)</script>world & 1 < 2".to_string(),
+                    translation: Some("<i>訳</i><style>body{}</style >!".to_string()),
+                    words: vec![],
+                },
+                LyricLine {
+                    time_ms: 2000,
+                    end_ms: None,
+                    text: "<span title=\"a > b\" data-x='1 > 0'>Quoted</span><script>x()</script \n>After".to_string(),
+                    translation: Some("<!-- c > d -->İstanbul".to_string()),
+                    words: vec![],
+                },
+                LyricLine {
+                    time_ms: 3000,
+                    end_ms: None,
+                    text: "Before<!-- <script> -->After".to_string(),
+                    translation: Some("<span title=\"<style>\">Chorus</span>".to_string()),
+                    words: vec![],
+                },
+            ],
+            plain: Some("Line 1<br>Line 2 <3 <img src=x onerror=alert(1)>".to_string()),
+        };
+        bundle.sanitize();
+        assert_eq!(bundle.lines[0].text, "Hello world & 1 < 2");
+        assert_eq!(bundle.lines[0].translation.as_deref(), Some("訳!"));
+        assert_eq!(bundle.lines[1].text, "QuotedAfter");
+        assert_eq!(bundle.lines[1].translation.as_deref(), Some("İstanbul"));
+        assert_eq!(bundle.lines[2].text, "BeforeAfter");
+        assert_eq!(bundle.lines[2].translation.as_deref(), Some("Chorus"));
+        assert_eq!(bundle.plain.as_deref(), Some("Line 1Line 2 <3"));
+    }
+
+    #[test]
+    fn lyrics_sanitize_handles_adversarial_unterminated_tags_linearly() {
+        let start = std::time::Instant::now();
+
+        let unterminated_tags = "<a".repeat(50_000);
+        assert_eq!(strip_html_markup(&unterminated_tags), unterminated_tags);
+
+        let unterminated_comments = "<!--".repeat(50_000);
+        assert_eq!(
+            strip_html_markup(&unterminated_comments),
+            unterminated_comments
+        );
+
+        let unterminated_then_gt = format!("{}\">", "<a ".repeat(50_000));
+        assert_eq!(strip_html_markup(&unterminated_then_gt), unterminated_then_gt);
+
+        let nested_quotes = format!("{}>", "<a \"<b '".repeat(15_000));
+        assert!(strip_html_markup(&nested_quotes).len() < nested_quotes.len());
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "strip_html_markup took too long on adversarial inputs: {:?}",
+            start.elapsed()
+        );
     }
 }

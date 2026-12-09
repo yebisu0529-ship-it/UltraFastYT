@@ -20,6 +20,7 @@
 //! rely on souvlaki/tray-icon's own platform backends or return a clean
 //! [`WinError`] the caller can ignore.
 
+pub mod audio_output;
 pub mod dpapi;
 pub mod dwm;
 pub mod error;
@@ -27,14 +28,19 @@ pub mod hotkeys;
 pub mod icon;
 pub mod ipc;
 pub mod memory;
+pub mod power;
 pub mod smtc;
+pub mod taskbar;
 pub mod tray;
 
+pub use audio_output::{classify_audio_device, AudioOutputEvent, AudioOutputWatcher};
 pub use error::{WinError, WinResult};
 pub use hotkeys::{HotkeyAction, HotkeyController};
 pub use icon::generate_tray_rgba_icon;
-pub use ipc::{is_process_alive, InstanceCommand, InstanceInfo, InstanceReply};
+pub use ipc::{is_process_alive, InstanceCommand, InstanceGuard, InstanceInfo, InstanceReply};
+pub use power::WakeGuard;
 pub use smtc::{SmtcAction, SmtcController, SmtcMetadata};
+pub use taskbar::{TaskbarProgress, TaskbarProgressState};
 pub use tray::{TrayAction, TrayController, TrayLocale};
 
 /// Shared domain types, re-exported so OS-facing code can name them
