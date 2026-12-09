@@ -57,15 +57,64 @@ const SECONDARY_MIN_CHROMA: f32 = 0.02;
 /// Minimum WCAG AA contrast ratio between `surface_tint` and `accent_luminous`.
 const WCAG_AA_CONTRAST: f32 = 4.5;
 
+/// Maximum cover-art width/height accepted for palette extraction.
+const MAX_PALETTE_IMAGE_DIM: u32 = 4096;
+
+/// Maximum decoded pixel allocation (32 MiB) accepted for palette extraction.
+const MAX_PALETTE_DECODED_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Extract an [`AdaptivePalette`] from encoded image bytes.
 /// Any decode failure yields [`AdaptivePalette::default`].
 pub fn extract_palette_from_bytes(bytes: &[u8]) -> AdaptivePalette {
     extract_palette_inner(bytes).unwrap_or_default()
 }
 
+fn decode_bounded_palette_image_with_limits(
+    bytes: &[u8],
+    max_dim: u32,
+    max_decoded_bytes: u64,
+) -> Result<image::DynamicImage, image::ImageError> {
+    let dim_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(image::ImageError::IoError)?;
+    let (width, height) = dim_reader.into_dimensions()?;
+    if width == 0
+        || height == 0
+        || width > max_dim
+        || height > max_dim
+        || u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4)
+            > max_decoded_bytes
+    {
+        return Err(image::ImageError::Limits(
+            image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError),
+        ));
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_decoded_bytes);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(image::ImageError::IoError)?;
+    reader.limits(limits);
+    reader.decode()
+}
+
+fn decode_bounded_palette_image(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
+    decode_bounded_palette_image_with_limits(
+        bytes,
+        MAX_PALETTE_IMAGE_DIM,
+        MAX_PALETTE_DECODED_BYTES,
+    )
+}
+
 /// Extract an [`AdaptivePalette`] from encoded image bytes.
 pub fn extract_palette_inner(bytes: &[u8]) -> Result<AdaptivePalette, image::ImageError> {
-    let image = image::load_from_memory(bytes)?;
+    let image = decode_bounded_palette_image(bytes)?;
     let rgb = image.to_rgb8();
     let small =
         image::imageops::resize(&rgb, SAMPLE, SAMPLE, image::imageops::FilterType::Triangle);
@@ -663,5 +712,18 @@ mod tests {
                 a
             );
         }
+    }
+
+    #[test]
+    fn oversized_dimensions_are_rejected_before_decoding() {
+        let bytes = png_bytes([100, 120, 140], 48);
+        let err = decode_bounded_palette_image_with_limits(&bytes, 32, 1024 * 1024).unwrap_err();
+        assert!(matches!(err, image::ImageError::Limits(_)));
+
+        let alloc_err =
+            decode_bounded_palette_image_with_limits(&bytes, 48, 48 * 48 * 4 - 1).unwrap_err();
+        assert!(matches!(alloc_err, image::ImageError::Limits(_)));
+
+        assert!(decode_bounded_palette_image_with_limits(&bytes, 48, 48 * 48 * 4).is_ok());
     }
 }

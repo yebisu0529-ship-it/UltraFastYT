@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar as ParkingCondvar, Mutex as ParkingMutex};
 
@@ -1918,15 +1918,24 @@ fn strip_proxy_env(cmd: &mut Command) {
     cmd.env("no_proxy", "*").env("NO_PROXY", "*");
 }
 
-fn ffmpeg_candidates() -> Vec<PathBuf> {
-    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+fn raw_ffmpeg_candidates(
+    configured: Option<PathBuf>,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let exe = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     let mut raw = Vec::new();
-    if let Some(configured) = std::env::var_os("RYTM_FFMPEG_PATH").map(PathBuf::from) {
+    if let Some(configured) = configured.filter(|p| p.is_absolute()) {
         raw.push(configured);
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 continue;
             }
             raw.push(dir.join(exe));
@@ -1937,21 +1946,27 @@ fn ffmpeg_candidates() -> Vec<PathBuf> {
         for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
             raw.push(PathBuf::from(p));
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            raw.push(PathBuf::from(home).join(".local/bin/ffmpeg"));
+        if let Some(home) = home.map(PathBuf::from).filter(|p| p.is_absolute()) {
+            raw.push(home.join(".local/bin/ffmpeg"));
         }
         raw.push(PathBuf::from("/usr/bin/ffmpeg"));
     }
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let home = PathBuf::from(home);
+    if let Some(home) = userprofile
+        .or(home)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
         raw.push(home.join(".raea").join("bin").join("ffmpeg.exe"));
         raw.push(home.join(".raea").join("bin").join("ffmpeg"));
     }
+    raw
+}
 
+fn filter_and_dedup_ffmpeg_candidates(raw: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut seen = Vec::new();
     for path in raw {
-        if !path.is_file() {
+        if !path.is_absolute() || !path.is_file() {
             continue;
         }
         let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
@@ -1963,20 +1978,81 @@ fn ffmpeg_candidates() -> Vec<PathBuf> {
     candidates
 }
 
+fn ffmpeg_candidates() -> Vec<PathBuf> {
+    let raw = raw_ffmpeg_candidates(
+        std::env::var_os("RYTM_FFMPEG_PATH").map(PathBuf::from),
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    );
+    filter_and_dedup_ffmpeg_candidates(raw)
+}
+
+const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn ffmpeg_supports_http(exe: &Path) -> bool {
+    ffmpeg_supports_http_with_timeout(exe, FFMPEG_PROBE_TIMEOUT)
+}
+
+fn ffmpeg_supports_http_with_timeout(exe: &Path, timeout: Duration) -> bool {
     let mut cmd = Command::new(exe);
     strip_proxy_env(&mut cmd);
     hide_ffmpeg_window(&mut cmd);
     cmd.args(["-hide_banner", "-protocols"])
-        .output()
-        .is_ok_and(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .skip_while(|line| line.trim() != "Input:")
-                    .take_while(|line| line.trim() != "Output:")
-                    .any(|line| line.trim().eq_ignore_ascii_case("http"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if std::thread::Builder::new()
+        .name("rytm-ffmpeg-probe".into())
+        .spawn(move || {
+            let mut buf = Vec::with_capacity(16 * 1024);
+            let _ = stdout.take(256 * 1024).read_to_end(&mut buf);
+            let _ = tx.send(buf);
         })
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !exited_ok {
+        return false;
+    }
+    let out = rx
+        .recv_timeout(Duration::from_millis(250))
+        .unwrap_or_default();
+    String::from_utf8_lossy(&out)
+        .lines()
+        .skip_while(|line| line.trim() != "Input:")
+        .take_while(|line| line.trim() != "Output:")
+        .any(|line| line.trim().eq_ignore_ascii_case("http"))
 }
 
 fn generate_bridge_token_path() -> String {
@@ -4139,5 +4215,137 @@ pub(crate) mod tests {
             assert!(envs.iter().any(|(k, v)| k == "no_proxy" && v.as_deref() == Some("*")));
             assert!(envs.iter().any(|(k, v)| k == "NO_PROXY" && v.as_deref() == Some("*")));
         }
+    }
+
+    fn write_test_probe_script(name: &str, body_win: &str, body_unix: &str) -> PathBuf {
+        let ext = if cfg!(windows) { "cmd" } else { "sh" };
+        let path = std::env::temp_dir().join(format!(
+            "rytm_audio_{name}_{}_{}.{ext}",
+            std::process::id(),
+            generate_bridge_token_path().trim_start_matches('/'),
+        ));
+        let contents = if cfg!(windows) { body_win } else { body_unix };
+        std::fs::write(&path, contents).expect("write probe script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn ffmpeg_probe_returns_false_for_missing_binary() {
+        let missing = std::env::temp_dir().join("rytm_nonexistent_ffmpeg_probe_binary");
+        assert!(!ffmpeg_supports_http_with_timeout(
+            &missing,
+            Duration::from_millis(100)
+        ));
+    }
+
+    #[test]
+    fn ffmpeg_probe_times_out_and_reaps_hanging_process() {
+        let script = write_test_probe_script(
+            "hang",
+            "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 5\n",
+        );
+        let started = Instant::now();
+        let ok = ffmpeg_supports_http_with_timeout(&script, Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(&script);
+        assert!(!ok, "timed-out probe must report false");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded probe took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn ffmpeg_probe_parses_input_http_protocol_only() {
+        let ok_script = write_test_probe_script(
+            "http_ok",
+            "@echo off\r\necho Input:\r\necho   http\r\necho Output:\r\n",
+            "#!/bin/sh\necho 'Input:'\necho '  http'\necho 'Output:'\n",
+        );
+        let out_only_script = write_test_probe_script(
+            "http_out_only",
+            "@echo off\r\necho Input:\r\necho   file\r\necho Output:\r\necho   http\r\n",
+            "#!/bin/sh\necho 'Input:'\necho '  file'\necho 'Output:'\necho '  http'\n",
+        );
+        assert!(ffmpeg_supports_http_with_timeout(
+            &ok_script,
+            Duration::from_secs(2)
+        ));
+        assert!(!ffmpeg_supports_http_with_timeout(
+            &out_only_script,
+            Duration::from_secs(2)
+        ));
+        let _ = std::fs::remove_file(&ok_script);
+        let _ = std::fs::remove_file(&out_only_script);
+    }
+
+    #[test]
+    fn ffmpeg_candidates_reject_relative_paths_include_fallbacks_and_dedup() {
+        let base = std::env::temp_dir().join(format!(
+            "rytm_audio_ffmpeg_policy_{}_{}",
+            std::process::id(),
+            generate_bridge_token_path().trim_start_matches('/'),
+        ));
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let abs_ffmpeg = bin_dir.join(exe_name);
+        std::fs::write(&abs_ffmpeg, b"stub").unwrap();
+
+        let home_dir = base.join("home");
+        let joined_path = std::env::join_paths([
+            PathBuf::from("."),
+            PathBuf::from("relative/bin"),
+            bin_dir.clone(),
+            bin_dir.join("."),
+        ])
+        .unwrap();
+
+        let raw = raw_ffmpeg_candidates(
+            Some(PathBuf::from("./relative-ffmpeg")),
+            Some(joined_path.as_os_str()),
+            Some(home_dir.as_os_str()),
+            Some(home_dir.as_os_str()),
+        );
+        assert!(raw.iter().all(|p| p.is_absolute()), "raw: {raw:?}");
+        assert!(!raw.iter().any(|p| p.ends_with("relative-ffmpeg")));
+
+        #[cfg(unix)]
+        {
+            for expected in [
+                PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+                PathBuf::from("/usr/local/bin/ffmpeg"),
+                home_dir.join(".local/bin/ffmpeg"),
+                PathBuf::from("/usr/bin/ffmpeg"),
+            ] {
+                assert!(
+                    raw.contains(&expected),
+                    "missing unix fallback {expected:?}"
+                );
+            }
+        }
+        assert!(raw.contains(&home_dir.join(".raea").join("bin").join("ffmpeg.exe")));
+        assert!(raw.contains(&home_dir.join(".raea").join("bin").join("ffmpeg")));
+
+        let deduped = filter_and_dedup_ffmpeg_candidates(vec![
+            PathBuf::from("./ffmpeg"),
+            abs_ffmpeg.clone(),
+            bin_dir.join(".").join(exe_name),
+        ]);
+        assert_eq!(deduped, vec![abs_ffmpeg]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

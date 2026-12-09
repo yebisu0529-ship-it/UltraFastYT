@@ -41,6 +41,7 @@ const PKCE_METHOD_S256: &str = "S256";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const ANTHROPIC_MAX_TOKENS: u32 = 4096;
+const MAX_AI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 fn invalid_input(msg: impl Into<String>) -> ServiceError {
     ServiceError::Io(std::io::Error::new(
@@ -189,8 +190,8 @@ fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
         ) -> i32;
     }
 
-    let len = u32::try_from(buf.len())
-        .map_err(|_| invalid_input("random buffer length exceeds u32"))?;
+    let len =
+        u32::try_from(buf.len()).map_err(|_| invalid_input("random buffer length exceeds u32"))?;
     // SAFETY: `buf` points to `len` writable bytes and `h_algorithm` is NULL
     // as required when `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is passed.
     let status = unsafe {
@@ -243,10 +244,7 @@ impl PkceChallenge {
     }
 
     /// Derives the S256 `code_challenge` from an explicit `code_verifier` and `state`.
-    pub fn from_verifier(
-        code_verifier: impl Into<String>,
-        state: impl Into<String>,
-    ) -> Self {
+    pub fn from_verifier(code_verifier: impl Into<String>, state: impl Into<String>) -> Self {
         let code_verifier = code_verifier.into();
         let code_challenge = base64url_encode(&sha256(code_verifier.as_bytes()));
         Self {
@@ -878,7 +876,8 @@ impl OAuthPkceSession {
             let target = extract_http_request_target(&req_text).unwrap_or("");
             match parse_callback_request_target(target, &self.pkce.state) {
                 CallbackOutcome::Ignore => {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes()).await;
                     let _ = stream.shutdown().await;
                 }
@@ -1007,7 +1006,7 @@ async fn parse_oauth_token_response(
     fallback_refresh_token: Option<&str>,
 ) -> Result<OAuthTokenSet> {
     let status = response.status();
-    let text = response.text().await?;
+    let text = crate::lyrics::read_bounded_text(response, MAX_AI_RESPONSE_BYTES).await?;
     if !status.is_success() {
         return Err(ServiceError::Status {
             status: status.as_u16(),
@@ -1129,8 +1128,7 @@ impl AiClient {
         messages: &[AiChatMessage],
         tools: &[AiToolSpec],
     ) -> Result<AiTurnResponse> {
-        let api_key = secret
-            .ok_or_else(|| invalid_input("missing Gemini API key"))?;
+        let api_key = secret.ok_or_else(|| invalid_input("missing Gemini API key"))?;
         let url = gemini_endpoint_url(settings);
         let body = build_gemini_payload(messages, tools);
 
@@ -1154,8 +1152,7 @@ impl AiClient {
         messages: &[AiChatMessage],
         tools: &[AiToolSpec],
     ) -> Result<AiTurnResponse> {
-        let api_key = secret
-            .ok_or_else(|| invalid_input("missing Anthropic API key"))?;
+        let api_key = secret.ok_or_else(|| invalid_input("missing Anthropic API key"))?;
         let url = anthropic_endpoint_url();
         let body = build_anthropic_payload(settings, messages, tools);
 
@@ -1176,7 +1173,7 @@ impl AiClient {
 
 async fn read_success_body(response: reqwest::Response) -> Result<String> {
     let status = response.status();
-    let text = response.text().await?;
+    let text = crate::lyrics::read_bounded_text(response, MAX_AI_RESPONSE_BYTES).await?;
     if !status.is_success() {
         return Err(ServiceError::Status {
             status: status.as_u16(),
@@ -1205,7 +1202,10 @@ fn openai_endpoint_url(settings: &AiProviderSettings) -> Result<String> {
                 "base_url is required for custom_openai_compatible provider",
             ));
         }
-        (AiProviderKind::CodexCli | AiProviderKind::GeminiApi | AiProviderKind::AnthropicApi, None) => {
+        (
+            AiProviderKind::CodexCli | AiProviderKind::GeminiApi | AiProviderKind::AnthropicApi,
+            None,
+        ) => {
             return Err(invalid_input("non-OpenAI provider routed to OpenAI helper"));
         }
     };
@@ -1680,7 +1680,9 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }
@@ -1999,7 +2001,11 @@ mod tests {
         let session = OAuthPkceSession::start(&settings)
             .await
             .expect("start oauth session");
-        assert!(session.authorize_url.starts_with(OPENAI_OAUTH_AUTHORIZE_URL));
+        assert!(
+            session
+                .authorize_url
+                .starts_with(OPENAI_OAUTH_AUTHORIZE_URL)
+        );
         assert!(session.authorize_url.contains("code_challenge_method=S256"));
         assert!(session.authorize_url.contains("client_id=cid-123"));
 

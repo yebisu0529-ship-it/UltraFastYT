@@ -1963,3 +1963,222 @@ async fn video_primer_streams_and_compacts_at_max_entry_bytes() {
     assert_eq!(primed.bytes.len(), crate::VIDEO_PRIMER_MAX_ENTRY_BYTES);
     cleanup_dir(&cache_dir);
 }
+
+#[tokio::test]
+async fn queue_contract_nonempty_play_now_duplicates_and_clear() {
+    let app = app();
+
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/player/queue",
+            &json!({
+                "tracks": [mk_track("seed-1", 100_000), mk_track("seed-2", 120_000)],
+                "play_now": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(body["current_index"], 0);
+
+    let (status, bytes) = call(
+        &app,
+        post_json(
+            "/api/player/queue",
+            &json!({
+                "tracks": [
+                    mk_track("dup-a", 110_000),
+                    mk_track("dup-b", 130_000),
+                    mk_track("dup-a", 110_000)
+                ],
+                "play_now": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["items"].as_array().unwrap().len(), 3);
+    assert_eq!(body["items"][0]["id"], "dup-a");
+    assert_eq!(body["items"][1]["id"], "dup-b");
+    assert_eq!(body["items"][2]["id"], "dup-a");
+    assert_eq!(body["current_index"], 0);
+
+    let (status, bytes) = call(&app, get_auth("/api/player/state")).await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = json_body(&bytes);
+    assert_eq!(snap["current_track"]["id"], "dup-a");
+    assert_eq!(snap["next_track_id"], "dup-b");
+    assert_eq!(snap["next_queue_index"], 1);
+    assert!(snap.get("prev_track_id").is_none());
+    assert!(snap.get("prev_queue_index").is_none());
+
+    let (status, bytes) = call(
+        &app,
+        post_json("/api/player/volume", &json!({ "playback_rate": 3.5 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["playback_rate"], 3.5);
+
+    let (status, bytes) = call(
+        &app,
+        post_json("/api/player/volume", &json!({ "playback_rate": 10.0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["playback_rate"], 4.0);
+
+    let (status, bytes) = call(&app, delete_auth("/api/player/queue")).await;
+    assert_eq!(status, StatusCode::OK);
+    let cleared = json_body(&bytes);
+    assert_eq!(cleared["items"].as_array().unwrap().len(), 0);
+    assert!(cleared["current_index"].is_null());
+
+    let (status, bytes) = call(&app, get_auth("/api/player/state")).await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = json_body(&bytes);
+    assert!(snap.get("next_track_id").is_none());
+    assert!(snap.get("prev_track_id").is_none());
+    assert!(snap.get("next_queue_index").is_none());
+    assert!(snap.get("prev_queue_index").is_none());
+}
+
+#[tokio::test]
+async fn shuffle_next_prev_matches_snapshot_neighbors_in_mock_backend() {
+    let app = app();
+
+    let (status, _) = call(
+        &app,
+        post_json(
+            "/api/player/queue",
+            &json!({
+                "tracks": [
+                    mk_track("shuf-0", 100_000),
+                    mk_track("shuf-1", 110_000),
+                    mk_track("shuf-2", 120_000),
+                    mk_track("shuf-3", 130_000),
+                    mk_track("shuf-4", 140_000)
+                ],
+                "play_now": true,
+                "shuffle": true,
+                "repeat": "off"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, bytes) = call(&app, get_auth("/api/player/state")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut snap = json_body(&bytes);
+    assert_eq!(snap["queue"]["shuffle"], true);
+
+    let mut visited_indices = vec![snap["queue"]["current_index"].as_u64().unwrap()];
+    for _ in 0..4 {
+        let expected_next_id = snap["next_track_id"]
+            .as_str()
+            .expect("next_track_id should be present")
+            .to_string();
+        let expected_next_idx = snap["next_queue_index"]
+            .as_u64()
+            .expect("next_queue_index should be present");
+
+        let (status, bytes) = call(&app, post_json("/api/player/next", &json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        snap = json_body(&bytes);
+
+        assert_eq!(
+            snap["current_track"]["id"].as_str(),
+            Some(expected_next_id.as_str())
+        );
+        assert_eq!(snap["queue"]["current_index"].as_u64(), Some(expected_next_idx));
+        visited_indices.push(expected_next_idx);
+    }
+
+    let mut sorted = visited_indices.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+
+    for step in (0..4).rev() {
+        let expected_prev_id = snap["prev_track_id"]
+            .as_str()
+            .expect("prev_track_id should be present")
+            .to_string();
+        let expected_prev_idx = snap["prev_queue_index"]
+            .as_u64()
+            .expect("prev_queue_index should be present");
+        assert_eq!(expected_prev_idx, visited_indices[step]);
+
+        let (status, bytes) = call(&app, post_json("/api/player/prev", &json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        snap = json_body(&bytes);
+
+        assert_eq!(
+            snap["current_track"]["id"].as_str(),
+            Some(expected_prev_id.as_str())
+        );
+        assert_eq!(snap["queue"]["current_index"].as_u64(), Some(expected_prev_idx));
+    }
+}
+
+#[tokio::test]
+async fn player_next_under_repeat_one_advances_multi_track_and_restarts_single_track() {
+    let app = app();
+
+    // Multi-track queue with repeat: "one" -> POST /api/player/next advances to track 2.
+    let (status, _) = call(
+        &app,
+        post_json(
+            "/api/player/queue",
+            &json!({
+                "tracks": [mk_track("t1", 100_000), mk_track("t2", 120_000)],
+                "play_now": true,
+                "repeat": "one"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, bytes) = call(&app, post_json("/api/player/next", &json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["current_track"]["id"], "t2");
+    assert_eq!(body["queue"]["current_index"], 1);
+    assert_eq!(body["status"]["state"], "playing");
+
+    // Single-track queue with repeat: "one" -> POST /api/player/next restarts track 1.
+    let (status, _) = call(
+        &app,
+        post_json(
+            "/api/player/queue",
+            &json!({
+                "tracks": [mk_track("solo", 90_000)],
+                "play_now": true,
+                "repeat": "one"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, bytes) = call(
+        &app,
+        post_json("/api/player/seek", &json!({ "position_ms": 45_000 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["position_ms"], 45_000);
+
+    let (status, bytes) = call(&app, post_json("/api/player/next", &json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_body(&bytes);
+    assert_eq!(body["current_track"]["id"], "solo");
+    assert_eq!(body["position_ms"], 0);
+    assert_eq!(body["queue"]["current_index"], 0);
+    assert_eq!(body["status"]["state"], "playing");
+}

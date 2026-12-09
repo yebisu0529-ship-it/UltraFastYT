@@ -285,6 +285,10 @@ pub struct PlaybackSnapshot {
     pub next_track_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_track_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_queue_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_queue_index: Option<usize>,
     #[serde(default)]
     pub signal_path: Option<SignalPath>,
     #[serde(default)]
@@ -385,6 +389,8 @@ impl Default for PlaybackSnapshot {
             queue: QueueState::default(),
             next_track_id: None,
             prev_track_id: None,
+            prev_queue_index: None,
+            next_queue_index: None,
             signal_path: None,
             loudness: None,
             video_mode: None,

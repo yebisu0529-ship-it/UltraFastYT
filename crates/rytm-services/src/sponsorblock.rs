@@ -10,6 +10,8 @@ use crate::error::{Result, ServiceError};
 
 const SPONSORBLOCK_BASE: &str = "https://sponsor.ajay.app";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SPONSORBLOCK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SPONSORBLOCK_ERROR_BYTES: usize = 64 * 1024;
 
 /// One segment as sent by the `/api/skipSegments` endpoint.
 #[derive(Debug, Deserialize)]
@@ -76,14 +78,18 @@ impl SponsorBlockClient {
             return Ok(Vec::new());
         }
         if !(200..300).contains(&status) {
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::lyrics::read_bounded_text(response, MAX_SPONSORBLOCK_ERROR_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(ServiceError::Status {
                 status,
                 body: truncate_body(&body),
             });
         }
 
-        parse_segments_json(&response.text().await?)
+        let body =
+            crate::lyrics::read_bounded_text(response, MAX_SPONSORBLOCK_RESPONSE_BYTES).await?;
+        parse_segments_json(&body)
     }
 }
 
@@ -126,9 +132,7 @@ pub fn find_active_segment<'a>(
     segments
         .iter()
         .filter(|segment| {
-            is_skippable(segment)
-                && position_ms >= segment.start_ms
-                && position_ms < segment.end_ms
+            is_skippable(segment) && position_ms >= segment.start_ms && position_ms < segment.end_ms
         })
         .min_by_key(|segment| segment.start_ms)
 }
@@ -139,9 +143,7 @@ pub fn skip_target_ms(segments: &[SponsorSegment], position_ms: u64) -> Option<u
     let mut target = segments
         .iter()
         .filter(|segment| {
-            is_skippable(segment)
-                && position_ms >= segment.start_ms
-                && position_ms < segment.end_ms
+            is_skippable(segment) && position_ms >= segment.start_ms && position_ms < segment.end_ms
         })
         .map(|segment| segment.end_ms)
         .max()?;
@@ -353,7 +355,12 @@ mod tests {
         }
     }
 
-    fn seg_with_action(uuid: &str, start_ms: u64, end_ms: u64, action_type: &str) -> SponsorSegment {
+    fn seg_with_action(
+        uuid: &str,
+        start_ms: u64,
+        end_ms: u64,
+        action_type: &str,
+    ) -> SponsorSegment {
         SponsorSegment {
             uuid: uuid.to_string(),
             category: "sponsor".to_string(),

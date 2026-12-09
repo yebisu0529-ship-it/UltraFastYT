@@ -175,6 +175,23 @@ impl AudioInput {
     }
 }
 
+/// Snapshot of whether a standby pre-decoded tap is present, whether it has
+/// decoded initial audio (`ready`), and whether its pre-decoder has failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StandbyHealth {
+    pub present: bool,
+    pub ready: bool,
+    pub failed: bool,
+}
+
+/// Result of a media-scoped seek attempt on [`AudioEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSeekResult {
+    Applied,
+    Stopped,
+    MediaMismatch,
+}
+
 /// A consistent snapshot of the engine state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioMetrics {
@@ -541,7 +558,7 @@ impl Inner {
         } else {
             0.0
         };
-        base + (clean_frames * 1000.0 / rate as f64) as u64
+        base.saturating_add((clean_frames * 1000.0 / rate as f64) as u64)
     }
 
     fn compensated_position_ms(&self) -> u64 {
@@ -550,7 +567,14 @@ impl Inner {
             && !self.headless.load(Ordering::Relaxed)
             && self.clock_enabled.load(Ordering::Acquire)
         {
-            let latency = u64::from(self.output_latency_ms.load(Ordering::Relaxed));
+            let latency_ms = self.output_latency_ms.load(Ordering::Relaxed);
+            let rate = bits_f32(self.rate_bits.load(Ordering::Relaxed));
+            let rate_f64 = if rate.is_finite() && rate > 0.0 {
+                f64::from(rate)
+            } else {
+                1.0
+            };
+            let latency = (f64::from(latency_ms) * rate_f64).round() as u64;
             let base = self.seek_base_ms.load(Ordering::Relaxed);
             pos.saturating_sub(latency).max(base)
         } else {
@@ -715,8 +739,9 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
                 && pull_res.frames_written < frames
             {
                 let base = inner.seek_base_ms.load(Ordering::Relaxed);
-                let eof_pos =
-                    base + (adapter.src_frames_total * 1000.0 / output_rate as f64) as u64;
+                let eof_pos = base.saturating_add(
+                    (adapter.src_frames_total * 1000.0 / output_rate as f64) as u64,
+                );
                 inner.finalize_at_eof(eof_pos, gapless.active());
             }
         } else {
@@ -1673,6 +1698,25 @@ impl AudioEngine {
         pipe.gapless.cancel_next();
     }
 
+    /// Return a lightweight snapshot of whether a standby pre-decoded tap is
+    /// present, ready, and whether its pre-decoder has failed.
+    pub fn standby_health(&self) -> StandbyHealth {
+        let pipe = self.inner.pipeline.lock();
+        match pipe.gapless.standby() {
+            Some(tap) => {
+                // Pair with fail_predecoder's Release stores (failed before ready) so a failed tap is never observed as ready without failed.
+                let ready = tap.ready.load(Ordering::Acquire);
+                let failed = tap.failed.load(Ordering::Acquire);
+                StandbyHealth {
+                    present: true,
+                    ready: ready && !failed,
+                    failed,
+                }
+            }
+            None => StandbyHealth::default(),
+        }
+    }
+
     /// Drain gapless track promotions recorded on the realtime audio thread and
     /// synchronize engine metadata (`active_media_id`, `codec_info`, `decoder_desc`).
     pub fn drain_promotions(&self) -> Vec<GaplessPromotion> {
@@ -1770,12 +1814,34 @@ impl AudioEngine {
 
     /// Seek into the current source. While `Stopped` this is a no-op.
     pub fn seek_ms(&self, pos_ms: u64) {
+        let _ = self.seek_ms_impl(None, pos_ms);
+    }
+
+    /// Seek into the current source only if both the pipeline's active tap
+    /// (when labeled) and `active_media_id` match `expected_media_id`.
+    pub fn seek_ms_for_media(&self, expected_media_id: &str, pos_ms: u64) -> MediaSeekResult {
+        self.seek_ms_impl(Some(expected_media_id), pos_ms)
+    }
+
+    fn seek_ms_impl(&self, expected_media_id: Option<&str>, pos_ms: u64) -> MediaSeekResult {
         let _output = self.inner.stream.lock();
         if self.inner.status.load(Ordering::Acquire) == STATUS_STOPPED {
-            return;
+            return MediaSeekResult::Stopped;
         }
         {
             let mut pipe = self.inner.pipeline.lock();
+            if let Some(expected) = expected_media_id {
+                let tap_media_id = pipe
+                    .gapless
+                    .active()
+                    .and_then(|tap| tap.media_id.as_deref());
+                let engine_media_id = self.inner.active_media_id.read();
+                if tap_media_id.is_some_and(|id| id != expected)
+                    || engine_media_id.as_deref() != Some(expected)
+                {
+                    return MediaSeekResult::MediaMismatch;
+                }
+            }
             let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
             pipe.adapter.reset();
             let tap = pipe.gapless.active().cloned();
@@ -1794,6 +1860,7 @@ impl AudioEngine {
         self.inner.viz_ring.clear();
         self.inner.analyzer.lock().reset();
         self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
+        MediaSeekResult::Applied
     }
 
     /// Set output volume, clamped to `0.0..=1.0`.
@@ -3696,5 +3763,290 @@ mod tests {
         let p3 = engine.snapshot_metrics().position_ms;
         assert_eq!(p3, 10_060);
         assert!(p3 > p2);
+    }
+
+    #[test]
+    fn output_latency_compensation_scales_by_playback_rate() {
+        let engine = manually_clocked_engine();
+        engine.inner.clock_enabled.store(true, Ordering::Release);
+        engine.inner.headless.store(false, Ordering::Release);
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        engine.inner.output_latency_ms.store(40, Ordering::Relaxed);
+        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
+        engine.inner.seek_base_ms.store(1_000, Ordering::Relaxed);
+        // 48,000 source frames = 1,000 ms of uncompensated media elapsed (raw = 2,000 ms).
+        engine
+            .inner
+            .src_frames_bits
+            .store(48_000.0_f64.to_bits(), Ordering::Relaxed);
+
+        engine
+            .inner
+            .rate_bits
+            .store(f32_bits(2.0), Ordering::Relaxed);
+        let snap_2x = engine.snapshot_metrics();
+        assert_eq!(snap_2x.raw_position_ms, 2_000);
+        assert_eq!(snap_2x.position_ms, 1_920);
+        assert_eq!(engine.sync_clock().media_pts_ms, 1_920);
+
+        engine
+            .inner
+            .rate_bits
+            .store(f32_bits(0.5), Ordering::Relaxed);
+        let snap_half = engine.snapshot_metrics();
+        assert_eq!(snap_half.raw_position_ms, 2_000);
+        assert_eq!(snap_half.position_ms, 1_980);
+
+        // Non-finite or non-positive rate falls back to 1.0x latency scaling.
+        engine
+            .inner
+            .rate_bits
+            .store(f32_bits(f32::NAN), Ordering::Relaxed);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_960);
+        engine
+            .inner
+            .rate_bits
+            .store(f32_bits(0.0), Ordering::Relaxed);
+        assert_eq!(engine.snapshot_metrics().position_ms, 1_960);
+    }
+
+    #[test]
+    fn current_position_ms_saturates_on_extreme_seek_base() {
+        let engine = manually_clocked_engine();
+        engine.inner.clock_enabled.store(true, Ordering::Release);
+        engine.inner.headless.store(false, Ordering::Release);
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        engine.inner.output_latency_ms.store(40, Ordering::Relaxed);
+        engine.inner.output_rate.store(48_000, Ordering::Relaxed);
+        engine
+            .inner
+            .seek_base_ms
+            .store(u64::MAX - 10, Ordering::Relaxed);
+        engine
+            .inner
+            .src_frames_bits
+            .store(48_000.0_f64.to_bits(), Ordering::Relaxed);
+
+        let snap = engine.snapshot_metrics();
+        assert_eq!(snap.raw_position_ms, u64::MAX);
+        assert_eq!(snap.position_ms, u64::MAX - 10);
+    }
+
+    #[test]
+    fn standby_health_reports_failure_and_resets_on_cancel_and_seek() {
+        let engine = manually_clocked_engine();
+        assert_eq!(
+            engine.standby_health(),
+            StandbyHealth {
+                present: false,
+                ready: false,
+                failed: false,
+            }
+        );
+
+        engine
+            .prepare_next(
+                AudioInput::Url("ftp://invalid-standby-test".into()),
+                0,
+                String::new(),
+                None,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !engine.standby_health().failed {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            engine.standby_health(),
+            StandbyHealth {
+                present: true,
+                ready: false,
+                failed: true,
+            }
+        );
+
+        engine.cancel_next();
+        assert_eq!(
+            engine.standby_health(),
+            StandbyHealth {
+                present: false,
+                ready: false,
+                failed: false,
+            }
+        );
+
+        let wav = test_wav(&engine, "standby_health_seek.wav", 0.5);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 0, String::new())
+            .unwrap();
+        engine
+            .prepare_next(
+                AudioInput::Url("ftp://invalid-standby-test".into()),
+                0,
+                String::new(),
+                None,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !engine.standby_health().failed {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            engine.standby_health(),
+            StandbyHealth {
+                present: true,
+                ready: false,
+                failed: true,
+            }
+        );
+
+        engine.seek_ms(0);
+        assert_eq!(
+            engine.standby_health(),
+            StandbyHealth {
+                present: false,
+                ready: false,
+                failed: false,
+            }
+        );
+
+        // A valid WAV standby reaches `ready: true`.
+        engine
+            .prepare_next(AudioInput::File(wav.clone()), 0, String::new(), None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !engine.standby_health().ready {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            engine.standby_health(),
+            StandbyHealth {
+                present: true,
+                ready: true,
+                failed: false,
+            }
+        );
+
+        engine.stop();
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn seek_ms_for_media_rejects_mismatch_and_preserves_standby() {
+        let engine = manually_clocked_engine();
+        let wav = test_wav(&engine, "seek_media_mismatch.wav", 1.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 1_000, String::new())
+            .unwrap();
+        engine.set_active_media_id(Some("track-b".into()));
+        engine.seek_ms(1_500);
+        engine
+            .prepare_next_with_id(
+                AudioInput::File(wav.clone()),
+                1_000,
+                String::new(),
+                None,
+                Some("track-c".into()),
+            )
+            .unwrap();
+
+        assert_eq!(
+            engine.seek_ms_for_media("track-a", 10_000),
+            MediaSeekResult::MediaMismatch
+        );
+        assert_eq!(engine.snapshot_metrics().raw_position_ms, 1_500);
+        assert!(engine.standby_health().present);
+
+        assert_eq!(
+            engine.seek_ms_for_media("track-b", 2_000),
+            MediaSeekResult::Applied
+        );
+        assert_eq!(engine.snapshot_metrics().raw_position_ms, 2_000);
+        assert!(!engine.standby_health().present);
+
+        engine.stop();
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn seek_ms_for_media_rejects_undrained_gapless_promotion_mismatch() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "undrained_promo_a.wav", 0.25);
+        let second = test_wav(&engine, "undrained_promo_b.wav", 1.0);
+        let third = test_wav(&engine, "undrained_promo_c.wav", 0.5);
+
+        engine
+            .play_source(AudioInput::File(first.clone()), 0, String::new())
+            .unwrap();
+        engine.set_active_media_id(Some("track-a".into()));
+        engine
+            .prepare_next_with_id(
+                AudioInput::File(second.clone()),
+                0,
+                String::new(),
+                None,
+                Some("track-b".into()),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if engine
+                .inner
+                .pipeline
+                .lock()
+                .gapless
+                .standby()
+                .is_some_and(|tap| tap.ready.load(Ordering::Acquire) && tap.has_buffered_frames())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Render until the realtime thread promotes "track-b" to active, without calling drain_promotions().
+        render_until(&engine, || {
+            engine
+                .inner
+                .pipeline
+                .lock()
+                .gapless
+                .active()
+                .and_then(|tap| tap.media_id.as_deref())
+                == Some("track-b")
+        });
+        assert_eq!(
+            engine.inner.active_media_id.read().as_deref(),
+            Some("track-a")
+        );
+
+        // Prepare a standby tap for "track-b" so we also verify it stays intact.
+        engine
+            .prepare_next_with_id(
+                AudioInput::File(third.clone()),
+                0,
+                String::new(),
+                None,
+                Some("track-c".into()),
+            )
+            .unwrap();
+        assert!(engine.standby_health().present);
+
+        assert_eq!(
+            engine.seek_ms_for_media("track-a", 10_000),
+            MediaSeekResult::MediaMismatch
+        );
+        {
+            let pipe = engine.inner.pipeline.lock();
+            let active = pipe.gapless.active().expect("active tap");
+            assert_eq!(active.media_id.as_deref(), Some("track-b"));
+            assert!(active.seek_req.lock().is_none());
+        }
+        assert!(engine.standby_health().present);
+
+        engine.stop();
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+        let _ = std::fs::remove_file(&third);
     }
 }

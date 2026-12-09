@@ -1,4 +1,10 @@
-use std::{collections::VecDeque, future::Future, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
 
 use gpui::Entity;
 use gpui_component::input::{InputState, TextareaState};
@@ -100,15 +106,84 @@ pub struct ToastItem {
     pub received_at: Instant,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum LyricsOffsetSyncStatus {
+    #[default]
+    Idle,
+    Loading(String),
+    Loaded(String),
+    Failed(String),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct LyricsOffsetState {
     pub media_id: Option<String>,
     pub offset_ms: i64,
+    pub sync_status: LyricsOffsetSyncStatus,
+    pub in_flight_saves: HashSet<String>,
+    pub pending_saves: HashMap<String, i64>,
 }
 
 impl LyricsOffsetState {
     pub fn adjusted_position(&self, position_ms: u64) -> u64 {
         position_ms.saturating_add_signed(self.offset_ms)
+    }
+
+    pub fn reset_for_track(&mut self) {
+        self.media_id = None;
+        self.offset_ms = 0;
+        self.sync_status = LyricsOffsetSyncStatus::Idle;
+    }
+
+    pub fn needs_load(&self, track_id: &str) -> bool {
+        if self.in_flight_saves.contains(track_id) || self.pending_saves.contains_key(track_id) {
+            return false;
+        }
+        !matches!(
+            &self.sync_status,
+            LyricsOffsetSyncStatus::Loading(id) | LyricsOffsetSyncStatus::Loaded(id)
+                if id == track_id
+        )
+    }
+
+    pub fn begin_load(&mut self, track_id: &str) {
+        self.sync_status = LyricsOffsetSyncStatus::Loading(track_id.to_string());
+    }
+
+    pub fn finish_load(&mut self, track_id: &str, offset_ms: i64) {
+        self.media_id = Some(track_id.to_string());
+        self.offset_ms = offset_ms.clamp(-30_000, 30_000);
+        self.sync_status = LyricsOffsetSyncStatus::Loaded(track_id.to_string());
+    }
+
+    pub fn fail_load(&mut self, track_id: &str) {
+        if matches!(&self.sync_status, LyricsOffsetSyncStatus::Loading(id) if id == track_id) {
+            self.sync_status = LyricsOffsetSyncStatus::Failed(track_id.to_string());
+        }
+    }
+
+    pub fn queue_save(&mut self, track_id: &str, offset_ms: i64) -> Option<(String, i64)> {
+        let clamped = offset_ms.clamp(-30_000, 30_000);
+        self.media_id = Some(track_id.to_string());
+        self.offset_ms = clamped;
+        self.sync_status = LyricsOffsetSyncStatus::Loaded(track_id.to_string());
+        if self.in_flight_saves.contains(track_id) {
+            self.pending_saves.insert(track_id.to_string(), clamped);
+            None
+        } else {
+            self.in_flight_saves.insert(track_id.to_string());
+            self.pending_saves.remove(track_id);
+            Some((track_id.to_string(), clamped))
+        }
+    }
+
+    pub fn finish_save(&mut self, track_id: &str) -> Option<(String, i64)> {
+        self.in_flight_saves.remove(track_id);
+        if let Some(next_offset) = self.pending_saves.remove(track_id) {
+            self.in_flight_saves.insert(track_id.to_string());
+            return Some((track_id.to_string(), next_offset));
+        }
+        None
     }
 }
 
@@ -468,11 +543,13 @@ impl AppStore {
                 != snapshot.current_video.as_ref().map(|video| &video.id);
         if media_changed {
             self.lyrics = None;
-            self.lyrics_offset = LyricsOffsetState::default();
-            self.video_sync = None;
+            self.lyrics_offset.reset_for_track();
             if snapshot.axis == AppAxis::YouTube && snapshot.current_video.is_some() {
                 self.yt_view = YtView::Cinema;
             }
+        }
+        if media_changed || snapshot.sync_epoch > self.playback.sync_epoch {
+            self.video_sync = None;
         }
         if media_changed || self.playback.ab_loop != snapshot.ab_loop {
             (self.ab_a_ms, self.ab_b_ms) = snapshot
@@ -487,7 +564,7 @@ impl AppStore {
         let seek_or_reset = media_changed
             || snapshot.status != PlaybackStatus::Playing
             || !was_playing
-            || (snapshot.position_ms as i64 - current_predicted as i64).abs() > 200;
+            || snapshot.position_ms.abs_diff(current_predicted) > 200;
         if seek_or_reset {
             self.clock_anchor_ms = snapshot.position_ms;
             self.clock_anchor_at = now;
@@ -499,11 +576,12 @@ impl AppStore {
 
     fn sync_clock_pll(&mut self, target_ms: u64) {
         let pred_ms = self.playback_position_ms();
-        let err_ms = target_ms as i64 - pred_ms as i64;
-        self.clock_anchor_ms = if err_ms.abs() > 180 {
+        let diff_ms = target_ms.abs_diff(pred_ms);
+        self.clock_anchor_ms = if diff_ms > 180 {
             target_ms
         } else {
-            (pred_ms as i64 + err_ms / 4).max(0) as u64
+            let err_ms = i128::from(target_ms) - i128::from(pred_ms);
+            (i128::from(pred_ms) + err_ms / 4).clamp(0, i128::from(u64::MAX)) as u64
         };
         self.clock_anchor_at = Instant::now();
     }
@@ -590,6 +668,32 @@ impl AppStore {
             WsEvent::Loudness(frame) => self.playback.loudness = Some(frame),
             WsEvent::SignalPath(path) => self.playback.signal_path = Some(path),
             WsEvent::VideoSync(frame) => {
+                let active_id = self
+                    .playback
+                    .current_video
+                    .as_ref()
+                    .map(|video| video.id.as_str())
+                    .or_else(|| {
+                        self.playback
+                            .current_track
+                            .as_ref()
+                            .map(|track| track.id.as_str())
+                    });
+                if active_id != Some(frame.media_id.as_str()) {
+                    return None;
+                }
+                if frame.sync_epoch < self.playback.sync_epoch {
+                    return None;
+                }
+                if let Some(prev) = self
+                    .video_sync
+                    .as_ref()
+                    .filter(|prev| prev.media_id == frame.media_id)
+                    && (frame.sync_epoch < prev.sync_epoch
+                        || (frame.sync_epoch == prev.sync_epoch && frame.seq <= prev.seq))
+                {
+                    return None;
+                }
                 if self.playback.status == PlaybackStatus::Playing && frame.running {
                     self.sync_clock_pll(frame.media_pts_ms);
                 }
@@ -797,5 +901,170 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(store.playback_position_ms(), 5_000);
+    }
+
+    #[test]
+    fn lyrics_offset_state_retries_failed_load_and_coalesces_writes() {
+        let mut state = super::LyricsOffsetState::default();
+        assert!(state.needs_load("t1"));
+        state.begin_load("t1");
+        assert!(!state.needs_load("t1"));
+        state.fail_load("t1");
+        assert!(state.needs_load("t1"));
+        state.begin_load("t1");
+        state.finish_load("t1", 250);
+        assert!(!state.needs_load("t1"));
+        assert_eq!(state.offset_ms, 250);
+
+        assert_eq!(state.queue_save("t1", 100), Some(("t1".to_string(), 100)));
+        assert_eq!(state.queue_save("t1", 200), None);
+        assert_eq!(state.queue_save("t1", 350), None);
+        assert_eq!(state.finish_save("t1"), Some(("t1".to_string(), 350)));
+        assert_eq!(state.finish_save("t1"), None);
+    }
+
+    #[test]
+    fn track_switch_preserves_in_flight_and_pending_lyrics_offset_saves() {
+        let (_rt, mut store) = test_store();
+        let mk_track = |id: &str| rytm_core::Track {
+            id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_ms: 180_000,
+            thumbnail_url: String::new(),
+            is_explicit: false,
+            is_liked: false,
+            is_cached: false,
+            source: rytm_core::MediaSource::YouTubeMusic,
+            local_path: None,
+        };
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            current_track: Some(mk_track("track-a")),
+            ..Default::default()
+        });
+
+        // Write 1 in flight, write 2 queued for track-a.
+        assert_eq!(
+            store.lyrics_offset.queue_save("track-a", 120),
+            Some(("track-a".to_string(), 120))
+        );
+        assert_eq!(store.lyrics_offset.queue_save("track-a", 240), None);
+
+        // Switching to track-b resets display fields but keeps track-a's save queue.
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            current_track: Some(mk_track("track-b")),
+            ..Default::default()
+        });
+        assert_eq!(store.lyrics_offset.media_id, None);
+        assert_eq!(store.lyrics_offset.offset_ms, 0);
+        assert!(!store.lyrics_offset.needs_load("track-a"));
+        assert!(store.lyrics_offset.needs_load("track-b"));
+
+        // Completing write 1 for track-a still flushes write 2.
+        assert_eq!(
+            store.lyrics_offset.finish_save("track-a"),
+            Some(("track-a".to_string(), 240))
+        );
+        assert_eq!(store.lyrics_offset.finish_save("track-a"), None);
+    }
+
+    #[test]
+    fn video_sync_rejects_stale_media_epoch_and_seq() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::YouTube,
+            status: PlaybackStatus::Playing,
+            position_ms: 1_000,
+            duration_ms: 60_000,
+            playback_rate: 1.0,
+            current_video: Some(rytm_core::VideoItem {
+                id: "v1".into(),
+                title: "Video 1".into(),
+                channel: "Chan".into(),
+                channel_id: None,
+                channel_avatar: None,
+                duration_ms: 60_000,
+                view_count_text: None,
+                published_text: None,
+                thumbnail_url: String::new(),
+                description: None,
+                is_short: false,
+                chapters: Vec::new(),
+            }),
+            ..Default::default()
+        });
+
+        let mk_frame = |media_id: &str, sync_epoch: u64, seq: u64, media_pts_ms: u64| {
+            rytm_core::WsEvent::VideoSync(rytm_core::VideoSyncFrame {
+                media_id: media_id.into(),
+                sync_epoch,
+                seq,
+                media_pts_ms,
+                rate: 1.0,
+                running: true,
+            })
+        };
+
+        store.apply_ws_event(mk_frame("v2", 1, 1, 9_000));
+        assert!(store.video_sync.is_none());
+
+        store.apply_ws_event(mk_frame("v1", 2, 10, 5_000));
+        assert_eq!(
+            store.video_sync.as_ref().map(|f| (f.sync_epoch, f.seq)),
+            Some((2, 10))
+        );
+
+        store.apply_ws_event(mk_frame("v1", 1, 99, 2_000));
+        store.apply_ws_event(mk_frame("v1", 2, 10, 2_000));
+        store.apply_ws_event(mk_frame("v1", 2, 9, 2_000));
+        assert_eq!(
+            store.video_sync.as_ref().map(|f| (f.sync_epoch, f.seq)),
+            Some((2, 10))
+        );
+
+        store.apply_ws_event(mk_frame("v1", 2, 11, 5_100));
+        assert_eq!(
+            store.video_sync.as_ref().map(|f| (f.sync_epoch, f.seq)),
+            Some((2, 11))
+        );
+
+        // Newer PlaybackSnapshot advances sync_epoch and clears video_sync; older-epoch frames are rejected.
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::YouTube,
+            status: PlaybackStatus::Playing,
+            sync_epoch: 5,
+            current_video: store.playback.current_video.clone(),
+            ..Default::default()
+        });
+        assert!(store.video_sync.is_none());
+        store.apply_ws_event(mk_frame("v1", 4, 99, 6_000));
+        assert!(store.video_sync.is_none());
+        store.apply_ws_event(mk_frame("v1", 5, 1, 6_100));
+        assert_eq!(
+            store.video_sync.as_ref().map(|f| (f.sync_epoch, f.seq)),
+            Some((5, 1))
+        );
+    }
+
+    #[test]
+    fn pll_handles_extreme_u64_timestamps_without_overflow() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(PlaybackSnapshot {
+            status: PlaybackStatus::Playing,
+            position_ms: u64::MAX - 50,
+            duration_ms: 0,
+            playback_rate: 1.0,
+            ..Default::default()
+        });
+        store.sync_clock_pll(u64::MAX - 10);
+        assert!(store.clock_anchor_ms >= u64::MAX - 50);
+
+        store.sync_clock_pll(10);
+        assert_eq!(store.clock_anchor_ms, 10);
     }
 }

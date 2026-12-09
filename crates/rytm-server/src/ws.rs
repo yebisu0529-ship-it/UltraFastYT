@@ -78,6 +78,7 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
         return;
     }
 
+    let broadcasts_spectrum = state.backend.broadcasts_spectrum();
     let mut ticker = tokio::time::interval(SPECTRUM_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -120,7 +121,7 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = ticker.tick() => {
+            _ = ticker.tick(), if !broadcasts_spectrum => {
                 let playing = matches!(
                     state.backend.snapshot().await.map(|snapshot| snapshot.status),
                     Ok(PlaybackStatus::Playing)

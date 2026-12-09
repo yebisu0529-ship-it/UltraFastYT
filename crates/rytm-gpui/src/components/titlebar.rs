@@ -19,8 +19,8 @@ use crate::{
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     let state = &app.store.playback;
-    let art = (state.current_track.is_some() || state.current_video.is_some())
-        .then_some(&state.palette);
+    let art =
+        (state.current_track.is_some() || state.current_video.is_some()).then_some(&state.palette);
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
@@ -110,7 +110,11 @@ pub fn render(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, swallow_titlebar_drag)
                 .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(ControlAction::Music(crate::state::MusicView::Home), window, cx);
+                    app.dispatch(
+                        ControlAction::Music(crate::state::MusicView::Home),
+                        window,
+                        cx,
+                    );
                 }))
                 .child(
                     div()
@@ -208,12 +212,7 @@ pub fn render(
                         .min_w_0()
                         .text_color(fg_muted)
                         .child(icon(IconName::Search).size(px(13.0)))
-                        .child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .child(search_placeholder),
-                        ),
+                        .child(div().text_xs().truncate().child(search_placeholder)),
                 )
                 .child(
                     div()
@@ -259,11 +258,11 @@ pub fn render(
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.dispatch(ControlAction::Music(music_view), window, cx);
                         }))
-                        .child(
-                            icon(IconName::Music)
-                                .size(px(13.0))
-                                .text_color(if active { accent } else { fg_muted }),
-                        )
+                        .child(icon(IconName::Music).size(px(13.0)).text_color(if active {
+                            accent
+                        } else {
+                            fg_muted
+                        }))
                         .child(music_label)
                         .when(active, |el| {
                             el.child(
@@ -326,7 +325,9 @@ pub fn render(
         );
 
     // Theme 20-swatch popover
-    let theme_popover_title = app.store.t("Themes (20 Studio Palettes)", "テーマ (全20種)");
+    let theme_popover_title = app
+        .store
+        .t("Themes (20 Studio Palettes)", "テーマ (全20種)");
     let theme_trigger = div()
         .relative()
         .child(
@@ -369,183 +370,162 @@ pub fn render(
         .when(theme_open, |wrap| {
             let active_id = current_theme_id.clone();
             wrap.child(
-                div()
-                    .absolute()
-                    .top_full()
-                    .right_0()
-                    .child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::TopRight)
-                                .offset(point(px(0.0), px(6.0)))
-                                .snap_to_window_with_margin(px(10.0))
-                                .child(
-                                    div()
-                                        .id("theme-swatch-popover")
-                                        .w(px(408.0))
-                                        .max_h(px(440.0))
-                                        .overflow_y_scroll()
-                                        .p_3()
-                                        .rounded(radius_lg)
-                                        .bg(bg_elevated)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .shadow_lg()
-                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                            window.prevent_default();
-                                            cx.stop_propagation();
-                                        })
-                                        .on_mouse_down_out(cx.listener(|app, _, _, cx| {
-                                            app.store.theme_popover_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(
+                div().absolute().top_full().right_0().child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopRight)
+                            .offset(point(px(0.0), px(6.0)))
+                            .snap_to_window_with_margin(px(10.0))
+                            .child(
+                                div()
+                                    .id("theme-swatch-popover")
+                                    .w(px(408.0))
+                                    .max_h(px(440.0))
+                                    .overflow_y_scroll()
+                                    .p_3()
+                                    .rounded(radius_lg)
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(border_strong)
+                                    .shadow_lg()
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                        app.store.theme_popover_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .pb_2()
+                                            .mb_2()
+                                            .border_b_1()
+                                            .border_color(border)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child(theme_popover_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg_muted)
+                                                    .child(palette.name(locale)),
+                                            ),
+                                    )
+                                    .child(div().flex().flex_wrap().gap_1p5().children(
+                                        THEME_REGISTRY.iter().enumerate().map(|(idx, entry)| {
+                                            let is_selected =
+                                                entry.id == active_id || entry.id == palette.id;
+                                            let entry_id = entry.id;
+                                            let entry_name = entry.name(locale);
                                             div()
+                                                .id(("theme-swatch", idx))
+                                                .w(px(186.0))
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded(radius_sm)
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    rgb(entry.accent)
+                                                } else {
+                                                    border
+                                                })
+                                                .bg(if is_selected {
+                                                    rgb(entry.accent).alpha(0.14)
+                                                } else {
+                                                    bg_panel.alpha(0.65)
+                                                })
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .pb_2()
-                                                .mb_2()
-                                                .border_b_1()
-                                                .border_color(border)
+                                                .gap_2()
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(bg_hover).border_color(border_strong)
+                                                })
+                                                .on_click(cx.listener(move |app, _, _, cx| {
+                                                    let mut next_cfg = app.store.config.clone();
+                                                    next_cfg.theme = entry_id.to_string();
+                                                    app.apply_config(next_cfg.clone(), cx);
+                                                    app.store.theme_popover_open = false;
+                                                    app.run_backend(
+                                                        move |backend| async move {
+                                                            backend.update_config(next_cfg).await
+                                                        },
+                                                        |app, saved, cx| {
+                                                            app.apply_config(saved, cx);
+                                                        },
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }))
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(fg)
-                                                        .child(theme_popover_title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(fg_muted)
-                                                        .child(palette.name(locale)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_1p5()
-                                                .children(THEME_REGISTRY.iter().enumerate().map(|(idx, entry)| {
-                                                    let is_selected = entry.id == active_id
-                                                        || entry.id == palette.id;
-                                                    let entry_id = entry.id;
-                                                    let entry_name = entry.name(locale);
-                                                    div()
-                                                        .id(("theme-swatch", idx))
-                                                        .w(px(186.0))
-                                                        .px_2p5()
-                                                        .py_1p5()
-                                                        .rounded(radius_sm)
-                                                        .border_1()
-                                                        .border_color(if is_selected {
-                                                            rgb(entry.accent)
-                                                        } else {
-                                                            border
-                                                        })
-                                                        .bg(if is_selected {
-                                                            rgb(entry.accent).alpha(0.14)
-                                                        } else {
-                                                            bg_panel.alpha(0.65)
-                                                        })
                                                         .flex()
                                                         .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .cursor_pointer()
-                                                        .hover(|s| {
-                                                            s.bg(bg_hover)
-                                                                .border_color(border_strong)
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |app, _, _, cx| {
-                                                                let mut next_cfg =
-                                                                    app.store.config.clone();
-                                                                next_cfg.theme =
-                                                                    entry_id.to_string();
-                                                                app.apply_config(
-                                                                    next_cfg.clone(),
-                                                                    cx,
-                                                                );
-                                                                app.store.theme_popover_open =
-                                                                    false;
-                                                                app.run_backend(
-                                                                    move |backend| async move {
-                                                                        backend
-                                                                            .update_config(next_cfg)
-                                                                            .await
-                                                                    },
-                                                                    |app, saved, cx| {
-                                                                        app.apply_config(saved, cx);
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        ))
+                                                        .gap_1p5()
+                                                        .min_w_0()
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .items_center()
-                                                                .gap_1p5()
-                                                                .min_w_0()
+                                                                .p(px(2.0))
+                                                                .rounded_full()
+                                                                .bg(rgb(entry.canvas))
+                                                                .border_1()
+                                                                .border_color(rgb(
+                                                                    entry.border_strong
+                                                                ))
+                                                                .gap(px(2.0))
                                                                 .child(
                                                                     div()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .p(px(2.0))
+                                                                        .w(px(7.0))
+                                                                        .h(px(7.0))
                                                                         .rounded_full()
-                                                                        .bg(rgb(entry.canvas))
-                                                                        .border_1()
-                                                                        .border_color(rgb(
-                                                                            entry.border_strong,
-                                                                        ))
-                                                                        .gap(px(2.0))
-                                                                        .child(
-                                                                            div()
-                                                                                .w(px(7.0))
-                                                                                .h(px(7.0))
-                                                                                .rounded_full()
-                                                                                .bg(rgb(
-                                                                                    entry.accent,
-                                                                                )),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .w(px(7.0))
-                                                                                .h(px(7.0))
-                                                                                .rounded_full()
-                                                                                .bg(rgb(
-                                                                                    entry.secondary_accent,
-                                                                                )),
-                                                                        ),
+                                                                        .bg(rgb(entry.accent)),
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_xs()
-                                                                        .truncate()
-                                                                        .text_color(if is_selected {
-                                                                            fg
-                                                                        } else {
-                                                                            fg_sec
-                                                                        })
-                                                                        .child(entry_name),
+                                                                        .w(px(7.0))
+                                                                        .h(px(7.0))
+                                                                        .rounded_full()
+                                                                        .bg(rgb(
+                                                                            entry.secondary_accent
+                                                                        )),
                                                                 ),
                                                         )
-                                                        .when(is_selected, |cell| {
-                                                            cell.child(
-                                                                icon(IconName::Check)
-                                                                    .size(px(12.0))
-                                                                    .text_color(rgb(entry.accent)),
-                                                            )
-                                                        })
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .with_priority(20),
-                    ),
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .truncate()
+                                                                .text_color(if is_selected {
+                                                                    fg
+                                                                } else {
+                                                                    fg_sec
+                                                                })
+                                                                .child(entry_name),
+                                                        ),
+                                                )
+                                                .when(is_selected, |cell| {
+                                                    cell.child(
+                                                        icon(IconName::Check)
+                                                            .size(px(12.0))
+                                                            .text_color(rgb(entry.accent)),
+                                                    )
+                                                })
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .with_priority(20),
+                ),
             )
         });
 
@@ -626,276 +606,253 @@ pub fn render(
                             }
                         }),
                 )
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(if signed_in { accent2 } else { fg_muted }),
-                ),
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(if signed_in {
+                    accent2
+                } else {
+                    fg_muted
+                })),
         )
         .when(account_open, |wrap| {
             wrap.child(
-                div()
-                    .absolute()
-                    .top_full()
-                    .right_0()
-                    .child(
-                        deferred(
-                            anchored()
-                                .anchor(Anchor::TopRight)
-                                .offset(point(px(0.0), px(6.0)))
-                                .snap_to_window_with_margin(px(10.0))
-                                .child(
-                                    div()
-                                        .id("account-status-popover")
-                                        .w(px(268.0))
-                                        .p_3()
-                                        .rounded(radius_lg)
-                                        .bg(bg_elevated)
-                                        .border_1()
-                                        .border_color(border_strong)
-                                        .shadow_lg()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2p5()
-                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                            window.prevent_default();
-                                            cx.stop_propagation();
-                                        })
-                                        .on_mouse_down_out(cx.listener(|app, _, _, cx| {
-                                            app.store.account_popover_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2p5()
-                                                .pb_2p5()
-                                                .border_b_1()
-                                                .border_color(border)
-                                                .child(
-                                                    div()
-                                                        .w(px(36.0))
-                                                        .h(px(36.0))
-                                                        .rounded_full()
-                                                        .overflow_hidden()
-                                                        .flex_none()
-                                                        .bg(if signed_in { accent } else { bg_well })
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(if signed_in {
-                                                            on_accent
+                div().absolute().top_full().right_0().child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopRight)
+                            .offset(point(px(0.0), px(6.0)))
+                            .snap_to_window_with_margin(px(10.0))
+                            .child(
+                                div()
+                                    .id("account-status-popover")
+                                    .w(px(268.0))
+                                    .p_3()
+                                    .rounded(radius_lg)
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(border_strong)
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                                        app.store.account_popover_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .pb_2p5()
+                                            .border_b_1()
+                                            .border_color(border)
+                                            .child(
+                                                div()
+                                                    .w(px(36.0))
+                                                    .h(px(36.0))
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .flex_none()
+                                                    .bg(if signed_in { accent } else { bg_well })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if signed_in {
+                                                        on_accent
+                                                    } else {
+                                                        fg_muted
+                                                    })
+                                                    .map(|el| {
+                                                        if let Some(url) = avatar_url.clone() {
+                                                            el.child(
+                                                                img(url)
+                                                                    .size_full()
+                                                                    .object_fit(ObjectFit::Cover),
+                                                            )
+                                                        } else if signed_in {
+                                                            el.child(account_initial.clone())
                                                         } else {
-                                                            fg_muted
-                                                        })
-                                                        .map(|el| {
-                                                            if let Some(url) = avatar_url.clone() {
-                                                                el.child(
-                                                                    img(url)
-                                                                        .size_full()
-                                                                        .object_fit(ObjectFit::Cover),
-                                                                )
-                                                            } else if signed_in {
-                                                                el.child(account_initial.clone())
-                                                            } else {
-                                                                el.child(
-                                                                    icon(IconName::CircleUser)
-                                                                        .size(px(18.0)),
-                                                                )
-                                                            }
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_1p5()
-                                                                .child(
-                                                                    div()
-                                                                        .text_sm()
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(fg)
-                                                                        .truncate()
-                                                                        .child(account_name.clone()),
-                                                                )
-                                                                .when(account.is_premium, |r| {
-                                                                    r.child(
-                                                                        div()
-                                                                            .px_1p5()
-                                                                            .py(px(1.0))
-                                                                            .rounded_full()
-                                                                            .bg(accent.alpha(0.18))
-                                                                            .text_xs()
-                                                                            .text_color(accent)
-                                                                            .child(premium_badge),
-                                                                    )
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(fg_muted)
-                                                                .truncate()
-                                                                .child(account_sub.clone()),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .when(!signed_in, |col| {
-                                                    col.child(
+                                                            el.child(
+                                                                icon(IconName::CircleUser)
+                                                                    .size(px(18.0)),
+                                                            )
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
                                                         div()
-                                                            .id("popover-sign-in")
-                                                            .px_2p5()
-                                                            .py_1p5()
-                                                            .rounded(radius_sm)
-                                                            .bg(accent)
-                                                            .text_color(on_accent)
-                                                            .text_xs()
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .flex()
                                                             .items_center()
-                                                            .justify_center()
                                                             .gap_1p5()
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.opacity(0.9))
-                                                            .on_click(cx.listener(
-                                                                |app, _, window, cx| {
-                                                                    app.store.account_popover_open =
-                                                                        false;
-                                                                    app.dispatch(
-                                                                        ControlAction::Auth(false),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
                                                             .child(
-                                                                icon(IconName::LogIn)
-                                                                    .size(px(13.0)),
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(fg)
+                                                                    .truncate()
+                                                                    .child(account_name.clone()),
                                                             )
-                                                            .child(sign_in_label),
-                                                    )
-                                                })
-                                                .when(signed_in, |col| {
-                                                    col.child(
-                                                        div()
-                                                            .id("popover-switch-account")
-                                                            .px_2p5()
-                                                            .py_1p5()
-                                                            .rounded(radius_sm)
-                                                            .bg(bg_panel)
-                                                            .border_1()
-                                                            .border_color(border)
-                                                            .text_color(fg)
-                                                            .text_xs()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.bg(bg_hover))
-                                                            .on_click(cx.listener(
-                                                                |app, _, window, cx| {
-                                                                    app.store.account_popover_open =
-                                                                        false;
-                                                                    app.dispatch(
-                                                                        ControlAction::Auth(true),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                icon(IconName::Users)
-                                                                    .size(px(13.0)),
-                                                            )
-                                                            .child(switch_label),
+                                                            .when(account.is_premium, |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(accent.alpha(0.18))
+                                                                        .text_xs()
+                                                                        .text_color(accent)
+                                                                        .child(premium_badge),
+                                                                )
+                                                            }),
                                                     )
                                                     .child(
                                                         div()
-                                                            .id("popover-sign-out")
-                                                            .px_2p5()
-                                                            .py_1p5()
-                                                            .rounded(radius_sm)
-                                                            .text_color(rgb(palette.danger))
                                                             .text_xs()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .cursor_pointer()
-                                                            .hover(|s| {
-                                                                s.bg(rgb(palette.danger)
-                                                                    .alpha(0.12))
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |app, _, _, cx| {
-                                                                    app.store.account_popover_open =
-                                                                        false;
-                                                                    app.run_backend(
-                                                                        |backend| async move {
-                                                                            backend
-                                                                                .auth_sign_out()
-                                                                                .await
-                                                                        },
-                                                                        |app, status, _| {
-                                                                            app.store.account =
-                                                                                status;
-                                                                            app.store
-                                                                                .cloud_liked
-                                                                                .clear();
-                                                                            app.store
-                                                                                .cloud_playlists
-                                                                                .clear();
-                                                                            app.store
-                                                                                .cloud_history
-                                                                                .clear();
-                                                                        },
-                                                                        cx,
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(
-                                                                icon(IconName::LogOut)
-                                                                    .size(px(13.0)),
-                                                            )
-                                                            .child(sign_out_label),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .pt_2()
-                                                .border_t_1()
-                                                .border_color(border)
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(
+                                                            .text_color(fg_muted)
+                                                            .truncate()
+                                                            .child(account_sub.clone()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .when(!signed_in, |col| {
+                                                col.child(
                                                     div()
+                                                        .id("popover-sign-in")
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded(radius_sm)
+                                                        .bg(accent)
+                                                        .text_color(on_accent)
                                                         .text_xs()
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(fg_muted)
-                                                        .px_1()
-                                                        .child(cloud_jump_heading),
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap_1p5()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(
+                                                            |app, _, window, cx| {
+                                                                app.store.account_popover_open =
+                                                                    false;
+                                                                app.dispatch(
+                                                                    ControlAction::Auth(false),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(icon(IconName::LogIn).size(px(13.0)))
+                                                        .child(sign_in_label),
                                                 )
-                                                .children([
+                                            })
+                                            .when(signed_in, |col| {
+                                                col.child(
+                                                    div()
+                                                        .id("popover-switch-account")
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded(radius_sm)
+                                                        .bg(bg_panel)
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .text_color(fg)
+                                                        .text_xs()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(bg_hover))
+                                                        .on_click(cx.listener(
+                                                            |app, _, window, cx| {
+                                                                app.store.account_popover_open =
+                                                                    false;
+                                                                app.dispatch(
+                                                                    ControlAction::Auth(true),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(icon(IconName::Users).size(px(13.0)))
+                                                        .child(switch_label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("popover-sign-out")
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded(radius_sm)
+                                                        .text_color(rgb(palette.danger))
+                                                        .text_xs()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(rgb(palette.danger).alpha(0.12))
+                                                        })
+                                                        .on_click(cx.listener(|app, _, _, cx| {
+                                                            app.store.account_popover_open = false;
+                                                            app.run_backend(
+                                                                |backend| async move {
+                                                                    backend.auth_sign_out().await
+                                                                },
+                                                                |app, status, _| {
+                                                                    app.store.account = status;
+                                                                    app.store.cloud_liked.clear();
+                                                                    app.store
+                                                                        .cloud_playlists
+                                                                        .clear();
+                                                                    app.store.cloud_history.clear();
+                                                                },
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            icon(IconName::LogOut).size(px(13.0)),
+                                                        )
+                                                        .child(sign_out_label),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt_2()
+                                            .border_t_1()
+                                            .border_color(border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(fg_muted)
+                                                    .px_1()
+                                                    .child(cloud_jump_heading),
+                                            )
+                                            .children(
+                                                [
                                                     (
                                                         "cloud-jump-liked",
                                                         cloud_liked_label,
@@ -955,12 +912,13 @@ pub fn render(
                                                                 .size(px(12.0))
                                                                 .text_color(fg_muted),
                                                         )
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .with_priority(20),
-                    ),
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .with_priority(20),
+                ),
             )
         });
 

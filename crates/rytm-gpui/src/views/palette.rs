@@ -78,6 +78,29 @@ impl ResultRow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionStep {
+    Up,
+    Down,
+}
+
+fn normalize_selection(selected: Option<usize>, count: usize) -> Option<usize> {
+    if count == 0 {
+        None
+    } else {
+        Some(selected.unwrap_or(0).min(count - 1))
+    }
+}
+
+fn step_selection(selected: Option<usize>, count: usize, step: SelectionStep) -> Option<usize> {
+    let current = normalize_selection(selected, count)?;
+    let next = match step {
+        SelectionStep::Down => current.saturating_add(1).min(count - 1),
+        SelectionStep::Up => current.saturating_sub(1),
+    };
+    Some(next)
+}
+
 fn is_match(query: &str, fields: &[&str]) -> bool {
     let text = fields.join(" ").to_lowercase();
     query.split_whitespace().all(|word| text.contains(word))
@@ -428,8 +451,14 @@ fn input(
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                if let Some(row) = rows(app).into_iter().nth(app.store.palette_selected) {
-                    execute(app, row.action, window, cx);
+                let rows = rows(app);
+                if let Some(selected) =
+                    normalize_selection(Some(app.store.palette_selected), rows.len())
+                {
+                    app.store.palette_selected = selected;
+                    if let Some(row) = rows.into_iter().nth(selected) {
+                        execute(app, row.action, window, cx);
+                    }
                 }
             }
             _ => {}
@@ -470,8 +499,8 @@ fn results(
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let selected = app.store.palette_selected;
     let rows = rows(app);
+    let selected = normalize_selection(Some(app.store.palette_selected), rows.len());
     let empty = rows.is_empty();
     let mut body = div()
         .id("command-results")
@@ -504,7 +533,7 @@ fn results(
                 .py(super::settings::row_padding(app))
                 .rounded_md()
                 .cursor_pointer()
-                .when(index == selected, |row| row.bg(theme.accent))
+                .when(Some(index) == selected, |row| row.bg(theme.accent))
                 .hover(|row| row.bg(theme.accent))
                 .child(icon(row.icon).small())
                 .child(div().flex_1().min_w_0().truncate().child(row.title))
@@ -571,23 +600,22 @@ fn search_view(
             }
             let rows = rows(app);
             let count = rows.len();
-            if count > 0 {
-                match event.keystroke.key.as_str() {
-                    "down" => {
-                        app.store.palette_selected = (app.store.palette_selected + 1).min(count - 1)
-                    }
-                    "up" => {
-                        app.store.palette_selected = app.store.palette_selected.saturating_sub(1)
-                    }
-                    _ => return,
-                }
-                let sections = rows[..=app.store.palette_selected]
-                    .chunk_by(|a, b| a.section == b.section)
-                    .count();
-                keyboard_scroll.scroll_to_item(app.store.palette_selected + sections);
-                cx.stop_propagation();
-                cx.notify();
-            }
+            let step = match event.keystroke.key.as_str() {
+                "down" => SelectionStep::Down,
+                "up" => SelectionStep::Up,
+                _ => return,
+            };
+            let Some(next) = step_selection(Some(app.store.palette_selected), count, step) else {
+                app.store.palette_selected = 0;
+                return;
+            };
+            app.store.palette_selected = next;
+            let sections = rows[..=next]
+                .chunk_by(|a, b| a.section == b.section)
+                .count();
+            keyboard_scroll.scroll_to_item(next + sections);
+            cx.stop_propagation();
+            cx.notify();
         }))
         .when(show_input, |view| {
             view.child(
@@ -724,5 +752,37 @@ mod tests {
         );
         assert!(parse_play_url("file:///etc/passwd", true).is_none());
         assert!(parse_play_url("https://someone:secret@example.test/", true).is_none());
+    }
+
+    #[test]
+    fn selection_normalizes_after_dynamic_list_shrink() {
+        let mut rows: Vec<usize> = (0..9).collect();
+        let mut selected = Some(8);
+        assert_eq!(normalize_selection(selected, rows.len()), Some(8));
+
+        rows.truncate(3);
+        let up = step_selection(selected, rows.len(), SelectionStep::Up);
+        assert_eq!(up, Some(1));
+        assert_eq!(rows[..=up.unwrap()].len(), 2);
+
+        let down = step_selection(selected, rows.len(), SelectionStep::Down);
+        assert_eq!(down, Some(2));
+        assert_eq!(rows[..=down.unwrap()].len(), 3);
+
+        let enter = normalize_selection(selected, rows.len());
+        assert_eq!(enter, Some(2));
+        assert_eq!(rows.get(enter.unwrap()), Some(&2));
+
+        selected = enter;
+        rows.clear();
+        assert_eq!(normalize_selection(selected, rows.len()), None);
+        assert_eq!(
+            step_selection(selected, rows.len(), SelectionStep::Up),
+            None
+        );
+        assert_eq!(
+            step_selection(selected, rows.len(), SelectionStep::Down),
+            None
+        );
     }
 }

@@ -1649,7 +1649,7 @@
       if (pn === "/api/player/queue") {
         if (method === "DELETE") {
           snap.queue.items = [];
-          snap.queue.current_index = 0;
+          snap.queue.current_index = null;
           this.emit("state", snap);
           return snap.queue;
         }

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder as _,
@@ -38,11 +40,37 @@ fn format_duration(ms: u64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+static EXPLORE_REQUEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExploreFilterSnapshot {
+    country: String,
+    genre: Option<String>,
+    genre_params: Option<String>,
+}
+
+fn is_explore_response_current(
+    request_gen: u64,
+    latest_gen: u64,
+    snapshot: &ExploreFilterSnapshot,
+    active: &ExploreFilterSnapshot,
+) -> bool {
+    request_gen == latest_gen && snapshot == active
+}
+
 fn fetch_explore(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
     app.store.explore_loading = true;
+    let request_gen = EXPLORE_REQUEST_GEN
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     let country = app.store.explore_country.clone();
     let genre = app.store.explore_genre.clone();
     let genre_params = app.store.explore_genre_params.clone();
+    let snapshot = ExploreFilterSnapshot {
+        country: country.clone(),
+        genre: genre.clone(),
+        genre_params: genre_params.clone(),
+    };
 
     app.run_backend(
         move |backend| async move {
@@ -56,11 +84,22 @@ fn fetch_explore(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
             let mixes = backend.music_mixes(None, country).await.unwrap_or_default();
             Ok((charts_res.map_err(|e| e.to_string()), mixes))
         },
-        |app, (charts_res, mixes), _| {
-            app.store.explore_loading = false;
-            if !mixes.is_empty() {
-                app.store.mixes = mixes;
+        move |app, (charts_res, mixes), _| {
+            let active = ExploreFilterSnapshot {
+                country: app.store.explore_country.clone(),
+                genre: app.store.explore_genre.clone(),
+                genre_params: app.store.explore_genre_params.clone(),
+            };
+            if !is_explore_response_current(
+                request_gen,
+                EXPLORE_REQUEST_GEN.load(Ordering::Acquire),
+                &snapshot,
+                &active,
+            ) {
+                return;
             }
+            app.store.explore_loading = false;
+            app.store.mixes = mixes;
             match charts_res {
                 Ok(data) => app.store.charts = Some(data),
                 Err(error) => {
@@ -837,4 +876,33 @@ pub fn render(
     }
 
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_stale_explore_generation_or_mismatched_filter() {
+        let jp = ExploreFilterSnapshot {
+            country: "JP".to_string(),
+            genre: None,
+            genre_params: None,
+        };
+        let us = ExploreFilterSnapshot {
+            country: "US".to_string(),
+            genre: None,
+            genre_params: None,
+        };
+        let jp_rock = ExploreFilterSnapshot {
+            country: "JP".to_string(),
+            genre: Some("Rock".to_string()),
+            genre_params: Some("ggMPOg1uX1B4".to_string()),
+        };
+
+        assert!(is_explore_response_current(4, 4, &jp, &jp));
+        assert!(!is_explore_response_current(3, 4, &jp, &jp));
+        assert!(!is_explore_response_current(4, 4, &jp, &us));
+        assert!(!is_explore_response_current(4, 4, &jp, &jp_rock));
+    }
 }

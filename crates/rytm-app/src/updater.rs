@@ -15,6 +15,8 @@ pub(crate) const API_BASE_URL: &str = "https://api.github.com";
 const RELEASE_PATH: &str = "/repos/yebisu0529-ship-it/UltraFastYT/releases?per_page=15";
 const CHECKSUM_NAME: &str = "SHA256SUMS.txt";
 const DEV_REASON: &str = "running from development build directory; use cargo or install.ps1";
+const MAX_RELEASES_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub fn current_version() -> &'static str {
     option_env!("RYTM_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
@@ -366,15 +368,17 @@ pub(crate) async fn check_for_updates(
         "{}{RELEASE_PATH}",
         api_base_url.trim_end_matches('/')
     ))?;
-    let mut releases = http_client()?
+    let mut releases_resp = http_client()?
         .get(release_url)
         .timeout(Duration::from_secs(15))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("Cannot check GitHub releases: {error}"))?
-        .json::<Vec<Release>>()
+        .map_err(|error| format!("Cannot check GitHub releases: {error}"))?;
+    let releases_bytes = read_bounded_bytes(&mut releases_resp, MAX_RELEASES_JSON_BYTES)
         .await
+        .map_err(|error| format!("Cannot read GitHub releases: {error}"))?;
+    let mut releases: Vec<Release> = serde_json::from_slice(&releases_bytes)
         .map_err(|error| format!("Cannot read GitHub releases: {error}"))?;
 
     let upgrade_match = find_best_release_index(
@@ -397,12 +401,14 @@ pub(crate) async fn check_for_updates(
     } else {
         None
     };
-    let update = upgrade_match.map(|(idx, version, archive_index, checksum_index)| ReleaseUpdate {
-        version,
-        release: releases.swap_remove(idx),
-        archive_index,
-        checksum_index,
-    });
+    let update = upgrade_match.map(
+        |(idx, version, archive_index, checksum_index)| ReleaseUpdate {
+            version,
+            release: releases.swap_remove(idx),
+            archive_index,
+            checksum_index,
+        },
+    );
     status.checked_at = Some(Utc::now().to_rfc3339());
     status.error = None;
     if let Some(update) = &update {
@@ -421,7 +427,10 @@ pub(crate) async fn check_for_updates(
         if let Some((idx, version, archive_index, _)) = latest_match {
             let release = &releases[idx];
             apply_release_metadata(status, &version, release, &release.assets[archive_index]);
-            status.message = Some(format!("UltraFastYT {} is up to date.", status.current_version));
+            status.message = Some(format!(
+                "UltraFastYT {} is up to date.",
+                status.current_version
+            ));
         } else {
             clear_release_metadata(status);
             status.message = Some("No newer compatible release is available.".into());
@@ -492,17 +501,26 @@ async fn stage_in(
         .await
         .map_err(|error| format!("Cannot stage checksums: {error}"))?;
 
+    let expected_archive_size = update.archive().size;
+    if expected_archive_size > MAX_ARCHIVE_BYTES {
+        return Err(format!(
+            "Release archive {} advertised size {expected_archive_size} exceeds maximum {MAX_ARCHIVE_BYTES} bytes.",
+            update.archive().name
+        ));
+    }
+
     let mut response = download_response(&client, archive_url, &update.archive().name).await?;
     let mut file = tokio::fs::File::create_new(&staged.archive)
         .await
         .map_err(|error| format!("Cannot stage release archive: {error}"))?;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| format!("Cannot write archive: {error}"))?;
-    }
+    let digest = stream_archive_to_file(
+        &mut response,
+        &mut file,
+        &update.archive().name,
+        expected_archive_size,
+        MAX_ARCHIVE_BYTES,
+    )
+    .await?;
     file.flush()
         .await
         .map_err(|error| format!("Cannot flush archive: {error}"))?;
@@ -511,13 +529,91 @@ async fn stage_in(
     progress("verifying", "Verifying the release archive SHA-256.");
     let expected = checksum_for(&checksum_bytes, &update.archive().name)?;
     let mut actual = String::with_capacity(64);
-    for byte in hasher.finalize() {
+    for byte in digest {
         write!(actual, "{byte:02x}").expect("writing to a String cannot fail");
     }
     if !actual.eq_ignore_ascii_case(expected) {
         return Err(format!("SHA-256 mismatch for {}.", update.archive().name));
     }
     Ok(staged)
+}
+
+async fn read_bounded_bytes(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_length) = response.content_length()
+        && content_length > max_bytes as u64
+    {
+        return Err(format!(
+            "Response Content-Length {content_length} exceeds {max_bytes} bytes."
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(format!("Response body exceeds {max_bytes} bytes."));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn stream_archive_to_file(
+    response: &mut reqwest::Response,
+    file: &mut tokio::fs::File,
+    name: &str,
+    expected_size: u64,
+    max_bytes: u64,
+) -> Result<[u8; 32], String> {
+    if expected_size > max_bytes {
+        return Err(format!(
+            "Release archive {name} expected size {expected_size} exceeds {max_bytes} bytes."
+        ));
+    }
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes {
+            return Err(format!(
+                "Release archive {name} Content-Length {content_length} exceeds {max_bytes} bytes."
+            ));
+        }
+        if expected_size > 0 && content_length != expected_size {
+            return Err(format!(
+                "Release archive {name} Content-Length {content_length} does not match expected size {expected_size}."
+            ));
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        let next_written = written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| format!("Release archive {name} size overflow."))?;
+        if next_written > max_bytes {
+            return Err(format!(
+                "Release archive {name} download exceeds maximum {max_bytes} bytes."
+            ));
+        }
+        if expected_size > 0 && next_written > expected_size {
+            return Err(format!(
+                "Release archive {name} download exceeds expected size {expected_size} bytes."
+            ));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| format!("Cannot write archive: {error}"))?;
+        written = next_written;
+    }
+
+    if expected_size > 0 && written != expected_size {
+        return Err(format!(
+            "Release archive {name} truncated: got {written} bytes, expected {expected_size}."
+        ));
+    }
+
+    Ok(hasher.finalize().into())
 }
 
 async fn download_response(
@@ -1256,5 +1352,85 @@ mod tests {
         assert!(status.release_url.is_some());
         assert!(status.prerelease);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_archive_to_file_enforces_hard_cap_and_expected_size() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Valid 10-byte payload
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = s1.read(&mut buf).await;
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            )
+            .await
+            .unwrap();
+
+            // 2. Content-Length mismatch
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n0123456789ab",
+            )
+            .await
+            .unwrap();
+
+            // 3. Chunked stream exceeding max_bytes
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await;
+            s3.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nA\r\n0123456789\r\nA\r\n0123456789\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+
+        let temp_dir = env::temp_dir().join(format!("rytm-upd-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let client = reqwest::Client::new();
+
+        let mut resp1 = client.get(format!("http://{addr}/1")).send().await.unwrap();
+        let mut f1 = tokio::fs::File::create_new(temp_dir.join("ok.zip"))
+            .await
+            .unwrap();
+        assert!(
+            stream_archive_to_file(&mut resp1, &mut f1, "ok.zip", 10, 64)
+                .await
+                .is_ok()
+        );
+
+        let mut resp2 = client.get(format!("http://{addr}/2")).send().await.unwrap();
+        let mut f2 = tokio::fs::File::create_new(temp_dir.join("mismatch.zip"))
+            .await
+            .unwrap();
+        assert!(
+            stream_archive_to_file(&mut resp2, &mut f2, "mismatch.zip", 10, 64)
+                .await
+                .is_err()
+        );
+
+        let mut resp3 = client.get(format!("http://{addr}/3")).send().await.unwrap();
+        let mut f3 = tokio::fs::File::create_new(temp_dir.join("over.zip"))
+            .await
+            .unwrap();
+        assert!(
+            stream_archive_to_file(&mut resp3, &mut f3, "over.zip", 0, 15)
+                .await
+                .is_err()
+        );
+
+        drop(f1);
+        drop(f2);
+        drop(f3);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server.await.unwrap();
     }
 }

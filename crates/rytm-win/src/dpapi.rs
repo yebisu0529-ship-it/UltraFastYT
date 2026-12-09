@@ -16,10 +16,13 @@
 //! new blobs are sealed with a random per-user master key. The key lives in the
 //! OS keyring or in an owner-only file, and legacy blobs remain readable.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::error::{WinError, WinResult};
+
+/// Maximum encrypted credential/session blob size accepted on read (1 MiB).
+const MAX_DPAPI_BLOB_BYTES: usize = 1024 * 1024;
 
 /// App-specific entropy mixed into every session blob.
 ///
@@ -40,6 +43,8 @@ const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
 mod ffi {
     use std::ffi::c_void;
 
+    use crate::error::{WinError, WinResult};
+
     /// Mirror of `CRYPTOAPI_BLOB` (a.k.a. `CRYPT_INTEGER_BLOB` /
     /// `DATA_BLOB`): a plain length + pointer pair.
     #[repr(C)]
@@ -51,12 +56,17 @@ mod ffi {
     impl CryptoBlob {
         /// Input blob over `bytes`; DPAPI treats `pbData` as read-only even
         /// though the C header declares it mutable.
-        pub(super) fn from_slice(bytes: &[u8]) -> Self {
-            Self {
-                cb_data: u32::try_from(bytes.len())
-                    .expect("session blob exceeds the u32 length DPAPI accepts"),
+        pub(super) fn try_from_slice(bytes: &[u8]) -> WinResult<Self> {
+            let cb_data = u32::try_from(bytes.len()).map_err(|_| {
+                WinError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "DPAPI blob exceeds u32::MAX bytes",
+                ))
+            })?;
+            Ok(Self {
+                cb_data,
                 pb_data: bytes.as_ptr().cast_mut(),
-            }
+            })
         }
     }
 
@@ -199,6 +209,15 @@ pub fn save_encrypted_blob(
 ) -> WinResult<()> {
     let valid_name = validate_blob_file_name(file_name)?;
     let cipher = protect_bytes_with_entropy(plaintext, entropy)?;
+    if cipher.len() > MAX_DPAPI_BLOB_BYTES {
+        return Err(WinError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "encrypted DPAPI blob {} exceeds maximum size of {MAX_DPAPI_BLOB_BYTES} bytes",
+                data_dir.join(valid_name).display()
+            ),
+        )));
+    }
 
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(valid_name);
@@ -230,11 +249,23 @@ pub fn load_encrypted_blob(
 ) -> WinResult<Option<Vec<u8>>> {
     let valid_name = validate_blob_file_name(file_name)?;
     let path = data_dir.join(valid_name);
-    let cipher = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(WinError::Io(e)),
     };
+    let mut cipher = Vec::new();
+    file.take((MAX_DPAPI_BLOB_BYTES + 1) as u64)
+        .read_to_end(&mut cipher)?;
+    if cipher.len() > MAX_DPAPI_BLOB_BYTES {
+        return Err(WinError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "DPAPI blob {} exceeds maximum size of {MAX_DPAPI_BLOB_BYTES} bytes",
+                path.display()
+            ),
+        )));
+    }
     Ok(Some(unprotect_bytes_with_entropy(&cipher, entropy)?))
 }
 
@@ -356,7 +387,8 @@ fn protect_bytes_with_entropy(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>
         cb_data: 0,
         pb_data: std::ptr::null_mut(),
     };
-    let entropy_blob = ffi::CryptoBlob::from_slice(entropy);
+    let plain_blob = ffi::CryptoBlob::try_from_slice(plain)?;
+    let entropy_blob = ffi::CryptoBlob::try_from_slice(entropy)?;
     let entropy_ptr = if entropy.is_empty() {
         std::ptr::null()
     } else {
@@ -368,7 +400,7 @@ fn protect_bytes_with_entropy(plain: &[u8], entropy: &[u8]) -> WinResult<Vec<u8>
     // forbidden, so nothing can re-enter onto our memory.
     let ok = unsafe {
         ffi::CryptProtectData(
-            &ffi::CryptoBlob::from_slice(plain),
+            &plain_blob,
             std::ptr::null(),
             entropy_ptr,
             std::ptr::null_mut(),
@@ -408,7 +440,8 @@ fn unprotect_bytes_with_entropy(cipher: &[u8], entropy: &[u8]) -> WinResult<Vec<
         cb_data: 0,
         pb_data: std::ptr::null_mut(),
     };
-    let entropy_blob = ffi::CryptoBlob::from_slice(entropy);
+    let cipher_blob = ffi::CryptoBlob::try_from_slice(cipher)?;
+    let entropy_blob = ffi::CryptoBlob::try_from_slice(entropy)?;
     let entropy_ptr = if entropy.is_empty() {
         std::ptr::null()
     } else {
@@ -419,7 +452,7 @@ fn unprotect_bytes_with_entropy(cipher: &[u8], entropy: &[u8]) -> WinResult<Vec<
     // out-pointer is NULL, so DPAPI allocates nothing else we would have to free.
     let ok = unsafe {
         ffi::CryptUnprotectData(
-            &ffi::CryptoBlob::from_slice(cipher),
+            &cipher_blob,
             std::ptr::null_mut(),
             entropy_ptr,
             std::ptr::null_mut(),
@@ -1342,6 +1375,72 @@ mod tests {
                 .expect("load session after concurrent save")
                 .as_deref(),
             Some(fresh.as_slice())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_encrypted_blob_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-dpapi-oversized-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let oversized = vec![0xAAu8; MAX_DPAPI_BLOB_BYTES + 1];
+        std::fs::write(dir.join("oversized.dpapi"), &oversized).expect("write oversized blob");
+
+        let err = load_encrypted_blob(&dir, "oversized.dpapi", SESSION_ENTROPY)
+            .expect_err("oversized blob must fail");
+        match err {
+            WinError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+                assert!(io_err.to_string().contains("exceeds maximum size"));
+            }
+            other => panic!("expected WinError::Io(InvalidData), got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_encrypted_blob_rejects_oversized_payload_without_clobbering_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-win-dpapi-save-oversized-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let initial = br#"{"access_token":"valid-existing"}"#;
+        save_encrypted_blob(&dir, "session.dpapi", SESSION_ENTROPY, initial)
+            .expect("save valid initial blob");
+        let existing_raw =
+            std::fs::read(dir.join("session.dpapi")).expect("read initial ciphertext");
+
+        let oversized = vec![0x55u8; MAX_DPAPI_BLOB_BYTES + 1];
+        let err = save_encrypted_blob(&dir, "session.dpapi", SESSION_ENTROPY, &oversized)
+            .expect_err("oversized payload must fail");
+        match err {
+            WinError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+                assert!(io_err.to_string().contains("exceeds maximum size"));
+            }
+            other => panic!("expected WinError::Io(InvalidData), got {other:?}"),
+        }
+
+        assert_eq!(
+            std::fs::read(dir.join("session.dpapi")).expect("existing file must remain intact"),
+            existing_raw
+        );
+        assert_eq!(
+            load_encrypted_blob(&dir, "session.dpapi", SESSION_ENTROPY)
+                .expect("load preserved blob")
+                .as_deref(),
+            Some(initial.as_slice())
         );
 
         let _ = std::fs::remove_dir_all(&dir);

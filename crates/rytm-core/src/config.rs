@@ -9,9 +9,11 @@
 //! [`ConfigManager::load_or_default`] tolerates them and falls back to the
 //! defaults.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::types::AppConfig;
+use crate::types::{AppConfig, CustomThemeConfig, EqSettings};
 
 /// Folder name used under the OS config directory in normal installs.
 pub const APP_DIR_NAME: &str = "RustYouTubeMusic";
@@ -79,7 +81,9 @@ impl ConfigManager {
             return Ok(AppConfig::default());
         }
         let text = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&text)?)
+        let mut config: AppConfig = toml::from_str(&text)?;
+        sanitize_config_floats(&mut config);
+        Ok(config)
     }
 
     /// Load the configuration, falling back to [`AppConfig::default`] (with
@@ -95,14 +99,101 @@ impl ConfigManager {
         })
     }
 
-    /// Create the configuration directory if needed and write
+    /// Create the configuration directory if needed and atomically write
     /// `config.toml`. `Option` fields set to `None` are omitted from the
     /// document, so the output always parses back losslessly.
     pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
         std::fs::create_dir_all(&self.config_dir)?;
-        let text = toml::to_string_pretty(config)?;
-        std::fs::write(self.config_path(), text)?;
+        let mut normalized = config.clone();
+        sanitize_config_floats(&mut normalized);
+        let text = toml::to_string_pretty(&normalized)?;
+        write_atomic(&self.config_path(), text.as_bytes(), rename_with_av_retry)?;
         Ok(())
+    }
+}
+
+/// Replaces non-finite (`NaN`/`Infinity`) floats with field defaults and clamps
+/// all numeric config parameters to their valid ranges.
+pub fn sanitize_config_floats(config: &mut AppConfig) {
+    let theme_defaults = CustomThemeConfig::default();
+    config.custom_theme.wallpaper_alpha = normalize_f32(
+        config.custom_theme.wallpaper_alpha,
+        theme_defaults.wallpaper_alpha,
+        0.0,
+        1.0,
+    );
+    config.custom_theme.wallpaper_blur_px = normalize_f32(
+        config.custom_theme.wallpaper_blur_px,
+        theme_defaults.wallpaper_blur_px,
+        0.0,
+        64.0,
+    );
+    config.custom_theme.surface_alpha = normalize_f32(
+        config.custom_theme.surface_alpha,
+        theme_defaults.surface_alpha,
+        0.35,
+        1.0,
+    );
+
+    let eq_defaults = EqSettings::default();
+    for (idx, band) in config.eq.bands_db.iter_mut().enumerate() {
+        *band = normalize_f32(*band, eq_defaults.bands_db[idx], -12.0, 12.0);
+    }
+    config.eq.crossfade_secs = normalize_f32(
+        config.eq.crossfade_secs,
+        eq_defaults.crossfade_secs,
+        0.0,
+        12.0,
+    );
+    config.eq.bass_boost = normalize_f32(config.eq.bass_boost, eq_defaults.bass_boost, 0.0, 12.0);
+}
+
+fn normalize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default.clamp(min, max)
+    }
+}
+
+fn temp_config_path(dest: &Path) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
+fn write_atomic<F>(dest: &Path, bytes: &[u8], rename_fn: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    let tmp = temp_config_path(dest);
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = rename_fn(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn rename_with_av_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::rename(from, to)
+        }
+        result => result,
     }
 }
 
@@ -353,5 +444,99 @@ bass_boost = 0.0
             normal.file_name().and_then(|name| name.to_str()),
             Some(APP_DIR_NAME)
         );
+    }
+
+    #[test]
+    fn nan_and_infinite_floats_normalize_on_load_and_save() {
+        let dir = temp_dir("nan-normalize");
+        let manager = ConfigManager::from_dir(&dir);
+        let toml_with_bad_floats = r#"
+locale = "en"
+theme = "studio-noir"
+youtube_axis_enabled = true
+audio_engine = "native"
+audio_quality = "high"
+sponsorblock_music_skip = true
+sponsorblock_video_categories = []
+discord_rpc_enabled = true
+tray_hibernate_webview = true
+cache_max_mb = 2048
+
+[eq]
+enabled = true
+preset = "Flat"
+bands_db = [nan, inf, -inf, 25.0, -25.0, 1.5, 0.0, 0.0, 0.0, 0.0]
+loudness_norm = true
+crossfade_secs = nan
+bass_boost = inf
+
+[custom_theme]
+enabled = true
+wallpaper_alpha = nan
+wallpaper_blur_px = inf
+surface_alpha = -inf
+"#;
+        std::fs::write(manager.config_path(), toml_with_bad_floats).expect("write bad toml");
+        let loaded = manager.load().expect("load normalizes floats");
+        assert_eq!(loaded.custom_theme.wallpaper_alpha, 0.48);
+        assert_eq!(loaded.custom_theme.wallpaper_blur_px, 0.0);
+        assert_eq!(loaded.custom_theme.surface_alpha, 0.84);
+        assert_eq!(loaded.eq.crossfade_secs, 0.0);
+        assert_eq!(loaded.eq.bass_boost, 0.0);
+        assert_eq!(loaded.eq.bands_db[0], 0.0);
+        assert_eq!(loaded.eq.bands_db[1], 0.0);
+        assert_eq!(loaded.eq.bands_db[2], 0.0);
+        assert_eq!(loaded.eq.bands_db[3], 12.0);
+        assert_eq!(loaded.eq.bands_db[4], -12.0);
+        assert_eq!(loaded.eq.bands_db[5], 1.5);
+
+        let mut dirty = AppConfig::default();
+        dirty.custom_theme.surface_alpha = f32::NAN;
+        dirty.custom_theme.wallpaper_alpha = 5.0;
+        dirty.custom_theme.wallpaper_blur_px = f32::INFINITY;
+        dirty.eq.bands_db[0] = f32::NEG_INFINITY;
+        dirty.eq.crossfade_secs = 20.0;
+        dirty.eq.bass_boost = f32::NAN;
+        manager.save(&dirty).expect("save normalizes floats");
+        let reloaded = manager.load().expect("reload normalized config");
+        assert_eq!(reloaded.custom_theme.surface_alpha, 0.84);
+        assert_eq!(reloaded.custom_theme.wallpaper_alpha, 1.0);
+        assert_eq!(reloaded.custom_theme.wallpaper_blur_px, 0.0);
+        assert_eq!(reloaded.eq.bands_db[0], 0.0);
+        assert_eq!(reloaded.eq.crossfade_secs, 12.0);
+        assert_eq!(reloaded.eq.bass_boost, 0.0);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn atomic_save_preserves_prior_config_on_failure() {
+        let dir = temp_dir("atomic-save");
+        let manager = ConfigManager::from_dir(&dir);
+        let original = sample_config();
+        manager.save(&original).expect("initial save");
+        let original_bytes = std::fs::read(manager.config_path()).expect("read original");
+
+        let err = write_atomic(&manager.config_path(), b"corrupt-partial", |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated rename failure",
+            ))
+        })
+        .expect_err("rename failure must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        assert_eq!(
+            std::fs::read(manager.config_path()).expect("read after failed atomic write"),
+            original_bytes
+        );
+        let leftover_temps = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

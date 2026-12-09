@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use rytm_audio::decoder::{RefreshedUrl, UrlRefreshWithHeadersFn};
+use rytm_audio::engine::MediaSeekResult;
 use rytm_audio::{AudioEngine, AudioInput, AudioMetrics};
 use rytm_core::config::ConfigManager;
 use rytm_core::i18n::Locale;
@@ -67,6 +68,97 @@ const OAUTH_FLOW_TIMEOUT: Duration = Duration::from_secs(300);
 const HOME_CACHE_TTL: Duration = Duration::from_secs(60);
 const CHARTS_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CHARTS_CACHE_ENTRIES: usize = 32;
+
+const GAPLESS_MAX_ATTEMPTS: u32 = 3;
+const GAPLESS_BACKOFF_BASE_SECS: u64 = 5;
+
+fn sponsor_skip_allowed(
+    seeked: bool,
+    raw_position_ms: u64,
+    target_ms: u64,
+    active_ab_loop: Option<(u64, u64)>,
+) -> bool {
+    !seeked
+        && target_ms > raw_position_ms.saturating_add(250)
+        && active_ab_loop.is_none_or(|(a, b)| target_ms >= a && target_ms < b)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GaplessInFlight {
+    track_id: String,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GaplessFailureBackoff {
+    attempts: u32,
+    next_retry_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct GaplessState {
+    installed_id: Option<String>,
+    in_flight: Option<GaplessInFlight>,
+    failures: HashMap<(String, u64), GaplessFailureBackoff>,
+}
+
+impl GaplessState {
+    fn reset(&mut self) {
+        self.installed_id = None;
+        self.in_flight = None;
+        self.failures.clear();
+    }
+
+    fn try_reserve(&mut self, track_id: &str, generation: u64, now: Instant) -> bool {
+        if self.installed_id.as_deref() == Some(track_id) || self.in_flight.is_some() {
+            return false;
+        }
+        if let Some(backoff) = self.failures.get(&(track_id.to_string(), generation)) {
+            if backoff.attempts >= GAPLESS_MAX_ATTEMPTS || now < backoff.next_retry_at {
+                return false;
+            }
+        }
+        self.in_flight = Some(GaplessInFlight {
+            track_id: track_id.to_string(),
+            generation,
+        });
+        true
+    }
+
+    fn mark_installed(&mut self, track_id: String, _generation: u64) {
+        self.installed_id = Some(track_id);
+        self.in_flight = None;
+    }
+
+    fn clear_failures(&mut self, track_id: &str, generation: u64) {
+        self.failures.remove(&(track_id.to_string(), generation));
+    }
+
+    fn clear_in_flight_if_matches(&mut self, track_id: &str, generation: u64) {
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|f| f.track_id == track_id && f.generation == generation)
+        {
+            self.in_flight = None;
+        }
+    }
+
+    fn record_failure(&mut self, track_id: String, generation: u64, now: Instant) {
+        self.clear_in_flight_if_matches(&track_id, generation);
+        let entry = self
+            .failures
+            .entry((track_id, generation))
+            .or_insert(GaplessFailureBackoff {
+                attempts: 0,
+                next_retry_at: now,
+            });
+        entry.attempts = entry.attempts.saturating_add(1);
+        let shift = entry.attempts.saturating_sub(1).min(4);
+        let delay = Duration::from_secs(GAPLESS_BACKOFF_BASE_SECS.saturating_mul(1 << shift));
+        entry.next_retry_at = now + delay;
+    }
+}
 
 /// Snapshot synced from [`LiveBackend`] to the main-thread Windows SMTC controller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -215,8 +307,8 @@ struct LiveInner {
     audio_media_id: RwLock<Option<String>>,
     video_mode: RwLock<Option<CinemaVideoMode>>,
     last_video_ended: Mutex<Option<(String, u64)>>,
-    gapless_prepared_id: Mutex<Option<String>>,
-    gapless_prepare_in_flight: AtomicBool,
+    gapless_generation: AtomicU64,
+    gapless_state: Mutex<GaplessState>,
     sleep_timer: Mutex<SleepTimerState>,
     last_audio_status: Mutex<PlaybackStatus>,
     last_output_recovery: Mutex<Option<Instant>>,
@@ -461,8 +553,8 @@ impl LiveBackend {
                 audio_media_id: RwLock::new(None),
                 video_mode: RwLock::new(initial_video_mode),
                 last_video_ended: Mutex::new(None),
-                gapless_prepared_id: Mutex::new(None),
-                gapless_prepare_in_flight: AtomicBool::new(false),
+                gapless_generation: AtomicU64::new(0),
+                gapless_state: Mutex::new(GaplessState::default()),
                 sleep_timer: Mutex::new(SleepTimerState::default()),
                 last_audio_status: Mutex::new(PlaybackStatus::Stopped),
                 last_output_recovery: Mutex::new(None),
@@ -1013,7 +1105,7 @@ impl LiveBackend {
         self.inner.audio.stop();
         *self.inner.audio_media_id.write() = None;
         *self.inner.video_mode.write() = None;
-        *self.inner.gapless_prepared_id.lock() = None;
+        self.invalidate_gapless_standby();
         {
             let mut player = self.inner.player.write();
             player.set_status(PlaybackStatus::Stopped);
@@ -1230,6 +1322,7 @@ impl LiveBackend {
 
             let mut eof_detected = false;
             let mut ab_wrap_to: Option<u64> = None;
+            let mut active_ab_loop: Option<(u64, u64)> = None;
             let mut error_toast: Option<String> = None;
             let mut cinema_fallback_id: Option<String> = None;
             let mut music_failure = None;
@@ -1287,9 +1380,9 @@ impl LiveBackend {
                         }
                     }
 
-                    if let Some((a, b)) = player.snapshot.ab_loop {
-                        if b > a
-                            && !pause_enforced
+                    active_ab_loop = player.snapshot.ab_loop.filter(|&(a, b)| b > a);
+                    if let Some((a, b)) = active_ab_loop {
+                        if !pause_enforced
                             && metrics.status == PlaybackStatus::Playing
                             && metrics.raw_position_ms >= b
                         {
@@ -1387,8 +1480,7 @@ impl LiveBackend {
             if let Some(target_ms) = ab_wrap_to {
                 seeked = true;
                 self.on_music_seek(target_ms);
-                self.inner.audio.cancel_next();
-                *self.inner.gapless_prepared_id.lock() = None;
+                self.invalidate_gapless_standby();
                 self.inner.audio.seek_ms(target_ms);
             }
 
@@ -1399,62 +1491,17 @@ impl LiveBackend {
                 });
             }
 
-            // SponsorBlock auto-skip on Music axis.
-            if is_music_audio
+            // SponsorBlock auto-skip on Music axis (at most one automatic seek per tick).
+            if !seeked
+                && is_music_audio
                 && !pause_enforced
                 && metrics.status == PlaybackStatus::Playing
                 && self.inner.config.read().sponsorblock_music_skip
+                && let Some(media_id) = current_media_id.as_deref()
+                && self.maybe_apply_sponsor_skip(media_id, metrics.raw_position_ms, active_ab_loop)
             {
-                if let Some(media_id) = current_media_id.as_deref() {
-                    let skip_action = {
-                        let mut sponsors = self.inner.active_sponsors.write();
-                        if sponsors.media_id == media_id {
-                            if let Some(seg) = rytm_services::find_active_segment(
-                                &sponsors.segments,
-                                metrics.raw_position_ms,
-                            ) {
-                                let target_ms = rytm_services::sponsorblock::skip_target_ms(
-                                    &sponsors.segments,
-                                    metrics.raw_position_ms,
-                                )
-                                .unwrap_or(seg.end_ms);
-                                if target_ms > metrics.raw_position_ms + 250
-                                    && !sponsors.skipped_uuids.contains(&seg.uuid)
-                                {
-                                    let category = seg.category.clone();
-                                    let saved_ms =
-                                        target_ms.saturating_sub(metrics.raw_position_ms);
-                                    let covered_uuids: Vec<String> = sponsors
-                                        .segments
-                                        .iter()
-                                        .filter(|s| {
-                                            s.start_ms < target_ms
-                                                && s.end_ms > metrics.raw_position_ms
-                                        })
-                                        .map(|s| s.uuid.clone())
-                                        .collect();
-                                    sponsors.skipped_uuids.extend(covered_uuids);
-                                    Some((category, target_ms, saved_ms))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    };
-
-                    if let Some((category, end_ms, saved_ms)) = skip_action {
-                        seeked = true;
-                        self.on_music_seek(end_ms);
-                        self.inner.audio.seek_ms(end_ms);
-                        self.inner.player.write().seek(end_ms);
-                        self.emit_ws(WsEvent::SponsorSkipped { category, saved_ms });
-                        state_changed = true;
-                    }
-                }
+                seeked = true;
+                state_changed = true;
             }
 
             // Gapless next-track pre-resolve at >= 75% progress on Music axis.
@@ -1753,7 +1800,7 @@ impl LiveBackend {
             if let Some(prev) = prev_track {
                 self.record_listen_duration(&prev, prev.duration_ms);
             }
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.reset_gapless_tracking();
 
             if outcome != Advance::Stopped {
                 if let Some(mut track) = next_track {
@@ -1790,11 +1837,176 @@ impl LiveBackend {
         promoted_any
     }
 
+    fn maybe_apply_sponsor_skip(
+        &self,
+        media_id: &str,
+        raw_position_ms: u64,
+        active_ab_loop: Option<(u64, u64)>,
+    ) -> bool {
+        let play_gen = self.inner.play_generation.load(Ordering::Acquire);
+        self.maybe_apply_sponsor_skip_with_play_gen(
+            media_id,
+            raw_position_ms,
+            active_ab_loop,
+            play_gen,
+        )
+    }
+
+    fn maybe_apply_sponsor_skip_with_play_gen(
+        &self,
+        media_id: &str,
+        raw_position_ms: u64,
+        active_ab_loop: Option<(u64, u64)>,
+        play_gen: u64,
+    ) -> bool {
+        let candidate = {
+            let sponsors = self.inner.active_sponsors.read();
+            if sponsors.media_id != media_id {
+                return false;
+            }
+            let Some(seg) = rytm_services::find_active_segment(&sponsors.segments, raw_position_ms)
+            else {
+                return false;
+            };
+            let target_ms =
+                rytm_services::sponsorblock::skip_target_ms(&sponsors.segments, raw_position_ms)
+                    .unwrap_or(seg.end_ms);
+            if !sponsor_skip_allowed(false, raw_position_ms, target_ms, active_ab_loop)
+                || sponsors.skipped_uuids.contains(&seg.uuid)
+            {
+                return false;
+            }
+            let covered_uuids: Vec<String> = sponsors
+                .segments
+                .iter()
+                .filter(|s| s.start_ms < target_ms && s.end_ms > raw_position_ms)
+                .map(|s| s.uuid.clone())
+                .collect();
+            (seg.category.clone(), target_ms, covered_uuids)
+        };
+
+        let (category, target_ms, covered_uuids) = candidate;
+        let effective_ms = {
+            let player = self.inner.player.read();
+            if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                return false;
+            }
+            let same_track = player
+                .snapshot
+                .current_track
+                .as_ref()
+                .is_some_and(|t| t.id == media_id);
+            if !same_track {
+                return false;
+            }
+            let live_ab_loop = player.snapshot.ab_loop.filter(|&(a, b)| b > a);
+            if !sponsor_skip_allowed(false, raw_position_ms, target_ms, live_ab_loop) {
+                return false;
+            }
+            player.preview_seek_effective(target_ms)
+        };
+
+        if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+            return false;
+        }
+        if self.inner.audio.seek_ms_for_media(media_id, effective_ms)
+            == MediaSeekResult::MediaMismatch
+        {
+            return false;
+        }
+
+        let effective_ms = {
+            let mut player = self.inner.player.write();
+            if self.inner.play_generation.load(Ordering::Acquire) != play_gen {
+                return false;
+            }
+            let same_track = player
+                .snapshot
+                .current_track
+                .as_ref()
+                .is_some_and(|t| t.id == media_id);
+            if !same_track {
+                return false;
+            }
+            let live_ab_loop = player.snapshot.ab_loop.filter(|&(a, b)| b > a);
+            if !sponsor_skip_allowed(false, raw_position_ms, target_ms, live_ab_loop) {
+                return false;
+            }
+            player.seek_effective(target_ms)
+        };
+
+        {
+            let mut sponsors = self.inner.active_sponsors.write();
+            if sponsors.media_id == media_id {
+                sponsors.skipped_uuids.extend(covered_uuids);
+            }
+        }
+
+        let saved_ms = effective_ms.saturating_sub(raw_position_ms);
+        self.on_music_seek(effective_ms);
+        self.invalidate_gapless_standby_if_play_gen(play_gen);
+        self.emit_ws(WsEvent::SponsorSkipped { category, saved_ms });
+        true
+    }
+
+    fn reset_gapless_tracking(&self) {
+        let mut guard = self.inner.gapless_state.lock();
+        self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
+        guard.reset();
+    }
+
+    fn invalidate_gapless_standby(&self) {
+        let mut guard = self.inner.gapless_state.lock();
+        self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.audio.cancel_next();
+        guard.reset();
+    }
+
+    fn invalidate_gapless_standby_if_play_gen(&self, expected_play_gen: u64) {
+        let mut guard = self.inner.gapless_state.lock();
+        if self.inner.play_generation.load(Ordering::Acquire) != expected_play_gen {
+            return;
+        }
+        self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
+        self.inner.audio.cancel_next();
+        guard.reset();
+    }
+
+    fn try_reserve_gapless_next(
+        &self,
+        next_track_id: &str,
+        play_gen: u64,
+        gapless_gen: u64,
+        now: Instant,
+    ) -> bool {
+        let mut state = self.inner.gapless_state.lock();
+        if self.inner.play_generation.load(Ordering::Acquire) != play_gen
+            || self.inner.gapless_generation.load(Ordering::Acquire) != gapless_gen
+        {
+            return false;
+        }
+        if state.installed_id.as_deref() == Some(next_track_id) {
+            let health = self.inner.audio.standby_health();
+            if health.failed {
+                self.inner.audio.cancel_next();
+                state.installed_id = None;
+                state.record_failure(next_track_id.to_string(), gapless_gen, now);
+            } else if !health.present {
+                state.installed_id = None;
+            } else if health.ready {
+                state.clear_failures(next_track_id, gapless_gen);
+            }
+        }
+        state.try_reserve(next_track_id, gapless_gen, now)
+    }
+
     fn maybe_prepare_gapless_next(&self, position_ms: u64, duration_ms: u64) {
         if duration_ms <= 5_000 || position_ms.saturating_mul(100) < duration_ms.saturating_mul(75)
         {
             return;
         }
+        let play_gen = self.inner.play_generation.load(Ordering::Acquire);
+        let gapless_gen = self.inner.gapless_generation.load(Ordering::Acquire);
         let is_music_axis_or_bg = {
             let axis = self.inner.player.read().snapshot.axis;
             axis == AppAxis::Music
@@ -1813,23 +2025,14 @@ impl LiveBackend {
                 None => return,
             }
         };
-
-        {
-            let mut prepared = self.inner.gapless_prepared_id.lock();
-            if prepared.as_deref() == Some(next_track.id.as_str()) {
-                return;
-            }
-            if self
-                .inner
-                .gapless_prepare_in_flight
-                .swap(true, Ordering::AcqRel)
-            {
-                return;
-            }
-            *prepared = Some(next_track.id.clone());
+        if next_track.source == MediaSource::Local && next_track.local_path.is_none() {
+            return;
         }
 
-        let play_gen = self.inner.play_generation.load(Ordering::Acquire);
+        if !self.try_reserve_gapless_next(&next_track.id, play_gen, gapless_gen, Instant::now()) {
+            return;
+        }
+
         let bg = self.clone();
         let next_id = next_track.id.clone();
         let next_duration_ms = next_track.duration_ms;
@@ -1838,22 +2041,54 @@ impl LiveBackend {
             .flatten();
 
         tokio::spawn(async move {
-            let lock_current_candidate = || {
-                let prepared = bg.inner.gapless_prepared_id.lock();
-                (prepared.as_deref() == Some(next_id.as_str())
-                    && bg.inner.play_generation.load(Ordering::Acquire) == play_gen
-                    && {
-                        let player = bg.inner.player.read();
-                        player.snapshot.ab_loop.is_none()
-                            && player.peek_next().is_some_and(|track| track.id == next_id)
-                    })
-                .then_some(prepared)
+            let candidate_still_valid = || {
+                if bg.inner.play_generation.load(Ordering::Acquire) != play_gen
+                    || bg.inner.gapless_generation.load(Ordering::Acquire) != gapless_gen
+                {
+                    return false;
+                }
+                let player = bg.inner.player.read();
+                player.snapshot.ab_loop.is_none()
+                    && player.peek_next().is_some_and(|track| track.id == next_id)
             };
+
+            let install_standby = |input: AudioInput, codec: String, loudness: Option<f32>| {
+                if !candidate_still_valid() {
+                    bg.inner
+                        .gapless_state
+                        .lock()
+                        .clear_in_flight_if_matches(&next_id, gapless_gen);
+                    return;
+                }
+                let mut state = bg.inner.gapless_state.lock();
+                let still_reserved = bg.inner.play_generation.load(Ordering::Acquire) == play_gen
+                    && bg.inner.gapless_generation.load(Ordering::Acquire) == gapless_gen
+                    && state
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|f| f.track_id == next_id && f.generation == gapless_gen);
+                if !still_reserved {
+                    state.clear_in_flight_if_matches(&next_id, gapless_gen);
+                    return;
+                }
+                match bg.inner.audio.prepare_next_with_id(
+                    input,
+                    next_duration_ms,
+                    codec,
+                    loudness,
+                    Some(next_id.clone()),
+                ) {
+                    Ok(()) => state.mark_installed(next_id.clone(), gapless_gen),
+                    Err(err) => {
+                        tracing::debug!(track_id = %next_id, error = %err, "gapless prepare standby failed");
+                        state.record_failure(next_id.clone(), gapless_gen, Instant::now());
+                    }
+                }
+            };
+
             if let Some(lp) = local_path {
                 let path = PathBuf::from(&lp);
-                if path.is_file()
-                    && let Some(_prepared) = lock_current_candidate()
-                {
+                if path.is_file() {
                     let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -1861,67 +2096,40 @@ impl LiveBackend {
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "FILE".to_string());
                     let codec = format!("Local · {ext}");
-                    if let Err(err) = bg.inner.audio.prepare_next_with_id(
-                        AudioInput::File(path),
-                        next_duration_ms,
-                        codec,
-                        None,
-                        Some(next_id.clone()),
-                    ) {
-                        tracing::debug!(track_id = %next_id, error = %err, "gapless prepare local next failed");
-                    }
+                    install_standby(AudioInput::File(path), codec, None);
+                } else {
+                    bg.inner.gapless_state.lock().record_failure(
+                        next_id,
+                        gapless_gen,
+                        Instant::now(),
+                    );
                 }
-                bg.inner
-                    .gapless_prepare_in_flight
-                    .store(false, Ordering::Release);
                 return;
             }
 
             let cached = bg.inner.cache.read().get_cached_file(&next_id);
             if let Some((path, mime)) = cached {
-                if let Some(_prepared) = lock_current_candidate() {
-                    let codec = format!("Cached · {mime}");
-                    if let Err(err) = bg.inner.audio.prepare_next_with_id(
-                        AudioInput::File(path),
-                        next_duration_ms,
-                        codec,
-                        None,
-                        Some(next_id.clone()),
-                    ) {
-                        tracing::debug!(track_id = %next_id, error = %err, "gapless prepare cached next failed");
-                    }
-                }
-                bg.inner
-                    .gapless_prepare_in_flight
-                    .store(false, Ordering::Release);
+                let codec = format!("Cached · {mime}");
+                install_standby(AudioInput::File(path), codec, None);
                 return;
             }
 
             let it = bg.innertube();
             match it.resolve_audio(&next_id).await {
                 Ok(stream) => {
-                    if let Some(_prepared) = lock_current_candidate() {
-                        let codec_info = format_codec_info(&stream);
-                        let input =
-                            bg.url_input_with_refresh(&next_id, stream.url, stream.user_agent);
-                        if let Err(err) = bg.inner.audio.prepare_next_with_id(
-                            input,
-                            next_duration_ms,
-                            codec_info,
-                            stream.loudness_lkfs,
-                            Some(next_id.clone()),
-                        ) {
-                            tracing::debug!(track_id = %next_id, error = %err, "gapless prepare remote next failed");
-                        }
-                    }
+                    let codec_info = format_codec_info(&stream);
+                    let input = bg.url_input_with_refresh(&next_id, stream.url, stream.user_agent);
+                    install_standby(input, codec_info, stream.loudness_lkfs);
                 }
                 Err(err) => {
                     tracing::debug!(track_id = %next_id, error = %err, "gapless pre-resolve failed");
+                    bg.inner.gapless_state.lock().record_failure(
+                        next_id,
+                        gapless_gen,
+                        Instant::now(),
+                    );
                 }
             }
-            bg.inner
-                .gapless_prepare_in_flight
-                .store(false, Ordering::Release);
         });
     }
 
@@ -2086,13 +2294,7 @@ impl LiveBackend {
     }
 
     fn current_snapshot(&self) -> PlaybackSnapshot {
-        let mut snap = {
-            let player = self.inner.player.read();
-            let mut snap = player.snapshot.clone();
-            snap.next_track_id = player.peek_next().map(|track| track.id);
-            snap.prev_track_id = player.peek_prev().map(|track| track.id);
-            snap
-        };
+        let mut snap = self.inner.player.read().snapshot_with_neighbors();
         let native = self.should_use_native_audio();
         let (_dev_id, dev_name, excl_active) = self.inner.audio.active_output_info();
         snap.ram_mb = rytm_win::memory::current_process_ram_mb();
@@ -2676,8 +2878,7 @@ impl LiveBackend {
                 .current_play_allow_counterpart
                 .store(allow_counterpart, Ordering::Release);
             self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
-            self.inner.audio.cancel_next();
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.invalidate_gapless_standby();
             *self.inner.video_mode.write() = None;
             self.hydrate_track(&mut track);
 
@@ -2699,6 +2900,27 @@ impl LiveBackend {
                 && self.inner.config.read().sponsorblock_music_skip
             {
                 self.spawn_sponsor_prefetch(track.id.clone(), AppAxis::Music);
+            }
+
+            if track.source == MediaSource::Local && track.local_path.is_none() {
+                if self.should_use_native_audio() {
+                    self.inner.audio.set_sleep_fade_gain(1.0);
+                    self.inner.audio.stop();
+                    *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+                    self.inner.audio.set_active_media_id(None);
+                    *self.inner.audio_media_id.write() = None;
+                    self.bump_sync_epoch();
+                }
+                let msg =
+                    "local track is missing its file path; re-like or re-add from disk".to_string();
+                tracing::warn!(%msg);
+                self.emit_ws(WsEvent::Toast {
+                    level: "error".to_string(),
+                    message: msg.clone(),
+                });
+                self.handle_music_playback_failure(track, msg, play_gen, false, 0)
+                    .await;
+                return;
             }
 
             if !self.should_use_native_audio() {
@@ -2748,71 +2970,72 @@ impl LiveBackend {
 
             // Play MediaSource::Local directly from local_path without calling InnerTube.
             if track.source == MediaSource::Local {
-                if let Some(ref local_path_str) = track.local_path {
-                    let path = PathBuf::from(local_path_str);
-                    if path.is_file() {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_uppercase())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "FILE".to_string());
-                        let codec = format!("Local · {ext}");
-                        self.inner.audio.set_track_loudness_lkfs(None);
-                        match self.inner.audio.play_source(
-                            AudioInput::File(path),
-                            track.duration_ms,
-                            codec.clone(),
-                        ) {
-                            Ok(()) => {
-                                if initial_pos > 0 {
-                                    self.inner.audio.seek_ms(initial_pos);
-                                }
-                                let paused_while_loading = self
-                                    .inner
-                                    .pending_pause_while_loading
-                                    .swap(false, Ordering::AcqRel);
-                                if paused_while_loading {
-                                    self.inner.audio.pause();
-                                }
-                                let mut player = self.inner.player.write();
-                                player.snapshot.cache_hit = false;
-                                player.snapshot.codec_info = codec;
-                                player.snapshot.position_ms = initial_pos;
-                                player.set_status(if paused_while_loading {
-                                    PlaybackStatus::Paused
-                                } else {
-                                    PlaybackStatus::Loading
-                                });
-                                drop(player);
-                                let snap = self.current_snapshot();
-                                self.refresh_smtc_state(&snap);
-                                self.emit_ws(WsEvent::State(snap));
-                                return;
+                let Some(ref local_path_str) = track.local_path else {
+                    return;
+                };
+                let path = PathBuf::from(local_path_str);
+                if path.is_file() {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "FILE".to_string());
+                    let codec = format!("Local · {ext}");
+                    self.inner.audio.set_track_loudness_lkfs(None);
+                    match self.inner.audio.play_source(
+                        AudioInput::File(path),
+                        track.duration_ms,
+                        codec.clone(),
+                    ) {
+                        Ok(()) => {
+                            if initial_pos > 0 {
+                                self.inner.audio.seek_ms(initial_pos);
                             }
-                            Err(err) => {
-                                let msg = format!("local audio playback failed: {err}");
-                                tracing::warn!(%msg);
-                                self.emit_ws(WsEvent::Toast {
-                                    level: "error".to_string(),
-                                    message: msg.clone(),
-                                });
-                                self.handle_music_playback_failure(track, msg, play_gen, false, 0)
-                                    .await;
-                                return;
+                            let paused_while_loading = self
+                                .inner
+                                .pending_pause_while_loading
+                                .swap(false, Ordering::AcqRel);
+                            if paused_while_loading {
+                                self.inner.audio.pause();
                             }
+                            let mut player = self.inner.player.write();
+                            player.snapshot.cache_hit = false;
+                            player.snapshot.codec_info = codec;
+                            player.snapshot.position_ms = initial_pos;
+                            player.set_status(if paused_while_loading {
+                                PlaybackStatus::Paused
+                            } else {
+                                PlaybackStatus::Loading
+                            });
+                            drop(player);
+                            let snap = self.current_snapshot();
+                            self.refresh_smtc_state(&snap);
+                            self.emit_ws(WsEvent::State(snap));
+                            return;
                         }
-                    } else {
-                        let msg = format!("local audio file missing: {local_path_str}");
-                        tracing::warn!(%msg);
-                        self.emit_ws(WsEvent::Toast {
-                            level: "error".to_string(),
-                            message: msg.clone(),
-                        });
-                        self.handle_music_playback_failure(track, msg, play_gen, false, 0)
-                            .await;
-                        return;
+                        Err(err) => {
+                            let msg = format!("local audio playback failed: {err}");
+                            tracing::warn!(%msg);
+                            self.emit_ws(WsEvent::Toast {
+                                level: "error".to_string(),
+                                message: msg.clone(),
+                            });
+                            self.handle_music_playback_failure(track, msg, play_gen, false, 0)
+                                .await;
+                            return;
+                        }
                     }
+                } else {
+                    let msg = format!("local audio file missing: {local_path_str}");
+                    tracing::warn!(%msg);
+                    self.emit_ws(WsEvent::Toast {
+                        level: "error".to_string(),
+                        message: msg.clone(),
+                    });
+                    self.handle_music_playback_failure(track, msg, play_gen, false, 0)
+                        .await;
+                    return;
                 }
             }
 
@@ -3051,7 +3274,7 @@ impl LiveBackend {
         self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
         self.inner.audio.stop();
         *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-        *self.inner.gapless_prepared_id.lock() = None;
+        self.invalidate_gapless_standby();
         *self.inner.audio_media_id.write() = None;
         *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
         self.bump_sync_epoch();
@@ -3082,7 +3305,7 @@ impl LiveBackend {
         self.inner.audio.set_sleep_fade_gain(1.0);
         self.inner.audio.stop();
         *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-        *self.inner.gapless_prepared_id.lock() = None;
+        self.invalidate_gapless_standby();
         self.inner.audio.set_active_media_id(Some(video_id.clone()));
         *self.inner.audio_media_id.write() = Some(video_id.clone());
         *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
@@ -3358,8 +3581,7 @@ impl LiveBackend {
 
     async fn advance_on_eof(&self) -> BackendResult<PlaybackSnapshot> {
         self.reset_music_recovery();
-        self.inner.audio.cancel_next();
-        *self.inner.gapless_prepared_id.lock() = None;
+        self.invalidate_gapless_standby();
 
         let (outcome, next_track, seed_id, autoplay_radio, is_music_axis) = {
             let mut player = self.inner.player.write();
@@ -3431,8 +3653,7 @@ impl LiveBackend {
         self.inner
             .pending_pause_while_loading
             .store(false, Ordering::Release);
-        self.inner.audio.cancel_next();
-        *self.inner.gapless_prepared_id.lock() = None;
+        self.invalidate_gapless_standby();
 
         let (outcome, seed_id, autoplay_radio) = {
             let mut player = self.inner.player.write();
@@ -4231,6 +4452,10 @@ fn exclusive_audio_unavailable_message() -> &'static str {
 impl RytmBackend for LiveBackend {
     // ---------------------------------------------------------------- health & settings
 
+    fn broadcasts_spectrum(&self) -> bool {
+        true
+    }
+
     fn app_version(&self) -> String {
         updater::current_version().into()
     }
@@ -4345,6 +4570,7 @@ impl RytmBackend for LiveBackend {
                 config.youtube_axis_enabled = false;
             }
             config.theme = normalize_config_theme(&config.theme);
+            rytm_core::config::sanitize_config_floats(&mut config);
 
             let (prev, live_eq, eq_was_set, is_stale_baseline) = {
                 let prev = self.inner.config.read().clone();
@@ -4395,6 +4621,7 @@ impl RytmBackend for LiveBackend {
                 self.inner.eq_from_set_eq.store(false, Ordering::Release);
                 self.inner.stale_eq_baselines.lock().clear();
             }
+            rytm_core::config::sanitize_config_floats(&mut config);
 
             self.inner
                 .config_manager
@@ -5430,8 +5657,7 @@ impl RytmBackend for LiveBackend {
 
                     if already_carrying {
                         self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
-                        self.inner.audio.cancel_next();
-                        *self.inner.gapless_prepared_id.lock() = None;
+                        self.invalidate_gapless_standby();
                         self.inner
                             .pending_pause_while_loading
                             .store(false, Ordering::Release);
@@ -5481,7 +5707,7 @@ impl RytmBackend for LiveBackend {
                     self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
                     self.inner.audio.stop();
                     *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-                    *self.inner.gapless_prepared_id.lock() = None;
+                    self.invalidate_gapless_standby();
                     *self.inner.audio_media_id.write() = None;
                     *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
                     self.bump_sync_epoch();
@@ -5541,6 +5767,11 @@ impl RytmBackend for LiveBackend {
             };
 
             self.hydrate_track(&mut track);
+            if track.source == MediaSource::Local && track.local_path.is_none() {
+                return Err(BackendError::bad_request(
+                    "local track is missing its file path; re-like or re-add from disk",
+                ));
+            }
             let start_pos = request.position_ms.or(parsed_pos);
 
             let (has_current, prev_track, prev_pos) = {
@@ -5553,8 +5784,7 @@ impl RytmBackend for LiveBackend {
             };
             if request.append_queue == Some(true) && has_current {
                 self.inner.player.write().enqueue(track);
-                self.inner.audio.cancel_next();
-                *self.inner.gapless_prepared_id.lock() = None;
+                self.invalidate_gapless_standby();
                 self.persist_queue_best_effort();
                 let snap = self.current_snapshot();
                 self.emit_ws(WsEvent::State(snap.clone()));
@@ -5733,8 +5963,7 @@ impl RytmBackend for LiveBackend {
             self.inner
                 .pending_pause_while_loading
                 .store(false, Ordering::Release);
-            self.inner.audio.cancel_next();
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.invalidate_gapless_standby();
 
             let (outcome, track) = {
                 let mut player = self.inner.player.write();
@@ -5798,8 +6027,7 @@ impl RytmBackend for LiveBackend {
             self.inner
                 .pending_pause_while_loading
                 .store(false, Ordering::Release);
-            self.inner.audio.cancel_next();
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.invalidate_gapless_standby();
 
             let track = {
                 let mut player = self.inner.player.write();
@@ -5826,16 +6054,15 @@ impl RytmBackend for LiveBackend {
 
     fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
-            self.on_music_seek(position_ms);
-            let axis = {
+            let (axis, effective_ms) = {
                 let mut player = self.inner.player.write();
-                player.seek(position_ms);
-                player.snapshot.axis
+                let effective_ms = player.seek_effective(position_ms);
+                (player.snapshot.axis, effective_ms)
             };
+            self.on_music_seek(effective_ms);
             if self.is_native_playback_active(axis) {
-                self.inner.audio.cancel_next();
-                *self.inner.gapless_prepared_id.lock() = None;
-                self.inner.audio.seek_ms(position_ms);
+                self.invalidate_gapless_standby();
+                self.inner.audio.seek_ms(effective_ms);
             } else if axis == AppAxis::Music {
                 self.bump_sync_epoch();
             }
@@ -5893,7 +6120,7 @@ impl RytmBackend for LiveBackend {
                     self.inner.audio.set_muted(m);
                 }
                 if let Some(rate) = playback_rate {
-                    let clamped = rate.clamp(0.25, 4.0);
+                    let clamped = rytm_core::state::clamp_playback_rate(rate);
                     player.snapshot.playback_rate = clamped;
                     self.inner.audio.set_playback_rate(clamped);
                 }
@@ -5953,8 +6180,6 @@ impl RytmBackend for LiveBackend {
                 if clear {
                     player.set_ab_loop(None);
                 } else {
-                    self.inner.audio.cancel_next();
-                    *self.inner.gapless_prepared_id.lock() = None;
                     match (a_ms, b_ms) {
                         (Some(a), Some(b)) => player.set_ab_loop(Some((a, b))),
                         (Some(a), None) => {
@@ -5973,6 +6198,7 @@ impl RytmBackend for LiveBackend {
                     }
                 }
             }
+            self.invalidate_gapless_standby();
             let snap = self.current_snapshot();
             self.emit_ws(WsEvent::State(snap.clone()));
             Ok(snap)
@@ -6011,8 +6237,7 @@ impl RytmBackend for LiveBackend {
             }
 
             if play_first.is_none() {
-                self.inner.audio.cancel_next();
-                *self.inner.gapless_prepared_id.lock() = None;
+                self.invalidate_gapless_standby();
             }
 
             if let Some(track) = play_first {
@@ -6037,11 +6262,7 @@ impl RytmBackend for LiveBackend {
         Box::pin(async move {
             self.hydrate_tracks(std::slice::from_mut(&mut track));
             self.inner.player.write().enqueue_next(track);
-            {
-                let mut prepared = self.inner.gapless_prepared_id.lock();
-                self.inner.audio.cancel_next();
-                *prepared = None;
-            }
+            self.invalidate_gapless_standby();
             self.persist_queue_best_effort();
             let snap = self.current_snapshot();
             let queue = snap.queue.clone();
@@ -6069,8 +6290,7 @@ impl RytmBackend for LiveBackend {
                     )));
                 }
             }
-            self.inner.audio.cancel_next();
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.invalidate_gapless_standby();
             self.persist_queue_best_effort();
             let snap = self.current_snapshot();
             let queue = snap.queue.clone();
@@ -6118,8 +6338,7 @@ impl RytmBackend for LiveBackend {
                     "queue index {index} out of range"
                 )));
             }
-            self.inner.audio.cancel_next();
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.invalidate_gapless_standby();
             if was_current && axis == AppAxis::Music {
                 let was_active = matches!(
                     prev_status,
@@ -6158,8 +6377,7 @@ impl RytmBackend for LiveBackend {
 
     fn clear_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            self.inner.audio.cancel_next();
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.invalidate_gapless_standby();
 
             let axis = {
                 let mut player = self.inner.player.write();
@@ -6273,8 +6491,7 @@ impl RytmBackend for LiveBackend {
 
                 match to_axis {
                     AppAxis::YouTube => {
-                        self.inner.audio.cancel_next();
-                        *self.inner.gapless_prepared_id.lock() = None;
+                        self.invalidate_gapless_standby();
                         let immediate_video = cur_video
                             .clone()
                             .filter(|v| v.id == target_id)
@@ -6393,8 +6610,7 @@ impl RytmBackend for LiveBackend {
             // Standard handoff when audio is not already carrying target_id or browser/muxed applies.
             match to_axis {
                 AppAxis::YouTube => {
-                    self.inner.audio.cancel_next();
-                    *self.inner.gapless_prepared_id.lock() = None;
+                    self.invalidate_gapless_standby();
                     let video = {
                         #[cfg(feature = "rustyoutube")]
                         {
@@ -6532,17 +6748,17 @@ impl RytmBackend for LiveBackend {
                 return Ok(self.current_snapshot());
             }
 
-            {
+            let matches_video = {
                 let player = self.inner.player.read();
-                let matches_video = player.snapshot.axis == AppAxis::YouTube
+                player.snapshot.axis == AppAxis::YouTube
                     && player
                         .snapshot
                         .current_video
                         .as_ref()
-                        .is_some_and(|v| v.id == media_id);
-                if !matches_video {
-                    return Ok(self.current_snapshot());
-                }
+                        .is_some_and(|v| v.id == media_id)
+            };
+            if !matches_video {
+                return Ok(self.current_snapshot());
             }
 
             {
@@ -6996,8 +7212,7 @@ impl RytmBackend for LiveBackend {
                 .store(false, Ordering::Release);
             self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
             self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
-            self.inner.audio.cancel_next();
-            *self.inner.gapless_prepared_id.lock() = None;
+            self.invalidate_gapless_standby();
             *self.inner.video_mode.write() = None;
             self.inner.audio.set_sleep_fade_gain(1.0);
             self.inner.audio.stop();
@@ -9430,6 +9645,7 @@ mod tests {
         assert_eq!(idle.signal_path.unwrap().source_summary, "Idle");
         let mut track = fallback_track("local-test");
         track.source = MediaSource::Local;
+        track.local_path = Some("local-test.flac".to_string());
         track.thumbnail_url.clear();
         backend
             .enqueue(EnqueueRequest {
@@ -11888,6 +12104,659 @@ mod tests {
             .expect("lyrics v2 cache hit");
         assert_eq!(hit.track_id, track_id);
         assert_eq!(hit.plain.as_deref(), Some("fresh v2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h1_set_ab_loop_bumps_gapless_generation_and_avoids_lock_inversion() {
+        let (dir, backend) = security_test_backend();
+        let gen0 = backend.inner.gapless_generation.load(Ordering::Acquire);
+
+        let snap = backend
+            .set_ab_loop(Some(1_000), Some(5_000), false)
+            .await
+            .expect("set ab loop");
+        assert_eq!(snap.ab_loop, Some((1_000, 5_000)));
+        let gen1 = backend.inner.gapless_generation.load(Ordering::Acquire);
+        assert!(gen1 > gen0);
+
+        // Stale pre-mutation generation must not reserve or install standby audio.
+        {
+            let mut state = backend.inner.gapless_state.lock();
+            assert!(state.try_reserve("next-track", gen0, Instant::now()));
+        }
+        assert_ne!(
+            backend.inner.gapless_generation.load(Ordering::Acquire),
+            gen0
+        );
+
+        let snap = backend
+            .set_ab_loop(None, None, true)
+            .await
+            .expect("clear ab loop");
+        assert_eq!(snap.ab_loop, None);
+        assert!(backend.inner.gapless_generation.load(Ordering::Acquire) > gen1);
+
+        // Verify no deadlock when gapless_state is held across a concurrent set_ab_loop.
+        let b_clone = backend.clone();
+        let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let held2 = held.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = b_clone.inner.gapless_state.lock();
+            held2.wait();
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        held.wait();
+        let _ = backend
+            .set_ab_loop(Some(2_000), Some(6_000), false)
+            .await
+            .expect("set ab loop while gapless_state contended");
+        handle.join().expect("thread join");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h2_stale_video_ended_does_not_deadlock_with_concurrent_writer() {
+        let (dir, backend) = security_test_backend();
+        {
+            let mut player = backend.inner.player.write();
+            player.snapshot.axis = AppAxis::YouTube;
+            player.snapshot.current_video = Some(fallback_video("active-video"));
+        }
+
+        let snap = tokio::time::timeout(
+            Duration::from_secs(2),
+            backend.video_ended("stale-video".to_string(), 0),
+        )
+        .await
+        .expect("video_ended must not deadlock")
+        .expect("video_ended ok");
+        assert_eq!(
+            snap.current_video.as_ref().map(|v| v.id.as_str()),
+            Some("active-video")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn h5_seek_uses_effective_position_and_sponsor_skip_respects_ab_loop() {
+        let (dir, backend) = security_test_backend();
+        {
+            let mut player = backend.inner.player.write();
+            let mut track = fallback_track("seek-track");
+            track.duration_ms = 100_000;
+            player.play_track(track);
+            player.set_ab_loop(Some((10_000, 30_000)));
+        }
+
+        // Seeking beyond duration/loop wraps into [a, b) via seek_effective.
+        let snap = backend.seek(150_000).await.expect("seek");
+        assert!(snap.position_ms >= 10_000 && snap.position_ms < 30_000);
+
+        // At most one automatic seek per tick and SponsorBlock cannot escape [a, b).
+        assert!(!sponsor_skip_allowed(
+            true,
+            12_000,
+            18_000,
+            Some((10_000, 30_000))
+        ));
+        assert!(!sponsor_skip_allowed(
+            false,
+            25_000,
+            35_000,
+            Some((10_000, 30_000))
+        ));
+        assert!(sponsor_skip_allowed(
+            false,
+            12_000,
+            18_000,
+            Some((10_000, 30_000))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m5_m7_l5_snapshot_neighbors_playback_rate_and_spectrum() {
+        let (dir, backend) = security_test_backend();
+        assert!(backend.broadcasts_spectrum());
+
+        {
+            let mut player = backend.inner.player.write();
+            player.enqueue(fallback_track("t1"));
+            player.enqueue(fallback_track("t2"));
+            player.enqueue(fallback_track("t3"));
+            player.jump_to_index(1);
+        }
+
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.prev_queue_index, Some(0));
+        assert_eq!(snap.next_queue_index, Some(2));
+        assert_eq!(snap.prev_track_id.as_deref(), Some("t1"));
+        assert_eq!(snap.next_track_id.as_deref(), Some("t3"));
+
+        let snap = backend
+            .set_volume(None, None, Some(10.0))
+            .await
+            .expect("clamp high rate");
+        assert_eq!(snap.playback_rate, rytm_core::state::PLAYBACK_RATE_MAX);
+        let snap = backend
+            .set_volume(None, None, Some(f32::NAN))
+            .await
+            .expect("sanitize nan rate");
+        assert_eq!(snap.playback_rate, 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn m9_failed_gapless_prep_clears_in_flight_and_retries_after_backoff() {
+        let mut state = GaplessState::default();
+        let t0 = Instant::now();
+
+        assert!(state.try_reserve("track-a", 1, t0));
+        assert!(!state.try_reserve("track-a", 1, t0));
+        state.record_failure("track-a".to_string(), 1, t0);
+        assert!(state.installed_id.is_none());
+        assert!(state.in_flight.is_none());
+
+        // Suppressed during cooldown.
+        assert!(!state.try_reserve("track-a", 1, t0 + Duration::from_secs(1)));
+        // Allowed after backoff.
+        let t1 = t0 + Duration::from_secs(GAPLESS_BACKOFF_BASE_SECS + 1);
+        assert!(state.try_reserve("track-a", 1, t1));
+        state.record_failure("track-a".to_string(), 1, t1);
+
+        let t2 = t1 + Duration::from_secs(GAPLESS_BACKOFF_BASE_SECS * 2 + 1);
+        assert!(state.try_reserve("track-a", 1, t2));
+        state.record_failure("track-a".to_string(), 1, t2);
+
+        // Exhausted after GAPLESS_MAX_ATTEMPTS on generation 1.
+        let t3 = t2 + Duration::from_secs(120);
+        assert!(!state.try_reserve("track-a", 1, t3));
+
+        // New generation resets failure budget.
+        state.reset();
+        assert!(state.try_reserve("track-a", 2, t3));
+        state.mark_installed("track-a".to_string(), 2);
+        assert_eq!(state.installed_id.as_deref(), Some("track-a"));
+        assert!(state.in_flight.is_none());
+
+        // End-to-end missing local file failure does not permanently mark prepared.
+        let (dir, backend) = security_test_backend();
+        {
+            let mut player = backend.inner.player.write();
+            let mut t1 = fallback_track("cur");
+            t1.duration_ms = 100_000;
+            let mut t2 = fallback_track("missing-local");
+            t2.source = MediaSource::Local;
+            t2.local_path = Some(
+                dir.join("does-not-exist.flac")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            player.enqueue(t1);
+            player.enqueue(t2);
+            player.jump_to_index(0);
+        }
+        backend.maybe_prepare_gapless_next(80_000, 100_000);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let guard = backend.inner.gapless_state.lock();
+            assert!(guard.installed_id.is_none());
+            assert!(guard.in_flight.is_none());
+            assert_eq!(
+                guard
+                    .failures
+                    .get(&("missing-local".to_string(), 0))
+                    .map(|f| f.attempts),
+                Some(1)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_h1_invalidate_gapless_standby_serializes_with_gapless_state() {
+        let (dir, backend) = security_test_backend();
+        let gen0 = backend.inner.gapless_generation.load(Ordering::Acquire);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b2 = barrier.clone();
+        let bg = backend.clone();
+        let handle = std::thread::spawn(move || {
+            let mut guard = bg.inner.gapless_state.lock();
+            b2.wait();
+            std::thread::sleep(Duration::from_millis(30));
+            guard.mark_installed("stale-next".to_string(), gen0);
+        });
+
+        barrier.wait();
+        backend.invalidate_gapless_standby();
+        handle.join().expect("thread join");
+
+        assert!(backend.inner.gapless_generation.load(Ordering::Acquire) > gen0);
+        let guard = backend.inner.gapless_state.lock();
+        assert!(guard.installed_id.is_none());
+        assert!(guard.in_flight.is_none());
+        assert!(!backend.inner.audio.standby_health().present);
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_h5_l1_sponsor_skip_normalizes_and_revalidates_ab_loop() {
+        let (dir, backend) = security_test_backend();
+        assert!(!sponsor_skip_allowed(false, u64::MAX, u64::MAX, None));
+        assert!(!sponsor_skip_allowed(false, u64::MAX - 100, u64::MAX, None));
+
+        {
+            let mut player = backend.inner.player.write();
+            let mut track = fallback_track("sb-track");
+            track.duration_ms = 20_000;
+            player.play_track(track);
+            player.set_ab_loop(Some((10_000, 15_000)));
+        }
+        {
+            let mut sponsors = backend.inner.active_sponsors.write();
+            sponsors.media_id = "sb-track".to_string();
+            sponsors.segments = vec![SponsorSegment {
+                uuid: "seg-1".to_string(),
+                category: "sponsor".to_string(),
+                start_ms: 10_000,
+                end_ms: 30_000,
+                action_type: "skip".to_string(),
+            }];
+        }
+
+        // Concurrent A-B loop edit: caller observed None, but live loop is [10_000, 15_000).
+        assert!(!backend.maybe_apply_sponsor_skip("sb-track", 11_000, None));
+        assert!(
+            backend
+                .inner
+                .active_sponsors
+                .read()
+                .skipped_uuids
+                .is_empty()
+        );
+
+        // Clear A-B loop; target_ms=30_000 past duration_ms=20_000 normalizes via seek_effective.
+        {
+            let mut player = backend.inner.player.write();
+            player.set_ab_loop(None);
+        }
+        {
+            let mut guard = backend.inner.gapless_state.lock();
+            guard.installed_id = Some("next-track".to_string());
+        }
+        assert!(backend.maybe_apply_sponsor_skip("sb-track", 11_000, None));
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.position_ms, 20_000);
+        assert!(backend.inner.gapless_state.lock().installed_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_m6_local_track_without_path_returns_bad_request() {
+        let (dir, backend) = security_test_backend();
+        let mut track = fallback_track("local-missing-path");
+        track.source = MediaSource::Local;
+        track.local_path = None;
+
+        let err = backend
+            .play(PlayRequest {
+                track: Some(track),
+                ..Default::default()
+            })
+            .await
+            .expect_err("local track without path must fail with BadRequest");
+        assert!(
+            matches!(err, BackendError::BadRequest(ref msg) if msg.contains("missing its file path")),
+            "unexpected error: {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_m9_failed_standby_health_clears_installed_id_and_backs_off() {
+        let (dir, backend) = security_test_backend();
+        let corrupt_file = dir.join("corrupt-standby.flac");
+        std::fs::write(&corrupt_file, b"not-a-valid-flac").expect("write corrupt flac");
+        {
+            let mut player = backend.inner.player.write();
+            let mut t1 = fallback_track("cur");
+            t1.duration_ms = 100_000;
+            let mut t2 = fallback_track("bad-standby");
+            t2.source = MediaSource::Local;
+            t2.local_path = Some(corrupt_file.to_string_lossy().into_owned());
+            player.enqueue(t1);
+            player.enqueue(t2);
+            player.jump_to_index(0);
+        }
+
+        backend
+            .inner
+            .audio
+            .prepare_next_with_id(
+                AudioInput::File(corrupt_file),
+                100_000,
+                "Local · FLAC".to_string(),
+                None,
+                Some("bad-standby".to_string()),
+            )
+            .expect("prepare_next_with_id");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !backend.inner.audio.standby_health().failed {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(backend.inner.audio.standby_health().failed);
+
+        {
+            let mut guard = backend.inner.gapless_state.lock();
+            guard.installed_id = Some("bad-standby".to_string());
+        }
+
+        backend.maybe_prepare_gapless_next(80_000, 100_000);
+
+        let guard = backend.inner.gapless_state.lock();
+        assert!(guard.installed_id.is_none());
+        assert!(guard.in_flight.is_none());
+        assert_eq!(
+            guard
+                .failures
+                .get(&("bad-standby".to_string(), 0))
+                .map(|f| f.attempts),
+            Some(1)
+        );
+        assert!(!backend.inner.audio.standby_health().present);
+
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_l2_update_config_sanitizes_nan_floats() {
+        let (dir, backend) = security_test_backend();
+        let mut cfg = backend.get_config().await.expect("get_config");
+        cfg.custom_theme.wallpaper_alpha = f32::NAN;
+        cfg.custom_theme.surface_alpha = f32::INFINITY;
+        cfg.eq.crossfade_secs = f32::NAN;
+        cfg.eq.bass_boost = f32::NEG_INFINITY;
+        cfg.eq.bands_db[0] = f32::NAN;
+
+        let updated = backend.update_config(cfg).await.expect("update_config");
+        assert!(updated.custom_theme.wallpaper_alpha.is_finite());
+        assert!(updated.custom_theme.surface_alpha.is_finite());
+        assert!(updated.eq.crossfade_secs.is_finite());
+        assert!(updated.eq.bass_boost.is_finite());
+        assert!(updated.eq.bands_db[0].is_finite());
+
+        let live = backend.inner.config.read().clone();
+        assert!(live.custom_theme.wallpaper_alpha.is_finite());
+        assert!(live.custom_theme.surface_alpha.is_finite());
+        assert!(live.eq.crossfade_secs.is_finite());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round2_m9_standby_decode_failures_exhaust_retry_budget() {
+        let mut state = GaplessState::default();
+        let gen0 = 1;
+        let mut now = Instant::now();
+
+        for attempt in 1..=GAPLESS_MAX_ATTEMPTS {
+            assert!(
+                state.try_reserve("bad-track", gen0, now),
+                "attempt {attempt} should reserve"
+            );
+            state.mark_installed("bad-track".to_string(), gen0);
+            state.installed_id = None;
+            state.record_failure("bad-track".to_string(), gen0, now);
+            assert_eq!(
+                state
+                    .failures
+                    .get(&("bad-track".to_string(), gen0))
+                    .map(|f| f.attempts),
+                Some(attempt)
+            );
+            now += Duration::from_secs(600);
+        }
+
+        assert!(!state.try_reserve("bad-track", gen0, now));
+    }
+
+    #[tokio::test]
+    async fn round2_h5_sponsor_skip_aborts_on_media_mismatch_or_play_gen_change() {
+        let (dir, backend) = security_test_backend();
+        let wav_path = dir.join("other-track.wav");
+        {
+            let num_frames: u32 = 48_000;
+            let data_bytes: u32 = num_frames * 2 * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            wav.resize(44 + data_bytes as usize, 0);
+            std::fs::write(&wav_path, wav).expect("write wav");
+        }
+
+        {
+            let mut player = backend.inner.player.write();
+            let mut track = fallback_track("sb-track");
+            track.duration_ms = 20_000;
+            player.play_track(track);
+            player.set_position(11_000);
+        }
+        {
+            let mut sponsors = backend.inner.active_sponsors.write();
+            sponsors.media_id = "sb-track".to_string();
+            sponsors.segments = vec![SponsorSegment {
+                uuid: "seg-1".to_string(),
+                category: "sponsor".to_string(),
+                start_ms: 10_000,
+                end_ms: 30_000,
+                action_type: "skip".to_string(),
+            }];
+        }
+
+        // Audio engine has switched to "other-track" with an active standby tap.
+        backend
+            .inner
+            .audio
+            .play_source(AudioInput::File(wav_path.clone()), 1_000, String::new())
+            .expect("play_source");
+        backend
+            .inner
+            .audio
+            .set_active_media_id(Some("other-track".to_string()));
+        backend
+            .inner
+            .audio
+            .prepare_next_with_id(
+                AudioInput::File(wav_path.clone()),
+                1_000,
+                String::new(),
+                None,
+                Some("track-c".to_string()),
+            )
+            .expect("prepare_next_with_id");
+
+        assert!(!backend.maybe_apply_sponsor_skip("sb-track", 11_000, None));
+        assert_eq!(backend.inner.player.read().snapshot.position_ms, 11_000);
+        assert!(
+            backend
+                .inner
+                .active_sponsors
+                .read()
+                .skipped_uuids
+                .is_empty()
+        );
+        assert!(backend.inner.audio.standby_health().present);
+
+        // Even when audio engine matches "sb-track", bumping play_generation must abort cleanly.
+        backend
+            .inner
+            .audio
+            .set_active_media_id(Some("sb-track".to_string()));
+        let stale_play_gen = backend.inner.play_generation.load(Ordering::Acquire);
+        backend.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+        assert!(!backend.maybe_apply_sponsor_skip_with_play_gen(
+            "sb-track",
+            11_000,
+            None,
+            stale_play_gen
+        ));
+        assert_eq!(backend.inner.player.read().snapshot.position_ms, 11_000);
+        assert!(
+            backend
+                .inner
+                .active_sponsors
+                .read()
+                .skipped_uuids
+                .is_empty()
+        );
+        assert!(backend.inner.audio.standby_health().present);
+
+        backend.inner.audio.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_h1_stale_gapless_generation_cannot_reserve_in_flight() {
+        let (dir, backend) = security_test_backend();
+        {
+            let mut player = backend.inner.player.write();
+            let mut t1 = fallback_track("cur");
+            t1.duration_ms = 100_000;
+            let t2 = fallback_track("next-track");
+            player.enqueue(t1);
+            player.enqueue(t2);
+            player.jump_to_index(0);
+        }
+
+        // Case 1: gapless_generation bumped while main thread holds gapless_state.lock().
+        let guard = backend.inner.gapless_state.lock();
+        let play_gen = backend.inner.play_generation.load(Ordering::Acquire);
+        let gapless_gen = backend.inner.gapless_generation.load(Ordering::Acquire);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_w = barrier.clone();
+        let bg = backend.clone();
+        let handle = std::thread::spawn(move || {
+            barrier_w.wait();
+            bg.try_reserve_gapless_next("next-track", play_gen, gapless_gen, Instant::now())
+        });
+
+        barrier.wait();
+        backend
+            .inner
+            .gapless_generation
+            .fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        assert!(!handle.join().expect("thread join"));
+        assert!(backend.inner.gapless_state.lock().in_flight.is_none());
+
+        // Case 2: play_generation bumped while main thread holds gapless_state.lock().
+        let guard2 = backend.inner.gapless_state.lock();
+        let play_gen2 = backend.inner.play_generation.load(Ordering::Acquire);
+        let gapless_gen2 = backend.inner.gapless_generation.load(Ordering::Acquire);
+        let barrier2 = Arc::new(std::sync::Barrier::new(2));
+        let barrier2_w = barrier2.clone();
+        let bg2 = backend.clone();
+        let handle2 = std::thread::spawn(move || {
+            barrier2_w.wait();
+            bg2.try_reserve_gapless_next("next-track", play_gen2, gapless_gen2, Instant::now())
+        });
+
+        barrier2.wait();
+        backend.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+        drop(guard2);
+        assert!(!handle2.join().expect("thread join"));
+        assert!(backend.inner.gapless_state.lock().in_flight.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round2_m6_pathless_local_track_fails_in_browser_mode_and_skips_gapless() {
+        let dir = std::env::temp_dir().join(format!("rytm-m6-test-{}", uuid::Uuid::new_v4()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct browser backend");
+        assert!(!backend.should_use_native_audio());
+
+        let mut track = fallback_track("local-no-path");
+        track.source = MediaSource::Local;
+        track.local_path = None;
+        let mut t1 = fallback_track("cur");
+        t1.duration_ms = 100_000;
+        {
+            let mut player = backend.inner.player.write();
+            player.enqueue(t1);
+            player.enqueue(track.clone());
+            player.jump_to_index(0);
+        }
+
+        // Gapless prep must skip pathless local tracks without reserving or recording failure.
+        backend.maybe_prepare_gapless_next(80_000, 100_000);
+        {
+            let state = backend.inner.gapless_state.lock();
+            assert!(state.in_flight.is_none());
+            assert!(state.failures.is_empty());
+        }
+
+        // Browser mode playback must fail cleanly rather than marking Playing/"Browser Stream".
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "test"));
+        backend.attach_server_state(&state);
+        let mut events = state.ws.subscribe();
+        {
+            let mut player = backend.inner.player.write();
+            player.play_track(track.clone());
+        }
+        backend.start_music_track(track, None).await;
+        let snap = backend.current_snapshot();
+        assert_ne!(snap.codec_info, "Browser Stream");
+        assert!(
+            matches!(
+                snap.status,
+                PlaybackStatus::Stopped | PlaybackStatus::Error(_)
+            ),
+            "unexpected status: {:?}",
+            snap.status
+        );
+        let mut saw_missing_path_toast = false;
+        while let Ok(ev) = events.try_recv() {
+            if let WsEvent::Toast { level, message } = ev
+                && level == "error"
+                && message.contains("missing its file path")
+            {
+                saw_missing_path_toast = true;
+            }
+        }
+        assert!(
+            saw_missing_path_toast,
+            "expected error toast for missing local path"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -574,17 +574,23 @@ struct LyricScroll {
     track_id: Option<String>,
 }
 
-impl Default for LyricScroll {
-    fn default() -> Self {
+impl LyricScroll {
+    fn new(reduce_motion: bool) -> Self {
         Self {
             handle: ScrollHandle::default(),
-            spring: motion::Spring::new(motion::SpringConfig::SCROLL, 0.0, false),
+            spring: motion::Spring::new(motion::SpringConfig::SCROLL, 0.0, reduce_motion),
             last_step: Instant::now(),
             manual_at: Rc::new(Cell::new(None)),
             offset_flash_at: Rc::new(Cell::new(None)),
             row_flash: Rc::new(Cell::new(None)),
             track_id: None,
         }
+    }
+}
+
+impl Default for LyricScroll {
+    fn default() -> Self {
+        Self::new(false)
     }
 }
 
@@ -661,6 +667,14 @@ fn line_timer_progress(line: &LyricLine, next_line_time_ms: Option<u64>, clock_m
     ((clock_ms - line.time_ms) as f32 / span as f32).clamp(0.0, 1.0)
 }
 
+fn lyric_seek_ms(line_time_ms: u64, offset_ms: i64) -> u64 {
+    (line_time_ms as i128 - offset_ms as i128 - 60).clamp(0, u64::MAX as i128) as u64
+}
+
+fn sync_offset_delta_ms(line_time_ms: u64, base_ms: u64) -> i64 {
+    (line_time_ms as i128 - base_ms as i128).clamp(-30_000, 30_000) as i64
+}
+
 fn tap_sync_offset_math(
     bundle: &LyricsBundle,
     playback_pos_ms: u64,
@@ -687,9 +701,8 @@ fn tap_sync_offset_math(
     let target_idx = candidates
         .into_iter()
         .flatten()
-        .min_by_key(|&idx| (bundle.lines[idx].time_ms as i64 - clock_ms as i64).abs())?;
-    let new_offset =
-        (bundle.lines[target_idx].time_ms as i64 - base_ms as i64).clamp(-30_000, 30_000);
+        .min_by_key(|&idx| bundle.lines[idx].time_ms.abs_diff(clock_ms))?;
+    let new_offset = sync_offset_delta_ms(bundle.lines[target_idx].time_ms, base_ms);
     Some((target_idx, new_offset))
 }
 
@@ -794,13 +807,14 @@ fn render_lyrics(
     let timed = bundle.filter(|bundle| bundle.synced && !bundle.lines.is_empty());
     let clock_ms = lyric_clock_ms(store);
     let active = timed.and_then(|bundle| active_line(bundle, clock_ms));
-    let scroll_entity = window.use_state(cx, |_, _| LyricScroll::default());
+    let reduce_motion = cx.reduce_motion();
+    let scroll_entity = window.use_state(cx, |_, _| LyricScroll::new(reduce_motion));
     let (manual_at, offset_flash_at, row_flash, scroll_handle) =
         scroll_entity.update(cx, |scroll, inner_cx| {
             if track_id != scroll.track_id.as_ref() {
                 *scroll = LyricScroll {
                     track_id: track_id.cloned(),
-                    ..Default::default()
+                    ..LyricScroll::new(reduce_motion)
                 };
             }
             follow_lyrics(scroll, active, window, inner_cx);
@@ -1242,13 +1256,18 @@ fn render_lyrics(
                     text_alpha = text_alpha.max(0.64);
                 }
 
+                let is_playing = store.playback.status == PlaybackStatus::Playing;
                 let bar_fill_progress: Option<f32> = if current {
-                    window.request_animation_frame();
+                    if is_playing {
+                        window.request_animation_frame();
+                    }
                     Some(line_timer_progress(line, next_line_time, clock_ms))
                 } else if next_count_in_idx == Some(index) {
                     let gap = line.time_ms.saturating_sub(clock_ms);
                     if gap <= 3_000 {
-                        window.request_animation_frame();
+                        if is_playing {
+                            window.request_animation_frame();
+                        }
                         Some(((3_000 - gap) as f32 / 3_000.0).clamp(0.0, 1.0))
                     } else {
                         None
@@ -1331,7 +1350,7 @@ fn render_lyrics(
                     })
                     .hover(|s| s.bg(rgb(p.hover).alpha(0.5)))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        let seek_ms = (time as i64 - offset_ms - 60).max(0) as u64;
+                        let seek_ms = lyric_seek_ms(time, offset_ms);
                         app.playback(PlaybackCommand::Seek(seek_ms), cx)
                     }))
                     .child(
@@ -1430,8 +1449,8 @@ fn render_lyrics(
                                                     .store
                                                     .playback_position_ms()
                                                     .saturating_add(60);
-                                                let new_offset = (time as i64 - base_ms as i64)
-                                                    .clamp(-30_000, 30_000);
+                                                let new_offset =
+                                                    sync_offset_delta_ms(time, base_ms);
                                                 app.save_lyrics_offset(new_offset, cx);
                                                 let now = Instant::now();
                                                 off_flash_cell.set(Some(now));
@@ -1533,9 +1552,8 @@ fn render_lyrics(
             .text_color(rgb(p.accent))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(p.accent).alpha(0.18)))
-            .on_click(cx.listener(move |_, _, window, cx| {
+            .on_click(cx.listener(move |_, _, _, cx| {
                 manual_cell.set(None);
-                window.request_animation_frame();
                 cx.notify();
             }))
             .child(store.t("Resume sync", "同期を再開"))
@@ -1604,7 +1622,7 @@ fn follow_lyrics(scroll: &mut LyricScroll, active: Option<usize>, window: &Windo
     }
     scroll.spring.set_target(target_f);
 
-    if (target_f - scroll.spring.value).abs() > 0.25 || !scroll.spring.is_settled() {
+    if (target_f - current_f).abs() > 0.25 || !scroll.spring.is_settled() {
         let still_moving = scroll.spring.step(dt);
         scroll
             .handle
@@ -2381,5 +2399,41 @@ mod tests {
         assert_eq!(&full_text[highlights[0].0.clone()], "夜に ");
         assert_eq!(&full_text[highlights[1].0.clone()], "run");
         assert_eq!(&full_text[highlights[2].0.clone()], "駆け");
+    }
+
+    #[test]
+    fn extreme_u64_timestamps_do_not_overflow_or_wrap() {
+        let bundle = LyricsBundle {
+            track_id: "extreme".to_owned(),
+            synced: true,
+            source: "lrclib:get".to_owned(),
+            lines: vec![
+                LyricLine {
+                    time_ms: u64::MAX - 1_000,
+                    end_ms: None,
+                    text: "late".to_owned(),
+                    translation: None,
+                    words: Vec::new(),
+                },
+                LyricLine {
+                    time_ms: u64::MAX,
+                    end_ms: None,
+                    text: "end".to_owned(),
+                    translation: None,
+                    words: Vec::new(),
+                },
+            ],
+            plain: None,
+        };
+
+        assert_eq!(
+            tap_sync_offset_math(&bundle, u64::MAX - 1_200, 0),
+            Some((0, 140))
+        );
+        assert_eq!(sync_offset_delta_ms(u64::MAX, 0), 30_000);
+        assert_eq!(sync_offset_delta_ms(0, u64::MAX), -30_000);
+        assert_eq!(lyric_seek_ms(u64::MAX, -100), u64::MAX);
+        assert_eq!(lyric_seek_ms(u64::MAX, 500), u64::MAX - 560);
+        assert_eq!(lyric_seek_ms(10, 500), 0);
     }
 }

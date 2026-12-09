@@ -20,10 +20,7 @@ pub enum ServiceError {
 
     /// The service answered with an unexpected non-2xx status.
     #[error("service responded with status {status}: {body}")]
-    Status {
-        status: u16,
-        body: String,
-    },
+    Status { status: u16, body: String },
 
     /// The Discord IPC pipe misbehaved. Callers treat this as best-effort:
     /// the client resets its connection and keeps no-oping.

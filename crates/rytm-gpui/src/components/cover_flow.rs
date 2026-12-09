@@ -78,6 +78,8 @@ pub(crate) fn resolve_neighbor_slots(
     current_idx: usize,
     prev_track_id: Option<&str>,
     next_track_id: Option<&str>,
+    prev_queue_index: Option<usize>,
+    next_queue_index: Option<usize>,
     show_outer: bool,
 ) -> Vec<ResolvedSlot> {
     let len = queue.items.len();
@@ -87,6 +89,8 @@ pub(crate) fn resolve_neighbor_slots(
 
     let wrap_inner = queue.repeat == RepeatMode::All && len > 2;
     let wrap_outer = queue.repeat == RepeatMode::All && len > 4;
+
+    let valid_neighbor = |idx: Option<usize>| idx.filter(|&i| i < len && i != current_idx);
 
     let find_matching_index = |target_id: &str| {
         queue
@@ -112,31 +116,32 @@ pub(crate) fn resolve_neighbor_slots(
         None
     };
 
+    let resolve_neighbor = |neighbor_idx: Option<usize>,
+                            track_id: Option<&str>,
+                            pos_neighbor: Option<usize>|
+     -> Option<usize> {
+        if let Some(idx) = valid_neighbor(neighbor_idx) {
+            return Some(idx);
+        }
+        if neighbor_idx == Some(current_idx) {
+            return if queue.shuffle { None } else { pos_neighbor };
+        }
+        if queue.shuffle {
+            return track_id.and_then(find_matching_index);
+        }
+        if let Some(idx) = pos_neighbor
+            && track_id.is_none_or(|id| queue.items[idx].id == id)
+        {
+            return Some(idx);
+        }
+        track_id.and_then(find_matching_index).or(pos_neighbor)
+    };
+
     let resolve_offset = |offset: isize| -> Option<usize> {
         match offset {
             0 => Some(current_idx),
-            1 => {
-                if queue.shuffle {
-                    return next_track_id.and_then(find_matching_index);
-                }
-                if let Some(idx) = pos_next
-                    && next_track_id.is_none_or(|id| queue.items[idx].id == id)
-                {
-                    return Some(idx);
-                }
-                next_track_id.and_then(find_matching_index).or(pos_next)
-            }
-            -1 => {
-                if queue.shuffle {
-                    return prev_track_id.and_then(find_matching_index);
-                }
-                if let Some(idx) = pos_prev
-                    && prev_track_id.is_none_or(|id| queue.items[idx].id == id)
-                {
-                    return Some(idx);
-                }
-                prev_track_id.and_then(find_matching_index).or(pos_prev)
-            }
+            1 => resolve_neighbor(next_queue_index, next_track_id, pos_next),
+            -1 => resolve_neighbor(prev_queue_index, prev_track_id, pos_prev),
             2 | -2 if show_outer => {
                 let raw = current_idx as isize + offset;
                 if raw >= 0 && (raw as usize) < len {
@@ -492,6 +497,8 @@ pub fn render(
     let current_idx = resolve_current_queue_index(queue, current_track);
     let prev_track_id = app.store.playback.prev_track_id.as_deref();
     let next_track_id = app.store.playback.next_track_id.as_deref();
+    let prev_queue_index = app.store.playback.prev_queue_index;
+    let next_queue_index = app.store.playback.next_queue_index;
     let show_outer = !(stacked || hero_col_w < 400.0 || queue.shuffle);
     let is_error = matches!(
         app.store.playback.status,
@@ -590,8 +597,15 @@ pub fn render(
     }
 
     let base_slots = if let Some(idx) = current_idx {
-        let mut s_list =
-            resolve_neighbor_slots(queue, idx, prev_track_id, next_track_id, show_outer);
+        let mut s_list = resolve_neighbor_slots(
+            queue,
+            idx,
+            prev_track_id,
+            next_track_id,
+            prev_queue_index,
+            next_queue_index,
+            show_outer,
+        );
         if pos_val.abs() > 0.02 {
             s_list.extend(resolve_exit_slots(queue, idx, show_outer));
         }
@@ -1240,29 +1254,39 @@ pub fn render(
             .w(px(hit_w))
             .h(px(meta.hit_h))
             .cursor_pointer()
-            .on_hover(move |hovered, window, cx| {
-                state_for_hover.update(cx, |st, _| {
+            .on_hover(move |hovered, _, cx| {
+                state_for_hover.update(cx, |st, state_cx| {
+                    let mut changed = false;
                     if *hovered {
-                        st.hovered_offset = Some(slot_offset);
-                        st.hover_phase.set_target(1.0);
+                        if st.hovered_offset != Some(slot_offset) {
+                            st.hovered_offset = Some(slot_offset);
+                            changed = true;
+                        }
+                        if (st.hover_phase.target - 1.0).abs() > f32::EPSILON {
+                            st.hover_phase.set_target(1.0);
+                            changed = true;
+                        }
                     } else if st.hovered_offset == Some(slot_offset) {
                         st.hovered_offset = None;
                         st.hover_phase.set_target(0.0);
                         st.pressed_offset = None;
                         st.press_phase.set_target(0.0);
+                        changed = true;
+                    }
+                    if changed {
+                        state_cx.notify();
                     }
                 });
-                window.request_animation_frame();
             })
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                state_for_down.update(cx, |st, _| {
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                state_for_down.update(cx, |st, state_cx| {
                     st.pressed_offset = Some(slot_offset);
                     st.press_phase.set_target(1.0);
+                    state_cx.notify();
                 });
-                window.request_animation_frame();
             })
-            .on_click(cx.listener(move |app, _, window, cx| {
-                state_for_click.update(cx, |st, _| {
+            .on_click(cx.listener(move |app, _, _, cx| {
+                state_for_click.update(cx, |st, state_cx| {
                     st.pressed_offset = None;
                     st.press_phase.set_target(0.0);
                     if slot_offset != 0
@@ -1271,12 +1295,13 @@ pub fn render(
                         st.pending_jump = Some((target_idx, slot_offset, Instant::now()));
                         st.pos.set_target(-(slot_offset as f32));
                     }
+                    state_cx.notify();
                 });
                 if slot_offset == 0 {
                     app.playback(PlaybackCommand::Toggle, cx);
                 } else if let Some(target_idx) = jump_idx {
                     app.store.cover_flow_animating = true;
-                    window.request_animation_frame();
+                    cx.notify();
                     let err_entity = state_for_err.clone();
                     app.playback_with_err(
                         PlaybackCommand::JumpQueue(target_idx),
@@ -1417,13 +1442,14 @@ pub fn render(
                         .px(px(2.0))
                         .text_color(rgb(p.secondary_text))
                         .hover(|s| s.text_color(rgb(p.foreground)))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            state_prev.update(cx, |st, _| {
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            state_prev.update(cx, |st, state_cx| {
                                 st.pending_jump = Some((target, -1, Instant::now()));
                                 st.pos.set_target(1.0);
+                                state_cx.notify();
                             });
                             app.store.cover_flow_animating = true;
-                            window.request_animation_frame();
+                            cx.notify();
                             let err_entity = state_prev_err.clone();
                             app.playback_with_err(
                                 PlaybackCommand::JumpQueue(target),
@@ -1454,13 +1480,14 @@ pub fn render(
                         .px(px(2.0))
                         .text_color(rgb(p.secondary_text))
                         .hover(|s| s.text_color(rgb(p.foreground)))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            state_next.update(cx, |st, _| {
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            state_next.update(cx, |st, state_cx| {
                                 st.pending_jump = Some((target, 1, Instant::now()));
                                 st.pos.set_target(-1.0);
+                                state_cx.notify();
                             });
                             app.store.cover_flow_animating = true;
-                            window.request_animation_frame();
+                            cx.notify();
                             let err_entity = state_next_err.clone();
                             app.playback_with_err(
                                 PlaybackCommand::JumpQueue(target),
@@ -1537,7 +1564,7 @@ mod tests {
     #[test]
     fn linear_neighbors_include_ghosts_at_edges_and_single_track_queue() {
         let q = sample_queue(4, Some(0), RepeatMode::Off, false);
-        let slots = resolve_neighbor_slots(&q, 0, None, None, true);
+        let slots = resolve_neighbor_slots(&q, 0, None, None, None, None, true);
         assert!(slots.contains(&ResolvedSlot {
             offset: -1,
             queue_index: None,
@@ -1557,7 +1584,8 @@ mod tests {
 
         // 1-track queue with prev/next ids matching current track must render ghosts, never self.
         let single = sample_queue(1, Some(0), RepeatMode::Off, false);
-        let single_slots = resolve_neighbor_slots(&single, 0, Some("t0"), Some("t0"), true);
+        let single_slots =
+            resolve_neighbor_slots(&single, 0, Some("t0"), Some("t0"), Some(0), Some(0), true);
         assert!(single_slots.contains(&ResolvedSlot {
             offset: -1,
             queue_index: None,
@@ -1573,7 +1601,7 @@ mod tests {
     #[test]
     fn wrap_around_neighbors_with_repeat_all() {
         let q = sample_queue(5, Some(0), RepeatMode::All, false);
-        let slots = resolve_neighbor_slots(&q, 0, None, None, true);
+        let slots = resolve_neighbor_slots(&q, 0, None, None, None, None, true);
         assert!(slots.contains(&ResolvedSlot {
             offset: -1,
             queue_index: Some(4),
@@ -1600,7 +1628,7 @@ mod tests {
     fn shuffle_or_narrow_hides_outer_slots_and_uses_shuffle_prev_and_next() {
         let q = sample_queue(6, Some(4), RepeatMode::Off, true);
         // After advancing in shuffle from t1 -> t4 with next t2, neither matches linear neighbors 3 / 5.
-        let slots = resolve_neighbor_slots(&q, 4, Some("t1"), Some("t2"), false);
+        let slots = resolve_neighbor_slots(&q, 4, Some("t1"), Some("t2"), None, None, false);
         assert!(!slots.iter().any(|s| s.offset.abs() >= 2));
         assert!(slots.contains(&ResolvedSlot {
             offset: 1,
@@ -1614,7 +1642,7 @@ mod tests {
         }));
 
         // Missing shuffle prev/next render as ghost sleeves instead of falling back to linear indices.
-        let missing = resolve_neighbor_slots(&q, 4, None, None, false);
+        let missing = resolve_neighbor_slots(&q, 4, None, None, None, None, false);
         assert!(missing.contains(&ResolvedSlot {
             offset: -1,
             queue_index: None,
@@ -1628,6 +1656,28 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_duplicate_track_ids_prefer_published_queue_indices() {
+        let mut q = sample_queue(0, Some(3), RepeatMode::Off, true);
+        q.items = ["dup", "a", "dup", "cur", "b", "dup"]
+            .into_iter()
+            .map(sample_track)
+            .collect();
+
+        let slots =
+            resolve_neighbor_slots(&q, 3, Some("dup"), Some("dup"), Some(2), Some(5), false);
+        assert!(slots.contains(&ResolvedSlot {
+            offset: -1,
+            queue_index: Some(2),
+            is_ghost: false,
+        }));
+        assert!(slots.contains(&ResolvedSlot {
+            offset: 1,
+            queue_index: Some(5),
+            is_ghost: false,
+        }));
+    }
+
+    #[test]
     fn linear_neighbors_prefer_positional_index_when_queue_has_duplicate_ids() {
         let mut q = sample_queue(0, Some(6), RepeatMode::Off, false);
         q.items = ["t1", "t2", "t3", "t4", "t5", "t2", "t6"]
@@ -1636,7 +1686,7 @@ mod tests {
             .collect();
 
         // At index 6, -1 must resolve to positional index 5 ("t2"), not first occurrence index 1.
-        let from_6 = resolve_neighbor_slots(&q, 6, Some("t2"), None, false);
+        let from_6 = resolve_neighbor_slots(&q, 6, Some("t2"), None, None, None, false);
         assert!(from_6.contains(&ResolvedSlot {
             offset: -1,
             queue_index: Some(5),
@@ -1645,7 +1695,7 @@ mod tests {
 
         // At index 4, +1 must resolve to positional index 5 ("t2"), not first occurrence index 1.
         q.current_index = Some(4);
-        let from_4 = resolve_neighbor_slots(&q, 4, Some("t4"), Some("t2"), false);
+        let from_4 = resolve_neighbor_slots(&q, 4, Some("t4"), Some("t2"), None, None, false);
         assert!(from_4.contains(&ResolvedSlot {
             offset: 1,
             queue_index: Some(5),
@@ -1907,5 +1957,86 @@ mod tests {
         assert!((light_0 - 0.16).abs() < 1e-5);
         assert!(dark_0 > dark_5 && dark_5 > dark_9 && dark_9 > 0.0);
         assert_eq!(reflection_row_alpha(0, 10, true, 0.0), 0.0);
+    }
+
+    #[test]
+    fn repeat_one_with_duplicate_track_ids_uses_positional_neighbors_in_linear_and_ghosts_in_shuffle()
+     {
+        let dup_queue = |shuffle: bool| QueueState {
+            items: vec![
+                sample_track("t0"),
+                sample_track("dup"),
+                sample_track("t2"),
+                sample_track("dup"),
+            ],
+            current_index: Some(1),
+            repeat: RepeatMode::One,
+            shuffle,
+            autoplay_radio: false,
+        };
+
+        // Linear mode: RepeatMode::One points prev/next to current_idx (1) with id "dup".
+        // Should resolve positional neighbors (0 and 2), NOT jump to duplicate at index 3.
+        let linear = resolve_neighbor_slots(
+            &dup_queue(false),
+            1,
+            Some("dup"),
+            Some("dup"),
+            Some(1),
+            Some(1),
+            false,
+        );
+        assert_eq!(
+            linear,
+            vec![
+                ResolvedSlot {
+                    offset: -1,
+                    queue_index: Some(0),
+                    is_ghost: false,
+                },
+                ResolvedSlot {
+                    offset: 1,
+                    queue_index: Some(2),
+                    is_ghost: false,
+                },
+                ResolvedSlot {
+                    offset: 0,
+                    queue_index: Some(1),
+                    is_ghost: false,
+                },
+            ]
+        );
+
+        // Shuffle mode: RepeatMode::One points prev/next to current_idx (1) with id "dup".
+        // Should render ghost slots (queue_index: None), NOT jump to duplicate at index 3.
+        let shuffle = resolve_neighbor_slots(
+            &dup_queue(true),
+            1,
+            Some("dup"),
+            Some("dup"),
+            Some(1),
+            Some(1),
+            false,
+        );
+        assert_eq!(
+            shuffle,
+            vec![
+                ResolvedSlot {
+                    offset: -1,
+                    queue_index: None,
+                    is_ghost: true,
+                },
+                ResolvedSlot {
+                    offset: 1,
+                    queue_index: None,
+                    is_ghost: true,
+                },
+                ResolvedSlot {
+                    offset: 0,
+                    queue_index: Some(1),
+                    is_ghost: false,
+                },
+            ]
+        );
     }
 }

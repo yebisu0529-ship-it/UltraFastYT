@@ -21,6 +21,53 @@ const USER_AGENT_VALUE: &str = concat!("UltraFastYT/", env!("CARGO_PKG_VERSION")
 const GET_TIMEOUT: Duration = Duration::from_secs(6);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 const LYRICS_OVH_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_LYRICS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(ServiceError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("response Content-Length {len} exceeds {max_bytes} bytes"),
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(ServiceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("response body exceeds {max_bytes} bytes"),
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_bounded_text(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    let bytes = read_bounded_bytes(response, max_bytes).await?;
+    String::from_utf8(bytes).map_err(|err| {
+        ServiceError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("response body is not valid UTF-8: {err}"),
+        ))
+    })
+}
+
+pub(crate) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T> {
+    let bytes = read_bounded_bytes(response, max_bytes).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
 
 /// Response payload from `https://api.lyrics.ovh/v1/{artist}/{title}`.
 #[derive(Debug, Deserialize)]
@@ -1037,7 +1084,9 @@ impl LyricsClient {
             .await
         {
             Ok(response) if response.status().is_success() => {
-                match response.json::<LyricsOvhResponse>().await {
+                match read_bounded_json::<LyricsOvhResponse>(response, MAX_LYRICS_RESPONSE_BYTES)
+                    .await
+                {
                     Ok(payload) => {
                         let plain = payload
                             .lyrics
@@ -1090,7 +1139,7 @@ impl LyricsClient {
             .await
         {
             Ok(response) if response.status().is_success() => {
-                match response.json::<LrclibHit>().await {
+                match read_bounded_json::<LrclibHit>(response, MAX_LYRICS_RESPONSE_BYTES).await {
                     Ok(hit) => lrclib_hit_score(&hit, duration_secs, 6.0, 15.0, true)
                         .is_some()
                         .then_some(hit),
@@ -1125,7 +1174,8 @@ impl LyricsClient {
             .await
         {
             Ok(response) if response.status().is_success() => {
-                match response.json::<Vec<LrclibHit>>().await {
+                match read_bounded_json::<Vec<LrclibHit>>(response, MAX_LYRICS_RESPONSE_BYTES).await
+                {
                     Ok(hits) => Ok(hits),
                     Err(err) => {
                         tracing::debug!(error = %err, "lrclib /api/search body was not a list");
@@ -1975,5 +2025,47 @@ mod tests {
         ];
         let best = pick_best_hit(&hits, 300).unwrap();
         assert_eq!(best.plain_lyrics.as_deref(), Some("exact-plain"));
+    }
+
+    #[test]
+    fn read_bounded_text_and_json_enforce_byte_caps() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let _ = s1.read(&mut buf).await;
+                s1.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"lyrics\":\"hi\"}",
+                )
+                .await
+                .unwrap();
+
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = s2.read(&mut buf).await;
+                s2.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            });
+
+            let client = reqwest::Client::new();
+            let ok_resp = client.get(format!("http://{addr}/1")).send().await.unwrap();
+            let parsed: LyricsOvhResponse = read_bounded_json(ok_resp, 64).await.unwrap();
+            assert_eq!(parsed.lyrics.as_deref(), Some("hi"));
+
+            let over_resp = client.get(format!("http://{addr}/2")).send().await.unwrap();
+            assert!(read_bounded_text(over_resp, 24).await.is_err());
+
+            server.await.unwrap();
+        });
     }
 }

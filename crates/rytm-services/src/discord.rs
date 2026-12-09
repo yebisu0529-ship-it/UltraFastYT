@@ -13,6 +13,7 @@
 //! silently no-op on a background worker thread — callers never block and
 //! never receive a fatal error.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -137,6 +138,7 @@ struct WorkerState {
 
 struct WorkerShared {
     client_id: String,
+    shutdown_flag: AtomicBool,
     state: Mutex<WorkerState>,
     cv: Condvar,
 }
@@ -147,6 +149,7 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.shared.shutdown_flag.store(true, Ordering::Release);
         let mut guard = lock_unpoison(&self.shared.state);
         guard.shutdown = true;
         self.shared.cv.notify_one();
@@ -196,6 +199,7 @@ impl DiscordRpc {
             inner: Arc::new(Inner {
                 shared: Arc::new(WorkerShared {
                     client_id: client_id.into(),
+                    shutdown_flag: AtomicBool::new(false),
                     state: Mutex::new(WorkerState {
                         pending: None,
                         disconnect_pending: false,
@@ -277,7 +281,13 @@ fn worker_loop(shared: Arc<WorkerShared>) {
         }
 
         if let Some(PendingCmd::Update(activity)) = cmd {
-            process_update(&shared.client_id, &mut conn, &mut backoff, &activity);
+            process_update(
+                &shared.client_id,
+                &mut conn,
+                &mut backoff,
+                &activity,
+                &shared.shutdown_flag,
+            );
         }
     }
 }
@@ -287,14 +297,18 @@ fn process_update(
     conn: &mut Option<imp::IpcStream>,
     backoff: &mut ReconnectBackoff,
     activity: &Activity,
+    shutdown: &AtomicBool,
 ) {
+    if shutdown.load(Ordering::Acquire) {
+        return;
+    }
     let now = Instant::now();
     if conn.is_none() {
         if !backoff.can_attempt(now) {
             tracing::trace!("discord rpc: skipping connect during backoff window");
             return;
         }
-        match imp::try_connect(client_id) {
+        match imp::try_connect(client_id, shutdown) {
             Ok(sock) => {
                 *conn = Some(sock);
                 backoff.reset();
@@ -309,7 +323,7 @@ fn process_update(
     }
 
     if let Some(sock) = conn.as_mut() {
-        if let Err(err) = imp::send_activity(sock, activity) {
+        if let Err(err) = imp::send_activity(sock, activity, shutdown) {
             // Pipe/socket broke: drop it so the next update reconnects.
             tracing::debug!(error = %err, "discord rpc: dropping connection after failure");
             *conn = None;
@@ -320,10 +334,15 @@ fn process_update(
 
 #[cfg(any(windows, unix, test))]
 mod wire {
+    #[cfg(any(unix, test))]
     use super::{Activity, build_activity_payload, build_handshake_payload, encode_frame, opcode};
+    #[cfg(any(unix, test))]
     use crate::error::{Result, ServiceError};
+    #[cfg(any(unix, test))]
     use std::io::{Read, Write};
+    #[cfg(any(unix, test))]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(any(unix, test))]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// How many `discord-ipc-N` pipe/socket slots to probe (0..9 inclusive).
@@ -331,6 +350,7 @@ mod wire {
     /// Sanity cap for one inbound frame (Discord never sends near this).
     pub(super) const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+    #[cfg(any(unix, test))]
     pub(super) fn handshake<S: Read + Write>(sock: &mut S, client_id: &str) -> std::io::Result<()> {
         let payload = build_handshake_payload(client_id);
         sock.write_all(&encode_frame(opcode::HANDSHAKE, &payload))?;
@@ -352,6 +372,7 @@ mod wire {
     }
 
     /// Send one `SET_ACTIVITY` frame and read Discord's reply.
+    #[cfg(any(unix, test))]
     pub(super) fn send_activity<S: Read + Write>(sock: &mut S, activity: &Activity) -> Result<()> {
         let payload = build_activity_payload(&new_nonce(), std::process::id(), activity);
         sock.write_all(&encode_frame(opcode::FRAME, &payload))?;
@@ -371,18 +392,16 @@ mod wire {
             opcode::CLOSE => Err(ServiceError::Ipc(
                 "discord closed the ipc connection".to_string(),
             )),
-            other => Err(ServiceError::Ipc(format!(
-                "unexpected ipc opcode {other}"
-            ))),
+            other => Err(ServiceError::Ipc(format!("unexpected ipc opcode {other}"))),
         }
     }
 
+    #[cfg(any(unix, test))]
     pub(super) fn read_frame<S: Read>(sock: &mut S) -> std::io::Result<(u32, String)> {
         let mut header = [0u8; 8];
         sock.read_exact(&mut header)?;
         let frame_opcode = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
-        let len =
-            u32::from_le_bytes(header[4..8].try_into().expect("4 bytes")) as usize;
+        let len = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes")) as usize;
         if len > MAX_FRAME_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -391,13 +410,11 @@ mod wire {
         }
         let mut payload = vec![0u8; len];
         sock.read_exact(&mut payload)?;
-        Ok((
-            frame_opcode,
-            String::from_utf8_lossy(&payload).into_owned(),
-        ))
+        Ok((frame_opcode, String::from_utf8_lossy(&payload).into_owned()))
     }
 
     /// Collision-resistant-enough nonce without pulling in a uuid dependency.
+    #[cfg(any(unix, test))]
     fn new_nonce() -> String {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
@@ -447,42 +464,193 @@ fn collect_unix_ipc_dirs(
 
 #[cfg(windows)]
 mod imp {
-    use super::{Activity, wire};
-    use crate::error::Result;
-    use std::fs::{File, OpenOptions};
+    use super::{
+        Activity, build_activity_payload, build_handshake_payload, encode_frame, opcode, wire,
+    };
+    use crate::error::{Result, ServiceError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
-    pub(super) type IpcStream = File;
+    const PIPE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+    const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(3);
+    const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-    /// Connect to a running Discord instance and complete the handshake.
-    pub(super) fn try_connect(client_id: &str) -> std::io::Result<IpcStream> {
+    pub(super) struct IpcStream {
+        rt: tokio::runtime::Runtime,
+        pipe: NamedPipeClient,
+    }
+
+    async fn wait_for_shutdown(shutdown: &AtomicBool) {
+        while !shutdown.load(Ordering::Acquire) {
+            tokio::time::sleep(SHUTDOWN_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn run_bounded<T, F>(
+        timeout: Duration,
+        shutdown: &AtomicBool,
+        fut: F,
+    ) -> std::io::Result<T>
+    where
+        F: std::future::Future<Output = std::io::Result<T>>,
+    {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "discord ipc cancelled by shutdown",
+            ));
+        }
+        tokio::select! {
+            res = fut => res,
+            _ = tokio::time::sleep(timeout) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "discord ipc pipe operation timed out",
+            )),
+            _ = wait_for_shutdown(shutdown) => Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "discord ipc cancelled by shutdown",
+            )),
+        }
+    }
+
+    async fn async_read_frame<R: AsyncRead + Unpin>(
+        sock: &mut R,
+    ) -> std::io::Result<(u32, String)> {
+        let mut header = [0u8; 8];
+        sock.read_exact(&mut header).await?;
+        let frame_opcode = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
+        let len = u32::from_le_bytes(header[4..8].try_into().expect("4 bytes")) as usize;
+        if len > wire::MAX_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("discord frame too large: {len} bytes"),
+            ));
+        }
+        let mut payload = vec![0u8; len];
+        sock.read_exact(&mut payload).await?;
+        Ok((frame_opcode, String::from_utf8_lossy(&payload).into_owned()))
+    }
+
+    async fn async_handshake(sock: &mut NamedPipeClient, client_id: &str) -> std::io::Result<()> {
+        let payload = build_handshake_payload(client_id);
+        sock.write_all(&encode_frame(opcode::HANDSHAKE, &payload))
+            .await?;
+        sock.flush().await?;
+        let (frame_opcode, body) = async_read_frame(sock).await?;
+        if frame_opcode == opcode::CLOSE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "discord closed the ipc connection during handshake",
+            ));
+        }
+        if frame_opcode != opcode::FRAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected handshake opcode {frame_opcode}"),
+            ));
+        }
+        tracing::trace!(bytes = body.len(), "discord rpc handshake accepted");
+        Ok(())
+    }
+
+    pub(super) fn try_connect_pipe(
+        pipe_name: &str,
+        client_id: &str,
+        timeout: Duration,
+        shutdown: &AtomicBool,
+    ) -> std::io::Result<IpcStream> {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "discord ipc cancelled by shutdown",
+            ));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut pipe = rt.block_on(async { ClientOptions::new().open(pipe_name) })?;
+        rt.block_on(run_bounded(
+            timeout,
+            shutdown,
+            async_handshake(&mut pipe, client_id),
+        ))?;
+        Ok(IpcStream { rt, pipe })
+    }
+
+    /// Connect to a running Discord instance and complete the handshake within
+    /// bounded deadlines and cooperative shutdown checks.
+    pub(super) fn try_connect(
+        client_id: &str,
+        shutdown: &AtomicBool,
+    ) -> std::io::Result<IpcStream> {
         let mut last_error = None;
         for slot in 0..wire::PIPE_SLOTS {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "discord ipc cancelled by shutdown",
+                ));
+            }
             let pipe = format!(r"\\.\pipe\discord-ipc-{slot}");
-            match OpenOptions::new().read(true).write(true).open(&pipe) {
-                Ok(mut sock) => match wire::handshake(&mut sock, client_id) {
-                    Ok(()) => return Ok(sock),
-                    Err(err) => {
-                        tracing::trace!(pipe = %pipe, error = %err, "discord rpc handshake failed");
-                        last_error = Some(err);
-                    }
-                },
+            match try_connect_pipe(&pipe, client_id, PIPE_HANDSHAKE_TIMEOUT, shutdown) {
+                Ok(stream) => return Ok(stream),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Err(err),
                 Err(err) => {
-                    // Missing or busy pipe: fall through to the next slot.
+                    // Missing, busy, or unresponsive pipe: fall through to the next slot.
                     tracing::trace!(pipe = %pipe, error = %err, "discord rpc pipe unavailable");
                     last_error = Some(err);
                 }
             }
         }
         Err(last_error.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no discord ipc pipe found",
-            )
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no discord ipc pipe found")
         }))
     }
 
-    pub(super) fn send_activity(sock: &mut IpcStream, activity: &Activity) -> Result<()> {
-        wire::send_activity(sock, activity)
+    pub(super) fn send_activity_with_timeout(
+        sock: &mut IpcStream,
+        activity: &Activity,
+        timeout: Duration,
+        shutdown: &AtomicBool,
+    ) -> Result<()> {
+        let payload = build_activity_payload(
+            &format!("{:x}", std::process::id()),
+            std::process::id(),
+            activity,
+        );
+        let frame = encode_frame(opcode::FRAME, &payload);
+        let (frame_opcode, body) = sock.rt.block_on(run_bounded(timeout, shutdown, async {
+            sock.pipe.write_all(&frame).await?;
+            sock.pipe.flush().await?;
+            async_read_frame(&mut sock.pipe).await
+        }))?;
+        match frame_opcode {
+            opcode::FRAME => {
+                let reply: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                if reply.get("evt").and_then(serde_json::Value::as_str) == Some("ERROR") {
+                    Err(ServiceError::Ipc(format!(
+                        "discord rejected the activity: {reply}"
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+            opcode::CLOSE => Err(ServiceError::Ipc(
+                "discord closed the ipc connection".to_string(),
+            )),
+            other => Err(ServiceError::Ipc(format!("unexpected ipc opcode {other}"))),
+        }
+    }
+
+    pub(super) fn send_activity(
+        sock: &mut IpcStream,
+        activity: &Activity,
+        shutdown: &AtomicBool,
+    ) -> Result<()> {
+        send_activity_with_timeout(sock, activity, PIPE_IO_TIMEOUT, shutdown)
     }
 }
 
@@ -507,7 +675,10 @@ mod imp {
         collect_unix_ipc_dirs(xdg.as_deref(), tmpdir.as_deref(), tmp.as_deref(), uid)
     }
 
-    pub(super) fn try_connect(client_id: &str) -> std::io::Result<IpcStream> {
+    pub(super) fn try_connect(
+        client_id: &str,
+        _shutdown: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<IpcStream> {
         let dirs = unix_ipc_candidate_dirs();
         try_connect_in_dirs(&dirs, client_id)
     }
@@ -540,14 +711,15 @@ mod imp {
             }
         }
         Err(last_error.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no discord ipc socket found",
-            )
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no discord ipc socket found")
         }))
     }
 
-    pub(super) fn send_activity(sock: &mut IpcStream, activity: &Activity) -> Result<()> {
+    pub(super) fn send_activity(
+        sock: &mut IpcStream,
+        activity: &Activity,
+        _shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
         wire::send_activity(sock, activity)
     }
 }
@@ -559,14 +731,21 @@ mod imp {
 
     pub(super) type IpcStream = ();
 
-    pub(super) fn try_connect(_client_id: &str) -> std::io::Result<IpcStream> {
+    pub(super) fn try_connect(
+        _client_id: &str,
+        _shutdown: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<IpcStream> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "discord rich presence is supported on Windows and Unix only",
         ))
     }
 
-    pub(super) fn send_activity(_sock: &mut IpcStream, _activity: &Activity) -> Result<()> {
+    pub(super) fn send_activity(
+        _sock: &mut IpcStream,
+        _activity: &Activity,
+        _shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
         Err(ServiceError::Ipc(
             "discord rich presence is supported on Windows and Unix only".to_string(),
         ))
@@ -635,7 +814,10 @@ mod tests {
             payload["args"]["activity"]["timestamps"]["end"],
             1_700_000_254_000u64
         );
-        assert_eq!(payload["args"]["activity"]["assets"]["large_image"], "yt:cover");
+        assert_eq!(
+            payload["args"]["activity"]["assets"]["large_image"],
+            "yt:cover"
+        );
         assert_eq!(payload["args"]["activity"]["assets"]["large_text"], "Album");
 
         // Omitted fields and snake_case leftovers must not leak through.
@@ -643,7 +825,11 @@ mod tests {
         assert!(payload["args"]["activity"].get("start_ms").is_none());
         assert!(payload["args"]["activity"].get("end_ms").is_none());
         assert!(payload["args"]["activity"].get("large_image").is_none());
-        assert!(payload["args"]["activity"].get("timestamps_start").is_none());
+        assert!(
+            payload["args"]["activity"]
+                .get("timestamps_start")
+                .is_none()
+        );
     }
 
     #[test]
@@ -759,13 +945,15 @@ mod tests {
         )
         .expect("send_activity succeeds");
         let mut out_cursor = std::io::Cursor::new(&act_pipe.outbound);
-        let (act_op, act_body) = wire::read_frame(&mut out_cursor).expect("decode outbound activity");
+        let (act_op, act_body) =
+            wire::read_frame(&mut out_cursor).expect("decode outbound activity");
         assert_eq!(act_op, opcode::FRAME);
         let act_json: Value = serde_json::from_str(&act_body).unwrap();
         assert_eq!(act_json["cmd"], "SET_ACTIVITY");
         assert_eq!(act_json["args"]["activity"]["details"], "Song");
 
-        let mut err_pipe = MockPipe::with_reply(opcode::FRAME, r#"{"evt":"ERROR","data":{"message":"bad"}}"#);
+        let mut err_pipe =
+            MockPipe::with_reply(opcode::FRAME, r#"{"evt":"ERROR","data":{"message":"bad"}}"#);
         assert!(wire::send_activity(&mut err_pipe, &Activity::default()).is_err());
 
         let mut close_pipe = MockPipe::with_reply(opcode::CLOSE, "");
@@ -839,17 +1027,171 @@ mod tests {
 
         let mut client =
             imp::try_connect_in_dirs(std::slice::from_ref(&dir), "unix-test-app").expect("connect");
+        let shutdown = AtomicBool::new(false);
         imp::send_activity(
             &mut client,
             &Activity {
                 details: Some("Linux Hi-Fi".to_string()),
                 ..Activity::default()
             },
+            &shutdown,
         )
         .expect("send activity");
         drop(client);
         server.join().expect("server thread");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_bounds_unresponsive_server_and_respects_shutdown() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // 1. Silent server -> handshake times out instead of hanging forever.
+        let silent_pipe = format!(r"\\.\pipe\rytm-discord-silent-{}", std::process::id());
+        let silent_name = silent_pipe.clone();
+        let (silent_ready_tx, silent_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let silent_server = rt.spawn(async move {
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&silent_name)
+                .unwrap();
+            let _ = silent_ready_tx.send(());
+            server.connect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        rt.block_on(silent_ready_rx).unwrap();
+
+        let silent_handle = std::thread::spawn(move || {
+            let shutdown = AtomicBool::new(false);
+            imp::try_connect_pipe(
+                &silent_pipe,
+                "win-test",
+                Duration::from_millis(80),
+                &shutdown,
+            )
+        });
+        let silent_res = silent_handle.join().unwrap();
+        assert_eq!(
+            silent_res.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), silent_server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        // 2. Cooperative shutdown aborts a blocked pipe wait promptly.
+        let cancel_pipe = format!(r"\\.\pipe\rytm-discord-cancel-{}", std::process::id());
+        let cancel_name = cancel_pipe.clone();
+        let (cancel_ready_tx, cancel_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_connected_tx, cancel_connected_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_release_tx, cancel_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancel_server = rt.spawn(async move {
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&cancel_name)
+                .unwrap();
+            let _ = cancel_ready_tx.send(());
+            server.connect().await.unwrap();
+            let _ = cancel_connected_tx.send(());
+            let _ = cancel_release_rx.await;
+        });
+        rt.block_on(cancel_ready_rx).unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cancel_shutdown = Arc::clone(&shutdown);
+        let cancel_handle = std::thread::spawn(move || {
+            imp::try_connect_pipe(
+                &cancel_pipe,
+                "win-test",
+                Duration::from_secs(5),
+                &cancel_shutdown,
+            )
+        });
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), cancel_connected_rx)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        shutdown.store(true, Ordering::Release);
+        let cancel_res = cancel_handle.join().unwrap();
+        assert_eq!(
+            cancel_res.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::Interrupted)
+        );
+        let _ = cancel_release_tx.send(());
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), cancel_server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        // 3. Responsive server round-trips handshake + SET_ACTIVITY.
+        let ok_pipe = format!(r"\\.\pipe\rytm-discord-ok-{}", std::process::id());
+        let ok_name = ok_pipe.clone();
+        let (ok_ready_tx, ok_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let ok_server = rt.spawn(async move {
+            let mut server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&ok_name)
+                .unwrap();
+            let _ = ok_ready_tx.send(());
+            server.connect().await.unwrap();
+
+            let mut hdr = [0u8; 8];
+            server.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            server.read_exact(&mut body).await.unwrap();
+            server
+                .write_all(&encode_frame(opcode::FRAME, r#"{"evt":"READY"}"#))
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+
+            server.read_exact(&mut hdr).await.unwrap();
+            let act_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut act_body = vec![0u8; act_len];
+            server.read_exact(&mut act_body).await.unwrap();
+            server
+                .write_all(&encode_frame(opcode::FRAME, r#"{"cmd":"SET_ACTIVITY"}"#))
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+        });
+        rt.block_on(ok_ready_rx).unwrap();
+
+        let ok_handle = std::thread::spawn(move || {
+            let shutdown = AtomicBool::new(false);
+            let mut stream =
+                imp::try_connect_pipe(&ok_pipe, "win-test", Duration::from_secs(2), &shutdown)
+                    .unwrap();
+            imp::send_activity_with_timeout(
+                &mut stream,
+                &Activity {
+                    details: Some("Windows Hi-Fi".to_string()),
+                    ..Activity::default()
+                },
+                Duration::from_secs(2),
+                &shutdown,
+            )
+            .unwrap();
+        });
+        ok_handle.join().unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), ok_server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
     }
 }

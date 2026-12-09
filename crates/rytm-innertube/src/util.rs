@@ -10,8 +10,7 @@ use crate::auth::YouTubeAuthSession;
 use crate::error::{InnerTubeError, Result};
 
 /// Browser-ish user agent used for the WEB / WEB_REMIX JSON clients.
-pub(crate) const DESKTOP_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+pub(crate) const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 /// Split a BCP-47-ish locale (`en-US`, `de`) into InnerTube `hl` / `gl` parts.
 pub(crate) fn split_locale(locale: &str) -> (String, String) {
@@ -117,7 +116,12 @@ fn thumbnail_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
         return Some(a);
     }
     const PATHS: &[&[&str]] = &[
-        &["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"],
+        &[
+            "thumbnail",
+            "musicThumbnailRenderer",
+            "thumbnail",
+            "thumbnails",
+        ],
         &["thumbnail", "thumbnails"],
         &[
             "thumbnailRenderer",
@@ -127,7 +131,9 @@ fn thumbnail_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
         ],
         &["thumbnails"],
     ];
-    PATHS.iter().find_map(|p| walk(v, p).and_then(Value::as_array))
+    PATHS
+        .iter()
+        .find_map(|p| walk(v, p).and_then(Value::as_array))
 }
 
 /// Split `mime/type; codecs="a, b"` into `(mime, codec)`.
@@ -170,9 +176,7 @@ pub(crate) fn parse_hms_to_ms(text: &str) -> Option<u64> {
     }
     let mut secs: u64 = 0;
     for p in parts {
-        secs = secs
-            .checked_mul(60)?
-            .checked_add(p.parse::<u64>().ok()?)?;
+        secs = secs.checked_mul(60)?.checked_add(p.parse::<u64>().ok()?)?;
     }
     secs.checked_mul(1000)
 }
@@ -186,10 +190,7 @@ pub(crate) fn is_time_like(text: &str) -> bool {
 
 /// Split a `Artist • Album` byline into `(artist, album)` parts.
 pub(crate) fn split_bullet(s: &str) -> (String, String) {
-    let mut parts = s
-        .split(['•', '·'])
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
+    let mut parts = s.split(['•', '·']).map(str::trim).filter(|p| !p.is_empty());
     let first = parts.next().unwrap_or("").to_string();
     let second = parts.next().unwrap_or("").to_string();
     (strip_auto_topic(first), second)
@@ -201,6 +202,34 @@ fn strip_auto_topic(mut s: String) -> String {
         s = stripped.to_string();
     }
     s
+}
+
+/// Maximum InnerTube JSON response body size (16 MiB).
+pub(crate) const MAX_INNERTUBE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(InnerTubeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("innertube response Content-Length {len} exceeds {max_bytes} bytes"),
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(InnerTubeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("innertube response body exceeds {max_bytes} bytes"),
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 /// One shared InnerTube POST helper used by the music and youtube clients.
@@ -228,17 +257,12 @@ pub(crate) async fn innertube_post(
         session.apply_auth_headers(&mut headers, origin);
     }
     let url = format!("{api_base}/{endpoint}?key={api_key}&prettyPrint=false");
-    let resp = http
-        .post(url)
-        .headers(headers)
-        .json(&body)
-        .send()
-        .await?;
+    let resp = http.post(url).headers(headers).json(&body).send().await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(InnerTubeError::HttpStatus(status.as_u16()));
     }
-    Ok(resp.json().await?)
+    read_bounded_json(resp, MAX_INNERTUBE_RESPONSE_BYTES).await
 }
 
 #[cfg(test)]
@@ -251,7 +275,10 @@ mod tests {
         assert_eq!(split_locale("de-at"), ("de".to_string(), "AT".to_string()));
         assert_eq!(split_locale("en"), ("en".to_string(), "US".to_string()));
         assert_eq!(split_locale("  "), ("en".to_string(), "US".to_string()));
-        assert_eq!(split_locale("ja-JP-x"), ("ja".to_string(), "JP-X".to_string()));
+        assert_eq!(
+            split_locale("ja-JP-x"),
+            ("ja".to_string(), "JP-X".to_string())
+        );
     }
 
     #[test]
@@ -271,7 +298,10 @@ mod tests {
     fn joins_run_text() {
         let v = serde_json::json!({ "runs": [ { "text": "Hello " }, { "text": "world" } ] });
         assert_eq!(runs_text(&v), "Hello world");
-        assert_eq!(runs_text(&serde_json::json!({ "simpleText": "3:45" })), "3:45");
+        assert_eq!(
+            runs_text(&serde_json::json!({ "simpleText": "3:45" })),
+            "3:45"
+        );
         assert_eq!(runs_text(&serde_json::json!("plain")), "plain");
         assert_eq!(runs_text(&serde_json::json!(null)), "");
     }
@@ -316,5 +346,61 @@ mod tests {
         let (a, b) = split_bullet("Rick Astley - Topic");
         assert_eq!(a, "Rick Astley");
         assert_eq!(b, "");
+    }
+
+    #[test]
+    fn read_bounded_json_rejects_oversized_responses() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                // 1. Valid small JSON
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let _ = s1.read(&mut buf).await;
+                s1.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                )
+                .await
+                .unwrap();
+
+                // 2. Oversized Content-Length
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = s2.read(&mut buf).await;
+                s2.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .unwrap();
+
+                // 3. Oversized chunked stream
+                let (mut s3, _) = listener.accept().await.unwrap();
+                let _ = s3.read(&mut buf).await;
+                s3.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nA\r\n{\"a\":\"1234\r\nA\r\n56789012\"}\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            });
+
+            let client = reqwest::Client::new();
+            let ok_resp = client.get(format!("http://{addr}/1")).send().await.unwrap();
+            let parsed: Value = read_bounded_json(ok_resp, 64).await.unwrap();
+            assert_eq!(parsed["ok"], true);
+
+            let cl_resp = client.get(format!("http://{addr}/2")).send().await.unwrap();
+            assert!(read_bounded_json::<Value>(cl_resp, 64).await.is_err());
+
+            let chunked_resp = client.get(format!("http://{addr}/3")).send().await.unwrap();
+            assert!(read_bounded_json::<Value>(chunked_resp, 15).await.is_err());
+
+            server.await.unwrap();
+        });
     }
 }

@@ -40,8 +40,17 @@ const ARTWORK_CACHE_HARD_MAX_ENTRIES: usize = 1024;
 const ARTWORK_CACHE_HARD_MAX_BYTES: usize = 512 * 1024 * 1024;
 const ARTWORK_CACHE_MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const ARTWORK_REJECTED_MAX: usize = 256;
+const ARTWORK_MAX_CONCURRENT_DECODES: usize = 16;
 const WALLPAPER_MAX_WIDTH: u32 = 3840;
 const WALLPAPER_MAX_HEIGHT: u32 = 2160;
+
+pub(crate) fn finite_clamped_alpha(value: f32, min: f32, max: f32, default: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default.clamp(min, max)
+    }
+}
 
 #[derive(Debug, Default)]
 struct LruBudget {
@@ -206,6 +215,16 @@ impl ImageCache for BoundedImageCache {
                 ARTWORK_CACHE_MAX_ENTRY_BYTES / (1024 * 1024)
             )))));
         }
+        if !self.items.contains_key(&key) {
+            let in_flight = self
+                .items
+                .values()
+                .filter(|item| item.get().is_none())
+                .count();
+            if in_flight >= ARTWORK_MAX_CONCURRENT_DECODES {
+                return None;
+            }
+        }
         self.budget.touch(key, self.paint_gen);
         let result = self
             .items
@@ -247,7 +266,13 @@ fn render_image_bytes(image: &RenderImage) -> usize {
 }
 
 fn decode_wallpaper_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let mut rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let mut rgba = crate::image_hq::decode_bounded_rgba(
+        bytes,
+        crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
+        crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
+        crate::image_hq::DEFAULT_MAX_DECODED_BYTES,
+    )
+    .ok()?;
     let (src_w, src_h) = rgba.dimensions();
     if src_w > WALLPAPER_MAX_WIDTH || src_h > WALLPAPER_MAX_HEIGHT {
         let scale = (f64::from(WALLPAPER_MAX_WIDTH) / f64::from(src_w))
@@ -276,9 +301,11 @@ pub struct UltraFastApp {
     wallpaper: Option<Arc<RenderImage>>,
     wallpaper_task: Option<gpui::Task<()>>,
     lyrics_offset_seq: u64,
+    ui_snapshot_seq: u64,
+    last_ui_controls: Option<(u64, Vec<Control>)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ControlAction {
     Playback(PlaybackCommand),
     Music(MusicView),
@@ -482,6 +509,10 @@ pub static SHORTCUTS: &[Shortcut] = &[
 ];
 
 impl UltraFastApp {
+    pub(crate) fn invalidate_ui_snapshot(&mut self) {
+        self.last_ui_controls = None;
+    }
+
     pub(crate) fn new(
         cfg: &GpuiDesktopConfig,
         tray_available: bool,
@@ -510,6 +541,8 @@ impl UltraFastApp {
             wallpaper: None,
             wallpaper_task: None,
             lyrics_offset_seq: 0,
+            ui_snapshot_seq: 0,
+            last_ui_controls: None,
         };
         cx.observe_window_bounds(window, |app, window, _| {
             if !app.visible || is_window_minimized(window) {
@@ -781,8 +814,12 @@ impl UltraFastApp {
                 if view != MusicView::Stage {
                     self.store.cover_flow_animating = false;
                 }
+                if self.store.music_view != view || self.store.axis != AppAxis::Music {
+                    self.last_ui_controls = None;
+                }
                 self.store.music_view = view;
                 if self.store.axis != AppAxis::Music {
+                    self.store.axis = AppAxis::Music;
                     self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
                 }
             }
@@ -795,8 +832,12 @@ impl UltraFastApp {
                 if view != YtView::Cinema {
                     self.video_engine.stop(Some(window));
                 }
+                if self.store.yt_view != view || self.store.axis != AppAxis::YouTube {
+                    self.last_ui_controls = None;
+                }
                 self.store.yt_view = view;
                 if self.store.axis != AppAxis::YouTube {
+                    self.store.axis = AppAxis::YouTube;
                     self.playback(PlaybackCommand::Axis(AppAxis::YouTube), cx);
                 }
             }
@@ -804,9 +845,16 @@ impl UltraFastApp {
                 self.store.close_popovers();
                 self.video_engine.stop(Some(window));
                 self.store.cover_flow_animating = false;
+                if self.store.library_tab != tab
+                    || self.store.music_view != MusicView::Library
+                    || self.store.axis != AppAxis::Music
+                {
+                    self.last_ui_controls = None;
+                }
                 self.store.library_tab = tab;
                 self.store.music_view = MusicView::Library;
                 if self.store.axis != AppAxis::Music {
+                    self.store.axis = AppAxis::Music;
                     self.playback(PlaybackCommand::Axis(AppAxis::Music), cx);
                 }
             }
@@ -937,14 +985,15 @@ impl UltraFastApp {
         else {
             return;
         };
-        if self.store.lyrics_offset.media_id.as_deref() == Some(track_id.as_str()) {
+        if !self.store.lyrics_offset.needs_load(&track_id) {
             return;
         }
-        self.store.lyrics_offset.media_id = Some(track_id.clone());
+        self.store.lyrics_offset.begin_load(&track_id);
         self.lyrics_offset_seq = self.lyrics_offset_seq.wrapping_add(1);
         let expected_seq = self.lyrics_offset_seq;
         let expected_id = track_id.clone();
-        self.run_backend(
+        let failed_id = track_id.clone();
+        self.run_backend_with_err(
             move |backend| async move { backend.get_lyrics_offset(track_id).await },
             move |app, offset_ms, _| {
                 if app.lyrics_offset_seq == expected_seq
@@ -956,8 +1005,12 @@ impl UltraFastApp {
                         .map(|track| track.id.as_str())
                         == Some(expected_id.as_str())
                 {
-                    app.store.lyrics_offset.media_id = Some(expected_id);
-                    app.store.lyrics_offset.offset_ms = offset_ms.clamp(-30_000, 30_000);
+                    app.store.lyrics_offset.finish_load(&expected_id, offset_ms);
+                }
+            },
+            move |app, _| {
+                if app.lyrics_offset_seq == expected_seq {
+                    app.store.lyrics_offset.fail_load(&failed_id);
                 }
             },
             cx,
@@ -966,7 +1019,6 @@ impl UltraFastApp {
 
     pub fn save_lyrics_offset(&mut self, offset_ms: i64, cx: &mut Context<Self>) {
         let clamped = offset_ms.clamp(-30_000, 30_000);
-        self.store.lyrics_offset.offset_ms = clamped;
         self.lyrics_offset_seq = self.lyrics_offset_seq.wrapping_add(1);
         if let Some(track_id) = self
             .store
@@ -975,14 +1027,41 @@ impl UltraFastApp {
             .as_ref()
             .map(|track| track.id.clone())
         {
-            self.store.lyrics_offset.media_id = Some(track_id.clone());
-            self.run_backend(
-                move |backend| async move { backend.set_lyrics_offset(track_id, clamped).await },
-                |_, _, _| {},
-                cx,
-            );
+            if let Some((id, offset)) = self.store.lyrics_offset.queue_save(&track_id, clamped) {
+                self.flush_lyrics_offset_save(id, offset, cx);
+            }
+        } else {
+            self.store.lyrics_offset.offset_ms = clamped;
         }
         cx.notify();
+    }
+
+    fn flush_lyrics_offset_save(
+        &mut self,
+        track_id: String,
+        offset_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let completed_id = track_id.clone();
+        let failed_id = track_id.clone();
+        self.run_backend_with_err(
+            move |backend| async move { backend.set_lyrics_offset(track_id, offset_ms).await },
+            move |app, _, cx| {
+                if let Some((next_id, next_offset)) =
+                    app.store.lyrics_offset.finish_save(&completed_id)
+                {
+                    app.flush_lyrics_offset_save(next_id, next_offset, cx);
+                }
+            },
+            move |app, cx| {
+                if let Some((next_id, next_offset)) =
+                    app.store.lyrics_offset.finish_save(&failed_id)
+                {
+                    app.flush_lyrics_offset_save(next_id, next_offset, cx);
+                }
+            },
+            cx,
+        );
     }
 
     fn overlay(&self) -> Option<Overlay> {
@@ -998,6 +1077,9 @@ impl UltraFastApp {
     }
 
     fn set_overlay(&mut self, overlay: Option<Overlay>) {
+        if self.overlay() != overlay {
+            self.last_ui_controls = None;
+        }
         self.store.copilot_open = overlay == Some(Overlay::Copilot);
         self.store.palette_open = overlay == Some(Overlay::Palette);
         self.store.settings_open = overlay == Some(Overlay::Settings);
@@ -1164,6 +1246,7 @@ impl UltraFastApp {
                     window.resize(MINI_SIZE);
                 }
                 self.store.mini_mode = !self.store.mini_mode;
+                self.last_ui_controls = None;
                 set_topmost(window, self.store.mini_mode);
                 self.set_overlay(None);
                 self.window_action(WindowAction::Show, window, cx);
@@ -1173,6 +1256,7 @@ impl UltraFastApp {
                     return;
                 }
                 self.store.fullscreen = !window.is_fullscreen();
+                self.last_ui_controls = None;
                 window.toggle_fullscreen();
             }
         }
@@ -1194,51 +1278,142 @@ impl UltraFastApp {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if kind == "wait" {
+            let ms = action
+                .get("ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(300)
+                .min(5000);
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ms))
+                    .await;
+                let updated = view.update(cx, |app, _| {
+                    let snapshot = app.ui_snapshot(limit);
+                    let payload = json!({
+                        "request_id": request_id,
+                        "ok": true,
+                        "result": {"waitedMs": ms},
+                        "snapshot": snapshot,
+                    });
+                    (app.store.server_state.backend.clone(), payload)
+                });
+                if let Ok((backend, payload)) = updated
+                    && let Err(error) = backend.ui_submit_command_result(payload).await
+                {
+                    tracing::warn!(%error, "failed to acknowledge native UI wait command");
+                }
+            })
+            .detach();
+            return;
+        }
+        if kind == "navigate" {
+            match self.resolve_navigate_target(&action) {
+                Ok((axis, view, target)) if axis != self.store.axis => {
+                    let job = self.store.spawn_backend(move |backend| async move {
+                        backend.switch_axis(axis).await
+                    });
+                    let view_name = view.to_string();
+                    cx.spawn(async move |view_handle, cx| {
+                        let outcome = job.await;
+                        let updated = view_handle.update(cx, |app, cx| {
+                            let payload = match outcome {
+                                Ok(Ok(snap)) => {
+                                    app.store.close_popovers();
+                                    app.video_engine.stop(None);
+                                    app.store.cover_flow_animating = false;
+                                    app.last_ui_controls = None;
+                                    app.store.set_playback(snap);
+                                    match target {
+                                        ControlAction::Music(v) => app.store.music_view = v,
+                                        ControlAction::YouTube(v) => app.store.yt_view = v,
+                                        ControlAction::LibraryTab(t) => {
+                                            app.store.library_tab = t;
+                                            app.store.music_view = MusicView::Library;
+                                        }
+                                        _ => {}
+                                    }
+                                    cx.notify();
+                                    let snapshot = app.ui_snapshot(limit);
+                                    json!({
+                                        "request_id": request_id,
+                                        "ok": true,
+                                        "result": {"axis": axis, "view": view_name},
+                                        "snapshot": snapshot,
+                                    })
+                                }
+                                Ok(Err(error)) => {
+                                    let snapshot = app.ui_snapshot(limit);
+                                    json!({
+                                        "request_id": request_id,
+                                        "ok": false,
+                                        "error": error.to_string(),
+                                        "snapshot": snapshot,
+                                    })
+                                }
+                                Err(error) => {
+                                    let snapshot = app.ui_snapshot(limit);
+                                    json!({
+                                        "request_id": request_id,
+                                        "ok": false,
+                                        "error": error.to_string(),
+                                        "snapshot": snapshot,
+                                    })
+                                }
+                            };
+                            (app.store.server_state.backend.clone(), payload)
+                        });
+                        if let Ok((backend, payload)) = updated
+                            && let Err(error) = backend.ui_submit_command_result(payload).await
+                        {
+                            tracing::warn!(%error, "failed to acknowledge native UI navigate command");
+                        }
+                    })
+                    .detach();
+                    return;
+                }
+                Ok((axis, view, target)) => {
+                    self.dispatch(target, window, cx);
+                    let snapshot = self.ui_snapshot(limit);
+                    let payload = json!({"request_id": request_id, "ok": true, "result": {"axis": axis, "view": view}, "snapshot": snapshot});
+                    self.store.spawn_backend(move |backend| async move {
+                        if let Err(error) = backend.ui_submit_command_result(payload).await {
+                            tracing::warn!(%error, "failed to acknowledge native UI command");
+                        }
+                    });
+                    return;
+                }
+                Err(error) => {
+                    let snapshot = self.ui_snapshot(limit);
+                    let payload = json!({"request_id": request_id, "ok": false, "error": error, "snapshot": snapshot});
+                    self.store.spawn_backend(move |backend| async move {
+                        if let Err(error) = backend.ui_submit_command_result(payload).await {
+                            tracing::warn!(%error, "failed to acknowledge native UI command");
+                        }
+                    });
+                    return;
+                }
+            }
+        }
         let controls = self.visible_controls();
         let outcome = match kind {
             "snapshot" => Ok(json!({"count": controls.len().min(limit)})),
-            "navigate" => self.navigate(&action, window, cx),
-            "click" => {
-                let target = action
-                    .get("ref")
-                    .and_then(Value::as_u64)
-                    .and_then(|index| index.checked_sub(1))
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| controls.get(index))
-                    .or_else(|| {
-                        action
-                            .get("selector")
-                            .and_then(Value::as_str)
-                            .and_then(|selector| selector.strip_prefix('#'))
-                            .and_then(|id| controls.iter().find(|entry| entry.id == id))
-                    })
-                    .or_else(|| {
-                        action.get("text").and_then(Value::as_str).and_then(|text| {
-                            controls
-                                .iter()
-                                .find(|entry| self.store.tr(entry.label).eq_ignore_ascii_case(text))
-                        })
-                    });
-                match target {
-                    Some(target) => {
-                        self.dispatch(target.action, window, cx);
-                        Ok(json!({"id": target.id}))
-                    }
-                    None => Err("Native control is unavailable"),
+            "click" => match resolve_click_control(
+                &action,
+                &controls,
+                self.last_ui_controls.as_ref(),
+                |label| self.store.tr(label),
+            ) {
+                Ok(target) => {
+                    self.dispatch(target.action, window, cx);
+                    Ok(json!({"id": target.id}))
                 }
-            }
-            "wait" => Ok(
-                json!({"waitedMs": action.get("ms").and_then(Value::as_u64).unwrap_or(300).min(5000)}),
-            ),
+                Err(error) => Err(error),
+            },
             _ => Err("This action is unavailable in the native shell"),
         };
 
         let snapshot = self.ui_snapshot(limit);
-        let wait_ms = outcome
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("waitedMs"))
-            .and_then(Value::as_u64);
         let payload = match outcome {
             Ok(result) => {
                 json!({"request_id": request_id, "ok": true, "result": result, "snapshot": snapshot})
@@ -1248,21 +1423,16 @@ impl UltraFastApp {
             }
         };
         self.store.spawn_backend(move |backend| async move {
-            if let Some(ms) = wait_ms {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-            }
             if let Err(error) = backend.ui_submit_command_result(payload).await {
                 tracing::warn!(%error, "failed to acknowledge native UI command");
             }
         });
     }
 
-    fn navigate(
-        &mut self,
-        action: &Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<Value, &'static str> {
+    fn resolve_navigate_target<'a>(
+        &self,
+        action: &'a Value,
+    ) -> Result<(AppAxis, &'a str, ControlAction), &'static str> {
         let axis = match action.get("axis").and_then(Value::as_str) {
             Some("music" | "ytm") => AppAxis::Music,
             Some("youtube" | "yt" | "cinema") => AppAxis::YouTube,
@@ -1277,9 +1447,10 @@ impl UltraFastApp {
             (AppAxis::Music, "home") => ControlAction::Music(MusicView::Home),
             (AppAxis::Music, "explore") => ControlAction::Music(MusicView::Explore),
             (AppAxis::Music, "discover") => ControlAction::Music(MusicView::Discover),
-            (AppAxis::Music, "library" | "liked" | "playlists" | "history") => {
-                ControlAction::Music(MusicView::Library)
-            }
+            (AppAxis::Music, "library") => ControlAction::Music(MusicView::Library),
+            (AppAxis::Music, "liked") => ControlAction::LibraryTab(LibraryTab::Liked),
+            (AppAxis::Music, "playlists") => ControlAction::LibraryTab(LibraryTab::Playlists),
+            (AppAxis::Music, "history") => ControlAction::LibraryTab(LibraryTab::History),
             (AppAxis::Music, "stage" | "lyrics") => ControlAction::Music(MusicView::Stage),
             (AppAxis::Music, "eq") => ControlAction::Music(MusicView::Eq),
             (AppAxis::Music, "search") => ControlAction::Music(MusicView::Search),
@@ -1292,8 +1463,7 @@ impl UltraFastApp {
             (AppAxis::YouTube, "search") => ControlAction::YouTube(YtView::Search),
             _ => return Err("Unknown native view"),
         };
-        self.dispatch(target, window, cx);
-        Ok(json!({"axis": axis, "view": view}))
+        Ok((axis, view, target))
     }
 
     fn visible_controls(&self) -> SmallVec<[Control; 16]> {
@@ -1317,7 +1487,7 @@ impl UltraFastApp {
         controls
     }
 
-    fn ui_snapshot(&self, limit: usize) -> Value {
+    fn ui_snapshot(&mut self, limit: usize) -> Value {
         let view = match self.store.axis {
             AppAxis::Music => match self.store.music_view {
                 MusicView::Home => "home",
@@ -1336,10 +1506,14 @@ impl UltraFastApp {
                 YtView::Search => "search",
             },
         };
-        let elements: Vec<_> = self
+        let captured: Vec<Control> = self
             .visible_controls()
             .iter()
             .take(limit)
+            .copied()
+            .collect();
+        let elements: Vec<_> = captured
+            .iter()
             .enumerate()
             .map(|(index, control)| {
                 let label = self.store.tr(control.label);
@@ -1347,6 +1521,8 @@ impl UltraFastApp {
                 "label": label, "text": label, "disabled": false, "dataset": {}})
             })
             .collect();
+        self.ui_snapshot_seq = self.ui_snapshot_seq.wrapping_add(1);
+        self.last_ui_controls = Some((self.ui_snapshot_seq, captured));
         let track = self
             .store
             .playback
@@ -1359,7 +1535,7 @@ impl UltraFastApp {
             .current_video
             .as_ref()
             .map(|video| (&video.title, &video.channel));
-        json!({"axis": self.store.axis, "view": view, "title": "UltraFastYT",
+        json!({"snapshotSeq": self.ui_snapshot_seq, "snapshot_seq": self.ui_snapshot_seq, "axis": self.store.axis, "view": view, "title": "UltraFastYT",
             "nowPlaying": track.or(video).map(|(title, artist)| json!({"title": title, "artist": artist})),
             "elements": elements})
     }
@@ -1451,15 +1627,6 @@ impl Render for UltraFastApp {
         if self.store.mini_mode {
             shell = shell.child(views::mini_player::render(self, window, cx));
         } else {
-            let pos_ms = self.store.playback_position_ms();
-            let playing = self.store.playback.status == PlaybackStatus::Playing;
-            let rate = self.store.playback.playback_rate;
-            if !window_hidden
-                && self.store.axis == AppAxis::YouTube
-                && self.store.yt_view == YtView::Cinema
-            {
-                self.video_engine.sync_clock(pos_ms, playing, rate, window);
-            }
             let main = match self.store.axis {
                 AppAxis::Music => views::music_view(self.store.music_view, self, window, cx),
                 AppAxis::YouTube => views::yt_view(self.store.yt_view, self, window, cx),
@@ -1488,13 +1655,12 @@ impl Render for UltraFastApp {
                                     .inset_0()
                                     .size_full()
                                     .object_fit(fit)
-                                    .opacity(
-                                        self.store
-                                            .config
-                                            .custom_theme
-                                            .wallpaper_alpha
-                                            .clamp(0.0, 1.0),
-                                    ),
+                                    .opacity(finite_clamped_alpha(
+                                        self.store.config.custom_theme.wallpaper_alpha,
+                                        0.0,
+                                        1.0,
+                                        rytm_core::CustomThemeConfig::default().wallpaper_alpha,
+                                    )),
                             )
                         })
                         .when(!self.store.fullscreen && !self.store.focus_mode, |view| {
@@ -1736,6 +1902,70 @@ pub(crate) fn set_topmost(_window: &Window, _topmost: bool) {
     }
 }
 
+fn resolve_click_control(
+    action: &Value,
+    visible: &[Control],
+    last_snapshot: Option<&(u64, Vec<Control>)>,
+    tr: impl Fn(Text) -> &'static str,
+) -> Result<Control, &'static str> {
+    if let Some(raw_seq) = action.get("snapshot_seq")
+        && !raw_seq.is_null()
+    {
+        let Some(expected_seq) = raw_seq.as_u64() else {
+            return Err("Invalid snapshot_seq");
+        };
+        let Some((captured_seq, _)) = last_snapshot else {
+            return Err("No UI snapshot captured; call snapshot first");
+        };
+        if expected_seq != *captured_seq {
+            return Err("Stale UI snapshot; capture a new snapshot");
+        }
+    }
+    if let Some(raw_ref) = action.get("ref").and_then(Value::as_u64) {
+        let Some((_, captured)) = last_snapshot else {
+            return Err("No UI snapshot captured; call snapshot first");
+        };
+        let Some(index) = raw_ref.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
+            return Err("Stale or invalid UI ref; capture a new snapshot");
+        };
+        let Some(captured_ctrl) = captured.get(index) else {
+            return Err("Stale or out-of-range UI ref; capture a new snapshot");
+        };
+        if visible.len() != captured.len()
+            && !captured[..=index].iter().enumerate().all(|(i, ctrl)| {
+                visible
+                    .get(i)
+                    .is_some_and(|c| c.id == ctrl.id && c.action == ctrl.action)
+            })
+        {
+            return Err("Stale UI ref; capture a new snapshot");
+        }
+        if !visible
+            .get(index)
+            .is_some_and(|c| c.id == captured_ctrl.id && c.action == captured_ctrl.action)
+        {
+            return Err("Stale UI ref; capture a new snapshot");
+        }
+        return Ok(*captured_ctrl);
+    }
+    if let Some(id) = action
+        .get("selector")
+        .and_then(Value::as_str)
+        .and_then(|selector| selector.strip_prefix('#'))
+        && let Some(ctrl) = visible.iter().find(|entry| entry.id == id)
+    {
+        return Ok(*ctrl);
+    }
+    if let Some(text) = action.get("text").and_then(Value::as_str)
+        && let Some(ctrl) = visible
+            .iter()
+            .find(|entry| tr(entry.label).eq_ignore_ascii_case(text))
+    {
+        return Ok(*ctrl);
+    }
+    Err("Native control is unavailable")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LruBudget, decode_wallpaper_render_image};
@@ -1810,7 +2040,7 @@ mod tests {
 
     #[test]
     fn decode_wallpaper_render_image_downscales_oversized_images_within_4k() {
-        let img = image::RgbaImage::from_pixel(4000, 3000, image::Rgba([0, 128, 255, 255]));
+        let img = image::RgbaImage::from_pixel(4000, 2000, image::Rgba([0, 128, 255, 255]));
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut png, image::ImageFormat::Png)
@@ -1820,5 +2050,160 @@ mod tests {
         let size = rendered.size(0);
         assert!(i32::from(size.width) <= 3840);
         assert!(i32::from(size.height) <= 2160);
+    }
+
+    #[test]
+    fn decode_wallpaper_render_image_rejects_above_decoded_byte_budget() {
+        let img = image::RgbaImage::from_pixel(4000, 3000, image::Rgba([0, 128, 255, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode oversized png");
+
+        assert!(decode_wallpaper_render_image(png.get_ref()).is_none());
+    }
+
+    #[test]
+    fn resolve_click_control_rejects_missing_or_stale_snapshot_refs() {
+        use super::{Control, ControlAction, resolve_click_control};
+        use crate::{i18n::Text, icons::IconName, state::MusicView};
+        use serde_json::json;
+
+        let home = Control::new(
+            "nav-home",
+            Text::Home,
+            IconName::House,
+            ControlAction::Music(MusicView::Home),
+        );
+        let search = Control::new(
+            "nav-search",
+            Text::Search,
+            IconName::Search,
+            ControlAction::Music(MusicView::Search),
+        );
+        let visible = [home, search];
+
+        assert!(resolve_click_control(&json!({"ref": 1}), &visible, None, |_| "Home").is_err());
+
+        let snapshot = (1_u64, vec![home, search]);
+        let resolved =
+            resolve_click_control(&json!({"ref": 1}), &visible, Some(&snapshot), |_| "Home")
+                .expect("matching ref");
+        assert_eq!(resolved.id, "nav-home");
+
+        let changed_visible = [search, home];
+        assert!(
+            resolve_click_control(
+                &json!({"ref": 1}),
+                &changed_visible,
+                Some(&snapshot),
+                |_| "Home"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_click_control(&json!({"ref": 9}), &visible, Some(&snapshot), |_| "Home")
+                .is_err()
+        );
+
+        // Negative or non-integer snapshot_seq is rejected rather than treated as omitted.
+        assert_eq!(
+            resolve_click_control(
+                &json!({"ref": 1, "snapshot_seq": -1}),
+                &visible,
+                Some(&snapshot),
+                |_| "Home"
+            )
+            .err(),
+            Some("Invalid snapshot_seq")
+        );
+        assert_eq!(
+            resolve_click_control(
+                &json!({"ref": 1, "snapshot_seq": "1"}),
+                &visible,
+                Some(&snapshot),
+                |_| "Home"
+            )
+            .err(),
+            Some("Invalid snapshot_seq")
+        );
+
+        // Stale snapshot_seq is rejected; matching snapshot_seq succeeds.
+        assert!(
+            resolve_click_control(
+                &json!({"ref": 1, "snapshot_seq": 99}),
+                &visible,
+                Some(&snapshot),
+                |_| "Home"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_click_control(
+                &json!({"ref": 1, "snapshot_seq": 1}),
+                &visible,
+                Some(&snapshot),
+                |_| "Home"
+            )
+            .expect("matching snapshot_seq")
+            .id,
+            "nav-home"
+        );
+
+        // Length mismatch where an earlier prefix entry changed is rejected even if target index matches.
+        let shifted_visible = [search, search];
+        let longer_snapshot = (2_u64, vec![home, search, home]);
+        assert!(
+            resolve_click_control(
+                &json!({"ref": 2, "snapshot_seq": 2}),
+                &shifted_visible,
+                Some(&longer_snapshot),
+                |_| "Search"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_click_control_rejects_stale_ref_when_control_action_changes() {
+        use super::{Control, ControlAction, resolve_click_control};
+        use crate::{i18n::Text, icons::IconName};
+        use serde_json::json;
+
+        let auth_sign_in = Control::new(
+            "auth",
+            Text::SignIn,
+            IconName::CircleUser,
+            ControlAction::Auth(false),
+        );
+        let auth_sign_out = Control::new(
+            "auth",
+            Text::SwitchAccount,
+            IconName::CircleUser,
+            ControlAction::Auth(true),
+        );
+        let snapshot = (1_u64, vec![auth_sign_in]);
+        let visible_after_auth = [auth_sign_out];
+
+        assert!(
+            resolve_click_control(
+                &json!({"ref": 1, "snapshot_seq": 1}),
+                &visible_after_auth,
+                Some(&snapshot),
+                |_| "Sign out",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn finite_clamped_alpha_handles_nan_and_infinity() {
+        use super::finite_clamped_alpha;
+
+        assert_eq!(finite_clamped_alpha(f32::NAN, 0.35, 1.0, 0.8), 0.8);
+        assert_eq!(finite_clamped_alpha(f32::INFINITY, 0.0, 1.0, 0.5), 0.5);
+        assert_eq!(finite_clamped_alpha(f32::NEG_INFINITY, 0.0, 1.0, 0.5), 0.5);
+        assert_eq!(finite_clamped_alpha(0.1, 0.35, 1.0, 0.8), 0.35);
+        assert_eq!(finite_clamped_alpha(1.5, 0.0, 1.0, 0.5), 1.0);
     }
 }

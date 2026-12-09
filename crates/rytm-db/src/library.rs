@@ -98,8 +98,8 @@ impl LibraryDb {
         tx.execute(
             "INSERT INTO liked_tracks
                 (id, title, artist, artist_id, album, album_id, duration_ms,
-                 thumbnail_url, is_explicit, source, liked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 thumbnail_url, is_explicit, source, liked_at, local_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 track.id,
                 track.title,
@@ -111,7 +111,8 @@ impl LibraryDb {
                 track.thumbnail_url,
                 track.is_explicit,
                 source_to_str(track.source),
-                now_iso()
+                now_iso(),
+                track.local_path
             ],
         )?;
         tx.commit()?;
@@ -134,7 +135,7 @@ impl LibraryDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, title, artist, artist_id, album, album_id, duration_ms,
-                    thumbnail_url, is_explicit, source
+                    thumbnail_url, is_explicit, source, local_path
              FROM liked_tracks
              ORDER BY liked_at DESC, rowid DESC",
         )?;
@@ -1135,7 +1136,7 @@ fn liked_row_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Track, String)>
             is_liked: true,
             is_cached: false,
             source: MediaSource::default(),
-            local_path: None,
+            local_path: row.get(10)?,
         },
         row.get(9)?,
     ))
@@ -1223,6 +1224,21 @@ mod tests {
         assert!(!db.toggle_like(&t)?);
         assert!(!db.is_liked("abc")?);
         assert!(db.list_liked()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn liked_local_track_round_trips_local_path() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let mut t = track("local:song.flac", "Local Song", "Local Artist");
+        t.source = MediaSource::Local;
+        t.local_path = Some("M:\\Music\\song.flac".to_string());
+
+        assert!(db.toggle_like(&t)?);
+        let liked = db.list_liked()?;
+        assert_eq!(liked.len(), 1);
+        assert_eq!(liked[0].source, MediaSource::Local);
+        assert_eq!(liked[0].local_path.as_deref(), Some("M:\\Music\\song.flac"));
         Ok(())
     }
 

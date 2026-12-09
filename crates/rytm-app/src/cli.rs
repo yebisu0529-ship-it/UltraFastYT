@@ -296,25 +296,28 @@ pub enum QueueCliAction {
     Clear,
 }
 
-/// Browser-Use UI control subcommands (`rytm ui ...`).
+/// UI control subcommands (`rytm ui ...`) for the active desktop or web window.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum UiCliAction {
-    /// Capture an interactive DOM snapshot with numeric `ref` IDs.
+    /// Capture an interactive UI snapshot with numeric `ref` IDs (`snapshot`, `click`, `navigate`, `wait` in native GPUI; `type`/`select`/`scroll` require web DOM).
     Snapshot {
         /// Maximum interactive elements to include (1..=500).
         #[arg(long, default_value_t = 120)]
         max_elements: usize,
     },
-    /// Click a visible interactive UI element by `ref` or CSS selector.
+    /// Click a visible interactive UI element by `ref`, `#id` selector, or label text.
     Click {
-        /// Numeric `data-ai-ref` from `rytm ui snapshot`.
+        /// Numeric `ref` from `rytm ui snapshot`.
         #[arg(long)]
         r#ref: Option<u32>,
-        /// CSS selector fallback when `--ref` is omitted.
+        /// Optional snapshot sequence from `rytm ui snapshot` to reject stale refs.
+        #[arg(long)]
+        snapshot_seq: Option<u64>,
+        /// `#id` (native GPUI) or CSS selector (web DOM) fallback when `--ref` is omitted.
         #[arg(long)]
         selector: Option<String>,
     },
-    /// Type text into an input element by `ref` or CSS selector.
+    /// Type text into an input element by `ref` or CSS selector (web DOM only).
     Type {
         /// Numeric `data-ai-ref` from `rytm ui snapshot`.
         #[arg(long)]
@@ -328,7 +331,7 @@ pub enum UiCliAction {
         #[arg(long)]
         submit: bool,
     },
-    /// Choose an option in a `<select>` element by `ref` or CSS selector.
+    /// Choose an option in a `<select>` element by `ref` or CSS selector (web DOM only).
     Select {
         /// Numeric `data-ai-ref` from `rytm ui snapshot`.
         #[arg(long)]
@@ -339,7 +342,7 @@ pub enum UiCliAction {
         /// Option value (or label fallback) to select.
         value: String,
     },
-    /// Scroll the active view or a target container vertically.
+    /// Scroll the active view or a target container vertically (web DOM only).
     Scroll {
         /// Vertical scroll delta in pixels.
         #[arg(long, default_value_t = 400, allow_hyphen_values = true)]
@@ -350,7 +353,7 @@ pub enum UiCliAction {
     },
     /// Navigate to a UI view and/or switch the active axis.
     Navigate {
-        /// Target view/tab identifier (e.g. `home`, `search`, `library`).
+        /// Target view/tab identifier (e.g. `home`, `search`, `library`, `liked`, `playlists`, `history`).
         #[arg(long)]
         view: Option<String>,
         /// Target axis (`music` or `youtube`).
@@ -1199,9 +1202,16 @@ pub(crate) fn build_ui_command_payload(action: &UiCliAction) -> Result<Value, St
                 json!((*max_elements).clamp(1, 500)),
             );
         }
-        UiCliAction::Click { r#ref, selector } => {
+        UiCliAction::Click {
+            r#ref,
+            snapshot_seq,
+            selector,
+        } => {
             insert_element_target(&mut map, *r#ref, selector.as_deref(), "click")?;
             map.insert("type".to_string(), json!("click"));
+            if let Some(seq) = snapshot_seq {
+                map.insert("snapshot_seq".to_string(), json!(seq));
+            }
         }
         UiCliAction::Type {
             r#ref,
@@ -1781,6 +1791,7 @@ mod tests {
             Some(CliCommand::Ui {
                 action: UiCliAction::Click {
                     r#ref: Some(3),
+                    snapshot_seq: None,
                     selector: None
                 }
             })
@@ -1877,6 +1888,7 @@ mod tests {
 
         let click = build_ui_command_payload(&UiCliAction::Click {
             r#ref: Some(3),
+            snapshot_seq: None,
             selector: None,
         })
         .expect("click payload");
@@ -1904,6 +1916,7 @@ mod tests {
 
         assert!(build_ui_command_payload(&UiCliAction::Click {
             r#ref: None,
+            snapshot_seq: None,
             selector: None,
         })
         .is_err());
@@ -1945,6 +1958,7 @@ mod tests {
                 &dir,
                 &UiCliAction::Click {
                     r#ref: Some(2),
+                    snapshot_seq: None,
                     selector: None,
                 },
                 json,
@@ -1957,6 +1971,7 @@ mod tests {
                     &dir,
                     &UiCliAction::Click {
                         r#ref: Some(1),
+                        snapshot_seq: None,
                         selector: None
                     },
                     json
@@ -1968,6 +1983,36 @@ mod tests {
         server.abort();
         let _ = server.await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ui_click_parses_and_emits_snapshot_seq() {
+        let parsed = CliArgs::try_parse_from([
+            "rytm",
+            "ui",
+            "click",
+            "--ref",
+            "2",
+            "--snapshot-seq",
+            "7",
+        ])
+        .expect("ui click with snapshot-seq");
+        let Some(CliCommand::Ui { action }) = parsed.command else {
+            panic!("expected Ui command");
+        };
+        assert_eq!(
+            action,
+            UiCliAction::Click {
+                r#ref: Some(2),
+                snapshot_seq: Some(7),
+                selector: None,
+            }
+        );
+        let payload = build_ui_command_payload(&action).expect("click payload with snapshot_seq");
+        assert_eq!(
+            payload,
+            json!({ "type": "click", "ref": 2, "snapshot_seq": 7 })
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    io::Cursor,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -11,11 +12,15 @@ use futures::AsyncReadExt;
 use futures_util::future::BoxFuture;
 use gpui::http_client::{AsyncBody, HttpClient, RedirectPolicy, RequestTimeout, Url};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use image::ImageFormat;
 use parking_lot::Mutex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::Semaphore};
 
-const MAX_BYTES: usize = 96 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENCODED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_EXTERNAL_FETCHES: usize = 8;
 const MAX_ENTRIES: usize = 512;
 static USER_AGENT: HeaderValue = HeaderValue::from_static(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -109,6 +114,9 @@ pub struct RytmHttpClient {
     local_http: reqwest::Client,
     allowed_local_origin: Option<String>,
     cache: Arc<Mutex<ImageCache>>,
+    fetch_semaphore: Arc<Semaphore>,
+    #[cfg(test)]
+    allow_loopback_external_for_test: bool,
 }
 
 impl RytmHttpClient {
@@ -128,7 +136,33 @@ impl RytmHttpClient {
             external_no_redirects,
             local_http,
             allowed_local_origin,
-            cache: Arc::new(Mutex::new(ImageCache::new(MAX_BYTES, MAX_ENTRIES))),
+            cache: Arc::new(Mutex::new(ImageCache::new(MAX_CACHE_BYTES, MAX_ENTRIES))),
+            fetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_FETCHES)),
+            #[cfg(test)]
+            allow_loopback_external_for_test: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn new_for_external_test(runtime: Handle) -> Result<Self> {
+        let external_http = client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let external_no_redirects = client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let local_http = client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            runtime,
+            external_http,
+            external_no_redirects,
+            local_http,
+            allowed_local_origin: None,
+            cache: Arc::new(Mutex::new(ImageCache::new(MAX_CACHE_BYTES, MAX_ENTRIES))),
+            fetch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_FETCHES)),
+            allow_loopback_external_for_test: true,
         })
     }
 
@@ -152,7 +186,12 @@ impl RytmHttpClient {
         let url = Url::parse(&parts.uri.to_string())?;
         let is_local_origin = self.is_bound_local(&url);
         if !is_local_origin {
+            #[cfg(not(test))]
             validate_external_url(&url)?;
+            #[cfg(test)]
+            if !self.allow_loopback_external_for_test {
+                validate_external_url(&url)?;
+            }
         }
         let redirects = parts
             .extensions
@@ -180,12 +219,25 @@ impl RytmHttpClient {
         *request.timeout_mut() = Some(timeout);
         if request_body {
             let mut bytes = Vec::new();
-            body.take(MAX_BYTES as u64 + 1)
+            body.take(MAX_REQUEST_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)
                 .await?;
-            ensure!(bytes.len() <= MAX_BYTES, "GPUI HTTP request exceeds 64 MiB");
+            ensure!(
+                bytes.len() <= MAX_REQUEST_BYTES,
+                "GPUI HTTP request exceeds 64 MiB"
+            );
             *request.body_mut() = Some(bytes.into());
         }
+        let _permit = if !is_local_origin {
+            Some(
+                self.fetch_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("GPUI HTTP fetch semaphore closed"))?,
+            )
+        } else {
+            None
+        };
         let client = if is_local_origin {
             &self.local_http
         } else if redirects == RedirectPolicy::FollowAll {
@@ -196,7 +248,7 @@ impl RytmHttpClient {
         let response = client.execute(request).await?;
         let status = response.status();
         let version = response.version();
-        let headers = response.headers().clone();
+        let mut headers = response.headers().clone();
         let can_store = cacheable
             && status == StatusCode::OK
             && !headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
@@ -206,7 +258,21 @@ impl RytmHttpClient {
                         .any(|directive| text.to_ascii_lowercase().contains(directive))
                 })
             });
-        let bytes = read_response(response).await?;
+        let max_response_bytes = if is_local_origin {
+            MAX_CACHE_BYTES
+        } else {
+            MAX_ENCODED_RESPONSE_BYTES
+        };
+        let mut bytes = read_response(response, max_response_bytes).await?;
+        if !is_local_origin && status.is_success() {
+            let (sanitized, updated_headers) = tokio::task::spawn_blocking(move || {
+                let bytes = validate_and_sanitize_image_bytes(bytes, &mut headers)?;
+                Ok::<_, anyhow::Error>((bytes, headers))
+            })
+            .await??;
+            bytes = sanitized;
+            headers = updated_headers;
+        }
         if can_store {
             self.cache.lock().insert(
                 url,
@@ -255,20 +321,423 @@ fn redirect_policy(limit: usize) -> reqwest::redirect::Policy {
     })
 }
 
-async fn read_response(mut response: reqwest::Response) -> Result<Bytes> {
-    ensure!(
-        response.content_length().unwrap_or_default() <= MAX_BYTES as u64,
-        "GPUI HTTP response exceeds 64 MiB"
-    );
+async fn read_response(mut response: reqwest::Response, max_bytes: usize) -> Result<Bytes> {
+    if let Some(content_length) = response.content_length() {
+        ensure!(
+            content_length <= max_bytes as u64,
+            "GPUI HTTP response Content-Length {content_length} exceeds {max_bytes} bytes"
+        );
+    }
     let mut bytes = BytesMut::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
-            bytes.len() + chunk.len() <= MAX_BYTES,
-            "GPUI HTTP response exceeds 64 MiB"
+            bytes.len() + chunk.len() <= max_bytes,
+            "GPUI HTTP response exceeds {max_bytes} bytes"
         );
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes.freeze())
+}
+
+const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SVG_DIM: f64 = 2048.0;
+const MAX_SVG_AREA: f64 = 2_000_000.0;
+const MAX_SVG_DEPTH: usize = 32;
+const MAX_SVG_NODES: usize = 4_096;
+const MAX_SVG_ISOLATED_LAYERS: usize = 16;
+
+struct SvgTreeBudget {
+    nodes: usize,
+    isolated_layers: usize,
+}
+
+fn validate_svg_paint(paint: &resvg::usvg::Paint) -> Result<()> {
+    if matches!(paint, resvg::usvg::Paint::Pattern(_)) {
+        bail!("SVG pattern paints are not allowed");
+    }
+    Ok(())
+}
+
+fn resvg_max_filter_bbox(width: u32, height: u32) -> resvg::tiny_skia::IntRect {
+    resvg::tiny_skia::IntRect::from_xywh(
+        i32::try_from(width).unwrap_or(i32::MAX).saturating_mul(-2),
+        i32::try_from(height).unwrap_or(i32::MAX).saturating_mul(-2),
+        width.saturating_mul(5),
+        height.saturating_mul(5),
+    )
+    .unwrap_or_else(|| {
+        resvg::tiny_skia::IntRect::from_ltrb(i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2)
+            .unwrap()
+    })
+}
+
+fn fit_to_int_rect(
+    r: resvg::tiny_skia::IntRect,
+    bounds: resvg::tiny_skia::IntRect,
+) -> Option<resvg::tiny_skia::IntRect> {
+    resvg::tiny_skia::IntRect::from_ltrb(
+        r.left().max(bounds.left()),
+        r.top().max(bounds.top()),
+        r.right().min(bounds.right()),
+        r.bottom().min(bounds.bottom()),
+    )
+}
+
+fn validate_svg_clip_children(
+    parent: &resvg::usvg::Group,
+    transform: resvg::tiny_skia::Transform,
+    depth: usize,
+    budget: &mut SvgTreeBudget,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_SVG_DEPTH,
+        "SVG clipPath nesting exceeds safe depth"
+    );
+    for node in parent.children() {
+        budget.nodes += 1;
+        ensure!(
+            budget.nodes <= MAX_SVG_NODES,
+            "SVG node count exceeds {MAX_SVG_NODES}"
+        );
+        match node {
+            resvg::usvg::Node::Path(path) => {
+                if let Some(fill) = path.fill() {
+                    validate_svg_paint(fill.paint())?;
+                }
+                if let Some(stroke) = path.stroke() {
+                    validate_svg_paint(stroke.paint())?;
+                }
+            }
+            resvg::usvg::Node::Text(text) => {
+                validate_svg_clip_children(text.flattened(), transform, depth + 1, budget)?;
+            }
+            resvg::usvg::Node::Group(group) => {
+                let next_transform = transform.pre_concat(group.transform());
+                if let Some(child_clip) = group.clip_path() {
+                    // Mirror resvg::clip::clip_group: allocates a full pixmap before clipping.
+                    budget.isolated_layers += 1;
+                    ensure!(
+                        budget.isolated_layers <= MAX_SVG_ISOLATED_LAYERS,
+                        "SVG isolated layer count exceeds {MAX_SVG_ISOLATED_LAYERS}"
+                    );
+                    validate_svg_clip_children(group, next_transform, depth + 1, budget)?;
+                    validate_svg_clip_path(child_clip, next_transform, depth + 1, budget)?;
+                } else {
+                    validate_svg_clip_children(group, next_transform, depth + 1, budget)?;
+                }
+            }
+            resvg::usvg::Node::Image(_) => {
+                bail!("embedded SVG images are not allowed");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_svg_clip_path(
+    clip: &resvg::usvg::ClipPath,
+    transform: resvg::tiny_skia::Transform,
+    depth: usize,
+    budget: &mut SvgTreeBudget,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_SVG_DEPTH,
+        "SVG clipPath nesting exceeds safe depth"
+    );
+    budget.isolated_layers += 1;
+    ensure!(
+        budget.isolated_layers <= MAX_SVG_ISOLATED_LAYERS,
+        "SVG isolated layer count exceeds {MAX_SVG_ISOLATED_LAYERS}"
+    );
+    validate_svg_clip_children(
+        clip.root(),
+        transform.pre_concat(clip.transform()),
+        depth + 1,
+        budget,
+    )?;
+    if let Some(nested) = clip.clip_path() {
+        validate_svg_clip_path(nested, transform, depth + 1, budget)?;
+    }
+    Ok(())
+}
+
+fn validate_svg_mask(
+    mask: &resvg::usvg::Mask,
+    transform: resvg::tiny_skia::Transform,
+    max_bbox: resvg::tiny_skia::IntRect,
+    depth: usize,
+    budget: &mut SvgTreeBudget,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_SVG_DEPTH,
+        "SVG mask nesting exceeds safe depth"
+    );
+    if mask.root().children().is_empty() {
+        return Ok(());
+    }
+    budget.isolated_layers += 1;
+    ensure!(
+        budget.isolated_layers <= MAX_SVG_ISOLATED_LAYERS,
+        "SVG isolated layer count exceeds {MAX_SVG_ISOLATED_LAYERS}"
+    );
+    validate_svg_group(mask.root(), transform, max_bbox, depth + 1, budget)?;
+    if let Some(nested) = mask.mask() {
+        validate_svg_mask(nested, transform, max_bbox, depth + 1, budget)?;
+    }
+    Ok(())
+}
+
+fn validate_svg_group(
+    group: &resvg::usvg::Group,
+    transform: resvg::tiny_skia::Transform,
+    max_bbox: resvg::tiny_skia::IntRect,
+    depth: usize,
+    budget: &mut SvgTreeBudget,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_SVG_DEPTH,
+        "SVG group nesting exceeds safe depth"
+    );
+    ensure!(group.filters().is_empty(), "SVG filters are not allowed");
+
+    let next_transform = transform.pre_concat(group.transform());
+    let active_transform = if group.should_isolate() {
+        budget.isolated_layers += 1;
+        ensure!(
+            budget.isolated_layers <= MAX_SVG_ISOLATED_LAYERS,
+            "SVG isolated layer count exceeds {MAX_SVG_ISOLATED_LAYERS}"
+        );
+        let Some(bbox) = group.layer_bounding_box().transform(next_transform) else {
+            bail!("SVG isolated layer has unrepresentable bounds");
+        };
+        ensure!(
+            bbox.x().is_finite()
+                && bbox.y().is_finite()
+                && bbox.width().is_finite()
+                && bbox.height().is_finite(),
+            "SVG isolated layer has non-finite bounds"
+        );
+        let x = i32::try_from(bbox.x().floor() as i64)
+            .ok()
+            .and_then(|v| v.checked_sub(2))
+            .ok_or_else(|| anyhow::anyhow!("SVG isolated layer x bound out of range"))?;
+        let y = i32::try_from(bbox.y().floor() as i64)
+            .ok()
+            .and_then(|v| v.checked_sub(2))
+            .ok_or_else(|| anyhow::anyhow!("SVG isolated layer y bound out of range"))?;
+        let w_u32 = u32::try_from(bbox.width().ceil() as i64)
+            .ok()
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| anyhow::anyhow!("SVG isolated layer width out of range"))?;
+        let h_u32 = u32::try_from(bbox.height().ceil() as i64)
+            .ok()
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| anyhow::anyhow!("SVG isolated layer height out of range"))?;
+        let raw_ibbox = resvg::tiny_skia::IntRect::from_xywh(x, y, w_u32, h_u32)
+            .ok_or_else(|| anyhow::anyhow!("SVG isolated layer integer bounds overflow"))?;
+        let Some(ibbox) = fit_to_int_rect(raw_ibbox, max_bbox) else {
+            // Mirror resvg::render_layer: out-of-bounds isolated layers return before allocation.
+            return Ok(());
+        };
+        let layer_w = ibbox.width();
+        let layer_h = ibbox.height();
+        ensure!(
+            layer_w <= MAX_SVG_DIM as u32
+                && layer_h <= MAX_SVG_DIM as u32
+                && u64::from(layer_w).saturating_mul(u64::from(layer_h)) <= MAX_SVG_AREA as u64,
+            "SVG isolated layer dimensions {layer_w}x{layer_h} exceed safe bounds"
+        );
+        let mut dx = bbox.x();
+        let mut dy = bbox.y();
+        dx -= bbox.x() - ibbox.x() as f32;
+        dy -= bbox.y() - ibbox.y() as f32;
+        resvg::tiny_skia::Transform::from_translate(-dx, -dy).pre_concat(next_transform)
+    } else {
+        next_transform
+    };
+
+    if let Some(clip) = group.clip_path() {
+        validate_svg_clip_path(clip, active_transform, depth + 1, budget)?;
+    }
+    if let Some(mask) = group.mask() {
+        validate_svg_mask(mask, active_transform, max_bbox, depth + 1, budget)?;
+    }
+
+    for node in group.children() {
+        budget.nodes += 1;
+        ensure!(
+            budget.nodes <= MAX_SVG_NODES,
+            "SVG node count exceeds {MAX_SVG_NODES}"
+        );
+        match node {
+            resvg::usvg::Node::Group(child) => {
+                validate_svg_group(child, active_transform, max_bbox, depth + 1, budget)?;
+            }
+            resvg::usvg::Node::Path(path) => {
+                if let Some(fill) = path.fill() {
+                    validate_svg_paint(fill.paint())?;
+                }
+                if let Some(stroke) = path.stroke() {
+                    validate_svg_paint(stroke.paint())?;
+                }
+            }
+            resvg::usvg::Node::Image(_) => {
+                bail!("embedded SVG images are not allowed");
+            }
+            resvg::usvg::Node::Text(text) => {
+                validate_svg_group(
+                    text.flattened(),
+                    active_transform,
+                    max_bbox,
+                    depth + 1,
+                    budget,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_svg_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(!bytes.is_empty(), "empty SVG payload");
+    ensure!(
+        bytes.len() <= MAX_SVG_BYTES,
+        "SVG payload {} bytes exceeds {} bytes",
+        bytes.len(),
+        MAX_SVG_BYTES
+    );
+    ensure!(
+        !(bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b),
+        "compressed SVGZ payload is not allowed"
+    );
+    let options = resvg::usvg::Options {
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &options)
+        .map_err(|err| anyhow::anyhow!("invalid SVG payload: {err}"))?;
+    let size = tree.size();
+    let w = f64::from(size.width());
+    let h = f64::from(size.height());
+    ensure!(
+        w.is_finite()
+            && h.is_finite()
+            && w > 0.0
+            && h > 0.0
+            && w <= MAX_SVG_DIM
+            && h <= MAX_SVG_DIM
+            && w * h <= MAX_SVG_AREA,
+        "SVG dimensions {w}x{h} exceed safe bounds"
+    );
+    let px_w = (size.width().ceil() as u32).clamp(1, MAX_SVG_DIM as u32);
+    let px_h = (size.height().ceil() as u32).clamp(1, MAX_SVG_DIM as u32);
+    ensure!(
+        u64::from(px_w).saturating_mul(u64::from(px_h)) <= MAX_SVG_AREA as u64,
+        "SVG raster dimensions {px_w}x{px_h} exceed safe pixel area"
+    );
+
+    let mut budget = SvgTreeBudget {
+        nodes: 0,
+        isolated_layers: 0,
+    };
+    validate_svg_group(
+        tree.root(),
+        resvg::tiny_skia::Transform::default(),
+        resvg_max_filter_bbox(px_w, px_h),
+        0,
+        &mut budget,
+    )?;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px_w, px_h)
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate SVG pixmap ({px_w}x{px_h})"))?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::default(),
+        &mut pixmap.as_mut(),
+    );
+
+    let mut rgba_bytes = Vec::with_capacity(pixmap.pixels().len() * 4);
+    for pixel in pixmap.pixels() {
+        let c = pixel.demultiply();
+        rgba_bytes.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    let rgba = image::RgbaImage::from_raw(px_w, px_h, rgba_bytes)
+        .ok_or_else(|| anyhow::anyhow!("invalid rasterized SVG pixel buffer"))?;
+    let mut sanitized = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut sanitized), ImageFormat::Png)?;
+    Ok(sanitized)
+}
+
+fn finish_sanitized_png(headers: &mut HeaderMap, sanitized: Vec<u8>) -> Bytes {
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    if let Ok(len_val) = HeaderValue::from_str(&sanitized.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    Bytes::from(sanitized)
+}
+
+fn is_potentially_animated_raster(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    // Animated WebP carries an `ANIM` or `ANMF` RIFF chunk.
+    if bytes.len() >= 12
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && (bytes.windows(4).any(|w| w == b"ANIM") || bytes.windows(4).any(|w| w == b"ANMF"))
+    {
+        return true;
+    }
+    // Animated PNG (APNG) carries an `acTL` chunk before `IDAT`.
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.windows(4).any(|w| w == b"acTL") {
+        return true;
+    }
+    false
+}
+
+/// Pre-validate external raster image responses against dimension/allocation
+/// bounds and collapse potentially animated rasters (GIF/APNG/animated WebP)
+/// to a single-frame PNG before GPUI's decoder sees them.
+///
+/// External SVG payloads are parsed and rasterized to bounded PNGs from the
+/// validated `usvg::Tree` so GPUI never reparses untrusted external SVG bytes;
+/// unrecognized non-image payloads are rejected.
+pub fn validate_and_sanitize_image_bytes(bytes: Bytes, headers: &mut HeaderMap) -> Result<Bytes> {
+    ensure!(!bytes.is_empty(), "empty external image response");
+    if image::guess_format(&bytes).is_ok() {
+        let rgba = crate::image_hq::decode_bounded_rgba(
+            &bytes,
+            crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
+            crate::image_hq::DEFAULT_MAX_IMAGE_DIM,
+            crate::image_hq::DEFAULT_MAX_DECODED_BYTES,
+        )
+        .map_err(anyhow::Error::msg)?;
+
+        if is_potentially_animated_raster(&bytes) {
+            let mut sanitized = Vec::new();
+            rgba.write_to(&mut Cursor::new(&mut sanitized), ImageFormat::Png)?;
+            return Ok(finish_sanitized_png(headers, sanitized));
+        }
+
+        return Ok(bytes);
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let is_image_content_type = content_type.is_some_and(|ct| {
+        let lower = ct.to_ascii_lowercase();
+        lower.starts_with("image/") && !lower.contains("svg")
+    });
+    if is_image_content_type {
+        bail!("image content-type with unrecognized or corrupt image payload");
+    }
+
+    let sanitized = sanitize_svg_to_png(&bytes)?;
+    Ok(finish_sanitized_png(headers, sanitized))
 }
 
 impl HttpClient for RytmHttpClient {
@@ -688,5 +1157,392 @@ mod tests {
             video_thumb_url("https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg", 2.0).as_deref(),
             Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
         );
+    }
+
+    fn assert_svg_sanitized_to_png(
+        raw: &'static [u8],
+        expected_dims: (u32, u32),
+    ) -> image::RgbaImage {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/svg+xml"),
+        );
+        let out = validate_and_sanitize_image_bytes(Bytes::from_static(raw), &mut headers)
+            .expect("valid SVG should sanitize to PNG");
+        assert_eq!(image::guess_format(&out).ok(), Some(ImageFormat::Png));
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(out.len().to_string().as_str())
+        );
+        assert!(!out.starts_with(b"<svg"));
+        let decoded = image::load_from_memory_with_format(&out, ImageFormat::Png)
+            .expect("decode sanitized SVG PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), expected_dims);
+        decoded
+    }
+
+    #[test]
+    fn validate_and_sanitize_image_bytes_checks_raster_and_rasterizes_svg() {
+        assert_svg_sanitized_to_png(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"></svg>",
+            (24, 24),
+        );
+        assert_svg_sanitized_to_png(b"<svg width=\"128\" height=\"128\"></svg>", (128, 128));
+
+        let rect_img = assert_svg_sanitized_to_png(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#ff0000\"/></svg>",
+            (16, 16),
+        );
+        assert_eq!(rect_img.get_pixel(8, 8).0, [255, 0, 0, 255]);
+
+        // Content-sized SVG without width, height, or viewBox calculates bounds from visible geometry and never forwards raw SVG bytes to GPUI.
+        let content_sized = assert_svg_sanitized_to_png(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"10\" fill=\"#00ff00\"/><text font-size=\"3000\">hi</text><image href=\"file:///nonexistent.png\" width=\"4000\" height=\"4000\"/></svg>",
+            (20, 10),
+        );
+        assert_eq!(content_sized.get_pixel(10, 5).0, [0, 255, 0, 255]);
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let mut png_headers = HeaderMap::new();
+        png_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+        let validated =
+            validate_and_sanitize_image_bytes(Bytes::from(png_bytes.clone()), &mut png_headers)
+                .unwrap();
+        assert_eq!(validated.as_ref(), png_bytes.as_slice());
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+        assert!(
+            validate_and_sanitize_image_bytes(Bytes::from_static(b"corrupt"), &mut bad_headers)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_and_sanitize_image_bytes_rejects_mislabeled_raster_and_oversized_svg() {
+        // Oversized PNG mislabelled as image/svg+xml must still run raster bounds and be rejected.
+        let mut oversized_png = Vec::new();
+        // Minimal valid PNG IHDR claiming 8192x8192 RGBA (exceeds DEFAULT_MAX_IMAGE_DIM).
+        oversized_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&8192u32.to_be_bytes());
+        ihdr.extend_from_slice(&8192u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        oversized_png.extend_from_slice(&13u32.to_be_bytes());
+        oversized_png.extend_from_slice(&ihdr);
+        oversized_png.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut svg_headers = HeaderMap::new();
+        svg_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/svg+xml"),
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(Bytes::from(oversized_png), &mut svg_headers)
+                .is_err()
+        );
+
+        // Non-SVG body claiming image/svg+xml must be rejected.
+        assert!(
+            validate_and_sanitize_image_bytes(Bytes::from_static(b"not an svg"), &mut svg_headers)
+                .is_err()
+        );
+
+        // Genuine oversized SVGs must be rejected.
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(b"<svg width=\"8192\" height=\"8192\"></svg>"),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(b"<svg viewBox=\"0 0 8192 8192\"></svg>"),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+
+        // Percentage / default-sized SVGs rasterize cleanly to usvg's bounded 100x100 default_size PNG.
+        assert_svg_sanitized_to_png(b"<svg width=\"100%\" height=\"100%\"></svg>", (100, 100));
+        assert_svg_sanitized_to_png(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+            (100, 100),
+        );
+
+        // Mixed-case duplicate attributes, physical units > 2048px, and SVGZ must be rejected.
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg WIDTH=\"16\" HEIGHT=\"16\" width=\"8192\" height=\"8192\"></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        // CSS <style> width/height on root <svg> is ignored by usvg, producing a bounded 100x100 PNG.
+        assert_svg_sanitized_to_png(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><style>svg { width: 8192px; height: 8192px; }</style></svg>",
+            (100, 100),
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(b"<svg width=\"100in\" height=\"100in\"></svg>"),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+
+        // Content-sized oversized geometry, <pattern> fills/strokes, oversized isolated group layers, and <filter>s must be rejected before rendering.
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"4000\" height=\"4000\"/></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><pattern id=\"p\" width=\"20000\" height=\"20000\" patternUnits=\"userSpaceOnUse\"><rect width=\"10\" height=\"10\" fill=\"#f00\"/></pattern></defs><rect width=\"16\" height=\"16\" fill=\"url(#p)\"/></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><pattern id=\"p\" width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"4\" height=\"4\" fill=\"#f00\"/></pattern></defs><rect width=\"16\" height=\"16\" fill=\"none\" stroke=\"url(#p)\"/></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\"><g opacity=\"0.5\"><rect x=\"-1500\" y=\"-1500\" width=\"4000\" height=\"4000\" fill=\"#f00\"/></g></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        // Nested isolated group shifted by its parent layer origin must still enforce the inner layer cap:
+        // outer (2800..4800) clips to 202x504 (safe), while shifted inner (2000) stays 2004x504 (passes)
+        // vs shifted inner (2200) becoming 2204x504 (> 2048, whereas unshifted would clip to 202x504 and pass).
+        assert_svg_sanitized_to_png(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\"><g opacity=\"0.5\"><g opacity=\"0.5\"><rect x=\"2800\" y=\"0\" width=\"2000\" height=\"500\" fill=\"#f00\"/></g></g></svg>",
+            (1000, 1000),
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1000\"><g opacity=\"0.5\"><g opacity=\"0.5\"><rect x=\"2800\" y=\"0\" width=\"2200\" height=\"500\" fill=\"#f00\"/></g></g></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        // Out-of-bounds clipPath children wrapped by usvg with their own clip-path still hit
+        // clip_group / clip_path layer budget caps without fit_to_int_rect early-return.
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><defs><clipPath id=\"leaf\"><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\"/></clipPath><clipPath id=\"c1\"><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/><rect x=\"50000\" y=\"50000\" width=\"8\" height=\"8\" clip-path=\"url(#leaf)\"/></clipPath></defs><rect width=\"64\" height=\"64\" fill=\"#0f0\" clip-path=\"url(#c1)\"/></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        // Unrepresentable / overflowing isolated group bounds must be rejected explicitly.
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><g opacity=\"0.5\" transform=\"scale(1e38)\"><rect width=\"10\" height=\"10\" fill=\"#f00\"/></g></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><filter id=\"f\"><feGaussianBlur stdDeviation=\"50\"/></filter></defs><rect width=\"16\" height=\"16\" filter=\"url(#f)\"/></svg>"
+                ),
+                &mut svg_headers,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_external_http_200_fails_and_does_not_populate_cache() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/empty.svg", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert_ne!(stream.read(&mut buf).await.unwrap(), 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+
+            let client =
+                RytmHttpClient::new_for_external_test(tokio::runtime::Handle::current()).unwrap();
+            let res = client.get(&url, AsyncBody::empty(), true).await;
+            assert!(res.is_err());
+            assert!(client.cache.lock().entries.is_empty());
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn validate_svg_prolog_utf8_and_unrecognized_fallback() {
+        let mut svg_headers = HeaderMap::new();
+        svg_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/svg+xml"),
+        );
+
+        // XML comment containing a decoy small <svg> before a real oversized <svg> must be rejected.
+        let decoy_comment_oversized = Bytes::from_static(
+            b"<?xml version=\"1.0\"?><!-- <svg width=\"16\" height=\"16\"></svg> --><svg width=\"8192\" height=\"8192\"></svg>",
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(decoy_comment_oversized, &mut svg_headers).is_err()
+        );
+
+        // XML prolog + comment + DOCTYPE with internal subset before a valid bounded <svg> rasterizes to PNG.
+        assert_svg_sanitized_to_png(
+            b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- comment --><!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\" [<!ENTITY a \"b>c\">]>\n<svg width=\"64\" height=\"64\"></svg>",
+            (64, 64),
+        );
+
+        // Multi-byte UTF-8 length must not panic; usvg falls back to bounded default width (100x10) PNG.
+        assert_svg_sanitized_to_png(
+            "<svg width=\"10あ\" height=\"10\"></svg>".as_bytes(),
+            (100, 10),
+        );
+
+        // Oversized SVG and garbage bytes with application/octet-stream or absent Content-Type are rejected.
+        let mut octet_headers = HeaderMap::new();
+        octet_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(b"<svg width=\"8192\" height=\"8192\"></svg>"),
+                &mut octet_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(b"not an image"),
+                &mut octet_headers,
+            )
+            .is_err()
+        );
+
+        let mut empty_headers = HeaderMap::new();
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(b"<svg width=\"8192\" height=\"8192\"></svg>"),
+                &mut empty_headers,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_sanitize_image_bytes(
+                Bytes::from_static(b"arbitrary garbage"),
+                &mut empty_headers,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_response_enforces_streaming_byte_cap() {
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let _ = s1.read(&mut buf).await;
+                s1.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let _ = s1.write_all(&[b'a'; 100]).await;
+
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = s2.read(&mut buf).await;
+                s2.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nA\r\n0123456789\r\nA\r\n0123456789\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            });
+
+            let client = reqwest::Client::new();
+            let resp1 = client
+                .get(format!("http://{addr}/cl"))
+                .send()
+                .await
+                .unwrap();
+            assert!(read_response(resp1, 50).await.is_err());
+
+            let resp2 = client
+                .get(format!("http://{addr}/chunked"))
+                .send()
+                .await
+                .unwrap();
+            assert!(read_response(resp2, 15).await.is_err());
+
+            server.await.unwrap();
+        });
     }
 }

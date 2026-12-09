@@ -29,6 +29,7 @@ url.workspace = true
 bytes.workspace = true
 http.workspace = true
 anyhow = "1"
+resvg = { version = "0.49", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

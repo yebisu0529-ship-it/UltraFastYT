@@ -725,7 +725,7 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
         ),
         tool_def(
             "ui_snapshot",
-            "Capture a Browser-Use interactive DOM snapshot of the active UltraFastYT window.",
+            "Capture an interactive UI snapshot of the active UltraFastYT window (native GPUI controls or web DOM).",
             json!({
                 "max_elements": {
                     "type": "integer",
@@ -738,20 +738,25 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
         ),
         tool_def(
             "ui_act",
-            "Execute a DOM action (click, type, select, scroll, navigate, wait) inside the UltraFastYT UI.",
+            "Execute a UI action inside UltraFastYT. Native GPUI supports click, navigate, and wait; type, select, and scroll are web-DOM-only.",
             json!({
                 "type": {
                     "type": "string",
                     "enum": ["click", "type", "select", "scroll", "navigate", "wait"],
-                    "description": "UI command type."
+                    "description": "UI command type (native GPUI supports click, navigate, wait; type, select, scroll require web DOM)."
                 },
                 "ref": {
                     "type": "integer",
-                    "description": "Numeric data-ai-ref from ui_snapshot."
+                    "description": "Numeric ref from the latest ui_snapshot."
+                },
+                "snapshot_seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional snapshot sequence from ui_snapshot to reject stale refs."
                 },
                 "selector": {
                     "type": "string",
-                    "description": "CSS selector fallback when ref is omitted."
+                    "description": "#id (native GPUI) or CSS selector (web DOM) fallback when ref is omitted."
                 },
                 "text": {
                     "type": "string",
@@ -2096,6 +2101,15 @@ async fn tool_set_theme(args: &Map<String, Value>, client: &McpBridgeClient) -> 
 
 async fn tool_ui_snapshot(args: &Map<String, Value>, client: &McpBridgeClient) -> ToolResult {
     let max_elements = opt_u64(args, "max_elements")?;
+    if let Some(val) = args.get("snapshot_seq")
+        && !val.is_null()
+        && val.as_u64().is_none()
+    {
+        return Err(ToolError::InvalidParams(
+            "Invalid params: 'snapshot_seq' must be a non-negative integer".to_string(),
+        ));
+    }
+
     let mut body = Map::new();
     body.insert("type".to_string(), json!("snapshot"));
     if let Some(limit) = max_elements {
@@ -2147,11 +2161,29 @@ async fn tool_ui_act(args: &Map<String, Value>, client: &McpBridgeClient) -> Too
         }
     }
 
+    if let Some(val) = args.get("snapshot_seq")
+        && !val.is_null()
+        && val.as_u64().is_none()
+    {
+        return Err(ToolError::InvalidParams(
+            "Invalid params: 'snapshot_seq' must be a non-negative integer".to_string(),
+        ));
+    }
+
     let mut body = Map::new();
     body.insert("type".to_string(), json!(action_type));
 
     for key in [
-        "ref", "selector", "text", "value", "submit", "delta_y", "view", "axis", "ms",
+        "ref",
+        "snapshot_seq",
+        "selector",
+        "text",
+        "value",
+        "submit",
+        "delta_y",
+        "view",
+        "axis",
+        "ms",
     ] {
         if let Some(val) = args.get(key) {
             if !val.is_null() {
@@ -2900,11 +2932,24 @@ pub(crate) mod tests {
                 "{response}"
             );
         }
+        for invalid_seq in [json!(-1), json!("7")] {
+            let response = call_test_tool(
+                &client,
+                "ui_act",
+                json!({ "type": "click", "ref": 7, "snapshot_seq": invalid_seq }),
+            )
+            .await;
+            assert_eq!(
+                response["error"]["code"], JSONRPC_INVALID_PARAMS,
+                "{response}"
+            );
+        }
         assert!(state.calls.lock().is_empty());
 
         for action in [
             json!({ "type": "click", "selector": ".track-row-trigger" }),
             json!({ "type": "click", "ref": 7 }),
+            json!({ "type": "click", "ref": 7, "snapshot_seq": 42 }),
         ] {
             let response = call_test_tool(&client, "ui_act", action.clone()).await;
             assert_eq!(response["result"]["isError"], false, "{response}");

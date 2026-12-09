@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS liked_tracks (
     thumbnail_url TEXT NOT NULL,
     is_explicit   INTEGER NOT NULL DEFAULT 0,
     source        TEXT NOT NULL,
-    liked_at      TEXT NOT NULL
+    liked_at      TEXT NOT NULL,
+    local_path    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS playlists (
@@ -126,7 +127,21 @@ pub fn configure(conn: &Connection) -> Result<()> {
 pub fn migrate(conn: &Connection) -> Result<()> {
     configure(conn)?;
     conn.execute_batch(MIGRATION_SQL)?;
+    ensure_liked_tracks_local_path(conn)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn ensure_liked_tracks_local_path(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(liked_tracks)")?;
+    let has_local_path = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == "local_path");
+    if !has_local_path {
+        conn.execute_batch("ALTER TABLE liked_tracks ADD COLUMN local_path TEXT;")?;
+    }
     Ok(())
 }
 
@@ -182,6 +197,50 @@ mod tests {
             )?;
             assert!(exists, "missing index {index}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_adds_local_path_column_to_legacy_liked_tracks() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("legacy.db");
+        let conn = Connection::open(&db_path)?;
+
+        conn.execute_batch(
+            "CREATE TABLE liked_tracks (
+                id            TEXT PRIMARY KEY,
+                title         TEXT NOT NULL,
+                artist        TEXT NOT NULL,
+                artist_id     TEXT,
+                album         TEXT,
+                album_id      TEXT,
+                duration_ms   INTEGER NOT NULL,
+                thumbnail_url TEXT NOT NULL,
+                is_explicit   INTEGER NOT NULL DEFAULT 0,
+                source        TEXT NOT NULL,
+                liked_at      TEXT NOT NULL
+            );
+            INSERT INTO liked_tracks
+                (id, title, artist, duration_ms, thumbnail_url, is_explicit, source, liked_at)
+            VALUES
+                ('legacy-1', 'Old Song', 'Artist', 180000, '', 0, 'youtube_music', '2025-01-01T00:00:00Z');",
+        )?;
+
+        migrate(&conn)?;
+        migrate(&conn)?;
+
+        let mut stmt = conn.prepare("PRAGMA table_info(liked_tracks)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(columns.iter().any(|c| c == "local_path"));
+
+        let legacy_local_path: Option<String> = conn.query_row(
+            "SELECT local_path FROM liked_tracks WHERE id = 'legacy-1'",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert_eq!(legacy_local_path, None);
         Ok(())
     }
 }

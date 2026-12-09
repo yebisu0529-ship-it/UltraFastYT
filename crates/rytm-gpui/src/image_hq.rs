@@ -1,3 +1,4 @@
+use std::io::Cursor;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -5,8 +6,13 @@ use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
-use image::{Frame, RgbaImage};
+use image::{Frame, ImageReader, Limits, RgbaImage};
 use smallvec::smallvec;
+
+/// Default maximum width/height for bounded image decoding.
+pub const DEFAULT_MAX_IMAGE_DIM: u32 = 4096;
+/// Default maximum decoded RGBA byte budget (32 MiB).
+pub const DEFAULT_MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Resampling filter used by [`resize_rgba`] and [`decode_and_process_rgba`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,12 +73,80 @@ impl HqResizeConfig {
     }
 }
 
+/// Decode the first frame of encoded image bytes (JPEG/PNG/WebP) with strict
+/// header dimension and memory allocation bounds.
+///
+/// Checks header dimensions via [`ImageReader::into_dimensions`] before
+/// allocating pixel buffers, configures [`Limits`] (`max_image_width`,
+/// `max_image_height`, `max_alloc`), and returns an [`RgbaImage`] of the first
+/// decoded frame. Suitable for cover art and wallpaper decoding.
+pub fn decode_bounded_rgba(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    max_decoded_bytes: usize,
+) -> std::result::Result<RgbaImage, String> {
+    if max_width == 0 || max_height == 0 || max_decoded_bytes == 0 {
+        return Err("image decode bounds must be non-zero".to_string());
+    }
+
+    let dim_reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("failed to detect image format: {err}"))?;
+    let (width, height) = dim_reader
+        .into_dimensions()
+        .map_err(|err| format!("failed to read image dimensions: {err}"))?;
+
+    if width == 0 || height == 0 {
+        return Err("image has zero dimension".to_string());
+    }
+    if width > max_width || height > max_height {
+        return Err(format!(
+            "image dimensions {width}x{height} exceed limit {max_width}x{max_height}"
+        ));
+    }
+    let decoded_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    if decoded_bytes > max_decoded_bytes as u64 {
+        return Err(format!(
+            "decoded RGBA size {decoded_bytes} bytes exceeds limit {max_decoded_bytes} bytes"
+        ));
+    }
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_width);
+    limits.max_image_height = Some(max_height);
+    limits.max_alloc = Some(max_decoded_bytes as u64);
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("failed to detect image format: {err}"))?;
+    reader.limits(limits);
+
+    let dynamic = reader
+        .decode()
+        .map_err(|err| format!("failed to decode bounded image: {err}"))?;
+    let rgba = dynamic.into_rgba8();
+    if rgba.as_raw().len() > max_decoded_bytes {
+        return Err(format!(
+            "decoded RGBA buffer {} bytes exceeds limit {max_decoded_bytes} bytes",
+            rgba.as_raw().len()
+        ));
+    }
+    Ok(rgba)
+}
+
 /// Decode encoded image bytes (JPEG/PNG/WebP), resize with SIMD `fast_image_resize`,
 /// and apply optional luminance-only Contrast Adaptive Sharpening.
 pub fn decode_and_process_rgba(bytes: &[u8], cfg: HqResizeConfig) -> Result<RgbaImage> {
-    let decoded = image::load_from_memory(bytes)
-        .context("failed to decode image bytes")?
-        .into_rgba8();
+    let decoded = decode_bounded_rgba(
+        bytes,
+        DEFAULT_MAX_IMAGE_DIM,
+        DEFAULT_MAX_IMAGE_DIM,
+        DEFAULT_MAX_DECODED_BYTES,
+    )
+    .map_err(anyhow::Error::msg)?;
     enhance_image_png_or_rgba(decoded, cfg)
 }
 
@@ -331,5 +405,27 @@ mod tests {
         let bytes = render.as_bytes(0).unwrap();
         assert_eq!(&bytes[0..4], &[30, 20, 10, 255]);
         assert_eq!(&bytes[4..8], &[50, 100, 200, 128]);
+    }
+
+    #[test]
+    fn decode_bounded_rgba_enforces_dimensions_and_byte_budget() {
+        let src = make_checker_rgba(64, 32);
+        let mut png_bytes = Vec::new();
+        src.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        let ok = decode_bounded_rgba(&png_bytes, 64, 32, 64 * 32 * 4).unwrap();
+        assert_eq!(ok.dimensions(), (64, 32));
+
+        let too_wide = decode_bounded_rgba(&png_bytes, 32, 32, 1024 * 1024);
+        assert!(too_wide.is_err());
+
+        let too_tall = decode_bounded_rgba(&png_bytes, 64, 16, 1024 * 1024);
+        assert!(too_tall.is_err());
+
+        let too_many_bytes = decode_bounded_rgba(&png_bytes, 64, 32, 64 * 32 * 4 - 1);
+        assert!(too_many_bytes.is_err());
+
+        assert!(decode_bounded_rgba(b"not an image", 64, 64, 1024).is_err());
     }
 }

@@ -71,7 +71,7 @@ impl AudioCacheManager {
         mime: &str,
         bytes: &[u8],
     ) -> Result<PathBuf> {
-        let file_name = format!("{}.{}", sanitize_component(id), sanitize_ext(ext));
+        let file_name = unique_cache_filename(&self.cache_dir, id, ext);
         let final_path = self.cache_dir.join(&file_name);
         let part_path = self.cache_dir.join(unique_part_filename(&file_name));
 
@@ -87,12 +87,12 @@ impl AudioCacheManager {
             self.max_bytes,
             id,
             &file_name,
+            ext,
             bytes.len() as u64,
             mime,
             &part_path,
             &final_path,
-        )?;
-        Ok(final_path)
+        )
     }
 
     /// Opens an incremental cache write for `track_id`: chunks land in
@@ -106,11 +106,7 @@ impl AudioCacheManager {
         track_id: &str,
         mime_type: &str,
     ) -> Result<StreamingCachePart> {
-        let file_name = format!(
-            "{}.{}",
-            sanitize_component(track_id),
-            sanitize_ext(ext_from_mime(mime_type))
-        );
+        let file_name = unique_cache_filename(&self.cache_dir, track_id, ext_from_mime(mime_type));
         let final_path = self.cache_dir.join(&file_name);
         let part_path = self.cache_dir.join(unique_part_filename(&file_name));
         let file = fs::File::create(&part_path)?;
@@ -231,12 +227,13 @@ impl StreamingCachePart {
         drop(file); // release the write handle before the rename
 
         let _guard = self.lock.lock();
-        commit_part_and_index(
+        let committed_path = commit_part_and_index(
             &self.db,
             &self.cache_dir,
             self.max_bytes,
             &self.track_id,
             &self.file_name,
+            ext_from_mime(&self.mime_type),
             self.written,
             &self.mime_type,
             &self.part_path,
@@ -244,9 +241,7 @@ impl StreamingCachePart {
         )?;
         self.committed = true;
 
-        // `StreamingCachePart` implements `Drop`, so no field may be moved
-        // out; the path is cloned instead.
-        Ok(self.final_path.clone())
+        Ok(committed_path)
     }
 
     /// Discards the streamed bytes: the `.part` file is deleted and the
@@ -276,15 +271,34 @@ impl Drop for StreamingCachePart {
     }
 }
 
-/// Builds a per-writer `.part` filename (`<base>.<ext>.<pid>.<seq>.part`).
+/// Builds a per-writer `.part` filename (`<file_name>.<pid>.<seq>.part`).
 fn unique_part_filename(file_name: &str) -> String {
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{file_name}.{}.{seq}.part", std::process::id())
 }
 
-/// Atomically renames `part_path` into `final_path`, records the entry in the
-/// index, removes any safe superseded file after the DB commit succeeds, and
-/// enforces the LRU budget. Callers must hold the shared cache lock.
+/// Builds a fresh unique/versioned cache filename so a new write never
+/// overwrites a previous cached file before the SQLite index commit succeeds.
+fn unique_cache_filename(cache_dir: &Path, id: &str, ext: &str) -> String {
+    let sanitized_id = sanitize_component(id);
+    let sanitized_ext = sanitize_ext(ext);
+    loop {
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = uuid::Uuid::new_v4().simple();
+        let candidate = format!("{sanitized_id}_{seq}_{token}.{sanitized_ext}");
+        if !cache_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+}
+
+/// Maximum attempts to allocate a non-colliding cache filename when committing.
+const MAX_LINK_ATTEMPTS: usize = 8;
+
+/// Atomically links (or exclusively copies when hard links are unsupported) `part_path`
+/// into a non-existing final path, records the entry in the index, removes any
+/// safe superseded file after the DB commit succeeds, and enforces the LRU
+/// budget. Callers must hold the shared cache lock.
 #[allow(clippy::too_many_arguments)]
 fn commit_part_and_index(
     db: &LibraryDb,
@@ -292,23 +306,75 @@ fn commit_part_and_index(
     max_bytes: u64,
     id: &str,
     file_name: &str,
+    ext: &str,
     size_bytes: u64,
     mime: &str,
     part_path: &Path,
     final_path: &Path,
-) -> Result<()> {
-    if let Err(err) = rename_with_av_retry(part_path, final_path) {
+) -> Result<PathBuf> {
+    let mut committed_name = file_name.to_string();
+    let mut committed_path = final_path.to_path_buf();
+
+    let mut linked = false;
+    for attempt in 0..MAX_LINK_ATTEMPTS {
+        match fs::hard_link(part_path, &committed_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(part_path);
+                linked = true;
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt + 1 >= MAX_LINK_ATTEMPTS {
+                    let _ = fs::remove_file(part_path);
+                    return Err(err.into());
+                }
+                committed_name = unique_cache_filename(cache_dir, id, ext);
+                committed_path = cache_dir.join(&committed_name);
+            }
+            Err(_) => {
+                // Hard links may be unsupported on some filesystems; fall back
+                // to atomic exclusive-create copy so we never overwrite an
+                // existing cache file.
+                match commit_via_exclusive_copy(
+                    cache_dir,
+                    id,
+                    ext,
+                    part_path,
+                    committed_name,
+                    committed_path,
+                ) {
+                    Ok((name, path)) => {
+                        committed_name = name;
+                        committed_path = path;
+                        linked = true;
+                        break;
+                    }
+                    Err(copy_err) => {
+                        let _ = fs::remove_file(part_path);
+                        return Err(copy_err.into());
+                    }
+                }
+            }
+        }
+    }
+    if !linked {
         let _ = fs::remove_file(part_path);
-        return Err(err.into());
+        return Err(DbError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate non-colliding cache filename",
+        )));
     }
 
     let previous = db.cache_entry(id).ok().flatten();
-    db.cache_record(id, file_name, size_bytes, mime)?;
+    if let Err(err) = db.cache_record(id, &committed_name, size_bytes, mime) {
+        let _ = fs::remove_file(&committed_path);
+        return Err(err);
+    }
 
-    // Delete an orphaned file from a previous extension only after the new
-    // index row is durably recorded and the stored filename is verified safe.
+    // Delete the superseded file only after the new index row is durably
+    // committed and the stored filename is verified safe.
     if let Some(previous) = previous {
-        if previous.file_name != file_name && is_safe_cache_filename(&previous.file_name) {
+        if previous.file_name != committed_name && is_safe_cache_filename(&previous.file_name) {
             let previous_path = cache_dir.join(&previous.file_name);
             let _ = fs::remove_file(&previous_path);
         }
@@ -324,7 +390,7 @@ fn commit_part_and_index(
             "audio cache LRU enforcement failed after commit; keeping committed entry"
         );
     }
-    Ok(())
+    Ok(committed_path)
 }
 
 /// Evicts entries in least-recently-accessed order until the total fits
@@ -413,18 +479,57 @@ fn sweep_stale_part_files(dir: &Path, max_age: Duration) {
     }
 }
 
-/// Renames `from` onto `to`, retrying once after a short pause when the
-/// rename hits `PermissionDenied`. On Windows, antivirus scanners and media
-/// players transiently hold freshly written files, which can fail the first
-/// rename attempt.
-fn rename_with_av_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            fs::rename(from, to)
+/// Commits `part_path` by atomically creating a new destination file with
+/// `O_CREAT | O_EXCL` semantics (`create_new(true)`), copying bytes, syncing,
+/// and removing `part_path` on success. Retries with a fresh unique filename on
+/// `AlreadyExists` up to `MAX_LINK_ATTEMPTS`.
+fn commit_via_exclusive_copy(
+    cache_dir: &Path,
+    id: &str,
+    ext: &str,
+    part_path: &Path,
+    initial_name: String,
+    initial_path: PathBuf,
+) -> std::io::Result<(String, PathBuf)> {
+    let mut committed_name = initial_name;
+    let mut committed_path = initial_path;
+
+    for attempt in 0..MAX_LINK_ATTEMPTS {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&committed_path)
+        {
+            Ok(mut dst) => {
+                let copy_res = (|| -> std::io::Result<()> {
+                    let mut src = fs::File::open(part_path)?;
+                    std::io::copy(&mut src, &mut dst)?;
+                    dst.sync_all()?;
+                    Ok(())
+                })();
+                drop(dst);
+                if let Err(err) = copy_res {
+                    let _ = fs::remove_file(&committed_path);
+                    return Err(err);
+                }
+                let _ = fs::remove_file(part_path);
+                return Ok((committed_name, committed_path));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt + 1 >= MAX_LINK_ATTEMPTS {
+                    return Err(err);
+                }
+                committed_name = unique_cache_filename(cache_dir, id, ext);
+                committed_path = cache_dir.join(&committed_name);
+            }
+            Err(err) => return Err(err),
         }
-        result => result,
     }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate non-colliding cache filename",
+    ))
 }
 
 /// Derives the cache file extension from a MIME type, mirroring the mapping
@@ -451,8 +556,8 @@ fn ext_from_mime(mime: &str) -> &'static str {
 
 /// Strips path separators, control characters, Windows reserved device names,
 /// and characters Windows cannot store in file names, so an id can never escape
-/// the cache directory. Whenever normalization changes the raw id, appends a
-/// short deterministic hex suffix so distinct ids never collide on disk.
+/// the cache directory. Always appends a short deterministic hex suffix from
+/// the raw id so case-distinct or normalized ids never collide on disk.
 fn sanitize_component(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -463,21 +568,14 @@ fn sanitize_component(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    let mut modified = trimmed != raw;
     let base = if trimmed.is_empty() {
-        modified = true;
         "_".to_string()
     } else if is_windows_reserved_name(trimmed) {
-        modified = true;
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
     };
-    if modified {
-        format!("{base}-{:08x}", short_fnv1a_32(raw.as_bytes()))
-    } else {
-        base
-    }
+    format!("{base}-{:08x}", short_fnv1a_32(raw.as_bytes()))
 }
 
 fn short_fnv1a_32(bytes: &[u8]) -> u32 {
@@ -560,7 +658,13 @@ mod tests {
         let cache = manager(dir.path(), 4);
 
         let path = cache.write_cached_bytes("t1", "m4a", "audio/mp4", b"ABCDEFGH")?;
-        assert_eq!(path, dir.path().join("cache").join("audio").join("t1.m4a"));
+        assert_eq!(path.parent(), Some(dir.path().join("cache").join("audio").as_path()));
+        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("m4a"));
+        assert!(
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.starts_with("t1-"))
+        );
         assert_eq!(fs::read(&path)?, b"ABCDEFGH");
 
         let (hit_path, mime) = cache.get_cached_file("t1").expect("cached file");
@@ -586,15 +690,16 @@ mod tests {
 
         let first = cache.write_cached_bytes("t1", "m4a", "audio/mp4", b"one")?;
         let again = cache.write_cached_bytes("t1", "m4a", "audio/mp4", b"three-bytes")?;
-        assert_eq!(first, again); // same id and extension -> same file name
-        assert_eq!(fs::read(&first)?, b"three-bytes");
+        assert_ne!(first, again); // versioned filename avoids overwriting before DB commit
+        assert!(!first.exists());
+        assert_eq!(fs::read(&again)?, b"three-bytes");
         assert_eq!(cache.summary()?.total_bytes, 11);
         assert_eq!(cache.summary()?.entry_count, 1);
 
         // a new extension reindexes the id and drops the orphaned old file
         let webm = cache.write_cached_bytes("t1", "webm", "audio/webm", b"xyz")?;
-        assert_ne!(webm, first);
-        assert!(!first.exists());
+        assert_ne!(webm, again);
+        assert!(!again.exists());
         assert_eq!(fs::read(&webm)?, b"xyz");
         let summary = cache.summary()?;
         assert_eq!(summary.entry_count, 1);
@@ -793,7 +898,13 @@ mod tests {
         assert!(part_path.exists());
         let path = part.finish()?;
 
-        assert_eq!(path, dir.path().join("cache").join("audio").join("s1.m4a"));
+        assert_eq!(path.parent(), Some(dir.path().join("cache").join("audio").as_path()));
+        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("m4a"));
+        assert!(
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.starts_with("s1-"))
+        );
         assert_eq!(fs::read(&path)?, b"AAAABBBB");
         assert!(!part_path.exists(), "the .part must be gone after commit");
         assert_eq!(fs::read_dir(cache.dir())?.count(), 1);
@@ -870,8 +981,13 @@ mod tests {
         let cache = manager(dir.path(), 4);
         let path = cache.write_cached_bytes("track..1", "m4a", "audio/mp4", b"dots")?;
         assert_eq!(
-            path,
-            dir.path().join("cache").join("audio").join("track..1.m4a")
+            path.parent(),
+            Some(dir.path().join("cache").join("audio").as_path())
+        );
+        assert!(
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.starts_with("track..1-"))
         );
         let (hit, mime) = cache
             .get_cached_file("track..1")
@@ -935,6 +1051,150 @@ mod tests {
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("part"))
             .count();
         assert_eq!(leftover_parts, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn case_distinct_ids_do_not_collide_on_case_insensitive_fs() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 4);
+
+        let upper = cache.write_cached_bytes("AbCdEf123", "m4a", "audio/mp4", b"upper-bytes")?;
+        let lower = cache.write_cached_bytes("abcdef123", "m4a", "audio/mp4", b"lower-bytes")?;
+
+        assert_ne!(upper, lower);
+        assert_eq!(fs::read(&upper)?, b"upper-bytes");
+        assert_eq!(fs::read(&lower)?, b"lower-bytes");
+
+        let (hit_upper, _) = cache.get_cached_file("AbCdEf123").expect("upper hit");
+        let (hit_lower, _) = cache.get_cached_file("abcdef123").expect("lower hit");
+        assert_eq!(hit_upper, upper);
+        assert_eq!(hit_lower, lower);
+        assert_eq!(cache.summary()?.entry_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn db_commit_failure_preserves_previous_entry_and_cleans_up_new_file() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("library.db");
+        let db = LibraryDb::open(&db_path)?;
+        let cache = AudioCacheManager::new(dir.path(), 8, db)?;
+
+        let original_path = cache.write_cached_bytes("t-commit", "m4a", "audio/mp4", b"v1")?;
+
+        let raw_conn = rusqlite::Connection::open(&db_path)?;
+        raw_conn.execute_batch(
+            "CREATE TRIGGER fail_cache_update
+             BEFORE UPDATE ON audio_cache_index
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated db commit failure');
+             END;",
+        )?;
+
+        let err = cache
+            .write_cached_bytes("t-commit", "m4a", "audio/mp4", b"v2-should-rollback")
+            .expect_err("DB failure must abort cache write");
+        assert!(err.to_string().contains("simulated db commit failure"));
+
+        raw_conn.execute_batch("DROP TRIGGER fail_cache_update;")?;
+
+        assert!(original_path.exists(), "previous cached file must survive");
+        assert_eq!(fs::read(&original_path)?, b"v1");
+        let (hit_path, _) = cache
+            .get_cached_file("t-commit")
+            .expect("previous DB row must remain valid");
+        assert_eq!(hit_path, original_path);
+        assert_eq!(fs::read_dir(cache.dir())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_commits_after_part_seq_reset_do_not_collide() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 8);
+
+        PART_SEQ.store(0, Ordering::Relaxed);
+        let first = cache.write_cached_bytes("same-track", "m4a", "audio/mp4", b"first-payload")?;
+
+        PART_SEQ.store(0, Ordering::Relaxed);
+        let second =
+            cache.write_cached_bytes("same-track", "m4a", "audio/mp4", b"second-payload")?;
+
+        assert_ne!(first, second);
+        assert!(
+            !first.exists(),
+            "superseded file should be removed after second commit"
+        );
+        assert!(second.exists());
+        assert_eq!(fs::read(&second)?, b"second-payload");
+        let (indexed_path, _) = cache
+            .get_cached_file("same-track")
+            .expect("entry present after second commit");
+        assert_eq!(indexed_path, second);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_part_and_index_does_not_overwrite_existing_final_path() -> Result<()> {
+        let dir = tempdir()?;
+        let db = LibraryDb::open(&dir.path().join("library.db"))?;
+        let cache = AudioCacheManager::new(dir.path(), 8, db.clone())?;
+
+        let existing_name = "collision_target.m4a";
+        let existing_path = cache.dir().join(existing_name);
+        fs::write(&existing_path, b"existing-untouched")?;
+
+        let part_path = cache.dir().join("staged.part");
+        fs::write(&part_path, b"new-payload")?;
+
+        let committed_path = commit_part_and_index(
+            &db,
+            cache.dir(),
+            cache.max_bytes(),
+            "collision-track",
+            existing_name,
+            "m4a",
+            b"new-payload".len() as u64,
+            "audio/mp4",
+            &part_path,
+            &existing_path,
+        )?;
+
+        assert_ne!(committed_path, existing_path);
+        assert_eq!(fs::read(&existing_path)?, b"existing-untouched");
+        assert_eq!(fs::read(&committed_path)?, b"new-payload");
+        assert!(!part_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn commit_via_exclusive_copy_allocates_unique_name_when_initial_path_exists() -> Result<()> {
+        let dir = tempdir()?;
+        let cache_dir = dir.path();
+
+        let initial_name = "collision_target.m4a".to_string();
+        let initial_path = cache_dir.join(&initial_name);
+        fs::write(&initial_path, b"pre-existing-untouched")?;
+
+        let part_path = cache_dir.join("staged_copy.part");
+        fs::write(&part_path, b"copied-payload")?;
+
+        let (committed_name, committed_path) = commit_via_exclusive_copy(
+            cache_dir,
+            "copy-collision-track",
+            "m4a",
+            &part_path,
+            initial_name.clone(),
+            initial_path.clone(),
+        )?;
+
+        assert_ne!(committed_name, initial_name);
+        assert_ne!(committed_path, initial_path);
+        assert_eq!(committed_path, cache_dir.join(&committed_name));
+        assert_eq!(fs::read(&initial_path)?, b"pre-existing-untouched");
+        assert_eq!(fs::read(&committed_path)?, b"copied-payload");
+        assert!(!part_path.exists());
         Ok(())
     }
 }

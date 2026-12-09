@@ -91,6 +91,39 @@ fn rounded_quad(
     quad
 }
 
+fn waveform_bar_height(amp: f32, canvas_h: f32) -> Option<f32> {
+    if !canvas_h.is_finite() || canvas_h < 7.0 {
+        return None;
+    }
+    let max_h = canvas_h - 4.0;
+    let raw = if amp.is_finite() {
+        amp.max(0.0) * (canvas_h - 6.0)
+    } else {
+        3.0
+    };
+    Some(raw.clamp(3.0, max_h))
+}
+
+fn loading_sweep_width(canvas_w: f32) -> Option<f32> {
+    if !canvas_w.is_finite() || canvas_w < 24.0 {
+        return None;
+    }
+    Some((canvas_w * 0.22).clamp(24.0, canvas_w))
+}
+
+fn thumb_center_x(ratio: f32, canvas_w: f32, thumb_d: f32) -> Option<f32> {
+    if !canvas_w.is_finite() || !thumb_d.is_finite() || thumb_d <= 0.0 || canvas_w < thumb_d {
+        return None;
+    }
+    let clamped_ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let half = thumb_d * 0.5;
+    Some((clamped_ratio * canvas_w).clamp(half, canvas_w - half))
+}
+
 fn render_scrub_canvas(
     app: &UltraFastApp,
     palette: &RytmThemePalette,
@@ -176,31 +209,35 @@ fn render_scrub_canvas(
             let bar_count = ((w / 5.0) as usize).clamp(16, 96);
             let step = w / bar_count as f32;
             let bar_w = (step * 0.48).max(1.5);
-            for i in 0..bar_count {
-                let frac = (i as f32 + 0.5) / bar_count as f32;
-                let hash = media_seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add((i as u64).wrapping_mul(1442695040888963407));
-                let norm = ((hash >> 33) as f32) / (u32::MAX as f32);
-                let amp = (0.25 + norm * 0.75)
-                    * if is_playing {
-                        1.0 + spectrum_peak * 0.15
-                    } else {
-                        0.8
+            if h >= 7.0 {
+                for i in 0..bar_count {
+                    let frac = (i as f32 + 0.5) / bar_count as f32;
+                    let hash = media_seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add((i as u64).wrapping_mul(1442695040888963407));
+                    let norm = ((hash >> 33) as f32) / (u32::MAX as f32);
+                    let amp = (0.25 + norm * 0.75)
+                        * if is_playing {
+                            1.0 + spectrum_peak * 0.15
+                        } else {
+                            0.8
+                        };
+                    let Some(bar_h) = waveform_bar_height(amp, h) else {
+                        continue;
                     };
-                let bar_h = (amp * (h - 6.0)).clamp(3.0, h - 4.0);
-                let bx = bounds.origin.x + px(i as f32 * step + (step - bar_w) * 0.5);
-                let by = bounds.origin.y + px((h - bar_h) * 0.5);
-                let color = if frac <= display_ratio {
-                    accent.alpha(if hovered { 0.36 } else { 0.22 })
-                } else {
-                    wave_idle
-                };
-                window.paint_quad(rounded_quad(
-                    Bounds::new(point(bx, by), size(px(bar_w), px(bar_h))),
-                    px(1.0),
-                    color,
-                ));
+                    let bx = bounds.origin.x + px(i as f32 * step + (step - bar_w) * 0.5);
+                    let by = bounds.origin.y + px((h - bar_h) * 0.5);
+                    let color = if frac <= display_ratio {
+                        accent.alpha(if hovered { 0.36 } else { 0.22 })
+                    } else {
+                        wave_idle
+                    };
+                    window.paint_quad(rounded_quad(
+                        Bounds::new(point(bx, by), size(px(bar_w), px(bar_h))),
+                        px(1.0),
+                        color,
+                    ));
+                }
             }
 
             // Base rail
@@ -250,14 +287,13 @@ fn render_scrub_canvas(
                     px(rail_h * 0.5),
                     accent,
                 ));
-            } else if is_loading {
+            } else if is_loading && let Some(sweep_w) = loading_sweep_width(w) {
                 let cycle = 2.8_f32;
                 let move_s = 1.6_f32;
                 let t = anim_phase.rem_euclid(cycle);
                 if t < move_s {
                     let u = (t / move_s).clamp(0.0, 1.0);
                     let eased = 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
-                    let sweep_w = (w * 0.22).clamp(24.0, w);
                     let px0 = f32::from(bounds.origin.x) - sweep_w + eased * (w + sweep_w);
                     let clip_left = f32::from(bounds.origin.x);
                     let clip_right = clip_left + w;
@@ -292,24 +328,27 @@ fn render_scrub_canvas(
                         accent2.alpha(0.45),
                     ));
                 }
-                for frac in [a_frac, b_frac] {
-                    window.paint_quad(rounded_quad(
-                        Bounds::new(
-                            point(
-                                bounds.origin.x + px(frac * w - 1.0),
-                                bounds.origin.y + px(2.0),
+                if h > 4.0 {
+                    for frac in [a_frac, b_frac] {
+                        window.paint_quad(rounded_quad(
+                            Bounds::new(
+                                point(
+                                    bounds.origin.x + px(frac * w - 1.0),
+                                    bounds.origin.y + px(2.0),
+                                ),
+                                size(px(2.5), px(h - 4.0)),
                             ),
-                            size(px(2.5), px(h - 4.0)),
-                        ),
-                        px(1.0),
-                        accent2,
-                    ));
+                            px(1.0),
+                            accent2,
+                        ));
+                    }
                 }
             }
 
             // Hover seek ghost hairline
             if hovered
                 && !dragging
+                && h > 6.0
                 && let Some(hr) = hover_ratio
             {
                 let hx = bounds.origin.x + px(hr * w);
@@ -326,28 +365,29 @@ fn render_scrub_canvas(
             // Luminous playhead thumb
             if dur_ms > 0 {
                 let thumb_d = if hovered { 12.0 } else { 8.0 };
-                let cx_pos = bounds.origin.x
-                    + px((display_ratio * w).clamp(thumb_d * 0.5, w - thumb_d * 0.5));
-                let cy_pos = bounds.origin.y + px(h * 0.5);
-                if hovered {
-                    let halo_d = thumb_d + 6.0;
+                if let Some(cx_offset) = thumb_center_x(display_ratio, w, thumb_d) {
+                    let cx_pos = bounds.origin.x + px(cx_offset);
+                    let cy_pos = bounds.origin.y + px(h * 0.5);
+                    if hovered {
+                        let halo_d = thumb_d + 6.0;
+                        window.paint_quad(rounded_quad(
+                            Bounds::new(
+                                point(cx_pos - px(halo_d * 0.5), cy_pos - px(halo_d * 0.5)),
+                                size(px(halo_d), px(halo_d)),
+                            ),
+                            px(halo_d * 0.5),
+                            accent.alpha(0.28),
+                        ));
+                    }
                     window.paint_quad(rounded_quad(
                         Bounds::new(
-                            point(cx_pos - px(halo_d * 0.5), cy_pos - px(halo_d * 0.5)),
-                            size(px(halo_d), px(halo_d)),
+                            point(cx_pos - px(thumb_d * 0.5), cy_pos - px(thumb_d * 0.5)),
+                            size(px(thumb_d), px(thumb_d)),
                         ),
-                        px(halo_d * 0.5),
-                        accent.alpha(0.28),
+                        px(thumb_d * 0.5),
+                        if hovered { fg } else { accent },
                     ));
                 }
-                window.paint_quad(rounded_quad(
-                    Bounds::new(
-                        point(cx_pos - px(thumb_d * 0.5), cy_pos - px(thumb_d * 0.5)),
-                        size(px(thumb_d), px(thumb_d)),
-                    ),
-                    px(thumb_d * 0.5),
-                    if hovered { fg } else { accent },
-                ));
             }
 
             // Mouse interaction for click/drag scrub
@@ -462,16 +502,18 @@ fn render_volume_canvas(
                 ));
             }
             let thumb_d = if hovered { 11.0 } else { 8.0 };
-            let tx = bounds.origin.x + px((w * volume).clamp(thumb_d * 0.5, w - thumb_d * 0.5));
-            let ty = bounds.origin.y + px(h * 0.5);
-            window.paint_quad(rounded_quad(
-                Bounds::new(
-                    point(tx - px(thumb_d * 0.5), ty - px(thumb_d * 0.5)),
-                    size(px(thumb_d), px(thumb_d)),
-                ),
-                px(thumb_d * 0.5),
-                if hovered { fg } else { accent },
-            ));
+            if let Some(tx_offset) = thumb_center_x(volume, w, thumb_d) {
+                let tx = bounds.origin.x + px(tx_offset);
+                let ty = bounds.origin.y + px(h * 0.5);
+                window.paint_quad(rounded_quad(
+                    Bounds::new(
+                        point(tx - px(thumb_d * 0.5), ty - px(thumb_d * 0.5)),
+                        size(px(thumb_d), px(thumb_d)),
+                    ),
+                    px(thumb_d * 0.5),
+                    if hovered { fg } else { accent },
+                ));
+            }
 
             let e_down = entity.clone();
             let hb_down = hitbox.clone();
@@ -1486,4 +1528,42 @@ pub fn render(
         .child(left_zone)
         .child(center_zone)
         .child(right_zone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{loading_sweep_width, thumb_center_x, waveform_bar_height};
+
+    #[test]
+    fn narrow_canvas_geometry_never_panics() {
+        let sizes = [0.0_f32, 2.0, 6.0, 8.0, 12.0, 24.0];
+        for &size in &sizes {
+            let bar = waveform_bar_height(0.75, size);
+            if size < 7.0 {
+                assert_eq!(bar, None);
+            } else {
+                let h = bar.expect("waveform height above minimum");
+                assert!(h >= 3.0 && h <= size - 4.0);
+            }
+
+            let sweep = loading_sweep_width(size);
+            if size < 24.0 {
+                assert_eq!(sweep, None);
+            } else {
+                assert_eq!(sweep, Some(24.0));
+            }
+
+            for thumb_d in [8.0_f32, 11.0, 12.0] {
+                for ratio in [0.0_f32, 0.5, 1.0] {
+                    let cx = thumb_center_x(ratio, size, thumb_d);
+                    if size < thumb_d {
+                        assert_eq!(cx, None);
+                    } else {
+                        let x = cx.expect("thumb center within canvas");
+                        assert!(x >= thumb_d * 0.5 && x <= size - thumb_d * 0.5);
+                    }
+                }
+            }
+        }
+    }
 }

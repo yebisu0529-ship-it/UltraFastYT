@@ -556,6 +556,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// One spectrum frame; polled by `/ws` while playback is running.
     fn spectrum(&self) -> BoxedFut<'_, BackendResult<SpectrumFrame>>;
+    /// Whether this backend pushes `WsEvent::Spectrum` frames itself.
+    fn broadcasts_spectrum(&self) -> bool {
+        false
+    }
     /// `POST /api/player/prefetch`.
     fn prefetch_media(&self, id: String, is_video: bool) -> BoxedFut<'_, BackendResult<()>> {
         let _ = (id, is_video);

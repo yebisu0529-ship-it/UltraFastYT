@@ -172,12 +172,14 @@ pub fn render(
         .as_ref()
         .map(|t| format!("{}: {}", app.store.t("Next", "次"), t.title));
 
+    let reduce_motion = cx.reduce_motion();
     let peek_state = window.use_state(cx, |_, _| MiniPeekState {
         hovered: false,
-        hover_spring: motion::Spring::new(motion::SpringConfig::HOVER, 0.0, false),
+        hover_spring: motion::Spring::new(motion::SpringConfig::HOVER, 0.0, reduce_motion),
         last_tick: Instant::now(),
     });
     let (cover_hovered, hover_t, needs_frame) = peek_state.update(cx, |state, _| {
+        state.hover_spring.reduce_motion = reduce_motion;
         let now = Instant::now();
         let dt = (now - state.last_tick).as_secs_f32().clamp(0.0, 0.1);
         state.last_tick = now;

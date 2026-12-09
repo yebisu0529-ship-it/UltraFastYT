@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder as _,
@@ -39,12 +41,40 @@ fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     RytmThemePalette::resolve(&app.store.config, art)
 }
 
+static DISCOVER_REQUEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiscoverFilterSnapshot {
+    mode: String,
+    mood: Option<String>,
+    new_artists: bool,
+    reroll: u64,
+}
+
+fn is_discover_response_current(
+    request_gen: u64,
+    latest_gen: u64,
+    snapshot: &DiscoverFilterSnapshot,
+    active: &DiscoverFilterSnapshot,
+) -> bool {
+    request_gen == latest_gen && snapshot == active
+}
+
 fn fetch_discover(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
     app.store.discover_loading = true;
+    let request_gen = DISCOVER_REQUEST_GEN
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     let mode = app.store.discover_mode.clone();
     let mood = app.store.discover_mood.clone();
     let new_artists = app.store.discover_new_artists;
     let reroll = app.store.discover_reroll;
+    let snapshot = DiscoverFilterSnapshot {
+        mode: mode.clone(),
+        mood: mood.clone(),
+        new_artists,
+        reroll,
+    };
 
     app.run_backend(
         move |backend| async move {
@@ -53,7 +83,21 @@ fn fetch_discover(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
                 .await
                 .map_err(|e| e.to_string()))
         },
-        |app, outcome, _| {
+        move |app, outcome, _| {
+            let active = DiscoverFilterSnapshot {
+                mode: app.store.discover_mode.clone(),
+                mood: app.store.discover_mood.clone(),
+                new_artists: app.store.discover_new_artists,
+                reroll: app.store.discover_reroll,
+            };
+            if !is_discover_response_current(
+                request_gen,
+                DISCOVER_REQUEST_GEN.load(Ordering::Acquire),
+                &snapshot,
+                &active,
+            ) {
+                return;
+            }
             app.store.discover_loading = false;
             match outcome {
                 Ok(feed) => app.store.discover = Some(feed),
@@ -922,4 +966,32 @@ pub fn render(
     }
 
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_stale_discover_generation_or_mismatched_filter() {
+        let base = DiscoverFilterSnapshot {
+            mode: "quick_picks".to_string(),
+            mood: None,
+            new_artists: false,
+            reroll: 0,
+        };
+        let rerolled = DiscoverFilterSnapshot {
+            reroll: 1,
+            ..base.clone()
+        };
+        let jazz = DiscoverFilterSnapshot {
+            mood: Some("jazz".to_string()),
+            ..base.clone()
+        };
+
+        assert!(is_discover_response_current(2, 2, &base, &base));
+        assert!(!is_discover_response_current(1, 2, &base, &base));
+        assert!(!is_discover_response_current(2, 2, &base, &rerolled));
+        assert!(!is_discover_response_current(2, 2, &base, &jazz));
+    }
 }

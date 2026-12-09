@@ -13,8 +13,8 @@ use rytm_core::{
     DiscoveryFeed, DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle, MediaSource,
     MusicChartsData, MusicGenreChip, MusicHomeData, MusicHomeSection, MusicSearchResults,
     MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PopularMix, QueueState,
-    RepeatMode, SleepTimerStatus, SponsorSegment, Track, TrackCount, VideoDetails, VideoFormatInfo,
-    VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData,
+    SleepTimerStatus, SponsorSegment, Track, TrackCount, VideoDetails, VideoFormatInfo, VideoItem,
+    VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData,
     YouTubeSection,
 };
 use serde_json::{Value, json};
@@ -128,6 +128,7 @@ fn default_mock_cloud_playlists() -> Vec<MockCloudPlaylist> {
 struct Inner {
     config: AppConfig,
     account: AccountStatus,
+    player: rytm_core::state::PlayerEngineState,
     snapshot: PlaybackSnapshot,
     liked: Vec<Track>,
     playlists: Vec<Playlist>,
@@ -146,6 +147,13 @@ struct Inner {
     ai: MockAiState,
     ui_command_results: Vec<Value>,
     lyrics_offsets: HashMap<String, i64>,
+}
+
+impl Inner {
+    fn sync_snapshot(&mut self) -> PlaybackSnapshot {
+        self.snapshot = self.player.snapshot_with_neighbors();
+        self.snapshot.clone()
+    }
 }
 
 fn default_mock_devices() -> Vec<AudioDeviceInfo> {
@@ -190,6 +198,7 @@ impl MockBackend {
             inner: Mutex::new(Inner {
                 config: AppConfig::default(),
                 account: AccountStatus::default(),
+                player: rytm_core::state::PlayerEngineState::new(1),
                 snapshot: PlaybackSnapshot::default(),
                 liked: Vec::new(),
                 playlists: Vec::new(),
@@ -350,7 +359,6 @@ fn apply_play(inner: &mut Inner, request: PlayRequest) {
     } else {
         AppAxis::Music
     });
-    inner.snapshot.axis = axis;
 
     let track = request.track;
     let mut video = request.video;
@@ -364,190 +372,160 @@ fn apply_play(inner: &mut Inner, request: PlayRequest) {
     if let Some(t) = track.as_ref() {
         if append {
             let existing = inner
+                .player
                 .snapshot
                 .queue
                 .items
                 .iter()
                 .position(|item| item.id == t.id);
             let index = match existing {
-                Some(pos) => Some(pos),
-                None => {
-                    inner.snapshot.queue.items.push(t.clone());
-                    Some(inner.snapshot.queue.items.len() - 1)
-                }
+                Some(pos) => pos,
+                None => inner.player.enqueue(t.clone()),
             };
-            inner.snapshot.queue.current_index = index;
+            inner.player.jump_to_index(index);
         } else {
-            inner.snapshot.queue.items = vec![t.clone()];
-            inner.snapshot.queue.current_index = Some(0);
+            inner.player.replace_queue(vec![t.clone()], 0);
         }
-        inner.snapshot.duration_ms = t.duration_ms;
         inner.history.push(t.clone());
     } else if let Some(v) = video.as_ref() {
-        inner.snapshot.queue.items.clear();
-        inner.snapshot.queue.current_index = None;
-        inner.snapshot.duration_ms = v.duration_ms;
+        inner.player.clear_queue();
+        inner.player.play_video(v.clone());
     }
 
-    inner.snapshot.current_track = track;
-    inner.snapshot.current_video = video;
-    inner.snapshot.position_ms = request.position_ms.unwrap_or(0);
-    inner.snapshot.status = PlaybackStatus::Playing;
-    inner.snapshot.codec_info = if axis == AppAxis::YouTube {
+    inner.player.snapshot.axis = axis;
+    inner.player.snapshot.current_track = track;
+    inner.player.snapshot.current_video = video;
+    inner.player.snapshot.position_ms = request.position_ms.unwrap_or(0);
+    inner.player.set_status(PlaybackStatus::Playing);
+    inner.player.snapshot.codec_info = if axis == AppAxis::YouTube {
         "h264 (mp4)".to_string()
     } else {
         "aac (mp4)".to_string()
     };
     if axis == AppAxis::YouTube {
-        inner.snapshot.sync_epoch = inner.snapshot.sync_epoch.saturating_add(1);
-        inner.snapshot.video_mode = Some(if inner.config.video_sync_native_audio {
+        inner.player.snapshot.sync_epoch = inner.player.snapshot.sync_epoch.saturating_add(1);
+        inner.player.snapshot.video_mode = Some(if inner.config.video_sync_native_audio {
             CinemaVideoMode::SyncedNative
         } else {
             CinemaVideoMode::MuxedBrowser
         });
-        inner.snapshot.audio_media_id = inner.snapshot.current_video.as_ref().map(|v| v.id.clone());
+        inner.player.snapshot.audio_media_id = inner
+            .player
+            .snapshot
+            .current_video
+            .as_ref()
+            .map(|v| v.id.clone());
     } else {
-        inner.snapshot.video_mode = None;
-        inner.snapshot.audio_media_id = inner.snapshot.current_track.as_ref().map(|t| t.id.clone());
+        inner.player.snapshot.video_mode = None;
+        inner.player.snapshot.audio_media_id = inner
+            .player
+            .snapshot
+            .current_track
+            .as_ref()
+            .map(|t| t.id.clone());
     }
-    inner.snapshot.cache_hit = false;
+    inner.player.snapshot.cache_hit = false;
+    inner.sync_snapshot();
 }
 
 fn apply_pause(inner: &mut Inner) {
-    inner.snapshot.status = PlaybackStatus::Paused;
+    inner.player.set_status(PlaybackStatus::Paused);
+    inner.sync_snapshot();
 }
 
 fn apply_resume(inner: &mut Inner) {
-    inner.snapshot.status = PlaybackStatus::Playing;
+    inner.player.set_status(PlaybackStatus::Playing);
+    inner.sync_snapshot();
 }
 
 fn apply_next(inner: &mut Inner) {
-    let queue = inner.snapshot.queue.clone();
-    let len = queue.items.len();
-    if len == 0 {
-        inner.snapshot.status = PlaybackStatus::Stopped;
-        inner.snapshot.position_ms = 0;
-        inner.snapshot.current_track = None;
+    if inner.player.queue_len() == 0 {
+        inner.player.clear_queue();
+        inner.sync_snapshot();
         return;
     }
 
-    let current = queue.current_index.unwrap_or(0);
-    let at_end = current + 1 >= len;
-    if queue.repeat == RepeatMode::Off && at_end {
-        inner.snapshot.status = PlaybackStatus::Stopped;
-        inner.snapshot.position_ms = inner.snapshot.duration_ms;
-        return;
+    match inner.player.advance_next_user() {
+        rytm_core::state::NextOutcome::Advanced(track)
+        | rytm_core::state::NextOutcome::Restarted(track) => {
+            inner.player.set_status(PlaybackStatus::Playing);
+            inner.history.push(track);
+        }
+        rytm_core::state::NextOutcome::Stopped => {
+            inner.player.set_status(PlaybackStatus::Stopped);
+        }
     }
-
-    let next_index = match queue.repeat {
-        RepeatMode::One => current,
-        RepeatMode::All => (current + 1) % len,
-        RepeatMode::Off => current + 1,
-    };
-
-    inner.snapshot.queue.current_index = Some(next_index);
-    if let Some(track) = queue.items.get(next_index).cloned() {
-        inner.snapshot.current_track = Some(track.clone());
-        inner.snapshot.current_video = None;
-        inner.snapshot.duration_ms = track.duration_ms;
-        inner.history.push(track);
-    }
-    inner.snapshot.position_ms = 0;
-    inner.snapshot.status = PlaybackStatus::Playing;
+    inner.sync_snapshot();
 }
 
 fn apply_prev(inner: &mut Inner) {
-    let queue = inner.snapshot.queue.clone();
-    if queue.items.is_empty() {
-        inner.snapshot.status = PlaybackStatus::Stopped;
-        inner.snapshot.position_ms = 0;
+    if inner.player.queue_len() == 0 {
+        inner.player.clear_queue();
+        inner.sync_snapshot();
         return;
     }
 
-    let current = queue.current_index.unwrap_or(0);
-    let prev_index = if current == 0 { 0 } else { current - 1 };
-
-    inner.snapshot.queue.current_index = Some(prev_index);
-    if let Some(track) = queue.items.get(prev_index).cloned() {
-        inner.snapshot.current_track = Some(track.clone());
-        inner.snapshot.current_video = None;
-        inner.snapshot.duration_ms = track.duration_ms;
-        inner.history.push(track);
+    match inner.player.prev() {
+        rytm_core::state::Advance::Advanced | rytm_core::state::Advance::Restarted => {
+            inner.player.set_status(PlaybackStatus::Playing);
+            if let Some(track) = inner.player.snapshot.current_track.clone() {
+                inner.history.push(track);
+            }
+        }
+        rytm_core::state::Advance::Stopped => {
+            inner.player.set_status(PlaybackStatus::Stopped);
+        }
     }
-    inner.snapshot.position_ms = 0;
-    inner.snapshot.status = PlaybackStatus::Playing;
+    inner.sync_snapshot();
 }
 
 fn apply_enqueue(inner: &mut Inner, request: EnqueueRequest) {
-    let start = inner.snapshot.queue.items.len();
-    inner
-        .snapshot
-        .queue
-        .items
-        .extend(request.tracks.iter().cloned());
     if let Some(shuffle) = request.shuffle {
-        inner.snapshot.queue.shuffle = shuffle;
+        inner.player.set_shuffle(shuffle);
     }
     if let Some(repeat) = request.repeat {
-        inner.snapshot.queue.repeat = repeat;
+        inner.player.set_repeat(repeat);
     }
-    inner.snapshot.queue.autoplay_radio = request
-        .autoplay_radio
-        .unwrap_or(inner.snapshot.queue.autoplay_radio);
-
-    if request.play_now.unwrap_or(false) {
-        if let Some(first) = request.tracks.first() {
-            let track = first.clone();
-            inner.snapshot.queue.current_index = Some(start);
-            inner.snapshot.current_track = Some(track.clone());
-            inner.snapshot.current_video = None;
-            inner.snapshot.duration_ms = track.duration_ms;
-            inner.history.push(track);
-            inner.snapshot.position_ms = 0;
-            inner.snapshot.status = PlaybackStatus::Playing;
+    if let Some(autoplay) = request.autoplay_radio {
+        inner.player.set_autoplay_radio(autoplay);
+    }
+    if !request.tracks.is_empty() {
+        if request.play_now == Some(true) {
+            if let Some(track) = inner.player.replace_queue(request.tracks, 0) {
+                inner.player.set_status(PlaybackStatus::Playing);
+                inner.history.push(track);
+            }
+        } else {
+            for t in request.tracks {
+                inner.player.enqueue(t);
+            }
         }
     }
+    inner.sync_snapshot();
 }
 
 fn apply_reorder(inner: &mut Inner, from: usize, to: usize) -> Result<(), BackendError> {
-    let queue = &mut inner.snapshot.queue;
-    let len = queue.items.len();
+    let len = inner.player.queue_len();
     if from >= len || to >= len {
         return Err(BackendError::bad_request(format!(
             "queue index out of range (len {len})"
         )));
     }
-    let item = queue.items.remove(from);
-    queue.items.insert(to, item);
-    queue.current_index = match queue.current_index {
-        Some(current) if current == from => Some(to),
-        Some(current) if from < current && to >= current => Some(current - 1),
-        Some(current) if from > current && to <= current => Some(current + 1),
-        other => other,
-    };
+    if from != to {
+        inner.player.reorder_queue(from, to);
+    }
+    inner.sync_snapshot();
     Ok(())
 }
 
 fn apply_remove(inner: &mut Inner, index: usize) -> Result<(), BackendError> {
-    let queue = &mut inner.snapshot.queue;
-    let len = queue.items.len();
-    if index >= len {
+    let len = inner.player.queue_len();
+    if !inner.player.remove_queue_item(index) {
         return Err(BackendError::bad_request(format!(
             "queue index out of range (len {len})"
         )));
     }
-    queue.items.remove(index);
-    queue.current_index = match queue.current_index {
-        Some(current) if index < current => Some(current - 1),
-        Some(current) if index == current => {
-            if queue.items.is_empty() {
-                None
-            } else {
-                Some(current.min(queue.items.len() - 1))
-            }
-        }
-        other => other,
-    };
+    inner.sync_snapshot();
     Ok(())
 }
 
@@ -557,35 +535,33 @@ fn apply_handoff(
     media_id: Option<String>,
     position_ms: Option<u64>,
 ) -> rytm_core::HandoffPayload {
-    let from_axis = inner.snapshot.axis;
-    let was_playing = matches!(inner.snapshot.status, PlaybackStatus::Playing);
+    let from_axis = inner.player.snapshot.axis;
+    let was_playing = matches!(inner.player.snapshot.status, PlaybackStatus::Playing);
 
-    inner.snapshot.axis = to_axis;
+    inner.player.snapshot.axis = to_axis;
     match media_id.as_deref() {
         Some(id) if to_axis == AppAxis::YouTube => {
             let video = stub_video(id);
-            inner.snapshot.duration_ms = video.duration_ms;
-            inner.snapshot.current_video = Some(video);
-            inner.snapshot.current_track = None;
-            inner.snapshot.queue.items.clear();
-            inner.snapshot.queue.current_index = None;
+            inner.player.clear_queue();
+            inner.player.play_video(video);
         }
         Some(id) => {
             let track = stub_track(id);
-            inner.snapshot.duration_ms = track.duration_ms;
-            inner.snapshot.current_track = Some(track);
-            inner.snapshot.current_video = None;
+            inner.player.snapshot.duration_ms = track.duration_ms;
+            inner.player.snapshot.current_track = Some(track);
+            inner.player.snapshot.current_video = None;
         }
         None => {}
     }
 
     let position = position_ms.unwrap_or(0);
-    inner.snapshot.position_ms = position;
-    inner.snapshot.status = if was_playing {
+    inner.player.snapshot.position_ms = position;
+    inner.player.set_status(if was_playing {
         PlaybackStatus::Playing
     } else {
         PlaybackStatus::Paused
-    };
+    });
+    inner.sync_snapshot();
 
     rytm_core::HandoffPayload {
         from_axis,
@@ -765,8 +741,8 @@ impl RytmBackend for MockBackend {
             let snapshot = self.with_inner(|inner| {
                 // Axis switching only retargets the UI: position, status and the loaded
                 // media are left exactly as they were.
-                inner.snapshot.axis = axis;
-                inner.snapshot.clone()
+                inner.player.snapshot.axis = axis;
+                inner.sync_snapshot()
             });
             self.emit_state(&snapshot);
             Ok(snapshot)
@@ -1568,15 +1544,16 @@ impl RytmBackend for MockBackend {
                 inner.exclusive_active = exclusive_active;
                 inner.config.audio_output_device = device_id;
                 inner.config.wasapi_exclusive = exclusive;
-                inner.snapshot.output_device = Some(chosen.id.clone());
-                inner.snapshot.wasapi_exclusive_active = exclusive_active;
+                inner.player.snapshot.output_device = Some(chosen.id.clone());
+                inner.player.snapshot.wasapi_exclusive_active = exclusive_active;
+                let snapshot = inner.sync_snapshot();
                 Ok::<_, BackendError>((
                     AudioOutputState {
                         active_device: chosen.id,
                         exclusive_active,
                         devices: inner.devices.clone(),
                     },
-                    inner.snapshot.clone(),
+                    snapshot,
                 ))
             })?;
             self.emit_state(&snapshot);
@@ -1585,7 +1562,7 @@ impl RytmBackend for MockBackend {
     }
 
     fn snapshot(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
-        Box::pin(async move { Ok(self.with_inner(|inner| inner.snapshot.clone())) })
+        Box::pin(async move { Ok(self.with_inner(|inner| inner.sync_snapshot())) })
     }
 
     fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
@@ -1646,23 +1623,14 @@ impl RytmBackend for MockBackend {
     fn play_queue_index(&self, index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| -> BackendResult<PlaybackSnapshot> {
-                let len = inner.snapshot.queue.items.len();
-                if index >= len {
+                let Some(track) = inner.player.jump_to_index(index) else {
                     return Err(BackendError::bad_request(format!(
                         "queue index {index} out of bounds"
                     )));
-                }
-                inner.snapshot.queue.current_index = Some(index);
-                if let Some(track) = inner.snapshot.queue.items.get(index).cloned() {
-                    inner.snapshot.axis = AppAxis::Music;
-                    inner.snapshot.current_track = Some(track.clone());
-                    inner.snapshot.current_video = None;
-                    inner.snapshot.duration_ms = track.duration_ms;
-                    inner.history.push(track);
-                }
-                inner.snapshot.position_ms = 0;
-                inner.snapshot.status = PlaybackStatus::Playing;
-                Ok(inner.snapshot.clone())
+                };
+                inner.player.set_status(PlaybackStatus::Playing);
+                inner.history.push(track);
+                Ok(inner.sync_snapshot())
             })?;
             self.emit_state(&snapshot);
             Ok(snapshot)
@@ -1672,13 +1640,8 @@ impl RytmBackend for MockBackend {
     fn seek(&self, position_ms: u64) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
-                let duration = inner.snapshot.duration_ms;
-                inner.snapshot.position_ms = if duration > 0 {
-                    position_ms.min(duration)
-                } else {
-                    position_ms
-                };
-                inner.snapshot.clone()
+                inner.player.seek(position_ms);
+                inner.sync_snapshot()
             });
             self.emit_state(&snapshot);
             Ok(snapshot)
@@ -1689,6 +1652,7 @@ impl RytmBackend for MockBackend {
         Box::pin(async move {
             let updated = self.with_inner(|inner| {
                 inner
+                    .player
                     .snapshot
                     .sync_browser_position(
                         request.position_ms,
@@ -1696,7 +1660,7 @@ impl RytmBackend for MockBackend {
                         request.buffered_ms,
                         request.is_playing,
                     )
-                    .then(|| inner.snapshot.clone())
+                    .then(|| inner.sync_snapshot())
             });
             if let Some(snapshot) = updated {
                 self.emit_state(&snapshot);
@@ -1714,15 +1678,16 @@ impl RytmBackend for MockBackend {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
                 if let Some(v) = volume {
-                    inner.snapshot.volume = v.clamp(0.0, 1.0);
+                    inner.player.set_volume(v);
                 }
                 if let Some(m) = muted {
-                    inner.snapshot.muted = m;
+                    inner.player.set_muted(m);
                 }
                 if let Some(rate) = playback_rate {
-                    inner.snapshot.playback_rate = rate.clamp(0.25, 2.0);
+                    inner.player.snapshot.playback_rate =
+                        rytm_core::state::clamp_playback_rate(rate);
                 }
-                inner.snapshot.clone()
+                inner.sync_snapshot()
             });
             self.emit_state(&snapshot);
             Ok(snapshot)
@@ -1732,8 +1697,8 @@ impl RytmBackend for MockBackend {
     fn set_eq(&self, eq: rytm_core::EqSettings) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
-                inner.snapshot.eq = eq.clone();
-                inner.snapshot.clone()
+                inner.player.apply_eq(eq);
+                inner.sync_snapshot()
             });
             self.emit_state(&snapshot);
             Ok(snapshot)
@@ -1751,11 +1716,11 @@ impl RytmBackend for MockBackend {
                 let loop_range = if clear {
                     None
                 } else {
-                    let duration = inner.snapshot.duration_ms;
+                    let duration = inner.player.snapshot.duration_ms;
                     Some((a_ms.unwrap_or(0), b_ms.unwrap_or(duration)))
                 };
-                inner.snapshot.ab_loop = loop_range;
-                inner.snapshot.clone()
+                inner.player.snapshot.ab_loop = loop_range;
+                inner.sync_snapshot()
             });
             self.emit_state(&snapshot);
             Ok(snapshot)
@@ -1768,23 +1733,20 @@ impl RytmBackend for MockBackend {
 
     fn enqueue(&self, request: EnqueueRequest) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            let queue = self.with_inner(|inner| {
+            let snapshot = self.with_inner(|inner| {
                 apply_enqueue(inner, request);
-                inner.snapshot.queue.clone()
+                inner.snapshot.clone()
             });
-            self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
-            Ok(queue)
+            self.emit_state(&snapshot);
+            Ok(snapshot.queue)
         })
     }
 
     fn play_next(&self, track: Track) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| {
-                let mut player =
-                    rytm_core::state::PlayerEngineState::from_snapshot(inner.snapshot.clone(), 0);
-                player.enqueue_next(track);
-                inner.snapshot = player.snapshot;
-                inner.snapshot.clone()
+                inner.player.enqueue_next(track);
+                inner.sync_snapshot()
             });
             self.emit_state(&snapshot);
             Ok(snapshot.queue)
@@ -1799,12 +1761,15 @@ impl RytmBackend for MockBackend {
         Box::pin(async move {
             let result = self.with_inner(|inner| {
                 apply_reorder(inner, from_index, to_index)?;
-                Ok(inner.snapshot.queue.clone())
+                Ok(inner.snapshot.clone())
             });
-            if result.is_ok() {
-                self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
+            match result {
+                Ok(snapshot) => {
+                    self.emit_state(&snapshot);
+                    Ok(snapshot.queue)
+                }
+                Err(err) => Err(err),
             }
-            result
         })
     }
 
@@ -1812,31 +1777,37 @@ impl RytmBackend for MockBackend {
         Box::pin(async move {
             let result = self.with_inner(|inner| {
                 apply_remove(inner, index)?;
-                Ok(inner.snapshot.queue.clone())
+                Ok(inner.snapshot.clone())
             });
-            if result.is_ok() {
-                self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
+            match result {
+                Ok(snapshot) => {
+                    self.emit_state(&snapshot);
+                    Ok(snapshot.queue)
+                }
+                Err(err) => Err(err),
             }
-            result
         })
     }
 
     fn clear_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            let queue = self.with_inner(|inner| {
-                inner.snapshot.queue.items.clear();
-                inner.snapshot.queue.current_index = None;
-                inner.snapshot.current_track = None;
-                if inner.snapshot.axis == AppAxis::Music {
-                    inner.snapshot.status = PlaybackStatus::Stopped;
-                    inner.snapshot.position_ms = 0;
-                    inner.snapshot.duration_ms = 0;
-                    inner.snapshot.buffered_ms = 0;
+            let snapshot = self.with_inner(|inner| {
+                let was_youtube = inner.player.snapshot.axis == AppAxis::YouTube;
+                let prev_status = inner.player.snapshot.status.clone();
+                let prev_pos = inner.player.snapshot.position_ms;
+                let prev_dur = inner.player.snapshot.duration_ms;
+                let prev_buf = inner.player.snapshot.buffered_ms;
+                inner.player.clear_queue();
+                if was_youtube {
+                    inner.player.snapshot.status = prev_status;
+                    inner.player.snapshot.position_ms = prev_pos;
+                    inner.player.snapshot.duration_ms = prev_dur;
+                    inner.player.snapshot.buffered_ms = prev_buf;
                 }
-                inner.snapshot.queue.clone()
+                inner.sync_snapshot()
             });
-            self.emit_state(&self.with_inner(|inner| inner.snapshot.clone()));
-            Ok(queue)
+            self.emit_state(&snapshot);
+            Ok(snapshot.queue)
         })
     }
 
@@ -1893,15 +1864,17 @@ impl RytmBackend for MockBackend {
             let (changed, snapshot) = self.with_inner(|inner| {
                 let id_matches = media_id.is_empty()
                     || inner
+                        .player
                         .snapshot
                         .current_video
                         .as_ref()
                         .map(|v| v.id == media_id)
                         .unwrap_or(false);
-                let epoch_matches = sync_epoch == 0 || sync_epoch == inner.snapshot.sync_epoch;
-                if inner.snapshot.axis == AppAxis::YouTube && id_matches && epoch_matches {
-                    inner.snapshot.status = PlaybackStatus::Paused;
-                    (true, inner.snapshot.clone())
+                let epoch_matches =
+                    sync_epoch == 0 || sync_epoch == inner.player.snapshot.sync_epoch;
+                if inner.player.snapshot.axis == AppAxis::YouTube && id_matches && epoch_matches {
+                    inner.player.set_status(PlaybackStatus::Paused);
+                    (true, inner.sync_snapshot())
                 } else {
                     (false, inner.snapshot.clone())
                 }

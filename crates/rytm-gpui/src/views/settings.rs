@@ -72,7 +72,12 @@ pub(super) fn row_padding(app: &UltraFastApp) -> gpui::Pixels {
 pub(super) fn panel_surface(app: &UltraFastApp, cx: &AppCx<'_>) -> gpui::Hsla {
     let custom = &app.store.config.custom_theme;
     let opacity = if custom.enabled {
-        custom.surface_alpha.clamp(0.35, 1.)
+        crate::app::finite_clamped_alpha(
+            custom.surface_alpha,
+            0.35,
+            1.,
+            rytm_core::CustomThemeConfig::default().surface_alpha,
+        )
     } else {
         1.
     };
@@ -499,6 +504,7 @@ fn account(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                                         |app, status, _| {
                                             app.store
                                                 .apply_ws_event(rytm_core::WsEvent::Auth(status));
+                                            app.invalidate_ui_snapshot();
                                         },
                                         cx,
                                     )

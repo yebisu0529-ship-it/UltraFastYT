@@ -18,6 +18,17 @@ const RESTART_THRESHOLD_MS: u64 = 3000;
 /// Non-zero fallback seed so the xorshift PRNG never locks up.
 const FALLBACK_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
+pub const PLAYBACK_RATE_MIN: f32 = 0.25;
+pub const PLAYBACK_RATE_MAX: f32 = 4.0;
+
+pub fn clamp_playback_rate(rate: f32) -> f32 {
+    if !rate.is_finite() {
+        1.0
+    } else {
+        rate.clamp(PLAYBACK_RATE_MIN, PLAYBACK_RATE_MAX)
+    }
+}
+
 /// Outcome of a transport transition ([`PlayerEngineState::next`] /
 /// [`PlayerEngineState::prev`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,9 +215,9 @@ impl PlayerEngineState {
 
     // ----------------------------------------------------------- transport
 
-    /// Non-mutating lookahead returning the next track that [`Self::next`]
+    /// Non-mutating lookahead returning the queue index that [`Self::next`]
     /// would select, honouring `repeat`, `shuffle`, and the queue cursor.
-    pub fn peek_next(&self) -> Option<Track> {
+    pub fn peek_next_index(&self) -> Option<usize> {
         let queue_len = self.snapshot.queue.items.len();
         if queue_len == 0 {
             return None;
@@ -214,13 +225,13 @@ impl PlayerEngineState {
         let focused = self.snapshot.queue.current_index;
         if self.snapshot.current_track.is_none() {
             if focused.is_none() && self.snapshot.current_video.is_none() {
-                return self.snapshot.queue.items.first().cloned();
+                return Some(0);
             }
             return None;
         }
         let current = focused?;
         if self.snapshot.queue.repeat == RepeatMode::One {
-            return self.snapshot.queue.items.get(current).cloned();
+            return (current < queue_len).then_some(current);
         }
         let target = if self.snapshot.queue.shuffle {
             let position = self
@@ -232,7 +243,7 @@ impl PlayerEngineState {
         } else {
             current.checked_add(1).filter(|&index| index < queue_len)
         };
-        let next_index = match target {
+        match target {
             Some(index) => Some(index),
             None => match self.snapshot.queue.repeat {
                 RepeatMode::All => {
@@ -248,14 +259,20 @@ impl PlayerEngineState {
                 }
                 _ => None,
             },
-        }?;
+        }
+    }
+
+    /// Non-mutating lookahead returning the next track that [`Self::next`]
+    /// would select, honouring `repeat`, `shuffle`, and the queue cursor.
+    pub fn peek_next(&self) -> Option<Track> {
+        let next_index = self.peek_next_index()?;
         self.snapshot.queue.items.get(next_index).cloned()
     }
 
-    /// Non-mutating lookahead returning the previous track that [`Self::prev`]
+    /// Non-mutating lookahead returning the queue index that [`Self::prev`]
     /// would select (ignoring the 3-second restart-current threshold), honouring
     /// `repeat`, `shuffle`, and the queue cursor.
-    pub fn peek_prev(&self) -> Option<Track> {
+    pub fn peek_prev_index(&self) -> Option<usize> {
         let queue_len = self.snapshot.queue.items.len();
         if queue_len == 0 || self.snapshot.current_track.is_none() {
             return None;
@@ -276,7 +293,7 @@ impl PlayerEngineState {
         } else {
             Some(current - 1)
         };
-        let prev_index = match target {
+        match target {
             Some(index) => Some(index),
             None => match self.snapshot.queue.repeat {
                 RepeatMode::All => {
@@ -288,8 +305,32 @@ impl PlayerEngineState {
                 }
                 _ => None,
             },
-        }?;
+        }
+    }
+
+    /// Non-mutating lookahead returning the previous track that [`Self::prev`]
+    /// would select (ignoring the 3-second restart-current threshold), honouring
+    /// `repeat`, `shuffle`, and the queue cursor.
+    pub fn peek_prev(&self) -> Option<Track> {
+        let prev_index = self.peek_prev_index()?;
         self.snapshot.queue.items.get(prev_index).cloned()
+    }
+
+    /// Clone the current snapshot with neighbor track IDs and queue indices
+    /// populated from [`Self::peek_prev_index`] and [`Self::peek_next_index`].
+    pub fn snapshot_with_neighbors(&self) -> PlaybackSnapshot {
+        let mut snap = self.snapshot.clone();
+        let prev_index = self.peek_prev_index();
+        let next_index = self.peek_next_index();
+        snap.prev_queue_index = prev_index;
+        snap.next_queue_index = next_index;
+        snap.prev_track_id = prev_index
+            .and_then(|idx| self.snapshot.queue.items.get(idx))
+            .map(|t| t.id.clone());
+        snap.next_track_id = next_index
+            .and_then(|idx| self.snapshot.queue.items.get(idx))
+            .map(|t| t.id.clone());
+        snap
     }
 
     /// Advance to the next queue item (automatic transition, e.g. at
@@ -475,25 +516,35 @@ impl PlayerEngineState {
         self.snapshot.muted = muted;
     }
 
-    /// Update the playback position. Clamped to the track duration and, when
-    /// an AB loop is active, wrapped back to the loop start at the loop end.
-    pub fn set_position(&mut self, position_ms: u64) {
+    /// Compute the effective playback position for a seek without mutating state.
+    pub fn preview_seek_effective(&self, position_ms: u64) -> u64 {
         if let Some((start, end)) = self.snapshot.ab_loop {
             if end > start && position_ms >= end {
-                self.snapshot.position_ms = start;
-                return;
+                return start;
             }
         }
-        self.snapshot.position_ms = if self.snapshot.duration_ms > 0 {
+        if self.snapshot.duration_ms > 0 {
             position_ms.min(self.snapshot.duration_ms)
         } else {
             position_ms
-        };
+        }
+    }
+
+    /// Update the playback position. Clamped to the track duration and, when
+    /// an AB loop is active, wrapped back to the loop start at the loop end.
+    pub fn set_position(&mut self, position_ms: u64) {
+        self.snapshot.position_ms = self.preview_seek_effective(position_ms);
     }
 
     /// Alias of [`Self::set_position`] for seek actions.
     pub fn seek(&mut self, position_ms: u64) {
         self.set_position(position_ms);
+    }
+
+    /// Seek via [`Self::set_position`] and return the resulting effective position.
+    pub fn seek_effective(&mut self, position_ms: u64) -> u64 {
+        self.set_position(position_ms);
+        self.snapshot.position_ms
     }
 
     // --------------------------------------------------------------- queue
@@ -618,8 +669,18 @@ impl PlayerEngineState {
         self.snapshot.current_track = Some(track.clone());
         self.reset_transport();
         self.snapshot.status = PlaybackStatus::Loading;
-        self.snapshot.next_track_id = self.peek_next().map(|t| t.id);
-        self.snapshot.prev_track_id = self.peek_prev().map(|t| t.id);
+        self.snapshot.next_queue_index = self.peek_next_index();
+        self.snapshot.prev_queue_index = self.peek_prev_index();
+        self.snapshot.next_track_id = self
+            .snapshot
+            .next_queue_index
+            .and_then(|i| self.snapshot.queue.items.get(i))
+            .map(|t| t.id.clone());
+        self.snapshot.prev_track_id = self
+            .snapshot
+            .prev_queue_index
+            .and_then(|i| self.snapshot.queue.items.get(i))
+            .map(|t| t.id.clone());
         Some(track)
     }
 
@@ -678,6 +739,8 @@ impl PlayerEngineState {
         self.shuffle_order.clear();
         self.snapshot.next_track_id = None;
         self.snapshot.prev_track_id = None;
+        self.snapshot.next_queue_index = None;
+        self.snapshot.prev_queue_index = None;
         self.snapshot.current_track = None;
         self.snapshot.duration_ms = 0;
         self.reset_transport();
@@ -1787,5 +1850,75 @@ mod tests {
         assert_eq!(state.next(), Advance::Advanced);
         assert_eq!(state.current_index(), Some(2));
         assert_eq!(state.peek_prev().as_ref().map(|t| t.id.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn peek_indices_and_snapshot_with_neighbors_cover_linear_and_shuffle() {
+        let mut state = playing_queue(36);
+        let snap = state.snapshot_with_neighbors();
+        assert_eq!(snap.prev_queue_index, None);
+        assert_eq!(snap.prev_track_id, None);
+        assert_eq!(snap.next_queue_index, Some(1));
+        assert_eq!(snap.next_track_id.as_deref(), Some("b"));
+
+        state.set_repeat(RepeatMode::All);
+        let snap = state.snapshot_with_neighbors();
+        assert_eq!(snap.prev_queue_index, Some(2));
+        assert_eq!(snap.prev_track_id.as_deref(), Some("c"));
+        assert_eq!(snap.next_queue_index, Some(1));
+        assert_eq!(snap.next_track_id.as_deref(), Some("b"));
+
+        state.set_shuffle(true);
+        assert_eq!(state.shuffle_order(), &[0, 2, 1]);
+        let snap = state.snapshot_with_neighbors();
+        assert_eq!(snap.prev_queue_index, Some(1));
+        assert_eq!(snap.prev_track_id.as_deref(), Some("b"));
+        assert_eq!(snap.next_queue_index, Some(2));
+        assert_eq!(snap.next_track_id.as_deref(), Some("c"));
+
+        state.clear_queue();
+        let snap = state.snapshot_with_neighbors();
+        assert_eq!(snap.prev_queue_index, None);
+        assert_eq!(snap.next_queue_index, None);
+        assert_eq!(snap.prev_track_id, None);
+        assert_eq!(snap.next_track_id, None);
+    }
+
+    #[test]
+    fn seek_effective_returns_clamped_and_ab_wrapped_position() {
+        let mut state = playing_queue(12);
+        assert_eq!(state.seek_effective(150_000), 100_000);
+        state.set_ab_loop(Some((2_000, 6_000)));
+        assert_eq!(state.seek_effective(6_500), 2_000);
+    }
+
+    #[test]
+    fn clamp_playback_rate_handles_bounds_and_non_finite() {
+        assert_eq!(clamp_playback_rate(0.1), PLAYBACK_RATE_MIN);
+        assert_eq!(clamp_playback_rate(10.0), PLAYBACK_RATE_MAX);
+        assert_eq!(clamp_playback_rate(2.5), 2.5);
+        assert_eq!(clamp_playback_rate(f32::NAN), 1.0);
+        assert_eq!(clamp_playback_rate(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn replace_queue_on_nonempty_queue_with_duplicates_and_clear() {
+        let mut state = playing_queue(19);
+        let selected = state.replace_queue(
+            vec![track("dup", 10_000), track("mid", 10_000), track("dup", 10_000)],
+            0,
+        );
+        assert_eq!(selected.as_ref().map(|t| t.id.as_str()), Some("dup"));
+        assert_eq!(state.current_index(), Some(0));
+        assert_eq!(state.queue_len(), 3);
+        let snap = state.snapshot_with_neighbors();
+        assert_eq!(snap.next_queue_index, Some(1));
+        assert_eq!(snap.next_track_id.as_deref(), Some("mid"));
+
+        state.clear_queue();
+        assert_eq!(state.queue_len(), 0);
+        assert_eq!(state.current_index(), None);
+        assert_eq!(state.snapshot.next_queue_index, None);
+        assert_eq!(state.snapshot.prev_queue_index, None);
     }
 }

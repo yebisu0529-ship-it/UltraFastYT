@@ -203,6 +203,9 @@ fn subscribe(
                                 WsEvent::AiStep(_) => app.store.copilot_open,
                                 _ => true,
                             };
+                            if matches!(event, WsEvent::Auth(_) | WsEvent::Handoff(_)) {
+                                app.invalidate_ui_snapshot();
+                            }
                             if let Some((request_id, action)) = app.store.apply_ws_event(event) {
                                 app.receive_ui_command(request_id, action, window, cx);
                             }
@@ -245,6 +248,7 @@ struct Integrations {
     hotkeys: Option<HotkeyController>,
     smtc: Option<SmtcController>,
     metadata: SmtcMetadata,
+    smtc_metadata_retry_after: Option<Instant>,
     last_status: PlaybackStatus,
     last_smtc_push: Instant,
     tray_locale: TrayLocale,
@@ -263,6 +267,7 @@ impl Integrations {
             hotkeys,
             smtc,
             metadata: SmtcMetadata::default(),
+            smtc_metadata_retry_after: None,
             last_status: PlaybackStatus::Stopped,
             last_smtc_push: Instant::now(),
             tray_locale,
@@ -362,10 +367,13 @@ impl Integrations {
                 self.last_status = app.store.playback.status.clone();
                 self.last_smtc_push = Instant::now();
                 let metadata = media_metadata(&app.store.playback);
-                if self.metadata != metadata {
-                    let _ = smtc.set_metadata(&metadata);
-                    self.metadata = metadata;
-                }
+                sync_smtc_metadata(
+                    &mut self.metadata,
+                    &mut self.smtc_metadata_retry_after,
+                    &metadata,
+                    Instant::now(),
+                    |next| smtc.set_metadata(next),
+                );
                 if self.last_status == PlaybackStatus::Stopped {
                     let _ = smtc.set_stopped();
                 } else {
@@ -373,6 +381,31 @@ impl Integrations {
                     let _ = smtc.set_state(playing, app.store.playback_position_ms());
                 }
             }
+        }
+    }
+}
+
+fn sync_smtc_metadata<E: std::fmt::Display>(
+    cached: &mut SmtcMetadata,
+    retry_after: &mut Option<Instant>,
+    next: &SmtcMetadata,
+    now: Instant,
+    set_metadata: impl FnOnce(&SmtcMetadata) -> Result<(), E>,
+) {
+    if *cached == *next {
+        return;
+    }
+    if retry_after.is_some_and(|until| now < until) {
+        return;
+    }
+    match set_metadata(next) {
+        Ok(()) => {
+            *cached = next.clone();
+            *retry_after = None;
+        }
+        Err(err) => {
+            tracing::debug!(%err, "failed to update SMTC metadata; retrying after backoff");
+            *retry_after = Some(now + Duration::from_secs(2));
         }
     }
 }
@@ -463,4 +496,50 @@ fn init_tray_platform() -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_smtc_metadata;
+    use rytm_win::SmtcMetadata;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sync_smtc_metadata_retains_prior_state_and_sets_backoff_on_error() {
+        let mut cached = SmtcMetadata::default();
+        let mut retry_after = None;
+        let next = SmtcMetadata {
+            title: "Track A".into(),
+            artist: Some("Artist A".into()),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+
+        sync_smtc_metadata(&mut cached, &mut retry_after, &next, t0, |_| Err("boom"));
+        assert_eq!(cached, SmtcMetadata::default());
+        assert!(retry_after.is_some());
+
+        let mut called_during_backoff = false;
+        sync_smtc_metadata(
+            &mut cached,
+            &mut retry_after,
+            &next,
+            t0 + Duration::from_millis(500),
+            |_| {
+                called_during_backoff = true;
+                Ok::<(), &str>(())
+            },
+        );
+        assert!(!called_during_backoff);
+
+        sync_smtc_metadata(
+            &mut cached,
+            &mut retry_after,
+            &next,
+            t0 + Duration::from_secs(3),
+            |_| Ok::<(), &str>(()),
+        );
+        assert_eq!(cached, next);
+        assert!(retry_after.is_none());
+    }
 }

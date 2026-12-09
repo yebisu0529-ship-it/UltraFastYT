@@ -828,7 +828,8 @@ impl StreamResolver {
         if !resp.status().is_success() {
             return Err(InnerTubeError::HttpStatus(resp.status().as_u16()));
         }
-        let root: Value = resp.json().await.map_err(InnerTubeError::Network)?;
+        let root: Value =
+            crate::util::read_bounded_json(resp, crate::util::MAX_INNERTUBE_RESPONSE_BYTES).await?;
         let status = walk(&root, &["playabilityStatus", "status"])
             .and_then(Value::as_str)
             .unwrap_or("");
@@ -1232,7 +1233,8 @@ impl StreamResolver {
         if !status.is_success() {
             return Err(InnerTubeError::HttpStatus(status.as_u16()));
         }
-        let root: Value = resp.json().await?;
+        let root: Value =
+            crate::util::read_bounded_json(resp, crate::util::MAX_INNERTUBE_RESPONSE_BYTES).await?;
         Ok(candidates_from_invidious(&root))
     }
 
@@ -3180,6 +3182,62 @@ mod tests {
 
         assert!(!resolver.probe_stream_reachable(&[make_cand(Some("WrongUA/1.0"))]).await);
         assert!(resolver.probe_stream_reachable(&[make_cand(Some("custom-client-ua/9.0"))]).await);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn player_and_invidious_reject_oversized_json_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let oversized_len = crate::util::MAX_INNERTUBE_RESPONSE_BYTES + 1;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let resolver = StreamResolver::new(ResolverConfig {
+            invidious_url: Some(format!("http://127.0.0.1:{port}")),
+            ..Default::default()
+        });
+
+        let endpoint: &'static str =
+            Box::leak(format!("http://127.0.0.1:{port}/youtubei/v1/player").into_boxed_str());
+        let spec = PlayerClientSpec {
+            client_name: "1",
+            client: "WEB",
+            version: "2.0",
+            ua: IOS_UA,
+            needs_visitor_data: false,
+            allow_auth: false,
+            endpoint,
+            auth_origin: "https://www.youtube.com",
+            extra: || json!({}),
+        };
+
+        let player_err = resolver
+            .try_innertube_client("dQw4w9WgXcQ", &spec, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(player_err, InnerTubeError::Io(_)));
+
+        let invidious_err = resolver
+            .resolve_invidious_candidates("dQw4w9WgXcQ")
+            .await
+            .unwrap_err();
+        assert!(matches!(invidious_err, InnerTubeError::Io(_)));
+
         let _ = server.await;
     }
 }
