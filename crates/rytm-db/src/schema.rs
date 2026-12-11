@@ -90,6 +90,18 @@ CREATE TABLE IF NOT EXISTS queue_snapshot (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS queue_resume (
+    id          TEXT PRIMARY KEY REFERENCES queue_snapshot(id) ON DELETE CASCADE,
+    queue_index INTEGER NOT NULL,
+    track_id    TEXT NOT NULL,
+    position_ms INTEGER NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS invalidate_queue_resume AFTER UPDATE OF queue_json ON queue_snapshot
+BEGIN
+    DELETE FROM queue_resume WHERE id = NEW.id;
+END;
+
 CREATE INDEX IF NOT EXISTS idx_liked_tracks_liked_at ON liked_tracks (liked_at);
 CREATE INDEX IF NOT EXISTS idx_play_history_played_at ON play_history (played_at);
 CREATE INDEX IF NOT EXISTS idx_play_history_track_id ON play_history (track_id);
@@ -100,6 +112,13 @@ CREATE TABLE IF NOT EXISTS video_progress (
     position_ms INTEGER NOT NULL,
     duration_ms INTEGER NOT NULL,
     updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS video_resume_details (
+    video_id TEXT PRIMARY KEY REFERENCES video_progress(video_id) ON DELETE CASCADE,
+    title    TEXT NOT NULL,
+    channel  TEXT NOT NULL,
+    is_short INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS lyrics_offsets (

@@ -480,6 +480,11 @@ pub trait RytmBackend: Send + Sync + 'static {
             })
         })
     }
+    /// Local resume items, most recently watched first.
+    fn youtube_continue_watching(&self) -> BoxedFut<'_, BackendResult<Vec<(VideoItem, u64)>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// `GET /api/youtube/progress`.
     fn youtube_list_progress(&self) -> BoxedFut<'_, BackendResult<Vec<VideoProgressItem>>> {
         Box::pin(async { Ok(Vec::new()) })

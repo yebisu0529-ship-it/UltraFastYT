@@ -866,30 +866,95 @@ impl LibraryDb {
 
     /// Persists the current queue snapshot, overwriting the previous one.
     pub fn save_queue(&self, queue: &QueueState) -> Result<()> {
-        let conn = self.conn.lock();
+        self.save_queue_with_position(queue, Some(0))
+    }
+
+    /// A background queue edit keeps the focused song's last position.
+    pub fn save_queue_with_position(
+        &self,
+        queue: &QueueState,
+        position: Option<u64>,
+    ) -> Result<()> {
         let json = serde_json::to_string(queue)?;
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let focus = queue
+            .current_index
+            .and_then(|i| Some((i, queue.items.get(i)?)));
+        let position = match (position, focus) {
+            (Some(ms), _) => i64::try_from(ms).unwrap_or(i64::MAX),
+            (None, Some((_, track))) => tx
+                .query_row(
+                    "SELECT position_ms FROM queue_resume WHERE track_id = ?1",
+                    [&track.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0),
+            _ => 0,
+        };
+        tx.execute(
             "INSERT INTO queue_snapshot (id, queue_json, updated_at) VALUES ('active', ?1, ?2)
              ON CONFLICT (id) DO UPDATE SET
                 queue_json = excluded.queue_json,
                 updated_at = excluded.updated_at",
             params![json, now_iso()],
         )?;
+        if let Some((index, track)) = focus {
+            tx.execute(
+                "INSERT OR REPLACE INTO queue_resume (id, queue_index, track_id, position_ms)
+                 VALUES ('active', ?1, ?2, ?3)",
+                params![index as i64, track.id, position],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_queue_position(&self, index: usize, id: &str, position: u64) -> Result<()> {
+        let index = i64::try_from(index).unwrap_or(i64::MAX);
+        let position = i64::try_from(position).unwrap_or(i64::MAX);
+        let conn = self.conn.lock();
+        if conn.execute(
+            "UPDATE queue_resume SET position_ms = ?3
+             WHERE queue_index = ?1 AND track_id = ?2",
+            params![index, id, position],
+        )? == 0
+        {
+            // An older player may have saved this queue without a resume row.
+            conn.execute(
+                "INSERT OR IGNORE INTO queue_resume (id, queue_index, track_id, position_ms)
+                 SELECT id, ?1, ?2, ?3 FROM queue_snapshot
+                 WHERE json_extract(queue_json, '$.current_index') = ?1
+                   AND json_extract(queue_json, '$.items[' || ?1 || '].id') = ?2",
+                params![index, id, position],
+            )?;
+        }
         Ok(())
     }
 
     /// Loads the persisted queue snapshot, if one was ever saved.
     pub fn load_queue(&self) -> Result<Option<QueueState>> {
+        Ok(self.load_queue_with_position()?.map(|(queue, _)| queue))
+    }
+
+    pub fn load_queue_with_position(&self) -> Result<Option<(QueueState, u64)>> {
         self.with_reader(|conn| {
-            let json: Option<String> = conn
+            let saved = conn
                 .query_row(
-                    "SELECT queue_json FROM queue_snapshot WHERE id = 'active'",
+                    "SELECT queue_json, COALESCE(position_ms, 0) FROM queue_snapshot
+                     LEFT JOIN queue_resume USING (id) WHERE id = 'active'",
                     params![],
-                    |row| row.get(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    },
                 )
                 .optional()?;
-            match json {
-                Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            match saved {
+                Some((json, ms)) => Ok(Some((serde_json::from_str(&json)?, ms))),
                 None => Ok(None),
             }
         })
@@ -1009,20 +1074,26 @@ impl LibraryDb {
         position_ms: u64,
         duration_ms: u64,
     ) -> Result<Option<VideoProgress>> {
+        self.save_video_progress(video_id, position_ms, duration_ms, None)
+    }
+
+    pub fn save_video_progress(
+        &self,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+        item: Option<&VideoItem>,
+    ) -> Result<Option<VideoProgress>> {
         let video_id = video_id.trim();
         if video_id.is_empty() {
             return Ok(None);
         }
 
-        let conn = self.conn.lock();
-        if duration_ms > 0 && position_ms.saturating_mul(100) >= duration_ms.saturating_mul(95) {
-            conn.execute(
-                "DELETE FROM video_progress WHERE video_id = ?1",
-                params![video_id],
-            )?;
-            return Ok(None);
-        }
-        if position_ms < MIN_RESUME_POSITION_MS {
+        let mut conn = self.conn.lock();
+        if position_ms < MIN_RESUME_POSITION_MS
+            || (duration_ms > 0
+                && position_ms.saturating_mul(100) >= duration_ms.saturating_mul(95))
+        {
             conn.execute(
                 "DELETE FROM video_progress WHERE video_id = ?1",
                 params![video_id],
@@ -1031,7 +1102,8 @@ impl LibraryDb {
         }
 
         let now = now_iso();
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO video_progress (video_id, position_ms, duration_ms, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (video_id) DO UPDATE SET
@@ -1046,6 +1118,14 @@ impl LibraryDb {
             ],
         )?;
 
+        if let Some(item) = item.filter(|item| item.id == video_id) {
+            tx.execute(
+                "INSERT OR REPLACE INTO video_resume_details (video_id, title, channel, is_short)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![video_id, item.title, item.channel, item.is_short],
+            )?;
+        }
+        tx.commit()?;
         Ok(Some(VideoProgress {
             video_id: video_id.to_string(),
             position_ms,
@@ -1085,6 +1165,37 @@ impl LibraryDb {
                 )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(entries)
+        })
+    }
+
+    pub fn continue_watching(&self, limit: usize) -> Result<Vec<(VideoItem, u64)>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, position_ms, duration_ms, title, channel, is_short
+                 FROM video_progress LEFT JOIN video_resume_details USING (video_id)
+                 ORDER BY updated_at DESC, video_id ASC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+                let id: String = row.get(0)?;
+                let video = VideoItem {
+                    title: row
+                        .get::<_, Option<String>>(3)?
+                        .unwrap_or_else(|| id.clone()),
+                    channel: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                    is_short: row.get::<_, Option<bool>>(5)?.unwrap_or(false),
+                    thumbnail_url: format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"),
+                    id,
+                    channel_id: None,
+                    channel_avatar: None,
+                    view_count_text: None,
+                    published_text: None,
+                    description: None,
+                    chapters: Vec::new(),
+                };
+                Ok((video, row.get::<_, i64>(1)?.max(0) as u64))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -1994,6 +2105,36 @@ mod tests {
         let emptied = QueueState::default();
         db.save_queue(&emptied)?;
         assert_eq!(db.load_queue()?, Some(emptied));
+        Ok(())
+    }
+
+    #[test]
+    fn queue_resume_follows_edits_and_a_legacy_writer_invalidates_it() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let song = track("same", "Song", "Artist");
+        let mut queue = QueueState {
+            items: vec![song.clone(), song, track("other", "Other", "Artist")],
+            current_index: Some(1),
+            ..Default::default()
+        };
+        db.save_queue_with_position(&queue, Some(16_000))?;
+        db.update_queue_position(0, "same", 3_000)?;
+        queue.items.swap(1, 2);
+        queue.current_index = Some(2);
+        db.save_queue_with_position(&queue, None)?;
+        assert_eq!(
+            db.load_queue_with_position()?,
+            Some((queue.clone(), 16_000))
+        );
+        db.conn.lock().execute(
+            "UPDATE queue_snapshot SET queue_json = ?1 WHERE id = 'active'",
+            [serde_json::to_string(&queue)?],
+        )?;
+        assert_eq!(db.load_queue_with_position()?, Some((queue.clone(), 0)));
+        db.update_queue_position(1, "same", 5_000)?;
+        assert_eq!(db.load_queue_with_position()?, Some((queue.clone(), 0)));
+        db.update_queue_position(2, "same", 5_000)?;
+        assert_eq!(db.load_queue_with_position()?, Some((queue, 5_000)));
         Ok(())
     }
 
