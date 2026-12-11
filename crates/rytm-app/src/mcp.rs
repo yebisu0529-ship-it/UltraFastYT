@@ -362,6 +362,54 @@ async fn parse_json_response(path: &str, resp: Response) -> Result<Value, String
 // Tool & resource definitions
 // ---------------------------------------------------------------------------
 
+fn tool_annotations(name: &str) -> Value {
+    let read_only = matches!(
+        name,
+        "get_player_state"
+            | "search_music"
+            | "search_youtube"
+            | "get_charts"
+            | "get_lyrics"
+            | "list_playlists"
+            | "propose_playlist"
+            | "ui_snapshot"
+    );
+    let destructive = matches!(name, "remove_from_playlist" | "delete_playlist");
+    let idempotent = matches!(
+        name,
+        "get_player_state"
+            | "search_music"
+            | "search_youtube"
+            | "get_charts"
+            | "get_lyrics"
+            | "list_playlists"
+            | "set_eq"
+            | "set_theme"
+            | "ui_snapshot"
+    );
+    let open_world = matches!(
+        name,
+        "search_music"
+            | "play_music"
+            | "enqueue_tracks"
+            | "search_youtube"
+            | "play_youtube_video"
+            | "get_charts"
+            | "get_lyrics"
+            | "list_playlists"
+            | "propose_playlist"
+            | "create_playlist"
+            | "add_to_playlist"
+            | "remove_from_playlist"
+    );
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
+}
+
 fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     let mut schema = json!({
         "type": "object",
@@ -374,6 +422,7 @@ fn tool_def(name: &str, description: &str, properties: Value, required: &[&str])
         "name": name,
         "description": description,
         "inputSchema": schema,
+        "annotations": tool_annotations(name),
     })
 }
 
@@ -569,6 +618,45 @@ pub fn tool_definitions_with_options(opts: McpServerOptions) -> Vec<Value> {
             "List both local SQLite playlists and signed-in YouTube Music cloud playlists.",
             json!({}),
             &[],
+        ),
+        tool_def(
+            "propose_playlist",
+            "Propose a curated playlist card in Copilot with real resolved tracks so the user can approve saving/playing it in one click.",
+            json!({
+                "name": {
+                    "type": "string",
+                    "description": "Proposed playlist name/title."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional playlist description."
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["local", "youtube_cloud"],
+                    "description": "Suggested storage target (defaults to 'local')."
+                },
+                "privacy": {
+                    "type": "string",
+                    "enum": ["private", "unlisted", "public"],
+                    "description": "Suggested privacy for cloud playlists (defaults to 'private')."
+                },
+                "video_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Track/video IDs resolved from search_music or get_charts."
+                },
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional song queries resolved in order via YouTube Music search."
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": "Short rationale shown on the interactive proposal card."
+                }
+            }),
+            &["name"],
         ),
         tool_def(
             "create_playlist",
@@ -1285,6 +1373,7 @@ async fn dispatch_tool(
         "get_charts" => tool_get_charts(args, client).await,
         "get_lyrics" => tool_get_lyrics(args, client).await,
         "list_playlists" => Ok(fetch_combined_playlists(client).await?),
+        "propose_playlist" => tool_propose_playlist(args, client).await,
         "create_playlist" => tool_create_playlist(args, client).await,
         "add_to_playlist" => tool_add_to_playlist(args, client).await,
         "remove_from_playlist" => tool_remove_from_playlist(args, client).await,
@@ -1827,6 +1916,40 @@ async fn tool_create_playlist(args: &Map<String, Value>, client: &McpBridgeClien
     }))
 }
 
+async fn tool_propose_playlist(args: &Map<String, Value>, client: &McpBridgeClient) -> ToolResult {
+    let name = req_str(args, "name")?.trim();
+    if name.is_empty() {
+        return Err(ToolError::InvalidParams(
+            "Invalid params: 'name' must not be empty".to_string(),
+        ));
+    }
+    let description = opt_str(args, "description")?;
+    let target = parse_playlist_target(args)?;
+    let privacy = opt_str(args, "privacy")?;
+    let rationale = opt_str(args, "rationale")?;
+    let video_ids = opt_str_vec(args, "video_ids")?;
+    let queries = opt_str_vec(args, "queries")?;
+
+    if video_ids.is_empty() && queries.is_empty() {
+        return Err(ToolError::InvalidParams(
+            "Invalid params: provide at least one of 'video_ids' or 'queries'".to_string(),
+        ));
+    }
+
+    let body = json!({
+        "name": name,
+        "description": description,
+        "target": target,
+        "privacy": privacy,
+        "video_ids": video_ids,
+        "queries": queries,
+        "rationale": rationale,
+    });
+    Ok(client
+        .post_json("/api/ai/propose-playlist", Some(&body))
+        .await?)
+}
+
 async fn tool_add_to_playlist(args: &Map<String, Value>, client: &McpBridgeClient) -> ToolResult {
     let playlist_id = req_str(args, "playlist_id")?;
     let target = parse_playlist_target(args)?;
@@ -2273,7 +2396,7 @@ pub(crate) mod tests {
             .await
             .expect("tools/list response");
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
 
         let expected: HashSet<&str> = [
             "get_player_state",
@@ -2286,6 +2409,7 @@ pub(crate) mod tests {
             "get_charts",
             "get_lyrics",
             "list_playlists",
+            "propose_playlist",
             "create_playlist",
             "add_to_playlist",
             "remove_from_playlist",
@@ -2315,6 +2439,27 @@ pub(crate) mod tests {
                 tool["inputSchema"]["properties"].is_object(),
                 "tool {name} missing inputSchema.properties"
             );
+            assert!(
+                tool["annotations"].is_object(),
+                "tool {name} missing MCP annotations"
+            );
+            if matches!(
+                name,
+                "get_player_state"
+                    | "search_music"
+                    | "search_youtube"
+                    | "get_charts"
+                    | "get_lyrics"
+                    | "list_playlists"
+                    | "propose_playlist"
+                    | "ui_snapshot"
+            ) {
+                assert_eq!(tool["annotations"]["readOnlyHint"], true);
+                assert_eq!(tool["annotations"]["destructiveHint"], false);
+            }
+            if matches!(name, "remove_from_playlist" | "delete_playlist") {
+                assert_eq!(tool["annotations"]["destructiveHint"], true);
+            }
             if matches!(
                 name,
                 "create_playlist" | "remove_from_playlist" | "delete_playlist"
@@ -2371,7 +2516,7 @@ pub(crate) mod tests {
 
         let response = request("tools/list", Value::Null).await.unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
         assert!(tools.iter().any(|tool| tool["name"] == "enqueue_tracks"));
         for name in ["ui_snapshot", "ui_act"] {
             assert!(tools.iter().all(|tool| tool["name"] != name));
@@ -2513,6 +2658,24 @@ pub(crate) mod tests {
                                 Json(json!({ "error": "config unavailable" })),
                             )
                         })
+                    },
+                ),
+            )
+            .route(
+                "/api/ai/propose-playlist",
+                post(
+                    |State(st): State<Arc<MockServerState>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                        check_token(&headers).await?;
+                        st.calls.lock().push(("propose-playlist".to_string(), body.clone()));
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(json!({
+                            "proposal_id": "prop-1",
+                            "name": body["name"],
+                            "target": body["target"],
+                            "privacy": "private",
+                            "tracks": [],
+                            "unresolved_queries": [],
+                            "created_at_ms": 1
+                        })))
                     },
                 ),
             )
@@ -3142,7 +3305,7 @@ pub(crate) mod tests {
         .expect("tools/list response");
         assert_eq!(
             tools_resp["result"]["tools"].as_array().map(Vec::len),
-            Some(19)
+            Some(20)
         );
 
         let call_resp = handle_jsonrpc_request(
@@ -3232,5 +3395,32 @@ pub(crate) mod tests {
         assert_eq!(overridden.token(), "cli-token");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn propose_playlist_forwards_to_backend_endpoint() {
+        let (base_url, state) = spawn_mock_server().await;
+        let client = McpBridgeClient::new(base_url, "mock-tok".to_string());
+
+        let invalid = call_test_tool(&client, "propose_playlist", json!({ "name": "Night" })).await;
+        assert_eq!(invalid["error"]["code"], JSONRPC_INVALID_PARAMS);
+        assert!(state.calls.lock().is_empty());
+
+        let resp = call_test_tool(
+            &client,
+            "propose_playlist",
+            json!({
+                "name": "Night Drive",
+                "target": "local",
+                "queries": ["Timecop1983 Tonight"],
+                "rationale": "Synthwave night mood"
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let calls = state.calls.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "propose-playlist");
+        assert_eq!(calls[0].1["name"], "Night Drive");
     }
 }

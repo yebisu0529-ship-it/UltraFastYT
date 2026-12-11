@@ -1013,7 +1013,7 @@ pub fn render(
                 };
                 let play_label = app.store.t("Play Now", "今すぐ再生");
                 let queue_label = app.store.t("Add to Queue", "キューに追加");
-                let stage_label = app.store.t("Open Stage", "ステージへ");
+                let stage_label = app.store.t("Open Player", "プレイヤーへ");
                 let hero_shadows = vec![
                     BoxShadow::new(
                         px(0.0),

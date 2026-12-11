@@ -371,6 +371,59 @@
     return cues;
   }
 
+  function groupVttIntoParagraphs(vttText) {
+    const cues = parseVttCues(vttText);
+    const paragraphs = [];
+    let prevLines = [];
+    let curStart = 0;
+    let curEnd = 0;
+    let curText = "";
+
+    for (const cue of cues) {
+      const cueLines = String(cue.text || "").split("\n").map((s) => s.trim()).filter(Boolean);
+      if (!cueLines.length) continue;
+      let keepFrom = 0;
+      const maxOverlap = Math.min(prevLines.length, cueLines.length);
+      for (let k = maxOverlap; k >= 1; k--) {
+        if (prevLines.slice(-k).join("\n") === cueLines.slice(0, k).join("\n")) {
+          keepFrom = k;
+          break;
+        }
+      }
+      prevLines = cueLines;
+      const piece = cueLines.slice(keepFrom).join(" ").trim();
+      if (!piece) {
+        if (curText) curEnd = Math.max(curEnd, cue.endMs);
+        continue;
+      }
+      if (curText && cue.startMs - curEnd >= 1800) {
+        paragraphs.push({ index: paragraphs.length, startMs: curStart, endMs: curEnd, text: curText });
+        curText = "";
+      }
+      if (!curText) {
+        curStart = cue.startMs;
+        curEnd = cue.endMs;
+        curText = piece;
+      } else {
+        if (!curText.endsWith(piece)) curText += (curText.endsWith(" ") ? "" : " ") + piece;
+        curEnd = Math.max(curEnd, cue.endMs);
+      }
+      if ((/[.!?。！？]$/.test(curText) && curText.length >= 40) || curText.length >= 180) {
+        paragraphs.push({ index: paragraphs.length, startMs: curStart, endMs: curEnd, text: curText });
+        curText = "";
+      }
+    }
+    if (curText) {
+      paragraphs.push({ index: paragraphs.length, startMs: curStart, endMs: curEnd, text: curText });
+    }
+    return paragraphs;
+  }
+
+  function formatMmSs(ms) {
+    const secs = Math.max(0, Math.floor((ms || 0) / 1000));
+    return `${String(Math.floor(secs / 60)).padStart(2, "0")}:${String(secs % 60).padStart(2, "0")}`;
+  }
+
   function normalizeSnapState(snap) {
     if (!snap) return "";
     if (typeof snap.status === "string") return snap.status.toLowerCase();
@@ -463,6 +516,26 @@
         cues: [],
         vttBlobUrl: null,
         lastText: ""
+      };
+
+      this.talkTranslate = {
+        enabled: false,
+        open: false,
+        theme: "light",
+        easyJa: false,
+        targetLang: "Japanese",
+        status: null,
+        statusCheckedAt: 0,
+        statusLoading: false,
+        starting: false,
+        videoId: null,
+        captionsLoading: false,
+        captionsError: null,
+        paragraphs: [],
+        translations: new Map(),
+        inFlight: new Set(),
+        errors: new Map(),
+        expandedOrig: new Set()
       };
 
       this.audioTap = {
@@ -583,6 +656,19 @@
           ? cfg.sponsorblock_video_categories
           : ["sponsor", "selfpromo", "interaction", "intro", "outro"]
       );
+      if (cfg.talk_translate && typeof cfg.talk_translate === "object") {
+        this.talkTranslate.enabled = Boolean(cfg.talk_translate.enabled);
+        this.talkTranslate.easyJa = Boolean(cfg.talk_translate.easy_japanese);
+        this.talkTranslate.theme = cfg.talk_translate.theme === "dark" ? "dark" : "light";
+        if (cfg.talk_translate.target_lang) {
+          this.talkTranslate.targetLang = cfg.talk_translate.target_lang;
+        }
+        const talkBtn = this.root?.querySelector("#ytTalkBtn");
+        if (talkBtn) {
+          talkBtn.classList.toggle("hidden", !(this.talkTranslate.enabled || this.talkTranslate.open));
+        }
+        this.renderTalkTranslatePanel();
+      }
 
       const hsBtn = this.root?.querySelector("#ytHideShortsBtn");
       if (hsBtn) {
@@ -2173,6 +2259,9 @@
 
     renderCaptionCue(posMs) {
       const overlay = this.root?.querySelector("#ytCaptionOverlay");
+      if (this.talkTranslate.open) {
+        this.syncTalkTranslate(posMs);
+      }
       if (!overlay) return;
       if (!this.captions.enabled || !this.captions.cues.length) {
         overlay.classList.add("hidden");
@@ -2660,7 +2749,15 @@
     }
 
     handleMediaKey(e) {
-      if (!e || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return false;
+      if (!e || e.isComposing || e.keyCode === 229) return false;
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && String(e.key || "").toLowerCase() === "l") {
+        if (this.activeTab === "cinema" && this.currentVideo) {
+          e.preventDefault();
+          this.toggleTalkTranslate();
+          return true;
+        }
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return false;
       const activeTag = document.activeElement?.tagName;
       if (["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) return false;
       if (this.activeTab !== "cinema" || !this.currentVideo) return false;
@@ -2956,7 +3053,7 @@
       const statsTitle = tr("yt_stats_for_nerds", "Stats for nerds");
       const closeLabel = tr("ai_close_title", "Close");
       container.innerHTML = `
-        <div class="yt-cinema-grid ${this.drawerOpen ? "" : "drawer-collapsed"} ${this.theater ? "theater" : ""}">
+        <div class="yt-cinema-grid ${this.drawerOpen ? "" : "drawer-collapsed"} ${this.theater ? "theater" : ""} ${this.talkTranslate.open ? "talk-open" : ""}">
           <div class="yt-stage-card ${this.theater ? "theater" : ""}">
             <canvas class="yt-glow-canvas" id="ytGlowCanvas" width="320" height="180"></canvas>
             <div class="yt-player-frame ${this.theater ? "theater" : ""} ${fullscreenElement() ? "is-fullscreen" : ""}" id="ytPlayerFrame">
@@ -3069,6 +3166,7 @@
                     <span id="ytHandoffLabel">${escapeHtml(handoffLabel)}</span>
                     <span class="mono" id="ytHandoffStamp" style="opacity:0.85">0:00</span>
                   </button>
+                  <button class="btn btn-sm ${this.talkTranslate.enabled || this.talkTranslate.open ? "" : "hidden"} ${this.talkTranslate.open ? "btn-accent" : ""}" id="ytTalkBtn" type="button">${escapeHtml(RYTM.i18n?.getLocale?.() === "ja" ? "Talk翻訳" : "Talk")}</button>
                   <button class="btn btn-sm" id="ytDrawerToggleBtn" type="button">${escapeHtml(tr("yt_toggle_drawer", "Drawer"))}</button>
                 </div>
               </div>
@@ -3083,6 +3181,8 @@
             </div>
             <div id="ytDrawerBody"></div>
           </aside>
+
+          <aside class="yt-talk-drawer ${this.talkTranslate.theme === "dark" ? "dark" : "light"} ${this.talkTranslate.open ? "" : "hidden"}" id="ytTalkDrawer"></aside>
         </div>
       `;
 
@@ -3236,6 +3336,7 @@
       this.syncModeBadgeUi();
       this.syncCaptionControls();
       this.syncStatsHud();
+      this.renderTalkTranslatePanel();
     }
 
     setOverlayState({ loading = false, error = null } = {}) {
@@ -3576,8 +3677,14 @@
       this.root.querySelector("#ytFullscreenBtn")?.addEventListener("click", () => this.toggleFullscreen());
       this.root.querySelector("#ytFsHandoffBtn")?.addEventListener("click", () => this.triggerHandoffToMusic());
       this.root.querySelector("#ytHandoffBtn")?.addEventListener("click", () => this.triggerHandoffToMusic());
+      this.root.querySelector("#ytTalkBtn")?.addEventListener("click", () => this.toggleTalkTranslate());
       this.root.querySelector("#ytDrawerToggleBtn")?.addEventListener("click", () => {
         this.drawerOpen = !this.drawerOpen;
+        if (this.drawerOpen && this.talkTranslate.open) {
+          this.talkTranslate.open = false;
+          this.root.querySelector(".yt-cinema-grid")?.classList.remove("talk-open");
+          this.root.querySelector("#ytTalkDrawer")?.classList.add("hidden");
+        }
         this.root.querySelector(".yt-cinema-grid")?.classList.toggle("drawer-collapsed", !this.drawerOpen);
         this.root.querySelector("#ytDrawerAside")?.classList.toggle("hidden", !this.drawerOpen);
       });
@@ -4354,6 +4461,271 @@
         gctx.fillRect(0, 0, glowCanvas.width, glowCanvas.height);
       };
       this.glowRaf = requestAnimationFrame(step);
+    }
+
+    async toggleTalkTranslate(force = null) {
+      const next = force === null ? !this.talkTranslate.open : Boolean(force);
+      this.talkTranslate.open = next;
+      if (next && this.drawerOpen) {
+        this.drawerOpen = false;
+      }
+      const grid = this.root?.querySelector(".yt-cinema-grid");
+      const aside = this.root?.querySelector("#ytDrawerAside");
+      const talkDrawer = this.root?.querySelector("#ytTalkDrawer");
+      const talkBtn = this.root?.querySelector("#ytTalkBtn");
+      if (grid) {
+        grid.classList.toggle("drawer-collapsed", !this.drawerOpen);
+        grid.classList.toggle("talk-open", next);
+      }
+      if (aside) aside.classList.toggle("hidden", !this.drawerOpen);
+      if (talkDrawer) talkDrawer.classList.toggle("hidden", !next);
+      if (talkBtn) {
+        talkBtn.classList.toggle("hidden", !(this.talkTranslate.enabled || next));
+        talkBtn.classList.toggle("btn-accent", next);
+      }
+      if (next) {
+        await this.refreshTalkStatus(true);
+        await this.ensureTalkCaptionsLoaded();
+        await this.syncTalkTranslate(this.getCurrentPositionMs());
+      }
+      this.renderTalkTranslatePanel();
+    }
+
+    async refreshTalkStatus(force = false) {
+      const tt = this.talkTranslate;
+      const now = Date.now();
+      if (tt.statusLoading || (!force && tt.statusCheckedAt && now - tt.statusCheckedAt < 5000)) {
+        return tt.status;
+      }
+      tt.statusLoading = true;
+      try {
+        tt.status = await RYTM.api.request("GET", "/api/youtube/talk-translate/status");
+        tt.statusCheckedAt = Date.now();
+      } catch (err) {
+        tt.status = {
+          installed: false,
+          running: false,
+          endpoint: "http://127.0.0.1:17860",
+          credit: "translated by PLaMo",
+          error: err?.message || String(err)
+        };
+      } finally {
+        tt.statusLoading = false;
+        this.renderTalkTranslatePanel();
+      }
+      return tt.status;
+    }
+
+    async startTalkPlamo() {
+      const tt = this.talkTranslate;
+      if (tt.starting) return;
+      tt.starting = true;
+      this.renderTalkTranslatePanel();
+      try {
+        tt.status = await RYTM.api.request("POST", "/api/youtube/talk-translate/start", {});
+        tt.statusCheckedAt = Date.now();
+        await this.syncTalkTranslate(this.getCurrentPositionMs());
+      } catch (err) {
+        this.hooks.toast?.("error", err?.message || String(err));
+      } finally {
+        tt.starting = false;
+        this.renderTalkTranslatePanel();
+      }
+    }
+
+    async ensureTalkCaptionsLoaded() {
+      const tt = this.talkTranslate;
+      const vid = this.currentVideo?.id || null;
+      if (!vid) return;
+      if (tt.videoId === vid && (tt.paragraphs.length || tt.captionsLoading)) return;
+      tt.videoId = vid;
+      tt.paragraphs = [];
+      tt.translations.clear();
+      tt.inFlight.clear();
+      tt.errors.clear();
+      tt.expandedOrig.clear();
+      tt.captionsError = null;
+      tt.captionsLoading = true;
+      this.renderTalkTranslatePanel();
+      try {
+        const vtt = await RYTM.api.request("GET", `/api/youtube/captions/${encodeURIComponent(vid)}`);
+        if (this.currentVideo?.id !== vid) return;
+        tt.paragraphs = groupVttIntoParagraphs(vtt);
+        if (!tt.paragraphs.length) {
+          tt.captionsError = RYTM.i18n?.getLocale?.() === "ja"
+            ? "この動画には利用可能な字幕がありません。"
+            : "No captions available for this video.";
+        }
+      } catch (err) {
+        tt.captionsError = err?.message || String(err);
+      } finally {
+        tt.captionsLoading = false;
+        this.renderTalkTranslatePanel();
+      }
+    }
+
+    async syncTalkTranslate(posMs) {
+      const tt = this.talkTranslate;
+      if (!tt.open || !this.currentVideo?.id) return;
+      if (tt.videoId !== this.currentVideo.id) {
+        await this.ensureTalkCaptionsLoaded();
+      }
+      await this.refreshTalkStatus(false);
+      if (!tt.status?.running || !tt.paragraphs.length) return;
+
+      let activeIdx = tt.paragraphs.findIndex((p) => posMs <= p.endMs);
+      if (activeIdx < 0) activeIdx = tt.paragraphs.length - 1;
+      const start = Math.max(0, activeIdx - 1);
+      const end = Math.min(tt.paragraphs.length - 1, activeIdx + 2);
+
+      for (let i = start; i <= end; i++) {
+        if (tt.inFlight.size >= 2) break;
+        const key = `${i}:${tt.easyJa ? 1 : 0}`;
+        if (tt.translations.has(key) || tt.inFlight.has(key) || tt.errors.has(key)) continue;
+        tt.inFlight.add(key);
+        const paragraph = tt.paragraphs[i];
+        const easyFlag = tt.easyJa;
+        RYTM.api
+          .request("POST", "/api/youtube/talk-translate/translate", {
+            text: paragraph.text,
+            source_lang: "auto",
+            target_lang: tt.targetLang || "Japanese",
+            easy_japanese: easyFlag
+          })
+          .then((res) => {
+            const bubbles = Array.isArray(res?.bubbles) && res.bubbles.length ? res.bubbles : [res?.translated || ""];
+            tt.translations.set(key, bubbles.filter(Boolean));
+          })
+          .catch((err) => {
+            tt.errors.set(key, err?.message || String(err));
+          })
+          .finally(() => {
+            tt.inFlight.delete(key);
+            if (this.talkTranslate.open) this.renderTalkTranslatePanel();
+          });
+      }
+      this.renderTalkTranslatePanel();
+    }
+
+    renderTalkTranslatePanel() {
+      const drawer = this.root?.querySelector("#ytTalkDrawer");
+      if (!drawer) return;
+      const tt = this.talkTranslate;
+      drawer.classList.toggle("dark", tt.theme === "dark");
+      drawer.classList.toggle("light", tt.theme !== "dark");
+      drawer.classList.toggle("hidden", !tt.open);
+      if (!tt.open) return;
+
+      const isJa = RYTM.i18n?.getLocale?.() === "ja";
+      const running = Boolean(tt.status?.running);
+      const installed = Boolean(tt.status?.installed);
+      const posMs = this.getCurrentPositionMs();
+      const keySuffix = tt.easyJa ? 1 : 0;
+
+      const copyLines = [];
+      for (const p of tt.paragraphs) {
+        const b = tt.translations.get(`${p.index}:${keySuffix}`);
+        if (b && b.length) copyLines.push(`[${formatMmSs(p.startMs)}] ${b.join(" ")}`);
+      }
+
+      let bodyHtml = "";
+      if (tt.captionsLoading) {
+        bodyHtml = `<div class="yt-talk-notice">${escapeHtml(isJa ? "動画の字幕を読み込み中…" : "Loading video captions…")}</div>`;
+      } else if (!running) {
+        const msg = installed
+          ? (isJa ? "ローカル PLaMo サーバーが停止中です。上の「PLaMo起動」を押してください。" : "Local PLaMo server is stopped. Click Start PLaMo above.")
+          : (isJa ? "ローカル PLaMo エンジンが検出されませんでした。" : "Local PLaMo engine was not found on this device.");
+        bodyHtml = `<div class="yt-talk-notice"><div>${escapeHtml(msg)}</div><div class="yt-talk-endpoint">${escapeHtml(tt.status?.endpoint || "http://127.0.0.1:17860")}</div></div>`;
+      } else if (!tt.paragraphs.length) {
+        bodyHtml = `<div class="yt-talk-notice">${escapeHtml(tt.captionsError || (isJa ? "この動画には利用可能な字幕がありません。" : "No captions available for this video."))}</div>`;
+      } else {
+        const rows = [];
+        for (const p of tt.paragraphs) {
+          const key = `${p.index}:${keySuffix}`;
+          const bubbles = tt.translations.get(key);
+          const err = tt.errors.get(key);
+          const isActive = posMs >= p.startMs && posMs <= p.endMs;
+          if (!bubbles && !err && !isActive) continue;
+          const lines = bubbles && bubbles.length ? bubbles : [err || "…"];
+          const showOrig = tt.expandedOrig.has(p.index);
+          lines.forEach((line, bIdx) => {
+            const origHtml = bIdx === 0 && showOrig
+              ? `<div class="yt-talk-orig">${escapeHtml(p.text)}</div>`
+              : "";
+            const timeHtml = bIdx === 0
+              ? `<button class="yt-talk-time" type="button" data-talk-seek="${p.startMs}">${escapeHtml(formatMmSs(p.startMs))}</button>`
+              : "";
+            rows.push(`
+              <div class="yt-talk-row">
+                <div class="yt-talk-bubble ${isActive ? "active" : ""}" data-talk-idx="${p.index}">
+                  <div>${escapeHtml(line)}</div>
+                  ${origHtml}
+                </div>
+                ${timeHtml}
+              </div>
+            `);
+          });
+        }
+        bodyHtml = rows.join("") || `<div class="yt-talk-notice">${escapeHtml(isJa ? "翻訳準備中…" : "Preparing translation…")}</div>`;
+      }
+
+      drawer.innerHTML = `
+        <div class="yt-talk-header">
+          <div class="yt-talk-title-row">
+            <span class="yt-talk-title-left">
+              <span class="yt-talk-dot ${running ? "running" : ""}"></span>
+              <span>Talk風Live翻訳</span>
+            </span>
+            <button class="yt-talk-close" id="ytTalkCloseBtn" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="yt-talk-toolbar">
+            ${installed && !running ? `<button class="btn btn-xs btn-accent" id="ytTalkStartBtn" type="button"${tt.starting ? " disabled" : ""}>${escapeHtml(tt.starting ? (isJa ? "起動中…" : "Starting…") : (isJa ? "PLaMo起動" : "Start PLaMo"))}</button>` : ""}
+            <button class="btn btn-xs ${tt.easyJa ? "btn-accent" : ""}" id="ytTalkEasyBtn" type="button">${escapeHtml(isJa ? "やさしい" : "Easy JP")}</button>
+            <button class="btn btn-xs" id="ytTalkThemeBtn" type="button">${escapeHtml(tt.theme === "dark" ? (isJa ? "ライト" : "Light") : (isJa ? "ダーク" : "Dark"))}</button>
+            <button class="btn btn-xs" id="ytTalkCopyBtn" type="button"${copyLines.length ? "" : " disabled"}>${escapeHtml(isJa ? "コピー" : "Copy")}</button>
+            <button class="btn btn-xs btn-ghost" id="ytTalkClearBtn" type="button">${escapeHtml(isJa ? "消去" : "Clear")}</button>
+          </div>
+        </div>
+        <div class="yt-talk-feed" id="ytTalkFeed">${bodyHtml}</div>
+        <div class="yt-talk-footer">translated by PLaMo · Built with PLaMo</div>
+      `;
+
+      drawer.querySelector("#ytTalkCloseBtn")?.addEventListener("click", () => this.toggleTalkTranslate(false));
+      drawer.querySelector("#ytTalkStartBtn")?.addEventListener("click", () => this.startTalkPlamo());
+      drawer.querySelector("#ytTalkEasyBtn")?.addEventListener("click", () => {
+        tt.easyJa = !tt.easyJa;
+        this.syncTalkTranslate(this.getCurrentPositionMs());
+        this.renderTalkTranslatePanel();
+      });
+      drawer.querySelector("#ytTalkThemeBtn")?.addEventListener("click", () => {
+        tt.theme = tt.theme === "dark" ? "light" : "dark";
+        this.renderTalkTranslatePanel();
+      });
+      drawer.querySelector("#ytTalkCopyBtn")?.addEventListener("click", () => {
+        const text = `${copyLines.join("\n")}\n\ntranslated by PLaMo\nBuilt with PLaMo`;
+        navigator.clipboard?.writeText(text).catch(() => {});
+        this.hooks.toast?.("success", isJa ? "翻訳トークをコピーしました" : "Copied talk transcript");
+      });
+      drawer.querySelector("#ytTalkClearBtn")?.addEventListener("click", () => {
+        tt.translations.clear();
+        tt.errors.clear();
+        tt.expandedOrig.clear();
+        this.renderTalkTranslatePanel();
+      });
+      drawer.querySelectorAll("[data-talk-idx]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const idx = Number(el.dataset.talkIdx);
+          if (tt.expandedOrig.has(idx)) tt.expandedOrig.delete(idx);
+          else tt.expandedOrig.add(idx);
+          this.renderTalkTranslatePanel();
+        });
+      });
+      drawer.querySelectorAll("[data-talk-seek]").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.seekToMs(Number(btn.dataset.talkSeek) || 0);
+        });
+      });
     }
   }
 

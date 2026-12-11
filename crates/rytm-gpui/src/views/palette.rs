@@ -141,10 +141,10 @@ fn rows(app: &UltraFastApp) -> Vec<ResultRow> {
     let mut results = Vec::new();
     let actions = [
         (
-            "Open Stage",
-            "ステージを開く",
-            "stage lyrics",
-            IconName::Music,
+            "Open Player",
+            "プレイヤーを開く",
+            "player stage lyrics",
+            IconName::Disc3,
             ControlAction::Music(MusicView::Stage),
         ),
         (
@@ -174,6 +174,13 @@ fn rows(app: &UltraFastApp) -> Vec<ResultRow> {
             "codex",
             IconName::Sparkles,
             ControlAction::Toggle(Overlay::Copilot),
+        ),
+        (
+            "Talk-style Live Translate (PLaMo)",
+            "Talk風Live翻訳 (PLaMo)",
+            "talk line translate plamo labs 翻訳 ライブ翻訳",
+            IconName::Sparkles,
+            ControlAction::ToggleTalkTranslate,
         ),
     ];
     for (en, ja, keywords, icon, action) in actions {

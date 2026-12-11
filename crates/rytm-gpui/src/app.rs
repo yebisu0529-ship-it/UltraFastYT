@@ -417,6 +417,7 @@ pub enum ControlAction {
     SettingsTab(SettingsTab),
     Visualizer(VisualizerMode),
     Toggle(Overlay),
+    ToggleTalkTranslate,
     CloseOverlay,
     Auth(bool),
     Window(WindowAction),
@@ -661,6 +662,11 @@ impl UltraFastApp {
             } else {
                 app.clear_hibernate_idle();
                 app.record_window_placement(window, cx);
+                if app.store.fullscreen != window.is_fullscreen() {
+                    app.store.fullscreen = window.is_fullscreen();
+                    app.last_ui_controls = None;
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -989,6 +995,21 @@ impl UltraFastApp {
                 let open = self.overlay() == Some(overlay);
                 self.set_overlay((!open).then_some(overlay));
                 self.window_focus.focus(window, cx);
+            }
+            ControlAction::ToggleTalkTranslate => {
+                self.store.talk_translate_open = !self.store.talk_translate_open;
+                if self.store.talk_translate_open
+                    && (self.store.axis != AppAxis::YouTube
+                        || self.store.yt_view != YtView::Cinema)
+                    && self.store.playback.current_video.is_some()
+                    && self.store.config.youtube_axis_enabled
+                {
+                    self.store.yt_view = YtView::Cinema;
+                    if self.store.axis != AppAxis::YouTube {
+                        self.store.axis = AppAxis::YouTube;
+                        self.playback(PlaybackCommand::Axis(AppAxis::YouTube), cx);
+                    }
+                }
             }
             ControlAction::CloseOverlay => {
                 if self.overlay().is_some() {
@@ -1421,6 +1442,18 @@ impl UltraFastApp {
                 return;
             }
         }
+        if mods.control
+            && mods.shift
+            && !mods.alt
+            && !mods.platform
+            && key.key.eq_ignore_ascii_case("l")
+            && self.store.axis == AppAxis::YouTube
+            && self.store.yt_view == YtView::Cinema
+        {
+            self.dispatch(ControlAction::ToggleTalkTranslate, window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
         if input_focused
             || event.prefer_character_input
@@ -1538,9 +1571,8 @@ impl UltraFastApp {
                 if self.store.mini_mode {
                     return;
                 }
-                self.store.fullscreen = !window.is_fullscreen();
-                self.last_ui_controls = None;
                 window.toggle_fullscreen();
+                cx.notify();
             }
         }
     }
@@ -1949,7 +1981,17 @@ impl Render for UltraFastApp {
                         .when(!self.store.fullscreen && !self.store.focus_mode, |view| {
                             view.child(sidebar::render(self, window, cx))
                         })
-                        .child(div().relative().flex_1().min_w_0().min_h_0().child(main))
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(main),
+                        )
                         .when_some(copilot_drawer, |view, drawer| view.child(drawer)),
                 )
                 .when(!self.store.fullscreen && !self.store.focus_mode, |view| {

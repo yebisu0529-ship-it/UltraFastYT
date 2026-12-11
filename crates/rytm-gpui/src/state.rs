@@ -99,6 +99,24 @@ pub struct AiUiMessage {
     pub step: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalUiStatus {
+    Pending,
+    Applying,
+    Approved {
+        playlist_id: String,
+        started_playback: bool,
+    },
+    Dismissed,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ProposalUiState {
+    pub proposal: PlaylistProposal,
+    pub status: ProposalUiStatus,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastItem {
     pub seq: u64,
@@ -205,6 +223,7 @@ pub struct AppStore {
     pub settings_open: bool,
     pub shortcuts_open: bool,
     pub queue_open: bool,
+    pub talk_translate_open: bool,
     pub mini_mode: bool,
     pub fullscreen: bool,
     pub focus_mode: bool,
@@ -279,6 +298,7 @@ pub struct AppStore {
     pub cinema_quality: String,
     pub cinema_search_query: String,
     pub ai_messages: Vec<AiUiMessage>,
+    pub ai_proposals: HashMap<String, ProposalUiState>,
     pub ai_busy: bool,
     pub pending_ai_confirm: Option<Value>,
     pub ai_settings: Option<Value>,
@@ -338,6 +358,7 @@ impl AppStore {
             settings_open: false,
             shortcuts_open: false,
             queue_open: false,
+            talk_translate_open: false,
             mini_mode: cfg.initial_mini,
             fullscreen: false,
             focus_mode: false,
@@ -419,6 +440,7 @@ impl AppStore {
             cinema_quality: config.video_preferred_quality.clone(),
             cinema_search_query: String::new(),
             ai_messages: Vec::new(),
+            ai_proposals: HashMap::new(),
             ai_busy: false,
             pending_ai_confirm: None,
             ai_settings: None,
@@ -709,6 +731,20 @@ impl AppStore {
             WsEvent::AiStep(step) => {
                 match step.get("kind").and_then(Value::as_str) {
                     Some("tool_start" | "tool_result") => self.ai_busy = true,
+                    Some("playlist_proposal") => {
+                        if let Some(raw_proposal) = step.get("proposal")
+                            && let Ok(proposal) =
+                                serde_json::from_value::<PlaylistProposal>(raw_proposal.clone())
+                        {
+                            self.ai_proposals.insert(
+                                proposal.proposal_id.clone(),
+                                ProposalUiState {
+                                    proposal,
+                                    status: ProposalUiStatus::Pending,
+                                },
+                            );
+                        }
+                    }
                     Some("final" | "cancelled" | "error") => {
                         self.ai_busy = false;
                         self.pending_ai_confirm = None;

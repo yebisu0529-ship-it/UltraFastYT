@@ -24,6 +24,7 @@ use rytm_core::{AppAxis, LyricLine, LyricWord, LyricsBundle, PlaybackStatus, Tra
 use rytm_server::PlayRequest;
 
 use crate::{
+    WindowAction,
     app::{ControlAction, UltraFastApp},
     components::{loading, motion},
     i18n::Text,
@@ -308,6 +309,118 @@ fn render_track(
         .as_ref()
         .and_then(|track| track.album.clone())
         .filter(|album| !album.is_empty());
+    let dock_hidden = app.store.focus_mode || app.store.fullscreen;
+    let is_playing = matches!(
+        app.store.playback.status,
+        PlaybackStatus::Playing | PlaybackStatus::Loading
+    );
+    let pos_ms = app.store.playback_position_ms();
+    let dur_ms = app
+        .store
+        .playback
+        .duration_ms
+        .max(track.as_ref().map_or(0, |t| t.duration_ms));
+    let focus_exit_label = if app.store.fullscreen {
+        app.store.t("Exit Fullscreen", "全画面を終了")
+    } else {
+        app.store.t("Exit Focus", "フォーカス終了")
+    };
+    let was_fullscreen = app.store.fullscreen;
+    let inline_transport = dock_hidden.then(|| {
+        div()
+            .id("stage-inline-transport")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(rgb(p.border))
+            .bg(rgb(p.panel).alpha(0.85))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        Button::new("stage-inline-prev")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(icon(IconName::SkipBack))
+                            .accessibility_label(app.store.tr(Text::Previous))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.dispatch(
+                                    ControlAction::Playback(PlaybackCommand::Previous),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("stage-inline-play-pause")
+                            .primary()
+                            .small()
+                            .compact()
+                            .rounded_full()
+                            .icon(icon(if is_playing {
+                                IconName::Pause
+                            } else {
+                                IconName::Play
+                            }))
+                            .accessibility_label(app.store.tr(if is_playing {
+                                Text::Pause
+                            } else {
+                                Text::Play
+                            }))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.dispatch(
+                                    ControlAction::Playback(PlaybackCommand::Toggle),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("stage-inline-next")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(icon(IconName::SkipForward))
+                            .accessibility_label(app.store.tr(Text::Next))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.dispatch(
+                                    ControlAction::Playback(PlaybackCommand::Next),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_features(tabular_nums())
+                    .text_color(rgb(p.secondary_text))
+                    .child(format!("{} / {}", timestamp(pos_ms), timestamp(dur_ms))),
+            )
+            .child(
+                pill("stage-inline-exit-focus", focus_exit_label, false).on_click(cx.listener(
+                    move |app, _, window, cx| {
+                        if was_fullscreen {
+                            app.dispatch(ControlAction::Window(WindowAction::ToggleFullscreen), window, cx);
+                        } else {
+                            app.store.focus_mode = false;
+                            cx.notify();
+                        }
+                    },
+                )),
+            )
+    });
     let owner = cx.weak_entity();
     let visualizer = window.use_state(cx, |_, _| Visualizer {
         owner,
@@ -438,6 +551,7 @@ fn render_track(
                             )
                         }),
                 )
+                .children(inline_transport)
                 .child(loop_controls(app, cx))
                 .child(
                     div()

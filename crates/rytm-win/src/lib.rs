@@ -34,6 +34,7 @@ pub mod taskbar;
 pub mod tray;
 
 pub use audio_output::{classify_audio_device, AudioOutputEvent, AudioOutputWatcher};
+pub use dwm::apply_windows_app_icon;
 pub use error::{WinError, WinResult};
 pub use hotkeys::{HotkeyAction, HotkeyController};
 pub use icon::generate_tray_rgba_icon;

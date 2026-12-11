@@ -2,7 +2,7 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Bounds, Context, DispatchPhase, Div, Entity, Hsla, InteractiveElement, IntoElement,
+    Bounds, Context, CursorStyle, DispatchPhase, Div, Entity, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
     StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
     linear_gradient, point, px, rgb, size,
@@ -194,6 +194,8 @@ pub fn render(
                         .gap_3()
                         .child(
                             div()
+                                .h(px(28.0))
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -204,15 +206,19 @@ pub fn render(
                                         .child(store.t("Gain curve", "ゲインカーブ")),
                                 )
                                 .when_some(selected_band, |view, band| {
-                                    view.child(badge(
-                                        format!(
-                                            "{}  {:+.1} dB",
-                                            frequency_label(EQ_FREQUENCIES_HZ[band]),
-                                            gains[band]
-                                        ),
-                                        p.accent,
-                                        p,
-                                    ))
+                                    view.child(
+                                        badge(
+                                            format!(
+                                                "{}  {:+.1} dB",
+                                                frequency_label(EQ_FREQUENCIES_HZ[band]),
+                                                gains[band]
+                                            ),
+                                            p.accent,
+                                            p,
+                                        )
+                                        .min_w(px(124.0))
+                                        .justify_center(),
+                                    )
                                 }),
                         )
                         .child(graph(gains, selected_band, available_width, p, &editor, cx))
@@ -369,23 +375,59 @@ fn gain_from_unit_y(y: f32) -> f32 {
     (clamp_gain((0.5 - y) * (2.0 * LIMIT)) * 10.0).round() / 10.0
 }
 
-fn catmull_rom([p0, p1, p2, p3]: [f32; 4], t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * (2.0 * p1
-        + (p2 - p0) * t
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-        + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
+/// Compute Fritsch-Carlson monotone cubic Hermite slopes for 10 equally
+/// spaced EQ bands (`dx = 1.0`). Clamping slopes to 0 at flat intervals and
+/// local extrema eliminates ringing/overshoot when dragging one band sharply.
+fn monotone_tangents(gains: &[f32; 10]) -> [f32; 10] {
+    let mut secant = [0.0_f32; 9];
+    for i in 0..9 {
+        secant[i] = gains[i + 1] - gains[i];
+    }
+    let mut m = [0.0_f32; 10];
+    m[0] = secant[0];
+    m[9] = secant[8];
+    for i in 1..9 {
+        if secant[i - 1] * secant[i] > 0.0 {
+            m[i] = 0.5 * (secant[i - 1] + secant[i]);
+        }
+    }
+    for i in 0..9 {
+        if secant[i].abs() <= 1e-6 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+            continue;
+        }
+        let alpha = m[i] / secant[i];
+        let beta = m[i + 1] / secant[i];
+        let r2 = alpha * alpha + beta * beta;
+        if r2 > 9.0 {
+            let tau = 3.0 / r2.sqrt();
+            m[i] = tau * alpha * secant[i];
+            m[i + 1] = tau * beta * secant[i];
+        }
+    }
+    m
 }
 
+fn sample_gain_with_tangents(gains: &[f32; 10], tangents: &[f32; 10], segment: usize, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    clamp_gain(
+        h00 * gains[segment]
+            + h10 * tangents[segment]
+            + h01 * gains[segment + 1]
+            + h11 * tangents[segment + 1],
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn sample_gain(gains: &[f32; 10], segment: usize, t: f32) -> f32 {
-    let points = [
-        segment.saturating_sub(1),
-        segment,
-        segment + 1,
-        (segment + 2).min(9),
-    ];
-    clamp_gain(catmull_rom(points.map(|i| gains[i]), t))
+    let tangents = monotone_tangents(gains);
+    sample_gain_with_tangents(gains, &tangents, segment, t)
 }
 
 fn frequency_label(hz: f32) -> String {
@@ -423,14 +465,21 @@ impl Plot {
     }
 
     fn band_at(self, position: Point<Pixels>) -> Option<usize> {
+        if position.x < self.area.left() - px(24.0)
+            || position.x > self.area.right() + px(24.0)
+            || position.y < self.area.top() - px(16.0)
+            || position.y > self.area.bottom() + px(16.0)
+        {
+            return None;
+        }
         let step = f32::from(self.area.size.width) / 9.0;
+        if !step.is_finite() || step <= 0.0 {
+            return Some(0);
+        }
         let index = (f32::from(position.x - self.area.left()) / step)
             .round()
-            .clamp(0.0, 9.0);
-        ((position.x - self.x(index)).abs() <= px((step * 0.48).min(22.0))
-            && position.y >= self.area.top() - px(8.0)
-            && position.y <= self.area.bottom() + px(8.0))
-        .then_some(index as usize)
+            .clamp(0.0, 9.0) as usize;
+        Some(index)
     }
 
     fn gain_at(self, y: Pixels) -> f32 {
@@ -484,6 +533,9 @@ fn graph(
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(p.well))
+        .when(selected.is_some(), |view| {
+            view.cursor(CursorStyle::ResizeUpDown)
+        })
         .child(
             canvas(
                 move |bounds, _, _| canvas_bounds.set(bounds),
@@ -633,6 +685,7 @@ fn paint_graph(
             color,
         ));
     }
+    let tangents = monotone_tangents(gains);
     let first = point(plot.x(0.0), plot.y(gains[0]));
     let baseline = plot.y(0.0);
     let mut curve = PathBuilder::stroke(px(2.4));
@@ -645,7 +698,7 @@ fn paint_graph(
             let t = slice as f32 / 12.0;
             let next = point(
                 plot.x(segment as f32 + t),
-                plot.y(sample_gain(gains, segment, t)),
+                plot.y(sample_gain_with_tangents(gains, &tangents, segment, t)),
             );
             curve.line_to(next);
             under.line_to(next);
@@ -1240,20 +1293,52 @@ mod tests {
     }
 
     #[test]
-    fn catmull_rom_hits_every_band_and_keeps_flat_curves_flat() {
+    fn monotone_spline_hits_every_band_and_has_zero_overshoot() {
         let gains = [-6.0, -3.0, 1.0, 5.0, -4.0, 6.0, 3.0, 2.0, 0.0, -1.0];
         for i in 0..9 {
             assert_eq!(sample_gain(&gains, i, 0.0), gains[i]);
             assert_eq!(sample_gain(&gains, i, 1.0), gains[i + 1]);
             assert_eq!(sample_gain(&[3.5; 10], i, 0.37), 3.5);
+            let lo = gains[i].min(gains[i + 1]) - 1e-5;
+            let hi = gains[i].max(gains[i + 1]) + 1e-5;
+            for step in 1..12 {
+                let y = sample_gain(&gains, i, step as f32 / 12.0);
+                assert!(
+                    (lo..=hi).contains(&y),
+                    "monotone sample {y} exited [{lo}, {hi}] at seg {i}"
+                );
+            }
         }
-        assert_eq!(catmull_rom([-3.0, -1.0, 1.0, 3.0], 0.5), 0.0);
+        // Sharp single-band peak must leave flat neighboring segments strictly 0.0.
+        let mut spike = [0.0; 10];
+        spike[4] = 12.0;
+        for seg in [0, 1, 2, 5, 6, 7, 8] {
+            for step in 0..=12 {
+                assert_eq!(sample_gain(&spike, seg, step as f32 / 12.0), 0.0);
+            }
+        }
     }
 
     #[test]
-    fn clamps_drag_gains_and_interpolation_overshoot() {
+    fn band_at_snaps_across_midpoints_without_dead_gaps() {
+        let plot = Plot::new(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(996.0), px(264.0))),
+            48.0,
+        );
+        // Between band 0 and band 1 (midpoint ~49.8px + gutter 48 = 97.8px): must snap without gaps.
+        let mid_01 = point((plot.x(0.0) + plot.x(1.0)) * 0.5, plot.y(0.0));
+        assert!(plot.band_at(mid_01).is_some());
+        let near_3 = point(plot.x(3.0) + px(18.0), plot.y(0.0));
+        assert_eq!(plot.band_at(near_3), Some(3));
+        assert_eq!(
+            plot.band_at(point(plot.x(0.0), plot.area.top() - px(40.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn clamps_drag_gains_and_monotonic_bounds() {
         let gains = [-12.0, 12.0, 12.0, -12.0, 12.0, -12.0, -12.0, 12.0, 0.0, 0.0];
-        assert!(catmull_rom([-12.0, 12.0, 12.0, -12.0], 0.5) > LIMIT);
         assert_eq!(sample_gain(&gains, 1, 0.5), LIMIT);
         assert_eq!(sample_gain(&gains, 5, 0.5), -LIMIT);
         assert_eq!(gain_from_unit_y(-1.0), LIMIT);

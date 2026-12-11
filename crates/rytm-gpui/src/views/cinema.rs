@@ -1562,6 +1562,15 @@ fn watch(
     if !fullscreen {
         body = body.child(metadata(app, ui, display_video, details, window, cx));
     }
+    if app.store.talk_translate_open {
+        return div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(body.flex_1().min_w_0())
+            .child(super::talk_translate::render(app, &id, position, window, cx));
+    }
     body
 }
 
@@ -1700,14 +1709,21 @@ fn stage(
         canvas(
             move |mut bounds, window, cx| {
                 let clip = window.content_mask().bounds;
+                let visible = bounds.intersect(&clip);
                 let clipped = if native_child {
-                    bounds.intersect(&clip) != bounds
+                    visible.size.width <= Pixels::ZERO
+                        || visible.size.height <= Pixels::ZERO
+                        || (f32::from(bounds.size.width) - f32::from(visible.size.width)).abs()
+                            > 2.0
+                        || (f32::from(bounds.size.height) - f32::from(visible.size.height)).abs()
+                            > 2.0
                 } else {
-                    let visible = bounds.intersect(&clip);
                     visible.size.width <= Pixels::ZERO || visible.size.height <= Pixels::ZERO
                 };
                 if !show_native || clipped {
                     bounds.size = size(Pixels::ZERO, Pixels::ZERO);
+                } else if native_child {
+                    bounds = visible;
                 }
                 let _ = view.update(cx, |app, _| {
                     app.video_engine.set_viewport_rect(bounds, window)
@@ -2003,6 +2019,18 @@ fn controls(
                 cx.notify();
             })),
         );
+    if app.store.config.talk_translate.enabled || app.store.talk_translate_open {
+        actions = actions.child(
+            pill(
+                "yt-talk-translate",
+                app.store.t("Talk", "Talk翻訳"),
+                app.store.talk_translate_open,
+            )
+            .on_click(cx.listener(|app, _, window, cx| {
+                app.dispatch(ControlAction::ToggleTalkTranslate, window, cx);
+            })),
+        );
+    }
     if ui.read(cx).streams_error.is_some()
         || ui.read(cx).engine_error.is_some()
         || app

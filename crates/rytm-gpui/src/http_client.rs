@@ -976,6 +976,30 @@ pub(crate) fn sized_cover_url(raw: &str, logical_px: f32, scale_factor: f32) -> 
     Some(url.into())
 }
 
+/// Select a crisp cover URL for a [`rytm_core::Track`] sized for `logical_px`,
+/// falling back to YouTube's standard `mqdefault.jpg` thumbnail when `thumbnail_url`
+/// is blank on an 11-character YouTube video ID.
+pub(crate) fn track_cover_url(
+    track: &rytm_core::Track,
+    logical_px: f32,
+    scale_factor: f32,
+) -> Option<String> {
+    let raw = track.thumbnail_url.trim();
+    if !raw.is_empty() {
+        return sized_cover_url(raw, logical_px, scale_factor);
+    }
+    let id = track.id.trim();
+    let is_yt_id = id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if is_yt_id {
+        let fallback = format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+        return sized_cover_url(&fallback, logical_px, scale_factor);
+    }
+    None
+}
+
 /// Select a YouTube video grid thumbnail URL via [`card_thumbnail_url`]
 /// (rewrites unsigned `maxresdefault.jpg` / `sddefault.jpg` to 16:9 `mqdefault.jpg`
 /// to avoid 4:3 letterbox bars and oversized tile decodes, while preserving signed URLs).
@@ -1156,6 +1180,38 @@ mod tests {
         let signed_g = "https://lh3.googleusercontent.com/abc123=w226-h226?auth=1";
         assert_eq!(hero_cover_url(signed_g).as_deref(), Some(signed_g));
         assert!(hero_cover_url("http://192.168.1.10/cover.jpg").is_none());
+    }
+
+    #[test]
+    fn track_cover_url_sizes_thumbnail_and_falls_back_for_youtube_ids() {
+        let mut track = rytm_core::Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_ms: 180_000,
+            thumbnail_url: "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj".into(),
+            is_explicit: false,
+            is_liked: false,
+            is_cached: false,
+            source: rytm_core::MediaSource::YouTubeMusic,
+            local_path: None,
+        };
+        assert_eq!(
+            track_cover_url(&track, 36.0, 1.0).as_deref(),
+            Some("https://lh3.googleusercontent.com/abc=w120-h120-l90-rj")
+        );
+
+        track.thumbnail_url.clear();
+        assert_eq!(
+            track_cover_url(&track, 36.0, 2.0).as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+
+        track.id = "local:demo-track".into();
+        assert!(track_cover_url(&track, 36.0, 1.0).is_none());
     }
 
     #[test]

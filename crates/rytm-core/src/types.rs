@@ -796,6 +796,8 @@ pub struct AppConfig {
     pub update_include_prereleases: bool,
     #[serde(default)]
     pub window_placement: WindowPlacementConfig,
+    #[serde(default)]
+    pub talk_translate: TalkTranslateConfig,
 }
 
 impl Default for AppConfig {
@@ -832,6 +834,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             update_include_prereleases: true,
             window_placement: WindowPlacementConfig::default(),
+            talk_translate: TalkTranslateConfig::default(),
         }
     }
 }
@@ -981,6 +984,164 @@ pub struct CacheSummary {
     pub total_bytes: u64,
     pub max_bytes: u64,
     pub cache_dir: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistProposalTarget {
+    #[default]
+    Local,
+    YoutubeCloud,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaylistProposal {
+    pub proposal_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub target: PlaylistProposalTarget,
+    #[serde(default = "default_private_privacy")]
+    pub privacy: String,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub unresolved_queries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+fn default_private_privacy() -> String {
+    "private".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProposePlaylistRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub target: PlaylistProposalTarget,
+    #[serde(default)]
+    pub privacy: Option<String>,
+    #[serde(default)]
+    pub video_ids: Vec<String>,
+    #[serde(default)]
+    pub queries: Vec<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovePlaylistProposalRequest {
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub target: PlaylistProposalTarget,
+    #[serde(default)]
+    pub privacy: Option<String>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub start_playback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApprovePlaylistProposalResponse {
+    pub ok: bool,
+    pub target: PlaylistProposalTarget,
+    pub playlist_id: String,
+    pub playlist_name: String,
+    pub track_count: usize,
+    pub started_playback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<PlaybackSnapshot>,
+}
+
+fn default_talk_translate_endpoint() -> String {
+    "http://127.0.0.1:17860".to_string()
+}
+
+fn default_talk_translate_lang() -> String {
+    "Japanese".to_string()
+}
+
+fn default_talk_translate_theme() -> String {
+    "light".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TalkTranslateConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_talk_translate_endpoint")]
+    pub endpoint: String,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub easy_japanese: bool,
+    #[serde(default = "default_talk_translate_lang")]
+    pub target_lang: String,
+    #[serde(default = "default_talk_translate_theme")]
+    pub theme: String,
+}
+
+impl Default for TalkTranslateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: default_talk_translate_endpoint(),
+            auto_start: false,
+            easy_japanese: false,
+            target_lang: default_talk_translate_lang(),
+            theme: default_talk_translate_theme(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TalkTranslateStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub managed_by_app: bool,
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    pub engine_label: String,
+    pub credit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TalkTranslateRequest {
+    pub text: String,
+    #[serde(default)]
+    pub source_lang: Option<String>,
+    #[serde(default)]
+    pub target_lang: Option<String>,
+    #[serde(default)]
+    pub easy_japanese: bool,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TalkTranslateResponse {
+    pub ok: bool,
+    pub translated: String,
+    pub bubbles: Vec<String>,
+    pub source_text: String,
+    pub engine: String,
+    pub credit: String,
 }
 
 #[cfg(test)]

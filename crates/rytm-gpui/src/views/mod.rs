@@ -9,6 +9,7 @@ pub mod mini_player;
 pub mod palette;
 pub mod settings;
 pub mod stage;
+pub mod talk_translate;
 
 use gpui::{Context, IntoElement, ParentElement, Styled, Window, div};
 

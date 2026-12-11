@@ -3,9 +3,9 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use chrono::{Days, NaiveDate, Utc};
 use gpui::{
-    AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, canvas, div,
-    point, px, quad, rgb, size, uniform_list,
+    AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    UniformListScrollHandle, Window, canvas, div, img, point, px, quad, rgb, size, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Selectable, Sizable,
@@ -20,7 +20,9 @@ use rytm_server::{BackendError, EnqueueRequest, ExportFormat};
 use crate::{
     app::{ControlAction, UltraFastApp},
     components::loading,
+    http_client::track_cover_url,
     i18n::Text,
+    icons::{IconName, icon},
     state::LibraryTab,
     theme::{mix_accent, theme},
 };
@@ -168,18 +170,56 @@ fn play_tracks(app: &UltraFastApp, tracks: Vec<Track>, cx: &mut AppCx<'_>) {
     }
 }
 
-fn track_row(track: &Track, row: usize, app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+fn track_cover_thumb(
+    track: &Track,
+    thumb_px: f32,
+    radius_px: f32,
+    scale_factor: f32,
+    cx: &AppCx<'_>,
+) -> Div {
+    let theme = cx.theme();
+    let cover = track_cover_url(track, thumb_px, scale_factor);
+    let has_cover = cover.is_some();
+    let icon_size = (thumb_px * 0.45).round();
+    div()
+        .size(px(thumb_px))
+        .rounded(px(radius_px))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme.muted_foreground)
+        .when_some(cover, |box_div, url| {
+            box_div.child(img(url).size_full().object_fit(ObjectFit::Cover))
+        })
+        .when(!has_cover, |box_div| {
+            box_div.child(icon(IconName::Music).size(px(icon_size)))
+        })
+}
+
+fn track_row(
+    track: &Track,
+    row: usize,
+    scale_factor: f32,
+    app: &UltraFastApp,
+    cx: &AppCx<'_>,
+) -> Div {
     let (play, queue) = (track.clone(), track.clone());
     let theme = cx.theme();
     let queued = app.store.t("Added to the queue", "キューに追加しました");
-    let row_height = px(40.) + super::settings::row_padding(app) * 2.0;
+    let row_height = px(46.) + super::settings::row_padding(app) * 2.0;
     div()
         .h(row_height)
         .flex()
-        .gap_2()
+        .gap_2p5()
         .items_center()
         .border_b_1()
         .border_color(theme.border)
+        .child(track_cover_thumb(track, 36.0, 6.0, scale_factor, cx))
         .child(
             div()
                 .flex_1()
@@ -260,11 +300,14 @@ fn simple_tracks(
             uniform_list(
                 list_id,
                 items.len(),
-                cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+                cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
+                    let scale = window.scale_factor();
                     let items = &items;
                     range
                         .filter_map(|index| {
-                            items.get(index).map(|track| track_row(track, index, app, cx))
+                            items
+                                .get(index)
+                                .map(|track| track_row(track, index, scale, app, cx))
                         })
                         .collect()
                 }),
@@ -411,7 +454,8 @@ fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                 uniform_list(
                     "library-liked-list",
                     matches.len(),
-                    cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
+                        let scale = window.scale_factor();
                         let matches = &matches;
                         range
                             .filter_map(|index| {
@@ -419,7 +463,7 @@ fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                                 let (unlike, add, ui) =
                                     (track.clone(), track.clone(), ui.clone());
                                 Some(
-                                    track_row(track, index, app, cx)
+                                    track_row(track, index, scale, app, cx)
                                         .child(
                                             action(
                                                 ("liked-unlike", index),
@@ -647,7 +691,8 @@ fn playlists(
                             uniform_list(
                                 list_id,
                                 tracks_arc.len(),
-                                cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
+                                cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
+                                    let scale = window.scale_factor();
                                     let tracks = &tracks_arc;
                                     range
                                         .filter_map(|index| {
@@ -655,7 +700,7 @@ fn playlists(
                                             let (playlist_id, track_id) =
                                                 (playlist_id.clone(), track.id.clone());
                                             Some(
-                                                track_row(track, index, app, cx).child(
+                                                track_row(track, index, scale, app, cx).child(
                                                     action(
                                                         ("playlist-remove", index),
                                                         app.store.t("Remove", "削除"),
@@ -962,7 +1007,7 @@ fn heatmap(stats: &ListeningStats, app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
         )
 }
 
-fn stats(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+fn stats(app: &UltraFastApp, scale_factor: f32, cx: &AppCx<'_>) -> Div {
     let Some(stats) = &app.store.stats else {
         return empty(
             app.store.t(
@@ -1038,13 +1083,33 @@ fn stats(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                         .flex_1()
                         .min_w_0()
                         .child(app.store.t("Top tracks", "よく聴く楽曲"))
-                        .children(
-                            stats
-                                .top_tracks
-                                .iter()
-                                .take(10)
-                                .map(|row| rank(row.track.title.clone(), row.play_count)),
-                        ),
+                        .children(stats.top_tracks.iter().take(10).map(|row| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .py_1p5()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(track_cover_thumb(
+                                            &row.track,
+                                            28.0,
+                                            4.0,
+                                            scale_factor,
+                                            cx,
+                                        ))
+                                        .child(div().min_w_0().truncate().child(row.track.title.clone())),
+                                )
+                                .child(row.play_count.to_string())
+                        })),
                 ),
         )
 }
@@ -1441,7 +1506,7 @@ pub fn render(
                 app,
                 cx,
             ),
-            LibraryTab::Stats => stats(app, cx),
+            LibraryTab::Stats => stats(app, window.scale_factor(), cx),
             LibraryTab::CloudLiked | LibraryTab::CloudPlaylists | LibraryTab::CloudHistory => {
                 cloud(app, &ui, cx)
             }

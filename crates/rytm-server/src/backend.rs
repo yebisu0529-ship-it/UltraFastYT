@@ -14,10 +14,12 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, AudioDeviceInfo, CacheSummary,
-    ChannelSubscription, ChannelVideosPage, DiscoveryFeed, EqSettings, ListeningStats,
-    LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults, MusicShelfPlaylist,
-    PlaybackSnapshot, Playlist, PopularMix, QueueState, SleepTimerStatus, SponsorSegment, Track,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
+    ApprovePlaylistProposalResponse, AudioDeviceInfo, CacheSummary, ChannelSubscription,
+    ChannelVideosPage, DiscoveryFeed, EqSettings, ListeningStats, LyricsBundle, MusicChartsData,
+    MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, Playlist,
+    PlaylistProposal, PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus,
+    SponsorSegment, TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track,
     UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, YouTubeComment,
     YouTubeHomeData,
 };
@@ -435,6 +437,26 @@ pub trait RytmBackend: Send + Sync + 'static {
         let _ = (id, lang);
         Box::pin(async { Ok("WEBVTT\n\n".to_string()) })
     }
+    /// `GET /api/youtube/talk-translate/status`.
+    fn youtube_talk_translate_status(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/youtube/talk-translate/start`.
+    fn youtube_talk_translate_start(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/youtube/talk-translate/stop`.
+    fn youtube_talk_translate_stop(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/youtube/talk-translate/translate`.
+    fn youtube_talk_translate(
+        &self,
+        req: TalkTranslateRequest,
+    ) -> BoxedFut<'_, BackendResult<TalkTranslateResponse>> {
+        let _ = req;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `GET /api/youtube/comments/:id?limit=..`.
     fn youtube_comments(
         &self,
@@ -794,6 +816,22 @@ pub trait RytmBackend: Send + Sync + 'static {
         base_url: Option<String>,
     ) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         let _ = base_url;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/ai/propose-playlist` — resolve a curated playlist proposal and emit an interactive Copilot card.
+    fn ai_propose_playlist(
+        &self,
+        req: ProposePlaylistRequest,
+    ) -> BoxedFut<'_, BackendResult<PlaylistProposal>> {
+        let _ = req;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/ai/approve-playlist` — persist a user-approved playlist proposal and optionally start playback.
+    fn ai_approve_playlist(
+        &self,
+        req: ApprovePlaylistProposalRequest,
+    ) -> BoxedFut<'_, BackendResult<ApprovePlaylistProposalResponse>> {
+        let _ = req;
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
 

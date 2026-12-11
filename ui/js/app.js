@@ -5937,10 +5937,11 @@
   function trackRowHtml(tr, idx, { removeFromPlaylistId = null, rankBadge = null } = {}) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
     const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
+    const thumbUrl = tr.thumbnail_url || (/^[A-Za-z0-9_-]{11}$/.test(tr.id || "") ? `https://i.ytimg.com/vi/${tr.id}/mqdefault.jpg` : "");
     return `
       <div class="track-row ${isNow ? "playing" : ""}" data-row-track="${escapeAttr(tr.id)}">
         <span class="track-row-idx">${String(idx + 1).padStart(2, "0")}</span>
-        <img class="track-row-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
+        <img class="track-row-thumb" src="${escapeAttr(thumbUrl)}" alt="">
         <div style="min-width:0">
           <button class="track-row-trigger truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-weight:600;font-size:13px">${escapeHtml(tr.title)}</button>
           <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.album ? ` · ${escapeHtml(tr.album)}` : ""}</div>
@@ -6979,8 +6980,18 @@
       switchAccount: () => handleSwitchAccount(),
       hibernate: () => triggerHibernate(),
       isYoutubeCinemaActive: () => isYoutubeEnabled() && Boolean(RYTM.youtubeAxis?.currentVideo),
+      toggleTalkTranslate: () => RYTM.youtubeAxis?.toggleTalkTranslate?.(),
       setTheme: (id) => commitTheme(id, { persist: true })
     });
+
+    RYTM.openPlayer = () => {
+      if (state.axis === "youtube") {
+        return switchAxis("music", { allowCornerMini: true }).then(() => navigateView("stage"));
+      }
+      navigateView("stage");
+      return Promise.resolve();
+    };
+    RYTM.refreshPlaylists = () => loadPlaylistsData({ render: state.view === "playlists" });
 
     RYTM.youtubeAxis.mount(document.getElementById("youtubeAxisRoot"), {
       toast: showToast,

@@ -30,6 +30,7 @@ pub enum VideoBackendKind {
 
 #[derive(Clone)]
 pub struct VideoFrame {
+    pub session_id: u64,
     pub position_ms: u64,
     pub width: u32,
     pub height: u32,
@@ -539,6 +540,7 @@ impl HybridVideoEngine {
             source,
             dimensions,
             self.position,
+            self.playing,
             self.speed,
             allow_seek,
             window,
@@ -1038,7 +1040,7 @@ impl Decoder {
             "error",
             "-nostdin",
             "-filter_threads",
-            "2",
+            "4",
             "-threads",
             "4",
         ]);
@@ -1073,8 +1075,6 @@ impl Decoder {
                 "-dn",
                 "-vf",
                 &filters,
-                "-threads",
-                "1",
                 "-pix_fmt",
                 "bgra",
                 "-f",
@@ -1085,7 +1085,7 @@ impl Decoder {
             .stderr(Stdio::null())
             .spawn()?;
         let mut stdout = child.stdout.take().expect("piped FFmpeg output");
-        let (sender, receiver) = mpsc::sync_channel(1);
+        let (sender, receiver) = mpsc::sync_channel(12);
         let reader = match thread::Builder::new()
             .name("cinema-ffmpeg".into())
             .spawn(move || {
@@ -1160,14 +1160,36 @@ impl Drop for Decoder {
     }
 }
 
+fn cap_dimensions_720p(dimensions: (u32, u32)) -> (u32, u32) {
+    let (w, h) = dimensions;
+    if w == 0 || h == 0 || (w <= 1280 && h <= 720) {
+        return dimensions;
+    }
+    let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h));
+    let even = |val: f64| ((val / 2.0).floor() as u32 * 2).max(2);
+    (even(f64::from(w) * scale), even(f64::from(h) * scale))
+}
+
+fn frame_replaces_current(
+    current: Option<(u64, u64)>,
+    session_id: u64,
+    pts_ms: u64,
+) -> bool {
+    !matches!(current, Some((cur_session, cur_pts)) if cur_session == session_id && cur_pts > pts_ms)
+}
+
 struct FfmpegFrameBackend {
     binary: PathBuf,
     decoder: Option<Decoder>,
     pending: Option<RawFrame>,
+    standby: Option<Decoder>,
+    standby_pending: Option<RawFrame>,
     current: Option<VideoFrame>,
     retired: Vec<Arc<RenderImage>>,
     restart: bool,
     last_clock: Option<(Instant, u64)>,
+    consecutive_reseeks: u8,
+    downscale_fallback: bool,
     hardware: bool,
     failed: bool,
 }
@@ -1178,10 +1200,14 @@ impl FfmpegFrameBackend {
             binary,
             decoder: None,
             pending: None,
+            standby: None,
+            standby_pending: None,
             current: None,
             retired: Vec::new(),
             restart: false,
             last_clock: None,
+            consecutive_reseeks: 0,
+            downscale_fallback: false,
             hardware: true,
             failed: false,
         }
@@ -1196,6 +1222,8 @@ impl FfmpegFrameBackend {
     fn stop(&mut self, window: Option<&mut Window>) {
         self.decoder = None;
         self.pending = None;
+        self.standby = None;
+        self.standby_pending = None;
         if let Some(frame) = self.current.take() {
             self.retired.push(frame.image);
         }
@@ -1204,15 +1232,48 @@ impl FfmpegFrameBackend {
         }
         self.restart = false;
         self.last_clock = None;
+        self.consecutive_reseeks = 0;
+        self.downscale_fallback = false;
         self.hardware = true;
         self.failed = false;
     }
 
+    fn poll_standby(&mut self, now: Instant) {
+        let Some(standby) = self.standby.as_mut() else {
+            return;
+        };
+        if self.standby_pending.is_none()
+            && let Some(rx) = standby.receiver.as_ref()
+        {
+            loop {
+                match rx.try_recv() {
+                    Ok(frame) if frame.session_id == standby.session_id => {
+                        standby.first_frame_at.get_or_insert(now);
+                        self.standby_pending = Some(frame);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        standby.exhausted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if standby.exhausted && standby.first_frame_at.is_none() {
+            self.standby = None;
+            self.standby_pending = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn sync(
         &mut self,
         source: &Source,
         dimensions: (u32, u32),
         position: u64,
+        playing: bool,
         speed: f32,
         allow_seek: bool,
         window: &mut Window,
@@ -1228,32 +1289,69 @@ impl FfmpegFrameBackend {
         if allow_seek {
             self.last_clock = Some((now, position));
         }
-        let resized = self.decoder.as_ref().is_some_and(|decoder| {
-            let (width, height) = decoder.dimensions;
-            decoder.started.elapsed() >= Duration::from_millis(350)
-                && (width.abs_diff(dimensions.0) >= 128 || height.abs_diff(dimensions.1) >= 128)
-        });
-        if self.restart || jump || resized {
+        if self.restart || jump {
             self.decoder = None;
             self.pending = None;
+            self.standby = None;
+            self.standby_pending = None;
             self.restart = false;
             self.failed = false;
-            if !resized && let Some(frame) = self.current.take() {
+            if jump {
+                self.consecutive_reseeks = 0;
+            }
+            if let Some(frame) = self.current.take() {
                 let _ = window.drop_image(frame.image);
             }
         }
         if self.failed {
             bail!("FFmpeg failed to open the video stream");
         }
+        let target_dims = if self.downscale_fallback {
+            cap_dimensions_720p(dimensions)
+        } else {
+            dimensions
+        };
+        self.poll_standby(now);
+
         if self.decoder.is_none() {
-            match Decoder::start(&self.binary, source, dimensions, position, self.hardware) {
-                Ok(decoder) => self.decoder = Some(decoder),
-                Err(error) => {
-                    self.failed = true;
-                    return Err(error);
+            if self.standby.is_some() {
+                self.decoder = self.standby.take();
+                self.pending = self.standby_pending.take();
+            } else {
+                match Decoder::start(&self.binary, source, target_dims, position, self.hardware) {
+                    Ok(decoder) => self.decoder = Some(decoder),
+                    Err(error) => {
+                        self.failed = true;
+                        return Err(error);
+                    }
                 }
             }
+        } else if let Some(decoder) = self.decoder.as_ref() {
+            let (width, height) = decoder.dimensions;
+            let resized = decoder.started.elapsed() >= Duration::from_millis(350)
+                && (width.abs_diff(target_dims.0) >= 128 || height.abs_diff(target_dims.1) >= 128);
+            if resized
+                && self
+                    .standby
+                    .as_ref()
+                    .is_none_or(|s| s.dimensions != target_dims)
+            {
+                self.standby_pending = None;
+                self.standby =
+                    Decoder::start(&self.binary, source, target_dims, position, self.hardware).ok();
+                self.poll_standby(now);
+            }
         }
+
+        if self
+            .standby
+            .as_ref()
+            .is_some_and(|s| s.first_frame_at.is_some() && self.standby_pending.is_some())
+        {
+            self.decoder = self.standby.take();
+            self.pending = self.standby_pending.take();
+        }
+
         let decoder = self.decoder.as_mut().expect("active FFmpeg decoder");
         if decoder.exhausted {
             if decoder
@@ -1273,7 +1371,7 @@ impl FfmpegFrameBackend {
             return Ok(self.current.is_some());
         }
         let mut candidate = None;
-        for _ in 0..4 {
+        for _ in 0..32 {
             if self.pending.is_none() {
                 match decoder
                     .receiver
@@ -1309,26 +1407,49 @@ impl FfmpegFrameBackend {
             bail!("FFmpeg did not produce a video frame");
         }
         if let Some(frame) = candidate {
-            if allow_seek
+            if playing
+                && allow_seek
                 && !decoder.exhausted
                 && decoder
                     .first_frame_at
-                    .is_some_and(|first| first.elapsed() > Duration::from_millis(1200))
+                    .is_some_and(|first| first.elapsed() > Duration::from_millis(2500))
                 && compute_av_drift_decision(frame.pts_ms, position) == AvDriftDecision::Reseek
             {
-                self.restart = true;
+                self.consecutive_reseeks = self.consecutive_reseeks.saturating_add(1);
+                if self.consecutive_reseeks >= 2 && (dimensions.0 > 1280 || dimensions.1 > 720) {
+                    self.downscale_fallback = true;
+                }
+                let next_dims = if self.downscale_fallback {
+                    cap_dimensions_720p(dimensions)
+                } else {
+                    dimensions
+                };
+                if self.standby.is_none() {
+                    self.standby_pending = None;
+                    self.standby =
+                        Decoder::start(&self.binary, source, next_dims, position, self.hardware)
+                            .ok();
+                } else if self
+                    .standby
+                    .as_ref()
+                    .is_some_and(|s| s.started.elapsed() > Duration::from_secs(3))
+                {
+                    self.restart = true;
+                }
                 return Ok(self.current.is_some());
             }
-            if !self
+            self.consecutive_reseeks = 0;
+            let current_key = self
                 .current
                 .as_ref()
-                .is_some_and(|current| current.position_ms > frame.pts_ms)
-            {
+                .map(|current| (current.session_id, current.position_ms));
+            if frame_replaces_current(current_key, decoder.session_id, frame.pts_ms) {
                 let (width, height) = decoder.dimensions;
                 let pixels = image::RgbaImage::from_raw(width, height, frame.pixels)
                     .expect("fixed-size BGRA frame");
                 let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
                 let old = self.current.replace(VideoFrame {
+                    session_id: decoder.session_id,
                     position_ms: frame.pts_ms,
                     width,
                     height,
@@ -2868,6 +2989,20 @@ mod tests {
         assert_eq!(deduped, vec![abs_ffmpeg]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cap_dimensions_720p_and_session_monotonicity_behave_as_expected() {
+        assert_eq!(cap_dimensions_720p((1280, 720)), (1280, 720));
+        assert_eq!(cap_dimensions_720p((640, 360)), (640, 360));
+        assert_eq!(cap_dimensions_720p((1920, 1080)), (1280, 720));
+        assert_eq!(cap_dimensions_720p((2560, 1440)), (1280, 720));
+        assert_eq!(cap_dimensions_720p((1080, 1920)), (404, 720));
+
+        assert!(frame_replaces_current(None, 1, 0));
+        assert!(frame_replaces_current(Some((1, 500)), 1, 533));
+        assert!(!frame_replaces_current(Some((1, 500)), 1, 450));
+        assert!(frame_replaces_current(Some((1, 500)), 2, 420));
     }
 
     #[test]

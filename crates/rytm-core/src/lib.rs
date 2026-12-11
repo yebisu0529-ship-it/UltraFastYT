@@ -14,9 +14,11 @@ pub mod palette;
 pub mod request_policy;
 pub mod signal;
 pub mod state;
+pub mod talk_translate;
 pub mod types;
 
 pub use signal::*;
+pub use talk_translate::*;
 pub use types::*;
 // Named re-export next to the glob above so the Custom Theme Extension
 // contract stays discoverable even if `types` gains submodules.

@@ -1436,7 +1436,7 @@ pub fn render(
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
                 }))
-                .child(icon(IconName::Mic).size(px(14.0))),
+                .child(icon(IconName::Disc3).size(px(14.0))),
         )
         .child(
             div()

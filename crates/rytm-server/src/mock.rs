@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ArtistCount, AudioDeviceInfo, CacheSummary,
-    CaptionTrack, ChannelSubscription, ChannelVideosPage, CinemaVideoMode, DailyListenCount,
-    DiscoveryFeed, DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle, MediaSource,
-    MusicChartsData, MusicGenreChip, MusicHomeData, MusicHomeSection, MusicSearchResults,
-    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PopularMix, QueueState,
-    SleepTimerStatus, SponsorSegment, Track, TrackCount, VideoDetails, VideoFormatInfo, VideoItem,
-    VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData,
-    YouTubeSection,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
+    ApprovePlaylistProposalResponse, ArtistCount, AudioDeviceInfo, CacheSummary, CaptionTrack,
+    ChannelSubscription, ChannelVideosPage, CinemaVideoMode, DailyListenCount, DiscoveryFeed,
+    DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle, MediaSource, MusicChartsData,
+    MusicGenreChip, MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist,
+    PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal, PlaylistProposalTarget,
+    PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus, SponsorSegment,
+    TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track, TrackCount,
+    VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent,
+    YouTubeComment, YouTubeHomeData, YouTubeSection,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -1406,6 +1408,66 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn youtube_talk_translate_status(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async move {
+            Ok(TalkTranslateStatus {
+                installed: true,
+                running: true,
+                managed_by_app: false,
+                endpoint: "http://127.0.0.1:17860".to_string(),
+                model_name: Some("plamo-3-translate-8b-Q4_K_M.gguf".to_string()),
+                engine_label: "PLaMo 3 Translate (Local)".to_string(),
+                credit: "translated by PLaMo".to_string(),
+                error: None,
+            })
+        })
+    }
+
+    fn youtube_talk_translate_start(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        self.youtube_talk_translate_status()
+    }
+
+    fn youtube_talk_translate_stop(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async move {
+            Ok(TalkTranslateStatus {
+                installed: true,
+                running: false,
+                managed_by_app: false,
+                endpoint: "http://127.0.0.1:17860".to_string(),
+                model_name: Some("plamo-3-translate-8b-Q4_K_M.gguf".to_string()),
+                engine_label: "PLaMo 3 Translate (Local)".to_string(),
+                credit: "translated by PLaMo".to_string(),
+                error: None,
+            })
+        })
+    }
+
+    fn youtube_talk_translate(
+        &self,
+        req: TalkTranslateRequest,
+    ) -> BoxedFut<'_, BackendResult<TalkTranslateResponse>> {
+        Box::pin(async move {
+            let source_text = req.text.trim().to_string();
+            if source_text.is_empty() {
+                return Err(BackendError::bad_request("text must not be empty"));
+            }
+            let prefix = if req.easy_japanese {
+                "[やさしい訳]"
+            } else {
+                "[訳]"
+            };
+            let translated = format!("{prefix} {source_text}");
+            Ok(TalkTranslateResponse {
+                ok: true,
+                translated: translated.clone(),
+                bubbles: vec![translated],
+                source_text,
+                engine: "PLaMo 3 Translate (Local)".to_string(),
+                credit: "translated by PLaMo".to_string(),
+            })
+        })
+    }
+
     fn youtube_comments(
         &self,
         id: String,
@@ -2689,6 +2751,170 @@ impl RytmBackend for MockBackend {
                 "models": ["llama3.2:latest", "qwen2.5:7b"],
                 "message": "Found 2 model(s).",
             }))
+        })
+    }
+
+    fn ai_propose_playlist(
+        &self,
+        req: ProposePlaylistRequest,
+    ) -> BoxedFut<'_, BackendResult<PlaylistProposal>> {
+        Box::pin(async move {
+            let name = req.name.trim().to_string();
+            if name.is_empty() {
+                return Err(BackendError::bad_request("name must not be empty"));
+            }
+            if req.video_ids.is_empty() && req.queries.is_empty() {
+                return Err(BackendError::bad_request(
+                    "provide at least one of 'video_ids' or 'queries'",
+                ));
+            }
+            let seeds = Self::seed_tracks();
+            let mut seen = std::collections::HashSet::new();
+            let mut tracks = Vec::new();
+            let mut unresolved_queries = Vec::new();
+
+            for id in req.video_ids {
+                let clean = id.trim().to_string();
+                if clean.is_empty() || !seen.insert(clean.clone()) {
+                    continue;
+                }
+                if let Some(found) = seeds.iter().find(|t| t.id == clean) {
+                    tracks.push(found.clone());
+                } else {
+                    tracks.push(Track {
+                        id: clean.clone(),
+                        title: format!("Track {clean}"),
+                        artist: "Mock Artist".to_string(),
+                        artist_id: None,
+                        album: None,
+                        album_id: None,
+                        duration_ms: 180_000,
+                        thumbnail_url: String::new(),
+                        is_explicit: false,
+                        is_liked: false,
+                        is_cached: false,
+                        source: MediaSource::YouTubeMusic,
+                        local_path: None,
+                    });
+                }
+            }
+
+            for query in req.queries {
+                let q = query.trim().to_string();
+                if q.is_empty() || q.eq_ignore_ascii_case("missing") {
+                    if !q.is_empty() {
+                        unresolved_queries.push(q);
+                    }
+                    continue;
+                }
+                let lower = q.to_ascii_lowercase();
+                let picked = seeds
+                    .iter()
+                    .find(|t| {
+                        !seen.contains(&t.id)
+                            && (t.title.to_ascii_lowercase().contains(&lower)
+                                || t.artist.to_ascii_lowercase().contains(&lower))
+                    })
+                    .or_else(|| seeds.iter().find(|t| !seen.contains(&t.id)))
+                    .cloned();
+                if let Some(track) = picked {
+                    seen.insert(track.id.clone());
+                    tracks.push(track);
+                } else {
+                    unresolved_queries.push(q);
+                }
+            }
+
+            if tracks.is_empty() {
+                return Err(BackendError::bad_request(
+                    "no tracks could be resolved for playlist proposal",
+                ));
+            }
+
+            let privacy = match req.privacy.as_deref().map(str::trim) {
+                Some("public") => "public",
+                Some("unlisted") => "unlisted",
+                _ => "private",
+            }
+            .to_string();
+            let proposal = PlaylistProposal {
+                proposal_id: format!("prop-{}", uuid::Uuid::new_v4()),
+                name: name.clone(),
+                description: req.description,
+                target: req.target,
+                privacy,
+                tracks,
+                unresolved_queries,
+                rationale: req.rationale,
+                created_at_ms: Utc::now().timestamp_millis().max(0) as u64,
+            };
+            self.emit(WsEvent::AiStep(json!({
+                "run_id": req.run_id,
+                "step": 0,
+                "kind": "playlist_proposal",
+                "tool_name": "propose_playlist",
+                "summary": format!("Proposed playlist '{}' ({} tracks)", proposal.name, proposal.tracks.len()),
+                "proposal": proposal,
+            })));
+            Ok(proposal)
+        })
+    }
+
+    fn ai_approve_playlist(
+        &self,
+        req: ApprovePlaylistProposalRequest,
+    ) -> BoxedFut<'_, BackendResult<ApprovePlaylistProposalResponse>> {
+        Box::pin(async move {
+            let name = req.name.trim().to_string();
+            if name.is_empty() {
+                return Err(BackendError::bad_request("name must not be empty"));
+            }
+            if req.tracks.is_empty() {
+                return Err(BackendError::bad_request("tracks must not be empty"));
+            }
+            let (playlist_id, track_count) = match req.target {
+                PlaylistProposalTarget::Local => {
+                    let pl = self
+                        .create_playlist(name.clone(), req.description.clone(), req.tracks.clone())
+                        .await?;
+                    (pl.id, pl.tracks.len())
+                }
+                PlaylistProposalTarget::YoutubeCloud => {
+                    let video_ids = req.tracks.iter().map(|t| t.id.clone()).collect();
+                    let res = self
+                        .create_cloud_playlist(
+                            name.clone(),
+                            req.description.clone().unwrap_or_default(),
+                            req.privacy.unwrap_or_else(|| "private".to_string()),
+                            video_ids,
+                        )
+                        .await?;
+                    let id = res["id"].as_str().unwrap_or("PL_MOCK").to_string();
+                    (id, req.tracks.len())
+                }
+            };
+            let snapshot = if req.start_playback {
+                let _ = self.switch_axis(AppAxis::Music).await?;
+                self.enqueue(EnqueueRequest {
+                    tracks: req.tracks,
+                    play_now: Some(true),
+                    shuffle: Some(false),
+                    ..Default::default()
+                })
+                .await?;
+                Some(self.snapshot().await?)
+            } else {
+                None
+            };
+            Ok(ApprovePlaylistProposalResponse {
+                ok: true,
+                target: req.target,
+                playlist_id,
+                playlist_name: name,
+                track_count,
+                started_playback: req.start_playback,
+                snapshot,
+            })
         })
     }
 

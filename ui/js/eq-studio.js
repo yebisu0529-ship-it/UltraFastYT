@@ -56,6 +56,7 @@
       this.onChange = null;
       this.debounceTimer = null;
       this.isDraggingBand = false;
+      this.dragEchoLockUntil = 0;
       this.telemetry = { signalPath: null, loudness: null, outputDevice: null, exclusiveActive: null };
       this.eq = {
         enabled: true,
@@ -84,7 +85,19 @@
       // (backend/IPC round-trip) must never overwrite bands_db or re-render the
       // DOM, otherwise the active pointer drag is interrupted and jumps back.
       const dragging = this.isDraggingBand === true;
-      const keepLocalBands = dragging && Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
+      const incomingBands = Array.isArray(eq.bands_db) && eq.bands_db.length === 10
+        ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
+        : null;
+      const localBandsReady = Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
+      const dragEchoLockActive = !dragging && Date.now() < (this.dragEchoLockUntil || 0);
+      const incomingMatchesLocal = Boolean(
+        incomingBands && localBandsReady &&
+        incomingBands.every((v, i) => Math.abs(v - this.eq.bands_db[i]) < 0.05)
+      );
+      if (dragEchoLockActive && incomingMatchesLocal) {
+        this.dragEchoLockUntil = 0;
+      }
+      const keepLocalBands = (dragging || (dragEchoLockActive && !incomingMatchesLocal)) && localBandsReady;
       const active = this.container?.contains(document.activeElement) ? document.activeElement : null;
       const activeBand = active?.closest?.("#eqSvg [data-band]") || null;
       const activeBandIdx = activeBand ? Number(activeBand.dataset.band) : -1;
@@ -95,9 +108,7 @@
       const cf = String(eq.crossfeed || "off").toLowerCase();
       const nextBands = keepLocalBands
         ? prev.bands_db.slice()
-        : (Array.isArray(eq.bands_db) && eq.bands_db.length === 10
-          ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
-          : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        : (incomingBands || [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
       if (keepFocusedBand) nextBands[activeBandIdx] = prev.bands_db[activeBandIdx];
       const next = {
         enabled: Boolean(eq.enabled),
@@ -641,6 +652,7 @@
             };
             const onUp = (e) => {
               this.isDraggingBand = false;
+              this.dragEchoLockUntil = Date.now() + 700;
               window.removeEventListener("pointermove", onMove);
               window.removeEventListener("pointerup", onUp);
               window.removeEventListener("pointercancel", onUp);
@@ -719,18 +731,47 @@
   }
 
   function buildSmoothPath(pts) {
-    if (!pts.length) return "";
+    const n = pts.length;
+    if (!n) return "";
+    if (n === 1) return `M ${pts[0].x} ${pts[0].y}`;
+    const dx = [];
+    const slope = [];
+    for (let i = 0; i < n - 1; i++) {
+      const h = pts[i + 1].x - pts[i].x;
+      dx.push(h);
+      slope.push(Math.abs(h) > 1e-6 ? (pts[i + 1].y - pts[i].y) / h : 0);
+    }
+    const m = new Array(n).fill(0);
+    m[0] = slope[0];
+    m[n - 1] = slope[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      if (slope[i - 1] * slope[i] > 0) {
+        m[i] = 0.5 * (slope[i - 1] + slope[i]);
+      }
+    }
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(slope[i]) <= 1e-6) {
+        m[i] = 0;
+        m[i + 1] = 0;
+        continue;
+      }
+      const alpha = m[i] / slope[i];
+      const beta = m[i + 1] / slope[i];
+      const r2 = alpha * alpha + beta * beta;
+      if (r2 > 9) {
+        const tau = 3 / Math.sqrt(r2);
+        m[i] = tau * alpha * slope[i];
+        m[i + 1] = tau * beta * slope[i];
+      }
+    }
     let d = `M ${pts[0].x} ${pts[0].y}`;
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = pts[Math.max(0, i - 1)];
-      const p1 = pts[i];
-      const p2 = pts[i + 1];
-      const p3 = pts[Math.min(pts.length - 1, i + 2)];
-      const cp1x = p1.x + (p2.x - p0.x) / 6;
-      const cp1y = p1.y + (p2.y - p0.y) / 6;
-      const cp2x = p2.x - (p3.x - p1.x) / 6;
-      const cp2y = p2.y - (p3.y - p1.y) / 6;
-      d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+    for (let i = 0; i < n - 1; i++) {
+      const h3 = dx[i] / 3;
+      const cp1x = pts[i].x + h3;
+      const cp1y = pts[i].y + m[i] * h3;
+      const cp2x = pts[i + 1].x - h3;
+      const cp2y = pts[i + 1].y - m[i + 1] * h3;
+      d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${pts[i + 1].x.toFixed(1)} ${pts[i + 1].y.toFixed(1)}`;
     }
     return d;
   }

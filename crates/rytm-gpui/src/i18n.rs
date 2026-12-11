@@ -51,7 +51,7 @@ labels! {
     Unmute => "Unmute", "ミュート解除";
     NothingPlaying => "Nothing playing", "再生中の項目はありません";
     MiniPlayer => "Mini player", "ミニプレーヤー";
-    Stage => "Stage", "ステージ";
+    Stage => "Player", "プレイヤー";
     Lyrics => "Lyrics", "歌詞";
     Eq => "Equalizer", "イコライザー";
     Cinema => "Cinema", "シネマ";

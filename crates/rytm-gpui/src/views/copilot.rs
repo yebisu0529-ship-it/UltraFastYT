@@ -10,23 +10,25 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt, AppContext, ClipboardItem, Context, Div, Entity, Focusable,
-    InteractiveElement, IntoElement, ParentElement, ScrollHandle, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, ScrollHandle,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Selectable, Sizable,
+    ActiveTheme, Disableable, Selectable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     spinner::Spinner,
     text::TextView,
 };
+use rytm_core::{ApprovePlaylistProposalRequest, PlaylistProposalTarget};
 use serde_json::{Value, json};
 
 use crate::{
-    app::UltraFastApp,
+    app::{ControlAction, UltraFastApp},
     components::loading,
+    http_client::track_cover_url,
     icons::{IconName, icon},
-    state::{AiUiMessage, CopilotTab},
+    state::{AiUiMessage, CopilotTab, MusicView, ProposalUiState, ProposalUiStatus},
 };
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
@@ -177,7 +179,361 @@ fn tool_key(step: &Value) -> String {
     format!("{run}/{call}")
 }
 
-fn message_stack(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>) -> Div {
+fn approve_proposal(
+    app: &mut UltraFastApp,
+    proposal_id: String,
+    start_playback: bool,
+    cx: &mut AppCx<'_>,
+) {
+    let Some(entry) = app.store.ai_proposals.get_mut(&proposal_id) else {
+        return;
+    };
+    if matches!(
+        entry.status,
+        ProposalUiStatus::Applying | ProposalUiStatus::Approved { .. } | ProposalUiStatus::Dismissed
+    ) || entry.proposal.tracks.is_empty()
+    {
+        return;
+    }
+    let proposal = entry.proposal.clone();
+    entry.status = ProposalUiStatus::Applying;
+    cx.notify();
+
+    let req = ApprovePlaylistProposalRequest {
+        proposal_id: Some(proposal.proposal_id.clone()),
+        name: proposal.name,
+        description: proposal.description,
+        target: proposal.target,
+        privacy: Some(proposal.privacy),
+        tracks: proposal.tracks,
+        start_playback,
+    };
+    app.run_backend(
+        move |backend| async move {
+            match backend.ai_approve_playlist(req).await {
+                Ok(res) => {
+                    let playlists = backend.list_playlists().await.ok();
+                    Ok(Ok((res, playlists)))
+                }
+                Err(err) => Ok(Err(err.to_string())),
+            }
+        },
+        move |app, outcome, cx| {
+            match outcome {
+                Ok((res, playlists)) => {
+                    if let Some(playlists) = playlists {
+                        app.store.playlists = playlists;
+                    }
+                    if let Some(snap) = res.snapshot.clone() {
+                        app.store.set_playback(snap);
+                    }
+                    if let Some(entry) = app.store.ai_proposals.get_mut(&proposal_id) {
+                        entry.status = ProposalUiStatus::Approved {
+                            playlist_id: res.playlist_id,
+                            started_playback: res.started_playback,
+                        };
+                    }
+                    app.store.toast(
+                        "success",
+                        if start_playback {
+                            app.store.t(
+                                "Playlist created and playback started",
+                                "プレイリストを作成して再生を開始しました",
+                            )
+                        } else {
+                            app.store
+                                .t("Playlist saved to library", "プレイリストを保存しました")
+                        },
+                    );
+                }
+                Err(err) => {
+                    if let Some(entry) = app.store.ai_proposals.get_mut(&proposal_id) {
+                        entry.status = ProposalUiStatus::Error(err.clone());
+                    }
+                    app.store.toast("error", err);
+                }
+            }
+            cx.notify();
+        },
+        cx,
+    );
+}
+
+fn render_proposal_card(
+    app: &UltraFastApp,
+    entry: &ProposalUiState,
+    index: usize,
+    scale_factor: f32,
+    cx: &AppCx<'_>,
+) -> Div {
+    let theme = cx.theme();
+    let proposal = &entry.proposal;
+    let proposal_id = proposal.proposal_id.clone();
+    let is_pending = matches!(
+        entry.status,
+        ProposalUiStatus::Pending | ProposalUiStatus::Error(_)
+    );
+    let can_remove = is_pending && proposal.tracks.len() > 1;
+    let target_badge = match proposal.target {
+        PlaylistProposalTarget::Local => app.store.t("Local Playlist", "ローカルプレイリスト"),
+        PlaylistProposalTarget::YoutubeCloud => app.store.t("YouTube Music", "YouTube Music"),
+    };
+    let track_count_label = format!(
+        "{} {}",
+        proposal.tracks.len(),
+        app.store.t("tracks", "曲")
+    );
+
+    let mut card = div()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.accent)
+        .bg(theme.popover)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .flex_1()
+                        .child(icon(IconName::ListMusic).small().text_color(theme.accent))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(proposal.name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.muted)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(target_badge),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(track_count_label),
+                        ),
+                ),
+        );
+
+    let subtitle = proposal
+        .rationale
+        .as_deref()
+        .or(proposal.description.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(sub) = subtitle {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(sub.to_owned()),
+        );
+    }
+
+    card = card.child(
+        div()
+            .id(("proposal-list", index))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .children(proposal.tracks.iter().enumerate().map(|(t_idx, track)| {
+                let rm_pid = proposal_id.clone();
+                let rm_tid = track.id.clone();
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_1p5()
+                    .py_1()
+                    .rounded_sm()
+                    .hover(|v| v.bg(theme.muted));
+                if let Some(url) = track_cover_url(track, 28.0, scale_factor) {
+                    row = row.child(
+                        img(url)
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded_sm()
+                            .object_fit(ObjectFit::Cover)
+                            .flex_shrink_0(),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(icon(IconName::Music).small()),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_xs().truncate().child(track.title.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(track.artist.clone()),
+                        ),
+                );
+                if can_remove {
+                    row = row.child(
+                        Button::new(("rm-proposal-track", index * 1000 + t_idx))
+                            .xsmall()
+                            .ghost()
+                            .label("×")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(entry) = app.store.ai_proposals.get_mut(&rm_pid)
+                                    && entry.proposal.tracks.len() > 1
+                                {
+                                    entry.proposal.tracks.retain(|t| t.id != rm_tid);
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                row
+            })),
+    );
+
+    if let ProposalUiStatus::Error(err) = &entry.status {
+        card = card.child(div().text_xs().text_color(theme.danger).child(err.clone()));
+    }
+
+    let footer = match &entry.status {
+        ProposalUiStatus::Pending | ProposalUiStatus::Error(_) => {
+            let play_pid = proposal_id.clone();
+            let save_pid = proposal_id.clone();
+            let dismiss_pid = proposal_id;
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new(("approve-play-proposal", index))
+                        .small()
+                        .primary()
+                        .icon(IconName::Play)
+                        .label(app.store.t("Approve & Play", "承認して再生開始"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            approve_proposal(app, play_pid.clone(), true, cx);
+                        })),
+                )
+                .child(
+                    Button::new(("save-only-proposal", index))
+                        .small()
+                        .label(app.store.t("Save Only", "保存のみ"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            approve_proposal(app, save_pid.clone(), false, cx);
+                        })),
+                )
+                .child(
+                    Button::new(("dismiss-proposal", index))
+                        .small()
+                        .ghost()
+                        .label(app.store.t("Dismiss", "却下"))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if let Some(entry) = app.store.ai_proposals.get_mut(&dismiss_pid) {
+                                entry.status = ProposalUiStatus::Dismissed;
+                                cx.notify();
+                            }
+                        })),
+                )
+        }
+        ProposalUiStatus::Applying => div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(Spinner::new().small())
+            .child(
+                app.store
+                    .t("Creating playlist…", "プレイリストを作成中…"),
+            ),
+        ProposalUiStatus::Approved {
+            started_playback, ..
+        } => {
+            let label = if *started_playback {
+                app.store.t("Saved & Playing", "作成して再生中")
+            } else {
+                app.store.t("Saved to Library", "保存完了")
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme.primary)
+                        .child(icon(IconName::Check).small())
+                        .child(label),
+                )
+                .child(
+                    Button::new(("open-player-proposal", index))
+                        .small()
+                        .label(app.store.t("Open Player", "プレイヤーを開く"))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
+                        })),
+                )
+        }
+        ProposalUiStatus::Dismissed => div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(app.store.t("Dismissed", "却下済み")),
+    };
+
+    card.child(footer)
+}
+
+fn message_stack(
+    app: &UltraFastApp,
+    drawer: &Entity<Drawer>,
+    scale_factor: f32,
+    cx: &AppCx<'_>,
+) -> Div {
     let theme = cx.theme();
     let messages = &app.store.ai_messages;
     let mut last_tools = HashMap::new();
@@ -204,6 +560,19 @@ fn message_stack(app: &UltraFastApp, drawer: &Entity<Drawer>, cx: &AppCx<'_>) ->
         .gap_3()
         .children(messages.iter().enumerate().filter_map(|(index, msg)| {
             let kind = msg.step.as_ref().and_then(|step| field(step, "kind"));
+            if kind == Some("playlist_proposal") {
+                let proposal_id = msg
+                    .step
+                    .as_ref()
+                    .and_then(|step| step.get("proposal"))
+                    .and_then(|proposal| field(proposal, "proposal_id"));
+                if let Some(id) = proposal_id
+                    && let Some(entry) = app.store.ai_proposals.get(id)
+                {
+                    return Some(render_proposal_card(app, entry, index, scale_factor, cx));
+                }
+                return None;
+            }
             if let Some(step) = &msg.step
                 && matches!(kind, Some("tool_start" | "tool_result"))
             {
@@ -334,6 +703,7 @@ fn chat(
     app: &UltraFastApp,
     input: &Entity<TextareaState>,
     drawer: &Entity<Drawer>,
+    window: &Window,
     cx: &mut AppCx<'_>,
 ) -> Div {
     let last_message = app
@@ -389,7 +759,7 @@ fn chat(
                             )),
                     )
                 })
-                .child(message_stack(app, drawer, cx))
+                .child(message_stack(app, drawer, window.scale_factor(), cx))
                 .when(app.store.ai_busy, |view| {
                     let palette = app.active_palette();
                     view.child(
@@ -698,7 +1068,7 @@ pub fn render(
         .find(|(id, _)| *id == provider)
         .map_or("AI", |(_, name)| *name);
     let body = if chat_open {
-        chat(app, &input, &drawer, cx)
+        chat(app, &input, &drawer, window, cx)
     } else {
         connection(app, window, cx)
     };
@@ -751,6 +1121,7 @@ pub fn render(
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     if !app.store.ai_busy {
                                         app.store.ai_messages.clear();
+                                        app.store.ai_proposals.clear();
                                         app.store.pending_ai_confirm = None;
                                     }
                                     cx.notify();

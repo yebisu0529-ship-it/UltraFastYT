@@ -783,6 +783,47 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                 ),
             cx,
         ))
+        .child(group(
+            app.store.t("Labs", "実験機能"),
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(toggle(
+                    "labs-talk-translate",
+                    app.store.t(
+                        "Talk-style Live Translate (Local PLaMo)",
+                        "Talk風Live翻訳 (ローカル PLaMo)",
+                    ),
+                    config.talk_translate.enabled,
+                    app,
+                    cx,
+                    |config| config.talk_translate.enabled = !config.talk_translate.enabled,
+                ))
+                .child(toggle(
+                    "labs-talk-easy-ja",
+                    app.store
+                        .t("Easy Japanese rewrite", "やさしい日本語で翻訳"),
+                    config.talk_translate.easy_japanese,
+                    app,
+                    cx,
+                    |config| {
+                        config.talk_translate.easy_japanese = !config.talk_translate.easy_japanese;
+                    },
+                ))
+                .child(choices(
+                    "labs-talk-theme",
+                    app.store.t("Talk theme", "Talkテーマ"),
+                    &config.talk_translate.theme,
+                    &[
+                        ("light", app.store.t("Light", "ライト")),
+                        ("dark", app.store.t("Dark", "ダーク")),
+                    ],
+                    cx,
+                    |config, theme| config.talk_translate.theme = theme.into(),
+                )),
+            cx,
+        ))
 }
 
 fn storage(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {

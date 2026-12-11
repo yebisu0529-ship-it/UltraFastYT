@@ -10,7 +10,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, QueueState, UpdateStatus, WsEvent};
+use rytm_core::{
+    AppAxis, AppConfig, ApprovePlaylistProposalRequest, PlaybackSnapshot, ProposePlaylistRequest,
+    QueueState, TalkTranslateRequest, UpdateStatus, WsEvent,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -76,6 +79,22 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/youtube/video/{id}", get(youtube_video))
         .route("/api/youtube/streams/{id}", get(youtube_streams))
         .route("/api/youtube/captions/{id}", get(youtube_captions))
+        .route(
+            "/api/youtube/talk-translate/status",
+            get(youtube_talk_translate_status),
+        )
+        .route(
+            "/api/youtube/talk-translate/start",
+            post(youtube_talk_translate_start),
+        )
+        .route(
+            "/api/youtube/talk-translate/stop",
+            post(youtube_talk_translate_stop),
+        )
+        .route(
+            "/api/youtube/talk-translate/translate",
+            post(youtube_talk_translate),
+        )
         .route("/api/youtube/comments/{id}", get(youtube_comments))
         .route(
             "/api/youtube/channel/{channel_id}/videos",
@@ -196,6 +215,8 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/ai/cancel", post(ai_cancel))
         .route("/api/ai/test", post(ai_test_connection))
         .route("/api/ai/ollama/models", get(ai_list_ollama_models))
+        .route("/api/ai/propose-playlist", post(ai_propose_playlist))
+        .route("/api/ai/approve-playlist", post(ai_approve_playlist))
         // UI command bridge & MCP
         .route("/api/ui/command", post(ui_execute_command))
         .route("/api/ui/command-result", post(ui_submit_command_result))
@@ -669,6 +690,50 @@ async fn youtube_captions(
         HeaderValue::from_static("text/vtt; charset=utf-8"),
     );
     Ok(response)
+}
+
+async fn youtube_talk_translate_status(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let status = state.backend.youtube_talk_translate_status().await?;
+    Ok(Json(
+        serde_json::to_value(status).map_err(|e| BackendError::internal(e.to_string()))?,
+    ))
+}
+
+async fn youtube_talk_translate_start(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let status = state.backend.youtube_talk_translate_start().await?;
+    Ok(Json(
+        serde_json::to_value(status).map_err(|e| BackendError::internal(e.to_string()))?,
+    ))
+}
+
+async fn youtube_talk_translate_stop(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    require_youtube_axis(&state).await?;
+    let status = state.backend.youtube_talk_translate_stop().await?;
+    Ok(Json(
+        serde_json::to_value(status).map_err(|e| BackendError::internal(e.to_string()))?,
+    ))
+}
+
+async fn youtube_talk_translate(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<TalkTranslateRequest>,
+) -> Result<Json<Value>, BackendError> {
+    require_youtube_axis(&state).await?;
+    if req.text.trim().is_empty() {
+        return Err(BackendError::bad_request("text must not be empty"));
+    }
+    let res = state.backend.youtube_talk_translate(req).await?;
+    Ok(Json(
+        serde_json::to_value(res).map_err(|e| BackendError::internal(e.to_string()))?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1523,6 +1588,35 @@ async fn ai_list_ollama_models(
     ))
 }
 
+async fn ai_propose_playlist(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ProposePlaylistRequest>,
+) -> Result<Json<Value>, BackendError> {
+    if req.name.trim().is_empty() {
+        return Err(BackendError::bad_request("name must not be empty"));
+    }
+    let proposal = state.backend.ai_propose_playlist(req).await?;
+    Ok(Json(serde_json::to_value(proposal).map_err(|e| {
+        BackendError::internal(e.to_string())
+    })?))
+}
+
+async fn ai_approve_playlist(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<ApprovePlaylistProposalRequest>,
+) -> Result<Json<Value>, BackendError> {
+    if req.name.trim().is_empty() {
+        return Err(BackendError::bad_request("name must not be empty"));
+    }
+    if req.tracks.is_empty() {
+        return Err(BackendError::bad_request("tracks must not be empty"));
+    }
+    let res = state.backend.ai_approve_playlist(req).await?;
+    Ok(Json(
+        serde_json::to_value(res).map_err(|e| BackendError::internal(e.to_string()))?,
+    ))
+}
+
 // ---------------------------------------------------------------------------------------
 // UI command bridge & MCP
 // ---------------------------------------------------------------------------------------
@@ -2297,6 +2391,52 @@ mod route_tests {
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
         );
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/ai/propose-playlist",
+                &json!({
+                    "name": "Night Synth",
+                    "target": "local",
+                    "queries": ["Neon Rainfall", "missing"],
+                    "rationale": "Late-night drive"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let proposal = json_of(&bytes);
+        assert_eq!(proposal["name"], "Night Synth");
+        assert!(
+            proposal["tracks"]
+                .as_array()
+                .is_some_and(|tracks| !tracks.is_empty())
+        );
+        assert_eq!(proposal["unresolved_queries"], json!(["missing"]));
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/ai/approve-playlist",
+                &json!({
+                    "proposal_id": proposal["proposal_id"],
+                    "name": proposal["name"],
+                    "target": "local",
+                    "tracks": proposal["tracks"],
+                    "start_playback": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let approved = json_of(&bytes);
+        assert_eq!(approved["ok"], true);
+        assert_eq!(approved["playlist_name"], "Night Synth");
+        assert_eq!(approved["started_playback"], true);
+        assert!(approved["snapshot"]["queue"]["items"].as_array().is_some_and(|q| !q.is_empty()));
     }
 
     #[tokio::test]
@@ -2407,5 +2547,46 @@ mod route_tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn youtube_talk_translate_routes_work_and_require_auth() {
+        let app = app();
+        let unauth = Request::builder()
+            .method("GET")
+            .uri("/api/youtube/talk-translate/status")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(&app, unauth).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, bytes) = call(&app, req("GET", "/api/youtube/talk-translate/status")).await;
+        assert_eq!(status, StatusCode::OK);
+        let st = json_of(&bytes);
+        assert_eq!(st["installed"], true);
+        assert_eq!(st["credit"], "translated by PLaMo");
+
+        let (status, _, bytes) = call(&app, req("POST", "/api/youtube/talk-translate/start")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["running"], true);
+
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/youtube/talk-translate/translate",
+                &json!({ "text": "Hello world!", "easy_japanese": true }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let tr = json_of(&bytes);
+        assert_eq!(tr["ok"], true);
+        assert_eq!(tr["credit"], "translated by PLaMo");
+        assert!(tr["bubbles"].as_array().is_some_and(|b| !b.is_empty()));
+
+        let (status, _, bytes) = call(&app, req("POST", "/api/youtube/talk-translate/stop")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["running"], false);
     }
 }

@@ -1,10 +1,23 @@
+use std::sync::{Arc, LazyLock};
+
 use gpui::{
     Anchor, Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
     StatefulInteractiveElement, Styled, StyledImage, Window, anchored, deferred, div, img,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, rgb,
+    point, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{ActiveTheme as _, TitleBar};
 use rytm_core::AppAxis;
+
+static BRAND_APP_ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+    Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        include_bytes!("../../../../assets/icon-256.png").to_vec(),
+    ))
+});
+
+pub fn brand_app_icon() -> Arc<gpui::Image> {
+    BRAND_APP_ICON.clone()
+}
 
 use crate::{
     WindowAction,
@@ -114,20 +127,10 @@ pub fn render(
                     );
                 }))
                 .child(
-                    div()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(7.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(linear_gradient(
-                            135.0,
-                            linear_color_stop(accent, 0.0),
-                            linear_color_stop(accent2, 1.0),
-                        ))
-                        .text_color(on_accent)
-                        .child(icon(IconName::AudioWaveform).size(px(14.0))),
+                    img(brand_app_icon())
+                        .size(px(24.0))
+                        .rounded(px(6.0))
+                        .object_fit(ObjectFit::Contain),
                 )
                 .child(
                     div()

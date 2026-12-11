@@ -17,13 +17,14 @@ use rytm_core::i18n::Locale;
 use rytm_core::palette::extract_palette_from_bytes;
 use rytm_core::state::{Advance, NextOutcome, PlayerEngineState};
 use rytm_core::{
-    AccountStatus, AdaptivePalette, AppAxis, AppConfig, CANONICAL_THEMES, CacheSummary,
-    ChannelSubscription, ChannelVideosPage, CinemaVideoMode, DiscoveryFeed, DiscoveryTrack,
-    EqSettings, HandoffPayload, ListeningStats, LyricsBundle, MediaSource, MusicChartsData,
-    MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus,
-    Playlist, PopularMix, QueueState, SignalPath, SignalStage, SleepTimerStatus, SponsorSegment,
-    Track, UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent,
-    YouTubeComment, YouTubeHomeData,
+    AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
+    ApprovePlaylistProposalResponse, CANONICAL_THEMES, CacheSummary, ChannelSubscription,
+    ChannelVideosPage, CinemaVideoMode, DiscoveryFeed, DiscoveryTrack, EqSettings, HandoffPayload,
+    ListeningStats, LyricsBundle, MediaSource, MusicChartsData, MusicHomeData, MusicSearchResults,
+    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal,
+    PlaylistProposalTarget, PopularMix, ProposePlaylistRequest, QueueState, SignalPath,
+    SignalStage, SleepTimerStatus, SponsorSegment, TalkTranslateRequest, TalkTranslateResponse,
+    TalkTranslateStatus, Track, UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData,
 };
 use rytm_db::{AudioCacheManager, LibraryDb};
 use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
@@ -34,8 +35,8 @@ use rytm_server::{
 };
 use rytm_services::{
     AI_SECRETS_ENTROPY, AI_SECRETS_FILE, Activity, AiClient, AiProviderKind, AiProviderSettings,
-    AiSecretStore, DiscordRpc, LyricsClient, OAuthPkceSession, OAuthTokenSet, ServiceError,
-    SponsorBlockClient, refresh_oauth_token,
+    AiSecretStore, DiscordRpc, LyricsClient, OAuthPkceSession, OAuthTokenSet, PlamoServerManager,
+    ServiceError, SponsorBlockClient, refresh_oauth_token,
 };
 use rytm_win::dpapi::{delete_encrypted_blob, load_encrypted_blob, save_encrypted_blob};
 use tokio::sync::oneshot;
@@ -405,6 +406,7 @@ struct LiveInner {
     feed_cache_gen: AtomicU64,
     home_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     audio_watcher: Mutex<rytm_win::AudioOutputWatcher>,
+    talk_translate: Arc<PlamoServerManager>,
 }
 
 struct UpdateOperation<'a>(&'a RwLock<UpdateStatus>);
@@ -652,6 +654,7 @@ impl LiveBackend {
                 feed_cache_gen: AtomicU64::new(1),
                 home_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 audio_watcher: Mutex::new(rytm_win::AudioOutputWatcher::start()),
+                talk_translate: Arc::new(PlamoServerManager::new()),
             }),
         })
     }
@@ -4868,7 +4871,8 @@ impl RytmBackend for LiveBackend {
                 || prev.audio_output_device != config.audio_output_device
                 || prev.wasapi_exclusive != config.wasapi_exclusive
                 || prev.video_preferred_quality != config.video_preferred_quality
-                || prev.video_sync_native_audio != config.video_sync_native_audio;
+                || prev.video_sync_native_audio != config.video_sync_native_audio
+                || prev.talk_translate != config.talk_translate;
 
             let preserve_live_eq = (eq_was_set
                 && (is_stale_baseline || config.eq == EqSettings::default()))
@@ -5573,6 +5577,49 @@ impl RytmBackend for LiveBackend {
                 .fetch_captions_vtt(&id, lang.as_deref())
                 .await
                 .map_err(map_innertube_err)
+        })
+    }
+
+    fn youtube_talk_translate_status(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            let endpoint = self.inner.config.read().talk_translate.endpoint.clone();
+            Ok(self.inner.talk_translate.status(Some(&endpoint)).await)
+        })
+    }
+
+    fn youtube_talk_translate_start(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            let endpoint = self.inner.config.read().talk_translate.endpoint.clone();
+            self.inner
+                .talk_translate
+                .start(Some(&endpoint))
+                .await
+                .map_err(BackendError::bad_request)
+        })
+    }
+
+    fn youtube_talk_translate_stop(&self) -> BoxedFut<'_, BackendResult<TalkTranslateStatus>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            let endpoint = self.inner.config.read().talk_translate.endpoint.clone();
+            Ok(self.inner.talk_translate.stop(Some(&endpoint)).await)
+        })
+    }
+
+    fn youtube_talk_translate(
+        &self,
+        req: TalkTranslateRequest,
+    ) -> BoxedFut<'_, BackendResult<TalkTranslateResponse>> {
+        Box::pin(async move {
+            self.ensure_youtube_enabled()?;
+            let endpoint = self.inner.config.read().talk_translate.endpoint.clone();
+            self.inner
+                .talk_translate
+                .translate(Some(&endpoint), req)
+                .await
+                .map_err(BackendError::Upstream)
         })
     }
 
@@ -7224,7 +7271,7 @@ impl RytmBackend for LiveBackend {
         duration_ms: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
         Box::pin(async move {
-            let cache_key = format!("v2:{id}");
+            let cache_key = format!("v3:{id}");
             if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
                 cached.sanitize();
                 if bundle_has_lyrics(&cached) {
@@ -8073,6 +8120,7 @@ impl RytmBackend for LiveBackend {
                             tool_name: None,
                             summary: err.to_string(),
                             detail: Some(serde_json::json!({ "ok": false })),
+                            proposal: None,
                         });
                         Err(err)
                     }
@@ -8085,6 +8133,7 @@ impl RytmBackend for LiveBackend {
                             tool_name: None,
                             summary: "AI run cancelled".to_string(),
                             detail: Some(serde_json::json!({ "cancelled": true })),
+                            proposal: None,
                         });
                         Ok(serde_json::json!({ "ok": false, "cancelled": true, "run_id": id }))
                     }
@@ -8489,6 +8538,243 @@ impl RytmBackend for LiveBackend {
                 "models": models,
                 "message": message,
             }))
+        })
+    }
+
+    fn ai_propose_playlist(
+        &self,
+        req: ProposePlaylistRequest,
+    ) -> BoxedFut<'_, BackendResult<PlaylistProposal>> {
+        Box::pin(async move {
+            let name = req.name.trim().to_string();
+            if name.is_empty() {
+                return Err(BackendError::bad_request("name must not be empty"));
+            }
+            if req.video_ids.is_empty() && req.queries.is_empty() {
+                return Err(BackendError::bad_request(
+                    "provide at least one of 'video_ids' or 'queries'",
+                ));
+            }
+
+            let mut local_index: HashMap<String, Track> = HashMap::new();
+            for t in &self.inner.player.read().snapshot.queue.items {
+                local_index.entry(t.id.clone()).or_insert_with(|| t.clone());
+            }
+            if let Ok(liked) = self.inner.db.list_liked() {
+                for t in liked {
+                    local_index.entry(t.id.clone()).or_insert(t);
+                }
+            }
+            if let Ok(history) = self.inner.db.list_history(200) {
+                for t in history {
+                    local_index.entry(t.id.clone()).or_insert(t);
+                }
+            }
+            if let Ok(playlists) = self.inner.db.list_playlists() {
+                for pl in playlists {
+                    for t in pl.tracks {
+                        local_index.entry(t.id.clone()).or_insert(t);
+                    }
+                }
+            }
+
+            let mut seen_ids = HashSet::new();
+            let mut tracks = Vec::new();
+            let mut unresolved_queries = Vec::new();
+
+            for raw_id in req.video_ids {
+                if tracks.len() >= 50 {
+                    break;
+                }
+                let clean = raw_id.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                let id = self
+                    .innertube()
+                    .parse_url(clean)
+                    .video_id
+                    .unwrap_or_else(|| clean.to_string());
+                if id.is_empty() || !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                let mut found = local_index.get(&id).cloned();
+                if found.is_none()
+                    && let Ok(mut search) = self.innertube().music_search(&id).await
+                {
+                    self.filter_unplayable_tracks(&mut search.tracks);
+                    found = search.tracks.into_iter().find(|t| t.id == id);
+                }
+                #[cfg(feature = "rustyoutube")]
+                if found.is_none()
+                    && let Ok(details) = self.innertube().youtube_video_details(&id).await
+                {
+                    found = Some(track_from_video(&details.video));
+                }
+                tracks.push(found.unwrap_or_else(|| fallback_track(&id)));
+            }
+
+            for raw_query in req.queries {
+                if tracks.len() >= 50 {
+                    break;
+                }
+                let query = raw_query.trim().to_string();
+                if query.is_empty() {
+                    continue;
+                }
+                match self.music_search(query.clone(), "songs".to_string()).await {
+                    Ok(results) => {
+                        if let Some(track) = results
+                            .tracks
+                            .into_iter()
+                            .find(|t| seen_ids.insert(t.id.clone()))
+                        {
+                            tracks.push(track);
+                        } else {
+                            unresolved_queries.push(query);
+                        }
+                    }
+                    Err(_) => unresolved_queries.push(query),
+                }
+            }
+
+            if tracks.is_empty() {
+                return Err(BackendError::bad_request(
+                    "no tracks could be resolved for playlist proposal",
+                ));
+            }
+
+            self.hydrate_tracks(&mut tracks);
+            let privacy = match req
+                .privacy
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("public") => "public",
+                Some("unlisted") => "unlisted",
+                _ => "private",
+            }
+            .to_string();
+            let proposal = PlaylistProposal {
+                proposal_id: format!("prop-{}", uuid::Uuid::new_v4()),
+                name,
+                description: req
+                    .description
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                target: req.target,
+                privacy,
+                tracks,
+                unresolved_queries,
+                rationale: req
+                    .rationale
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                created_at_ms: Utc::now().timestamp_millis().max(0) as u64,
+            };
+
+            let run_id = req
+                .run_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.inner.ai_runs.lock().last().map(|r| r.id.clone()));
+            self.emit_ws(WsEvent::AiStep(serde_json::json!({
+                "run_id": run_id,
+                "step": 0,
+                "kind": "playlist_proposal",
+                "tool_name": "propose_playlist",
+                "summary": format!("Proposed playlist '{}' ({} tracks)", proposal.name, proposal.tracks.len()),
+                "proposal": proposal,
+            })));
+            Ok(proposal)
+        })
+    }
+
+    fn ai_approve_playlist(
+        &self,
+        mut req: ApprovePlaylistProposalRequest,
+    ) -> BoxedFut<'_, BackendResult<ApprovePlaylistProposalResponse>> {
+        Box::pin(async move {
+            let name = req.name.trim().to_string();
+            if name.is_empty() {
+                return Err(BackendError::bad_request("name must not be empty"));
+            }
+            if req.tracks.is_empty() {
+                return Err(BackendError::bad_request("tracks must not be empty"));
+            }
+            self.hydrate_tracks(&mut req.tracks);
+            let description = req
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let privacy = match req
+                .privacy
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("public") => "public",
+                Some("unlisted") => "unlisted",
+                _ => "private",
+            }
+            .to_string();
+
+            let (playlist_id, playlist_name, track_count) = match req.target {
+                PlaylistProposalTarget::Local => {
+                    let pl = self
+                        .create_playlist(name, description, req.tracks.clone())
+                        .await?;
+                    let count = pl.tracks.len();
+                    (pl.id, pl.name, count)
+                }
+                PlaylistProposalTarget::YoutubeCloud => {
+                    let video_ids: Vec<String> = req.tracks.iter().map(|t| t.id.clone()).collect();
+                    let created = self
+                        .create_cloud_playlist(
+                            name.clone(),
+                            description.unwrap_or_default(),
+                            privacy,
+                            video_ids.clone(),
+                        )
+                        .await?;
+                    let id = created
+                        .get("id")
+                        .or_else(|| created.get("playlist_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    (id, name, video_ids.len())
+                }
+            };
+
+            let snapshot = if req.start_playback {
+                if self.current_axis() != AppAxis::Music {
+                    let _ = self.switch_axis(AppAxis::Music).await?;
+                }
+                self.enqueue(EnqueueRequest {
+                    tracks: req.tracks,
+                    play_now: Some(true),
+                    shuffle: Some(false),
+                    ..Default::default()
+                })
+                .await?;
+                Some(self.current_snapshot())
+            } else {
+                None
+            };
+
+            Ok(ApprovePlaylistProposalResponse {
+                ok: true,
+                target: req.target,
+                playlist_id,
+                playlist_name,
+                track_count,
+                started_playback: req.start_playback,
+                snapshot,
+            })
         })
     }
 
@@ -11465,7 +11751,7 @@ mod tests {
             .expect("jsonrpc response");
         assert_eq!(
             tools_resp["result"]["tools"].as_array().map(Vec::len),
-            Some(19)
+            Some(20)
         );
 
         let resources_resp = backend
@@ -12317,9 +12603,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lyrics_cache_v2_key_bypasses_pre_v4_unversioned_entry() {
+    async fn lyrics_cache_v3_key_bypasses_pre_v3_entries() {
         let dir = std::env::temp_dir().join(format!(
-            "rytm-app-lyrics-v2-cache-test-{}-{}",
+            "rytm-app-lyrics-v3-cache-test-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
@@ -12333,21 +12619,34 @@ mod tests {
         )
         .expect("construct backend");
 
-        let track_id = "local:cache-v2-test".to_string();
-        let stale = LyricsBundle {
+        let track_id = "local:cache-v3-test".to_string();
+        let stale_unversioned = LyricsBundle {
             track_id: track_id.clone(),
             synced: false,
             source: "lrclib".into(),
             lines: Vec::new(),
-            plain: Some("stale pre-v4".into()),
+            plain: Some("stale pre-v2".into()),
         };
         backend
             .inner
             .db
-            .put_cached_lyrics(&stale)
+            .put_cached_lyrics(&stale_unversioned)
             .expect("seed unversioned cache");
 
-        // Unversioned pre-v4 entry must be bypassed.
+        let stale_v2 = LyricsBundle {
+            track_id: format!("v2:{track_id}"),
+            synced: false,
+            source: "lrclib".into(),
+            lines: Vec::new(),
+            plain: Some("stale v2".into()),
+        };
+        backend
+            .inner
+            .db
+            .put_cached_lyrics(&stale_v2)
+            .expect("seed v2 cache");
+
+        // Both unversioned and v2: entries must be bypassed.
         let bypassed = backend
             .lyrics(track_id.clone(), None, None, None)
             .await
@@ -12355,26 +12654,26 @@ mod tests {
         assert_eq!(bypassed.track_id, track_id);
         assert_eq!(bypassed.plain, None);
 
-        // Versioned v2: entry hits and restores track_id to the unprefixed id.
+        // Versioned v3: entry hits and restores track_id to the unprefixed id.
         let fresh = LyricsBundle {
-            track_id: format!("v2:{track_id}"),
+            track_id: format!("v3:{track_id}"),
             synced: false,
             source: "lrclib".into(),
             lines: Vec::new(),
-            plain: Some("fresh v2".into()),
+            plain: Some("fresh v3".into()),
         };
         backend
             .inner
             .db
             .put_cached_lyrics(&fresh)
-            .expect("seed v2 cache");
+            .expect("seed v3 cache");
 
         let hit = backend
             .lyrics(track_id.clone(), None, None, None)
             .await
-            .expect("lyrics v2 cache hit");
+            .expect("lyrics v3 cache hit");
         assert_eq!(hit.track_id, track_id);
-        assert_eq!(hit.plain.as_deref(), Some("fresh v2"));
+        assert_eq!(hit.plain.as_deref(), Some("fresh v3"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

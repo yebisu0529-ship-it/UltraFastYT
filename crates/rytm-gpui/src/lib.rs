@@ -241,10 +241,13 @@ pub fn run_gpui_desktop(
             .detach();
 
             let opened = cx.open_window(options, move |window, cx| {
-                if let Some(raw) = hwnd(window)
-                    && let Err(error) = rytm_win::dwm::apply_windows_backdrop(raw, initial_dark)
-                {
-                    tracing::debug!(%error, "DWM backdrop unavailable");
+                if let Some(raw) = hwnd(window) {
+                    if let Err(error) = rytm_win::dwm::apply_windows_backdrop(raw, initial_dark) {
+                        tracing::debug!(%error, "DWM backdrop unavailable");
+                    }
+                    if let Err(error) = rytm_win::apply_windows_app_icon(raw) {
+                        tracing::debug!(%error, "Windows app icon unavailable");
+                    }
                 }
                 set_topmost(window, config.initial_mini);
                 let integrations = Integrations::new(&config, artwork_cache.clone(), window);

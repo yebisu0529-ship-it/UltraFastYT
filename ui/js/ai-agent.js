@@ -2653,6 +2653,43 @@
         return;
       }
 
+      if (kind === "playlist_proposal" && step && step.proposal) {
+        let targetMsg = this.activeRun;
+        if (stepRunId && (!targetMsg || (targetMsg.runId && targetMsg.runId !== stepRunId))) {
+          targetMsg = this.messages.find((m) => m.role === "assistant" && m.runId === stepRunId) || null;
+        }
+        if (!targetMsg) {
+          targetMsg = {
+            id: `run_${Date.now()}`,
+            runId: stepRunId,
+            role: "assistant",
+            text: "",
+            steps: [],
+            proposals: [],
+            traceOpen: false,
+            pending: true,
+            error: null
+          };
+          this.messages.push(targetMsg);
+          this.activeRun = targetMsg;
+        } else if (stepRunId && !targetMsg.runId) {
+          targetMsg.runId = stepRunId;
+        }
+        targetMsg.proposals = Array.isArray(targetMsg.proposals) ? targetMsg.proposals : [];
+        const pid = String(step.proposal.proposal_id || "");
+        if (pid && !targetMsg.proposals.some((p) => String(p.proposal_id) === pid)) {
+          targetMsg.proposals.push({
+            ...step.proposal,
+            tracks: Array.isArray(step.proposal.tracks) ? step.proposal.tracks.map((t) => ({ ...t })) : [],
+            _status: "pending",
+            _error: null,
+            _result: null
+          });
+        }
+        this.renderMessages({ preserveScroll: true });
+        return;
+      }
+
       const norm = this.normalizeStep(step);
       if (!norm) return;
 
@@ -2973,6 +3010,85 @@
             ? `<span class="rytm-ai-running-pill"><span class="rytm-ai-pulse" aria-hidden="true"></span><span>${escapeHtml(tr("ai_working"))}</span></span>`
             : "";
 
+          const proposalsHtml = Array.isArray(msg.proposals) && msg.proposals.length
+            ? msg.proposals
+                .map((prop) => {
+                  const isJa = RYTM.i18n?.getLocale?.() === "ja";
+                  const tracks = Array.isArray(prop.tracks) ? prop.tracks : [];
+                  const status = prop._status || "pending";
+                  const isPending = status === "pending" || status === "error";
+                  const canRemove = isPending && tracks.length > 1;
+                  const targetLabel = prop.target === "youtube_cloud"
+                    ? "YouTube Music"
+                    : (isJa ? "ローカル" : "Local");
+                  const tracksLabel = isJa ? `${tracks.length}曲` : `${tracks.length} tracks`;
+                  const rowsHtml = tracks
+                    .map((t) => {
+                      const cover = t.thumbnail_url || (/^[A-Za-z0-9_-]{11}$/.test(t.id || "") ? `https://i.ytimg.com/vi/${t.id}/mqdefault.jpg` : "");
+                      const thumb = cover
+                        ? `<img class="rytm-ai-proposal-thumb" src="${escapeAttr(cover)}" alt="" loading="lazy" />`
+                        : `<span class="rytm-ai-proposal-thumb placeholder">♪</span>`;
+                      const rmBtn = canRemove
+                        ? `<button type="button" class="rytm-ai-proposal-rm" data-ai-proposal-remove="${escapeAttr(prop.proposal_id)}" data-track-id="${escapeAttr(t.id)}" aria-label="${isJa ? "削除" : "Remove"}">×</button>`
+                        : "";
+                      return `
+                        <div class="rytm-ai-proposal-track">
+                          ${thumb}
+                          <div class="rytm-ai-proposal-track-meta">
+                            <div class="rytm-ai-proposal-track-title">${escapeHtml(t.title || "")}</div>
+                            <div class="rytm-ai-proposal-track-artist">${escapeHtml(t.artist || "")}</div>
+                          </div>
+                          ${rmBtn}
+                        </div>
+                      `;
+                    })
+                    .join("");
+                  const sub = prop.rationale || prop.description || "";
+                  const subHtml = sub ? `<div class="rytm-ai-proposal-rationale">${escapeHtml(sub)}</div>` : "";
+                  const errBanner = prop._error ? `<div class="rytm-ai-proposal-error">${escapeHtml(prop._error)}</div>` : "";
+                  let actionsHtml = "";
+                  if (status === "applying") {
+                    actionsHtml = `<div class="rytm-ai-proposal-status">${escapeHtml(isJa ? "プレイリストを作成中…" : "Creating playlist…")}</div>`;
+                  } else if (status === "approved") {
+                    const doneText = prop._result?.started_playback
+                      ? (isJa ? "作成して再生中" : "Saved & Playing")
+                      : (isJa ? "保存完了" : "Saved");
+                    actionsHtml = `
+                      <div class="rytm-ai-proposal-actions">
+                        <span class="rytm-ai-proposal-done">✓ ${escapeHtml(doneText)}</span>
+                        <button type="button" class="btn btn-sm" data-ai-proposal-open-player="1">${escapeHtml(isJa ? "プレイヤーを開く" : "Open Player")}</button>
+                      </div>
+                    `;
+                  } else if (status === "dismissed") {
+                    actionsHtml = `<div class="rytm-ai-proposal-status muted">${escapeHtml(isJa ? "却下済み" : "Dismissed")}</div>`;
+                  } else {
+                    actionsHtml = `
+                      <div class="rytm-ai-proposal-actions">
+                        <button type="button" class="btn btn-sm btn-accent" data-ai-proposal-approve="${escapeAttr(prop.proposal_id)}">${escapeHtml(isJa ? "承認して再生開始" : "Approve & Play")}</button>
+                        <button type="button" class="btn btn-sm" data-ai-proposal-save="${escapeAttr(prop.proposal_id)}">${escapeHtml(isJa ? "保存のみ" : "Save Only")}</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-ai-proposal-dismiss="${escapeAttr(prop.proposal_id)}">${escapeHtml(isJa ? "却下" : "Dismiss")}</button>
+                      </div>
+                    `;
+                  }
+                  return `
+                    <div class="rytm-ai-proposal-card" data-proposal-id="${escapeAttr(prop.proposal_id)}">
+                      <div class="rytm-ai-proposal-head">
+                        <span class="rytm-ai-proposal-title">${escapeHtml(prop.name || "Playlist")}</span>
+                        <span class="rytm-ai-proposal-badges">
+                          <span class="rytm-ai-proposal-badge">${escapeHtml(targetLabel)}</span>
+                          <span class="rytm-ai-proposal-count">${escapeHtml(tracksLabel)}</span>
+                        </span>
+                      </div>
+                      ${subHtml}
+                      <div class="rytm-ai-proposal-tracks">${rowsHtml}</div>
+                      ${errBanner}
+                      ${actionsHtml}
+                    </div>
+                  `;
+                })
+                .join("")
+            : "";
+
           const bodyHtml = msg.text ? `<div class="rytm-ai-msg-body">${formatRichText(msg.text)}</div>` : "";
           const retryPrompt = msg.error ? this.resolveRetryPrompt(msg.id) : "";
           const retryBtnHtml = retryPrompt
@@ -2989,6 +3105,7 @@
                 ${statusHtml}
               </div>
               ${stepsHtml}
+              ${proposalsHtml}
               ${bodyHtml}
               ${errHtml}
             </div>
@@ -3008,6 +3125,78 @@
           if (this.sending) return;
           const retryText = this.resolveRetryPrompt(btn.dataset.aiRetry);
           if (retryText) this.sendPrompt(retryText);
+        });
+      });
+
+      const findProposal = (pid) => {
+        for (const m of this.messages) {
+          const hit = Array.isArray(m.proposals) && m.proposals.find((p) => String(p.proposal_id) === String(pid));
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      const submitProposal = async (pid, startPlayback) => {
+        const prop = findProposal(pid);
+        if (!prop || prop._status === "applying" || prop._status === "approved" || prop._status === "dismissed") return;
+        if (!Array.isArray(prop.tracks) || !prop.tracks.length) return;
+        prop._status = "applying";
+        prop._error = null;
+        this.renderMessages({ preserveScroll: true });
+        try {
+          const res = await apiCall("POST", "/api/ai/approve-playlist", {
+            proposal_id: prop.proposal_id,
+            name: prop.name,
+            description: prop.description || null,
+            target: prop.target || "local",
+            privacy: prop.privacy || "private",
+            tracks: prop.tracks,
+            start_playback: Boolean(startPlayback)
+          });
+          prop._status = "approved";
+          prop._result = res;
+          if (typeof RYTM.refreshPlaylists === "function") {
+            RYTM.refreshPlaylists();
+          }
+        } catch (err) {
+          prop._status = "error";
+          prop._error = err && err.message ? err.message : tr("ai_request_failed");
+        }
+        this.renderMessages({ preserveScroll: true });
+      };
+
+      feed.querySelectorAll("[data-ai-proposal-remove]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const prop = findProposal(btn.dataset.aiProposalRemove);
+          if (!prop || !Array.isArray(prop.tracks) || prop.tracks.length <= 1) return;
+          const tid = btn.dataset.trackId;
+          prop.tracks = prop.tracks.filter((t) => String(t.id) !== String(tid));
+          this.renderMessages({ preserveScroll: true });
+        });
+      });
+
+      feed.querySelectorAll("[data-ai-proposal-approve]").forEach((btn) => {
+        btn.addEventListener("click", () => submitProposal(btn.dataset.aiProposalApprove, true));
+      });
+
+      feed.querySelectorAll("[data-ai-proposal-save]").forEach((btn) => {
+        btn.addEventListener("click", () => submitProposal(btn.dataset.aiProposalSave, false));
+      });
+
+      feed.querySelectorAll("[data-ai-proposal-dismiss]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const prop = findProposal(btn.dataset.aiProposalDismiss);
+          if (!prop) return;
+          prop._status = "dismissed";
+          this.renderMessages({ preserveScroll: true });
+        });
+      });
+
+      feed.querySelectorAll("[data-ai-proposal-open-player]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (typeof RYTM.openPlayer === "function") {
+            RYTM.openPlayer();
+          }
         });
       });
 

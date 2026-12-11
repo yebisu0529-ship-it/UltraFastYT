@@ -187,8 +187,8 @@ pub fn render(
                         .child(section_header(studio_heading, fg_muted, None))
                         .child(nav_item(
                             "nav-music-stage",
-                            app.store.t("Lyrics Stage", "歌詞ステージ"),
-                            IconName::Mic,
+                            app.store.tr(Text::Stage),
+                            IconName::Disc3,
                             music_view == MusicView::Stage,
                             ControlAction::Music(MusicView::Stage),
                             &palette,

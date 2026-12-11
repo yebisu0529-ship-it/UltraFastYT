@@ -509,6 +509,12 @@
           meta: "Shift+M / V",
           run: () => this.hooks.toggleAxis && this.hooks.toggleAxis()
         });
+        actions.push({
+          title: RYTM.i18n?.getLocale?.() === "ja" ? "Talk風Live翻訳 (PLaMo)" : "Talk-style Live Translate (PLaMo)",
+          meta: "Ctrl+Shift+L",
+          keywords: "talk line translate plamo labs 翻訳 ライブ翻訳",
+          run: () => this.hooks.toggleTalkTranslate && this.hooks.toggleTalkTranslate()
+        });
       }
       if (showGeneral) {
         const matchedActions = actions.filter((a) => !ql || `${a.title} ${a.meta} ${a.keywords || ""}`.toLowerCase().includes(ql));

@@ -12,6 +12,7 @@ pub mod error;
 pub mod lyrics;
 pub mod request_policy;
 pub mod sponsorblock;
+pub mod talk_translate;
 
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -29,3 +30,7 @@ pub use discord::{
 pub use error::{Result, ServiceError};
 pub use lyrics::{LyricsClient, active_line_index, parse_lrc};
 pub use sponsorblock::{SponsorBlockClient, build_skip_segments_url, find_active_segment};
+pub use talk_translate::{
+    CaptionParagraph, PLAMO_CREDIT_FOOTER, PLAMO_CREDIT_LINE, PlamoServerManager,
+    format_talk_export, group_vtt_into_paragraphs, split_chat_bubbles, validate_loopback_endpoint,
+};

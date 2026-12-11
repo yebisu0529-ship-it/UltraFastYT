@@ -27,8 +27,8 @@ const MAX_STEP_DETAIL_BYTES: usize = 2 * 1024;
 const LOCAL_API_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_EXEC_TIMEOUT: Duration = Duration::from_secs(180);
-const HEADLESS_TOOLS: &str = "Operate headlessly using only direct UltraFastYT tools: search_music, enqueue_tracks, play_music, search_youtube, play_youtube_video, control_playback, get_player_state, get_charts, get_lyrics, list_playlists, create_playlist, add_to_playlist, remove_from_playlist, delete_playlist, set_eq, and set_theme.";
-const QUEUE_GUIDANCE: &str = "Use enqueue_tracks to curate a queue in one call. For a fresh queue that starts immediately, pass clear_first: true and play_now: true. Never open search modals or drive the DOM.";
+const HEADLESS_TOOLS: &str = "Operate headlessly using only direct UltraFastYT tools: search_music, enqueue_tracks, play_music, search_youtube, play_youtube_video, control_playback, get_player_state, get_charts, get_lyrics, list_playlists, propose_playlist, create_playlist, add_to_playlist, remove_from_playlist, delete_playlist, set_eq, and set_theme.";
+const QUEUE_GUIDANCE: &str = "Use enqueue_tracks to curate a queue in one call. For a fresh queue that starts immediately, pass clear_first: true and play_now: true. When the user asks to create, recommend, or curate a playlist or mix, search concrete tracks via search_music or get_charts first and call propose_playlist with real video_ids so the interactive Approve & Play card appears in Copilot. Never open search modals or drive the DOM.";
 
 #[cfg(windows)]
 fn apply_no_window(cmd: &mut Command) {
@@ -51,6 +51,8 @@ pub struct AiStepEvent {
     pub tool_name: Option<String>,
     pub summary: String,
     pub detail: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<rytm_core::PlaylistProposal>,
 }
 
 /// Final summary returned when [`run_agent_loop`] completes.
@@ -141,7 +143,7 @@ pub fn build_system_prompt() -> String {
         "You are the UltraFastYT built-in AI Copilot controlling a dual-axis Rust desktop player (YouTube Music audio axis and YouTube Cinema video axis).",
         "",
         "Core operating rules:",
-        "Playlists (YouTube Music cloud & local): When asked to build a playlist from a mood, artist, genre, or topic prompt, first search real tracks with `search_music` or `get_charts`, collect concrete `video_ids`, and call `create_playlist` with those `video_ids`. Use `target: \"youtube_cloud\"` when the user asks for a YouTube / cloud playlist and the account is signed in; if the account is signed out, explain that clearly (or offer/use `target: \"local\"` if appropriate) instead of pretending a cloud playlist was created.",
+        "Playlists (YouTube Music cloud & local): When asked to build or curate a playlist/mix from a mood, artist, genre, or topic prompt, first search real tracks with `search_music` or `get_charts`, collect concrete `video_ids`, and call `propose_playlist` with those `video_ids` so the user gets an interactive Approve & Play card (use `target: \"youtube_cloud\"` when the user asks for a YouTube / cloud playlist; if signed out, clearly explain that instead of pretending a cloud playlist was created).",
         HEADLESS_TOOLS,
         QUEUE_GUIDANCE,
         mcp::PLAYLIST_CONFIRMATION_GUIDANCE,
@@ -293,6 +295,43 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
                         "description": "Which playlists to list; defaults to 'all'."
                     }
                 }
+            }),
+        },
+        AiToolSpec {
+            name: "propose_playlist".to_string(),
+            description: "Propose a curated playlist card in Copilot with real resolved tracks so the user can approve saving/playing it in one click."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Proposed playlist name/title." },
+                    "description": { "type": "string", "description": "Optional playlist description." },
+                    "target": {
+                        "type": "string",
+                        "enum": ["local", "youtube_cloud"],
+                        "description": "Suggested storage target; defaults to 'local'."
+                    },
+                    "privacy": {
+                        "type": "string",
+                        "enum": ["private", "unlisted", "public"],
+                        "description": "Suggested privacy for YouTube Music cloud playlists (defaults to 'private')."
+                    },
+                    "video_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Concrete track/video IDs from search_music or get_charts."
+                    },
+                    "queries": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional song search queries resolved in order."
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Short reason/mood note shown on the interactive card."
+                    }
+                },
+                "required": ["name"]
             }),
         },
         AiToolSpec {
@@ -510,6 +549,7 @@ where
                     tool_name: None,
                     summary: truncate_tool_output(&reply, 240),
                     detail: None,
+                    proposal: None,
                 },
             );
             return Ok(AiRunResult {
@@ -542,6 +582,7 @@ where
                         auth_secret,
                         api_token,
                     )),
+                    proposal: None,
                 },
             );
 
@@ -584,6 +625,7 @@ where
                     tool_name: Some(call.name.clone()),
                     summary,
                     detail: Some(detail_val),
+                    proposal: None,
                 },
             );
 
@@ -614,6 +656,7 @@ where
             tool_name: None,
             summary: truncate_tool_output(&reply, 240),
             detail: None,
+            proposal: None,
         },
     );
 
@@ -935,10 +978,36 @@ fn build_codex_system_prompt() -> String {
         HEADLESS_TOOLS,
         QUEUE_GUIDANCE,
         mcp::PLAYLIST_CONFIRMATION_GUIDANCE,
+        "When the user asks to create, recommend, or curate a playlist or mix, search real tracks via search_music or get_charts first and call propose_playlist with concrete video_ids so the interactive Approve & Play card appears in Copilot.",
         "Never call run_ai_task recursively. Never run shell commands or edit files when MCP tools can fulfill the user's request.",
         "Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language.",
     ]
     .join("\n")
+}
+
+fn codex_allowed_mcp_tools(confirm_destructive: bool) -> Vec<&'static str> {
+    let mut tools = vec![
+        "get_player_state",
+        "control_playback",
+        "search_music",
+        "play_music",
+        "enqueue_tracks",
+        "search_youtube",
+        "play_youtube_video",
+        "get_charts",
+        "get_lyrics",
+        "list_playlists",
+        "propose_playlist",
+        "create_playlist",
+        "add_to_playlist",
+        "set_eq",
+        "set_theme",
+    ];
+    if !confirm_destructive {
+        tools.push("remove_from_playlist");
+        tools.push("delete_playlist");
+    }
+    tools
 }
 
 fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> Vec<OsString> {
@@ -967,6 +1036,11 @@ fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> V
     }
 
     let mcp_cmd_str = mcp_command.to_string_lossy();
+    let allowed_tools = codex_allowed_mcp_tools(settings.confirm_destructive);
+    let quoted_tools: Vec<String> = allowed_tools
+        .iter()
+        .map(|tool| toml_quote_str(tool))
+        .collect();
     args.push("-c".into());
     args.push(format!("mcp_servers.ultrafastyt.command={}", toml_quote_str(&mcp_cmd_str)).into());
     args.push("-c".into());
@@ -979,6 +1053,15 @@ fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> V
     args.push("mcp_servers.ultrafastyt.startup_timeout_sec=15".into());
     args.push("-c".into());
     args.push("mcp_servers.ultrafastyt.tool_timeout_sec=60".into());
+    args.push("-c".into());
+    args.push(format!(
+        "mcp_servers.ultrafastyt.enabled_tools=[{}]",
+        quoted_tools.join(",")
+    ).into());
+    for tool in allowed_tools {
+        args.push("-c".into());
+        args.push(format!("mcp_servers.ultrafastyt.tools.{tool}.approval_mode=\"approve\"").into());
+    }
     args.push("-".into());
     args
 }
@@ -1159,6 +1242,7 @@ where
             tool_name: None,
             summary: truncate_tool_output(&reply, 240),
             detail: None,
+            proposal: None,
         },
     );
 
@@ -1271,6 +1355,7 @@ fn process_codex_jsonl_event<F>(
                                 tool_name: Some(tool_name.clone()),
                                 summary: format!("Running {tool_name}"),
                                 detail,
+                                proposal: None,
                             },
                         );
                     } else {
@@ -1308,6 +1393,7 @@ fn process_codex_jsonl_event<F>(
                                         truncate_tool_output(&clean_err, 140)
                                     ),
                                     detail: Some(json!({ "ok": false, "error": clean_err })),
+                                    proposal: None,
                                 },
                             );
                         } else {
@@ -1325,6 +1411,7 @@ fn process_codex_jsonl_event<F>(
                                     tool_name: Some(tool_name.clone()),
                                     summary: format!("{tool_name} completed"),
                                     detail,
+                                    proposal: None,
                                 },
                             );
                         }
@@ -1449,6 +1536,7 @@ async fn execute_tool_call(
             .await
         }
         "list_playlists" => execute_list_playlists(http, base_url, api_token, args).await,
+        "propose_playlist" => execute_propose_playlist(http, base_url, api_token, args).await,
         "create_playlist" => execute_create_playlist(http, base_url, api_token, args).await,
         "add_to_playlist" => execute_add_to_playlist(http, base_url, api_token, args).await,
         "remove_from_playlist" => {
@@ -1808,6 +1896,42 @@ async fn execute_list_playlists(
     }
 
     Ok(Value::Object(out))
+}
+
+async fn execute_propose_playlist(
+    http: &Client,
+    base_url: &str,
+    api_token: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let name = req_str(args, "name")?.trim();
+    if name.is_empty() {
+        return Err("propose_playlist requires non-empty 'name'".to_string());
+    }
+    let video_ids = string_array_arg(args, "video_ids");
+    let queries = string_array_arg(args, "queries");
+    if video_ids.is_empty() && queries.is_empty() {
+        return Err("propose_playlist requires non-empty 'video_ids' or 'queries'".to_string());
+    }
+    let body = json!({
+        "name": name,
+        "description": opt_str(args, "description"),
+        "target": opt_str(args, "target").unwrap_or("local"),
+        "privacy": opt_str(args, "privacy"),
+        "video_ids": video_ids,
+        "queries": queries,
+        "rationale": opt_str(args, "rationale"),
+    });
+    local_request(
+        http,
+        Method::POST,
+        &format!("{base_url}/api/ai/propose-playlist"),
+        api_token,
+        &[],
+        Some(body),
+        LOCAL_API_TIMEOUT,
+    )
+    .await
 }
 
 async fn execute_create_playlist(
@@ -2963,10 +3087,62 @@ mod tests {
                 .iter()
                 .any(|a| a == r#"mcp_servers.ultrafastyt.args=["mcp","--no-ui-tools"]"#)
         );
+        let enabled_arg = joined
+            .iter()
+            .find(|a| a.starts_with("mcp_servers.ultrafastyt.enabled_tools="))
+            .expect("enabled_tools config flag");
+        assert!(enabled_arg.contains(r#""search_music""#));
+        assert!(enabled_arg.contains(r#""propose_playlist""#));
+        assert!(!enabled_arg.contains(r#""ui_snapshot""#));
+        assert!(!enabled_arg.contains(r#""ui_act""#));
+        assert!(!enabled_arg.contains(r#""run_ai_task""#));
+        assert!(!enabled_arg.contains(r#""delete_playlist""#));
+        assert!(!enabled_arg.contains(r#""remove_from_playlist""#));
+        assert!(
+            joined
+                .iter()
+                .any(|a| a == r#"mcp_servers.ultrafastyt.tools.search_music.approval_mode="approve""#)
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|a| a == r#"mcp_servers.ultrafastyt.tools.propose_playlist.approval_mode="approve""#)
+        );
+        assert!(
+            !joined
+                .iter()
+                .any(|a| a.contains("tools.delete_playlist.approval_mode"))
+        );
         assert_eq!(joined.last().map(String::as_str), Some("-"));
+
+        let permissive_settings = AiProviderSettings {
+            confirm_destructive: false,
+            ..settings
+        };
+        let permissive_joined: Vec<String> = build_codex_exec_args(&permissive_settings, mcp_exe)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let permissive_enabled = permissive_joined
+            .iter()
+            .find(|a| a.starts_with("mcp_servers.ultrafastyt.enabled_tools="))
+            .expect("enabled_tools config flag when confirm_destructive=false");
+        assert!(permissive_enabled.contains(r#""delete_playlist""#));
+        assert!(permissive_enabled.contains(r#""remove_from_playlist""#));
+        assert!(
+            permissive_joined
+                .iter()
+                .any(|a| a == r#"mcp_servers.ultrafastyt.tools.delete_playlist.approval_mode="approve""#)
+        );
+        assert!(
+            !permissive_joined
+                .iter()
+                .any(|a| a.contains("default_tools_approval_mode"))
+        );
 
         let prompt = build_codex_system_prompt();
         assert!(prompt.contains("enqueue_tracks"));
+        assert!(prompt.contains("propose_playlist"));
         assert!(prompt.contains("directly in the UI"));
         assert!(!prompt.contains("ui_snapshot"));
         assert!(!prompt.contains("ui_act"));
