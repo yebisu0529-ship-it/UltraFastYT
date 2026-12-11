@@ -396,6 +396,7 @@ pub struct UltraFastApp {
     applied_palette: RytmThemePalette,
     artwork_cache: Entity<BoundedImageCache>,
     pub(crate) queue_scroll: gpui::UniformListScrollHandle,
+    pub(crate) queue_scroll_target: Option<usize>,
     wallpaper: Option<Arc<RenderImage>>,
     wallpaper_task: Option<gpui::Task<()>>,
     placement_save_task: Option<gpui::Task<()>>,
@@ -646,6 +647,7 @@ impl UltraFastApp {
             applied_palette,
             artwork_cache,
             queue_scroll: gpui::UniformListScrollHandle::new(),
+            queue_scroll_target: None,
             wallpaper: None,
             wallpaper_task: None,
             placement_save_task: None,
@@ -1026,6 +1028,23 @@ impl UltraFastApp {
             }
             ControlAction::Visualizer(mode) => {
                 self.store.visualizer_mode = mode;
+            }
+            ControlAction::Toggle(Overlay::Queue) | ControlAction::CloseOverlay
+                if self.store.queue_open =>
+            {
+                if views::stage::can_dock_queue(&self.store, window) {
+                    self.store.stage_queue_open = false;
+                }
+                self.set_overlay(None);
+                self.window_focus.focus(window, cx);
+            }
+            ControlAction::Toggle(Overlay::Queue)
+                if views::stage::can_dock_queue(&self.store, window) =>
+            {
+                self.store.stage_queue_open =
+                    self.overlay().is_some() || !self.store.stage_queue_open;
+                self.set_overlay(None);
+                self.window_focus.focus(window, cx);
             }
             ControlAction::Toggle(overlay) => {
                 let open = self.overlay() == Some(overlay);
@@ -1579,6 +1598,10 @@ impl UltraFastApp {
             } else if !input_focused && window.is_fullscreen() {
                 self.dispatch(ControlAction::CloseOverlay, window, cx);
                 cx.stop_propagation();
+            } else if !input_focused && self.store.focus_mode {
+                self.store.focus_mode = false;
+                cx.notify();
+                cx.stop_propagation();
             }
             return;
         }
@@ -2080,6 +2103,12 @@ impl Render for UltraFastApp {
         self.artwork_cache
             .update(cx, |cache, _| cache.begin_frame());
         self.store.fullscreen = window.is_fullscreen();
+        if self.store.axis != AppAxis::Music || self.store.music_view != MusicView::Stage {
+            self.store.focus_mode = false;
+        }
+        if !views::stage::queue_visible(&self.store, window) {
+            self.queue_scroll_target = None;
+        }
         let window_hidden = !self.visible || is_window_minimized(window);
         if window_hidden {
             self.video_engine.stop(Some(window));
@@ -2222,7 +2251,7 @@ impl Render for UltraFastApp {
                 }
                 Overlay::Queue => {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
-                    let queue_title = self.store.tr(Text::Queue);
+                    let queue_title = views::stage::queue_heading(self, cx);
                     let border_c = cx.theme().border;
                     let popover_c = cx.theme().popover;
                     let queue_body =

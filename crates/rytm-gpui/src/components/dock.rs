@@ -25,26 +25,36 @@ use crate::{
 };
 
 pub(crate) fn next_queued_track(pb: &PlaybackSnapshot) -> Option<&Track> {
-    if let Some(next_id) = pb.next_track_id.as_deref()
-        && let Some(track) = pb.queue.items.iter().find(|t| t.id == next_id)
-    {
-        return Some(track);
+    pb.queue.items.get(next_queued_index(pb)?)
+}
+
+pub(crate) fn next_queued_index(pb: &PlaybackSnapshot) -> Option<usize> {
+    let queue = &pb.queue;
+    let items = &queue.items;
+    if let Some(index) = pb.next_queue_index.filter(|&i| i < items.len()) {
+        return Some(index);
     }
-    if pb.queue.shuffle || pb.queue.items.is_empty() {
+    if items.is_empty() || pb.current_video.is_some() {
         return None;
     }
-    let current_idx = pb.queue.current_index.or_else(|| {
-        pb.current_track
-            .as_ref()
-            .and_then(|cur| pb.queue.items.iter().position(|t| t.id == cur.id))
-    })?;
-    if current_idx + 1 < pb.queue.items.len() {
-        pb.queue.items.get(current_idx + 1)
-    } else if pb.queue.repeat == RepeatMode::All && pb.queue.items.len() > 1 {
-        pb.queue.items.first()
-    } else {
-        None
+    let current = queue.current_index.filter(|&i| i < items.len());
+    if queue.repeat == RepeatMode::One && current.is_some() {
+        return current;
     }
+    let linear = current.and_then(|i| {
+        if i + 1 < items.len() {
+            Some(i + 1)
+        } else {
+            (queue.repeat == RepeatMode::All).then_some(0)
+        }
+    });
+    if let Some(id) = pb.next_track_id.as_deref() {
+        if !queue.shuffle && linear.is_some_and(|i| items[i].id == id) {
+            return linear;
+        }
+        return items.iter().position(|item| item.id == id);
+    }
+    if queue.shuffle { None } else { linear }
 }
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
@@ -1133,7 +1143,7 @@ pub fn render(
     let sleep_timer = app.store.sleep_timer.clone();
     let stage_active = axis == AppAxis::Music && app.store.music_view == MusicView::Stage;
     let eq_active = axis == AppAxis::Music && app.store.music_view == MusicView::Eq;
-    let queue_active = app.store.queue_open;
+    let queue_active = crate::views::stage::queue_visible(&app.store, window);
 
     // LEFT ZONE: 48x48 cover art + title/artist + Like heart + Cinema handoff V
     let left_zone = div()
@@ -1166,6 +1176,8 @@ pub fn render(
                 .map(|box_el| {
                     if let Some(url) = art_url {
                         box_el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                    } else if let Some(track) = &current_track {
+                        box_el.child(super::cover_flow::missing_cover(&track.id))
                     } else {
                         box_el.child(icon(IconName::Disc3).size(px(20.0)).text_color(fg_muted))
                     }
@@ -2187,6 +2199,34 @@ mod tests {
         thumb_center_x, waveform_bar_height,
     };
     use crate::state::IndexedWaveform;
+
+    #[test]
+    fn up_next_preserves_duplicate_positions_and_shuffle_order() {
+        let mut pb = rytm_core::PlaybackSnapshot::default();
+        pb.queue.items = ["same", "now", "same", "other"]
+            .into_iter()
+            .map(|id| rytm_core::Track {
+                id: id.into(),
+                ..Default::default()
+            })
+            .collect();
+        pb.queue.current_index = Some(1);
+        pb.next_track_id = Some("same".into());
+        assert_eq!(super::next_queued_index(&pb), Some(2));
+        pb.queue.shuffle = true;
+        pb.next_queue_index = Some(2);
+        assert!(std::ptr::eq(
+            super::next_queued_track(&pb).unwrap(),
+            &pb.queue.items[2]
+        ));
+        pb.next_queue_index = Some(3);
+        pb.next_track_id = None;
+        assert_eq!(super::next_queued_index(&pb), Some(3));
+        pb.next_queue_index = None;
+        assert_eq!(super::next_queued_index(&pb), None);
+        pb.queue.repeat = rytm_core::RepeatMode::One;
+        assert_eq!(super::next_queued_index(&pb), Some(1));
+    }
 
     fn mk_test_waveform(is_complete: bool, covered_ms: u64) -> IndexedWaveform {
         let bin_count = 100_usize;

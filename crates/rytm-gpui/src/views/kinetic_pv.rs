@@ -17,13 +17,83 @@ use super::stage::{
     lyric_seek_ms, seek_stage_to, tabular_nums,
 };
 
-pub(super) const FONT_LADDER_PX: [f32; 11] = [
-    11.0, 13.0, 18.0, 22.0, 30.0, 40.0, 52.0, 64.0, 78.0, 180.0, 220.0,
+/// Every font size the Kinetic stage may request. GPUI keeps each rasterized glyph size in its
+/// atlas until the scale factor changes, so sizes only ever come from this list: `[..9]` serves
+/// every stage, `[9..12]` opens on large focus stages, and the last two are the watermark.
+pub(super) const FONT_LADDER_PX: [f32; 14] = [
+    11.0, 13.0, 18.0, 22.0, 30.0, 40.0, 52.0, 64.0, 78.0, 96.0, 120.0, 144.0, 180.0, 220.0,
 ];
 
 const LYRIC_LADDER_COUNT: usize = 9;
+const DISPLAY_LADDER_END: usize = 12;
+const HERO_LADDER: &[f32] = slice_ladder(3, DISPLAY_LADDER_END);
+const LEAD_LADDER: &[f32] = slice_ladder(1, LYRIC_LADDER_COUNT);
 const CUT_ANIM_DURATION_S: f32 = 0.28;
 const SNAP_ECHO_DURATION_S: f32 = 0.16;
+const LEAD_RATIO: f32 = 0.45;
+const TATEGAKI_COLUMN_SHARE: f32 = 0.62;
+const TATEGAKI_CELL_STRIDE: f32 = 1.08;
+const TATEGAKI_CELL_W_EM: f32 = 1.15;
+
+const fn slice_ladder(start: usize, end: usize) -> &'static [f32] {
+    FONT_LADDER_PX.split_at(end).0.split_at(start).1
+}
+
+/// Stage size class. Rung 0 holds the docked lyric column (never wider than 720px), stacked
+/// layouts, and focus windows under 1280x814, and keeps the original 78px ceiling; each larger
+/// focus stage unlocks one display step plus roomier context lines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PvStageRung {
+    pub hero_cap_px: f32,
+    pub context_font_px: f32,
+    pub stack_gap_px: f32,
+}
+
+const STAGE_RUNGS: [PvStageRung; 4] = [
+    PvStageRung {
+        hero_cap_px: 78.0,
+        context_font_px: 13.0,
+        stack_gap_px: 14.0,
+    },
+    PvStageRung {
+        hero_cap_px: 96.0,
+        context_font_px: 18.0,
+        stack_gap_px: 24.0,
+    },
+    PvStageRung {
+        hero_cap_px: 120.0,
+        context_font_px: 18.0,
+        stack_gap_px: 30.0,
+    },
+    PvStageRung {
+        hero_cap_px: 144.0,
+        context_font_px: 22.0,
+        stack_gap_px: 36.0,
+    },
+];
+
+impl PvStageRung {
+    fn for_stage(stage_w: f32, stage_h: f32) -> Self {
+        STAGE_RUNGS
+            .into_iter()
+            .rev()
+            .find(|rung| rung.hero_cap_px <= stage_h * 0.118 && rung.hero_cap_px <= stage_w * 0.075)
+            .unwrap_or(STAGE_RUNGS[0])
+    }
+
+    /// Multiplier for the compact stage's fixed widths and decor extents; exactly 1.0 on rung 0.
+    fn k(self) -> f32 {
+        self.hero_cap_px / STAGE_RUNGS[0].hero_cap_px
+    }
+
+    fn measure_px(self, stage_w: f32) -> f32 {
+        (stage_w * 0.78).clamp(260.0, 920.0 * self.k())
+    }
+
+    fn width_scale(self, stage_w: f32) -> f32 {
+        (stage_w / 900.0).clamp(0.75, 1.25 * self.k())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PvLayoutKind {
@@ -56,6 +126,34 @@ pub(super) struct PvCutPlan {
     pub watermark_font_px: f32,
     pub is_japanese: bool,
     pub unit_count: usize,
+    pub stage: PvStageRung,
+    /// Widest a horizontal lyric row may run before it wraps.
+    pub measure_px: f32,
+}
+
+impl PvCutPlan {
+    fn em(&self) -> f32 {
+        cut_em(self.hero_font_px)
+    }
+
+    pub(super) fn tategaki_side_max_w(&self) -> f32 {
+        tategaki_side_room(self.measure_px, self.hero_font_px)
+    }
+}
+
+/// Multiplier for gaps, paddings, and slide offsets inside a cut; exactly 1.0 up to 78px.
+fn cut_em(hero_font_px: f32) -> f32 {
+    (hero_font_px / STAGE_RUNGS[0].hero_cap_px).max(1.0)
+}
+
+fn spaced(base_px: f32, em: f32) -> f32 {
+    (base_px * em).round()
+}
+
+/// Room for the horizontal latter half beside a tategaki column, its rule, and their gaps.
+fn tategaki_side_room(measure_px: f32, hero_font_px: f32) -> f32 {
+    let gap = spaced(16.0, cut_em(hero_font_px));
+    (measure_px - hero_font_px * TATEGAKI_CELL_W_EM - 2.0 * gap - 2.0).max(120.0)
 }
 
 pub(super) struct JizuraStageInput<'a> {
@@ -167,10 +265,22 @@ pub(super) fn quantize_font_px(px: f32) -> f32 {
 
 pub(super) fn watermark_font_px(stage_w: f32) -> f32 {
     if stage_w >= 1100.0 {
-        FONT_LADDER_PX[10]
+        FONT_LADDER_PX[13]
     } else {
-        FONT_LADDER_PX[9]
+        FONT_LADDER_PX[12]
     }
+}
+
+/// The step of `ladder` nearest `target` among those no larger than `limit`, or the first step
+/// when none fits, so a fitted size never rounds up past the room it was fitted to.
+fn ladder_step(target: f32, limit: f32, ladder: &[f32]) -> f32 {
+    let target = if target.is_finite() { target } else { 30.0 };
+    ladder
+        .iter()
+        .copied()
+        .filter(|&step| step <= limit)
+        .min_by(|a, b| (a - target).abs().total_cmp(&(b - target).abs()))
+        .unwrap_or(ladder[0])
 }
 
 fn is_cjk_kanji(ch: char) -> bool {
@@ -192,6 +302,42 @@ fn is_japanese_char(ch: char) -> bool {
 
 pub(super) fn is_japanese_line(text: &str) -> bool {
     text.chars().any(is_japanese_char)
+}
+
+/// Advance of one grapheme in em for the bold Japanese UI faces the stage renders with,
+/// measured on Yu Gothic UI Bold and Meiryo Bold and rounded up so a fitted row stays on one line.
+fn unit_advance_em(unit: &str) -> f32 {
+    let Some(ch) = unit.chars().next() else {
+        return 0.0;
+    };
+    match ch {
+        '\u{1F000}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}' => 1.25,
+        '\u{FF61}'..='\u{FF9F}' => 0.5,
+        '\u{1100}'..='\u{115F}'
+        | '\u{2E80}'..='\u{A4CF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE30}'..='\u{FE4F}'
+        | '\u{FF00}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}'
+        | '\u{20000}'..='\u{3FFFD}'
+        | '—'
+        | '―'
+        | '…' => 1.0,
+        'A'..='Z' => 0.74,
+        '0'..='9' => 0.68,
+        'a'..='z' => 0.62,
+        _ if ch.is_ascii_punctuation() => 0.5,
+        _ if ch.is_whitespace() => 0.34,
+        _ => 0.7,
+    }
+}
+
+fn row_advance_em(row: &str) -> f32 {
+    grapheme_unit_ranges(row)
+        .into_iter()
+        .map(|range| unit_advance_em(&row[range]))
+        .sum()
 }
 
 fn is_editorial_punct(ch: char) -> bool {
@@ -512,15 +658,24 @@ pub(super) fn build_cut_plan(
     stage_h: f32,
     user_scale: f32,
 ) -> PvCutPlan {
-    let is_japanese = is_japanese_line(text);
-    let unit_count = split_editorial_units(trim_subslice(text))
-        .into_iter()
-        .filter(|u| !u.chars().all(char::is_whitespace))
-        .count()
-        .max(1);
+    let stage_w = if stage_w.is_finite() { stage_w } else { 0.0 };
+    let stage_h = if stage_h.is_finite() { stage_h } else { 0.0 };
+    let user_scale = if user_scale.is_finite() {
+        user_scale.clamp(0.75, 1.75)
+    } else {
+        1.0
+    };
+    let line = trim_subslice(text);
+    let is_japanese = is_japanese_line(line);
+    let unit_count = non_ws_units(line).max(1);
+    let (phrase_a, phrase_b) = split_pv_phrases(line);
+    let column = if phrase_b.is_some() { phrase_a } else { line };
 
     let seed = mix_cut_seed(track_seed, line_index);
-    let tategaki_ok = is_japanese && (3..=14).contains(&unit_count) && stage_h >= 380.0;
+    let tategaki_ok = is_japanese
+        && (3..=14).contains(&unit_count)
+        && stage_h >= 380.0
+        && tategaki_column_room(column, stage_h) >= HERO_LADDER[0];
     let is_drop = section_kind == Some(WaveformSectionKind::Drop);
     let energy = sanitize_unit(energy);
     let stamp_ok = is_drop || (is_climax && unit_count <= 14) || unit_count <= 12;
@@ -570,37 +725,25 @@ pub(super) fn build_cut_plan(
     let layout = pool[(seed as usize) % len.max(1)];
     let decor = select_pv_decor(layout, section_kind, seed >> 8);
 
-    let raw_base = if unit_count <= 6 {
-        64.0
-    } else if unit_count <= 10 {
-        52.0
-    } else if unit_count <= 16 {
-        40.0
-    } else if unit_count <= 24 {
-        30.0
-    } else {
-        22.0
-    };
-    let width_scale = (stage_w / 900.0).clamp(0.75, 1.25);
-    let layout_boost = match layout {
-        PvLayoutKind::Stamp if unit_count <= 10 => 1.15,
-        PvLayoutKind::Tategaki => 0.96,
-        _ => 1.0,
-    };
-    let mut target_px = raw_base * width_scale * user_scale.clamp(0.75, 1.75) * layout_boost;
-    if layout == PvLayoutKind::Tategaki {
-        let max_cell_h = (stage_h * 0.62) / (unit_count as f32 * 1.08);
-        target_px = target_px.min(max_cell_h);
-    }
-    let hero_font_px = quantize_font_px(target_px.max(22.0));
+    let stage = PvStageRung::for_stage(stage_w, stage_h);
+    let measure_px = stage.measure_px(stage_w);
+    let rows = CutRows::for_layout(layout, line, phrase_a, phrase_b);
+    let hero_font_px = fit_hero_font_px(
+        layout, &rows, stage, stage_w, stage_h, measure_px, user_scale,
+    );
     let hero_line_h_px = match layout {
         PvLayoutKind::Tategaki => hero_font_px * 1.06,
         _ => hero_font_px * 1.18,
     };
-    let lead_font_px = quantize_font_px((hero_font_px * 0.45).max(13.0));
+    let lead_room_px = if layout == PvLayoutKind::Tategaki {
+        tategaki_side_room(measure_px, hero_font_px)
+    } else {
+        measure_px
+    };
+    let lead_font_px = fit_lead_font_px(hero_font_px, rows.lead, lead_room_px);
     let secondary_font_px = quantize_font_px((hero_font_px * 0.34).max(13.0));
     let watermark_font_px = watermark_font_px(stage_w);
-    let watermark = extract_watermark_char(text);
+    let watermark = extract_watermark_char(line);
 
     PvCutPlan {
         layout,
@@ -613,7 +756,101 @@ pub(super) fn build_cut_plan(
         watermark_font_px,
         is_japanese,
         unit_count,
+        stage,
+        measure_px,
     }
+}
+
+/// Rows a layout sets at hero size, plus its lead row (the tategaki latter half sits there).
+struct CutRows<'a> {
+    hero: [&'a str; 2],
+    lead: Option<&'a str>,
+}
+
+impl<'a> CutRows<'a> {
+    fn for_layout(
+        layout: PvLayoutKind,
+        line: &'a str,
+        phrase_a: &'a str,
+        phrase_b: Option<&'a str>,
+    ) -> Self {
+        let (hero, lead) = match (layout, phrase_b) {
+            (PvLayoutKind::Stamp | PvLayoutKind::EditorialSplit, Some(b)) => {
+                ([b, ""], Some(phrase_a))
+            }
+            (PvLayoutKind::Tategaki, Some(b)) => ([phrase_a, ""], Some(b)),
+            (PvLayoutKind::DiagonalCut, Some(b)) => ([phrase_a, b], None),
+            (PvLayoutKind::DiagonalCut, None) => match diagonal_split_at(line) {
+                Some(mid) => ([&line[..mid], &line[mid..]], None),
+                None => ([line, ""], None),
+            },
+            _ => ([line, ""], None),
+        };
+        Self { hero, lead }
+    }
+}
+
+/// Byte offset splitting an unphrased line into the two diagonal rows, once it has 4+ units.
+fn diagonal_split_at(text: &str) -> Option<usize> {
+    let units = grapheme_unit_ranges(text);
+    (units.len() >= 4).then(|| units[units.len() / 2].start)
+}
+
+/// Largest font at which `column` stands as one tategaki column inside the stage's vertical share.
+fn tategaki_column_room(column: &str, stage_h: f32) -> f32 {
+    let cells = split_editorial_units(column).len().max(1);
+    stage_h * TATEGAKI_COLUMN_SHARE / (cells as f32 * TATEGAKI_CELL_STRIDE)
+}
+
+/// Sizes the hero from the rows it actually sets: a shorter row reads larger, the stage widens
+/// the scale up to its rung's cap, and the widest row stays on one line inside the measure. A row
+/// too long for that at the hero floor gets the floor and wraps.
+fn fit_hero_font_px(
+    layout: PvLayoutKind,
+    rows: &CutRows<'_>,
+    stage: PvStageRung,
+    stage_w: f32,
+    stage_h: f32,
+    measure_px: f32,
+    user_scale: f32,
+) -> f32 {
+    // Full-width cells are 1em, so this is the CJK unit count and a fair length for Latin rows.
+    let widest_em = rows
+        .hero
+        .iter()
+        .map(|row| row_advance_em(row))
+        .fold(0.0_f32, f32::max);
+    let density_px = match widest_em.ceil() as usize {
+        0..=6 => 64.0,
+        7..=10 => 52.0,
+        11..=16 => 40.0,
+        17..=24 => 30.0,
+        _ => 22.0,
+    };
+    let layout_boost = match layout {
+        PvLayoutKind::Stamp if widest_em <= 10.0 => 1.15,
+        PvLayoutKind::Tategaki => 0.96,
+        _ => 1.0,
+    };
+    let target = density_px * stage.width_scale(stage_w) * user_scale * layout_boost;
+    // Horizontal padding the stamp plate and the bracket stage take out of the measure.
+    let inset_px = match layout {
+        PvLayoutKind::Stamp => 36.0,
+        PvLayoutKind::BracketStage => 48.0,
+        _ => 0.0,
+    } * stage.k();
+    let room = match layout {
+        PvLayoutKind::Tategaki => tategaki_column_room(rows.hero[0], stage_h),
+        _ => ((measure_px - inset_px) * 0.96 / widest_em.max(0.5)).max(HERO_LADDER[0]),
+    };
+    ladder_step(target, room.min(stage.hero_cap_px), HERO_LADDER)
+}
+
+fn fit_lead_font_px(hero_font_px: f32, lead_row: Option<&str>, room_px: f32) -> f32 {
+    let limit = lead_row.map_or(f32::INFINITY, |row| {
+        room_px * 0.96 / row_advance_em(row).max(0.5)
+    });
+    ladder_step(hero_font_px * LEAD_RATIO, limit, LEAD_LADDER)
 }
 
 fn select_pv_decor(
@@ -709,6 +946,7 @@ struct JizuraBackdropSpec {
     playing: bool,
     reduce_motion: bool,
     spectrum_smooth: [f32; 64],
+    stage_k: f32,
 }
 
 fn paint_trace_path(
@@ -873,13 +1111,13 @@ fn paint_jizura_backdrop(spec: JizuraBackdropSpec, bounds: Bounds<Pixels>, windo
         }
         PvDecorKind::Brackets => {
             let spread = 16.0 * (1.0 - entry_t);
-            let bw = (w * 0.70).clamp(220.0, 820.0) + spread * 2.0;
-            let bh = (h * 0.50).clamp(150.0, 340.0) + spread;
+            let bw = (w * 0.70).clamp(220.0, 820.0 * spec.stage_k) + spread * 2.0;
+            let bh = (h * 0.50).clamp(150.0, 340.0 * spec.stage_k) + spread;
             let left = center.x - px(bw * 0.5);
             let right = center.x + px(bw * 0.5);
             let top = center.y - px(bh * 0.5);
             let bottom = center.y + px(bh * 0.5);
-            let arm = 20.0_f32;
+            let arm = (20.0 * spec.stage_k).round();
             let thick = 2.0_f32;
             let b_color = spec.accent.opacity((0.52 + 0.20 * beat).clamp(0.0, 0.85));
             for (hx, hy, vx, vy) in [
@@ -904,8 +1142,8 @@ fn paint_jizura_backdrop(spec: JizuraBackdropSpec, bounds: Bounds<Pixels>, windo
             }
         }
         PvDecorKind::DiagonalSlash => {
-            let span_x = (w * 0.36).clamp(160.0, 420.0) * entry_t;
-            let span_y = (h * 0.32).clamp(110.0, 260.0) * entry_t;
+            let span_x = (w * 0.36).clamp(160.0, 420.0 * spec.stage_k) * entry_t;
+            let span_y = (h * 0.32).clamp(110.0, 260.0 * spec.stage_k) * entry_t;
             let p0 = center + point(px(-span_x * 0.6), px(span_y * 0.6));
             let p1 = center + point(px(span_x * 0.6), px(-span_y * 0.6));
             paint_trace_path(
@@ -1213,6 +1451,8 @@ pub(super) fn render_jizura_kinetic_stage(
         input.stage_h,
         input.user_scale,
     );
+    let stage_k = plan.stage.k();
+    let em = plan.em();
 
     let backdrop_spec = JizuraBackdropSpec {
         decor: if is_interlude {
@@ -1237,6 +1477,7 @@ pub(super) fn render_jizura_kinetic_stage(
         playing: input.is_playing,
         reduce_motion: input.reduce_motion,
         spectrum_smooth: *input.spectrum_smooth,
+        stage_k,
     };
 
     let meta_alpha = if p.dark { 0.46 } else { 0.54 };
@@ -1320,10 +1561,10 @@ pub(super) fn render_jizura_kinetic_stage(
             } else {
                 0.34
             };
-            let preview_px = quantize_font_px(18.0 * input.user_scale.clamp(0.85, 1.35));
+            let preview_px = quantize_font_px(18.0 * stage_k * input.user_scale.clamp(0.85, 1.35));
             div()
                 .id("stage-kinetic-next")
-                .max_w(px((input.stage_w * 0.72).clamp(240.0, 740.0)))
+                .max_w(px((input.stage_w * 0.72).clamp(240.0, 740.0 * stage_k)))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1400,7 +1641,7 @@ pub(super) fn render_jizura_kinetic_stage(
             .child(div().h(px(124.0)))
             .child(
                 div()
-                    .min_h(px(44.0))
+                    .min_h(px(44.0 * stage_k))
                     .flex()
                     .items_start()
                     .justify_center()
@@ -1478,7 +1719,7 @@ pub(super) fn render_jizura_kinetic_stage(
             .filter(|t| !t.trim().is_empty())
             .map(|tr| {
                 div()
-                    .max_w(px((input.stage_w * 0.78).clamp(240.0, 820.0)))
+                    .max_w(px((input.stage_w * 0.78).clamp(240.0, 820.0 * stage_k)))
                     .text_center()
                     .text_size(px(plan.secondary_font_px))
                     .line_height(px(plan.secondary_font_px * 1.28))
@@ -1522,15 +1763,16 @@ pub(super) fn render_jizura_kinetic_stage(
                 div()
                     .relative()
                     .top(px(offset_y))
+                    .max_w(px(plan.measure_px))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(spaced(10.0, em)))
                     .when_some(lead_el, |col, lead| col.child(lead))
                     .child(
                         div()
-                            .px(px(18.0))
-                            .py(px(6.0))
+                            .px(px(spaced(18.0, em)))
+                            .py(px(spaced(6.0, em)))
                             .rounded(px(2.0))
                             .bg(rgb(p.accent))
                             .text_color(rgb(p.on_accent))
@@ -1547,7 +1789,7 @@ pub(super) fn render_jizura_kinetic_stage(
                 let vertical_src = if b_parts.is_some() {
                     phrase_a
                 } else {
-                    display_text.as_str()
+                    trim_subslice(&display_text)
                 };
                 let all_units = split_editorial_units(&display_text).len().max(1);
                 let units = split_editorial_units(vertical_src);
@@ -1591,7 +1833,7 @@ pub(super) fn render_jizura_kinetic_stage(
                             FontWeight::EXTRA_BOLD
                         };
                         div()
-                            .w(px(cell_px * 1.15))
+                            .w(px(cell_px * TATEGAKI_CELL_W_EM))
                             .h(px(plan.hero_line_h_px))
                             .flex()
                             .items_center()
@@ -1606,14 +1848,24 @@ pub(super) fn render_jizura_kinetic_stage(
                             .child(glyph.to_owned())
                     }));
 
-                let side_phrase = b_parts.map(|(pb, _)| {
-                    div()
-                        .max_w(px(260.0))
-                        .text_size(px(plan.secondary_font_px))
-                        .line_height(px(plan.secondary_font_px * 1.25))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(p.secondary_text).alpha(0.72))
-                        .child(pb)
+                // The latter half stays part of the sung line: lead size, same sweep runs.
+                let side_phrase = b_parts.map(|(pb, pb_runs)| {
+                    div().max_w(px(plan.tategaki_side_max_w())).child(
+                        render_editorial_text_with_echo(
+                            pb,
+                            pb_runs,
+                            EditorialTextSpec {
+                                font_px: plan.lead_font_px,
+                                line_h_px: plan.lead_font_px * 1.22,
+                                weight: FontWeight::SEMIBOLD,
+                                echo_dx: 0.0,
+                                echo_alpha: 0.0,
+                                cyan,
+                                amber,
+                                center_align: false,
+                            },
+                        ),
+                    )
                 });
 
                 div()
@@ -1621,13 +1873,13 @@ pub(super) fn render_jizura_kinetic_stage(
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(12.0))
+                    .gap(px(spaced(12.0, em)))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(16.0))
+                            .gap(px(spaced(16.0, em)))
                             .child(v_col)
                             .child(
                                 div()
@@ -1641,7 +1893,7 @@ pub(super) fn render_jizura_kinetic_stage(
                     .into_any_element()
             }
             PvLayoutKind::EditorialSplit => {
-                let rule_w = ((input.stage_w * 0.42).clamp(160.0, 460.0) * entry_t).max(8.0);
+                let rule_w = ((input.stage_w * 0.42).clamp(160.0, 460.0 * em) * entry_t).max(8.0);
                 let (lead_el, main_text_s, main_runs) = match b_parts {
                     Some((pb, pb_runs)) => (
                         Some(render_editorial_text_with_echo(
@@ -1664,10 +1916,11 @@ pub(super) fn render_jizura_kinetic_stage(
                     None => (None, display_text.clone(), runs),
                 };
                 div()
+                    .max_w(px(plan.measure_px))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(spaced(10.0, em)))
                     .when_some(lead_el, |col, el| col.child(el))
                     .child(
                         div()
@@ -1691,13 +1944,13 @@ pub(super) fn render_jizura_kinetic_stage(
                 } else {
                     1.0
                 })
-                .max_w(px((input.stage_w * 0.78).clamp(260.0, 920.0)))
-                .px(px(24.0))
-                .py(px(10.0))
+                .max_w(px(plan.measure_px))
+                .px(px(spaced(24.0, em)))
+                .py(px(spaced(10.0, em)))
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(spaced(8.0, em)))
                 .child(render_editorial_text_with_echo(
                     display_text.clone(),
                     runs,
@@ -1711,41 +1964,53 @@ pub(super) fn render_jizura_kinetic_stage(
                 } else {
                     1.0
                 };
-                let enter_dx = 44.0 * (1.0 - slice_t);
+                let shear_dx = spaced(28.0, em);
+                let enter_dx = spaced(44.0, em) * (1.0 - slice_t);
                 let (top_str, top_runs, bot_str, bot_runs) = match b_parts {
                     Some((pb, pb_runs)) => (phrase_a.to_owned(), a_runs, pb, pb_runs),
-                    None => {
-                        let units = grapheme_unit_ranges(&display_text);
-                        if units.len() >= 4 {
-                            let mid = units[units.len() / 2].start;
-                            (
-                                display_text[..mid].to_owned(),
-                                slice_highlight_runs(&runs, 0, mid),
-                                display_text[mid..].to_owned(),
-                                slice_highlight_runs(&runs, mid, display_text.len()),
-                            )
-                        } else {
-                            (
-                                display_text.clone(),
-                                runs.clone(),
-                                String::new(),
-                                Vec::new(),
-                            )
-                        }
-                    }
+                    None => match diagonal_split_at(&display_text) {
+                        Some(mid) => (
+                            display_text[..mid].to_owned(),
+                            slice_highlight_runs(&runs, 0, mid),
+                            display_text[mid..].to_owned(),
+                            slice_highlight_runs(&runs, mid, display_text.len()),
+                        ),
+                        None => (
+                            display_text.clone(),
+                            runs.clone(),
+                            String::new(),
+                            Vec::new(),
+                        ),
+                    },
                 };
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(div().relative().left(px(-28.0 - enter_dx)).child(
-                        render_editorial_text_with_echo(top_str, top_runs, hero_text_spec),
-                    ))
+                    .gap(px(spaced(6.0, em)))
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-shear_dx - enter_dx))
+                            .max_w(px(plan.measure_px))
+                            .child(render_editorial_text_with_echo(
+                                top_str,
+                                top_runs,
+                                hero_text_spec,
+                            )),
+                    )
                     .when(!bot_str.is_empty(), |col| {
-                        col.child(div().relative().left(px(28.0 + enter_dx)).child(
-                            render_editorial_text_with_echo(bot_str, bot_runs, hero_text_spec),
-                        ))
+                        col.child(
+                            div()
+                                .relative()
+                                .left(px(shear_dx + enter_dx))
+                                .max_w(px(plan.measure_px))
+                                .child(render_editorial_text_with_echo(
+                                    bot_str,
+                                    bot_runs,
+                                    hero_text_spec,
+                                )),
+                        )
                     })
                     .children(translation_el)
                     .into_any_element()
@@ -1759,11 +2024,11 @@ pub(super) fn render_jizura_kinetic_stage(
                 let cursor_visible = anim_active && wipe_frac < 0.99;
                 div()
                     .relative()
-                    .max_w(px((input.stage_w * 0.82).clamp(260.0, 960.0)))
+                    .max_w(px((input.stage_w * 0.82).clamp(260.0, 960.0 * stage_k)))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(spaced(8.0, em)))
                     .child(
                         div()
                             .relative()
@@ -1813,6 +2078,8 @@ pub(super) fn render_jizura_kinetic_stage(
         div().into_any_element()
     };
 
+    let context_px = plan.stage.context_font_px;
+    let context_line_h = (context_px * 1.38).round();
     let prev_el = (!is_interlude)
         .then_some(())
         .and(input.prev_line)
@@ -1822,11 +2089,11 @@ pub(super) fn render_jizura_kinetic_stage(
             let offset_ms = input.offset_ms;
             div()
                 .id("stage-kinetic-prev")
-                .max_w(px(640.0))
+                .max_w(px(640.0 * stage_k))
                 .truncate()
                 .text_center()
-                .text_size(px(13.0))
-                .line_height(px(18.0))
+                .text_size(px(context_px))
+                .line_height(px(context_line_h))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(p.foreground).alpha(0.18))
                 .cursor_pointer()
@@ -1848,11 +2115,11 @@ pub(super) fn render_jizura_kinetic_stage(
             let next_alpha = if imminent { 0.56 } else { 0.30 };
             div()
                 .id("stage-kinetic-next")
-                .max_w(px(680.0))
+                .max_w(px(680.0 * stage_k))
                 .truncate()
                 .text_center()
-                .text_size(px(13.0))
-                .line_height(px(18.0))
+                .text_size(px(context_px))
+                .line_height(px(context_line_h))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(p.foreground).alpha(next_alpha))
                 .cursor_pointer()
@@ -2000,7 +2267,7 @@ pub(super) fn render_jizura_kinetic_stage(
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(14.0))
+                        .gap(px(plan.stage.stack_gap_px))
                         .children(prev_el)
                         .child(hero_el)
                         .children(next_el),
@@ -2266,6 +2533,287 @@ mod tests {
         assert!(stamp_start > 0.0);
         assert!(stamp_mid >= 0.0 && stamp_mid <= stamp_start);
         assert_eq!(stamp_mid.fract(), 0.0);
+    }
+
+    const SAMPLE_LINES: [&str; 9] = [
+        "閃光",
+        "夜空に溶ける星屑",
+        "名前のない朝を待った",
+        "長い歌詞がどこまでも続いていく夜の果て",
+        "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめも",
+        "君とDance",
+        "Dancing under neon lights",
+        "I can't stop thinking about you tonight, baby",
+        "ｶﾀｶﾅと e\u{301}t\u{e9} 👩\u{200d}🎤",
+    ];
+
+    fn plan_at(text: &str, idx: usize, stage_w: f32, stage_h: f32, user_scale: f32) -> PvCutPlan {
+        build_cut_plan(
+            7,
+            idx,
+            text,
+            Some(WaveformSectionKind::Chorus),
+            0.8,
+            true,
+            stage_w,
+            stage_h,
+            user_scale,
+        )
+    }
+
+    #[test]
+    fn reported_1440p_tategaki_cut_now_leads_the_stage() {
+        // On a 2560x1440 fullscreen stage this line used to set 名前の at 64px beside
+        // ない朝を待った at 22px, about a tenth of the width.
+        let line = "名前のない朝を待った";
+        assert_eq!(split_pv_phrases(line), ("名前の", Some("ない朝を待った")));
+        let plans: Vec<PvCutPlan> = (0..64)
+            .map(|idx| {
+                build_cut_plan(
+                    11,
+                    idx,
+                    line,
+                    Some(WaveformSectionKind::Verse),
+                    0.4,
+                    false,
+                    2560.0,
+                    1440.0,
+                    1.0,
+                )
+            })
+            .collect();
+        let tategaki = plans
+            .iter()
+            .find(|plan| plan.layout == PvLayoutKind::Tategaki)
+            .expect("a short Japanese verse line reaches tategaki");
+        assert!(
+            tategaki.hero_font_px >= 120.0,
+            "column {}px",
+            tategaki.hero_font_px
+        );
+        assert!(
+            tategaki.lead_font_px >= 52.0,
+            "latter half {}px",
+            tategaki.lead_font_px
+        );
+        let composition_w =
+            tategaki.hero_font_px * TATEGAKI_CELL_W_EM + 7.0 * tategaki.lead_font_px;
+        assert!(
+            composition_w >= 0.2 * 2560.0,
+            "composition {composition_w}px wide"
+        );
+        assert!(3.0 * tategaki.hero_line_h_px <= 1440.0 * TATEGAKI_COLUMN_SHARE);
+        assert!(7.0 * tategaki.lead_font_px <= tategaki.tategaki_side_max_w());
+        for plan in &plans {
+            assert!(
+                plan.hero_font_px >= 96.0,
+                "{:?} stayed at {}px",
+                plan.layout,
+                plan.hero_font_px
+            );
+            assert_eq!(plan.stage.context_font_px, 22.0);
+            assert!(plan.stage.stack_gap_px > 14.0);
+        }
+    }
+
+    #[test]
+    fn docked_and_small_stages_keep_the_original_78px_ceiling() {
+        // The docked lyric column is never wider than 720px, even on a tall 1440p window.
+        for (w, h) in [
+            (720.0, 1280.0),
+            (720.0, 320.0),
+            (420.0, 600.0),
+            (1100.0, 680.0),
+            (1199.0, 1400.0),
+            (2560.0, 699.0),
+        ] {
+            for text in SAMPLE_LINES {
+                for user_scale in [0.75, 1.0, 1.75] {
+                    for idx in 0..16 {
+                        let plan = plan_at(text, idx, w, h, user_scale);
+                        assert!(
+                            plan.hero_font_px <= 78.0,
+                            "{w}x{h} {text:?} {:?} -> {}px",
+                            plan.layout,
+                            plan.hero_font_px
+                        );
+                        assert_eq!(plan.stage.context_font_px, 13.0);
+                        assert_eq!(plan.stage.stack_gap_px, 14.0);
+                        assert!(plan.measure_px <= 920.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_planned_size_is_a_fixed_ladder_step() {
+        for (w, h) in [
+            (420.0, 600.0),
+            (720.0, 1280.0),
+            (1280.0, 720.0),
+            (1600.0, 900.0),
+            (1920.0, 1080.0),
+            (2264.0, 1440.0),
+            (2560.0, 1440.0),
+            (3840.0, 2160.0),
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, f32::INFINITY),
+            (0.0, 0.0),
+        ] {
+            for text in SAMPLE_LINES.into_iter().chain([""]) {
+                for user_scale in [0.75, 1.0, 1.75, f32::NAN] {
+                    for idx in 0..12 {
+                        let plan = plan_at(text, idx, w, h, user_scale);
+                        for size in [
+                            plan.hero_font_px,
+                            plan.lead_font_px,
+                            plan.secondary_font_px,
+                            plan.watermark_font_px,
+                            plan.stage.context_font_px,
+                        ] {
+                            assert!(
+                                FONT_LADDER_PX.contains(&size),
+                                "{w}x{h} {text:?}: {size}px is off the ladder"
+                            );
+                        }
+                        assert!((22.0..=plan.stage.hero_cap_px).contains(&plan.hero_font_px));
+                        assert!(plan.measure_px.is_finite() && plan.hero_line_h_px.is_finite());
+                        assert_eq!(
+                            plan,
+                            plan_at(text, idx, w, h, user_scale),
+                            "same cut on the same stage must keep its sizes every frame"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn display_rows_stay_on_one_line_inside_the_measure() {
+        // Kanji and kana set in full-width cells, so a row spans exactly cells x font.
+        let cells = |s: &str| split_editorial_units(s).len() as f32;
+        for (w, h) in [
+            (1280.0, 720.0),
+            (1600.0, 900.0),
+            (1920.0, 1080.0),
+            (2264.0, 1440.0),
+            (2560.0, 1440.0),
+            (3840.0, 2160.0),
+        ] {
+            for text in [
+                "閃光",
+                "夜空に溶ける星屑",
+                "名前のない朝を待った",
+                "光と影、揺れる心",
+                "夜の光を追い越して駆け抜ける今",
+                "長い歌詞がどこまでも続いていく夜の果て",
+            ] {
+                let (a, b) = split_pv_phrases(text);
+                for idx in 0..24 {
+                    let plan = plan_at(text, idx, w, h, 1.75);
+                    if plan.layout == PvLayoutKind::Tategaki {
+                        let column = if b.is_some() { a } else { text };
+                        assert!(
+                            cells(column) * plan.hero_line_h_px <= h * TATEGAKI_COLUMN_SHARE,
+                            "{w}x{h} column {column:?} at {}px",
+                            plan.hero_font_px
+                        );
+                        if let Some(b) = b {
+                            assert!(
+                                cells(b) * plan.lead_font_px <= plan.tategaki_side_max_w(),
+                                "{w}x{h} latter half {b:?} at {}px",
+                                plan.lead_font_px
+                            );
+                        }
+                        continue;
+                    }
+                    let pad = |base: f32| 2.0 * spaced(base, plan.em());
+                    let hero_rows: Vec<(&str, f32)> = match (plan.layout, b) {
+                        (PvLayoutKind::Stamp, Some(b)) => vec![(b, pad(18.0))],
+                        (PvLayoutKind::Stamp, None) => vec![(text, pad(18.0))],
+                        (PvLayoutKind::EditorialSplit, Some(b)) => vec![(b, 0.0)],
+                        (PvLayoutKind::DiagonalCut, Some(b)) => vec![(a, 0.0), (b, 0.0)],
+                        (PvLayoutKind::DiagonalCut, None) => match diagonal_split_at(text) {
+                            Some(mid) => vec![(&text[..mid], 0.0), (&text[mid..], 0.0)],
+                            None => vec![(text, 0.0)],
+                        },
+                        (PvLayoutKind::BracketStage, _) => vec![(text, pad(24.0))],
+                        _ => vec![(text, 0.0)],
+                    };
+                    for (row, inset) in hero_rows {
+                        assert!(
+                            cells(row) * plan.hero_font_px + inset <= plan.measure_px,
+                            "{w}x{h} {:?} {row:?} at {}px overflows {}px",
+                            plan.layout,
+                            plan.hero_font_px,
+                            plan.measure_px
+                        );
+                    }
+                    if let (PvLayoutKind::Stamp | PvLayoutKind::EditorialSplit, Some(_)) =
+                        (plan.layout, b)
+                    {
+                        assert!(cells(a) * plan.lead_font_px <= plan.measure_px);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tategaki_needs_room_for_its_whole_column() {
+        // Fourteen kana with no phrase break overflow a 420px stage even at the 22px floor.
+        let line = "あいうえおかきくけこさしすせ";
+        assert_eq!(split_pv_phrases(line), (line, None));
+        let layouts_at = |stage_h: f32| {
+            (0..64).map(move |idx| {
+                build_cut_plan(
+                    5,
+                    idx,
+                    line,
+                    Some(WaveformSectionKind::Verse),
+                    0.4,
+                    false,
+                    900.0,
+                    stage_h,
+                    1.0,
+                )
+                .layout
+            })
+        };
+        assert!(layouts_at(420.0).all(|layout| layout != PvLayoutKind::Tategaki));
+        assert!(layouts_at(900.0).any(|layout| layout == PvLayoutKind::Tategaki));
+    }
+
+    #[test]
+    fn larger_stages_never_shrink_the_type() {
+        let stages = [
+            (1280.0, 720.0),
+            (1600.0, 900.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (3840.0, 2160.0),
+        ];
+        for text in SAMPLE_LINES {
+            for idx in 0..16 {
+                let plans: Vec<PvCutPlan> = stages
+                    .iter()
+                    .map(|&(w, h)| plan_at(text, idx, w, h, 1.0))
+                    .collect();
+                for pair in plans.windows(2) {
+                    assert_eq!(pair[0].layout, pair[1].layout);
+                    assert!(
+                        pair[1].hero_font_px >= pair[0].hero_font_px,
+                        "{text:?} shrank from {}px to {}px",
+                        pair[0].hero_font_px,
+                        pair[1].hero_font_px
+                    );
+                    assert!(pair[1].stage.context_font_px >= pair[0].stage.context_font_px);
+                    assert!(pair[1].stage.stack_gap_px >= pair[0].stage.stack_gap_px);
+                }
+            }
+        }
     }
 
     #[test]

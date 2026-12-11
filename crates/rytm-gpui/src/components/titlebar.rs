@@ -6,7 +6,7 @@ use gpui::{
     canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _, px, rgb, size,
 };
-use gpui_component::{ActiveTheme as _, TitleBar};
+use gpui_component::{ActiveTheme as _, TitleBar, tooltip::Tooltip};
 use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode};
 
 static BRAND_APP_ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
@@ -268,9 +268,18 @@ fn swallow_titlebar_drag(_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut
 
 pub fn render(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let width = f32::from(window.viewport_size().width);
+    let compact = width < 1024.0;
+    let icon_search = width < 884.0;
+    let icon_tabs = width < 736.0;
+    let search_width = if icon_search {
+        34.0
+    } else {
+        (width - 920.0).clamp(152.0, 260.0)
+    };
     let palette = current_palette(app);
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
@@ -360,6 +369,7 @@ pub fn render(
     // Left: Logo badge + brand + ALPHA / Update pill
     let left_zone = div()
         .flex()
+        .when(width < 464.0, |el| el.hidden())
         .items_center()
         .gap_2()
         .flex_none()
@@ -389,6 +399,7 @@ pub fn render(
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(fg)
+                        .when(width < 940.0, |el| el.hidden())
                         .child(app.store.tr(Text::App)),
                 ),
         )
@@ -397,6 +408,8 @@ pub fn render(
                 .id("titlebar-update-pill")
                 .key_context(SHORTCUT_CONTEXT)
                 .flex()
+                .when(width < 1160.0 && !update_available, |el| el.hidden())
+                .when(width < 884.0, |el| el.hidden())
                 .items_center()
                 .gap_1()
                 .px_2()
@@ -425,7 +438,7 @@ pub fn render(
                 .when(update_available, |el| {
                     el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent))
                 })
-                .child(update_label),
+                .child(div().max_w(px(88.0)).truncate().child(update_label)),
         );
 
     // Center: Interactive Ctrl+K quick search bar + Dual-axis underlined tabs
@@ -438,7 +451,10 @@ pub fn render(
             div()
                 .id("titlebar-quick-search")
                 .key_context(SHORTCUT_CONTEXT)
-                .w(px(260.0))
+                .w(px(search_width))
+                .when(icon_search, |el| {
+                    el.tooltip(move |window, cx| Tooltip::new(search_placeholder).build(window, cx))
+                })
                 .h(px(28.0))
                 .px_2p5()
                 .rounded(radius_sm)
@@ -464,7 +480,15 @@ pub fn render(
                         .min_w_0()
                         .text_color(fg_muted)
                         .child(icon(IconName::Search).size(px(13.0)))
-                        .child(div().text_xs().truncate().child(search_placeholder)),
+                        .when(!icon_search, |el| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .truncate()
+                                    .child(search_placeholder),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -477,6 +501,7 @@ pub fn render(
                         .border_color(border)
                         .text_xs()
                         .text_color(fg_muted)
+                        .when(search_width < 196.0, |el| el.hidden())
                         .child("Ctrl+K"),
                 ),
         )
@@ -520,7 +545,12 @@ pub fn render(
                                 Hsla::from(fg_muted)
                             },
                         ))
-                        .child(music_label)
+                        .when(!icon_tabs, |el| el.child(music_label))
+                        .when(icon_tabs, |el| {
+                            el.tooltip(move |window, cx| {
+                                Tooltip::new(music_label).build(window, cx)
+                            })
+                        })
                         .when(active, |el| {
                             el.child(
                                 div()
@@ -564,7 +594,12 @@ pub fn render(
                                     .size(px(13.0))
                                     .text_color(if active { accent } else { fg_muted }),
                             )
-                            .child(yt_label)
+                            .when(!icon_tabs, |el| el.child(yt_label))
+                            .when(icon_tabs, |el| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(yt_label).build(window, cx)
+                                })
+                            })
                             .when(active, |el| {
                                 el.child(
                                     div()
@@ -1216,9 +1251,13 @@ pub fn render(
                     app.dispatch(ControlAction::Toggle(Overlay::Copilot), window, cx);
                 }))
                 .child(icon(IconName::Bot).size(px(13.0)).text_color(accent))
-                .child(copilot_label),
+                .when(!compact, |el| el.child(copilot_label))
+                .when(compact, |el| {
+                    el.tooltip(move |window, cx| Tooltip::new(copilot_label).build(window, cx))
+                })
+                .when(width < 512.0, |el| el.hidden()),
         )
-        .child(theme_trigger)
+        .when(width >= 640.0, |el| el.child(theme_trigger))
         .child(
             div()
                 .id("titlebar-locale-toggle")
@@ -1256,10 +1295,13 @@ pub fn render(
                     cx.notify();
                 }))
                 .child(icon(IconName::Globe).size(px(12.0)).text_color(fg_muted))
+                .when(width < 640.0, |el| el.hidden())
                 .child(lang_badge),
         )
-        .child(account_trigger)
-        .child(div().w(px(1.0)).h(px(16.0)).bg(border))
+        .when(width >= 520.0, |el| el.child(account_trigger))
+        .when(width >= 640.0, |el| {
+            el.child(div().w(px(1.0)).h(px(16.0)).bg(border))
+        })
         .child(
             div()
                 .id("titlebar-mini-player")
@@ -1277,6 +1319,7 @@ pub fn render(
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.dispatch(ControlAction::Window(WindowAction::ToggleMini), window, cx);
                 }))
+                .when(width < 464.0, |el| el.hidden())
                 .child(icon(IconName::Minimize2).size(px(14.0))),
         )
         .child(
@@ -1301,6 +1344,7 @@ pub fn render(
                     };
                     app.dispatch(ControlAction::Window(action), window, cx);
                 }))
+                .when(width < 520.0, |el| el.hidden())
                 .child(icon(IconName::PanelBottomClose).size(px(14.0))),
         )
         .child(

@@ -16,7 +16,7 @@
 ## UltraFastYT とは
 
 UltraFastYT（`YT & YTM UltraFast`）は Windows、macOS、Linux 向けのデスクトップアプリで、Rust 製の音声エンジン（`rytm`）と 4K 同期再生の YouTube Cinema（`ryt`）を搭載しています。
-3 列の Lyrics Stage では、同期歌詞と再生キューを同じ画面で確認できます。
+Lyrics Stage はウィンドウの幅に合わせて、歌詞の横に再生キューを並べます。集中モードでは歌詞を広く表示し、必要なときに `Q` でキューを開けます。
 内蔵 AI Copilot の操作は履歴で確認でき、MCP からはヘッドレスで操作できます。
 
 ### 主な特徴
@@ -55,7 +55,8 @@ UltraFastYT（`YT & YTM UltraFast`）は Windows、macOS、Linux 向けのデス
 
 ### Lyrics Stage・楽曲発掘・アカウント
 
-- **Lyrics Stage** · LRCLIB の同期歌詞・プレーン歌詞と再生順のキューを表示。文字サイズ、タイミング（`±0.25s`）、歌詞フォーカス（Focus mode）を調整。
+- **歌詞** · `L` でプレイヤーを開くと、同期歌詞は「しっぽり」と「モーション」を切り替えられます。表示のずれは曲ごとに0.1秒ずつ、`Shift` を押しながらなら0.5秒ずつ調整できます。
+- **再生キュー** · 曲番号を選んでその位置から再生できます。同じ曲が複数回あっても順番を保ちます。スクロールした後は、見出しの曲数表示を押すと現在の曲に戻れます。
 - **Music 再生** · `rytm-innertube` による YouTube Music ネイティブ歌詞（`MPLYt`）、切替可能な Official MV（公式 MV）再生、SponsorBlock セグメントの自動スキップ。
 - **Discovery Lab** · `Unheard Radar`、`New Artists Only`、`Taste Bridge`、8 種のムードピル、ワンクリックの **Dive Into Unknown**。
 - **Popular Mixes** · 未聴率バッジとフィードキャッシュ（TTL 60s）。
@@ -318,9 +319,10 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `L` | Lyrics Stage (Music) / 10秒進む (シネマ) |
 | `Shift+L` | 単曲動画ループ (シネマ) |
 | `E` | EQ Studio (Music) |
-| `Q` | キュードロワー |
+| `Q` | 再生キューを開く・閉じる |
 | `J` / `K` / `Left` / `Right` | 10秒戻る / 再生・停止 / 5秒戻る / 5秒進む (シネマ) |
-| `F` | ミニプレイヤー (Music) / フルスクリーン (シネマ) |
+| `F` | 全画面表示を切り替え |
+| `Esc` | 手前のパネルを閉じる、または全画面・集中モードを終了 |
 | `T` / `C` / `0-9` | シアター / CC 字幕 / 位置ジャンプ (シネマ) |
 | `Ctrl+Alt+Space` | グローバル再生 / 一時停止 |
 | `Ctrl+Alt+Left` | グローバルで前の曲 |

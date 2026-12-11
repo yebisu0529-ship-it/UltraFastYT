@@ -3,15 +3,15 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
-use rytm_core::{AppAxis, MusicHomeData, MusicShelfPlaylist, Track, VideoItem};
+use rytm_core::{AppAxis, MusicHomeData, MusicShelfPlaylist, PlaybackStatus, Track, VideoItem};
 use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
-    app::{ControlAction, UltraFastApp},
+    app::{ControlAction, Overlay, UltraFastApp},
     components::{SHORTCUT_CONTEXT, loading},
     http_client::{sized_cover_url, video_thumb_url},
     icons::{IconName, icon},
-    state::{MusicView, YtView},
+    state::{MusicView, PlaybackCommand, YtView},
     theme::{RytmThemePalette, mix_accent},
 };
 
@@ -115,6 +115,15 @@ fn fetch_home(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
         },
         cx,
     );
+}
+
+fn hero_transport(current: Option<&PlaybackStatus>) -> Option<PlaybackCommand> {
+    current.map(|status| match status {
+        PlaybackStatus::Playing | PlaybackStatus::Loading => PlaybackCommand::Pause,
+        PlaybackStatus::Paused | PlaybackStatus::Stopped | PlaybackStatus::Error(_) => {
+            PlaybackCommand::Play
+        }
+    })
 }
 
 fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
@@ -792,24 +801,23 @@ pub fn render(
     let loading = app.store.home_loading;
     let home = app.store.home.clone();
     let yt_home = app.store.yt_home.clone();
-    let current_id = app
-        .store
-        .playback
-        .current_track
-        .as_ref()
-        .map(|t| t.id.clone());
-    let current_track = app.store.playback.current_track.clone();
+    let current_track = app.store.playback.current_track.as_ref();
+    let current_id = current_track.map(|t| t.id.as_str());
+    let current_status = current_track.map(|_| &app.store.playback.status);
     let active_pill = current_track
-        .as_ref()
+        .filter(|_| current_status == Some(&PlaybackStatus::Playing))
         .map(|t| resolve_active_track_pill(t.id.as_str(), t.duration_ms, app, cx.reduce_motion()));
 
     let header = div()
         .flex()
         .items_center()
         .justify_between()
+        .gap_3()
         .child(
             div()
                 .flex()
+                .flex_1()
+                .min_w_0()
                 .flex_col()
                 .gap_0p5()
                 .child(
@@ -817,12 +825,21 @@ pub fn render(
                         .text_xl()
                         .font_weight(FontWeight::BOLD)
                         .text_color(fg)
-                        .child(app.store.t("Music Studio", "ミュージック・スタジオ")),
+                        .child(app.store.t("Home", "ホーム")),
                 )
-                .child(div().text_xs().text_color(fg_muted).child(app.store.t(
-                    "Curated quick picks, featured playlists, and live shelves",
-                    "クイックピック・注目プレイリスト・おすすめシェルフ",
-                ))),
+                .when_some(
+                    current_track.and_then(|_| {
+                        crate::components::dock::next_queued_track(&app.store.playback)
+                    }),
+                    |header, next| {
+                        header.child(div().truncate().text_xs().text_color(fg_sec).child(format!(
+                            "{}  {} · {}",
+                            app.store.t("Up next", "次の曲"),
+                            next.title,
+                            next.artist
+                        )))
+                    },
+                ),
         )
         .child(
             div()
@@ -862,7 +879,7 @@ pub fn render(
         .gap(px(28.0))
         .child(header);
 
-    if loading && home.is_none() {
+    if loading && home.is_none() && current_track.is_none() {
         let phase = app.store.anim_phase;
         let is_ja = app.store.t("", "1") == "1";
         let sub = loading::rotating_message(
@@ -958,7 +975,7 @@ pub fn render(
         && data.sections.is_empty()
         && data.featured_playlists.is_empty();
 
-    if is_empty {
+    if is_empty && current_track.is_none() {
         content = content.child(
             div()
                 .p_8()
@@ -1007,14 +1024,19 @@ pub fn render(
     } else {
         // Studio Bento Hero: Featured/Current Track + Quick Picks Grid
         let hero_track = current_track
-            .clone()
+            .cloned()
             .or_else(|| data.quick_picks.first().cloned())
             .or_else(|| data.sections.first().and_then(|s| s.items.first().cloned()));
-        let is_now_playing = current_track.is_some();
+        let transport = hero_transport(current_status);
+        let available = f32::from(window.viewport_size().width)
+            - crate::components::sidebar::SIDEBAR_WIDTH
+            - 48.0;
+        let stack_picks = available < 470.0 + 16.0 + 380.0;
+        let art_size = if available < 480.0 { 96.0 } else { 148.0 };
 
         let hero_left = div()
-            .flex_1()
-            .min_w(px(340.0))
+            .when(stack_picks, |el| el.flex_none().w_full())
+            .when(!stack_picks, |el| el.flex_1().min_w_0())
             .p_5()
             .rounded(radius_lg)
             .border_1()
@@ -1031,19 +1053,46 @@ pub fn render(
                 let Some(track) = hero_track else {
                     return card;
                 };
-                let art = sized_cover_url(&track.thumbnail_url, 148.0, scale);
+                let art = sized_cover_url(&track.thumbnail_url, art_size, scale);
                 let title = track.title.clone();
                 let artist = track.artist.clone();
                 let album = track.album.clone().unwrap_or_default();
                 let play_t = track.clone();
                 let queue_t = track;
-                let badge_text = if is_now_playing {
-                    app.store.t("NOW PLAYING", "再生中")
-                } else {
-                    app.store.t("FEATURED PICK", "注目トラック")
+                let (badge_text, play_label) = match current_status {
+                    Some(PlaybackStatus::Playing) => (
+                        app.store.t("Now playing", "再生中"),
+                        app.store.t("Pause", "一時停止"),
+                    ),
+                    Some(PlaybackStatus::Paused) => (
+                        app.store.t("Paused", "一時停止中"),
+                        app.store.t("Resume", "再開"),
+                    ),
+                    Some(PlaybackStatus::Loading) => (
+                        app.store.t("Loading", "読み込み中"),
+                        app.store.t("Pause", "一時停止"),
+                    ),
+                    Some(PlaybackStatus::Stopped) => (
+                        app.store.t("In queue", "再生待ち"),
+                        app.store.t("Play", "再生"),
+                    ),
+                    Some(PlaybackStatus::Error(_)) => (
+                        app.store.t("Playback failed", "再生できませんでした"),
+                        app.store.t("Retry", "再試行"),
+                    ),
+                    None => (
+                        app.store.t("Featured pick", "注目トラック"),
+                        app.store.t("Play now", "今すぐ再生"),
+                    ),
                 };
-                let play_label = app.store.t("Play Now", "今すぐ再生");
-                let queue_label = app.store.t("Add to Queue", "キューに追加");
+                let (queue_icon, queue_label) = if transport.is_some() {
+                    (IconName::ListMusic, app.store.t("Queue", "再生キュー"))
+                } else {
+                    (
+                        IconName::ListPlus,
+                        app.store.t("Add to queue", "キューに追加"),
+                    )
+                };
                 let stage_label = app.store.t("Open Player", "プレイヤーへ");
                 let hero_shadows = vec![
                     BoxShadow::new(
@@ -1064,8 +1113,7 @@ pub fn render(
 
                 card.child(
                     div()
-                        .w(px(148.0))
-                        .h(px(148.0))
+                        .size(px(art_size))
                         .flex_none()
                         .rounded(px(10.0))
                         .overflow_hidden()
@@ -1080,7 +1128,7 @@ pub fn render(
                             if let Some(url) = art {
                                 el.child(img(url).size_full().object_fit(ObjectFit::Cover))
                             } else {
-                                el.child(icon(IconName::Disc3).size(px(36.0)).text_color(accent))
+                                el.child(crate::components::cover_flow::missing_cover(&queue_t.id))
                             }
                         }),
                 )
@@ -1107,7 +1155,7 @@ pub fn render(
                                         .text_color(accent)
                                         .child(badge_text),
                                 )
-                                .when_some(active_pill.filter(|_| is_now_playing), |row, pill| {
+                                .when_some(active_pill, |row, pill| {
                                     row.child(render_active_waveform_pill(
                                         "home-hero-wf-pill",
                                         "home-hero-sparkline",
@@ -1155,9 +1203,20 @@ pub fn render(
                                         .cursor_pointer()
                                         .hover(|s| s.opacity(0.9))
                                         .on_click(cx.listener(move |app, _, _, cx| {
-                                            play_track(app, play_t.clone(), cx);
+                                            if let Some(command) = transport {
+                                                app.playback(command, cx);
+                                            } else {
+                                                play_track(app, play_t.clone(), cx);
+                                            }
                                         }))
-                                        .child(icon(IconName::Play).size(px(13.0)))
+                                        .child(
+                                            icon(if transport == Some(PlaybackCommand::Pause) {
+                                                IconName::Pause
+                                            } else {
+                                                IconName::Play
+                                            })
+                                            .size(px(13.0)),
+                                        )
                                         .child(play_label),
                                 )
                                 .child(
@@ -1177,10 +1236,18 @@ pub fn render(
                                         .gap_1p5()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(bg_hover))
-                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                            enqueue_track(app, queue_t.clone(), cx);
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            if transport.is_some() {
+                                                app.dispatch(
+                                                    ControlAction::Toggle(Overlay::Queue),
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                enqueue_track(app, queue_t.clone(), cx);
+                                            }
                                         }))
-                                        .child(icon(IconName::ListPlus).size(px(13.0)))
+                                        .child(icon(queue_icon).size(px(13.0)))
                                         .child(queue_label),
                                 )
                                 .child(
@@ -1216,7 +1283,8 @@ pub fn render(
             });
 
         let qp_panel = div()
-            .w(px(380.0))
+            .when(stack_picks, |el| el.w_full())
+            .when(!stack_picks, |el| el.w(px(380.0)))
             .flex_none()
             .p_4()
             .rounded(radius_lg)
@@ -1252,17 +1320,17 @@ pub fn render(
                     ))),
             )
             .children(data.quick_picks.iter().take(4).enumerate().map(|(i, t)| {
-                let row_pill = active_pill.filter(|_| current_id.as_deref() == Some(t.id.as_str()));
+                let row_pill = active_pill.filter(|_| current_id == Some(t.id.as_str()));
                 render_quick_pick_row(i, t.clone(), row_pill, scale, &palette, cx)
             }));
 
         content = content.child(
             div()
                 .flex()
-                .flex_wrap()
+                .when(stack_picks, |el| el.flex_col())
                 .gap(px(16.0))
                 .child(hero_left)
-                .child(qp_panel),
+                .when(!data.quick_picks.is_empty(), |row| row.child(qp_panel)),
         );
 
         // Remaining Quick Picks grid if more than 4
@@ -1284,9 +1352,8 @@ pub fn render(
                             div().flex().flex_wrap().gap(px(16.0)).children(
                                 data.quick_picks.iter().skip(4).take(12).enumerate().map(
                                     |(i, t)| {
-                                        let card_pill = active_pill.filter(|_| {
-                                            current_id.as_deref() == Some(t.id.as_str())
-                                        });
+                                        let card_pill = active_pill
+                                            .filter(|_| current_id == Some(t.id.as_str()));
                                         render_track_card(
                                             format!("qp-{i}"),
                                             t.clone(),
@@ -1368,8 +1435,8 @@ pub fn render(
                     )
                     .child(div().flex().flex_wrap().gap(px(16.0)).children(
                         section.items.iter().take(12).enumerate().map(|(i, t)| {
-                            let card_pill = active_pill
-                                .filter(|_| current_id.as_deref() == Some(t.id.as_str()));
+                            let card_pill =
+                                active_pill.filter(|_| current_id == Some(t.id.as_str()));
                             render_track_card(
                                 format!("sec-{sec_idx}-{i}"),
                                 t.clone(),
@@ -1487,4 +1554,24 @@ pub fn render(
     }
 
     content
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_controls_current_session_and_only_starts_featured_picks_from_scratch() {
+        assert_eq!(hero_transport(None), None);
+        for status in [PlaybackStatus::Playing, PlaybackStatus::Loading] {
+            assert_eq!(hero_transport(Some(&status)), Some(PlaybackCommand::Pause));
+        }
+        for status in [
+            PlaybackStatus::Paused,
+            PlaybackStatus::Stopped,
+            PlaybackStatus::Error("retry".into()),
+        ] {
+            assert_eq!(hero_transport(Some(&status)), Some(PlaybackCommand::Play));
+        }
+    }
 }

@@ -568,6 +568,94 @@ fn gradient(angle: f32, from: Hsla, to: Hsla) -> Background {
     )
 }
 
+fn sleeve_seed(id: &str) -> u32 {
+    id.bytes().fold(0x811c9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
+    })
+}
+
+pub(crate) fn missing_cover(id: &str) -> AnyElement {
+    let seed = sleeve_seed(id);
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let h = f32::from(bounds.size.height);
+            paint_sleeve(
+                seed,
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y) + h * 0.5,
+                f32::from(bounds.size.width),
+                [h, h],
+                window,
+            );
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+fn paint_sleeve(
+    seed: u32,
+    x: f32,
+    cy: f32,
+    width: f32,
+    [left, right]: [f32; 2],
+    window: &mut Window,
+) {
+    const COLORS: [(u32, u32, u32, u32); 6] = [
+        (0x172b58, 0xf8bfa4, 0x644f75, 0x151c39),
+        (0x064663, 0xb9ead9, 0x397a82, 0x0c273c),
+        (0x5b325d, 0xffb681, 0xab5256, 0x301d42),
+        (0x283669, 0x8dcffe, 0x4355a3, 0x111632),
+        (0x203a47, 0xf0d899, 0x5c887a, 0x112c32),
+        (0x432f76, 0xe8b9ef, 0x885495, 0x271c46),
+    ];
+    let (sky, horizon, ridge, ink) = COLORS[seed as usize % COLORS.len()];
+    let at = |u: f32, v: f32| {
+        point(
+            px(x + u * width),
+            px(cy + (v - 0.5) * (left + (right - left) * u)),
+        )
+    };
+    paint_quad_path(
+        [at(0., 0.), at(1., 0.), at(1., 1.), at(0., 1.)],
+        gradient(165., rgb(sky).into(), rgb(horizon).into()),
+        window,
+    );
+    let sun_x = 0.26 + (seed >> 24) as f32 * (0.48 / 255.);
+    let sun_y = 0.32 + ((seed >> 8) & 255) as f32 * (0.18 / 255.);
+    let mut sun = PathBuilder::fill();
+    sun.move_to(at(sun_x + 0.166, sun_y));
+    for step in 1..48 {
+        let (dy, dx) = (std::f32::consts::TAU * step as f32 / 48.).sin_cos();
+        sun.line_to(at(sun_x + dx * 0.166, sun_y + dy * 0.166));
+    }
+    sun.close();
+    if let Ok(path) = sun.build() {
+        window.paint_path(
+            path,
+            gradient(180., rgb(0xfff4d9).into(), rgb(horizon).into()),
+        );
+    }
+    let mirror = seed & 256 != 0;
+    for (heights, color) in [
+        ([0.48, 0.55, 0.52, 0.62, 0.56, 0.49, 0.44], ridge),
+        ([0.53, 0.60, 0.64, 0.66, 0.72, 0.67, 0.61], sky),
+        ([0.78, 0.76, 0.78, 0.72, 0.69, 0.62, 0.57], ink),
+    ] {
+        let mut path = PathBuilder::fill();
+        path.move_to(at(0., 1.));
+        for i in 0..=6 {
+            path.line_to(at(i as f32 / 6., heights[if mirror { 6 - i } else { i }]));
+        }
+        path.line_to(at(1., 1.));
+        path.close();
+        if let Ok(path) = path.build() {
+            window.paint_path(path, gradient(180., rgb(color).into(), rgb(ink).into()));
+        }
+    }
+}
+
 fn paint_quad_path(pts: [Point<Pixels>; 4], fill: impl Into<Background>, window: &mut Window) {
     let mut builder = PathBuilder::fill();
     builder.move_to(pts[0]);
@@ -599,29 +687,41 @@ fn active_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
 }
 
+fn cover_edge(column: f32, pane_height: f32, stacked: bool, inline_transport: bool) -> f32 {
+    if stacked {
+        return (0.46 * column)
+            .clamp(160.0, 240.0)
+            .min(0.42 * pane_height.max(400.0))
+            .round();
+    }
+    let controls = 332.0 + if inline_transport { 56.0 } else { 0.0 };
+    let padding_and_gaps = 16.0 + 14.0 + 22.0;
+    let height_limit = (pane_height - controls - padding_and_gaps) / 1.2;
+    (0.53 * column)
+        .clamp(180.0, 284.0)
+        .min(height_limit.max(150.0))
+        .floor()
+}
+
 pub fn render(
     app: &mut UltraFastApp,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
     luminous: Hsla,
     hero_col_w: f32,
-    stage_h: f32,
+    pane_height: f32,
     stacked: bool,
 ) -> AnyElement {
     let p = active_palette(app);
     let reduce_motion = cx.reduce_motion();
     let state_entity = window.use_state(cx, |_, _| CoverFlowState::new(reduce_motion));
 
-    let s = if stacked {
-        (0.46 * hero_col_w)
-            .clamp(160.0, 240.0)
-            .min(0.42 * stage_h.max(400.0))
-    } else {
-        (0.53 * hero_col_w)
-            .clamp(180.0, 284.0)
-            .min(0.42 * stage_h.max(480.0))
-    }
-    .round();
+    let s = cover_edge(
+        hero_col_w,
+        pane_height,
+        stacked,
+        app.store.focus_mode || app.store.fullscreen,
+    );
     let r = (0.20 * s).round();
     let container_h = 14.0 + s + r + 8.0;
     let cx_mid = hero_col_w * 0.5;
@@ -1180,6 +1280,10 @@ pub fn render(
         }
 
         let slot_image = ps.image.clone();
+        let sleeve = ps
+            .track
+            .filter(|_| ps.url.is_none())
+            .map(|track| sleeve_seed(&track.id));
         let side_t = u.abs().clamp(0.0, 1.0);
         let slot_breath = if offset == 0 {
             breath_scale * (1.0 - side_t)
@@ -1262,6 +1366,8 @@ pub fn render(
                                     );
                                 }
                             }
+                        } else if let Some(seed) = sleeve {
+                            paint_sleeve(seed, x0, yc, paint_w, [hl, hr], window);
                         } else {
                             let pts = [
                                 point(px(x0), px(yc - hl * 0.5)),
@@ -1720,6 +1826,17 @@ mod tests {
     use super::*;
     use rytm_core::MediaSource;
     use std::time::Duration;
+
+    #[test]
+    fn cover_and_reflection_leave_room_for_controls_when_queue_closes() {
+        for (height, transport) in [(674., false), (570., false), (700., true)] {
+            let edge = cover_edge(534., height, false, transport);
+            let occupied = edge + (0.2 * edge).round() + 384. + if transport { 56. } else { 0. };
+            assert!(occupied <= height);
+        }
+        assert_eq!(cover_edge(534., 1000., false, false), 283.);
+        assert_eq!(cover_edge(534., 390., false, false), 150.);
+    }
 
     fn sample_track(id: &str) -> Track {
         Track {

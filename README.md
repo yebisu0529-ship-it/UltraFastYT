@@ -16,7 +16,7 @@
 ## What is UltraFastYT?
 
 UltraFastYT (`YT & YTM UltraFast`) is a desktop client for Windows, macOS, and Linux with a native Rust audio engine (`rytm`) and synced 4K YouTube Cinema (`ryt`).
-The three-column Lyrics Stage puts synced lyrics and the playback queue together.
+Lyrics Stage shows the queue beside the lyrics when there is room. In Focus mode, press `Q` to bring up the queue without leaving the song.
 Built-in AI Copilot shows its actions in a compact trace, and MCP supports headless control.
 
 ### At a Glance
@@ -55,7 +55,8 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 
 ### Lyrics Stage, Discovery & Account
 
-- **Lyrics Stage** · Synced or plain LRCLIB lyrics alongside the queue in playback order, with font scaling, timing offset (`±0.25s`), and Focus mode.
+- **Lyrics Stage** · Press `L` to open the player. Switch between Calm and Kinetic for synced lyrics. Adjust timing per song in 0.1-second steps, or hold `Shift` for 0.5-second steps.
+- **Queue** · Select a row to start at that position, even when the same song appears twice. Click the count in the header to scroll back to the current song.
 - **Music playback** · Native YouTube Music lyrics (`MPLYt`) via `rytm-innertube`, optional Official MV playback, and automatic SponsorBlock segment skipping.
 - **Discovery Lab** · `Unheard Radar`, `New Artists Only`, `Taste Bridge`, 8 mood pills, and one-click **Dive Into Unknown**.
 - **Popular Mixes** · Unheard percentage badges and a 60s TTL feed cache.
@@ -318,9 +319,10 @@ The first command builds both axes. The second builds Music only.
 | `L` | Lyrics Stage (Music) / Seek +10s (Cinema) |
 | `Shift+L` | Single-video loop (Cinema) |
 | `E` | EQ Studio (Music) |
-| `Q` | Queue Drawer |
+| `Q` | Show or hide the queue |
 | `J` / `K` / `Left` / `Right` | Seek -10s / Play-Pause / Seek -5s / +5s (Cinema) |
-| `F` | Mini-Player (Music) / Fullscreen (Cinema) |
+| `F` | Toggle fullscreen |
+| `Esc` | Close the top panel, exit fullscreen, or leave Focus mode |
 | `T` / `C` / `0-9` | Theater / Captions CC / Jump % (Cinema) |
 | `Ctrl+Alt+Space` | Global play / pause |
 | `Ctrl+Alt+Left` | Global previous track |
