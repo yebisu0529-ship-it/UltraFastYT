@@ -372,7 +372,7 @@ const ARTIST_NOISE_SUFFIXES: [&str; 4] = [" - topic", " - official", " official 
 
 /// Unbracketed markers that start a trailing credit on a title
 /// ("Song feat. Someone"); everything from the marker on is dropped.
-const TITLE_CREDIT_MARKERS: [&str; 3] = ["feat.", "ft.", "prod."];
+const TITLE_CREDIT_MARKERS: [&str; 6] = ["feat.", "ft.", "prod.", "feat ", "ft ", "featuring "];
 
 /// Collapse runs of whitespace and trim both ends.
 fn collapse_whitespace(text: &str) -> String {
@@ -449,6 +449,15 @@ fn is_version_or_video_suffix(text: &str) -> bool {
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
     if tokens.is_empty() {
         return false;
+    }
+    if matches!(
+        tokens.as_slice(),
+        ["live", "at" | "from" | "in" | "on", ..]
+            | ["cover" | "covered" | "remix", "by", ..]
+            | ["acoustic", "session" | "live", ..]
+            | ["tv", "size", ..]
+    ) {
+        return true;
     }
     tokens.iter().all(|tok| {
         matches!(
@@ -590,7 +599,8 @@ fn strip_leading_noise_group(title: &str) -> Option<String> {
 /// a credit like "feat. ...", or any explicit "official/lyric video"
 /// wording anywhere in the group ("YOASOBI Official Music Video").
 fn is_noise_bracket_content(content: &str) -> bool {
-    let content = content.trim();
+    let normalized = normalize_fullwidth_ascii(content);
+    let content = normalized.trim();
     if content.is_empty() {
         return false;
     }
@@ -598,9 +608,9 @@ fn is_noise_bracket_content(content: &str) -> bool {
     lower.starts_with("official")
         || lower.starts_with("mv")
         || lower.starts_with("lyric")
-        || lower.starts_with("feat.")
-        || lower.starts_with("ft.")
-        || lower.starts_with("prod.")
+        || TITLE_CREDIT_MARKERS
+            .iter()
+            .any(|marker| lower.starts_with(marker))
         || lower.starts_with("公式")
         || lower.contains("official music video")
         || lower.contains("official video")
@@ -1067,8 +1077,8 @@ impl LyricsClient {
     /// 3. `/api/search` with `"{clean_artist} {clean_title}"`, verified against
     ///    title/artist agreement and ranked by synced-ness and duration;
     /// 4. a final `/api/search` on the cleaned title alone, enforcing title
-    ///    agreement and ±10s duration agreement (plus artist agreement when an
-    ///    embedded artist was extracted from the YouTube title).
+    ///    agreement, artist agreement when available, and ±10s duration
+    ///    agreement when the track duration is known.
     pub async fn fetch_lyrics(
         &self,
         track_id: &str,
@@ -1079,33 +1089,18 @@ impl LyricsClient {
         let duration_secs = duration_ms / 1000;
         let ((clean_title, clean_artist), was_split) =
             normalize_metadata_with_split_flag(title, artist);
-        let raw_clean_artist = clean_artist_name(artist);
-        let raw_clean_title = clean_track_title(title);
-
-        let mut accepted_artists: Vec<&str> = Vec::new();
-        if !clean_artist.is_empty() && !is_generic_artist_name(&clean_artist) {
-            accepted_artists.push(clean_artist.as_str());
-        }
-        if was_split
-            && !raw_clean_artist.is_empty()
-            && !is_generic_artist_name(&raw_clean_artist)
-            && raw_clean_artist != clean_artist
-        {
-            accepted_artists.push(raw_clean_artist.as_str());
-        }
-
-        let get_titles: &[&str] = if was_split {
-            &[title, raw_clean_title.as_str(), clean_title.as_str()]
+        let clean_pair = (clean_title.as_str(), clean_artist.as_str());
+        let pairs: HitMatchCriteria<'_> = if was_split {
+            &[(title, artist), clean_pair]
         } else {
-            &[title, raw_clean_title.as_str()]
+            &[(title, artist)]
         };
 
         // 1) Exact lookup with the raw metadata. `duration` is sent in whole
         //    seconds, as the API expects, and omitted when unknown.
         if let Some(hit) = self
-            .get_lookup_verified(title, artist, duration_secs, get_titles, &accepted_artists)
+            .get_lookup_verified(title, artist, title, duration_secs, pairs)
             .await
-            && !has_version_mismatch(title, &hit)
             && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
         {
             return Ok(bundle);
@@ -1120,34 +1115,22 @@ impl LyricsClient {
                 .get_lookup_verified(
                     &clean_title,
                     &clean_artist,
+                    title,
                     duration_secs,
-                    &[clean_title.as_str()],
-                    &accepted_artists,
+                    &[clean_pair],
                 )
                 .await
-            && !has_version_mismatch(title, &hit)
             && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
         {
             return Ok(bundle);
         }
-
-        let search_criteria = HitMatchCriteria {
-            title: if clean_title.is_empty() {
-                title
-            } else {
-                clean_title.as_str()
-            },
-            accepted_artists: &accepted_artists,
-            require_artist_match: !accepted_artists.is_empty(),
-            prefer_primary_artist: clean_artist.as_str(),
-        };
 
         // 3) Search fallback with the cleaned query, ranked so that a
         //    title/artist/duration-correct synced hit beats unrelated ones.
         let query = format!("{clean_artist} {clean_title}").trim().to_string();
         if !query.is_empty() {
             let hits = self.search_hits(&query).await?;
-            if let Some(hit) = pick_best_hit_matching(&hits, title, duration_secs, search_criteria)
+            if let Some(hit) = pick_best_hit_matching(&hits, title, duration_secs, pairs)
                 && let Some(bundle) = bundle_from_hit(track_id, hit, "lrclib:search")
             {
                 return Ok(bundle);
@@ -1155,16 +1138,10 @@ impl LyricsClient {
         }
 
         // 4) Last resort: the cleaned title alone. Broad enough to match
-        //    unrelated tracks, so require title agreement, ±10s duration
-        //    agreement, and (when an embedded artist was split) artist match.
+        //    unrelated tracks, so keep the same identity checks and tighten duration.
         if !clean_title.is_empty() && query != clean_title {
             let hits = self.search_hits(&clean_title).await?;
-            let title_only_criteria = HitMatchCriteria {
-                require_artist_match: was_split && !accepted_artists.is_empty(),
-                ..search_criteria
-            };
-            if let Some(hit) =
-                pick_title_only_hit_matching(&hits, title, duration_secs, title_only_criteria)
+            if let Some(hit) = pick_title_only_hit_matching(&hits, title, duration_secs, pairs)
                 && let Some(bundle) = bundle_from_hit(track_id, hit, "lrclib:search")
             {
                 return Ok(bundle);
@@ -1191,7 +1168,12 @@ impl LyricsClient {
         artist: &str,
     ) -> Result<Option<LyricsBundle>> {
         let (clean_title, clean_artist) = normalize_metadata_for_lookup(title, artist);
-        if clean_title.is_empty() || clean_artist.is_empty() {
+        if clean_title.is_empty()
+            || is_generic_artist_name(&clean_artist)
+            || version_annotation_flags(title)
+                & (QUAL_COVER | QUAL_SHORT | QUAL_INSTRUMENTAL | QUAL_KARAOKE)
+                != 0
+        {
             return Ok(None);
         }
 
@@ -1270,9 +1252,9 @@ impl LyricsClient {
         &self,
         title: &str,
         artist: &str,
+        version_title: &str,
         duration_secs: u64,
-        accepted_titles: &[&str],
-        accepted_artists: &[&str],
+        accepted_pairs: &[(&str, &str)],
     ) -> Option<LrclibHit> {
         let mut params: Vec<(&str, String)> = vec![
             ("track_name", title.to_string()),
@@ -1304,26 +1286,17 @@ impl LyricsClient {
         {
             Ok(response) if response.status().is_success() => {
                 match read_bounded_json::<LrclibHit>(response, MAX_LYRICS_RESPONSE_BYTES).await {
-                    Ok(hit) => {
-                        let title_ok = hit.track_name.as_deref().is_none_or(|hit_title| {
-                            hit_title.trim().is_empty()
-                                || accepted_titles
-                                    .iter()
-                                    .any(|cand| !cand.trim().is_empty() && title_matches(cand, hit_title))
-                        });
-                        if !title_ok {
-                            tracing::debug!(
-                                query_title = title,
-                                hit_title = hit.track_name.as_deref().unwrap_or(""),
-                                "lrclib /api/get returned mismatched trackName; rejecting"
-                            );
-                            return None;
-                        }
-                        let _ = accepted_artists;
-                        lrclib_hit_score(&hit, title, duration_secs, 6.0, 15.0, true)
-                            .is_some()
-                            .then_some(hit)
-                    }
+                    Ok(hit) => lrclib_hit_score_matching(
+                        &hit,
+                        version_title,
+                        duration_secs,
+                        6.0,
+                        15.0,
+                        true,
+                        accepted_pairs,
+                    )
+                    .is_some()
+                    .then_some(hit),
                     Err(err) => {
                         tracing::debug!(error = %err, "lrclib /api/get body was not a lyrics object");
                         None
@@ -1458,19 +1431,19 @@ fn bundle_from_hit(track_id: &str, hit: &LrclibHit, source: &str) -> Option<Lyri
         })
 }
 
-const QUAL_ACOUSTIC: u8 = 1 << 0;
-const QUAL_LIVE: u8 = 1 << 1;
-const QUAL_REMIX: u8 = 1 << 2;
-const QUAL_INSTRUMENTAL: u8 = 1 << 3;
-const QUAL_KARAOKE: u8 = 1 << 4;
-const QUAL_SPED_UP: u8 = 1 << 5;
-const QUAL_SLOWED: u8 = 1 << 6;
+const QUAL_ACOUSTIC: u16 = 1 << 0;
+const QUAL_LIVE: u16 = 1 << 1;
+const QUAL_REMIX: u16 = 1 << 2;
+const QUAL_INSTRUMENTAL: u16 = 1 << 3;
+const QUAL_KARAOKE: u16 = 1 << 4;
+const QUAL_SPED_UP: u16 = 1 << 5;
+const QUAL_SLOWED: u16 = 1 << 6;
+const QUAL_COVER: u16 = 1 << 7;
+const QUAL_SHORT: u16 = 1 << 8;
 
-/// Extract version qualifier flags (`acoustic`, `live`, `remix`, `instrumental`,
-/// `karaoke`, `sped up`, `slowed`) using ASCII word boundaries.
-fn version_qualifier_flags(text: &str) -> u8 {
-    let lower = text.to_ascii_lowercase();
-    let mut flags = 0u8;
+fn version_qualifier_flags(text: &str) -> u16 {
+    let lower = normalize_fullwidth_ascii(text).to_ascii_lowercase();
+    let mut flags = 0;
     let mut prev = "";
     for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
         if token.is_empty() {
@@ -1484,9 +1457,64 @@ fn version_qualifier_flags(text: &str) -> u8 {
             "karaoke" => flags |= QUAL_KARAOKE,
             "slowed" => flags |= QUAL_SLOWED,
             "up" if prev == "sped" => flags |= QUAL_SPED_UP,
+            "cover" | "covered" => flags |= QUAL_COVER,
+            "size" if prev == "tv" => flags |= QUAL_SHORT,
             _ => {}
         }
         prev = token;
+    }
+    flags
+}
+
+fn leading_annotation(text: &str) -> Option<(&str, &str)> {
+    let (open, close) = NOISE_BRACKETS
+        .into_iter()
+        .find(|&(open, _)| text.starts_with(open))?;
+    let end = find_matching_close(text, open, close)?;
+    let rest = text[end + close.len_utf8()..].trim_start();
+    (!rest.is_empty()).then_some((&text[open.len_utf8()..end], rest))
+}
+
+fn annotation_flags(content: &str) -> u16 {
+    let lower = content.trim().to_ascii_lowercase();
+    if TITLE_CREDIT_MARKERS
+        .iter()
+        .any(|marker| lower.starts_with(marker))
+    {
+        return 0;
+    }
+    version_qualifier_flags(content)
+}
+
+fn version_annotation_flags(title: &str) -> u16 {
+    let title = normalize_fullwidth_ascii(title);
+    let mut core = title.trim();
+    let mut flags = 0;
+    while let Some((content, rest)) = leading_annotation(core) {
+        flags |= annotation_flags(content);
+        core = rest;
+    }
+    while let Some((open, close)) = NOISE_BRACKETS
+        .into_iter()
+        .find(|&(_, close)| core.ends_with(close))
+    {
+        let Some(start) = find_matching_open(core, open, close) else {
+            break;
+        };
+        if start == 0 {
+            break;
+        }
+        let content = &core[start + open.len_utf8()..core.len() - close.len_utf8()];
+        flags |= annotation_flags(content);
+        core = core[..start].trim_end();
+    }
+    for sep in [" - ", " – ", " — "] {
+        if let Some((_, tail)) = core.rsplit_once(sep)
+            && is_version_or_video_suffix(tail)
+        {
+            flags |= version_qualifier_flags(tail);
+            break;
+        }
     }
     flags
 }
@@ -1495,11 +1523,11 @@ fn version_qualifier_flags(text: &str) -> u8 {
 /// absent from the query title, or lack a qualifier explicitly present in the query
 /// when the hit exposes `trackName`.
 fn has_version_mismatch(query_title: &str, hit: &LrclibHit) -> bool {
-    let query_flags = version_qualifier_flags(query_title);
+    let query_flags = version_annotation_flags(query_title);
     let mut hit_flags = hit
         .track_name
         .as_deref()
-        .map(version_qualifier_flags)
+        .map(version_annotation_flags)
         .unwrap_or(0);
     if hit.instrumental == Some(true) {
         hit_flags |= QUAL_INSTRUMENTAL;
@@ -1510,13 +1538,7 @@ fn has_version_mismatch(query_title: &str, hit: &LrclibHit) -> bool {
     hit.track_name.is_some() && (query_flags & !hit_flags) != 0
 }
 
-#[derive(Clone, Copy)]
-struct HitMatchCriteria<'a> {
-    title: &'a str,
-    accepted_artists: &'a [&'a str],
-    require_artist_match: bool,
-    prefer_primary_artist: &'a str,
-}
+type HitMatchCriteria<'a> = &'a [(&'a str, &'a str)];
 
 fn normalize_fullwidth_ascii(input: &str) -> String {
     input
@@ -1535,38 +1557,38 @@ fn is_version_bracket_content(content: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if is_noise_bracket_content(trimmed) {
+    if is_noise_bracket_content(trimmed) || version_qualifier_flags(trimmed) != 0 {
         return true;
     }
-    trimmed.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
-        matches!(
-            tok,
-            "acoustic"
-                | "live"
-                | "remix"
-                | "ver"
-                | "version"
-                | "mix"
-                | "remaster"
-                | "remastered"
-                | "edit"
-                | "short"
-                | "full"
-                | "karaoke"
-                | "instrumental"
-                | "sped"
-                | "slowed"
-                | "feat"
-                | "ft"
-                | "cover"
-                | "covered"
-        )
-    }) || trimmed.contains("tv size")
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "ver"
+                    | "version"
+                    | "mix"
+                    | "remaster"
+                    | "remastered"
+                    | "edit"
+                    | "short"
+                    | "full"
+                    | "feat"
+                    | "ft"
+            )
+        })
         || trimmed.contains("アニメ")
 }
 
-fn strip_trailing_version_brackets(input: &str) -> String {
-    let mut s = collapse_whitespace(&normalize_fullwidth_ascii(input));
+fn strip_title_annotations(input: &str) -> String {
+    let normalized = collapse_whitespace(&normalize_fullwidth_ascii(input));
+    let mut core = normalized.as_str();
+    while let Some((content, rest)) = leading_annotation(core)
+        && is_version_bracket_content(content)
+    {
+        core = rest;
+    }
+    let mut s = core.to_owned();
     loop {
         let Some(last) = s.chars().last() else {
             break;
@@ -1591,6 +1613,14 @@ fn strip_trailing_version_brackets(input: &str) -> String {
             None => break,
         }
     }
+    for sep in [" - ", " – ", " — "] {
+        if let Some((core, tail)) = s.rsplit_once(sep)
+            && !core.is_empty()
+            && is_version_or_video_suffix(tail)
+        {
+            return core.to_string();
+        }
+    }
     s
 }
 
@@ -1602,7 +1632,7 @@ fn normalize_compare_tokens(raw: &str) -> Vec<String> {
             for lc in ch.to_lowercase() {
                 cur.push(lc);
             }
-        } else if !cur.is_empty() {
+        } else if !matches!(ch, '\'' | '’') && !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
         }
     }
@@ -1613,41 +1643,30 @@ fn normalize_compare_tokens(raw: &str) -> Vec<String> {
 }
 
 fn title_matches(expected: &str, candidate: &str) -> bool {
-    let clean_exp = clean_track_title(expected);
-    let stripped_exp = strip_trailing_version_brackets(&clean_exp);
-    let exp_tokens = normalize_compare_tokens(&stripped_exp);
-    let exp_key = exp_tokens.concat();
-    if exp_key.is_empty() {
-        return true;
+    let expected = strip_title_annotations(&clean_track_title(expected));
+    let candidate = strip_title_annotations(&clean_track_title(candidate));
+    let expected_tokens = normalize_compare_tokens(&expected);
+    let candidate_tokens = normalize_compare_tokens(&candidate);
+    if expected_tokens.is_empty() {
+        return !expected.is_empty() && expected == candidate;
     }
-
-    let clean_cand = clean_track_title(candidate);
-    let stripped_cand = strip_trailing_version_brackets(&clean_cand);
-    let cand_tokens = normalize_compare_tokens(&stripped_cand);
-    let cand_key = cand_tokens.concat();
-    if cand_key.is_empty() {
-        return false;
-    }
-    if exp_key == cand_key || exp_tokens == cand_tokens {
-        return true;
-    }
-
-    let exp_chars = exp_key.chars().count();
-    let cand_chars = cand_key.chars().count();
-    if exp_chars <= 2 || cand_chars <= 2 {
-        return false;
-    }
-
-    let (shorter_tokens, longer_tokens) = if exp_tokens.len() <= cand_tokens.len() {
-        (&exp_tokens, &cand_tokens)
-    } else {
-        (&cand_tokens, &exp_tokens)
+    let compact = |s: &str| {
+        s.contains(['.', '-', '‐', '‑']) || s.chars().any(|c| !c.is_ascii() && c.is_alphanumeric())
     };
-    let min_chars = exp_chars.min(cand_chars);
-    let max_chars = exp_chars.max(cand_chars);
-    shorter_tokens.len() >= 2
-        && longer_tokens.starts_with(shorter_tokens)
-        && min_chars * 10 >= max_chars * 6
+    expected_tokens == candidate_tokens
+        || ((compact(&expected) || compact(&candidate))
+            && expected_tokens.concat() == candidate_tokens.concat())
+}
+
+fn artist_credits(name: &str) -> Vec<String> {
+    let name = normalize_fullwidth_ascii(name);
+    let main = strip_trailing_credit(&name).unwrap_or(name);
+    main.replace(" & ", ",")
+        .replace(" / ", ",")
+        .split([',', '×', '、'])
+        .map(|part| normalize_compare_tokens(part).concat())
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 fn artist_matches_single(expected: &str, candidate: &str) -> bool {
@@ -1656,57 +1675,42 @@ fn artist_matches_single(expected: &str, candidate: &str) -> bool {
     if is_generic_artist_name(&clean_exp) || is_generic_artist_name(&clean_cand) {
         return false;
     }
-    let exp_tokens = normalize_compare_tokens(&clean_exp);
-    let cand_tokens = normalize_compare_tokens(&clean_cand);
-    let exp_key = exp_tokens.concat();
-    let cand_key = cand_tokens.concat();
-    if exp_key.is_empty() || cand_key.is_empty() {
+    let mut expected = artist_credits(&clean_exp);
+    let mut candidate = artist_credits(&clean_cand);
+    if expected.is_empty() || candidate.is_empty() {
         return false;
     }
-    if exp_key == cand_key {
-        return true;
+    if expected.len() == 1 || candidate.len() == 1 {
+        return expected[0] == candidate[0];
     }
-    let (shorter_key, longer_key, shorter_tokens, longer_tokens) =
-        if exp_key.chars().count() <= cand_key.chars().count() {
-            (&exp_key, &cand_key, &exp_tokens, &cand_tokens)
-        } else {
-            (&cand_key, &exp_key, &cand_tokens, &exp_tokens)
-        };
-    let short_chars = shorter_key.chars().count();
-    let long_chars = longer_key.chars().count();
-    let has_non_ascii = shorter_key.chars().any(|c| !c.is_ascii());
-    if short_chars < 3 && !(has_non_ascii && short_chars >= 2) {
-        return false;
-    }
-    longer_tokens.starts_with(shorter_tokens)
-        || (short_chars * 10 >= long_chars * 6 && longer_key.contains(shorter_key.as_str()))
+    expected.sort_unstable();
+    candidate.sort_unstable();
+    expected == candidate
 }
 
-fn evaluate_artist_match(criteria: HitMatchCriteria<'_>, hit: &LrclibHit) -> Option<u8> {
-    if criteria.accepted_artists.is_empty() {
-        return Some(0);
-    }
-    let Some(hit_artist) = hit
+fn metadata_match_rank(criteria: HitMatchCriteria<'_>, hit: &LrclibHit) -> Option<u8> {
+    let hit_title = hit.track_name.as_deref().filter(|s| !s.trim().is_empty());
+    let hit_artist = hit
         .artist_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !is_generic_artist_name(s))
-    else {
-        return Some(1);
-    };
-    if !criteria.prefer_primary_artist.is_empty()
-        && artist_matches_single(criteria.prefer_primary_artist, hit_artist)
-    {
-        return Some(0);
-    }
-    if criteria
-        .accepted_artists
+        .filter(|s| !is_generic_artist_name(s));
+    criteria
         .iter()
-        .any(|acc| artist_matches_single(acc, hit_artist))
-    {
-        return Some(1);
-    }
-    (!criteria.require_artist_match).then_some(2)
+        .filter_map(|&(title, artist)| {
+            if !title.trim().is_empty() && hit_title.is_some_and(|name| !title_matches(title, name))
+            {
+                return None;
+            }
+            if is_generic_artist_name(artist) {
+                return Some(0);
+            }
+            match hit_artist {
+                Some(name) => artist_matches_single(artist, name).then_some(0),
+                None => Some(1),
+            }
+        })
+        .min()
 }
 
 /// Pick the best hit from a search response, preferring synced lyrics closest
@@ -1718,17 +1722,7 @@ fn pick_best_hit<'a>(
     query_title: &str,
     duration_secs: u64,
 ) -> Option<&'a LrclibHit> {
-    pick_best_hit_matching(
-        hits,
-        query_title,
-        duration_secs,
-        HitMatchCriteria {
-            title: query_title,
-            accepted_artists: &[],
-            require_artist_match: false,
-            prefer_primary_artist: "",
-        },
-    )
+    pick_best_hit_matching(hits, query_title, duration_secs, &[(query_title, "")])
 }
 
 fn pick_best_hit_matching<'a>(
@@ -1755,17 +1749,7 @@ fn pick_title_only_hit<'a>(
     query_title: &str,
     duration_secs: u64,
 ) -> Option<&'a LrclibHit> {
-    pick_title_only_hit_matching(
-        hits,
-        query_title,
-        duration_secs,
-        HitMatchCriteria {
-            title: query_title,
-            accepted_artists: &[],
-            require_artist_match: false,
-            prefer_primary_artist: "",
-        },
-    )
+    pick_title_only_hit_matching(hits, query_title, duration_secs, &[(query_title, "")])
 }
 
 fn pick_title_only_hit_matching<'a>(
@@ -1794,31 +1778,6 @@ fn pick_title_only_hit_matching<'a>(
         .map(|(hit, _)| hit)
 }
 
-fn lrclib_hit_score(
-    hit: &LrclibHit,
-    query_title: &str,
-    duration_secs: u64,
-    mid_tolerance_secs: f64,
-    max_tolerance_secs: f64,
-    allow_unknown_duration: bool,
-) -> Option<(u8, u64)> {
-    let (tier, _artist_rank, delta_ms) = lrclib_hit_score_matching(
-        hit,
-        query_title,
-        duration_secs,
-        mid_tolerance_secs,
-        max_tolerance_secs,
-        allow_unknown_duration,
-        HitMatchCriteria {
-            title: query_title,
-            accepted_artists: &[],
-            require_artist_match: false,
-            prefer_primary_artist: "",
-        },
-    )?;
-    Some((tier, delta_ms))
-}
-
 /// Deterministic ranking key `(tier, artist_rank, delta_ms)` for LRCLIB search hits:
 /// - Tier 0: usable synced + within ±2.5s
 /// - Tier 1: usable synced + within ±`mid_tolerance_secs`
@@ -1840,13 +1799,7 @@ fn lrclib_hit_score_matching(
     if has_version_mismatch(version_title, hit) {
         return None;
     }
-    if let Some(hit_title) = hit.track_name.as_deref().filter(|s| !s.trim().is_empty())
-        && !criteria.title.trim().is_empty()
-        && !title_matches(criteria.title, hit_title)
-    {
-        return None;
-    }
-    let artist_rank = evaluate_artist_match(criteria, hit)?;
+    let artist_rank = metadata_match_rank(criteria, hit)?;
 
     let is_synced = if has_usable_synced(hit) {
         true
@@ -2786,14 +2739,15 @@ mod tests {
             duration: Some(275.0),
             instrumental: Some(false),
         };
-        let criteria = HitMatchCriteria {
-            title: "炎",
-            accepted_artists: &["LiSA", "송제이 SongJ"],
-            require_artist_match: true,
-            prefer_primary_artist: "LiSA",
-        };
+        let criteria: HitMatchCriteria<'_> = &[("炎", "LiSA"), ("炎", "송제이 SongJ")];
         assert!(
-            pick_best_hit_matching(&[wrong_title, wrong_cjk_title, wrong_artist_same_title], "炎", 275, criteria).is_none()
+            pick_best_hit_matching(
+                &[wrong_title, wrong_cjk_title, wrong_artist_same_title],
+                "炎",
+                275,
+                criteria
+            )
+            .is_none()
         );
         let hits = [
             LrclibHit {
@@ -2847,6 +2801,255 @@ mod tests {
             .unwrap();
         assert!(bundle.lines.is_empty());
         assert!(bundle.plain.is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_skips_wrong_artist_get_and_accepts_cleaned_video_metadata() {
+        let wrong = serde_json::json!({
+            "trackName": "星の歌",
+            "artistName": "青空楽団",
+            "syncedLyrics": "[00:01.00]別の歌詞",
+            "duration": 200,
+        });
+        let right = serde_json::json!({
+            "trackName": "星の歌",
+            "artistName": "青空",
+            "plainLyrics": "正しい歌詞",
+            "duration": 200,
+        });
+        let base = testutil::spawn(vec![(200, wrong.to_string()), (200, right.to_string())]);
+
+        let bundle = client(&base)
+            .fetch_lyrics("id", "星の歌 (Official MV)", "青空 - Topic", 200_000)
+            .await
+            .unwrap();
+        assert_eq!(bundle.plain.as_deref(), Some("正しい歌詞"));
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_rejects_same_title_wrong_artist_on_title_only_search() {
+        for (title, artist, other_artist) in [
+            ("Star Song", "Daybreak", "Moonlight"),
+            ("星の歌", "青空", "夕空"),
+        ] {
+            let wrong = serde_json::json!([{
+                "trackName": title,
+                "artistName": other_artist,
+                "plainLyrics": "Different song",
+                "duration": 200,
+            }]);
+            let base = testutil::spawn(vec![
+                (404, String::new()),
+                (200, "[]".to_string()),
+                (200, wrong.to_string()),
+            ]);
+
+            let bundle = client(&base)
+                .fetch_lyrics("id", title, artist, 200_000)
+                .await
+                .unwrap();
+            assert!(bundle.lines.is_empty());
+            assert!(bundle.plain.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_keeps_title_and_artist_pairs_together() {
+        let wrong = serde_json::json!({
+            "trackName": "Star Song",
+            "artistName": "Moonlight",
+            "plainLyrics": "Uploader's unrelated song",
+        });
+        let right = serde_json::json!({
+            "trackName": "Star Song",
+            "artistName": "Live",
+            "plainLyrics": "Embedded artist's song",
+        });
+        let base = testutil::spawn(vec![(200, wrong.to_string()), (200, right.to_string())]);
+        let bundle = client(&base)
+            .fetch_lyrics("id", "Live - Star Song", "Moonlight", 0)
+            .await
+            .unwrap();
+        assert_eq!(bundle.plain.as_deref(), Some("Embedded artist's song"));
+
+        let exact = serde_json::json!({
+            "trackName": "Star Song - A Letter",
+            "artistName": "Moonlight",
+            "plainLyrics": "Lyrics for the title with a dash",
+        });
+        let base = testutil::spawn(vec![(200, exact.to_string())]);
+        let bundle = client(&base)
+            .fetch_lyrics("id", "Star Song - A Letter", "Moonlight", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            bundle.plain.as_deref(),
+            Some("Lyrics for the title with a dash")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_keeps_distinct_titles_and_versions_out_of_search_results() {
+        for (title, artist) in [
+            ("Star Song Again", "Daybreak"),
+            ("Star Song (ＴＶ Ｓｉｚｅ)", "Daybreak"),
+            ("Star Song (Cover)", "Daybreak"),
+            ("Star Song", "Daybreak Collective"),
+        ] {
+            let search = serde_json::json!([
+                {
+                    "trackName": title,
+                    "artistName": artist,
+                    "syncedLyrics": "[00:01.00]Wrong lyrics",
+                    "duration": 200,
+                },
+                {
+                    "trackName": "Ｓｔａｒ Ｓｏｎｇ（Ｏｆｆｉｃｉａｌ ＭＶ）",
+                    "artistName": "Ｄａｙｂｒｅａｋ feat. Morning",
+                    "plainLyrics": "Studio lyrics",
+                    "duration": 200,
+                },
+            ]);
+            let base = testutil::spawn(vec![(404, String::new()), (200, search.to_string())]);
+
+            let bundle = client(&base)
+                .fetch_lyrics("id", "Star Song", "Daybreak", 200_000)
+                .await
+                .unwrap();
+            assert_eq!(
+                bundle.plain.as_deref(),
+                Some("Studio lyrics"),
+                "{title} / {artist}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_keeps_subtitles_paired_with_their_original_artist() {
+        let hits = serde_json::json!([
+            {"trackName":"A Letter", "artistName":"Moonlight", "syncedLyrics":"[00:01.00]Other", "duration":200},
+            {"trackName":"Star Song - A Letter", "artistName":"Moonlight", "plainLyrics":"Correct", "duration":200}
+        ]);
+        let base = testutil::spawn(vec![
+            (404, String::new()),
+            (404, String::new()),
+            (200, hits.to_string()),
+            (200, hits.to_string()),
+        ]);
+        let found = client(&base)
+            .fetch_lyrics("id", "Star Song - A Letter", "Moonlight", 200_000)
+            .await
+            .unwrap();
+        assert_eq!(found.plain.as_deref(), Some("Correct"));
+    }
+
+    #[test]
+    fn artist_credits_allow_reordered_collaborators_but_not_unrelated_acts() {
+        for candidate in [
+            "Daybreak feat Morning",
+            "Daybreak featuring Morning",
+            "Daybreak ft Morning",
+            "Daybreak & Morning",
+        ] {
+            assert!(artist_matches_single("Daybreak", candidate), "{candidate}");
+        }
+        assert!(artist_matches_single("Daybreak, Morning", "Daybreak"));
+        assert!(artist_matches_single(
+            "Daybreak, Morning",
+            "Morning & Daybreak"
+        ));
+        assert!(artist_matches_single("夕空 × 朝日", "朝日 / 夕空"));
+        assert!(!artist_matches_single("Daybreak", "Daybreak Collective"));
+        assert!(!artist_matches_single(
+            "Daybreak feat. Morning",
+            "Night feat. Morning"
+        ));
+        assert!(!artist_matches_single(
+            "Daybreak, Morning",
+            "Daybreak, Night"
+        ));
+        assert!(!artist_matches_single("AC/DC", "AC"));
+    }
+
+    #[test]
+    fn version_tags_at_either_end_retain_the_song_identity() {
+        for (name, kind) in [
+            ("【Cover】星の歌", QUAL_COVER),
+            ("[TV Size] 星の歌", QUAL_SHORT),
+            ("[Official MV] [Live] Star Song", QUAL_LIVE),
+            ("【Instrumental】星の歌", QUAL_INSTRUMENTAL),
+            ("Star Song - Live at Tokyo Dome", QUAL_LIVE),
+            ("Star Song - Acoustic Session", QUAL_ACOUSTIC),
+            ("Star Song - Cover by Alice", QUAL_COVER),
+        ] {
+            assert_eq!(version_annotation_flags(name), kind, "{name}");
+        }
+        assert!(title_matches(
+            "[Live] Star Song",
+            "Star Song - Live at Tokyo Dome"
+        ));
+        assert_eq!(version_annotation_flags("Artist - Live Forever"), 0);
+        assert_eq!(version_annotation_flags("Live and Let Live"), 0);
+    }
+
+    #[test]
+    fn title_separators_allow_initials_hyphens_and_mixed_scripts() {
+        for (title, candidate) in [
+            ("U.S.A.", "USA"),
+            ("Anti-Hero", "Antihero"),
+            ("366日", "366 日"),
+        ] {
+            assert!(title_matches(title, candidate), "{title}");
+            assert!(title_matches(candidate, title), "{candidate}");
+        }
+        assert!(!title_matches("Star Song", "Star Song Again"));
+        assert!(!title_matches("A Part", "Apart"));
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_accepts_equivalent_live_version_labels() {
+        let hit = serde_json::json!({
+            "trackName": "Star Song - Live",
+            "artistName": "Daybreak",
+            "plainLyrics": "Live lyrics",
+        });
+        let base = testutil::spawn(vec![(200, hit.to_string())]);
+        let bundle = client(&base)
+            .fetch_lyrics("id", "Star Song (Ｌｉｖｅ)", "Daybreak", 200_000)
+            .await
+            .unwrap();
+        assert_eq!(bundle.plain.as_deref(), Some("Live lyrics"));
+    }
+
+    #[tokio::test]
+    async fn fetch_lyrics_ovh_skips_explicit_lyric_changing_versions() {
+        let base = testutil::spawn(vec![(
+            200,
+            serde_json::json!({ "lyrics": "Studio lyrics" }).to_string(),
+        )]);
+        let cli = LyricsClient::new(reqwest::Client::new()).with_lyrics_ovh_base_url(base);
+
+        for title in [
+            "Star Song (Cover)",
+            "星の歌【ＴＶ Ｓｉｚｅ】",
+            "星の歌 (Instrumental)",
+            "【Cover】星の歌",
+            "[TV Size] 星の歌",
+            "Star Song - Cover by Alice",
+        ] {
+            assert!(
+                cli.fetch_lyrics_ovh("id", title, "Daybreak")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let bundle = cli
+            .fetch_lyrics_ovh("id", "Live Forever (Official Video)", "Daybreak")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bundle.plain.as_deref(), Some("Studio lyrics"));
     }
 
     #[test]

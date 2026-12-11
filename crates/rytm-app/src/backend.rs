@@ -1749,7 +1749,7 @@ impl LiveBackend {
                         self.inner.audio.set_sleep_fade_gain(1.0);
                         self.emit_ws(WsEvent::Toast {
                             level: "info".to_string(),
-                            message: "Sleep timer paused playback at end of track.".to_string(),
+                            message: self.sleep_timer_message(true).to_owned(),
                         });
                     }
                     if is_synced_cinema {
@@ -1838,10 +1838,19 @@ impl LiveBackend {
                 self.emit_ws(WsEvent::SleepTimer(self.compute_sleep_status()));
                 self.emit_ws(WsEvent::Toast {
                     level: "info".to_string(),
-                    message: "Sleep timer paused playback.".to_string(),
+                    message: self.sleep_timer_message(false).to_owned(),
                 });
             }
             None => {}
+        }
+    }
+
+    fn sleep_timer_message(&self, at_end: bool) -> &'static str {
+        match (self.resolved_locale(), at_end) {
+            (Locale::Ja, true) => "曲が終わったので、スリープタイマーで一時停止しました。",
+            (Locale::Ja, false) => "スリープタイマーで一時停止しました。",
+            (Locale::En, true) => "Sleep timer paused playback at end of track.",
+            (Locale::En, false) => "Sleep timer paused playback.",
         }
     }
 
@@ -1927,6 +1936,10 @@ impl LiveBackend {
     }
 
     fn handle_gapless_promotions(&self) -> bool {
+        self.apply_gapless_promotions(&mut self.inner.gapless_state.lock())
+    }
+
+    fn apply_gapless_promotions(&self, state: &mut GaplessState) -> bool {
         let promotions = self.inner.audio.drain_promotions();
         if promotions.is_empty() {
             return false;
@@ -1940,6 +1953,7 @@ impl LiveBackend {
                 if player.snapshot.axis != AppAxis::Music && !allow_music {
                     continue;
                 }
+                let was_paused = player.snapshot.status == PlaybackStatus::Paused;
                 let prev = player.snapshot.current_track.clone();
                 let outcome = player.next();
                 if outcome != Advance::Stopped {
@@ -1958,7 +1972,7 @@ impl LiveBackend {
                         player.snapshot.codec_info = promo.codec_info.clone();
                     }
                     player.snapshot.position_ms = 0;
-                    player.snapshot.status = if sleep_triggered {
+                    player.snapshot.status = if sleep_triggered || was_paused {
                         PlaybackStatus::Paused
                     } else {
                         PlaybackStatus::Playing
@@ -1974,14 +1988,15 @@ impl LiveBackend {
                 self.inner.audio.set_sleep_fade_gain(1.0);
                 self.emit_ws(WsEvent::Toast {
                     level: "info".to_string(),
-                    message: "Sleep timer paused playback at end of track.".to_string(),
+                    message: self.sleep_timer_message(true).to_owned(),
                 });
             }
 
             if let Some(prev) = prev_track {
                 self.record_listen_duration(&prev, prev.duration_ms);
             }
-            self.reset_gapless_tracking();
+            self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
+            state.reset();
 
             if outcome != Advance::Stopped {
                 if let Some(mut track) = next_track {
@@ -2149,10 +2164,14 @@ impl LiveBackend {
         true
     }
 
-    fn reset_gapless_tracking(&self) {
-        let mut guard = self.inner.gapless_state.lock();
+    fn edit_music_queue<T>(&self, edit: impl FnOnce(&mut PlayerEngineState) -> T) -> T {
+        let mut state = self.inner.gapless_state.lock();
+        self.inner.audio.cancel_next();
+        // A promotion that beat cancellation belongs to the pre-edit queue order.
+        self.apply_gapless_promotions(&mut state);
         self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
-        guard.reset();
+        state.reset();
+        edit(&mut self.inner.player.write())
     }
 
     fn invalidate_gapless_standby(&self) {
@@ -2363,7 +2382,7 @@ impl LiveBackend {
             self.emit_ws(WsEvent::State(snap));
             self.emit_ws(WsEvent::Toast {
                 level: "info".to_string(),
-                message: "Sleep timer paused playback at end of track.".to_string(),
+                message: self.sleep_timer_message(true).to_owned(),
             });
             return;
         }
@@ -3392,13 +3411,32 @@ impl LiveBackend {
         self.spawn_single_pass_analysis(track_id, playback_epoch, duration_hint_ms, path);
     }
 
+    fn cached_lyrics(&self, track_id: &str) -> Option<LyricsBundle> {
+        let db = &self.inner.db;
+        let mut bundle = db
+            .get_cached_lyrics(&lyrics_cache_key(track_id))
+            .ok()?
+            .or_else(|| {
+                // Only video-ID matches are independent of the pre-v5 title/artist matcher.
+                db.get_cached_lyrics(&format!("v4:{track_id}"))
+                    .ok()?
+                    .filter(|b| {
+                        matches!(
+                            b.source.as_str(),
+                            "ytmusic" | "ytmusic:synced" | "youtube:captions"
+                        )
+                    })
+            })?;
+        bundle.sanitize();
+        bundle.track_id = track_id.to_owned();
+        bundle_has_lyrics(&bundle).then_some(bundle)
+    }
+
     fn enrich_cached_lyrics_with_envelope(&self, track_id: &str, envelope: &VocalEnvelope) {
-        let cache_key = lyrics_cache_key(track_id);
-        let Ok(Some(mut bundle)) = self.inner.db.get_cached_lyrics(&cache_key) else {
+        let Some(mut bundle) = self.cached_lyrics(track_id) else {
             return;
         };
-        bundle.sanitize();
-        if !bundle_has_lyrics(&bundle) || !bundle_needs_vocal_map(&bundle) {
+        if !bundle_needs_vocal_map(&bundle) {
             return;
         }
         if !rytm_audio::vocal_map::apply_vocal_map_to_lyrics(&mut bundle, envelope) {
@@ -3406,9 +3444,8 @@ impl LiveBackend {
         }
         bundle.sanitize();
         let mut cached_bundle = bundle.clone();
-        cached_bundle.track_id = cache_key;
+        cached_bundle.track_id = lyrics_cache_key(track_id);
         let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
-        bundle.track_id = track_id.to_string();
         self.emit_ws(WsEvent::LyricsUpdated(bundle));
     }
 
@@ -3549,13 +3586,8 @@ impl LiveBackend {
     }
 
     fn maybe_enrich_cached_lyrics_with_vocal_map(&self, track_id: String) {
-        let cache_key = lyrics_cache_key(&track_id);
-        if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
-            cached.sanitize();
-            if bundle_has_lyrics(&cached) {
-                cached.track_id = track_id.clone();
-                self.spawn_vocal_lyric_map_if_ready(track_id, cached);
-            }
+        if let Some(cached) = self.cached_lyrics(&track_id) {
+            self.spawn_vocal_lyric_map_if_ready(track_id, cached);
         }
     }
 
@@ -4467,45 +4499,83 @@ impl LiveBackend {
         Ok(segments)
     }
 
-    async fn try_autoplay_radio(&self, seed_id: Option<String>) -> Option<Track> {
-        let seed = seed_id?;
-        let mut radio_tracks = self.innertube().music_radio(&seed).await.ok()?;
-        self.filter_unplayable_tracks(&mut radio_tracks);
-        let first_new = {
-            let mut player = self.inner.player.write();
-            let existing: HashSet<String> = player
-                .snapshot
-                .queue
-                .items
-                .iter()
-                .map(|t| t.id.clone())
-                .collect();
-            let mut fresh: Vec<Track> = radio_tracks
-                .into_iter()
-                .filter(|t| !existing.contains(&t.id))
-                .collect();
-            self.hydrate_tracks(&mut fresh);
-            if fresh.is_empty() {
-                None
-            } else {
-                for t in fresh {
-                    player.enqueue(t);
-                }
-                if player.next() == Advance::Advanced {
-                    player.snapshot.current_track.clone()
-                } else {
-                    None
-                }
+    async fn finish_music_queue(&self, music_axis: bool) {
+        let play_gen = self.inner.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner.audio.stop();
+        *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
+        *self.inner.audio_media_id.write() = None;
+        if music_axis {
+            *self.inner.video_mode.write() = None;
+        }
+        self.stop_waveform_pipeline();
+        let (seed, queue_gen) = {
+            let player = self.inner.player.read();
+            let Some(track) = player.snapshot.current_track.as_ref() else {
+                return;
+            };
+            if !player.snapshot.queue.autoplay_radio
+                || track.source == MediaSource::Local
+                || player.snapshot.status != PlaybackStatus::Stopped
+            {
+                return;
             }
+            (
+                track.id.clone(),
+                self.inner.gapless_generation.load(Ordering::Acquire),
+            )
         };
-        if let Some(ref track) = first_new {
-            self.persist_queue_best_effort();
+        self.emit_ws(WsEvent::State(self.current_snapshot()));
+        let Ok(mut radio_tracks) = self.innertube().music_radio(&seed).await else {
+            return;
+        };
+        self.filter_unplayable_tracks(&mut radio_tracks);
+        if let Some(track) = self.accept_radio_tracks(&seed, play_gen, queue_gen, radio_tracks) {
             self.emit_ws(WsEvent::Toast {
                 level: "info".to_string(),
-                message: format!("Autoplay Radio: {}", track.title),
+                message: match self.resolved_locale() {
+                    Locale::Ja => format!("ラジオで「{}」を自動再生します", track.title),
+                    Locale::En => format!("Playing {} from radio", track.title),
+                },
             });
+            self.start_music_track(track, Some(0)).await;
         }
-        first_new
+    }
+
+    fn accept_radio_tracks(
+        &self,
+        seed: &str,
+        play_gen: u64,
+        queue_gen: u64,
+        mut radio_tracks: Vec<Track>,
+    ) -> Option<Track> {
+        self.hydrate_tracks(&mut radio_tracks);
+        let mut player = self.inner.player.write();
+        if self.inner.play_generation.load(Ordering::Acquire) != play_gen
+            || self.inner.gapless_generation.load(Ordering::Acquire) != queue_gen
+            || player.snapshot.status != PlaybackStatus::Stopped
+            || !player.snapshot.queue.autoplay_radio
+            || player.snapshot.current_track.as_ref()?.id != seed
+        {
+            return None;
+        }
+        let mut existing: HashSet<_> = player
+            .snapshot
+            .queue
+            .items
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        radio_tracks.retain(|track| existing.insert(track.id.clone()));
+        if radio_tracks.is_empty() {
+            return None;
+        }
+        for track in radio_tracks {
+            player.enqueue(track);
+        }
+        if player.next() != Advance::Advanced {
+            return None;
+        }
+        player.snapshot.current_track.clone()
     }
 
     async fn restart_or_start_track(&self, track: Track) {
@@ -4547,14 +4617,12 @@ impl LiveBackend {
         self.reset_music_recovery();
         self.invalidate_gapless_standby();
 
-        let (outcome, next_track, seed_id, autoplay_radio, is_music_axis) = {
+        let (outcome, next_track, is_music_axis) = {
             let mut player = self.inner.player.write();
-            let seed_id = player.snapshot.current_track.as_ref().map(|t| t.id.clone());
-            let autoplay = player.snapshot.queue.autoplay_radio;
             let is_music = player.snapshot.axis == AppAxis::Music;
             let outcome = player.next();
             let current = player.snapshot.current_track.clone();
-            (outcome, current, seed_id, autoplay, is_music)
+            (outcome, current, is_music)
         };
 
         match outcome {
@@ -4568,22 +4636,7 @@ impl LiveBackend {
                     self.start_music_track(track, Some(0)).await;
                 }
             }
-            Advance::Stopped => {
-                if autoplay_radio {
-                    if let Some(track) = self.try_autoplay_radio(seed_id).await {
-                        self.start_music_track(track, Some(0)).await;
-                        let snap = self.current_snapshot();
-                        self.emit_ws(WsEvent::State(snap.clone()));
-                        return Ok(snap);
-                    }
-                }
-                self.inner.audio.stop();
-                *self.inner.audio_media_id.write() = None;
-                self.stop_waveform_pipeline();
-                if is_music_axis {
-                    *self.inner.video_mode.write() = None;
-                }
-            }
+            Advance::Stopped => self.finish_music_queue(is_music_axis).await,
         }
 
         self.persist_queue_best_effort();
@@ -4620,13 +4673,7 @@ impl LiveBackend {
             .store(false, Ordering::Release);
         self.invalidate_gapless_standby();
 
-        let (outcome, seed_id, autoplay_radio) = {
-            let mut player = self.inner.player.write();
-            let seed_id = player.snapshot.current_track.as_ref().map(|t| t.id.clone());
-            let autoplay = player.snapshot.queue.autoplay_radio;
-            let outcome = player.advance_next_user();
-            (outcome, seed_id, autoplay)
-        };
+        let outcome = self.inner.player.write().advance_next_user();
 
         match outcome {
             NextOutcome::Restarted(track) => {
@@ -4635,28 +4682,7 @@ impl LiveBackend {
             NextOutcome::Advanced(track) => {
                 self.start_music_track(track, Some(0)).await;
             }
-            NextOutcome::Stopped => {
-                if autoplay_radio {
-                    if let Some(track) = self.try_autoplay_radio(seed_id).await {
-                        self.start_music_track(track, Some(0)).await;
-                        let snap = self.current_snapshot();
-                        self.emit_ws(WsEvent::State(snap.clone()));
-                        return Ok(snap);
-                    }
-                }
-                self.inner
-                    .consecutive_skip_failures
-                    .store(0, Ordering::Release);
-                self.inner
-                    .pending_pause_while_loading
-                    .store(false, Ordering::Release);
-                self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
-                self.inner.audio.stop();
-                *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-                *self.inner.audio_media_id.write() = None;
-                *self.inner.video_mode.write() = None;
-                self.stop_waveform_pipeline();
-            }
+            NextOutcome::Stopped => self.finish_music_queue(true).await,
         }
 
         self.persist_queue_best_effort();
@@ -6804,8 +6830,7 @@ impl RytmBackend for LiveBackend {
                 )
             };
             if request.append_queue == Some(true) && has_current {
-                self.inner.player.write().enqueue(track);
-                self.invalidate_gapless_standby();
+                self.edit_music_queue(|player| player.enqueue(track));
                 self.persist_queue_best_effort();
                 let snap = self.current_snapshot();
                 self.emit_ws(WsEvent::State(snap.clone()));
@@ -7234,10 +7259,7 @@ impl RytmBackend for LiveBackend {
     fn enqueue(&self, mut request: EnqueueRequest) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
             self.hydrate_tracks(&mut request.tracks);
-            let mut play_first: Option<Track> = None;
-
-            {
-                let mut player = self.inner.player.write();
+            let play_first = self.edit_music_queue(|player| {
                 if let Some(shuffle) = request.shuffle {
                     player.set_shuffle(shuffle);
                 }
@@ -7247,20 +7269,14 @@ impl RytmBackend for LiveBackend {
                 if let Some(autoplay) = request.autoplay_radio {
                     player.set_autoplay_radio(autoplay);
                 }
-                if !request.tracks.is_empty() {
-                    if request.play_now == Some(true) {
-                        play_first = player.replace_queue(request.tracks, 0);
-                    } else {
-                        for t in request.tracks {
-                            player.enqueue(t);
-                        }
-                    }
+                if request.play_now == Some(true) && !request.tracks.is_empty() {
+                    return player.replace_queue(request.tracks, 0);
                 }
-            }
-
-            if play_first.is_none() {
-                self.invalidate_gapless_standby();
-            }
+                for track in request.tracks {
+                    player.enqueue(track);
+                }
+                None
+            });
 
             if let Some(track) = play_first {
                 self.inner
@@ -7283,8 +7299,7 @@ impl RytmBackend for LiveBackend {
     fn play_next(&self, mut track: Track) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
             self.hydrate_tracks(std::slice::from_mut(&mut track));
-            self.inner.player.write().enqueue_next(track);
-            self.invalidate_gapless_standby();
+            self.edit_music_queue(|player| player.enqueue_next(track));
             self.persist_queue_best_effort();
             let snap = self.current_snapshot();
             let queue = snap.queue.clone();
@@ -7299,20 +7314,15 @@ impl RytmBackend for LiveBackend {
         to_index: usize,
     ) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            let ok = self
-                .inner
-                .player
-                .write()
-                .reorder_queue(from_index, to_index);
-            if !ok {
-                let len = self.inner.player.read().queue_len();
-                if from_index >= len || to_index >= len {
-                    return Err(BackendError::bad_request(format!(
-                        "queue reorder out of range: {from_index} -> {to_index} (len {len})"
-                    )));
-                }
+            let (ok, len) = self.edit_music_queue(|player| {
+                let ok = player.reorder_queue(from_index, to_index);
+                (ok, player.queue_len())
+            });
+            if !ok && (from_index >= len || to_index >= len) {
+                return Err(BackendError::bad_request(format!(
+                    "queue reorder out of range: {from_index} -> {to_index} (len {len})"
+                )));
             }
-            self.invalidate_gapless_standby();
             self.persist_queue_best_effort();
             let snap = self.current_snapshot();
             let queue = snap.queue.clone();
@@ -7323,45 +7333,45 @@ impl RytmBackend for LiveBackend {
 
     fn remove_queue_item(&self, index: usize) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            let (removed, was_current, axis, prev_status, mut replacement) = {
-                let mut player = self.inner.player.write();
-                let axis = player.snapshot.axis;
-                let prev_status = player.snapshot.status.clone();
-                let prev_pos = player.snapshot.position_ms;
-                let prev_dur = player.snapshot.duration_ms;
-                let prev_ab = player.snapshot.ab_loop;
-                let has_video = player.snapshot.current_video.is_some();
-                let was_cur = player.current_index() == Some(index);
-                let ok = player.remove_queue_item(index);
-                if ok && axis == AppAxis::YouTube && has_video {
-                    player.snapshot.status = prev_status.clone();
-                    player.snapshot.position_ms = prev_pos;
-                    player.snapshot.duration_ms = prev_dur;
-                    player.snapshot.ab_loop = prev_ab;
-                } else if ok && was_cur && axis == AppAxis::Music {
-                    if !matches!(
-                        prev_status,
-                        PlaybackStatus::Playing | PlaybackStatus::Loading
-                    ) {
-                        if player.snapshot.current_track.is_some()
+            let (removed, was_current, music_selected, prev_status, mut replacement) = self
+                .edit_music_queue(|player| {
+                    let music_selected = player.snapshot.axis == AppAxis::Music
+                        || player.snapshot.current_video.is_none();
+                    let prev_status = player.snapshot.status.clone();
+                    let prev_pos = player.snapshot.position_ms;
+                    let prev_dur = player.snapshot.duration_ms;
+                    let prev_ab = player.snapshot.ab_loop;
+                    let was_cur = player.current_index() == Some(index);
+                    let ok = player.remove_queue_item(index);
+                    if ok && !music_selected {
+                        player.snapshot.status = prev_status.clone();
+                        player.snapshot.position_ms = prev_pos;
+                        player.snapshot.duration_ms = prev_dur;
+                        player.snapshot.ab_loop = prev_ab;
+                    } else if ok
+                        && was_cur
+                        && !matches!(
+                            prev_status,
+                            PlaybackStatus::Playing | PlaybackStatus::Loading
+                        )
+                    {
+                        player.snapshot.status = if player.snapshot.current_track.is_some()
                             && prev_status == PlaybackStatus::Paused
                         {
-                            player.snapshot.status = PlaybackStatus::Paused;
+                            PlaybackStatus::Paused
                         } else {
-                            player.snapshot.status = PlaybackStatus::Stopped;
-                        }
+                            PlaybackStatus::Stopped
+                        };
                     }
-                }
-                let next_track = player.snapshot.current_track.clone();
-                (ok, was_cur, axis, prev_status, next_track)
-            };
+                    let next_track = player.snapshot.current_track.clone();
+                    (ok, was_cur, music_selected, prev_status, next_track)
+                });
             if !removed {
                 return Err(BackendError::bad_request(format!(
                     "queue index {index} out of range"
                 )));
             }
-            self.invalidate_gapless_standby();
-            if was_current && axis == AppAxis::Music {
+            if was_current && music_selected {
                 let was_active = matches!(
                     prev_status,
                     PlaybackStatus::Playing | PlaybackStatus::Loading
@@ -7401,30 +7411,26 @@ impl RytmBackend for LiveBackend {
 
     fn clear_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            self.invalidate_gapless_standby();
-
-            let axis = {
-                let mut player = self.inner.player.write();
-                let axis = player.snapshot.axis;
-                let has_video = player.snapshot.current_video.is_some();
+            let music_selected = self.edit_music_queue(|player| {
+                let music_selected = player.snapshot.axis == AppAxis::Music
+                    || player.snapshot.current_video.is_none();
                 let prev_status = player.snapshot.status.clone();
                 let prev_pos = player.snapshot.position_ms;
                 let prev_dur = player.snapshot.duration_ms;
                 let prev_ab = player.snapshot.ab_loop;
                 player.clear_queue();
-                if axis == AppAxis::Music {
+                if music_selected {
                     self.bump_sync_epoch();
-                }
-                if axis == AppAxis::YouTube && has_video {
+                } else {
                     player.snapshot.status = prev_status;
                     player.snapshot.position_ms = prev_pos;
                     player.snapshot.duration_ms = prev_dur;
                     player.snapshot.ab_loop = prev_ab;
                 }
-                axis
-            };
+                music_selected
+            });
 
-            if axis == AppAxis::Music {
+            if music_selected {
                 self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
                 self.reset_music_recovery();
                 self.inner
@@ -7810,7 +7816,11 @@ impl RytmBackend for LiveBackend {
                 self.inner.audio.set_sleep_fade_gain(1.0);
                 self.emit_ws(WsEvent::Toast {
                     level: "info".to_string(),
-                    message: "Sleep timer paused playback at end of video.".to_string(),
+                    message: match self.resolved_locale() {
+                        Locale::Ja => "動画が終わったので、スリープタイマーで一時停止しました。",
+                        Locale::En => "Sleep timer paused playback at end of video.",
+                    }
+                    .to_owned(),
                 });
             }
 
@@ -7988,20 +7998,15 @@ impl RytmBackend for LiveBackend {
         duration_ms: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
         Box::pin(async move {
-            let cache_key = lyrics_cache_key(&id);
-            if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
-                cached.sanitize();
-                if bundle_has_lyrics(&cached) {
-                    cached.track_id = id.clone();
-                    if self.apply_cached_vocal_if_ready(&id, &mut cached) {
-                        let mut updated_cache = cached.clone();
-                        updated_cache.track_id = cache_key;
-                        let _ = self.inner.db.put_cached_lyrics(&updated_cache);
-                    } else {
-                        self.spawn_vocal_lyric_map_if_ready(id, cached.clone());
-                    }
-                    return Ok(cached);
+            if let Some(mut cached) = self.cached_lyrics(&id) {
+                if self.apply_cached_vocal_if_ready(&id, &mut cached) {
+                    let mut updated_cache = cached.clone();
+                    updated_cache.track_id = lyrics_cache_key(&id);
+                    let _ = self.inner.db.put_cached_lyrics(&updated_cache);
+                } else {
+                    self.spawn_vocal_lyric_map_if_ready(id, cached.clone());
                 }
+                return Ok(cached);
             }
 
             let fallback = self
@@ -8042,7 +8047,7 @@ impl RytmBackend for LiveBackend {
             if bundle_has_lyrics(&bundle) {
                 let _ = self.apply_cached_vocal_if_ready(&id, &mut bundle);
                 let mut cached_bundle = bundle.clone();
-                cached_bundle.track_id = cache_key;
+                cached_bundle.track_id = lyrics_cache_key(&id);
                 let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
                 self.spawn_vocal_lyric_map_if_ready(id, bundle.clone());
             }
@@ -9938,7 +9943,7 @@ fn bundle_has_lyrics(bundle: &LyricsBundle) -> bool {
 }
 
 fn lyrics_cache_key(track_id: &str) -> String {
-    format!("v4:{track_id}")
+    format!("v5:{track_id}")
 }
 
 fn preferred_lyrics_caption_langs(title: &str, artist: &str, app_locale: &str) -> Vec<String> {
@@ -11485,6 +11490,109 @@ mod tests {
         metrics.position_ms = 18_500;
         assert_eq!(state.observe("second", &metrics, false, at(50)), None);
         assert_eq!(state.observe("second", &metrics, false, at(58)), None);
+    }
+
+    #[cfg(feature = "rustyoutube")]
+    async fn start_muted_wav_queue() -> (PathBuf, LiveBackend, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rytm-wav-queue-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .unwrap();
+        backend.inner.config.write().audio_engine = "native".into();
+        backend.inner.audio.set_muted(true);
+        let path = dir.join("queue.wav");
+        write_test_wav(&path);
+        let tracks = ["first", "second", "third"]
+            .into_iter()
+            .map(|id| Track {
+                id: id.into(),
+                source: MediaSource::Local,
+                local_path: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .collect();
+        backend
+            .enqueue(EnqueueRequest {
+                tracks,
+                play_now: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        (dir, backend, path)
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn queue_reorder_keeps_the_standby_track_that_already_started() {
+        let (dir, backend, path) = start_muted_wav_queue().await;
+        backend
+            .inner
+            .audio
+            .prepare_next_with_id(
+                AudioInput::File(path),
+                1_000,
+                "Local · WAV".into(),
+                None,
+                Some("second".into()),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.inner.audio.standby_health().present {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("audio engine should promote the standby track");
+
+        backend.pause().await.unwrap();
+        backend.reorder_queue(1, 2).await.unwrap();
+        assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
+        backend.ticker_step(1).await;
+        let snap = backend.current_snapshot();
+        assert!(backend.inner.audio.is_carrying("second"));
+        assert_eq!(snap.queue.current_index, Some(2));
+        assert_eq!(snap.current_track.unwrap().id, "second");
+
+        backend.stop_playback();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn editing_background_music_queue_updates_native_audio() {
+        let (dir, backend, _) = start_muted_wav_queue().await;
+        backend.switch_axis(AppAxis::YouTube).await.unwrap();
+        assert!(backend.inner.audio.is_carrying("first"));
+
+        backend.remove_queue_item(0).await.unwrap();
+        assert!(backend.inner.audio.is_carrying("second"));
+        assert_eq!(backend.current_snapshot().axis, AppAxis::YouTube);
+
+        backend.pause().await.unwrap();
+        backend.remove_queue_item(0).await.unwrap();
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Paused);
+        assert_eq!(snap.current_track.unwrap().id, "third");
+        assert!(!backend.inner.audio.is_carrying("second"));
+
+        backend.resume().await.unwrap();
+        assert!(backend.inner.audio.is_carrying("third"));
+        let queue = backend.clear_queue().await.unwrap();
+        assert!(queue.items.is_empty());
+        assert_eq!(
+            backend.inner.audio.snapshot_metrics().status,
+            PlaybackStatus::Stopped
+        );
+        assert!(!backend.inner.audio.is_carrying("third"));
+
+        backend.stop_playback();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -13222,6 +13330,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn radio_reply_respects_changes_made_while_waiting_for_recommendations() {
+        let (dir, backend) = security_test_backend();
+        {
+            let mut player = backend.inner.player.write();
+            player.play_track(fallback_track("seed"));
+            player.set_autoplay_radio(true);
+            assert_eq!(player.next(), Advance::Stopped);
+        }
+        let play_gen = backend.inner.play_generation.load(Ordering::Acquire);
+        let queue_gen = backend.inner.gapless_generation.load(Ordering::Acquire);
+        let reply = || vec![fallback_track("radio")];
+        backend
+            .enqueue(EnqueueRequest {
+                tracks: vec![fallback_track("manual")],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .accept_radio_tracks("seed", play_gen, queue_gen, reply())
+                .is_none()
+        );
+        let current_queue_gen = backend.inner.gapless_generation.load(Ordering::Acquire);
+        backend.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            backend
+                .accept_radio_tracks("seed", play_gen, current_queue_gen, reply())
+                .is_none()
+        );
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Stopped);
+        assert_eq!(snap.queue.current_index, Some(0));
+        assert_eq!(snap.queue.items.len(), 2);
+        assert_eq!(snap.queue.items[1].id, "manual");
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn radio_reply_advances_once_and_skips_duplicates_in_the_response() {
+        let (dir, backend) = security_test_backend();
+        {
+            let mut player = backend.inner.player.write();
+            player.play_track(fallback_track("seed"));
+            player.set_autoplay_radio(true);
+            assert_eq!(player.next(), Advance::Stopped);
+        }
+        let next = backend.accept_radio_tracks(
+            "seed",
+            backend.inner.play_generation.load(Ordering::Acquire),
+            backend.inner.gapless_generation.load(Ordering::Acquire),
+            vec![
+                fallback_track("seed"),
+                fallback_track("next"),
+                fallback_track("next"),
+            ],
+        );
+        assert_eq!(next.unwrap().id, "next");
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.queue.current_index, Some(1));
+        assert_eq!(snap.queue.items.len(), 2);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn play_queue_index_preserves_queue_and_advances_current_index() {
         let dir = std::env::temp_dir().join(format!(
             "rytm-app-queue-jump-test-{}-{}",
@@ -13453,9 +13628,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lyrics_cache_v4_key_bypasses_pre_v4_entries() {
+    async fn lyrics_cache_reuses_only_video_bound_v4_matches_until_v5_is_written() {
         let dir = std::env::temp_dir().join(format!(
-            "rytm-app-lyrics-v4-cache-test-{}-{}",
+            "rytm-app-lyrics-cache-test-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
@@ -13469,7 +13644,7 @@ mod tests {
         )
         .expect("construct backend");
 
-        let track_id = "local:cache-v4-test".to_string();
+        let track_id = "local:cache-version-test".to_string();
         let stale_unversioned = LyricsBundle {
             track_id: track_id.clone(),
             synced: false,
@@ -13509,7 +13684,12 @@ mod tests {
             .put_cached_lyrics(&stale_v3)
             .expect("seed v3 cache");
 
-        // Unversioned, v2:, and v3: entries must all be bypassed.
+        let mut previous = LyricsBundle {
+            track_id: format!("v4:{track_id}"),
+            source: "lrclib:search".into(),
+            ..stale_unversioned
+        };
+        backend.inner.db.put_cached_lyrics(&previous).unwrap();
         let bypassed = backend
             .lyrics(track_id.clone(), None, None, None)
             .await
@@ -13517,26 +13697,37 @@ mod tests {
         assert_eq!(bypassed.track_id, track_id);
         assert_eq!(bypassed.plain, None);
 
-        // Versioned v4: entry hits and restores track_id to the unprefixed id.
+        previous.source = "lyrics.ovh".into();
+        backend.inner.db.put_cached_lyrics(&previous).unwrap();
+        assert!(backend.cached_lyrics(&track_id).is_none());
+        for source in ["ytmusic", "youtube:captions"] {
+            previous.source = source.into();
+            previous.plain = Some("video lyrics".into());
+            backend.inner.db.put_cached_lyrics(&previous).unwrap();
+            let cached = backend.cached_lyrics(&track_id).unwrap();
+            assert_eq!(cached.track_id, track_id);
+            assert_eq!(cached.plain.as_deref(), Some("video lyrics"));
+        }
+
         let fresh = LyricsBundle {
-            track_id: format!("v4:{track_id}"),
+            track_id: format!("v5:{track_id}"),
             synced: false,
             source: "lrclib".into(),
             lines: Vec::new(),
-            plain: Some("fresh v4".into()),
+            plain: Some("fresh v5".into()),
         };
         backend
             .inner
             .db
             .put_cached_lyrics(&fresh)
-            .expect("seed v4 cache");
+            .expect("seed v5 cache");
 
         let hit = backend
             .lyrics(track_id.clone(), None, None, None)
             .await
-            .expect("lyrics v4 cache hit");
+            .expect("lyrics v5 cache hit");
         assert_eq!(hit.track_id, track_id);
-        assert_eq!(hit.plain.as_deref(), Some("fresh v4"));
+        assert_eq!(hit.plain.as_deref(), Some("fresh v5"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
