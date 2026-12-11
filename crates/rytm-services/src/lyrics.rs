@@ -20,6 +20,7 @@ const LYRICS_OVH_BASE: &str = "https://api.lyrics.ovh";
 const USER_AGENT_VALUE: &str = concat!("UltraFastYT/", env!("CARGO_PKG_VERSION"));
 const GET_TIMEOUT: Duration = Duration::from_secs(6);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
+const TIMED_UPGRADE_TIMEOUT: Duration = Duration::from_secs(2);
 const LYRICS_OVH_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_LYRICS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -1079,6 +1080,8 @@ impl LyricsClient {
     /// 4. a final `/api/search` on the cleaned title alone, enforcing title
     ///    agreement, artist agreement when available, and ±10s duration
     ///    agreement when the track duration is known.
+    ///
+    /// A plain direct match gets one bounded search for the same lyrics with timing.
     pub async fn fetch_lyrics(
         &self,
         track_id: &str,
@@ -1098,20 +1101,19 @@ impl LyricsClient {
 
         // 1) Exact lookup with the raw metadata. `duration` is sent in whole
         //    seconds, as the API expects, and omitted when unknown.
-        if let Some(hit) = self
+        let mut direct = self
             .get_lookup_verified(title, artist, title, duration_secs, pairs)
             .await
-            && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
-        {
-            return Ok(bundle);
-        }
+            .and_then(|hit| bundle_from_hit(track_id, &hit, "lrclib:get"));
 
         // 2) Cleaned retry: YouTube Music / YouTube uploads append noise
         //    ("(Official Music Video)", "- Topic") or encode "Artist - Song"
         //    directly in the title even when the uploader channel differs.
-        if !clean_title.is_empty()
+        if direct.is_none()
+            && !clean_title.is_empty()
             && (clean_title != title || clean_artist != artist)
-            && let Some(hit) = self
+        {
+            direct = self
                 .get_lookup_verified(
                     &clean_title,
                     &clean_artist,
@@ -1120,8 +1122,26 @@ impl LyricsClient {
                     &[clean_pair],
                 )
                 .await
-            && let Some(bundle) = bundle_from_hit(track_id, &hit, "lrclib:get")
-        {
+                .and_then(|hit| bundle_from_hit(track_id, &hit, "lrclib:get"));
+        }
+
+        if let Some(mut bundle) = direct {
+            if !bundle.synced
+                && duration_secs > 0
+                && !clean_title.is_empty()
+                && !is_generic_artist_name(&clean_artist)
+                && let Some(plain) = bundle.plain.as_deref()
+                && let Ok(Ok(hits)) = tokio::time::timeout(
+                    TIMED_UPGRADE_TIMEOUT,
+                    self.search_hits(&format!("{clean_artist} {clean_title}")),
+                )
+                .await
+                && let Some(mut timed) =
+                    matching_timed_lyrics(&hits, track_id, plain, title, duration_secs, pairs)
+            {
+                timed.plain = bundle.plain.take();
+                return Ok(timed);
+            }
             return Ok(bundle);
         }
 
@@ -1725,6 +1745,59 @@ fn pick_best_hit<'a>(
     pick_best_hit_matching(hits, query_title, duration_secs, &[(query_title, "")])
 }
 
+fn lyric_trigrams(text: impl Iterator<Item = char>) -> std::collections::HashSet<[char; 3]> {
+    let chars: Vec<_> = text
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+}
+
+fn matching_timed_lyrics(
+    hits: &[LrclibHit],
+    track_id: &str,
+    plain: &str,
+    version_title: &str,
+    duration_secs: u64,
+    criteria: HitMatchCriteria<'_>,
+) -> Option<LyricsBundle> {
+    let mut candidates: Vec<_> = hits
+        .iter()
+        .filter_map(|hit| {
+            if hit.track_name.as_deref()?.trim().is_empty()
+                || is_generic_artist_name(hit.artist_name.as_deref()?)
+                || !has_usable_synced(hit)
+            {
+                return None;
+            }
+            let score = lrclib_hit_score_matching(
+                hit,
+                version_title,
+                duration_secs,
+                2.5,
+                2.5,
+                false,
+                criteria,
+            )?;
+            Some((score, hit))
+        })
+        .collect();
+    candidates.sort_by_key(|(score, _)| *score);
+    let reference = lyric_trigrams(plain.chars());
+    if reference.is_empty() {
+        return None;
+    }
+    candidates.into_iter().find_map(|(_, hit)| {
+        let timed = bundle_from_hit(track_id, hit, "lrclib:search")?;
+        if !timed.synced || timed.lines.first()?.time_ms >= timed.lines.last()?.time_ms {
+            return None;
+        }
+        let words = lyric_trigrams(timed.lines.iter().flat_map(|line| line.text.chars()));
+        let overlap = reference.intersection(&words).count();
+        (overlap * 3 >= reference.len().max(words.len()) * 2).then_some(timed)
+    })
+}
+
 fn pick_best_hit_matching<'a>(
     hits: &'a [LrclibHit],
     version_title: &str,
@@ -2045,6 +2118,74 @@ mod tests {
         assert_eq!(bundle.lines[0].time_ms, 1_000);
         assert_eq!(bundle.lines[0].end_ms, Some(3_500));
         assert_eq!(bundle.plain.as_deref(), Some("夜に\n駆ける"));
+    }
+
+    #[tokio::test]
+    async fn fetch_upgrades_plain_get_only_to_matching_timed_text() {
+        let plain = serde_json::json!({
+            "trackName":"春の道", "artistName":"青空", "duration":200,
+            "plainLyrics":"風が街を抜ける\n窓に朝の光がさす"
+        });
+        let timed = "[00:03.00]風が 街を抜ける。\n[00:11.50]窓に朝の光がさす";
+        let search = serde_json::json!([
+            {"trackName":"春の道","artistName":"夕空","duration":200,"syncedLyrics":timed},
+            {"trackName":"春の道","artistName":"青空","duration":200,"syncedLyrics":"[00:02.00]A\n[00:03]translation"},
+            {"trackName":"春の道","artistName":"青空","duration":200,"syncedLyrics":"malformed"},
+            {"trackName":"春の道","artistName":"青空","duration":200.2,"syncedLyrics":timed}
+        ]);
+        for noisy in [false, true] {
+            let mut replies = vec![(200, plain.to_string()), (200, search.to_string())];
+            if noisy {
+                replies.insert(0, (404, String::new()));
+            }
+            let title = if noisy {
+                "春の道 (Official MV)"
+            } else {
+                "春の道"
+            };
+            let bundle = client(&testutil::spawn(replies))
+                .fetch_lyrics("id", title, "青空", 200_000)
+                .await
+                .unwrap();
+            assert!(bundle.synced);
+            assert_eq!(bundle.source, "lrclib:search");
+            assert_eq!(bundle.lines[1].time_ms, 11_500);
+            assert_eq!(
+                bundle.plain.as_deref(),
+                Some("風が街を抜ける\n窓に朝の光がさす")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_preserves_plain_get_if_timed_search_fails_or_cannot_confirm_identity() {
+        let plain = serde_json::json!({"plainLyrics":"Original words", "duration":200});
+        let timed = "[00:01]Original\n[00:02]words";
+        let unsafe_matches = serde_json::json!([
+            {"trackName":"Song","artistName":"Someone else","duration":200,"syncedLyrics":timed},
+            {"trackName":"Song (Live)","artistName":"Sunrise","duration":200,"syncedLyrics":timed},
+            {"trackName":"Song","artistName":"Sunrise","duration":205,"syncedLyrics":timed},
+            {"trackName":"Song","artistName":"Sunrise","syncedLyrics":timed},
+            {"trackName":"Song","duration":200,"syncedLyrics":timed},
+            {"artistName":"Sunrise","duration":200,"syncedLyrics":timed},
+            {"trackName":"Song","artistName":"Sunrise","duration":200,"syncedLyrics":"[00:01]Other\n[00:02]song"},
+            {"trackName":"Song","artistName":"Sunrise","duration":200,"syncedLyrics":"[00:00]Original\n[00:00]words"}
+        ]);
+        for response in [
+            None,
+            Some((429, String::new())),
+            Some((200, unsafe_matches.to_string())),
+        ] {
+            let mut replies = vec![(200, plain.to_string())];
+            replies.extend(response);
+            let bundle = client(&testutil::spawn(replies))
+                .fetch_lyrics("id", "Song", "Sunrise", 200_000)
+                .await
+                .unwrap();
+            assert!(!bundle.synced);
+            assert_eq!(bundle.source, "lrclib:get");
+            assert_eq!(bundle.plain.as_deref(), Some("Original words"));
+        }
     }
 
     #[tokio::test]
