@@ -206,6 +206,13 @@ impl LyricsOffsetState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricsDisplayMode {
+    #[default]
+    Calm,
+    Kinetic,
+}
+
 pub struct AppStore {
     pub runtime: Handle,
     pub server_state: Arc<ServerState>,
@@ -239,6 +246,8 @@ pub struct AppStore {
     pub lyrics: Option<LyricsBundle>,
     pub lyrics_offset: LyricsOffsetState,
     pub lyrics_font_scale: f32,
+    pub lyrics_display_mode: LyricsDisplayMode,
+    pub focus_lyrics_display_mode: LyricsDisplayMode,
     pub stage_queue_open: bool,
     pub spectrum_peaks: [f32; 64],
     pub spectrum_smooth: [f32; 64],
@@ -381,6 +390,8 @@ impl AppStore {
             lyrics: None,
             lyrics_offset: LyricsOffsetState::default(),
             lyrics_font_scale: 1.0,
+            lyrics_display_mode: LyricsDisplayMode::Calm,
+            focus_lyrics_display_mode: LyricsDisplayMode::Kinetic,
             stage_queue_open: true,
             spectrum_peaks: [0.0; 64],
             spectrum_smooth: [0.0; 64],
@@ -633,6 +644,22 @@ impl AppStore {
     pub fn reset_clock(&mut self, position_ms: u64) {
         self.clock_anchor_ms = position_ms;
         self.clock_anchor_at = Instant::now();
+    }
+
+    pub fn active_lyrics_display_mode(&self) -> LyricsDisplayMode {
+        if self.focus_mode || self.fullscreen {
+            self.focus_lyrics_display_mode
+        } else {
+            self.lyrics_display_mode
+        }
+    }
+
+    pub fn set_active_lyrics_display_mode(&mut self, mode: LyricsDisplayMode) {
+        if self.focus_mode || self.fullscreen {
+            self.focus_lyrics_display_mode = mode;
+        } else {
+            self.lyrics_display_mode = mode;
+        }
     }
 
     pub fn toast(&mut self, level: impl Into<String>, message: impl Into<String>) {
@@ -1117,5 +1144,32 @@ mod tests {
 
         store.sync_clock_pll(10);
         assert_eq!(store.clock_anchor_ms, 10);
+    }
+
+    #[test]
+    fn lyrics_display_mode_defaults_calm_normally_and_kinetic_in_focus() {
+        use super::LyricsDisplayMode;
+        let (_rt, mut store) = test_store();
+        assert_eq!(store.active_lyrics_display_mode(), LyricsDisplayMode::Calm);
+
+        store.focus_mode = true;
+        assert_eq!(
+            store.active_lyrics_display_mode(),
+            LyricsDisplayMode::Kinetic
+        );
+
+        store.set_active_lyrics_display_mode(LyricsDisplayMode::Calm);
+        assert_eq!(store.active_lyrics_display_mode(), LyricsDisplayMode::Calm);
+
+        store.focus_mode = false;
+        assert_eq!(store.active_lyrics_display_mode(), LyricsDisplayMode::Calm);
+        store.set_active_lyrics_display_mode(LyricsDisplayMode::Kinetic);
+        assert_eq!(
+            store.active_lyrics_display_mode(),
+            LyricsDisplayMode::Kinetic
+        );
+
+        store.fullscreen = true;
+        assert_eq!(store.active_lyrics_display_mode(), LyricsDisplayMode::Calm);
     }
 }

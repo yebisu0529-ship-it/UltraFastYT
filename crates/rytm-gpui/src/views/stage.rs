@@ -8,11 +8,11 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, FontFeatures, HighlightStyle,
-    Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels, Point,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    StyledText, WeakEntity, Window, canvas, div, fill, img, linear_color_stop, linear_gradient,
-    point, px, rgb, size, svg, uniform_list,
+    AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, FontFeatures, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder,
+    Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, StyledText, WeakEntity, Window, canvas, div, fill, img, linear_color_stop,
+    linear_gradient, point, px, rgb, size, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
@@ -29,7 +29,7 @@ use crate::{
     components::{loading, motion},
     i18n::Text,
     icons::{IconName, icon},
-    state::{AppStore, PlaybackCommand, VisualizerMode},
+    state::{AppStore, LyricsDisplayMode, PlaybackCommand, VisualizerMode},
     theme::RytmThemePalette,
 };
 
@@ -75,9 +75,20 @@ pub fn render(
     } else {
         0.0
     };
+    let has_timed_lyrics = track.as_ref().is_some_and(|t| {
+        app.store
+            .lyrics
+            .as_ref()
+            .is_some_and(|b| b.track_id == t.id && b.synced && !b.lines.is_empty())
+    });
+    let full_kinetic_focus = !stacked
+        && (app.store.focus_mode || app.store.fullscreen)
+        && app.store.active_lyrics_display_mode() == LyricsDisplayMode::Kinetic
+        && has_timed_lyrics;
+
     let inner = (width - 2.0 * pad - queue_w).max(320.0);
     let container_w = inner.min(1680.0);
-    let lyrics_col_w = if stacked {
+    let lyrics_col_w = if stacked || full_kinetic_focus {
         container_w
     } else {
         ((container_w - 24.0) * 0.48).clamp(300.0, 720.0)
@@ -111,25 +122,34 @@ pub fn render(
         app,
         window,
         cx,
-        stacked,
-        lyrics_col_w,
-        track.is_some(),
-        luminous,
-    );
-    let track_panel = render_track(
-        app,
-        window,
-        cx,
-        track,
-        TrackPanelLayout {
-            luminous,
-            hero_col_w,
-            stage_h,
-            pane_h,
+        LyricsRenderLayout {
             stacked,
-            track_scroll,
+            lyrics_col_w,
+            has_track: track.is_some(),
+            fill_width: full_kinetic_focus,
+            primary,
+            secondary,
+            luminous,
         },
     );
+    let track_panel = (!full_kinetic_focus).then(|| {
+        render_track(
+            app,
+            window,
+            cx,
+            track.clone(),
+            TrackPanelLayout {
+                luminous,
+                hero_col_w,
+                stage_h,
+                pane_h,
+                stacked,
+                track_scroll,
+            },
+        )
+    });
+    let kinetic_hud = full_kinetic_focus
+        .then(|| render_kinetic_focus_hud(app, window, cx, track.as_ref()));
     let queue_panel = app.store.stage_queue_open.then(|| {
         div()
             .flex()
@@ -166,10 +186,15 @@ pub fn render(
     });
     let main_inner = div()
         .flex()
-        .gap(px(24.0))
+        .gap(if full_kinetic_focus {
+            px(12.0)
+        } else {
+            px(24.0)
+        })
         .min_h_0()
         .min_w_0()
-        .when(stacked, |view| view.w_full().flex_col().flex_none())
+        .when(stacked || full_kinetic_focus, |view| view.flex_col())
+        .when(stacked, |view| view.w_full().flex_none())
         .when(!stacked, |view| view.w(px(container_w)).max_w_full())
         .when(!stacked && queue_panel.is_some() && !inline_queue, |view| {
             view.h_full().min_h(px(420.0)).flex_none()
@@ -178,8 +203,9 @@ pub fn render(
             !stacked && (inline_queue || queue_panel.is_none()),
             |view| view.h_full(),
         )
-        .child(track_panel)
-        .child(lyrics);
+        .children(track_panel)
+        .child(lyrics)
+        .children(kinetic_hud);
     let main = if stacked {
         main_inner
     } else {
@@ -1161,15 +1187,826 @@ fn source_pill_spec(
     }
 }
 
+#[derive(Clone, Copy)]
+struct LyricsRenderLayout {
+    stacked: bool,
+    lyrics_col_w: f32,
+    has_track: bool,
+    fill_width: bool,
+    primary: Hsla,
+    secondary: Hsla,
+    luminous: Hsla,
+}
+
+struct KineticLyricState {
+    track_id: Option<String>,
+    last_active: Option<usize>,
+    entered_at: Instant,
+}
+
+impl Default for KineticLyricState {
+    fn default() -> Self {
+        Self {
+            track_id: None,
+            last_active: None,
+            entered_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KineticAlign {
+    Center,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KineticMotion {
+    align: KineticAlign,
+    offset_x: f32,
+    offset_y: f32,
+    opacity: f32,
+    flash: f32,
+    animating: bool,
+}
+
+fn kinetic_hero_font_px(char_count: usize, canvas_w: f32, user_scale: f32) -> f32 {
+    let base = if char_count <= 8 {
+        54.0
+    } else if char_count <= 14 {
+        44.0
+    } else if char_count <= 22 {
+        36.0
+    } else {
+        29.0
+    };
+    let width_scale = (canvas_w / 760.0).clamp(0.68, 1.35);
+    (base * width_scale * user_scale).clamp(22.0, 72.0)
+}
+
+fn kinetic_entrance_motion(
+    elapsed_s: f32,
+    line_index: usize,
+    reduce_motion: bool,
+) -> KineticMotion {
+    if reduce_motion {
+        return KineticMotion {
+            align: KineticAlign::Center,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            opacity: 1.0,
+            flash: 0.0,
+            animating: false,
+        };
+    }
+    let align = match line_index % 3 {
+        0 => KineticAlign::Center,
+        1 => KineticAlign::Left,
+        _ => KineticAlign::Right,
+    };
+    let enter_t = (elapsed_s / 0.34).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - enter_t).powi(3);
+    let rem = 1.0 - ease;
+    let (offset_x, offset_y) = match align {
+        KineticAlign::Center => (0.0, 26.0 * rem),
+        KineticAlign::Left => (-34.0 * rem, 6.0 * rem),
+        KineticAlign::Right => (34.0 * rem, 6.0 * rem),
+    };
+    let opacity = (0.15 + 0.85 * ease).clamp(0.0, 1.0);
+    let flash = (1.0 - (elapsed_s / 0.42).clamp(0.0, 1.0)).powi(2);
+    KineticMotion {
+        align,
+        offset_x,
+        offset_y,
+        opacity,
+        flash,
+        animating: elapsed_s < 0.42,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KineticBackdropSpec {
+    primary: Hsla,
+    secondary: Hsla,
+    luminous: Hsla,
+    bass: f32,
+    vocal: f32,
+    sweep: f32,
+    flash: f32,
+    dark: bool,
+}
+
+fn safe_unit(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn band_mean(smooth: &[f32; 64], bands: &[f32], start: usize, end: usize) -> f32 {
+    let mut sum = 0.0_f32;
+    let mut count = 0usize;
+    for (i, &smooth_v) in smooth.iter().enumerate().take(end.min(64)).skip(start) {
+        let v = smooth_v.max(bands.get(i).copied().unwrap_or(0.0));
+        if v.is_finite() {
+            sum += v.clamp(0.0, 1.0);
+        }
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f32
+    }
+}
+
+fn paint_kinetic_backdrop(
+    spec: KineticBackdropSpec,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let bass = safe_unit(spec.bass);
+    let vocal = safe_unit(spec.vocal);
+    let sweep = safe_unit(spec.sweep);
+    let flash = safe_unit(spec.flash);
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let base_alpha = if spec.dark { 1.0 } else { 0.65 };
+
+    let diag = w.max(h);
+    for (fx, fy, color, gain) in [
+        (0.24, 0.34, spec.primary, 0.055 + 0.05 * bass + 0.06 * flash),
+        (0.76, 0.66, spec.secondary, 0.045 + 0.045 * vocal),
+        (0.50, 0.50, spec.luminous, 0.035 + 0.065 * vocal + 0.08 * flash),
+    ] {
+        let cx = bounds.left() + px(w * fx);
+        let cy = bounds.top() + px(h * fy);
+        let max_r = diag * (0.28 + 0.14 * bass + 0.08 * flash);
+        for layer in 0..5 {
+            let r = max_r * (1.0 - layer as f32 * 0.16);
+            if r <= 1.0 {
+                continue;
+            }
+            let alpha = (gain * base_alpha * 0.32).clamp(0.0, 0.25);
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(cx - px(r), cy - px(r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    ),
+                    color.opacity(alpha),
+                )
+                .corner_radii(px(r)),
+            );
+        }
+    }
+
+    let bar_alpha = ((0.14 + 0.20 * vocal.max(bass)) * base_alpha).clamp(0.0, 0.38);
+    let top_w = px(w * (0.18 + 0.82 * vocal));
+    window.paint_quad(fill(
+        Bounds::new(bounds.origin, size(top_w, px(2.0))),
+        spec.luminous.opacity(bar_alpha),
+    ));
+    let bot_w = px(w * (0.18 + 0.82 * bass));
+    let bot_x = bounds.right() - bot_w;
+    let bot_y = bounds.bottom() - px(2.0);
+    window.paint_quad(fill(
+        Bounds::new(point(bot_x, bot_y), size(bot_w, px(2.0))),
+        spec.secondary.opacity(bar_alpha * 0.9),
+    ));
+
+    let sweep_w = (w * 0.34).max(80.0);
+    let sweep_x = bounds.left() + px((w + sweep_w) * sweep - sweep_w);
+    let sweep_alpha = ((0.035 + 0.055 * vocal + 0.05 * flash) * base_alpha).clamp(0.0, 0.22);
+    window.paint_quad(fill(
+        Bounds::new(point(sweep_x, bounds.top()), size(px(sweep_w), px(h))),
+        spec.luminous.opacity(sweep_alpha),
+    ));
+}
+
+struct KineticLyricsParams {
+    active: Option<usize>,
+    clock_ms: u64,
+    offset_ms: i64,
+    scale: f32,
+    lyrics_col_w: f32,
+    primary: Hsla,
+    secondary: Hsla,
+    luminous: Hsla,
+}
+
+fn render_kinetic_lyrics_body(
+    app: &UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+    bundle: &LyricsBundle,
+    params: KineticLyricsParams,
+) -> AnyElement {
+    let p = active_palette(app);
+    let store = &app.store;
+    let reduce_motion = cx.reduce_motion();
+    let is_playing = store.playback.status == PlaybackStatus::Playing;
+    let track_id = store.playback.current_track.as_ref().map(|track| &track.id);
+    let kinetic_state = window.use_state(cx, |_, _| KineticLyricState::default());
+    let entered_elapsed_s = kinetic_state.update(cx, |st, _| {
+        if track_id != st.track_id.as_ref() || params.active != st.last_active {
+            st.track_id = track_id.cloned();
+            st.last_active = params.active;
+            st.entered_at = Instant::now();
+        }
+        st.entered_at.elapsed().as_secs_f32()
+    });
+
+    let (raw_bass, raw_vocal) = if is_playing {
+        (
+            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 0, 8),
+            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 18, 42),
+        )
+    } else {
+        (
+            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 0, 8) * 0.25,
+            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 18, 42) * 0.25,
+        )
+    };
+    let (bass, vocal) = if reduce_motion {
+        (0.0, 0.0)
+    } else {
+        (raw_bass, raw_vocal)
+    };
+
+    let active_line_ref = params.active.and_then(|idx| bundle.lines.get(idx));
+    let next_raw_time = params
+        .active
+        .and_then(|idx| bundle.lines.get(idx + 1).map(|l| l.time_ms));
+    let is_interlude = active_line_ref.is_none_or(|line| line.text.trim().is_empty());
+
+    let prev_line = params.active.and_then(|idx| {
+        bundle.lines[..idx]
+            .iter()
+            .rev()
+            .find(|line| !line.text.trim().is_empty())
+    });
+    let next_search_start = params.active.map_or_else(
+        || {
+            bundle
+                .lines
+                .partition_point(|line| line.time_ms <= params.clock_ms)
+        },
+        |idx| idx + 1,
+    );
+    let next_line = bundle
+        .lines
+        .get(next_search_start..)
+        .and_then(|rest| rest.iter().find(|line| !line.text.trim().is_empty()));
+
+    let motion = kinetic_entrance_motion(entered_elapsed_s, params.active.unwrap_or(0), reduce_motion);
+    if !reduce_motion && (is_playing || motion.animating) {
+        window.request_animation_frame();
+    }
+
+    let sweep = match active_line_ref {
+        Some(line) if !line.text.trim().is_empty() => {
+            line_sweep_progress(line, next_raw_time, params.clock_ms)
+        }
+        _ => 0.0,
+    };
+
+    let backdrop_spec = KineticBackdropSpec {
+        primary: params.primary,
+        secondary: params.secondary,
+        luminous: params.luminous,
+        bass,
+        vocal,
+        sweep,
+        flash: motion.flash,
+        dark: p.dark,
+    };
+
+    let prev_el = prev_line.map(|line| {
+        let time = line.time_ms;
+        let offset_ms = params.offset_ms;
+        div()
+            .id("stage-kinetic-prev")
+            .w_full()
+            .max_w(px(720.0))
+            .px(px(16.0))
+            .py(px(4.0))
+            .text_center()
+            .text_size(px((17.0 * params.scale).clamp(13.0, 26.0)))
+            .line_height(px((24.0 * params.scale).clamp(18.0, 34.0)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(p.foreground).alpha(0.24))
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(p.foreground).alpha(0.55)))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let seek_ms = lyric_seek_ms(time, offset_ms);
+                app.playback(PlaybackCommand::Seek(seek_ms), cx);
+            }))
+            .child(line.text.clone())
+    });
+
+    let hero_el: AnyElement = if is_interlude {
+        let gap_ms = next_line
+            .map(|l| l.time_ms.saturating_sub(params.clock_ms))
+            .filter(|&g| g <= 4_000);
+        let interlude_label = store.t("♪ Instrumental", "♪ 間奏");
+        div()
+            .id("stage-kinetic-interlude")
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.0))
+            .py(px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .children([0.0_f32, 0.35, 0.7].into_iter().map(|phase| {
+                        let pulse = if reduce_motion {
+                            0.5
+                        } else {
+                            ((bass + vocal) * 0.5 + 0.3 * (1.0 - phase)).clamp(0.2, 1.0)
+                        };
+                        let dot_px = 10.0 + 8.0 * pulse;
+                        div()
+                            .size(px(dot_px))
+                            .rounded_full()
+                            .bg(params.luminous.opacity((0.35 + 0.55 * pulse).clamp(0.0, 1.0)))
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px((14.0 * params.scale).clamp(12.0, 20.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.muted_text).alpha(0.78))
+                    .child(interlude_label),
+            )
+            .when_some(gap_ms, |view, gap| {
+                let prog = ((4_000 - gap) as f32 / 4_000.0).clamp(0.0, 1.0);
+                view.child(
+                    div()
+                        .w(px(180.0))
+                        .h(px(3.0))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(rgb(p.well).alpha(0.65))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(prog))
+                                .rounded_full()
+                                .bg(params.luminous),
+                        ),
+                )
+            })
+            .into_any_element()
+    } else if let Some(line) = active_line_ref {
+        let char_count = line.text.chars().filter(|c| !c.is_whitespace()).count();
+        let hero_px = kinetic_hero_font_px(char_count, params.lyrics_col_w, params.scale);
+        let line_h = hero_px * 1.24;
+        let line_end = line.end_ms.or(next_raw_time);
+        let fg_text = if !line.words.is_empty() {
+            let (full_text, highlights) = build_word_highlight_runs_with_glow(
+                &line.words,
+                line_end,
+                params.clock_ms,
+                p.foreground,
+                params.luminous,
+                p.dark,
+            );
+            if full_text.is_empty() {
+                div().child(line.text.clone()).into_any_element()
+            } else {
+                StyledText::new(full_text)
+                    .with_highlights(highlights)
+                    .into_any_element()
+            }
+        } else {
+            let highlights = build_line_sweep_highlight_runs(
+                &line.text,
+                sweep,
+                p.foreground,
+                params.luminous,
+                p.dark,
+            );
+            StyledText::new(line.text.clone())
+                .with_highlights(highlights)
+                .into_any_element()
+        };
+
+        let apply_align = |d: gpui::Div| match motion.align {
+            KineticAlign::Center => d.text_center(),
+            KineticAlign::Left => d.text_left(),
+            KineticAlign::Right => d.text_right(),
+        };
+
+        let layered_text = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .text_size(px(hero_px))
+            .line_height(px(line_h))
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .when(!reduce_motion, |wrap| {
+                wrap.child(
+                    apply_align(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .left(px(4.0))
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(params.luminous)
+                            .opacity(0.08 + 0.05 * motion.flash),
+                    )
+                    .child(line.text.clone()),
+                )
+            })
+            .child(apply_align(div().relative().w_full().min_w_0()).child(fg_text));
+
+        let hero_core = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .map(|col| match motion.align {
+                KineticAlign::Center => col.items_center(),
+                KineticAlign::Left => col.items_start(),
+                KineticAlign::Right => col.items_end(),
+            })
+            .when_some(
+                line.translation.as_ref().filter(|t| !t.trim().is_empty()),
+                |col, text| {
+                    col.child(
+                        apply_align(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px((hero_px * 0.38).clamp(13.0, 22.0)))
+                                .line_height(px((hero_px * 0.50).clamp(18.0, 28.0)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.secondary_text).alpha(0.85)),
+                        )
+                        .child(text.clone()),
+                    )
+                },
+            )
+            .child(layered_text)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(280.0))
+                    .h(px(3.0))
+                    .mt(px(6.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgb(p.well).alpha(0.55))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(sweep))
+                            .rounded_full()
+                            .bg(params.luminous),
+                    ),
+            );
+
+        let bar_glow = div()
+            .w(px(4.0))
+            .flex_none()
+            .rounded_full()
+            .bg(params.luminous.opacity((0.68 + 0.30 * vocal).clamp(0.0, 1.0)));
+
+        let time = line.time_ms;
+        let offset_ms = params.offset_ms;
+        let shadow_alpha = (0.14 + 0.20 * vocal + 0.18 * motion.flash).clamp(0.0, 0.45);
+        div()
+            .id("stage-kinetic-hero")
+            .relative()
+            .left(px(motion.offset_x))
+            .top(px(motion.offset_y))
+            .opacity(motion.opacity)
+            .w_full()
+            .max_w(px(920.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .rounded(px(14.0))
+            .cursor_pointer()
+            .when(p.dark, |card| {
+                card.shadow(vec![BoxShadow {
+                    color: params.luminous.opacity(shadow_alpha),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(28.0),
+                    spread_radius: px(-8.0),
+                    inset: false,
+                }])
+            })
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let seek_ms = lyric_seek_ms(time, offset_ms);
+                app.playback(PlaybackCommand::Seek(seek_ms), cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(14.0))
+                    .when(motion.align == KineticAlign::Left, |row| row.child(bar_glow))
+                    .child(hero_core)
+                    .when(motion.align == KineticAlign::Right, |row| {
+                        row.child(
+                            div()
+                                .w(px(4.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(params.luminous.opacity((0.68 + 0.30 * vocal).clamp(0.0, 1.0))),
+                        )
+                    }),
+            )
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
+    let next_el = next_line.map(|line| {
+        let time = line.time_ms;
+        let offset_ms = params.offset_ms;
+        let imminent = is_playing && line.time_ms.saturating_sub(params.clock_ms) <= 600;
+        let next_alpha = if imminent { 0.58 } else { 0.34 };
+        div()
+            .id("stage-kinetic-next")
+            .w_full()
+            .max_w(px(720.0))
+            .px(px(16.0))
+            .py(px(4.0))
+            .text_center()
+            .text_size(px((19.0 * params.scale).clamp(14.0, 28.0)))
+            .line_height(px((26.0 * params.scale).clamp(20.0, 38.0)))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(p.foreground).alpha(next_alpha))
+            .cursor_pointer()
+            .hover(|s| s.text_color(rgb(p.foreground).alpha(0.70)))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                let seek_ms = lyric_seek_ms(time, offset_ms);
+                app.playback(PlaybackCommand::Seek(seek_ms), cx);
+            }))
+            .child(line.text.clone())
+    });
+
+    div()
+        .id("stage-kinetic-body")
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .rounded(px(10.0))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_kinetic_backdrop(backdrop_spec, bounds, window);
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(18.0))
+                .px(px(16.0))
+                .py(px(12.0))
+                .children(prev_el)
+                .child(hero_el)
+                .children(next_el),
+        )
+        .into_any_element()
+}
+
+fn render_kinetic_focus_hud(
+    app: &UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+    track: Option<&Track>,
+) -> AnyElement {
+    let p = active_palette(app);
+    let store = &app.store;
+    let scale_factor = window.scale_factor();
+    let art = track.and_then(|t| {
+        crate::http_client::sized_cover_url(&t.thumbnail_url, 44.0, scale_factor)
+    });
+    let title = track.map_or_else(
+        || store.tr(Text::NothingPlaying).to_owned(),
+        |t| t.title.clone(),
+    );
+    let artist = track.map_or_else(String::new, |t| t.artist.clone());
+    let is_playing = matches!(
+        store.playback.status,
+        PlaybackStatus::Playing | PlaybackStatus::Loading
+    );
+    let pos_ms = store.playback_position_ms();
+    let dur_ms = store
+        .playback
+        .duration_ms
+        .max(track.map_or(0, |t| t.duration_ms));
+    let exit_label = if store.fullscreen {
+        store.t("Exit Fullscreen", "全画面を終了")
+    } else {
+        store.t("Exit Focus", "フォーカス終了")
+    };
+    let was_fullscreen = store.fullscreen;
+
+    div()
+        .id("stage-kinetic-hud")
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(8.0))
+        .rounded(px(f32::from(p.radius_large).max(10.0)))
+        .border_1()
+        .border_color(rgb(p.border).alpha(0.8))
+        .bg(rgb(p.panel).alpha(0.84))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(40.0))
+                        .flex_none()
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .bg(rgb(p.well))
+                        .when_some(art, |view, art| {
+                            view.child(img(art).size_full().object_fit(ObjectFit::Cover))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .font_semibold()
+                                .child(title),
+                        )
+                        .when(!artist.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(p.secondary_text))
+                                    .child(artist),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    Button::new("stage-hud-prev")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(icon(IconName::SkipBack))
+                        .accessibility_label(store.tr(Text::Previous))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(
+                                ControlAction::Playback(PlaybackCommand::Previous),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("stage-hud-play-pause")
+                        .primary()
+                        .small()
+                        .compact()
+                        .rounded_full()
+                        .icon(icon(if is_playing {
+                            IconName::Pause
+                        } else {
+                            IconName::Play
+                        }))
+                        .accessibility_label(store.tr(if is_playing {
+                            Text::Pause
+                        } else {
+                            Text::Play
+                        }))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(
+                                ControlAction::Playback(PlaybackCommand::Toggle),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("stage-hud-next")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(icon(IconName::SkipForward))
+                        .accessibility_label(store.tr(Text::Next))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(
+                                ControlAction::Playback(PlaybackCommand::Next),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    div()
+                        .ml(px(6.0))
+                        .text_xs()
+                        .font_features(tabular_nums())
+                        .text_color(rgb(p.secondary_text))
+                        .child(format!("{} / {}", timestamp(pos_ms), timestamp(dur_ms))),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    pill(
+                        "stage-hud-calm",
+                        store.t("Calm", "しっぽり"),
+                        false,
+                    )
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.store
+                            .set_active_lyrics_display_mode(LyricsDisplayMode::Calm);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    pill("stage-hud-exit-focus", exit_label, false).on_click(cx.listener(
+                        move |app, _, window, cx| {
+                            if was_fullscreen {
+                                app.dispatch(
+                                    ControlAction::Window(WindowAction::ToggleFullscreen),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                app.store.focus_mode = false;
+                                cx.notify();
+                            }
+                        },
+                    )),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_lyrics(
     app: &UltraFastApp,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
-    stacked: bool,
-    lyrics_col_w: f32,
-    has_track: bool,
-    luminous: Hsla,
+    layout: LyricsRenderLayout,
 ) -> AnyElement {
+    let LyricsRenderLayout {
+        stacked,
+        lyrics_col_w,
+        has_track,
+        fill_width,
+        primary,
+        secondary,
+        luminous,
+    } = layout;
     let p = active_palette(app);
     let store = &app.store;
     let track_id = store.playback.current_track.as_ref().map(|track| &track.id);
@@ -1178,6 +2015,7 @@ fn render_lyrics(
         .as_ref()
         .filter(|bundle| Some(&bundle.track_id) == track_id);
     let timed = bundle.filter(|bundle| bundle.synced && !bundle.lines.is_empty());
+    let is_kinetic = store.active_lyrics_display_mode() == LyricsDisplayMode::Kinetic && timed.is_some();
     let clock_ms = lyric_clock_ms(store);
     let active = timed.and_then(|bundle| active_line(bundle, clock_ms));
     let reduce_motion = cx.reduce_motion();
@@ -1190,7 +2028,9 @@ fn render_lyrics(
                     ..LyricScroll::new(reduce_motion)
                 };
             }
-            follow_lyrics(scroll, active, window, inner_cx);
+            if !is_kinetic {
+                follow_lyrics(scroll, active, window, inner_cx);
+            }
             (
                 scroll.manual_at.clone(),
                 scroll.offset_flash_at.clone(),
@@ -1484,6 +2324,76 @@ fn render_lyrics(
                 }),
         );
 
+    let display_mode = store.active_lyrics_display_mode();
+    let mode_switch = div()
+        .id("stage-lyrics-style")
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(24.0))
+        .rounded_full()
+        .bg(rgb(p.well).alpha(0.7))
+        .border_1()
+        .border_color(rgb(p.border))
+        .overflow_hidden()
+        .children(
+            [
+                (
+                    LyricsDisplayMode::Calm,
+                    store.t("Calm", "しっぽり"),
+                    store.t("Calm scrolling lyrics", "しっぽり歌詞リスト表示"),
+                ),
+                (
+                    LyricsDisplayMode::Kinetic,
+                    store.t("Kinetic", "モーション"),
+                    store.t(
+                        "Motion-graphics hero lyrics",
+                        "モーショングラフィックス表示",
+                    ),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (item_mode, label, tip))| {
+                let selected = display_mode == item_mode;
+                let tip: SharedString = tip.into();
+                div()
+                    .id(("stage-lyrics-mode", ix))
+                    .h_full()
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(rgb(p.accent).alpha(if selected { 0.22 } else { 0.0 }))
+                    .text_color(rgb(if selected {
+                        p.accent
+                    } else {
+                        p.secondary_text
+                    }))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if selected {
+                            s
+                        } else {
+                            s.bg(rgb(p.hover).alpha(0.75))
+                                .text_color(rgb(p.foreground))
+                        }
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.store.set_active_lyrics_display_mode(item_mode);
+                        cx.notify();
+                    }))
+                    .child(label)
+            }),
+        );
+
     let focus_label = store.t("Focus Mode", "集中モード");
     let queue_label = store.tr(Text::Queue);
     let toolbar = div()
@@ -1520,6 +2430,7 @@ fn render_lyrics(
                 .flex_none()
                 .items_center()
                 .gap(px(4.0))
+                .child(mode_switch)
                 .child(font_control)
                 .child(
                     Button::new("stage-focus")
@@ -1924,7 +2835,7 @@ fn render_lyrics(
         );
     }
 
-    let resume_sync = manual_paused.then(|| {
+    let resume_sync = (!is_kinetic && manual_paused).then(|| {
         let manual_cell = manual_at.clone();
         div()
             .id("stage-resume-sync")
@@ -1952,6 +2863,27 @@ fn render_lyrics(
             .child(store.t("Resume sync", "同期を再開"))
     });
 
+    let body = if is_kinetic && let Some(timed_bundle) = timed {
+        render_kinetic_lyrics_body(
+            app,
+            window,
+            cx,
+            timed_bundle,
+            KineticLyricsParams {
+                active,
+                clock_ms,
+                offset_ms,
+                scale,
+                lyrics_col_w,
+                primary,
+                secondary,
+                luminous,
+            },
+        )
+    } else {
+        lines.into_any_element()
+    };
+
     div()
         .flex()
         .flex_col()
@@ -1959,7 +2891,8 @@ fn render_lyrics(
         .min_h_0()
         .p(px(14.0))
         .when(stacked, |view| view.flex_none().w_full().h(px(360.0)))
-        .when(!stacked, |view| {
+        .when(!stacked && fill_width, |view| view.flex_1().w_full())
+        .when(!stacked && !fill_width, |view| {
             view.w(px(lyrics_col_w)).min_w(px(280.0)).flex_none()
         })
         .rounded(px(f32::from(p.radius_large).max(10.0)))
@@ -1974,7 +2907,7 @@ fn render_lyrics(
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .child(lines)
+                .child(body)
                 .children(resume_sync),
         )
         .into_any_element()
@@ -2924,5 +3857,42 @@ mod tests {
         assert_eq!(line_sweep_progress(&with_vocal, Some(30_000), 10_150), 0.0);
         assert!((line_sweep_progress(&with_vocal, Some(30_000), 11_500) - 0.5).abs() < 1e-4);
         assert_eq!(line_sweep_progress(&with_vocal, Some(30_000), 13_600), 1.0);
+    }
+
+    #[test]
+    fn kinetic_hero_font_px_scales_by_line_length_and_canvas_width() {
+        let short_wide = kinetic_hero_font_px(5, 1_100.0, 1.0);
+        let long_wide = kinetic_hero_font_px(26, 1_100.0, 1.0);
+        let short_narrow = kinetic_hero_font_px(5, 420.0, 1.0);
+        assert!(short_wide > long_wide);
+        assert!(short_wide > short_narrow);
+        assert!((22.0..=72.0).contains(&short_wide));
+        assert!((22.0..=72.0).contains(&long_wide));
+        assert!((22.0..=72.0).contains(&short_narrow));
+    }
+
+    #[test]
+    fn kinetic_entrance_motion_alternates_alignment_and_respects_reduce_motion() {
+        let m0 = kinetic_entrance_motion(0.05, 0, false);
+        let m1 = kinetic_entrance_motion(0.05, 1, false);
+        let m2 = kinetic_entrance_motion(0.05, 2, false);
+        assert_eq!(m0.align, KineticAlign::Center);
+        assert_eq!(m1.align, KineticAlign::Left);
+        assert_eq!(m2.align, KineticAlign::Right);
+        assert!(m0.animating);
+        assert!(m1.offset_x < 0.0);
+        assert!(m2.offset_x > 0.0);
+
+        let settled = kinetic_entrance_motion(1.0, 1, false);
+        assert!(!settled.animating);
+        assert_eq!(settled.opacity, 1.0);
+        assert_eq!(settled.offset_x, 0.0);
+        assert_eq!(settled.offset_y, 0.0);
+
+        let reduced = kinetic_entrance_motion(0.05, 1, true);
+        assert_eq!(reduced.align, KineticAlign::Center);
+        assert!(!reduced.animating);
+        assert_eq!(reduced.offset_x, 0.0);
+        assert_eq!(reduced.opacity, 1.0);
     }
 }
