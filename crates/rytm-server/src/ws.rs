@@ -243,17 +243,11 @@ mod tests {
             panic!("expected a resync snapshot");
         };
         assert_eq!(snapshot, updated);
-        loop {
-            let (opcode, frame) = read_frame(&mut socket).await;
-            assert_eq!(opcode, 1);
-            match serde_json::from_slice(&frame).unwrap() {
-                WsEvent::State(stale) => panic!("unexpected stale state after resync: {stale:?}"),
-                WsEvent::AiStep(event) => {
-                    assert_eq!(event, retained);
-                    break;
-                }
-                event => panic!("unexpected event: {event:?}"),
-            }
+        let (opcode, frame) = read_frame(&mut socket).await;
+        assert_eq!(opcode, 1);
+        match serde_json::from_slice(&frame).unwrap() {
+            WsEvent::AiStep(event) => assert_eq!(event, retained),
+            event => panic!("unexpected event after resync: {event:?}"),
         }
         server.abort();
     }
