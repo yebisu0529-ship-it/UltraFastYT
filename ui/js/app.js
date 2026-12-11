@@ -105,7 +105,12 @@
     lastPosSyncAt: Date.now(),
     lastSyncedPosMs: 0,
     abPendingA: null,
-    updateStatus: null
+    updateStatus: null,
+    currentWaveform: null,
+    currentWaveformTrackId: null,
+    currentWaveformRevision: -1,
+    currentWaveformEpoch: null,
+    waveformFetchSeq: 0
   };
 
   let popoverStudioCtrl = null;
@@ -606,6 +611,7 @@
     } else {
       teardownStageMv();
     }
+    syncWaveformBridgeState({ notifyLyrics: true, notifyMini: true });
   }
 
   function buildSeedVideoFromSnapshot(id) {
@@ -1320,6 +1326,7 @@
     } else if (!track && state.lastTrackId !== null) {
       state.lastTrackId = null;
       state.abPendingA = null;
+      clearTrackWaveformState();
       loadTrackLyrics(null);
     }
 
@@ -1329,6 +1336,7 @@
     if (state.repeatPopoverOpen) renderRepeatModePopover();
     renderDockSponsorMarkers();
     syncMiniPlayerFromSnapshot(snap);
+    syncWaveformReactiveLoop();
 
     RYTM.discoverView?.setPlayingTrackId?.(track?.id || null);
     if (state.view === "home") updateHomeHero();
@@ -1338,8 +1346,28 @@
   async function onTrackChanged(track) {
     state.nextPrefetchedKey = null;
     state.abPendingA = null;
+    state.currentWaveform = null;
+    state.currentWaveformTrackId = track.id;
+    state.currentWaveformRevision = -1;
+    state.currentWaveformEpoch = null;
+    state.waveformFetchSeq++;
+    waveformSmoothedBeat = 0;
+    waveformSmoothedEnergy = 0;
+    waveformSmoothedClimax = 0;
+    syncWaveformBridgeState({
+      notifyLyrics: true,
+      notifyMini: true,
+      activeSection: null,
+      sectionLabel: "",
+      beat: 0,
+      energy: 0,
+      climax: 0,
+      isClimax: false
+    });
     loadTrackLyrics(track);
     buildDockWaveform(track.id);
+    syncWaveformReactiveLoop();
+    fetchTrackWaveform(track.id);
     try {
       const pal = await RYTM.api.getPalette(track.id, track.thumbnail_url);
       if (state.lastTrackId === track.id && pal) {
@@ -1700,14 +1728,667 @@
   }
 
   // =========================================================================
-  // Floating Acoustic Dock & 72px Horizontal Scrub Bar
+  // Floating Acoustic Dock, Spectral Waveform & Reactive FX Bridge
   // =========================================================================
-  function buildDockWaveform(_seedStr = "ultrafast") {
-    const wf = document.getElementById("dockWaveform");
-    if (!wf) return;
+  const reducedMotionMedia = typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
+  let waveformRafId = null;
+  let waveformResizeObserver = null;
+  let waveformReactiveReset = true;
+  let waveformLastRatio = 0;
+  let waveformScrubOverrideRatio = null;
+  let waveformConsumerHostsCache = null;
+  let waveformSmoothedBeat = 0;
+  let waveformSmoothedEnergy = 0;
+  let waveformSmoothedClimax = 0;
+  let waveformLastBeatCss = "";
+  let waveformLastEnergyCss = "";
+  let waveformLastClimaxCss = "";
+  let waveformLastClimaxAttr = "";
+  let waveformLastFxAttr = "";
+  let waveformLastPublishedSectionKey = "";
+  let waveformLastPublishedClimax = false;
+  let liveSpectrumEnergy = 0;
+  let liveSpectrumBass = 0;
+  let liveSpectrumAt = 0;
+  const waveformSharedState = {
+    trackId: null,
+    playbackEpoch: null,
+    playback_epoch: null,
+    map: null,
+    fxMode: "dynamic",
+    playing: false,
+    activeSection: null,
+    sectionLabel: "",
+    beat: 0,
+    energy: 0,
+    climax: 0,
+    isClimax: false
+  };
+  if (typeof window !== "undefined") {
+    window.__rytmWaveformState = waveformSharedState;
+  }
+
+  function syncWaveformBridgeState({
+    notifyLyrics = false,
+    notifyMini = false,
+    activeSection = null,
+    sectionLabel = "",
+    beat = waveformSmoothedBeat,
+    energy = waveformSmoothedEnergy,
+    climax = waveformSmoothedClimax,
+    isClimax = false,
+    playing = Boolean(isPlayingSnapshot(state.snapshot))
+  } = {}) {
+    const isMusic = state.axis === "music";
+    const trackId = isMusic ? (state.lastTrackId || state.currentWaveformTrackId || null) : null;
+    const map = isMusic && trackId && state.currentWaveformTrackId === trackId ? state.currentWaveform : null;
+    const playbackEpoch = map ? state.currentWaveformEpoch : null;
+    const fxMode = getWaveformFxMode();
+
+    waveformSharedState.trackId = trackId;
+    waveformSharedState.playbackEpoch = playbackEpoch;
+    waveformSharedState.playback_epoch = playbackEpoch;
+    waveformSharedState.map = map;
+    waveformSharedState.fxMode = fxMode;
+    waveformSharedState.playing = Boolean(playing);
+    waveformSharedState.activeSection = map ? activeSection : null;
+    waveformSharedState.sectionLabel = map ? sectionLabel : "";
+    waveformSharedState.beat = Number.isFinite(beat) ? beat : 0;
+    waveformSharedState.energy = Number.isFinite(energy) ? energy : 0;
+    waveformSharedState.climax = Number.isFinite(climax) ? climax : 0;
+    waveformSharedState.isClimax = Boolean(isClimax);
+    if (typeof window !== "undefined") {
+      window.__rytmWaveformState = waveformSharedState;
+    }
+
+    const secKey = waveformSharedState.activeSection
+      ? `${waveformSharedState.activeSection.kind || ""}:${waveformSharedState.activeSection.start_ms || 0}:${waveformSharedState.sectionLabel}`
+      : "";
+    const transitionChanged =
+      secKey !== waveformLastPublishedSectionKey
+      || waveformSharedState.isClimax !== waveformLastPublishedClimax;
+    if (transitionChanged) {
+      waveformLastPublishedSectionKey = secKey;
+      waveformLastPublishedClimax = waveformSharedState.isClimax;
+    }
+
+    if ((notifyLyrics || transitionChanged) && typeof RYTM.lyrics?.setWaveformContext === "function") {
+      RYTM.lyrics.setWaveformContext(waveformSharedState);
+    }
+    if (notifyMini && typeof RYTM.miniPlayer?.setWaveform === "function") {
+      RYTM.miniPlayer.setWaveform(map, trackId, playbackEpoch);
+    }
+  }
+
+  function normalizeWaveformFxMode(raw) {
+    const norm = String(raw || "").trim().toLowerCase();
+    return norm === "subtle" || norm === "off" ? norm : "dynamic";
+  }
+
+  function getWaveformFxMode() {
+    return normalizeWaveformFxMode(state.config?.waveform_fx_mode);
+  }
+
+  // Target inner wrapper (body) rather than <html> so visualizer.js's
+  // MutationObserver on document.documentElement[style] never fires.
+  function getWaveformFxHost() {
+    return document.body || document.querySelector(".app-shell") || null;
+  }
+
+  // Scope per-frame --rytm-* custom properties to consumer hosts so rAF updates
+  // never invalidate styles across the entire document tree.
+  function getWaveformConsumerHosts() {
+    if (waveformConsumerHostsCache) {
+      let allConnected = waveformConsumerHostsCache.length > 0;
+      for (let i = 0; i < waveformConsumerHostsCache.length; i++) {
+        if (waveformConsumerHostsCache[i].isConnected === false) {
+          allConnected = false;
+          break;
+        }
+      }
+      if (allConnected) return waveformConsumerHostsCache;
+    }
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") {
+      return [];
+    }
+    const dock = document.getElementById("floatingDock");
+    const stage =
+      document.getElementById("lyricsStageMount")
+      || document.getElementById("stageLyricsPanel")
+      || document.getElementById("view-stage")
+      || document.getElementById("viewStage");
+    const mini = document.getElementById("miniPlayerShell");
+    const hosts = [];
+    if (dock) hosts.push(dock);
+    if (stage && !hosts.includes(stage)) hosts.push(stage);
+    if (mini && !hosts.includes(mini)) hosts.push(mini);
+    if (hosts.length > 0) {
+      waveformConsumerHostsCache = hosts;
+    }
+    return hosts;
+  }
+
+  function setWaveformConsumerVar(prop, value) {
+    const hosts = getWaveformConsumerHosts();
+    for (let i = 0; i < hosts.length; i++) {
+      hosts[i].style?.setProperty?.(prop, value);
+    }
+  }
+
+  function refreshWaveformConsumerHosts() {
+    const prevHosts = waveformConsumerHostsCache || [];
+    waveformConsumerHostsCache = null;
+    const nextHosts = getWaveformConsumerHosts();
+    for (let i = 0; i < prevHosts.length; i++) {
+      const prev = prevHosts[i];
+      if (!nextHosts.includes(prev) && prev.style?.removeProperty) {
+        prev.style.removeProperty("--rytm-beat");
+        prev.style.removeProperty("--rytm-energy");
+        prev.style.removeProperty("--rytm-climax");
+      }
+    }
+    const beat = waveformLastBeatCss || "0";
+    const energy = waveformLastEnergyCss || "0";
+    const climax = waveformLastClimaxCss || "0";
+    for (let i = 0; i < nextHosts.length; i++) {
+      const el = nextHosts[i];
+      el.style?.setProperty?.("--rytm-beat", beat);
+      el.style?.setProperty?.("--rytm-energy", energy);
+      el.style?.setProperty?.("--rytm-climax", climax);
+    }
+  }
+
+  function isReducedMotionPreferred() {
+    return Boolean(reducedMotionMedia && reducedMotionMedia.matches);
+  }
+
+  function parseWaveformRgb(colorStr, fallback) {
+    const raw = String(colorStr || "").trim();
+    if (!raw) return fallback;
+    const rgbMatch = raw.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+    if (rgbMatch) {
+      return [
+        Math.max(0, Math.min(255, Math.round(Number(rgbMatch[1]) || 0))),
+        Math.max(0, Math.min(255, Math.round(Number(rgbMatch[2]) || 0))),
+        Math.max(0, Math.min(255, Math.round(Number(rgbMatch[3]) || 0)))
+      ];
+    }
+    const hexMatch = raw.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (hexMatch) {
+      let hex = hexMatch[1];
+      if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+      return [
+        parseInt(hex.slice(0, 2), 16),
+        parseInt(hex.slice(2, 4), 16),
+        parseInt(hex.slice(4, 6), 16)
+      ];
+    }
+    return fallback;
+  }
+
+  function readWaveformPalette() {
+    let accent = "";
+    let secondary = "";
+    let text = "";
+    let muted = "";
+    if (RYTM.themes && typeof RYTM.themes.getComputedColors === "function") {
+      try {
+        const c = RYTM.themes.getComputedColors();
+        accent = c.accentLuminous || c.accent || "";
+        secondary = c.accentSecondary || c.secondary || "";
+        text = c.textPrimary || c.text || "";
+        muted = c.borderStrong || c.border || "";
+      } catch (_) {}
+    }
+    if (!accent || !text) {
+      const styleTarget = getWaveformFxHost();
+      if (styleTarget && typeof getComputedStyle === "function") {
+        const cs = getComputedStyle(styleTarget);
+        if (!accent) accent = cs.getPropertyValue("--accent-luminous").trim();
+        if (!secondary) secondary = cs.getPropertyValue("--accent-secondary").trim();
+        if (!text) text = cs.getPropertyValue("--text-primary").trim();
+        if (!muted) muted = cs.getPropertyValue("--border-strong").trim();
+      }
+    }
+    return {
+      accentRgb: parseWaveformRgb(accent, [229, 169, 76]),
+      secondaryRgb: parseWaveformRgb(secondary, [76, 201, 160]),
+      textRgb: parseWaveformRgb(text, [240, 242, 245]),
+      mutedRgb: parseWaveformRgb(muted, [92, 98, 114])
+    };
+  }
+
+  function rgbaStr(rgb, alpha) {
+    return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+  }
+
+  function getWaveformSectionLabel(kind) {
+    switch (String(kind || "").toLowerCase()) {
+      case "intro": return tx("waveform_sec_intro", "Intro", "イントロ");
+      case "verse": return tx("waveform_sec_verse", "Verse", "Aメロ");
+      case "chorus": return tx("waveform_sec_chorus", "Chorus", "サビ");
+      case "drop": return tx("waveform_sec_drop", "Drop", "ドロップ");
+      case "bridge": return tx("waveform_sec_bridge", "Bridge", "ブリッジ");
+      case "outro": return tx("waveform_sec_outro", "Outro", "アウトロ");
+      default: return "";
+    }
+  }
+
+  function normalizeWaveformMap(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const toByteArray = (arr) => Array.isArray(arr)
+      ? arr.map((v) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.max(0, Math.min(255, Math.round(n))) : 0;
+      })
+      : [];
+    const peaks = toByteArray(raw.peaks);
+    const len = peaks.length;
+    const fitLen = (arr) => {
+      const clean = toByteArray(arr);
+      if (!len) return clean;
+      if (clean.length === len) return clean;
+      if (clean.length > len) return clean.slice(0, len);
+      return clean.concat(new Array(len - clean.length).fill(0));
+    };
+    const durationMs = Number.isFinite(Number(raw.duration_ms)) ? Math.max(0, Number(raw.duration_ms)) : 0;
+    const coveredMs = Number.isFinite(Number(raw.covered_ms)) ? Math.max(0, Number(raw.covered_ms)) : durationMs;
+    const beatTimes = Array.isArray(raw.beat_times_ms)
+      ? raw.beat_times_ms.map((ms) => Number(ms)).filter((ms) => Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b)
+      : [];
+    const sections = Array.isArray(raw.sections)
+      ? raw.sections
+        .map((sec) => {
+          if (!sec || typeof sec !== "object") return null;
+          const startMs = Number(sec.start_ms);
+          const endMs = Number(sec.end_ms);
+          const kind = String(sec.kind || "").toLowerCase();
+          if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) return null;
+          if (!["intro", "verse", "chorus", "drop", "bridge", "outro"].includes(kind)) return null;
+          const intensity = Number.isFinite(Number(sec.intensity)) ? Math.max(0, Math.min(255, Math.round(Number(sec.intensity)))) : 180;
+          return { start_ms: startMs, end_ms: endMs, kind, intensity };
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.start_ms - b.start_ms)
+      : [];
+    return {
+      version: Number(raw.version) || 1,
+      revision: Number.isFinite(Number(raw.revision)) ? Math.max(0, Math.floor(Number(raw.revision))) : 0,
+      duration_ms: durationMs,
+      covered_ms: coveredMs,
+      bin_width_ms: Number.isFinite(Number(raw.bin_width_ms)) ? Math.max(0, Number(raw.bin_width_ms)) : 0,
+      is_complete: Boolean(raw.is_complete),
+      peaks,
+      low: fitLen(raw.low),
+      mid: fitLen(raw.mid),
+      high: fitLen(raw.high),
+      vocal: fitLen(raw.vocal),
+      bpm: Number.isFinite(Number(raw.bpm)) && Number(raw.bpm) > 0 ? Number(raw.bpm) : null,
+      beat_offset_ms: Number.isFinite(Number(raw.beat_offset_ms)) ? Math.max(0, Number(raw.beat_offset_ms)) : 0,
+      beat_times_ms: beatTimes,
+      sections,
+      peak_drop_ms: Number.isFinite(Number(raw.peak_drop_ms)) && Number(raw.peak_drop_ms) >= 0 ? Number(raw.peak_drop_ms) : null,
+      climax_ms: Number.isFinite(Number(raw.climax_ms)) && Number(raw.climax_ms) >= 0 ? Number(raw.climax_ms) : null,
+      dynamic_range_db: Number.isFinite(Number(raw.dynamic_range_db)) ? Number(raw.dynamic_range_db) : null
+    };
+  }
+
+  function findWaveformSectionAt(map, posMs) {
+    if (!map || !Array.isArray(map.sections) || !Number.isFinite(posMs)) return null;
+    for (const sec of map.sections) {
+      if (posMs >= sec.start_ms && posMs <= sec.end_ms) return sec;
+    }
+    return null;
+  }
+
+  function resetWaveformReactiveVars(host = getWaveformFxHost()) {
+    waveformSmoothedBeat = 0;
+    waveformSmoothedEnergy = 0;
+    waveformSmoothedClimax = 0;
+    if (waveformLastBeatCss !== "0") {
+      setWaveformConsumerVar("--rytm-beat", "0");
+      waveformLastBeatCss = "0";
+    }
+    if (waveformLastEnergyCss !== "0") {
+      setWaveformConsumerVar("--rytm-energy", "0");
+      waveformLastEnergyCss = "0";
+    }
+    if (waveformLastClimaxCss !== "0") {
+      setWaveformConsumerVar("--rytm-climax", "0");
+      waveformLastClimaxCss = "0";
+    }
+    if (host && waveformLastClimaxAttr !== "0") {
+      host.setAttribute("data-waveform-climax", "0");
+    }
+    waveformLastClimaxAttr = "0";
+    waveformReactiveReset = true;
+    syncWaveformBridgeState({
+      notifyLyrics: true,
+      activeSection: null,
+      sectionLabel: "",
+      beat: 0,
+      energy: 0,
+      climax: 0,
+      isClimax: false,
+      playing: false
+    });
+  }
+
+  function computeBeatPulse(map, posMs) {
+    if (!map || !Number.isFinite(posMs) || posMs < 0) return 0;
+    const beats = map.beat_times_ms;
+    if (Array.isArray(beats) && beats.length > 0) {
+      let lo = 0;
+      let hi = beats.length - 1;
+      let idx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (beats[mid] <= posMs) {
+          idx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (idx >= 0) {
+        const dt = posMs - beats[idx];
+        if (dt >= 0 && dt < 260) return Math.exp(-dt / 85);
+      }
+      return 0;
+    }
+    if (map.bpm && map.bpm > 0) {
+      const periodMs = 60000 / map.bpm;
+      const offset = map.beat_offset_ms || 0;
+      if (posMs >= offset) {
+        const phase = ((posMs - offset) % periodMs) / periodMs;
+        return Math.exp(-phase * 4.5);
+      }
+    }
+    return 0;
+  }
+
+  function stepWaveformReactiveFrame() {
+    waveformRafId = null;
+    const fxMode = getWaveformFxMode();
+    const host = getWaveformFxHost();
+    if (!host) return;
+    if (!isPlayingSnapshot(state.snapshot) || document.hidden || fxMode === "off" || isReducedMotionPreferred()) {
+      if (!waveformReactiveReset) resetWaveformReactiveVars(host);
+      return;
+    }
+
+    const posMs = state.axis === "youtube"
+      ? (RYTM.youtubeAxis?.getCurrentPositionMs?.() || 0)
+      : getInterpolatedPosMs();
+    const map = state.axis === "music" && state.currentWaveformTrackId === state.lastTrackId
+      ? state.currentWaveform
+      : null;
+    const dur = (state.axis === "music" ? getMusicDurationMs() : 0) || map?.duration_ms || 0;
+
+    let rawEnergy = 0;
+    let rawBeat = 0;
+    let rawClimax = 0;
+    const activeSection = map ? findWaveformSectionAt(map, posMs) : null;
+    const sectionLabel = activeSection ? getWaveformSectionLabel(activeSection.kind) : "";
+
+    if (map && map.peaks.length > 0 && dur > 0) {
+      const ratio = Math.max(0, Math.min(1, posMs / dur));
+      const idx = Math.max(0, Math.min(map.peaks.length - 1, Math.floor(ratio * map.peaks.length)));
+      const peakNorm = map.peaks[idx] / 255;
+      const lowNorm = (map.low[idx] ?? map.peaks[idx]) / 255;
+      rawEnergy = Math.min(1, peakNorm * 0.72 + lowNorm * 0.28);
+      rawBeat = computeBeatPulse(map, posMs);
+
+      if (activeSection && (activeSection.kind === "chorus" || activeSection.kind === "drop")) {
+        rawClimax = Math.max(0.58, Math.min(1, activeSection.intensity / 255));
+      }
+      if (map.climax_ms !== null) {
+        const dist = Math.abs(posMs - map.climax_ms);
+        if (dist < 4500) {
+          rawClimax = Math.max(rawClimax, 1 - (dist / 4500) * 0.42);
+        }
+      }
+      if (map.peak_drop_ms !== null) {
+        const dist = posMs - map.peak_drop_ms;
+        if (dist >= 0 && dist < 3000) {
+          rawClimax = Math.max(rawClimax, 1 - (dist / 3000) * 0.35);
+        }
+      }
+    }
+
+    if (Date.now() - liveSpectrumAt < 280) {
+      rawEnergy = Math.max(rawEnergy, liveSpectrumEnergy * 0.9);
+      rawBeat = Math.max(rawBeat, liveSpectrumBass * 0.85);
+    }
+
+    const scale = fxMode === "subtle" ? 0.45 : 1.0;
+    waveformSmoothedBeat += (Math.min(1, rawBeat * scale) - waveformSmoothedBeat) * 0.35;
+    waveformSmoothedEnergy += (Math.min(1, rawEnergy * scale) - waveformSmoothedEnergy) * 0.22;
+    waveformSmoothedClimax += (Math.min(1, rawClimax * scale) - waveformSmoothedClimax) * 0.14;
+
+    const beatCss = waveformSmoothedBeat < 0.005 ? "0" : waveformSmoothedBeat.toFixed(3);
+    const energyCss = waveformSmoothedEnergy < 0.005 ? "0" : waveformSmoothedEnergy.toFixed(3);
+    const climaxCss = waveformSmoothedClimax < 0.005 ? "0" : waveformSmoothedClimax.toFixed(3);
+    const climaxAttr = rawClimax >= 0.5 || waveformSmoothedClimax >= 0.42 ? "1" : "0";
+
+    if (beatCss !== waveformLastBeatCss) {
+      setWaveformConsumerVar("--rytm-beat", beatCss);
+      waveformLastBeatCss = beatCss;
+    }
+    if (energyCss !== waveformLastEnergyCss) {
+      setWaveformConsumerVar("--rytm-energy", energyCss);
+      waveformLastEnergyCss = energyCss;
+    }
+    if (climaxCss !== waveformLastClimaxCss) {
+      setWaveformConsumerVar("--rytm-climax", climaxCss);
+      waveformLastClimaxCss = climaxCss;
+    }
+    if (climaxAttr !== waveformLastClimaxAttr) {
+      host.setAttribute("data-waveform-climax", climaxAttr);
+      waveformLastClimaxAttr = climaxAttr;
+    }
+    syncWaveformBridgeState({
+      activeSection,
+      sectionLabel,
+      beat: waveformSmoothedBeat,
+      energy: waveformSmoothedEnergy,
+      climax: waveformSmoothedClimax,
+      isClimax: climaxAttr === "1",
+      playing: true
+    });
+    waveformReactiveReset = false;
+    waveformRafId = requestAnimationFrame(stepWaveformReactiveFrame);
+  }
+
+  function syncWaveformReactiveLoop() {
+    const host = getWaveformFxHost();
+    const fxMode = getWaveformFxMode();
+    const fxModeChanged = waveformLastFxAttr !== fxMode;
+    if (host && fxModeChanged) {
+      host.setAttribute("data-waveform-fx", fxMode);
+      waveformLastFxAttr = fxMode;
+    }
+    const shouldRun = Boolean(
+      isPlayingSnapshot(state.snapshot)
+      && !document.hidden
+      && fxMode !== "off"
+      && !isReducedMotionPreferred()
+    );
+    if (!shouldRun) {
+      if (waveformRafId !== null) {
+        cancelAnimationFrame(waveformRafId);
+        waveformRafId = null;
+      }
+      if (!waveformReactiveReset) {
+        resetWaveformReactiveVars(host);
+        if (fxModeChanged && typeof RYTM.miniPlayer?.drawWave === "function" && RYTM.miniPlayer.enabled) {
+          RYTM.miniPlayer.drawWave({ force: true });
+        }
+      } else if (fxModeChanged) {
+        syncWaveformBridgeState({
+          notifyLyrics: true,
+          notifyMini: true,
+          activeSection: null,
+          sectionLabel: "",
+          beat: 0,
+          energy: 0,
+          climax: 0,
+          isClimax: false,
+          playing: Boolean(isPlayingSnapshot(state.snapshot))
+        });
+      }
+      return;
+    }
+    if (fxModeChanged) {
+      syncWaveformBridgeState({ notifyLyrics: true, notifyMini: true, playing: true });
+    }
+    waveformReactiveReset = false;
+    if (waveformRafId === null) {
+      waveformRafId = requestAnimationFrame(stepWaveformReactiveFrame);
+    }
+  }
+
+  function normalizePlaybackEpoch(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return trimmed ? trimmed : null;
+  }
+
+  function splitPlaybackEpochNumber(epoch) {
+    let idx = epoch.length;
+    while (idx > 0) {
+      const code = epoch.charCodeAt(idx - 1);
+      if (code < 48 || code > 57) break;
+      idx--;
+    }
+    if (idx >= epoch.length) return null;
+    const num = Number(epoch.slice(idx));
+    if (!Number.isFinite(num)) return null;
+    return { prefix: epoch.slice(0, idx), num };
+  }
+
+  function isPlaybackEpochOlder(candidate, current) {
+    if (!candidate || !current || candidate === current) return false;
+    const candParts = splitPlaybackEpochNumber(candidate);
+    const curParts = splitPlaybackEpochNumber(current);
+    if (candParts && curParts && candParts.prefix === curParts.prefix) {
+      return candParts.num < curParts.num;
+    }
+    return false;
+  }
+
+  // Rule R6 completeness precedence for same-track waveform maps. Complete
+  // offline analysis always upgrades partial live snapshots and can never be
+  // downgraded back to partial, regardless of live revision number.
+  function shouldAcceptWaveformMap(currentMap, currentEpoch, incomingMap, incomingEpoch) {
+    if (!currentMap || typeof currentMap !== "object") return true;
+    const curComplete = currentMap.is_complete === true;
+    const nextComplete = incomingMap.is_complete === true;
+    if (curComplete && !nextComplete) return false;
+
+    const curEpoch = normalizePlaybackEpoch(currentEpoch);
+    const nextEpoch = normalizePlaybackEpoch(incomingEpoch);
+    if (nextEpoch && nextEpoch !== curEpoch) {
+      if (curEpoch && isPlaybackEpochOlder(nextEpoch, curEpoch)) return false;
+      return true;
+    }
+
+    if (!curComplete && nextComplete) return true;
+
+    const curRev = Number.isFinite(Number(currentMap.revision))
+      ? Math.max(0, Math.floor(Number(currentMap.revision)))
+      : 0;
+    const nextRev = Number.isFinite(Number(incomingMap.revision))
+      ? Math.max(0, Math.floor(Number(incomingMap.revision)))
+      : 0;
+    if (nextRev < curRev) return false;
+    if (nextRev === curRev) {
+      const prevCov = Number(currentMap.covered_ms) || 0;
+      const nextCov = Number(incomingMap.covered_ms) || 0;
+      if (nextCov <= prevCov) return false;
+    }
+    return true;
+  }
+
+  function clearTrackWaveformState() {
+    state.currentWaveform = null;
+    state.currentWaveformTrackId = null;
+    state.currentWaveformRevision = -1;
+    state.currentWaveformEpoch = null;
+    state.waveformFetchSeq++;
+    waveformSmoothedBeat = 0;
+    waveformSmoothedEnergy = 0;
+    waveformSmoothedClimax = 0;
+    syncWaveformBridgeState({
+      notifyLyrics: true,
+      notifyMini: true,
+      activeSection: null,
+      sectionLabel: "",
+      beat: 0,
+      energy: 0,
+      climax: 0,
+      isClimax: false,
+      playing: false
+    });
+    syncWaveformReactiveLoop();
+    buildDockWaveform(state.lastTrackId || "ultrafast");
+  }
+
+  function applyWaveformMap(trackId, rawMap, playbackEpoch = null) {
+    if (!trackId || trackId !== state.lastTrackId || !rawMap || typeof rawMap !== "object") return false;
+    const incomingEpoch = normalizePlaybackEpoch(
+      playbackEpoch ?? rawMap.playback_epoch ?? rawMap.playbackEpoch ?? null
+    );
+    if (state.currentWaveformTrackId === trackId && state.currentWaveform) {
+      if (!shouldAcceptWaveformMap(state.currentWaveform, state.currentWaveformEpoch, rawMap, incomingEpoch)) {
+        return false;
+      }
+    }
+    const normalized = normalizeWaveformMap(rawMap);
+    if (!normalized) return false;
+    const effectiveEpoch = incomingEpoch ?? (state.currentWaveformTrackId === trackId ? state.currentWaveformEpoch : null);
+    state.currentWaveform = normalized;
+    state.currentWaveformTrackId = trackId;
+    state.currentWaveformRevision = normalized.revision;
+    state.currentWaveformEpoch = effectiveEpoch;
+    syncWaveformBridgeState({ notifyLyrics: true, notifyMini: true });
+    buildDockWaveform(trackId);
+    syncWaveformReactiveLoop();
+    return true;
+  }
+
+  async function fetchTrackWaveform(trackId) {
+    if (!trackId || typeof RYTM.api?.getTrackWaveform !== "function") return;
+    const seq = ++state.waveformFetchSeq;
+    try {
+      const res = await RYTM.api.getTrackWaveform(trackId);
+      if (seq !== state.waveformFetchSeq || state.lastTrackId !== trackId) return;
+      const map = res && res.map && typeof res.map === "object" ? res.map : res;
+      const epoch = res && typeof res === "object" ? (res.playback_epoch ?? res.playbackEpoch ?? null) : null;
+      if (map && typeof map === "object") {
+        applyWaveformMap(trackId, map, epoch);
+      }
+    } catch (_) {
+      // Waveform map may still be analyzing or unavailable.
+    }
+  }
+
+  function handleWaveformUpdated(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const trackId = typeof payload.track_id === "string" ? payload.track_id : null;
+    if (!trackId || trackId !== state.lastTrackId) return;
+    const map = payload.map && typeof payload.map === "object" ? payload.map : null;
+    if (!map) return;
+    applyWaveformMap(trackId, map, payload.playback_epoch ?? payload.playbackEpoch ?? null);
+  }
+
+  function ensureDockWaveformStructure(wf) {
+    if (!wf) return {};
+    let track = wf.querySelector(".dock-scrub-track");
     let fill = document.getElementById("dockScrubFill");
     if (!fill) {
-      let track = wf.querySelector(".dock-scrub-track");
       if (!track) {
         track = document.createElement("div");
         track.className = "dock-scrub-track";
@@ -1718,29 +2399,387 @@
       fill.id = "dockScrubFill";
       track.appendChild(fill);
     }
+    let canvas = wf.querySelector(".wf-canvas");
+    if (!canvas) {
+      canvas = document.createElement("canvas");
+      canvas.className = "wf-canvas";
+      canvas.setAttribute("aria-hidden", "true");
+      canvas.hidden = true;
+      if (track && track.parentNode === wf) track.after(canvas);
+      else wf.prepend(canvas);
+    }
+    let sbOverlay = document.getElementById("dockSbOverlay");
+    let markers = wf.querySelector(".wf-markers");
+    if (!markers) {
+      markers = document.createElement("div");
+      markers.className = "wf-markers";
+      markers.hidden = true;
+      if (sbOverlay && sbOverlay.parentNode === wf) sbOverlay.after(markers);
+      else wf.appendChild(markers);
+    }
+    let hoverTip = wf.querySelector(".wf-hover-tip");
+    if (!hoverTip) {
+      hoverTip = document.createElement("div");
+      hoverTip.className = "wf-hover-tip";
+      hoverTip.setAttribute("aria-hidden", "true");
+      hoverTip.hidden = true;
+      wf.appendChild(hoverTip);
+    }
+    return { track, fill, canvas, markers, hoverTip };
+  }
+
+  function renderDockWaveformMarkers(wf = document.getElementById("dockWaveform")) {
+    if (!wf) return;
+    const { markers } = ensureDockWaveformStructure(wf);
+    if (!markers) return;
+    markers.replaceChildren();
+    const map = state.currentWaveformTrackId === state.lastTrackId ? state.currentWaveform : null;
+    const dur = getMusicDurationMs() || map?.duration_ms || 0;
+    if (!map || !Array.isArray(map.sections) || dur <= 0) {
+      markers.hidden = true;
+      return;
+    }
+    const jumpPrefix = tx("waveform_jump_drop", "Jump to Drop / Chorus", "サビ・ドロップへ");
+    for (const sec of map.sections) {
+      if (sec.kind !== "chorus" && sec.kind !== "drop") continue;
+      const startMs = Number(sec.start_ms);
+      if (!Number.isFinite(startMs) || startMs < 0 || startMs > dur) continue;
+      const clampedMs = Math.round(startMs);
+      const pct = Math.max(0, Math.min(100, (clampedMs / dur) * 100));
+      const secLabel = getWaveformSectionLabel(sec.kind);
+      const timeLabel = fmtTime(clampedMs);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = sec.kind === "drop" ? "wf-marker wf-marker--drop" : "wf-marker wf-marker--chorus";
+      btn.style.left = `${pct.toFixed(3)}%`;
+      btn.dataset.startMs = String(clampedMs);
+      btn.dataset.kind = sec.kind;
+      btn.setAttribute("aria-label", `${jumpPrefix}: ${secLabel} (${timeLabel})`);
+      btn.title = `${secLabel} · ${timeLabel}`;
+      const labelEl = document.createElement("span");
+      labelEl.className = "wf-marker-label";
+      labelEl.textContent = secLabel;
+      btn.appendChild(labelEl);
+      btn.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+      });
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.axis === "music" && getMusicDurationMs() > 0) {
+          seekTo(clampedMs);
+        }
+      });
+      btn.addEventListener("keydown", (e) => {
+        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "0"].includes(e.key)) {
+          e.stopPropagation();
+        }
+      });
+      markers.appendChild(btn);
+    }
+    markers.hidden = markers.childElementCount === 0;
+  }
+
+  function drawDockWaveformCanvas(ratioOverride = null) {
+    const wf = document.getElementById("dockWaveform");
+    if (!wf) return;
+    const { canvas } = ensureDockWaveformStructure(wf);
+    const map = state.currentWaveformTrackId === state.lastTrackId ? state.currentWaveform : null;
+    const hasWaveform = Boolean(map && Array.isArray(map.peaks) && map.peaks.length > 0);
+    wf.classList.toggle("has-waveform", hasWaveform);
+    if (!canvas) return;
+    if (!hasWaveform) {
+      canvas.hidden = true;
+      const ctx = canvas.getContext("2d");
+      if (ctx && canvas.width > 0 && canvas.height > 0) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      return;
+    }
+    canvas.hidden = false;
+    const rect = wf.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetW = Math.max(1, Math.round(rect.width * dpr));
+    const targetH = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cssW = rect.width;
+    const cssH = rect.height;
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const dur = getMusicDurationMs() || map.duration_ms || 0;
+    if (typeof ratioOverride === "number" && Number.isFinite(ratioOverride)) {
+      waveformLastRatio = Math.max(0, Math.min(1, ratioOverride));
+    } else if (dur > 0) {
+      waveformLastRatio = Math.max(0, Math.min(1, getInterpolatedPosMs() / dur));
+    }
+    const progressRatio = waveformLastRatio;
+
+    const palette = readWaveformPalette();
+    const highPlayedRgb = [
+      Math.round((palette.accentRgb[0] + palette.textRgb[0]) * 0.5),
+      Math.round((palette.accentRgb[1] + palette.textRgb[1]) * 0.5),
+      Math.round((palette.accentRgb[2] + palette.textRgb[2]) * 0.5)
+    ];
+
+    const binCount = map.peaks.length;
+    const barCount = Math.max(24, Math.min(220, Math.floor(cssW / 3)));
+    const step = cssW / barCount;
+    const barW = Math.max(1.5, Math.min(3, step - 1));
+    const xOffset = (step - barW) * 0.5;
+    const cy = cssH * 0.5;
+    const coveredRatio = map.is_complete ? 1 : (dur > 0 ? Math.max(0, Math.min(1, map.covered_ms / dur)) : 1);
+    const shimmerPhase = isReducedMotionPreferred() ? 0 : performance.now() * 0.004;
+
+    for (let i = 0; i < barCount; i++) {
+      const b0 = Math.floor((i * binCount) / barCount);
+      const b1 = Math.max(b0 + 1, Math.floor(((i + 1) * binCount) / barCount));
+      let peakMax = 0;
+      let lowSum = 0;
+      let midSum = 0;
+      let highSum = 0;
+      for (let b = b0; b < b1; b++) {
+        const pk = map.peaks[b] || 0;
+        if (pk > peakMax) peakMax = pk;
+        lowSum += map.low[b] ?? pk;
+        midSum += map.mid[b] ?? pk;
+        highSum += map.high[b] ?? pk;
+      }
+      const span = b1 - b0;
+      const peakNorm = peakMax / 255;
+      const lowNorm = lowSum / (span * 255);
+      const midNorm = midSum / (span * 255);
+      const highNorm = highSum / (span * 255);
+      const x = i * step + xOffset;
+      const barRatio = (i + 0.5) / barCount;
+
+      if (!map.is_complete && barRatio > coveredRatio) {
+        const shimmerAmp = 0.16 + 0.1 * Math.sin(shimmerPhase + i * 0.42);
+        const shimmerH = Math.max(2, shimmerAmp * (cssH - 6));
+        ctx.fillStyle = rgbaStr(palette.mutedRgb, 0.24);
+        ctx.fillRect(x, cy - shimmerH * 0.5, barW, shimmerH);
+        continue;
+      }
+
+      const played = barRatio <= progressRatio;
+      const totalH = Math.max(2, peakNorm * (cssH - 4));
+      const bandSum = lowNorm + midNorm + highNorm || 1;
+      const lowFrac = lowNorm / bandSum;
+      const midFrac = midNorm / bandSum;
+      const highFrac = highNorm / bandSum;
+
+      // High-band outer spectral silhouette
+      ctx.fillStyle = played
+        ? rgbaStr(highPlayedRgb, 0.44 + 0.42 * highFrac)
+        : rgbaStr(palette.mutedRgb, 0.34);
+      ctx.fillRect(x, cy - totalH * 0.5, barW, totalH);
+
+      // Mid-band body
+      const midH = Math.max(2, totalH * Math.min(1, 0.42 + midFrac * 0.95));
+      ctx.fillStyle = played
+        ? rgbaStr(palette.accentRgb, 0.92)
+        : rgbaStr(palette.accentRgb, 0.28);
+      ctx.fillRect(x, cy - midH * 0.5, barW, midH);
+
+      // Low-band bass core
+      const lowH = Math.max(1.5, totalH * Math.min(0.85, 0.24 + lowFrac * 0.95));
+      ctx.fillStyle = played
+        ? rgbaStr(palette.secondaryRgb, 0.84)
+        : rgbaStr(palette.secondaryRgb, 0.24);
+      ctx.fillRect(x, cy - lowH * 0.5, barW, lowH);
+    }
+
+    const playheadX = Math.max(0.75, Math.min(cssW - 0.75, progressRatio * cssW));
+    ctx.fillStyle = rgbaStr(palette.textRgb, 0.92);
+    ctx.fillRect(playheadX - 0.75, 1, 1.5, Math.max(2, cssH - 2));
+  }
+
+  function buildDockWaveform(_seedStr = "ultrafast") {
+    const wf = document.getElementById("dockWaveform");
+    if (!wf) return;
+    ensureDockWaveformStructure(wf);
     if (!wf.hasAttribute("tabindex")) wf.setAttribute("tabindex", "0");
     wf.setAttribute("role", "slider");
     wf.setAttribute("aria-valuemin", "0");
     renderDockSponsorMarkers();
+    renderDockWaveformMarkers(wf);
+    drawDockWaveformCanvas();
   }
 
   function bindMusicWaveform(waveform) {
     if (!waveform) return;
     waveform.style.touchAction = "pan-y";
-    const scrub = (clientX) => {
+    const { hoverTip } = ensureDockWaveformStructure(waveform);
+
+    if (typeof ResizeObserver !== "undefined" && !waveformResizeObserver) {
+      waveformResizeObserver = new ResizeObserver(() => {
+        drawDockWaveformCanvas();
+      });
+      waveformResizeObserver.observe(waveform);
+    }
+
+    const SCRUB_SEEK_THROTTLE_MS = 80;
+    let activeScrubPointerId = null;
+    let lastSentSeekMs = -1;
+    let lastSentSeekAt = 0;
+    let pendingSeekMs = null;
+    let pendingSeekTimer = null;
+
+    const clearPendingScrubTimer = () => {
+      if (pendingSeekTimer !== null) {
+        clearTimeout(pendingSeekTimer);
+        pendingSeekTimer = null;
+      }
+    };
+
+    const commitScrubSeek = (targetMs) => {
+      const roundedMs = Math.max(0, Math.round(targetMs));
+      if (roundedMs === lastSentSeekMs) return;
+      lastSentSeekMs = roundedMs;
+      lastSentSeekAt = Date.now();
+      seekTo(roundedMs);
+    };
+
+    const resolveScrubTarget = (clientX) => {
       const duration = getMusicDurationMs();
       const { left, width } = waveform.getBoundingClientRect();
-      if (duration && width) seekTo(duration * Math.max(0, Math.min(1, (clientX - left) / width)));
+      if (!duration || !width) return null;
+      const ratio = Math.max(0, Math.min(1, (clientX - left) / width));
+      return { duration, ratio, targetMs: duration * ratio };
     };
+
+    const previewScrub = (target) => {
+      waveformScrubOverrideRatio = target.ratio;
+      renderMusicProgress("dock", target.targetMs, target.duration, target.ratio);
+    };
+
+    const scheduleScrubSeek = (targetMs, { immediate = false } = {}) => {
+      const roundedMs = Math.max(0, Math.round(targetMs));
+      if (roundedMs === lastSentSeekMs) {
+        pendingSeekMs = null;
+        clearPendingScrubTimer();
+        return;
+      }
+      const elapsed = Date.now() - lastSentSeekAt;
+      if (immediate || elapsed >= SCRUB_SEEK_THROTTLE_MS) {
+        pendingSeekMs = null;
+        clearPendingScrubTimer();
+        commitScrubSeek(roundedMs);
+        return;
+      }
+      pendingSeekMs = roundedMs;
+      if (pendingSeekTimer === null) {
+        pendingSeekTimer = setTimeout(() => {
+          pendingSeekTimer = null;
+          if (pendingSeekMs !== null && state.axis === "music") {
+            const nextMs = pendingSeekMs;
+            pendingSeekMs = null;
+            commitScrubSeek(nextMs);
+          }
+        }, Math.max(16, SCRUB_SEEK_THROTTLE_MS - elapsed));
+      }
+    };
+
+    const finishScrubDrag = (clientX, shouldCommitFinal) => {
+      clearPendingScrubTimer();
+      let finalMs = pendingSeekMs;
+      pendingSeekMs = null;
+      if (shouldCommitFinal && typeof clientX === "number" && Number.isFinite(clientX)) {
+        const resolved = resolveScrubTarget(clientX);
+        if (resolved) {
+          previewScrub(resolved);
+          finalMs = resolved.targetMs;
+        }
+      }
+      waveformScrubOverrideRatio = null;
+      activeScrubPointerId = null;
+      if (shouldCommitFinal && finalMs !== null && state.axis === "music") {
+        commitScrubSeek(finalMs);
+      }
+    };
+
+    const updateHoverTip = (clientX) => {
+      if (!hoverTip) return;
+      const duration = getMusicDurationMs() || state.currentWaveform?.duration_ms || 0;
+      const { left, width } = waveform.getBoundingClientRect();
+      if (state.axis !== "music" || !duration || !width) {
+        hoverTip.hidden = true;
+        return;
+      }
+      const ratio = Math.max(0, Math.min(1, (clientX - left) / width));
+      const hoverMs = Math.round(duration * ratio);
+      const map = state.currentWaveformTrackId === state.lastTrackId ? state.currentWaveform : null;
+      const sec = findWaveformSectionAt(map, hoverMs);
+      const secLabel = sec ? getWaveformSectionLabel(sec.kind) : "";
+      hoverTip.textContent = secLabel ? `${fmtTime(hoverMs)} · ${secLabel}` : fmtTime(hoverMs);
+      hoverTip.style.left = `${(ratio * 100).toFixed(2)}%`;
+      hoverTip.hidden = false;
+    };
+
     waveform.addEventListener("pointerdown", (e) => {
+      if (e.target && e.target.closest && e.target.closest(".wf-marker")) return;
       if (e.button !== 0 || state.axis !== "music" || !getMusicDurationMs()) return;
-      waveform.setPointerCapture(e.pointerId);
-      scrub(e.clientX);
+      clearPendingScrubTimer();
+      pendingSeekMs = null;
+      lastSentSeekMs = -1;
+      activeScrubPointerId = e.pointerId;
+      waveform.setPointerCapture?.(e.pointerId);
+      const resolved = resolveScrubTarget(e.clientX);
+      if (resolved) {
+        previewScrub(resolved);
+        scheduleScrubSeek(resolved.targetMs, { immediate: true });
+      }
+      updateHoverTip(e.clientX);
     });
     waveform.addEventListener("pointermove", (e) => {
-      if (waveform.hasPointerCapture(e.pointerId) && state.axis === "music") scrub(e.clientX);
+      const isCaptured =
+        activeScrubPointerId === e.pointerId
+        || Boolean(waveform.hasPointerCapture?.(e.pointerId));
+      if (isCaptured && state.axis === "music") {
+        const resolved = resolveScrubTarget(e.clientX);
+        if (resolved) {
+          previewScrub(resolved);
+          scheduleScrubSeek(resolved.targetMs, { immediate: false });
+        }
+        updateHoverTip(e.clientX);
+      } else if (e.pointerType !== "touch") {
+        updateHoverTip(e.clientX);
+      }
+    });
+    waveform.addEventListener("pointerup", (e) => {
+      const isCaptured =
+        activeScrubPointerId === e.pointerId
+        || Boolean(waveform.hasPointerCapture?.(e.pointerId));
+      if (!isCaptured) return;
+      if (waveform.hasPointerCapture?.(e.pointerId)) {
+        try { waveform.releasePointerCapture(e.pointerId); } catch (_) {}
+      }
+      finishScrubDrag(e.clientX, true);
+    });
+    waveform.addEventListener("lostpointercapture", (e) => {
+      if (activeScrubPointerId === e.pointerId) {
+        finishScrubDrag(null, true);
+      }
+    });
+    waveform.addEventListener("pointerleave", () => {
+      if (hoverTip && activeScrubPointerId === null) hoverTip.hidden = true;
+    });
+    waveform.addEventListener("pointercancel", (e) => {
+      if (activeScrubPointerId === e.pointerId || Boolean(waveform.hasPointerCapture?.(e.pointerId))) {
+        finishScrubDrag(null, false);
+      }
+      if (hoverTip) hoverTip.hidden = true;
     });
     waveform.addEventListener("keydown", (e) => {
+      if (e.target !== waveform) return;
       if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || state.axis !== "music" || !state.snapshot?.current_track) return;
       const duration = getMusicDurationMs();
       const pos = getInterpolatedPosMs();
@@ -2328,6 +3367,9 @@
       waveform.setAttribute("aria-valuenow", String(Math.max(0, Math.round(pos / 1000))));
       waveform.setAttribute("aria-valuetext", `${fmtTime(pos)} / ${fmtTime(dur)}`);
     }
+    if (prefix === "dock") {
+      drawDockWaveformCanvas(ratio);
+    }
   }
 
   function updateProgressTick() {
@@ -2351,7 +3393,9 @@
     const ratio = dur > 0 ? Math.max(0, Math.min(1, pos / dur)) : 0;
 
     if (state.axis === "music") {
-      renderMusicProgress("dock", pos, dur, ratio);
+      if (waveformScrubOverrideRatio === null) {
+        renderMusicProgress("dock", pos, dur, ratio);
+      }
       if (state.view === "stage") {
         syncStageMv(pos);
         RYTM.lyrics.updateTime(pos);
@@ -3388,6 +4432,7 @@
         <aside class="stage-queue-panel" id="stageQueuePanel" aria-label="${escapeAttr(t("stage_queue_title"))}" ${focusOn || queueCollapsed ? "hidden" : ""}></aside>
       </div>
     `;
+    refreshWaveformConsumerHosts();
 
     RYTM.visualizer.register("stage", document.getElementById("stageVizCanvas"));
     RYTM.lyrics.mount(document.getElementById("lyricsStageMount"), {
@@ -5045,6 +6090,7 @@
     const syncNativeVal = c.video_sync_native_audio !== false;
     const videoQualityVal = c.video_preferred_quality || "1080p";
     const densityVal = normalizeDensityId(c.ui_density);
+    const waveformFxVal = normalizeWaveformFxMode(c.waveform_fx_mode);
     const sp = state.signalPath || state.snapshot?.signal_path || null;
     const lm = state.loudness || state.snapshot?.loudness || null;
 
@@ -5155,6 +6201,18 @@
       <div class="settings-row">
         <label for="cfgShorts">${escapeHtml(t("setting_hide_shorts"))}</label>
         <button class="switch ${hideShortsVal ? "on" : ""}" id="cfgShorts" data-cfg-switch type="button" role="switch" aria-checked="${hideShortsVal}"></button>
+      </div>
+
+      <div class="settings-row">
+        <div style="min-width:0">
+          <label for="cfgWaveformFx" style="font-size:13px">${escapeHtml(t("setting_waveform_fx"))}</label>
+          <div style="font-size:11px;color:var(--text-secondary);margin-top:2px">${escapeHtml(t("setting_waveform_fx_hint"))}</div>
+        </div>
+        <select class="tb-pill-btn" id="cfgWaveformFx">
+          <option value="dynamic" ${waveformFxVal === "dynamic" ? "selected" : ""}>${escapeHtml(t("waveform_fx_dynamic"))}</option>
+          <option value="subtle" ${waveformFxVal === "subtle" ? "selected" : ""}>${escapeHtml(t("waveform_fx_subtle"))}</option>
+          <option value="off" ${waveformFxVal === "off" ? "selected" : ""}>${escapeHtml(t("waveform_fx_off"))}</option>
+        </select>
       </div>
 
       <div class="settings-row">
@@ -5330,6 +6388,7 @@
         discord_rpc_enabled: body.querySelector("#cfgDiscord").classList.contains("on"),
         tray_hibernate_webview: body.querySelector("#cfgTray").classList.contains("on"),
         hide_shorts: body.querySelector("#cfgShorts").classList.contains("on"),
+        waveform_fx_mode: normalizeWaveformFxMode(body.querySelector("#cfgWaveformFx")?.value || state.config?.waveform_fx_mode),
         auto_check_updates: body.querySelector("#cfgAutoCheckUpdates")?.classList.contains("on") ?? (state.config?.auto_check_updates !== false),
         update_include_prereleases: body.querySelector("#cfgUpdatePrereleases")?.classList.contains("on") ?? (state.config?.update_include_prereleases !== false),
         cache_max_mb: Math.max(128, Number(body.querySelector("#cfgCacheMax").value) || 2048)
@@ -5354,6 +6413,7 @@
       applyCurrentCustomTheme(effective.custom_theme);
       applyDensitySetting(effective.ui_density, { persist: false });
       setAdaptiveTintEnabled(effective.album_art_adaptive_tint, { persist: false });
+      syncWaveformReactiveLoop();
       const prevLocale = RYTM.i18n.getLocale();
       RYTM.i18n.setLocale(effective.locale);
       RYTM.youtubeAxis.setConfig(effective);
@@ -6107,6 +7167,7 @@
 
   RYTM.app = {
     ...(RYTM.app || {}),
+    applyWaveformMap,
     attachPrefetchHandlers,
     schedulePrefetch,
     cancelPrefetch,
@@ -6818,6 +7879,17 @@
     setQueueDrawer(state.queueOpen);
     syncQueueUI();
     buildDockWaveform("ultrafast");
+    resetWaveformReactiveVars(getWaveformFxHost());
+    syncWaveformReactiveLoop();
+    document.addEventListener("visibilitychange", syncWaveformReactiveLoop);
+    if (reducedMotionMedia?.addEventListener) {
+      reducedMotionMedia.addEventListener("change", syncWaveformReactiveLoop);
+    } else if (reducedMotionMedia?.addListener) {
+      reducedMotionMedia.addListener(syncWaveformReactiveLoop);
+    }
+    RYTM.themes?.onChange?.(() => {
+      drawDockWaveformCanvas();
+    });
 
     RYTM.api.on("connection", ({ mode }) => {
       state.connectionMode = mode;
@@ -6828,6 +7900,7 @@
     });
 
     RYTM.api.on("state", (snap) => applySnapshot(snap));
+    RYTM.api.on("waveform_updated", (payload) => handleWaveformUpdated(payload));
     RYTM.api.on("ws_reconnected", async () => {
       const receivedSeq = snapshotSeq;
       try {
@@ -6835,6 +7908,9 @@
         if (snap && receivedSeq === snapshotSeq) {
           if (!snap.queue) snap.queue = await RYTM.api.getQueue();
           if (receivedSeq === snapshotSeq) applySnapshot(snap);
+        }
+        if (state.lastTrackId) {
+          fetchTrackWaveform(state.lastTrackId);
         }
         syncQueueUI();
         await refreshSleepTimer();
@@ -6862,6 +7938,14 @@
     RYTM.api.on("spectrum", (spec) => {
       RYTM.visualizer.pushSpectrum(spec);
       RYTM.miniPlayer.pushSpectrum(spec);
+      if (spec && Array.isArray(spec.bands) && spec.bands.length > 0) {
+        let bassSum = 0;
+        const bassCount = Math.min(8, spec.bands.length);
+        for (let i = 0; i < bassCount; i++) bassSum += Number(spec.bands[i]) || 0;
+        liveSpectrumBass = Math.max(0, Math.min(1, bassSum / bassCount));
+        liveSpectrumEnergy = Math.max(0, Math.min(1, Number(spec.peak) || liveSpectrumBass));
+        liveSpectrumAt = Date.now();
+      }
       if (typeof spec.position_ms === "number" && state.axis === "music") {
         state.lastSyncedPosMs = spec.position_ms;
         state.lastPosSyncAt = Date.now();
@@ -6913,6 +7997,7 @@
       if (state.sleepPopoverOpen) renderSleepTimerPopover();
       if (state.repeatPopoverOpen) renderRepeatModePopover();
       syncDockUI();
+      renderDockWaveformMarkers();
       syncQueueUI({ force: true });
       syncMiniPlayerFromSnapshot(state.snapshot);
       updatePlaybackInfoPanel();
@@ -7086,6 +8171,7 @@
       video_preferred_quality: "1080p",
       video_sync_native_audio: true,
       hide_shorts: true,
+      waveform_fx_mode: "dynamic",
       auto_check_updates: true,
       update_include_prereleases: true,
       ...loadedCfg,
@@ -7093,6 +8179,7 @@
       ui_density: normalizeDensityId(loadedCfg?.ui_density || "standard"),
       album_art_adaptive_tint: Boolean(loadedCfg?.album_art_adaptive_tint),
       hide_shorts: loadedCfg?.hide_shorts !== false,
+      waveform_fx_mode: normalizeWaveformFxMode(loadedCfg?.waveform_fx_mode),
       auto_check_updates: loadedCfg?.auto_check_updates !== false,
       update_include_prereleases: loadedCfg?.update_include_prereleases !== false,
       video_preferred_quality: loadedCfg?.video_preferred_quality || "1080p",
@@ -7104,6 +8191,7 @@
     applyCurrentCustomTheme(state.config.custom_theme);
     applyDensitySetting(state.config.ui_density, { persist: false });
     setAdaptiveTintEnabled(state.config.album_art_adaptive_tint, { persist: false });
+    syncWaveformReactiveLoop();
     RYTM.i18n.setLocale(state.config.locale || "auto");
     document.body.dataset.dropHint = RYTM.i18n.t("drop_hint");
     updateLangButton();

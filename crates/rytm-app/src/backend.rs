@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use rytm_audio::decoder::{RefreshedUrl, UrlRefreshWithHeadersFn};
-use rytm_audio::engine::MediaSeekResult;
+use rytm_audio::engine::{LiveWaveformSnapshot, MediaSeekResult};
+use rytm_audio::vocal_map::VocalEnvelope;
 use rytm_audio::{AudioEngine, AudioInput, AudioMetrics};
 use rytm_core::config::ConfigManager;
 use rytm_core::i18n::Locale;
@@ -24,8 +25,11 @@ use rytm_core::{
     MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal,
     PlaylistProposalTarget, PopularMix, ProposePlaylistRequest, QueueState, SignalPath,
     SignalStage, SleepTimerStatus, SponsorSegment, TalkTranslateRequest, TalkTranslateResponse,
-    TalkTranslateStatus, Track, UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent, YouTubeComment, YouTubeHomeData,
+    TalkTranslateStatus, Track, TrackWaveformMap, UpdateStatus, VideoDetails, VideoItem,
+    VideoProgressItem, VideoStreamCatalog, WAVEFORM_VERSION, WaveformUpdate, WsEvent,
+    YouTubeComment, YouTubeHomeData,
 };
+use serde::{Deserialize, Serialize};
 use rytm_db::{AudioCacheManager, LibraryDb};
 use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
 use rytm_server::backend::SignInResponse;
@@ -320,6 +324,84 @@ enum MusicStart {
     Recovery { position_ms: u64, play_gen: u64 },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredVocalEnvelope {
+    hop_ms: u32,
+    samples: Vec<f32>,
+}
+
+fn encode_vocal_envelope(env: &VocalEnvelope) -> Option<String> {
+    if env.hop_ms == 0 {
+        return None;
+    }
+    let stored = StoredVocalEnvelope {
+        hop_ms: env.hop_ms,
+        samples: env
+            .samples
+            .iter()
+            .map(|&v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+            .collect(),
+    };
+    serde_json::to_string(&stored).ok()
+}
+
+fn decode_vocal_envelope(raw: &str) -> Option<VocalEnvelope> {
+    let stored: StoredVocalEnvelope = serde_json::from_str(raw).ok()?;
+    if stored.hop_ms == 0 {
+        return None;
+    }
+    Some(VocalEnvelope {
+        hop_ms: stored.hop_ms,
+        samples: stored
+            .samples
+            .into_iter()
+            .map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+            .collect(),
+    })
+}
+
+fn bundle_needs_vocal_map(bundle: &LyricsBundle) -> bool {
+    bundle.synced
+        && bundle.lines.iter().any(|line| {
+            !line.text.trim().is_empty() && line.words.is_empty() && line.vocal_curve_ms.is_empty()
+        })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WaveformCaptureMode {
+    Fresh,
+    Promoted(Option<u64>),
+    Same,
+}
+
+#[derive(Default)]
+struct WaveformCoordinator {
+    latest: Option<WaveformUpdate>,
+    cached_vocal: Option<(String, VocalEnvelope)>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    active_track_id: Option<String>,
+    active_epoch: Option<String>,
+    complete_for_track: Option<String>,
+    in_flight_track_id: Option<String>,
+    stale_capture_epoch_max: u64,
+    last_capture_epoch: u64,
+    last_emitted_revision: u32,
+}
+
+impl WaveformCoordinator {
+    fn next_revision(&mut self) -> u32 {
+        let next = self.last_emitted_revision.saturating_add(1);
+        self.last_emitted_revision = next;
+        next
+    }
+
+    fn advance_live_revision(&mut self, incoming: u32) -> u32 {
+        let next = self.last_emitted_revision.saturating_add(1).max(incoming);
+        self.last_emitted_revision = next;
+        next
+    }
+}
+
 fn hydrate_current_duration(snapshot: &mut PlaybackSnapshot, duration_ms: u64) -> bool {
     let Some(track) = snapshot.current_track.as_mut() else {
         return false;
@@ -387,6 +469,8 @@ struct LiveInner {
     wallpaper_lock: Mutex<()>,
     in_flight_cache_ids: Mutex<HashSet<String>>,
     in_flight_vocal_map: Mutex<HashSet<String>>,
+    waveform_epoch_seq: AtomicU64,
+    waveform: Mutex<WaveformCoordinator>,
     consecutive_skip_failures: AtomicU32,
     pending_pause_while_loading: AtomicBool,
     last_error_handled_gen: AtomicU64,
@@ -589,7 +673,7 @@ impl LiveBackend {
             false
         };
 
-        Ok(Self {
+        let backend = Self {
             inner: Arc::new(LiveInner {
                 config_manager,
                 config: RwLock::new(config),
@@ -636,6 +720,8 @@ impl LiveBackend {
                 wallpaper_lock: Mutex::new(()),
                 in_flight_cache_ids: Mutex::new(HashSet::new()),
                 in_flight_vocal_map: Mutex::new(HashSet::new()),
+                waveform_epoch_seq: AtomicU64::new(0),
+                waveform: Mutex::new(WaveformCoordinator::default()),
                 consecutive_skip_failures: AtomicU32::new(0),
                 pending_pause_while_loading: AtomicBool::new(false),
                 last_error_handled_gen: AtomicU64::new(0),
@@ -658,7 +744,9 @@ impl LiveBackend {
                 audio_watcher: Mutex::new(rytm_win::AudioOutputWatcher::start()),
                 talk_translate: Arc::new(PlamoServerManager::new()),
             }),
-        })
+        };
+        backend.install_waveform_callback();
+        Ok(backend)
     }
 
     async fn check_update_locked(
@@ -1171,6 +1259,7 @@ impl LiveBackend {
         *self.inner.audio_media_id.write() = None;
         *self.inner.video_mode.write() = None;
         self.invalidate_gapless_standby();
+        self.stop_waveform_pipeline();
         {
             let mut player = self.inner.player.write();
             player.set_status(PlaybackStatus::Stopped);
@@ -1921,9 +2010,28 @@ impl LiveBackend {
                     {
                         self.spawn_sponsor_prefetch(track.id.clone(), AppAxis::Music);
                     }
+                    let promoted_capture_epoch = self
+                        .inner
+                        .audio
+                        .live_waveform_snapshot()
+                        .map(|s| s.capture_epoch);
+                    let local_path = (track.source == MediaSource::Local)
+                        .then_some(track.local_path.as_deref())
+                        .flatten()
+                        .map(PathBuf::from);
+                    self.start_waveform_pipeline(
+                        &track.id,
+                        track.duration_ms,
+                        local_path,
+                        WaveformCaptureMode::Promoted(promoted_capture_epoch),
+                    );
+                } else {
+                    self.stop_waveform_pipeline();
                 }
                 self.persist_queue_best_effort();
                 promoted_any = true;
+            } else {
+                self.stop_waveform_pipeline();
             }
         }
         promoted_any
@@ -2901,9 +3009,446 @@ impl LiveBackend {
             if let Err(err) = part.finish() {
                 tracing::debug!(track_id = %track_id, error = %err, "failed to commit offline cache entry");
             } else {
+                bg.on_audio_cache_committed(track_id.clone());
                 bg.maybe_enrich_cached_lyrics_with_vocal_map(track_id.clone());
             }
         });
+    }
+
+    fn install_waveform_callback(&self) {
+        let weak_inner = Arc::downgrade(&self.inner);
+        self.inner
+            .audio
+            .set_waveform_callback(Some(Arc::new(move |snap| {
+                if let Some(inner) = weak_inner.upgrade() {
+                    Self::handle_live_waveform_snapshot(&inner, snap);
+                }
+            })));
+    }
+
+    fn handle_live_waveform_snapshot(inner: &LiveInner, mut snap: LiveWaveformSnapshot) {
+        let update = {
+            let mut wf = inner.waveform.lock();
+            if snap.capture_epoch == 0 || snap.capture_epoch <= wf.stale_capture_epoch_max {
+                return;
+            }
+            let Some(track_id) = wf.active_track_id.clone() else {
+                return;
+            };
+            if let Some(ref snap_tid) = snap.track_id
+                && snap_tid.as_str() != track_id.as_str()
+            {
+                return;
+            }
+            if !rytm_core::is_valid_waveform_track_id(&track_id) {
+                return;
+            }
+            wf.last_capture_epoch = wf.last_capture_epoch.max(snap.capture_epoch);
+
+            // Rule R6: once a complete map is installed for the active track, never overwrite it
+            // with an incomplete live snapshot.
+            if !snap.map.is_complete
+                && (wf.complete_for_track.as_deref() == Some(track_id.as_str())
+                    || wf
+                        .latest
+                        .as_ref()
+                        .is_some_and(|u| u.track_id == track_id && u.map.is_complete))
+            {
+                return;
+            }
+
+            let rev = wf.advance_live_revision(snap.revision);
+            snap.map.revision = rev;
+            let mut update = WaveformUpdate {
+                track_id,
+                playback_epoch: wf.active_epoch.clone(),
+                map: snap.map,
+            };
+            update.sanitize_for_wire();
+            wf.latest = Some(update.clone());
+            update
+        };
+
+        if let Some(hub) = inner.ws_hub.get().and_then(Weak::upgrade) {
+            hub.ws.send(WsEvent::WaveformUpdated(update));
+        }
+    }
+
+    fn stop_waveform_pipeline(&self) {
+        self.inner.audio.set_active_waveform_track_id(None);
+        let mut wf = self.inner.waveform.lock();
+        if let Some(cancel) = wf.active_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        wf.stale_capture_epoch_max = wf.stale_capture_epoch_max.max(wf.last_capture_epoch);
+        wf.active_track_id = None;
+        wf.active_epoch = None;
+        wf.complete_for_track = None;
+        wf.in_flight_track_id = None;
+        wf.latest = None;
+        wf.last_emitted_revision = 0;
+    }
+
+    fn try_serve_cached_waveform(&self, track_id: &str, playback_epoch: &str) -> bool {
+        let Ok(Some(row)) = self.inner.db.get_waveform(track_id) else {
+            return false;
+        };
+        if row.version != WAVEFORM_VERSION {
+            return false;
+        }
+        let Ok(mut map) = serde_json::from_str::<TrackWaveformMap>(&row.map_json) else {
+            return false;
+        };
+        map.sanitize();
+        if !map.is_complete {
+            return false;
+        }
+
+        let vocal_env = row.vocal_json.as_deref().and_then(decode_vocal_envelope);
+        let applied_update = {
+            let mut wf = self.inner.waveform.lock();
+            if wf.active_track_id.as_deref() == Some(track_id)
+                && wf.active_epoch.as_deref() == Some(playback_epoch)
+            {
+                map.revision = wf.next_revision();
+                let mut update = WaveformUpdate {
+                    track_id: track_id.to_string(),
+                    playback_epoch: Some(playback_epoch.to_string()),
+                    map,
+                };
+                update.sanitize_for_wire();
+                wf.latest = Some(update.clone());
+                wf.complete_for_track = Some(track_id.to_string());
+                if let Some(ref env) = vocal_env {
+                    wf.cached_vocal = Some((track_id.to_string(), env.clone()));
+                }
+                Some(update)
+            } else {
+                None
+            }
+        };
+        let Some(update) = applied_update else {
+            return false;
+        };
+
+        self.emit_ws(WsEvent::WaveformUpdated(update));
+        if let Some(env) = vocal_env {
+            self.enrich_cached_lyrics_with_envelope(track_id, &env);
+        }
+        true
+    }
+
+    fn commit_single_pass_analysis(
+        &self,
+        track_id: &str,
+        playback_epoch: &str,
+        cancel: &AtomicBool,
+        mut analysis: rytm_audio::waveform::TrackAnalysis,
+    ) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        analysis.waveform.sanitize();
+        if analysis.waveform.peaks.is_empty() {
+            return;
+        }
+        let is_complete = analysis.waveform.is_complete;
+
+        let committed_update = {
+            let mut wf = self.inner.waveform.lock();
+            if cancel.load(Ordering::Relaxed)
+                || wf.active_track_id.as_deref() != Some(track_id)
+                || wf.active_epoch.as_deref() != Some(playback_epoch)
+            {
+                None
+            } else {
+                analysis.waveform.revision = wf.next_revision();
+                let mut update = WaveformUpdate {
+                    track_id: track_id.to_string(),
+                    playback_epoch: Some(playback_epoch.to_string()),
+                    map: analysis.waveform,
+                };
+                update.sanitize_for_wire();
+                wf.latest = Some(update.clone());
+                if is_complete {
+                    wf.complete_for_track = Some(track_id.to_string());
+                }
+                wf.cached_vocal = Some((track_id.to_string(), analysis.vocal_envelope.clone()));
+                Some(update)
+            }
+        };
+
+        let Some(update) = committed_update else {
+            return;
+        };
+
+        if is_complete
+            && let Ok(map_json) = serde_json::to_string(&update.map)
+        {
+            let vocal_json = encode_vocal_envelope(&analysis.vocal_envelope);
+            if let Err(err) = self.inner.db.upsert_waveform(
+                track_id,
+                WAVEFORM_VERSION,
+                &map_json,
+                vocal_json.as_deref(),
+            ) {
+                tracing::debug!(track_id = %track_id, error = %err, "failed to persist waveform cache");
+            }
+        }
+
+        self.emit_ws(WsEvent::WaveformUpdated(update));
+        self.enrich_cached_lyrics_with_envelope(track_id, &analysis.vocal_envelope);
+    }
+
+    fn spawn_single_pass_analysis(
+        &self,
+        track_id: String,
+        playback_epoch: String,
+        duration_hint_ms: u64,
+        path: PathBuf,
+    ) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut wf = self.inner.waveform.lock();
+            if wf.active_track_id.as_deref() != Some(track_id.as_str())
+                || wf.active_epoch.as_deref() != Some(playback_epoch.as_str())
+                || wf.complete_for_track.as_deref() == Some(track_id.as_str())
+            {
+                return;
+            }
+            if let Some(prev_cancel) = wf.active_cancel.take() {
+                prev_cancel.store(true, Ordering::Relaxed);
+            }
+            wf.active_cancel = Some(Arc::clone(&cancel));
+            wf.in_flight_track_id = Some(track_id.clone());
+        }
+
+        let bg = self.clone();
+        rt.spawn(async move {
+            struct AnalysisGuard {
+                inner: Arc<LiveInner>,
+                cancel: Arc<AtomicBool>,
+            }
+            impl Drop for AnalysisGuard {
+                fn drop(&mut self) {
+                    let mut wf = self.inner.waveform.lock();
+                    if wf
+                        .active_cancel
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+                    {
+                        wf.active_cancel = None;
+                        wf.in_flight_track_id = None;
+                    }
+                }
+            }
+            let _guard = AnalysisGuard {
+                inner: Arc::clone(&bg.inner),
+                cancel: Arc::clone(&cancel),
+            };
+
+            let cancel_worker = Arc::clone(&cancel);
+            let res = tokio::task::spawn_blocking(move || {
+                rytm_audio::waveform::analyze_file(&path, duration_hint_ms, &cancel_worker)
+            })
+            .await;
+
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let analysis = match res {
+                Ok(Ok(analysis)) => analysis,
+                Ok(Err(err)) => {
+                    tracing::debug!(track_id = %track_id, error = %err, "single-pass waveform analysis skipped");
+                    return;
+                }
+                Err(err) => {
+                    tracing::debug!(track_id = %track_id, error = %err, "single-pass waveform analysis task panicked");
+                    return;
+                }
+            };
+
+            bg.commit_single_pass_analysis(&track_id, &playback_epoch, &cancel, analysis);
+        });
+    }
+
+    fn start_waveform_pipeline(
+        &self,
+        track_id: &str,
+        duration_hint_ms: u64,
+        explicit_path: Option<PathBuf>,
+        capture_mode: WaveformCaptureMode,
+    ) {
+        if !rytm_core::is_valid_waveform_track_id(track_id) {
+            self.stop_waveform_pipeline();
+            return;
+        }
+
+        self.inner
+            .audio
+            .set_active_waveform_track_id(Some(track_id.to_string()));
+        let seq = self.inner.waveform_epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let playback_epoch = format!("epoch-{seq}");
+        {
+            let mut wf = self.inner.waveform.lock();
+            if let Some(cancel) = wf.active_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            match capture_mode {
+                WaveformCaptureMode::Fresh => {
+                    wf.stale_capture_epoch_max =
+                        wf.stale_capture_epoch_max.max(wf.last_capture_epoch);
+                }
+                WaveformCaptureMode::Promoted(promoted_epoch) => {
+                    if let Some(epoch) = promoted_epoch {
+                        wf.stale_capture_epoch_max =
+                            wf.stale_capture_epoch_max.max(epoch.saturating_sub(1));
+                        wf.last_capture_epoch = wf.last_capture_epoch.max(epoch);
+                    }
+                }
+                WaveformCaptureMode::Same => {}
+            }
+            if wf.active_track_id.as_deref() != Some(track_id) {
+                wf.last_emitted_revision = 0;
+            }
+            wf.active_track_id = Some(track_id.to_string());
+            wf.active_epoch = Some(playback_epoch.clone());
+            wf.complete_for_track = None;
+            wf.in_flight_track_id = None;
+            wf.latest = None;
+            if wf
+                .cached_vocal
+                .as_ref()
+                .is_some_and(|(id, _)| id != track_id)
+            {
+                wf.cached_vocal = None;
+            }
+        }
+
+        if self.try_serve_cached_waveform(track_id, &playback_epoch) {
+            return;
+        }
+
+        if matches!(capture_mode, WaveformCaptureMode::Promoted(_))
+            && let Some(live_snap) = self.inner.audio.live_waveform_snapshot()
+            && !live_snap.map.peaks.is_empty()
+        {
+            Self::handle_live_waveform_snapshot(&self.inner, live_snap);
+        }
+
+        let analysis_path = explicit_path
+            .filter(|p| p.is_file())
+            .or_else(|| self.resolve_local_audio_path_for_analysis(track_id));
+        if let Some(path) = analysis_path {
+            self.spawn_single_pass_analysis(
+                track_id.to_string(),
+                playback_epoch,
+                duration_hint_ms,
+                path,
+            );
+        }
+    }
+
+    fn on_audio_cache_committed(&self, track_id: String) {
+        if !rytm_core::is_valid_waveform_track_id(&track_id) {
+            return;
+        }
+        let Some(path) = self.resolve_local_audio_path_for_analysis(&track_id) else {
+            return;
+        };
+        let existing_epoch = {
+            let mut wf = self.inner.waveform.lock();
+            if wf.active_track_id.as_deref() != Some(track_id.as_str())
+                || wf.complete_for_track.as_deref() == Some(track_id.as_str())
+                || wf.in_flight_track_id.as_deref() == Some(track_id.as_str())
+            {
+                return;
+            }
+            if wf.active_epoch.is_none() {
+                let seq = self.inner.waveform_epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                wf.active_epoch = Some(format!("epoch-{seq}"));
+            }
+            wf.active_epoch.clone()
+        };
+        let Some(playback_epoch) = existing_epoch else {
+            return;
+        };
+        if self.try_serve_cached_waveform(&track_id, &playback_epoch) {
+            return;
+        }
+        let duration_hint_ms = self
+            .inner
+            .player
+            .read()
+            .snapshot
+            .current_track
+            .as_ref()
+            .filter(|t| t.id == track_id)
+            .map_or(0, |t| t.duration_ms);
+        self.spawn_single_pass_analysis(track_id, playback_epoch, duration_hint_ms, path);
+    }
+
+    fn enrich_cached_lyrics_with_envelope(&self, track_id: &str, envelope: &VocalEnvelope) {
+        let cache_key = format!("v3:{track_id}");
+        let Ok(Some(mut bundle)) = self.inner.db.get_cached_lyrics(&cache_key) else {
+            return;
+        };
+        bundle.sanitize();
+        if !bundle_has_lyrics(&bundle) || !bundle_needs_vocal_map(&bundle) {
+            return;
+        }
+        if !rytm_audio::vocal_map::apply_vocal_map_to_lyrics(&mut bundle, envelope) {
+            return;
+        }
+        bundle.sanitize();
+        let mut cached_bundle = bundle.clone();
+        cached_bundle.track_id = cache_key;
+        let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
+        bundle.track_id = track_id.to_string();
+        self.emit_ws(WsEvent::LyricsUpdated(bundle));
+    }
+
+    fn apply_cached_vocal_if_ready(&self, track_id: &str, bundle: &mut LyricsBundle) -> bool {
+        if !bundle_needs_vocal_map(bundle) {
+            return false;
+        }
+        let in_mem = self
+            .inner
+            .waveform
+            .lock()
+            .cached_vocal
+            .as_ref()
+            .filter(|(id, _)| id == track_id)
+            .map(|(_, env)| env.clone());
+        let env = match in_mem {
+            Some(env) => Some(env),
+            None => self
+                .inner
+                .db
+                .get_waveform(track_id)
+                .ok()
+                .flatten()
+                .filter(|row| row.version == WAVEFORM_VERSION)
+                .and_then(|row| row.vocal_json.as_deref().and_then(decode_vocal_envelope)),
+        };
+        let Some(env) = env else {
+            return false;
+        };
+        {
+            let mut wf = self.inner.waveform.lock();
+            if wf.active_track_id.as_deref() == Some(track_id) && wf.cached_vocal.is_none() {
+                wf.cached_vocal = Some((track_id.to_string(), env.clone()));
+            }
+        }
+        if !rytm_audio::vocal_map::apply_vocal_map_to_lyrics(bundle, &env) {
+            return false;
+        }
+        bundle.sanitize();
+        true
     }
 
     fn resolve_local_audio_path_for_analysis(&self, track_id: &str) -> Option<PathBuf> {
@@ -2930,13 +3475,25 @@ impl LiveBackend {
     }
 
     fn spawn_vocal_lyric_map_if_ready(&self, track_id: String, mut bundle: LyricsBundle) {
-        if !bundle.synced {
+        if !bundle_needs_vocal_map(&bundle) {
             return;
         }
-        let needs_map = bundle.lines.iter().any(|line| {
-            !line.text.trim().is_empty() && line.words.is_empty() && line.vocal_curve_ms.is_empty()
-        });
-        if !needs_map {
+        if self.apply_cached_vocal_if_ready(&track_id, &mut bundle) {
+            bundle.track_id = track_id.clone();
+            let mut cached_bundle = bundle.clone();
+            cached_bundle.track_id = format!("v3:{track_id}");
+            let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
+            self.emit_ws(WsEvent::LyricsUpdated(bundle));
+            return;
+        }
+        if self
+            .inner
+            .waveform
+            .lock()
+            .in_flight_track_id
+            .as_deref()
+            == Some(track_id.as_str())
+        {
             return;
         }
         let Some(path) = self.resolve_local_audio_path_for_analysis(&track_id) else {
@@ -3143,6 +3700,7 @@ impl LiveBackend {
                 self.inner.audio.stop();
                 *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                 *self.inner.audio_media_id.write() = None;
+                self.stop_waveform_pipeline();
                 self.inner
                     .player
                     .write()
@@ -3190,6 +3748,7 @@ impl LiveBackend {
                 self.inner.audio.stop();
                 *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                 *self.inner.audio_media_id.write() = None;
+                self.stop_waveform_pipeline();
                 self.inner
                     .player
                     .write()
@@ -3281,6 +3840,7 @@ impl LiveBackend {
                     *self.inner.audio_media_id.write() = None;
                     self.bump_sync_epoch();
                 }
+                self.stop_waveform_pipeline();
                 let msg =
                     "local track is missing its file path; re-like or re-add from disk".to_string();
                 tracing::warn!(%msg);
@@ -3327,6 +3887,16 @@ impl LiveBackend {
                 self.refresh_smtc_state(&snap);
                 self.maybe_update_discord(&snap);
                 self.emit_ws(WsEvent::State(snap));
+                let local_path = (track.source == MediaSource::Local)
+                    .then_some(track.local_path.as_deref())
+                    .flatten()
+                    .map(PathBuf::from);
+                self.start_waveform_pipeline(
+                    &track.id,
+                    track.duration_ms,
+                    local_path,
+                    WaveformCaptureMode::Fresh,
+                );
                 return;
             }
 
@@ -3337,6 +3907,16 @@ impl LiveBackend {
             self.inner.audio.set_active_media_id(Some(track.id.clone()));
             *self.inner.audio_media_id.write() = Some(track.id.clone());
             self.bump_sync_epoch();
+            let local_path = (track.source == MediaSource::Local)
+                .then_some(track.local_path.as_deref())
+                .flatten()
+                .map(PathBuf::from);
+            self.start_waveform_pipeline(
+                &track.id,
+                track.duration_ms,
+                local_path,
+                WaveformCaptureMode::Fresh,
+            );
 
             // Play MediaSource::Local directly from local_path without calling InnerTube.
             if track.source == MediaSource::Local {
@@ -3582,6 +4162,7 @@ impl LiveBackend {
             *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
             *self.inner.audio_media_id.write() = None;
             *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+            self.stop_waveform_pipeline();
             self.bump_sync_epoch();
             {
                 let mut player = self.inner.player.write();
@@ -3609,6 +4190,7 @@ impl LiveBackend {
         *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
         *self.inner.audio_media_id.write() = None;
         *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
+        self.stop_waveform_pipeline();
         self.bump_sync_epoch();
         {
             let mut player = self.inner.player.write();
@@ -3647,6 +4229,7 @@ impl LiveBackend {
         self.invalidate_gapless_standby();
         *self.inner.audio_media_id.write() = None;
         *self.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
+        self.stop_waveform_pipeline();
         self.bump_sync_epoch();
 
         let mut player = self.inner.player.write();
@@ -3680,6 +4263,7 @@ impl LiveBackend {
         *self.inner.audio_media_id.write() = Some(video_id.clone());
         *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
         self.bump_sync_epoch();
+        self.start_waveform_pipeline(&video_id, duration_ms, None, WaveformCaptureMode::Fresh);
 
         let cached = self.inner.cache.read().get_cached_file(&video_id);
         if let Some((path, mime)) = cached {
@@ -3935,6 +4519,16 @@ impl LiveBackend {
                 self.inner.audio.set_active_media_id(Some(track.id.clone()));
                 *self.inner.audio_media_id.write() = Some(track.id.clone());
                 self.bump_sync_epoch();
+                let local_path = (track.source == MediaSource::Local)
+                    .then_some(track.local_path.as_deref())
+                    .flatten()
+                    .map(PathBuf::from);
+                self.start_waveform_pipeline(
+                    &track.id,
+                    track.duration_ms,
+                    local_path,
+                    WaveformCaptureMode::Same,
+                );
                 self.inner.audio.seek_ms(0);
                 self.inner.audio.resume();
                 self.inner
@@ -3985,6 +4579,7 @@ impl LiveBackend {
                 }
                 self.inner.audio.stop();
                 *self.inner.audio_media_id.write() = None;
+                self.stop_waveform_pipeline();
                 if is_music_axis {
                     *self.inner.video_mode.write() = None;
                 }
@@ -4060,6 +4655,7 @@ impl LiveBackend {
                 *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                 *self.inner.audio_media_id.write() = None;
                 *self.inner.video_mode.write() = None;
+                self.stop_waveform_pipeline();
             }
         }
 
@@ -4986,7 +5582,8 @@ impl RytmBackend for LiveBackend {
                 || prev.wasapi_exclusive != config.wasapi_exclusive
                 || prev.video_preferred_quality != config.video_preferred_quality
                 || prev.video_sync_native_audio != config.video_sync_native_audio
-                || prev.talk_translate != config.talk_translate;
+                || prev.talk_translate != config.talk_translate
+                || prev.waveform_fx_mode != config.waveform_fx_mode;
 
             let preserve_live_eq = (eq_was_set
                 && (is_stale_baseline || config.eq == EqSettings::default()))
@@ -5041,6 +5638,7 @@ impl RytmBackend for LiveBackend {
             if engine_changed && !new_native {
                 self.inner.audio.stop();
                 *self.inner.audio_media_id.write() = None;
+                self.stop_waveform_pipeline();
             } else if (output_changed || (engine_changed && new_native)) && new_native {
                 if let Err(err) = self
                     .inner
@@ -6411,6 +7009,7 @@ impl RytmBackend for LiveBackend {
                     *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                     *self.inner.audio_media_id.write() = None;
                     *self.inner.video_mode.write() = None;
+                    self.stop_waveform_pipeline();
                 }
             }
 
@@ -6775,6 +7374,7 @@ impl RytmBackend for LiveBackend {
                             self.inner.audio.stop();
                             *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                             *self.inner.audio_media_id.write() = None;
+                            self.stop_waveform_pipeline();
                         }
                     }
                 } else {
@@ -6782,6 +7382,7 @@ impl RytmBackend for LiveBackend {
                     self.inner.audio.stop();
                     *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                     *self.inner.audio_media_id.write() = None;
+                    self.stop_waveform_pipeline();
                     if let Some(ref mut track) = replacement {
                         self.hydrate_track(track);
                         self.inner.player.write().snapshot.current_track = Some(track.clone());
@@ -6832,6 +7433,7 @@ impl RytmBackend for LiveBackend {
                 self.inner.audio.stop();
                 *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
                 *self.inner.audio_media_id.write() = None;
+                self.stop_waveform_pipeline();
             }
 
             self.persist_queue_best_effort();
@@ -7217,6 +7819,7 @@ impl RytmBackend for LiveBackend {
                 *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
             }
             *self.inner.audio_media_id.write() = None;
+            self.stop_waveform_pipeline();
             {
                 let mut player = self.inner.player.write();
                 player.set_status(PlaybackStatus::Stopped);
@@ -7389,8 +7992,14 @@ impl RytmBackend for LiveBackend {
             if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
                 cached.sanitize();
                 if bundle_has_lyrics(&cached) {
-                    cached.track_id = id;
-                    self.spawn_vocal_lyric_map_if_ready(cached.track_id.clone(), cached.clone());
+                    cached.track_id = id.clone();
+                    if self.apply_cached_vocal_if_ready(&id, &mut cached) {
+                        let mut updated_cache = cached.clone();
+                        updated_cache.track_id = cache_key;
+                        let _ = self.inner.db.put_cached_lyrics(&updated_cache);
+                    } else {
+                        self.spawn_vocal_lyric_map_if_ready(id, cached.clone());
+                    }
                     return Ok(cached);
                 }
             }
@@ -7418,7 +8027,7 @@ impl RytmBackend for LiveBackend {
                 .unwrap_or(0);
 
             let innertube = self.innertube();
-            let bundle = resolve_lyrics_cascade(
+            let mut bundle = resolve_lyrics_cascade(
                 &self.inner.lyrics,
                 Some(innertube.as_ref()),
                 &id,
@@ -7429,6 +8038,7 @@ impl RytmBackend for LiveBackend {
             .await;
 
             if bundle_has_lyrics(&bundle) {
+                let _ = self.apply_cached_vocal_if_ready(&id, &mut bundle);
                 let mut cached_bundle = bundle.clone();
                 cached_bundle.track_id = cache_key;
                 let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
@@ -7468,6 +8078,39 @@ impl RytmBackend for LiveBackend {
                 .db
                 .set_lyrics_offset(&track_id, clamped)
                 .map_err(map_db_err)
+        })
+    }
+
+    fn track_waveform(&self, track_id: String) -> BoxedFut<'_, BackendResult<Option<WaveformUpdate>>> {
+        Box::pin(async move {
+            if !rytm_core::is_valid_waveform_track_id(&track_id) {
+                return Err(BackendError::bad_request("invalid track id"));
+            }
+            if let Some(mut latest) = self
+                .inner
+                .waveform
+                .lock()
+                .latest
+                .as_ref()
+                .filter(|u| u.track_id == track_id)
+                .cloned()
+            {
+                latest.sanitize_for_wire();
+                return Ok(Some(latest));
+            }
+            if let Some(row) = self.inner.db.get_waveform(&track_id).map_err(map_db_err)?
+                && row.version == WAVEFORM_VERSION
+                && let Ok(map) = serde_json::from_str::<TrackWaveformMap>(&row.map_json)
+            {
+                let mut update = WaveformUpdate {
+                    track_id,
+                    playback_epoch: None,
+                    map,
+                };
+                update.sanitize_for_wire();
+                return Ok(Some(update));
+            }
+            Ok(None)
         })
     }
 
@@ -7646,6 +8289,12 @@ impl RytmBackend for LiveBackend {
             self.inner.audio.set_active_media_id(Some(track_id.clone()));
             *self.inner.audio_media_id.write() = Some(track_id.clone());
             self.bump_sync_epoch();
+            self.start_waveform_pipeline(
+                &track_id,
+                0,
+                Some(canonical.clone()),
+                WaveformCaptureMode::Fresh,
+            );
 
             {
                 let mut sponsors = self.inner.active_sponsors.write();
@@ -7668,6 +8317,7 @@ impl RytmBackend for LiveBackend {
                     .audio
                     .play_source(AudioInput::File(canonical), 0, codec_label)
                     .map_err(|err| {
+                        self.stop_waveform_pipeline();
                         let msg = format!("local audio playback failed: {err}");
                         self.inner
                             .player
@@ -7714,6 +8364,8 @@ impl RytmBackend for LiveBackend {
                 .read()
                 .write_cached_bytes(&id, ext, &mime_type, &bytes)
                 .map_err(map_db_err)?;
+            self.on_audio_cache_committed(id.clone());
+            self.maybe_enrich_cached_lyrics_with_vocal_map(id);
             Ok(path)
         })
     }
@@ -13541,5 +14193,659 @@ mod tests {
             "This video requires Music Premium"
         ));
         assert!(LiveBackend::is_unplayable_failure("LOGIN_REQUIRED"));
+    }
+
+    fn write_vocal_sine_wav(path: &Path, duration_secs: f32) {
+        let sr = 48_000u32;
+        let frames = (duration_secs * sr as f32) as usize;
+        let data_bytes = (frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let ms = (i as u64 * 1_000) / u64::from(sr);
+            let vocal_active = (200..950).contains(&ms) || (1_200..2_150).contains(&ms);
+            let vocal = if vocal_active {
+                0.55 * (std::f32::consts::TAU * 1_000.0 * t).sin()
+            } else {
+                0.0
+            };
+            let bass = 0.08 * (std::f32::consts::TAU * 90.0 * t).sin();
+            let l = ((vocal + bass).clamp(-0.99, 0.99) * i16::MAX as f32) as i16;
+            let r = ((vocal + bass).clamp(-0.99, 0.99) * i16::MAX as f32) as i16;
+            wav.extend_from_slice(&l.to_le_bytes());
+            wav.extend_from_slice(&r.to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("write vocal wav");
+    }
+
+    #[tokio::test]
+    async fn track_waveform_returns_cached_db_map_and_none_when_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-wf-db-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+
+        assert_eq!(
+            backend
+                .track_waveform("missing-track".to_string())
+                .await
+                .expect("query missing"),
+            None
+        );
+
+        let mut map = TrackWaveformMap {
+            version: WAVEFORM_VERSION,
+            revision: 9,
+            duration_ms: 12_000,
+            covered_ms: 12_000,
+            bin_width_ms: 100,
+            is_complete: true,
+            peaks: vec![10, 80, 200, 120],
+            low: vec![5, 40, 100, 60],
+            mid: vec![8, 60, 150, 90],
+            high: vec![3, 20, 70, 40],
+            vocal: vec![4, 50, 140, 80],
+            bpm: Some(124.0),
+            ..Default::default()
+        };
+        map.sanitize();
+        let map_json = serde_json::to_string(&map).expect("serialize map");
+        backend
+            .inner
+            .db
+            .upsert_waveform("cached-wf-1", WAVEFORM_VERSION, &map_json, None)
+            .expect("upsert waveform");
+
+        let fetched = backend
+            .track_waveform("cached-wf-1".to_string())
+            .await
+            .expect("query cached")
+            .expect("expected Some(WaveformUpdate)");
+        assert_eq!(fetched.track_id, "cached-wf-1");
+        assert!(fetched.map.is_complete);
+        assert_eq!(fetched.map.peaks, map.peaks);
+        assert_eq!(fetched.map.bpm, Some(124.0));
+
+        // Stale version rows must not be returned.
+        backend
+            .inner
+            .db
+            .upsert_waveform("stale-wf", WAVEFORM_VERSION.saturating_sub(1), &map_json, None)
+            .expect("upsert stale");
+        assert_eq!(
+            backend
+                .track_waveform("stale-wf".to_string())
+                .await
+                .expect("query stale"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn complete_waveform_is_never_overwritten_by_later_incomplete_live_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-wf-r6-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok"));
+        backend.attach_server_state(&state);
+        let mut rx = state.ws.subscribe();
+
+        let complete_map = TrackWaveformMap {
+            version: WAVEFORM_VERSION,
+            revision: 4,
+            duration_ms: 60_000,
+            covered_ms: 60_000,
+            bin_width_ms: 250,
+            is_complete: true,
+            peaks: vec![20, 140, 220, 90],
+            low: vec![10, 70, 110, 45],
+            mid: vec![15, 100, 180, 70],
+            high: vec![5, 40, 90, 30],
+            vocal: vec![12, 90, 170, 60],
+            ..Default::default()
+        };
+        let map_json = serde_json::to_string(&complete_map).expect("serialize");
+        backend
+            .inner
+            .db
+            .upsert_waveform("r6-track", WAVEFORM_VERSION, &map_json, None)
+            .expect("upsert");
+
+        backend.start_waveform_pipeline("r6-track", 60_000, None, WaveformCaptureMode::Fresh);
+
+        let live_incomplete = LiveWaveformSnapshot {
+            track_id: Some("r6-track".to_string()),
+            capture_epoch: 1,
+            revision: 99,
+            map: TrackWaveformMap {
+                version: WAVEFORM_VERSION,
+                revision: 99,
+                duration_ms: 60_000,
+                covered_ms: 5_000,
+                bin_width_ms: 250,
+                is_complete: false,
+                peaks: vec![1, 2],
+                ..Default::default()
+            },
+        };
+        LiveBackend::handle_live_waveform_snapshot(&backend.inner, live_incomplete);
+
+        let stored = backend
+            .track_waveform("r6-track".to_string())
+            .await
+            .expect("track_waveform")
+            .expect("complete map");
+        assert!(stored.map.is_complete);
+        assert_eq!(stored.map.peaks, vec![20, 140, 220, 90]);
+
+        let mut saw_complete = false;
+        let mut saw_incomplete = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let WsEvent::WaveformUpdated(u) = ev
+                && u.track_id == "r6-track"
+            {
+                if u.map.is_complete {
+                    saw_complete = true;
+                } else {
+                    saw_incomplete = true;
+                }
+            }
+        }
+        assert!(saw_complete);
+        assert!(!saw_incomplete);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_config_persists_waveform_fx_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-wf-cfg-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+
+        let mut cfg = backend.get_config().await.expect("get_config");
+        assert_eq!(cfg.waveform_fx_mode, rytm_core::WaveformFxMode::Dynamic);
+
+        cfg.waveform_fx_mode = rytm_core::WaveformFxMode::Subtle;
+        let updated = backend.update_config(cfg).await.expect("update subtle");
+        assert_eq!(updated.waveform_fx_mode, rytm_core::WaveformFxMode::Subtle);
+
+        let mut next = backend.get_config().await.expect("get_config subtle");
+        assert_eq!(next.waveform_fx_mode, rytm_core::WaveformFxMode::Subtle);
+        next.waveform_fx_mode = rytm_core::WaveformFxMode::Off;
+        let updated_off = backend.update_config(next).await.expect("update off");
+        assert_eq!(updated_off.waveform_fx_mode, rytm_core::WaveformFxMode::Off);
+
+        let reloaded = ConfigManager::from_dir(&dir).load_or_default();
+        assert_eq!(reloaded.waveform_fx_mode, rytm_core::WaveformFxMode::Off);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_pass_analysis_persists_waveform_and_reuses_vocal_envelope_without_second_decode()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-wf-singlepass-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let wav_path = dir.join("vocal-test.wav");
+        write_vocal_sine_wav(&wav_path, 2.5);
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok"));
+        backend.attach_server_state(&state);
+        let mut rx = state.ws.subscribe();
+
+        let track_id = "single-pass-track";
+        backend.start_waveform_pipeline(
+            track_id,
+            2_500,
+            Some(wav_path.clone()),
+            WaveformCaptureMode::Fresh,
+        );
+
+        let mut completed_update: Option<WaveformUpdate> = None;
+        for _ in 0..80 {
+            while let Ok(ev) = rx.try_recv() {
+                if let WsEvent::WaveformUpdated(u) = ev
+                    && u.track_id == track_id
+                    && u.map.is_complete
+                {
+                    completed_update = Some(u);
+                }
+            }
+            if completed_update.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let completed = completed_update.expect("single-pass WaveformUpdated should complete");
+        assert!(completed.map.is_complete);
+        assert!(!completed.map.peaks.is_empty());
+
+        let db_row = backend
+            .inner
+            .db
+            .get_waveform(track_id)
+            .expect("db get_waveform")
+            .expect("waveform row persisted");
+        assert_eq!(db_row.version, WAVEFORM_VERSION);
+        assert!(
+            db_row
+                .vocal_json
+                .as_deref()
+                .and_then(super::decode_vocal_envelope)
+                .is_some()
+        );
+
+        // Remove the source audio file so any second file decode would fail.
+        std::fs::remove_file(&wav_path).expect("remove wav");
+
+        let cached_bundle = LyricsBundle {
+            track_id: format!("v3:{track_id}"),
+            synced: true,
+            source: "test".to_string(),
+            lines: vec![
+                rytm_core::LyricLine {
+                    time_ms: 200,
+                    end_ms: Some(1_000),
+                    text: "First vocal line".to_string(),
+                    translation: None,
+                    words: Vec::new(),
+                    vocal_curve_ms: Vec::new(),
+                },
+                rytm_core::LyricLine {
+                    time_ms: 1_200,
+                    end_ms: Some(2_200),
+                    text: "Second vocal line".to_string(),
+                    translation: None,
+                    words: Vec::new(),
+                    vocal_curve_ms: Vec::new(),
+                },
+            ],
+            plain: None,
+        };
+        backend
+            .inner
+            .db
+            .put_cached_lyrics(&cached_bundle)
+            .expect("put cached lyrics");
+
+        let enriched = backend
+            .lyrics(track_id.to_string(), None, None, None)
+            .await
+            .expect("lyrics");
+        assert!(
+            enriched
+                .lines
+                .iter()
+                .all(|line| !line.vocal_curve_ms.is_empty()),
+            "expected cached VocalEnvelope to enrich lyrics without decoding deleted WAV"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_waveform_snapshot_rejects_mismatched_track_id_during_gapless_race() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-wf-track-guard-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok"));
+        backend.attach_server_state(&state);
+        let mut rx = state.ws.subscribe();
+
+        backend.start_waveform_pipeline("track-A", 60_000, None, WaveformCaptureMode::Fresh);
+
+        let track_b_snap = LiveWaveformSnapshot {
+            track_id: Some("track-B".to_string()),
+            capture_epoch: 2,
+            revision: 1,
+            map: TrackWaveformMap {
+                version: WAVEFORM_VERSION,
+                revision: 1,
+                duration_ms: 60_000,
+                covered_ms: 2_000,
+                bin_width_ms: 250,
+                is_complete: false,
+                peaks: vec![120, 200],
+                low: vec![60, 100],
+                mid: vec![90, 150],
+                high: vec![30, 50],
+                vocal: vec![70, 130],
+                ..Default::default()
+            },
+        };
+
+        LiveBackend::handle_live_waveform_snapshot(&backend.inner, track_b_snap.clone());
+
+        assert_eq!(
+            backend
+                .track_waveform("track-A".to_string())
+                .await
+                .expect("query track-A"),
+            None,
+            "Track B snapshot must not pollute Track A while Track A is active"
+        );
+        while let Ok(ev) = rx.try_recv() {
+            if let WsEvent::WaveformUpdated(u) = ev {
+                panic!("unexpected WaveformUpdated while Track A active: {u:?}");
+            }
+        }
+
+        backend.start_waveform_pipeline(
+            "track-B",
+            60_000,
+            None,
+            WaveformCaptureMode::Promoted(Some(2)),
+        );
+        LiveBackend::handle_live_waveform_snapshot(&backend.inner, track_b_snap);
+
+        let stored_b = backend
+            .track_waveform("track-B".to_string())
+            .await
+            .expect("query track-B")
+            .expect("Track B snapshot accepted once Track B becomes active");
+        assert_eq!(stored_b.track_id, "track-B");
+        assert_eq!(stored_b.map.peaks, vec![120, 200]);
+
+        let mut saw_b = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let WsEvent::WaveformUpdated(u) = ev
+                && u.track_id == "track-B"
+            {
+                saw_b = true;
+            }
+        }
+        assert!(saw_b, "expected WsEvent::WaveformUpdated for track-B");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_pass_complete_revision_is_monotonic_and_incomplete_is_not_cached() {
+        let dir = std::env::temp_dir().join(format!(
+            "rytm-app-wf-rev-cache-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let wav_path = dir.join("monotonic-test.wav");
+        write_vocal_sine_wav(&wav_path, 2.5);
+
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            true,
+        )
+        .expect("construct backend");
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok"));
+        backend.attach_server_state(&state);
+        let mut rx = state.ws.subscribe();
+
+        // Part A: complete single-pass analysis gets revision strictly greater than last live revision.
+        let complete_id = "monotonic-complete-track";
+        backend.start_waveform_pipeline(complete_id, 2_500, None, WaveformCaptureMode::Fresh);
+        let active_epoch = backend
+            .inner
+            .waveform
+            .lock()
+            .active_epoch
+            .clone()
+            .expect("active_epoch");
+
+        for rev in 1..=4_u32 {
+            LiveBackend::handle_live_waveform_snapshot(
+                &backend.inner,
+                LiveWaveformSnapshot {
+                    track_id: Some(complete_id.to_string()),
+                    capture_epoch: 1,
+                    revision: rev,
+                    map: TrackWaveformMap {
+                        version: WAVEFORM_VERSION,
+                        revision: rev,
+                        duration_ms: 2_500,
+                        covered_ms: u64::from(rev) * 250,
+                        bin_width_ms: 250,
+                        is_complete: false,
+                        peaks: vec![50; rev as usize],
+                        ..Default::default()
+                    },
+                },
+            );
+        }
+        let last_live_revision = backend
+            .track_waveform(complete_id.to_string())
+            .await
+            .expect("query live")
+            .expect("live waveform")
+            .map
+            .revision;
+        assert!(last_live_revision >= 4);
+
+        backend.spawn_single_pass_analysis(
+            complete_id.to_string(),
+            active_epoch,
+            2_500,
+            wav_path.clone(),
+        );
+
+        let mut completed_update: Option<WaveformUpdate> = None;
+        for _ in 0..80 {
+            while let Ok(ev) = rx.try_recv() {
+                if let WsEvent::WaveformUpdated(u) = ev
+                    && u.track_id == complete_id
+                    && u.map.is_complete
+                {
+                    completed_update = Some(u);
+                }
+            }
+            if completed_update.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let completed = completed_update.expect("complete single-pass update");
+        assert!(
+            completed.map.revision > last_live_revision,
+            "complete revision ({}) must exceed last live revision ({last_live_revision})",
+            completed.map.revision
+        );
+        assert!(
+            backend
+                .inner
+                .db
+                .get_waveform(complete_id)
+                .expect("db get")
+                .is_some(),
+            "complete analysis must be cached to SQLite"
+        );
+
+        // Part B: truncated (is_complete == false) analysis broadcasts with monotonic revision
+        // without caching to SQLite or locking out subsequent live capture.
+        let truncated_id = "truncated-capped-track";
+        backend.start_waveform_pipeline(truncated_id, 1_200_000, None, WaveformCaptureMode::Fresh);
+        let trunc_epoch = backend
+            .inner
+            .waveform
+            .lock()
+            .active_epoch
+            .clone()
+            .expect("trunc active_epoch");
+
+        LiveBackend::handle_live_waveform_snapshot(
+            &backend.inner,
+            LiveWaveformSnapshot {
+                track_id: Some(truncated_id.to_string()),
+                capture_epoch: 2,
+                revision: 3,
+                map: TrackWaveformMap {
+                    version: WAVEFORM_VERSION,
+                    revision: 3,
+                    duration_ms: 1_200_000,
+                    covered_ms: 1_000,
+                    bin_width_ms: 1_000,
+                    is_complete: false,
+                    peaks: vec![40],
+                    ..Default::default()
+                },
+            },
+        );
+        let pre_trunc_live_rev = backend
+            .track_waveform(truncated_id.to_string())
+            .await
+            .expect("query live trunc")
+            .expect("live trunc")
+            .map
+            .revision;
+
+        let cancel = AtomicBool::new(false);
+        let mut trunc_map = TrackWaveformMap {
+            version: WAVEFORM_VERSION,
+            revision: 1,
+            duration_ms: 900_000,
+            covered_ms: 900_000,
+            bin_width_ms: 1_000,
+            is_complete: false,
+            peaks: vec![80, 160, 120],
+            low: vec![40, 80, 60],
+            mid: vec![60, 120, 90],
+            high: vec![20, 50, 30],
+            vocal: vec![50, 110, 80],
+            ..Default::default()
+        };
+        trunc_map.sanitize();
+        let trunc_analysis = rytm_audio::waveform::TrackAnalysis {
+            waveform: trunc_map,
+            vocal_envelope: VocalEnvelope {
+                hop_ms: 20,
+                samples: Vec::new(),
+            },
+        };
+        backend.commit_single_pass_analysis(truncated_id, &trunc_epoch, &cancel, trunc_analysis);
+
+        let mut saw_trunc_broadcast = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let WsEvent::WaveformUpdated(u) = ev
+                && u.track_id == truncated_id
+                && u.map.peaks == vec![80, 160, 120]
+            {
+                saw_trunc_broadcast = Some(u);
+            }
+        }
+        let trunc_ws = saw_trunc_broadcast.expect("truncated analysis must still broadcast");
+        assert!(!trunc_ws.map.is_complete);
+        assert!(trunc_ws.map.revision > pre_trunc_live_rev);
+
+        assert!(
+            backend
+                .inner
+                .db
+                .get_waveform(truncated_id)
+                .expect("db get truncated")
+                .is_none(),
+            "incomplete analysis must NOT be cached to SQLite"
+        );
+        assert!(
+            backend.inner.waveform.lock().complete_for_track.is_none(),
+            "incomplete analysis must not mark complete_for_track"
+        );
+
+        // Live capture remains unlocked after an incomplete analysis broadcast.
+        LiveBackend::handle_live_waveform_snapshot(
+            &backend.inner,
+            LiveWaveformSnapshot {
+                track_id: Some(truncated_id.to_string()),
+                capture_epoch: 2,
+                revision: 4,
+                map: TrackWaveformMap {
+                    version: WAVEFORM_VERSION,
+                    revision: 4,
+                    duration_ms: 1_200_000,
+                    covered_ms: 901_000,
+                    bin_width_ms: 1_000,
+                    is_complete: false,
+                    peaks: vec![80, 160, 120, 200],
+                    ..Default::default()
+                },
+            },
+        );
+        let post_live = backend
+            .track_waveform(truncated_id.to_string())
+            .await
+            .expect("query post live")
+            .expect("post live accepted");
+        assert_eq!(post_live.map.peaks, vec![80, 160, 120, 200]);
+        assert!(post_live.map.revision > trunc_ws.map.revision);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

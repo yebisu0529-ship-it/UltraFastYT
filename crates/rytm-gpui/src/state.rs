@@ -3,7 +3,7 @@ use std::{
     future::Future,
     path::PathBuf,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use gpui::Entity;
@@ -213,6 +213,366 @@ pub enum LyricsDisplayMode {
     Kinetic,
 }
 
+const WAVEFORM_BUCKET_MS: u64 = 250;
+const MAX_WAVEFORM_BUCKETS: usize = 65_536;
+const LIVE_SPECTRUM_STALE_MS: u64 = 500;
+const LIVE_BEAT_REFRACTORY_MS: u64 = 180;
+const BEAT_PULSE_TAU_MS: f32 = 95.0;
+const DROP_IMPACT_TAU_MS: f32 = 650.0;
+
+#[inline]
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn is_climax_kind(kind: WaveformSectionKind) -> bool {
+    matches!(kind, WaveformSectionKind::Chorus | WaveformSectionKind::Drop)
+}
+
+#[inline]
+fn drop_impact_for_section(section: &WaveformSection) -> Option<f32> {
+    match section.kind {
+        WaveformSectionKind::Drop => Some(1.0),
+        WaveformSectionKind::Chorus => {
+            Some((f32::from(section.intensity) / 255.0).clamp(0.45, 1.0))
+        }
+        _ => None,
+    }
+}
+
+fn split_epoch_number(epoch: &str) -> Option<(&str, u64)> {
+    let digit_start = epoch
+        .bytes()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    if digit_start >= epoch.len() {
+        return None;
+    }
+    let num = epoch[digit_start..].parse::<u64>().ok()?;
+    Some((&epoch[..digit_start], num))
+}
+
+fn epoch_is_older(candidate: &str, current: &str) -> bool {
+    if candidate == current {
+        return false;
+    }
+    if let (Some((cand_prefix, cand_num)), Some((cur_prefix, cur_num))) =
+        (split_epoch_number(candidate), split_epoch_number(current))
+        && cand_prefix == cur_prefix
+    {
+        return cand_num < cur_num;
+    }
+    false
+}
+
+fn mean_spectrum_band(bands: &[f32], start: usize, end: usize) -> f32 {
+    let len = bands.len();
+    let s = start.min(len);
+    let e = end.min(len);
+    if s >= e {
+        return 0.0;
+    }
+    let sum: f32 = bands[s..e].iter().copied().map(sanitize_unit).sum();
+    (sum / (e - s) as f32).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct WaveformFrameSample {
+    pub position_ms: u64,
+    pub energy: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub high: f32,
+    pub vocal: f32,
+    pub beat_pulse: f32,
+    pub drop_impact: f32,
+    pub beat_serial: u64,
+    pub section_kind: Option<WaveformSectionKind>,
+    pub is_climax: bool,
+    pub next_drop_ms: Option<u64>,
+    pub has_waveform: bool,
+    pub fx_mode: WaveformFxMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedWaveform {
+    pub map: TrackWaveformMap,
+    pub track_id: String,
+    pub playback_epoch: Option<String>,
+    pub beats: Vec<u32>,
+    pub sections: Vec<WaveformSection>,
+    pub climax_starts: Vec<u64>,
+    beat_bucket_offsets: Vec<u32>,
+    section_bucket_ranges: Vec<(u16, u16)>,
+}
+
+impl IndexedWaveform {
+    pub fn from_update(mut update: WaveformUpdate) -> Self {
+        update.map.sanitize();
+
+        let beats = update.map.beat_times_ms.clone();
+
+        // Enforce strictly non-overlapping sorted sections.
+        let mut sections: Vec<WaveformSection> = Vec::with_capacity(update.map.sections.len());
+        let mut prev_end = 0_u64;
+        for mut sec in update.map.sections.iter().cloned() {
+            if sec.start_ms < prev_end {
+                sec.start_ms = prev_end;
+            }
+            if sec.end_ms > sec.start_ms {
+                prev_end = sec.end_ms;
+                sections.push(sec);
+            }
+        }
+        update.map.sections = sections.clone();
+
+        let mut climax_starts: Vec<u64> = sections
+            .iter()
+            .filter(|s| is_climax_kind(s.kind))
+            .map(|s| s.start_ms)
+            .collect();
+        if let Some(ms) = update.map.peak_drop_ms {
+            climax_starts.push(ms);
+        }
+        if let Some(ms) = update.map.climax_ms {
+            climax_starts.push(ms);
+        }
+        climax_starts.sort_unstable();
+        climax_starts.dedup();
+
+        let max_ms = [
+            update.map.duration_ms,
+            update.map.covered_ms,
+            beats.last().copied().map_or(0, u64::from),
+            sections.last().map_or(0, |s| s.end_ms),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+
+        let bucket_count = if max_ms == 0 && beats.is_empty() && sections.is_empty() {
+            0
+        } else {
+            ((max_ms / WAVEFORM_BUCKET_MS).saturating_add(1) as usize).min(MAX_WAVEFORM_BUCKETS)
+        };
+
+        let mut beat_bucket_offsets = Vec::with_capacity(bucket_count + 1);
+        let mut beat_cursor = 0_usize;
+        for b in 0..=bucket_count {
+            let edge_ms = (b as u64).saturating_mul(WAVEFORM_BUCKET_MS);
+            while beat_cursor < beats.len() && u64::from(beats[beat_cursor]) < edge_ms {
+                beat_cursor += 1;
+            }
+            beat_bucket_offsets.push(beat_cursor as u32);
+        }
+
+        let mut section_bucket_ranges = Vec::with_capacity(bucket_count);
+        let mut sec_start = 0_usize;
+        let mut sec_end = 0_usize;
+        for b in 0..bucket_count {
+            let lo_ms = (b as u64).saturating_mul(WAVEFORM_BUCKET_MS);
+            let hi_ms = ((b + 1) as u64).saturating_mul(WAVEFORM_BUCKET_MS);
+            while sec_start < sections.len() && sections[sec_start].end_ms <= lo_ms {
+                sec_start += 1;
+            }
+            if sec_end < sec_start {
+                sec_end = sec_start;
+            }
+            while sec_end < sections.len() && sections[sec_end].start_ms < hi_ms {
+                sec_end += 1;
+            }
+            section_bucket_ranges.push((sec_start as u16, sec_end as u16));
+        }
+
+        Self {
+            map: update.map,
+            track_id: update.track_id,
+            playback_epoch: update.playback_epoch,
+            beats,
+            sections,
+            climax_starts,
+            beat_bucket_offsets,
+            section_bucket_ranges,
+        }
+    }
+
+    pub fn sample_channels(&self, pos_ms: u64) -> Option<(f32, f32, f32, f32, f32)> {
+        let n = self.map.peaks.len();
+        if n == 0 || self.map.covered_ms == 0 || pos_ms > self.map.covered_ms {
+            return None;
+        }
+        if n == 1 {
+            return Some((
+                f32::from(self.map.peaks[0]) / 255.0,
+                f32::from(self.map.low[0]) / 255.0,
+                f32::from(self.map.mid[0]) / 255.0,
+                f32::from(self.map.high[0]) / 255.0,
+                f32::from(self.map.vocal[0]) / 255.0,
+            ));
+        }
+
+        let f_idx = if self.map.bin_width_ms > 0 {
+            (pos_ms as f64 / self.map.bin_width_ms as f64).clamp(0.0, (n - 1) as f64)
+        } else {
+            let span = if self.map.duration_ms > 0 {
+                self.map.duration_ms
+            } else {
+                self.map.covered_ms
+            };
+            ((pos_ms as f64 / span.max(1) as f64) * (n - 1) as f64).clamp(0.0, (n - 1) as f64)
+        };
+
+        let i0 = (f_idx.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = (f_idx - i0 as f64) as f32;
+        let lerp_u8 = |bins: &[u8]| -> f32 {
+            let a = f32::from(bins.get(i0).copied().unwrap_or(0));
+            let b = f32::from(bins.get(i1).copied().unwrap_or(0));
+            ((a + (b - a) * frac) / 255.0).clamp(0.0, 1.0)
+        };
+
+        Some((
+            lerp_u8(&self.map.peaks),
+            lerp_u8(&self.map.low),
+            lerp_u8(&self.map.mid),
+            lerp_u8(&self.map.high),
+            lerp_u8(&self.map.vocal),
+        ))
+    }
+
+    pub fn section_at(&self, pos_ms: u64) -> Option<&WaveformSection> {
+        if self.sections.is_empty() {
+            return None;
+        }
+        let bucket = (pos_ms / WAVEFORM_BUCKET_MS) as usize;
+        if let Some(&(start, end)) = self.section_bucket_ranges.get(bucket) {
+            return self.sections[start as usize..end as usize]
+                .iter()
+                .find(|s| s.start_ms <= pos_ms && pos_ms < s.end_ms);
+        }
+        let idx = self.sections.partition_point(|s| s.start_ms <= pos_ms);
+        if idx > 0 {
+            let sec = &self.sections[idx - 1];
+            if pos_ms < sec.end_ms {
+                return Some(sec);
+            }
+        }
+        None
+    }
+
+    pub fn next_climax_after(&self, pos_ms: u64) -> Option<u64> {
+        let idx = self.climax_starts.partition_point(|&ms| ms <= pos_ms);
+        self.climax_starts.get(idx).copied()
+    }
+
+    pub fn latest_beat_in_window(&self, prev_ms: u64, cur_ms: u64) -> Option<u32> {
+        if cur_ms <= prev_ms || self.beats.is_empty() {
+            return None;
+        }
+        let b1 = (cur_ms / WAVEFORM_BUCKET_MS) as usize;
+        if b1 + 1 < self.beat_bucket_offsets.len() {
+            let b0 = (prev_ms / WAVEFORM_BUCKET_MS) as usize;
+            let start = self.beat_bucket_offsets[b0] as usize;
+            let end = self.beat_bucket_offsets[b1 + 1] as usize;
+            for &beat in self.beats[start..end].iter().rev() {
+                let b_ms = u64::from(beat);
+                if b_ms <= cur_ms && b_ms > prev_ms {
+                    return Some(beat);
+                }
+                if b_ms <= prev_ms {
+                    break;
+                }
+            }
+            return None;
+        }
+        let idx = self.beats.partition_point(|&b| u64::from(b) <= cur_ms);
+        if idx > 0 {
+            let beat = self.beats[idx - 1];
+            if u64::from(beat) > prev_ms {
+                return Some(beat);
+            }
+        }
+        None
+    }
+
+    pub fn sparkline_peaks(&self, count: usize) -> Vec<f32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let src = &self.map.peaks;
+        if src.is_empty() {
+            return vec![0.0; count];
+        }
+        let n = src.len();
+        let mut out = Vec::with_capacity(count);
+        if n >= count {
+            for i in 0..count {
+                let start = (i * n) / count;
+                let end = (((i + 1) * n) / count).max(start + 1).min(n);
+                let peak = src[start..end].iter().copied().max().unwrap_or(0);
+                out.push((f32::from(peak) / 255.0).clamp(0.0, 1.0));
+            }
+        } else if count == 1 {
+            let peak = src.iter().copied().max().unwrap_or(0);
+            out.push((f32::from(peak) / 255.0).clamp(0.0, 1.0));
+        } else {
+            for i in 0..count {
+                let f_idx = (i as f32 / (count - 1) as f32) * (n - 1) as f32;
+                let i0 = (f_idx.floor() as usize).min(n - 1);
+                let i1 = (i0 + 1).min(n - 1);
+                let frac = f_idx - i0 as f32;
+                let a = f32::from(src[i0]);
+                let b = f32::from(src[i1]);
+                out.push(((a + (b - a) * frac) / 255.0).clamp(0.0, 1.0));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct WaveformRuntime {
+    last_pos_ms: Option<u64>,
+    last_track_id: Option<String>,
+    last_section_start: Option<u64>,
+    live_bass_baseline: f32,
+    prev_live_bass: f32,
+    last_live_beat_ms: Option<u64>,
+    last_spectrum_at: Option<Instant>,
+    last_map_revision: Option<u32>,
+    beat_pulse: f32,
+    drop_impact: f32,
+    beat_serial: u64,
+}
+
+impl WaveformRuntime {
+    fn reset_for_track(&mut self) {
+        self.last_pos_ms = None;
+        self.last_track_id = None;
+        self.last_section_start = None;
+        self.live_bass_baseline = 0.0;
+        self.prev_live_bass = 0.0;
+        self.last_live_beat_ms = None;
+        self.last_map_revision = None;
+        self.beat_pulse = 0.0;
+        self.drop_impact = 0.0;
+    }
+
+    fn clear_transients(&mut self) {
+        self.beat_pulse = 0.0;
+        self.drop_impact = 0.0;
+        self.last_live_beat_ms = None;
+        self.live_bass_baseline = 0.0;
+        self.prev_live_bass = 0.0;
+        self.last_spectrum_at = None;
+    }
+}
+
 pub struct AppStore {
     pub runtime: Handle,
     pub server_state: Arc<ServerState>,
@@ -243,6 +603,9 @@ pub struct AppStore {
     pub update_status: UpdateStatus,
     pub sleep_timer: SleepTimerStatus,
     pub spectrum: SpectrumFrame,
+    pub waveform: Option<Arc<IndexedWaveform>>,
+    pub waveform_frame: WaveformFrameSample,
+    waveform_runtime: WaveformRuntime,
     pub lyrics: Option<LyricsBundle>,
     pub lyrics_offset: LyricsOffsetState,
     pub lyrics_font_scale: f32,
@@ -387,6 +750,12 @@ impl AppStore {
                 peak: 0.0,
                 position_ms: 0,
             },
+            waveform: None,
+            waveform_frame: WaveformFrameSample {
+                fx_mode: config.waveform_fx_mode,
+                ..Default::default()
+            },
+            waveform_runtime: WaveformRuntime::default(),
             lyrics: None,
             lyrics_offset: LyricsOffsetState::default(),
             lyrics_font_scale: 1.0,
@@ -550,6 +919,365 @@ impl AppStore {
         }
     }
 
+    pub fn effective_waveform_fx(&self, reduce_motion: bool) -> WaveformFxMode {
+        if reduce_motion {
+            WaveformFxMode::Off
+        } else {
+            self.config.waveform_fx_mode
+        }
+    }
+
+    pub fn clear_waveform_transients(&mut self) {
+        self.waveform_runtime.clear_transients();
+        self.waveform_frame.beat_pulse = 0.0;
+        self.waveform_frame.drop_impact = 0.0;
+        self.waveform_frame.energy = 0.0;
+        self.waveform_frame.bass = 0.0;
+        self.waveform_frame.mid = 0.0;
+        self.waveform_frame.high = 0.0;
+        self.waveform_frame.vocal = 0.0;
+    }
+
+    pub(crate) fn seed_waveform_seek(&mut self, pos_ms: u64) {
+        self.waveform_runtime.beat_pulse = 0.0;
+        self.waveform_runtime.drop_impact = 0.0;
+        self.waveform_runtime.last_live_beat_ms = None;
+        self.waveform_runtime.last_pos_ms = Some(pos_ms);
+        let section = self
+            .waveform
+            .as_ref()
+            .and_then(|wf| wf.section_at(pos_ms));
+        self.waveform_runtime.last_section_start = section.map(|s| s.start_ms);
+        self.waveform_frame.position_ms = pos_ms;
+        self.waveform_frame.beat_pulse = 0.0;
+        self.waveform_frame.drop_impact = 0.0;
+        self.waveform_frame.section_kind = section.map(|s| s.kind);
+        self.waveform_frame.is_climax = section.is_some_and(|s| is_climax_kind(s.kind));
+        self.waveform_frame.next_drop_ms = self
+            .waveform
+            .as_ref()
+            .and_then(|wf| wf.next_climax_after(pos_ms))
+            .map(|target| target.saturating_sub(pos_ms));
+    }
+
+    pub fn apply_waveform_update(&mut self, mut update: WaveformUpdate) -> bool {
+        if !is_valid_waveform_track_id(&update.track_id) {
+            return false;
+        }
+        update.map.sanitize();
+
+        if let Some(active_id) = self.playback.current_track.as_ref().map(|t| t.id.as_str())
+            && active_id != update.track_id
+        {
+            return false;
+        }
+
+        if let Some(existing) = self.waveform.as_ref()
+            && existing.track_id == update.track_id
+        {
+            match (
+                existing.playback_epoch.as_deref(),
+                update.playback_epoch.as_deref(),
+            ) {
+                (Some(cur_epoch), Some(new_epoch)) => {
+                    if epoch_is_older(new_epoch, cur_epoch) {
+                        return false;
+                    }
+                    if cur_epoch == new_epoch {
+                        if existing.map.is_complete {
+                            if !update.map.is_complete
+                                || update.map.revision < existing.map.revision
+                                || (update.map.revision == existing.map.revision
+                                    && existing.map == update.map)
+                            {
+                                return false;
+                            }
+                        } else if !update.map.is_complete
+                            && (update.map.revision < existing.map.revision
+                                || (update.map.revision == existing.map.revision
+                                    && update.map.covered_ms <= existing.map.covered_ms
+                                    && existing.map == update.map))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    if existing.map.is_complete
+                        || (!update.map.is_complete
+                            && (update.map.revision < existing.map.revision
+                                || update.map.covered_ms <= existing.map.covered_ms))
+                    {
+                        return false;
+                    }
+                }
+                (None, None) => {
+                    if existing.map.is_complete {
+                        if !update.map.is_complete
+                            || update.map.revision < existing.map.revision
+                            || (update.map.revision == existing.map.revision
+                                && existing.map == update.map)
+                        {
+                            return false;
+                        }
+                    } else if !update.map.is_complete
+                        && (update.map.revision < existing.map.revision
+                            || (update.map.revision == existing.map.revision
+                                && update.map.covered_ms <= existing.map.covered_ms
+                                && existing.map == update.map))
+                    {
+                        return false;
+                    }
+                }
+                (None, Some(_)) => {
+                    if existing.map.is_complete
+                        && !update.map.is_complete
+                        && update.map.revision <= existing.map.revision
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let indexed = Arc::new(IndexedWaveform::from_update(update));
+        let pos_ms = self.playback_position_ms();
+        let section = indexed.section_at(pos_ms);
+
+        // Seed runtime anchors so installing a late map never triggers a false beat or drop burst.
+        self.waveform_runtime.last_pos_ms = Some(pos_ms);
+        self.waveform_runtime.last_track_id = Some(indexed.track_id.clone());
+        self.waveform_runtime.last_section_start = section.map(|s| s.start_ms);
+        self.waveform_runtime.last_map_revision = Some(indexed.map.revision);
+
+        self.waveform_frame.position_ms = pos_ms;
+        self.waveform_frame.has_waveform = true;
+        self.waveform_frame.section_kind = section.map(|s| s.kind);
+        self.waveform_frame.is_climax = section.is_some_and(|s| is_climax_kind(s.kind));
+        self.waveform_frame.next_drop_ms = indexed
+            .next_climax_after(pos_ms)
+            .map(|target| target.saturating_sub(pos_ms));
+        self.waveform = Some(indexed);
+        true
+    }
+
+    pub fn step_waveform_frame(&mut self, dt_secs: f32, reduce_motion: bool) {
+        let dt_secs = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let dt_ms = dt_secs * 1_000.0;
+        let fx_mode = self.effective_waveform_fx(reduce_motion);
+        let playing = self.playback.status == PlaybackStatus::Playing;
+        let pos_ms = self.playback_position_ms();
+        let active_track_id = self.playback.current_track.as_ref().map(|t| t.id.as_str());
+
+        let waveform = self
+            .waveform
+            .as_ref()
+            .filter(|wf| active_track_id.is_none_or(|id| wf.track_id == id))
+            .cloned();
+        let has_waveform = waveform.is_some();
+
+        let section = waveform.as_deref().and_then(|wf| wf.section_at(pos_ms));
+        let section_kind = section.map(|s| s.kind);
+        let is_climax = section.is_some_and(|s| is_climax_kind(s.kind));
+        let next_drop_ms = waveform
+            .as_deref()
+            .and_then(|wf| wf.next_climax_after(pos_ms))
+            .map(|target| target.saturating_sub(pos_ms));
+
+        let cur_track_key = active_track_id
+            .map(str::to_string)
+            .or_else(|| waveform.as_ref().map(|w| w.track_id.clone()));
+        let track_changed = cur_track_key != self.waveform_runtime.last_track_id;
+        let prev_pos_ms = self.waveform_runtime.last_pos_ms;
+        let large_seek =
+            prev_pos_ms.is_none_or(|prev| pos_ms < prev || pos_ms.saturating_sub(prev) > 500);
+        let discontinuity = track_changed || large_seek;
+
+        let live_fft = if playing
+            && !self.spectrum.bands.is_empty()
+            && self
+                .waveform_runtime
+                .last_spectrum_at
+                .is_some_and(|ts| ts.elapsed() <= Duration::from_millis(LIVE_SPECTRUM_STALE_MS))
+        {
+            let bass = mean_spectrum_band(&self.spectrum.bands, 0, 20);
+            let mid = mean_spectrum_band(&self.spectrum.bands, 20, 46);
+            let high = mean_spectrum_band(&self.spectrum.bands, 46, 64);
+            let vocal = mean_spectrum_band(&self.spectrum.bands, 27, 46);
+            let energy = sanitize_unit(self.spectrum.peak)
+                .max((bass * 0.45 + mid * 0.35 + high * 0.20).clamp(0.0, 1.0));
+            Some((energy, bass, mid, high, vocal))
+        } else {
+            None
+        };
+
+        let map_sample = waveform
+            .as_deref()
+            .and_then(|wf| wf.sample_channels(pos_ms));
+
+        let (energy, bass, mid, high, vocal) = match (map_sample, live_fft) {
+            (Some((mp, ml, mm, mh, mv)), Some((lp, ll, lm, lh, lv))) => (
+                sanitize_unit(0.75 * mp + 0.25 * lp),
+                sanitize_unit(0.75 * ml + 0.25 * ll),
+                sanitize_unit(0.75 * mm + 0.25 * lm),
+                sanitize_unit(0.75 * mh + 0.25 * lh),
+                sanitize_unit(0.75 * mv + 0.25 * lv),
+            ),
+            (Some((mp, ml, mm, mh, mv)), None) => (
+                sanitize_unit(mp),
+                sanitize_unit(ml),
+                sanitize_unit(mm),
+                sanitize_unit(mh),
+                sanitize_unit(mv),
+            ),
+            (None, Some(live)) => live,
+            (None, None) => (0.0, 0.0, 0.0, 0.0, 0.0),
+        };
+
+        if discontinuity {
+            self.waveform_runtime.beat_pulse = 0.0;
+            self.waveform_runtime.drop_impact = 0.0;
+            self.waveform_runtime.last_live_beat_ms = None;
+            if track_changed {
+                self.waveform_runtime.live_bass_baseline = 0.0;
+                self.waveform_runtime.prev_live_bass = 0.0;
+                self.waveform_runtime.last_map_revision =
+                    waveform.as_ref().map(|w| w.map.revision);
+            }
+            self.waveform_runtime.last_pos_ms = Some(pos_ms);
+            self.waveform_runtime.last_track_id = cur_track_key;
+            self.waveform_runtime.last_section_start = section.map(|s| s.start_ms);
+        } else if !playing || fx_mode == WaveformFxMode::Off {
+            self.waveform_runtime.beat_pulse = 0.0;
+            self.waveform_runtime.drop_impact = 0.0;
+            self.waveform_runtime.last_pos_ms = Some(pos_ms);
+            self.waveform_runtime.last_track_id = cur_track_key;
+            self.waveform_runtime.last_section_start = section.map(|s| s.start_ms);
+        } else {
+            let prev_ms = prev_pos_ms.unwrap_or(pos_ms);
+
+            if dt_ms > 0.0 {
+                self.waveform_runtime.beat_pulse *= (-dt_ms / BEAT_PULSE_TAU_MS).exp();
+                if self.waveform_runtime.beat_pulse < 0.001 {
+                    self.waveform_runtime.beat_pulse = 0.0;
+                }
+                self.waveform_runtime.drop_impact *= (-dt_ms / DROP_IMPACT_TAU_MS).exp();
+                if self.waveform_runtime.drop_impact < 0.001 {
+                    self.waveform_runtime.drop_impact = 0.0;
+                }
+            }
+
+            // Beat acceptance priority: mapped beat_times_ms -> BPM phase grid -> live bass onset.
+            let mapped_beats = waveform.as_deref().is_some_and(|wf| !wf.beats.is_empty());
+            let mapped_bpm = waveform
+                .as_deref()
+                .and_then(|wf| wf.map.bpm.filter(|b| b.is_finite() && *b >= 30.0));
+
+            if mapped_beats {
+                if let Some(wf) = waveform.as_deref()
+                    && let Some(beat_ms) = wf.latest_beat_in_window(prev_ms, pos_ms)
+                {
+                    let age_ms = pos_ms.saturating_sub(u64::from(beat_ms)) as f32;
+                    let env = (-age_ms / BEAT_PULSE_TAU_MS).exp().clamp(0.0, 1.0);
+                    self.waveform_runtime.beat_serial =
+                        self.waveform_runtime.beat_serial.saturating_add(1);
+                    self.waveform_runtime.beat_pulse = self.waveform_runtime.beat_pulse.max(env);
+                }
+            } else if let Some(bpm) = mapped_bpm {
+                if pos_ms > prev_ms
+                    && let Some(wf) = waveform.as_deref()
+                {
+                    let period_ms = 60_000.0 / f64::from(bpm);
+                    let offset_ms = f64::from(wf.map.beat_offset_ms);
+                    if (pos_ms as f64) >= offset_ms {
+                        let k_cur = ((pos_ms as f64 - offset_ms) / period_ms).floor() as i64;
+                        let k_prev = if (prev_ms as f64) < offset_ms {
+                            -1
+                        } else {
+                            ((prev_ms as f64 - offset_ms) / period_ms).floor() as i64
+                        };
+                        if k_cur > k_prev && k_cur >= 0 {
+                            let beat_ms = offset_ms + (k_cur as f64) * period_ms;
+                            let age_ms = (pos_ms as f64 - beat_ms).max(0.0) as f32;
+                            let env = (-age_ms / BEAT_PULSE_TAU_MS).exp().clamp(0.0, 1.0);
+                            self.waveform_runtime.beat_serial =
+                                self.waveform_runtime.beat_serial.saturating_add(1);
+                            self.waveform_runtime.beat_pulse =
+                                self.waveform_runtime.beat_pulse.max(env);
+                        }
+                    }
+                }
+            } else if let Some((_, live_bass, _, _, _)) = live_fft {
+                let rise = live_bass - self.waveform_runtime.prev_live_bass;
+                let above_base = live_bass - self.waveform_runtime.live_bass_baseline;
+                let refractory_ok = self
+                    .waveform_runtime
+                    .last_live_beat_ms
+                    .is_none_or(|last| pos_ms.saturating_sub(last) >= LIVE_BEAT_REFRACTORY_MS);
+                if rise > 0.06 && above_base > 0.10 && refractory_ok {
+                    self.waveform_runtime.beat_serial =
+                        self.waveform_runtime.beat_serial.saturating_add(1);
+                    self.waveform_runtime.beat_pulse = 1.0;
+                    self.waveform_runtime.last_live_beat_ms = Some(pos_ms);
+                }
+            }
+
+            if let Some((_, live_bass, _, _, _)) = live_fft {
+                let alpha = (dt_secs * 2.5).clamp(0.02, 0.25);
+                self.waveform_runtime.live_bass_baseline +=
+                    (live_bass - self.waveform_runtime.live_bass_baseline) * alpha;
+                self.waveform_runtime.prev_live_bass = live_bass;
+            }
+
+            let cur_section_start = section.map(|s| s.start_ms);
+            if let Some(sec) = section
+                && cur_section_start != self.waveform_runtime.last_section_start
+                && prev_ms < sec.start_ms
+                && pos_ms >= sec.start_ms
+                && fx_mode == WaveformFxMode::Dynamic
+                && let Some(impact) = drop_impact_for_section(sec)
+            {
+                self.waveform_runtime.drop_impact = self.waveform_runtime.drop_impact.max(impact);
+            }
+
+            self.waveform_runtime.last_section_start = cur_section_start;
+            self.waveform_runtime.last_pos_ms = Some(pos_ms);
+            self.waveform_runtime.last_track_id = cur_track_key;
+        }
+
+        let (beat_pulse, drop_impact) = if !playing || fx_mode == WaveformFxMode::Off {
+            (0.0, 0.0)
+        } else if fx_mode == WaveformFxMode::Subtle {
+            ((self.waveform_runtime.beat_pulse * 0.35).clamp(0.0, 1.0), 0.0)
+        } else {
+            (
+                self.waveform_runtime.beat_pulse.clamp(0.0, 1.0),
+                self.waveform_runtime.drop_impact.clamp(0.0, 1.0),
+            )
+        };
+
+        self.waveform_frame = WaveformFrameSample {
+            position_ms: pos_ms,
+            energy,
+            bass,
+            mid,
+            high,
+            vocal,
+            beat_pulse,
+            drop_impact,
+            beat_serial: self.waveform_runtime.beat_serial,
+            section_kind,
+            is_climax,
+            next_drop_ms,
+            has_waveform,
+            fx_mode,
+        };
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<WsEvent> {
         self.server_state.ws.subscribe()
     }
@@ -566,17 +1294,45 @@ impl AppStore {
 
     pub fn set_config(&mut self, config: AppConfig) {
         self.locale = Locale::resolve(&config.locale);
+        if config.waveform_fx_mode == WaveformFxMode::Off {
+            self.clear_waveform_transients();
+        }
+        self.waveform_frame.fx_mode = config.waveform_fx_mode;
         self.config = config;
     }
 
     pub fn set_playback(&mut self, snapshot: PlaybackSnapshot) {
         let was_playing = self.playback.status == PlaybackStatus::Playing;
         let current_predicted = self.playback_position_ms();
+        let prev_track_id = self
+            .playback
+            .current_track
+            .as_ref()
+            .map(|track| track.id.as_str());
+        let next_track_id = snapshot
+            .current_track
+            .as_ref()
+            .map(|track| track.id.as_str());
+        let track_changed = prev_track_id != next_track_id;
         let media_changed = self.playback.audio_media_id != snapshot.audio_media_id
-            || self.playback.current_track.as_ref().map(|track| &track.id)
-                != snapshot.current_track.as_ref().map(|track| &track.id)
+            || track_changed
             || self.playback.current_video.as_ref().map(|video| &video.id)
                 != snapshot.current_video.as_ref().map(|video| &video.id);
+        if track_changed
+            || self
+                .waveform
+                .as_ref()
+                .is_some_and(|wf| next_track_id.is_some_and(|id| wf.track_id != id))
+        {
+            self.waveform = None;
+            self.waveform_runtime.reset_for_track();
+            self.waveform_frame = WaveformFrameSample {
+                position_ms: snapshot.position_ms,
+                beat_serial: self.waveform_runtime.beat_serial,
+                fx_mode: self.config.waveform_fx_mode,
+                ..Default::default()
+            };
+        }
         if media_changed {
             self.lyrics = None;
             self.lyrics_offset.reset_for_track();
@@ -597,6 +1353,9 @@ impl AppStore {
             self.eq_preset_name = snapshot.eq.preset.clone();
         }
         let now = Instant::now();
+        let large_seek = !track_changed
+            && (snapshot.position_ms < current_predicted
+                || snapshot.position_ms.saturating_sub(current_predicted) > 500);
         let seek_or_reset = media_changed
             || snapshot.status != PlaybackStatus::Playing
             || !was_playing
@@ -604,6 +1363,12 @@ impl AppStore {
         if seek_or_reset {
             self.clock_anchor_ms = snapshot.position_ms;
             self.clock_anchor_at = now;
+        }
+        if !track_changed && large_seek {
+            self.seed_waveform_seek(snapshot.position_ms);
+        }
+        if was_playing && snapshot.status != PlaybackStatus::Playing {
+            self.clear_waveform_transients();
         }
         self.axis = snapshot.axis;
         self.playback = snapshot;
@@ -687,6 +1452,7 @@ impl AppStore {
                 if self.playback.status == PlaybackStatus::Playing {
                     self.sync_clock_pll(position_ms);
                 }
+                self.waveform_runtime.last_spectrum_at = Some(Instant::now());
                 self.spectrum = SpectrumFrame {
                     bands,
                     peak,
@@ -763,6 +1529,9 @@ impl AppStore {
                 {
                     self.lyrics = Some(bundle);
                 }
+            }
+            WsEvent::WaveformUpdated(update) => {
+                self.apply_waveform_update(update);
             }
             WsEvent::UiCommand { request_id, action } => return Some((request_id, action)),
             WsEvent::AiStep(step) => {
@@ -1171,5 +1940,371 @@ mod tests {
 
         store.fullscreen = true;
         assert_eq!(store.active_lyrics_display_mode(), LyricsDisplayMode::Calm);
+    }
+
+    fn mk_test_track(id: &str, duration_ms: u64) -> rytm_core::Track {
+        rytm_core::Track {
+            id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_ms,
+            thumbnail_url: String::new(),
+            is_explicit: false,
+            is_liked: false,
+            is_cached: false,
+            source: rytm_core::MediaSource::YouTubeMusic,
+            local_path: None,
+        }
+    }
+
+    fn mk_test_waveform_update(track_id: &str) -> rytm_core::WaveformUpdate {
+        rytm_core::WaveformUpdate {
+            track_id: track_id.into(),
+            playback_epoch: Some("epoch-1".into()),
+            map: rytm_core::TrackWaveformMap {
+                version: rytm_core::WAVEFORM_VERSION,
+                revision: 2,
+                duration_ms: 10_000,
+                covered_ms: 10_000,
+                bin_width_ms: 1_000,
+                is_complete: true,
+                peaks: vec![0, 51, 102, 153, 204, 255, 204, 153, 102, 51, 0],
+                low: vec![255, 200, 150, 100, 50, 255, 200, 150, 100, 50, 0],
+                mid: vec![128; 11],
+                high: vec![64; 11],
+                vocal: vec![192; 11],
+                bpm: Some(120.0),
+                beat_offset_ms: 0,
+                beat_times_ms: vec![250, 500, 1_000, 2_000, 4_000],
+                sections: vec![
+                    rytm_core::WaveformSection {
+                        start_ms: 0,
+                        end_ms: 120,
+                        kind: rytm_core::WaveformSectionKind::Intro,
+                        intensity: 70,
+                    },
+                    rytm_core::WaveformSection {
+                        start_ms: 120,
+                        end_ms: 250,
+                        kind: rytm_core::WaveformSectionKind::Verse,
+                        intensity: 130,
+                    },
+                    rytm_core::WaveformSection {
+                        start_ms: 250,
+                        end_ms: 2_000,
+                        kind: rytm_core::WaveformSectionKind::Verse,
+                        intensity: 140,
+                    },
+                    rytm_core::WaveformSection {
+                        start_ms: 2_000,
+                        end_ms: 4_000,
+                        kind: rytm_core::WaveformSectionKind::Chorus,
+                        intensity: 200,
+                    },
+                    rytm_core::WaveformSection {
+                        start_ms: 4_000,
+                        end_ms: 6_000,
+                        kind: rytm_core::WaveformSectionKind::Drop,
+                        intensity: 245,
+                    },
+                ],
+                peak_drop_ms: Some(4_000),
+                climax_ms: Some(4_500),
+                dynamic_range_db: Some(8.5),
+            },
+        }
+    }
+
+    #[test]
+    fn indexed_waveform_exact_250ms_bucket_boundaries_and_shared_bucket_sections() {
+        let wf = super::IndexedWaveform::from_update(mk_test_waveform_update("track-1"));
+
+        // Two distinct sections live inside bucket 0 ([0, 250)): [0, 120) Intro and [120, 250) Verse.
+        assert_eq!(
+            wf.section_at(0).map(|s| s.kind),
+            Some(rytm_core::WaveformSectionKind::Intro)
+        );
+        assert_eq!(
+            wf.section_at(119).map(|s| s.kind),
+            Some(rytm_core::WaveformSectionKind::Intro)
+        );
+        assert_eq!(
+            wf.section_at(120).map(|s| s.kind),
+            Some(rytm_core::WaveformSectionKind::Verse)
+        );
+        assert_eq!(
+            wf.section_at(249).map(|s| s.kind),
+            Some(rytm_core::WaveformSectionKind::Verse)
+        );
+        // Exact 250ms bucket boundary crosses cleanly into the next section [250, 2000).
+        assert_eq!(wf.section_at(250).map(|s| s.start_ms), Some(250));
+        assert_eq!(
+            wf.section_at(2_000).map(|s| s.kind),
+            Some(rytm_core::WaveformSectionKind::Chorus)
+        );
+        assert_eq!(
+            wf.section_at(4_000).map(|s| s.kind),
+            Some(rytm_core::WaveformSectionKind::Drop)
+        );
+        assert_eq!(wf.section_at(6_000), None);
+
+        // Exact 250ms and 500ms beat bucket boundary queries over half-open (prev_ms, cur_ms].
+        assert_eq!(wf.latest_beat_in_window(249, 250), Some(250));
+        assert_eq!(wf.latest_beat_in_window(250, 250), None);
+        assert_eq!(wf.latest_beat_in_window(250, 251), None);
+        assert_eq!(wf.latest_beat_in_window(250, 500), Some(500));
+        assert_eq!(wf.latest_beat_in_window(0, 500), Some(500));
+        assert_eq!(wf.latest_beat_in_window(500, 999), None);
+
+        // Climax starts strictly future lookup includes Chorus, Drop, and climax_ms.
+        assert_eq!(wf.climax_starts, vec![2_000, 4_000, 4_500]);
+        assert_eq!(wf.next_climax_after(0), Some(2_000));
+        assert_eq!(wf.next_climax_after(2_000), Some(4_000));
+        assert_eq!(wf.next_climax_after(4_000), Some(4_500));
+        assert_eq!(wf.next_climax_after(4_500), None);
+
+        // Channel interpolation and sparkline resampling.
+        let (peak, _, _, _, _) = wf.sample_channels(500).expect("covered midpoint");
+        assert!((peak - 0.1).abs() < 0.01);
+        assert_eq!(wf.sample_channels(10_001), None);
+        let spark = wf.sparkline_peaks(16);
+        assert_eq!(spark.len(), 16);
+        assert!(spark.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn beat_serial_increments_once_per_beat_and_zero_burst_on_seek_track_change_or_late_install() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            status: PlaybackStatus::Playing,
+            position_ms: 4_100,
+            duration_ms: 10_000,
+            playback_rate: 1.0,
+            current_track: Some(mk_test_track("track-1", 10_000)),
+            ..Default::default()
+        });
+
+        // Late install while already inside Drop [4000, 6000) must NOT fire beat_pulse or drop_impact.
+        assert!(store.apply_waveform_update(mk_test_waveform_update("track-1")));
+        store.reset_clock(4_116);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.beat_serial, 0);
+        assert_eq!(store.waveform_frame.beat_pulse, 0.0);
+        assert_eq!(store.waveform_frame.drop_impact, 0.0);
+        assert_eq!(
+            store.waveform_frame.section_kind,
+            Some(rytm_core::WaveformSectionKind::Drop)
+        );
+
+        // Large seek back to 980ms must NOT fire a beat or drop burst.
+        store.reset_clock(980);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.beat_serial, 0);
+        assert_eq!(store.waveform_frame.beat_pulse, 0.0);
+        assert_eq!(store.waveform_frame.drop_impact, 0.0);
+
+        // Crossing beat at 1000ms increments beat_serial exactly once.
+        store.reset_clock(1_010);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.beat_serial, 1);
+        assert!(store.waveform_frame.beat_pulse > 0.85);
+
+        // Subsequent frames without crossing another beat do NOT increment beat_serial.
+        store.reset_clock(1_026);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.beat_serial, 1);
+        let decayed = store.waveform_frame.beat_pulse;
+        store.reset_clock(1_042);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.beat_serial, 1);
+        assert!(store.waveform_frame.beat_pulse < decayed);
+
+        // Seeking forward directly into Drop (4000ms) must NOT trigger drop_impact.
+        store.reset_clock(4_020);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.drop_impact, 0.0);
+        assert_eq!(store.waveform_frame.beat_serial, 1);
+
+        // Normal forward crossing into Drop (3985ms -> 4005ms) triggers drop_impact and beat once.
+        store.reset_clock(3_985);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.drop_impact, 0.0);
+        store.reset_clock(4_005);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.drop_impact, 1.0);
+        assert_eq!(store.waveform_frame.beat_serial, 2);
+
+        // Track switch clears stale waveform and produces zero burst.
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            status: PlaybackStatus::Playing,
+            position_ms: 0,
+            duration_ms: 10_000,
+            playback_rate: 1.0,
+            current_track: Some(mk_test_track("track-2", 10_000)),
+            ..Default::default()
+        });
+        assert!(store.waveform.is_none());
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.beat_pulse, 0.0);
+        assert_eq!(store.waveform_frame.drop_impact, 0.0);
+        assert_eq!(store.waveform_frame.beat_serial, 2);
+    }
+
+    #[test]
+    fn reduce_motion_subtle_and_off_waveform_fx_modes_behave_as_specified() {
+        let (_rt, mut store) = test_store();
+        store.config.waveform_fx_mode = rytm_core::WaveformFxMode::Dynamic;
+        assert_eq!(
+            store.effective_waveform_fx(true),
+            rytm_core::WaveformFxMode::Off
+        );
+        assert_eq!(
+            store.effective_waveform_fx(false),
+            rytm_core::WaveformFxMode::Dynamic
+        );
+
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            status: PlaybackStatus::Playing,
+            position_ms: 3_980,
+            duration_ms: 10_000,
+            playback_rate: 1.0,
+            current_track: Some(mk_test_track("track-1", 10_000)),
+            ..Default::default()
+        });
+        assert!(store.apply_waveform_update(mk_test_waveform_update("track-1")));
+
+        // Subtle: scales beat_pulse by 0.35 and suppresses drop_impact.
+        store.config.waveform_fx_mode = rytm_core::WaveformFxMode::Subtle;
+        store.reset_clock(3_985);
+        store.step_waveform_frame(0.016, false);
+        store.reset_clock(4_000);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(
+            store.waveform_frame.fx_mode,
+            rytm_core::WaveformFxMode::Subtle
+        );
+        assert_eq!(store.waveform_frame.drop_impact, 0.0);
+        assert!(
+            (store.waveform_frame.beat_pulse - 0.35).abs() < 0.02,
+            "expected subtle beat_pulse ~0.35, got {}",
+            store.waveform_frame.beat_pulse
+        );
+        assert_eq!(
+            store.waveform_frame.section_kind,
+            Some(rytm_core::WaveformSectionKind::Drop)
+        );
+        assert_eq!(store.waveform_frame.next_drop_ms, Some(500));
+
+        // reduce_motion == true forces Off, zeroes beat_pulse & drop_impact, keeps functional state.
+        store.config.waveform_fx_mode = rytm_core::WaveformFxMode::Dynamic;
+        store.reset_clock(4_016);
+        store.step_waveform_frame(0.016, true);
+        assert_eq!(store.waveform_frame.fx_mode, rytm_core::WaveformFxMode::Off);
+        assert_eq!(store.waveform_frame.beat_pulse, 0.0);
+        assert_eq!(store.waveform_frame.drop_impact, 0.0);
+        assert_eq!(
+            store.waveform_frame.section_kind,
+            Some(rytm_core::WaveformSectionKind::Drop)
+        );
+        assert!(store.waveform_frame.is_climax);
+        assert_eq!(store.waveform_frame.next_drop_ms, Some(484));
+        assert!(store.waveform_frame.has_waveform);
+    }
+
+    #[test]
+    fn apply_waveform_update_rejects_stale_track_revision_and_epoch() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            status: PlaybackStatus::Playing,
+            position_ms: 0,
+            duration_ms: 10_000,
+            playback_rate: 1.0,
+            current_track: Some(mk_test_track("track-1", 10_000)),
+            ..Default::default()
+        });
+
+        // Different track_id is ignored.
+        assert!(!store.apply_waveform_update(mk_test_waveform_update("track-other")));
+        assert!(store.waveform.is_none());
+
+        // Valid update installs and returns true.
+        let mut up = mk_test_waveform_update("track-1");
+        up.playback_epoch = Some("epoch-5".into());
+        up.map.revision = 4;
+        assert!(store.apply_waveform_update(up.clone()));
+
+        // Identical duplicate returns false (no redundant notify).
+        assert!(!store.apply_waveform_update(up.clone()));
+
+        // Lower revision for same epoch when complete is rejected.
+        let mut lower_rev = up.clone();
+        lower_rev.map.revision = 3;
+        assert!(!store.apply_waveform_update(lower_rev));
+
+        // Older epoch is rejected.
+        let mut older_epoch = up.clone();
+        older_epoch.playback_epoch = Some("epoch-4".into());
+        older_epoch.map.revision = 9;
+        assert!(!store.apply_waveform_update(older_epoch));
+
+        // Newer epoch is accepted.
+        let mut newer_epoch = up;
+        newer_epoch.playback_epoch = Some("epoch-6".into());
+        newer_epoch.map.revision = 1;
+        assert!(store.apply_waveform_update(newer_epoch));
+    }
+
+    #[test]
+    fn chorus_transition_always_pays_off_scaled_drop_impact_and_decays_at_200ms_wall_speed() {
+        let (_rt, mut store) = test_store();
+        store.config.waveform_fx_mode = rytm_core::WaveformFxMode::Dynamic;
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            status: PlaybackStatus::Playing,
+            position_ms: 1_900,
+            duration_ms: 10_000,
+            playback_rate: 1.0,
+            current_track: Some(mk_test_track("track-chorus", 10_000)),
+            ..Default::default()
+        });
+        let mut up = mk_test_waveform_update("track-chorus");
+        // Medium-intensity Chorus (< 160) still preceded by next_drop_ms anticipation.
+        up.map.sections[3].intensity = 100;
+        assert!(store.apply_waveform_update(up));
+        assert_eq!(store.waveform_frame.next_drop_ms, Some(100));
+
+        // Cross into medium-intensity Chorus -> pays off with clamped minimum 0.45 impact.
+        store.reset_clock(2_010);
+        store.step_waveform_frame(0.016, false);
+        assert!(
+            (store.waveform_frame.drop_impact - 0.45).abs() < 1e-4,
+            "expected floor 0.45 drop_impact for soft chorus, got {}",
+            store.waveform_frame.drop_impact
+        );
+
+        // 200ms step decays at full 200ms wall-clock rate (not clamped to 100ms).
+        let before = store.waveform_frame.drop_impact;
+        store.reset_clock(2_210);
+        store.step_waveform_frame(0.20, false);
+        let expected = before * (-200.0_f32 / 650.0_f32).exp();
+        assert!(
+            (store.waveform_frame.drop_impact - expected).abs() < 1e-3,
+            "expected ~{expected}, got {}",
+            store.waveform_frame.drop_impact
+        );
+
+        // High-intensity Drop still fires full 1.0 impact.
+        store.reset_clock(3_980);
+        store.step_waveform_frame(0.016, false);
+        store.reset_clock(4_005);
+        store.step_waveform_frame(0.016, false);
+        assert_eq!(store.waveform_frame.drop_impact, 1.0);
     }
 }

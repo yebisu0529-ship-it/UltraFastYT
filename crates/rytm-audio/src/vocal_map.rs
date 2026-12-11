@@ -20,9 +20,9 @@ pub const VOCAL_CURVE_POINTS: usize = 17;
 pub const VOCAL_HOP_MS: u32 = 20;
 
 /// Matches Opus native 48 kHz so cached YouTube `.webm` audio decodes with zero resampling.
-const ANALYSIS_SAMPLE_RATE: u32 = 48_000;
+pub(crate) const ANALYSIS_SAMPLE_RATE: u32 = 48_000;
 /// Cap analysis at 15 minutes (`45,000` frames) for bounded memory and runtime.
-const MAX_ANALYSIS_FRAMES: usize = (15 * 60 * 1000) / VOCAL_HOP_MS as usize;
+pub(crate) const MAX_ANALYSIS_FRAMES: usize = (15 * 60 * 1000) / VOCAL_HOP_MS as usize;
 const BUTTERWORTH_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// Downsampled center-vocal amplitude envelope (`hop_ms` per sample).
@@ -33,7 +33,7 @@ pub struct VocalEnvelope {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -46,7 +46,7 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn highpass(fc_hz: f32, sample_rate: u32) -> Self {
+    pub(crate) fn highpass(fc_hz: f32, sample_rate: u32) -> Self {
         let sr = (sample_rate.max(8_000)) as f32;
         let fc = fc_hz.clamp(10.0, sr * 0.45);
         let w0 = TAU * fc / sr;
@@ -71,7 +71,7 @@ impl Biquad {
         }
     }
 
-    fn lowpass(fc_hz: f32, sample_rate: u32) -> Self {
+    pub(crate) fn lowpass(fc_hz: f32, sample_rate: u32) -> Self {
         let sr = (sample_rate.max(8_000)) as f32;
         let fc = fc_hz.clamp(10.0, sr * 0.45);
         let w0 = TAU * fc / sr;
@@ -97,7 +97,7 @@ impl Biquad {
     }
 
     #[inline]
-    fn process(&mut self, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
             - self.a1 * self.y1
             - self.a2 * self.y2;
@@ -109,7 +109,19 @@ impl Biquad {
     }
 }
 
-struct VocalStreamFilter {
+#[inline]
+pub(crate) fn score_center_vocal(mid_rms: f32, side_rms: f32, is_mono: bool) -> f32 {
+    if is_mono {
+        mid_rms
+    } else {
+        let raw = (mid_rms - side_rms).max(0.0);
+        let ratio = mid_rms / (side_rms + 1e-4);
+        let center_boost = ((ratio - 1.15) / 1.0).clamp(0.15, 1.0);
+        raw * center_boost
+    }
+}
+
+pub(crate) struct VocalStreamFilter {
     mid_hp: Biquad,
     mid_lp: Biquad,
     side_hp: Biquad,
@@ -123,8 +135,17 @@ struct VocalStreamFilter {
 }
 
 impl VocalStreamFilter {
-    fn new(sample_rate: u32) -> Self {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        Self::with_hint(sample_rate, 0)
+    }
+
+    pub(crate) fn with_hint(sample_rate: u32, duration_hint_ms: u64) -> Self {
         let hop_samples = ((sample_rate as usize * VOCAL_HOP_MS as usize) / 1000).max(1);
+        let cap = if duration_hint_ms > 0 {
+            ((duration_hint_ms / u64::from(VOCAL_HOP_MS)) as usize + 2).min(MAX_ANALYSIS_FRAMES)
+        } else {
+            1024
+        };
         Self {
             mid_hp: Biquad::highpass(350.0, sample_rate),
             mid_lp: Biquad::lowpass(2_800.0, sample_rate),
@@ -134,53 +155,55 @@ impl VocalStreamFilter {
             mid_sq: 0.0,
             side_sq: 0.0,
             in_hop: 0,
-            mid_rms: Vec::with_capacity(4096),
-            side_rms: Vec::with_capacity(4096),
+            mid_rms: Vec::with_capacity(cap),
+            side_rms: Vec::with_capacity(cap),
         }
     }
 
-    fn frame_count(&self) -> usize {
+    pub(crate) fn frame_count(&self) -> usize {
         self.mid_rms.len()
     }
 
-    fn push_stereo(&mut self, interleaved: &[f32]) {
-        let mut idx = 0usize;
-        while idx + 1 < interleaved.len() {
-            if self.mid_rms.len() >= MAX_ANALYSIS_FRAMES {
-                break;
+    #[inline]
+    pub(crate) fn push_sample_pair(&mut self, raw_l: f32, raw_r: f32) {
+        if self.mid_rms.len() >= MAX_ANALYSIS_FRAMES {
+            return;
+        }
+        let l = if raw_l.is_finite() { raw_l } else { 0.0 };
+        let r = if raw_r.is_finite() { raw_r } else { 0.0 };
+        let mid = (l + r) * 0.5;
+        let side = (l - r) * 0.5;
+        let mb_hp = self.mid_hp.process(mid);
+        let mb = self.mid_lp.process(mb_hp);
+        let sb_hp = self.side_hp.process(side);
+        let sb = self.side_lp.process(sb_hp);
+        self.mid_sq += mb * mb;
+        self.side_sq += sb * sb;
+        self.in_hop += 1;
+        if self.in_hop >= self.hop_samples {
+            let inv = 1.0 / self.in_hop as f32;
+            if self.mid_rms.len() == self.mid_rms.capacity() {
+                self.mid_rms.reserve_exact(2048);
+                self.side_rms.reserve_exact(2048);
             }
-            let l = if interleaved[idx].is_finite() {
-                interleaved[idx]
-            } else {
-                0.0
-            };
-            let r = if interleaved[idx + 1].is_finite() {
-                interleaved[idx + 1]
-            } else {
-                0.0
-            };
-            idx += 2;
-            let mid = (l + r) * 0.5;
-            let side = (l - r) * 0.5;
-            let mb_hp = self.mid_hp.process(mid);
-            let mb = self.mid_lp.process(mb_hp);
-            let sb_hp = self.side_hp.process(side);
-            let sb = self.side_lp.process(sb_hp);
-            self.mid_sq += mb * mb;
-            self.side_sq += sb * sb;
-            self.in_hop += 1;
-            if self.in_hop >= self.hop_samples {
-                let inv = 1.0 / self.in_hop as f32;
-                self.mid_rms.push((self.mid_sq * inv).sqrt());
-                self.side_rms.push((self.side_sq * inv).sqrt());
-                self.mid_sq = 0.0;
-                self.side_sq = 0.0;
-                self.in_hop = 0;
-            }
+            self.mid_rms.push((self.mid_sq * inv).sqrt());
+            self.side_rms.push((self.side_sq * inv).sqrt());
+            self.mid_sq = 0.0;
+            self.side_sq = 0.0;
+            self.in_hop = 0;
         }
     }
 
-    fn finish(mut self) -> VocalEnvelope {
+    pub(crate) fn push_stereo(&mut self, interleaved: &[f32]) {
+        for &[l, r] in interleaved.as_chunks::<2>().0 {
+            if self.mid_rms.len() >= MAX_ANALYSIS_FRAMES {
+                break;
+            }
+            self.push_sample_pair(l, r);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> VocalEnvelope {
         if self.mid_rms.len() < MAX_ANALYSIS_FRAMES && self.in_hop >= self.hop_samples / 4 {
             let inv = 1.0 / self.in_hop as f32;
             self.mid_rms.push((self.mid_sq * inv).sqrt());
@@ -200,15 +223,7 @@ impl VocalStreamFilter {
 
         let mut env = Vec::with_capacity(n);
         for (&m, &s) in self.mid_rms.iter().zip(self.side_rms.iter()) {
-            let val = if is_mono {
-                m
-            } else {
-                let raw = (m - s).max(0.0);
-                let ratio = m / (s + 1e-4);
-                let center_boost = ((ratio - 1.15) / 1.0).clamp(0.15, 1.0);
-                raw * center_boost
-            };
-            env.push(val);
+            env.push(score_center_vocal(m, s, is_mono));
         }
 
         // Smooth with a 5-frame (100 ms) centered moving average.

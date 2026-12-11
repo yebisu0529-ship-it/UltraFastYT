@@ -13,7 +13,7 @@ use gpui::{
     StyledImage, Window, WindowBounds, div, hash, img, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{ActiveTheme as _, WindowExt as _, notification::Notification};
-use rytm_core::{AppAxis, PlaybackStatus};
+use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode};
 use rytm_server::{BackendResult, RytmBackend};
 use serde_json::{Value, json};
 use smallvec::{SmallVec, smallvec};
@@ -404,6 +404,9 @@ pub struct UltraFastApp {
     hidden_since: Option<Instant>,
     hibernated: bool,
     lyrics_offset_seq: u64,
+    waveform_fetch_seq: u64,
+    waveform_fetch_track_id: Option<String>,
+    waveform_fx_seq: u64,
     ui_snapshot_seq: u64,
     last_ui_controls: Option<(u64, Vec<Control>)>,
 }
@@ -651,6 +654,9 @@ impl UltraFastApp {
             hidden_since: None,
             hibernated: false,
             lyrics_offset_seq: 0,
+            waveform_fetch_seq: 0,
+            waveform_fetch_track_id: None,
+            waveform_fx_seq: 0,
             ui_snapshot_seq: 0,
             last_ui_controls: None,
         };
@@ -660,11 +666,15 @@ impl UltraFastApp {
                 app.note_hidden_or_minimized();
                 app.video_engine.stop(Some(window));
             } else {
+                let was_hidden = app.hidden_since.is_some();
                 app.clear_hibernate_idle();
                 app.record_window_placement(window, cx);
-                if app.store.fullscreen != window.is_fullscreen() {
+                let fullscreen_changed = app.store.fullscreen != window.is_fullscreen();
+                if fullscreen_changed {
                     app.store.fullscreen = window.is_fullscreen();
                     app.last_ui_controls = None;
+                }
+                if was_hidden || fullscreen_changed {
                     cx.notify();
                 }
             }
@@ -675,8 +685,11 @@ impl UltraFastApp {
                 app.note_hidden_or_minimized();
                 app.video_engine.stop(Some(window));
             } else {
+                let was_hidden = app.hidden_since.is_some();
                 app.clear_hibernate_idle();
-                if app.store.axis == AppAxis::YouTube && app.store.yt_view == YtView::Cinema {
+                if was_hidden
+                    || (app.store.axis == AppAxis::YouTube && app.store.yt_view == YtView::Cinema)
+                {
                     cx.notify();
                 }
             }
@@ -693,71 +706,94 @@ impl UltraFastApp {
         app
     }
 
+    fn is_cinema_buffering(&self) -> bool {
+        self.store.axis == AppAxis::YouTube
+            && self.store.yt_view == YtView::Cinema
+            && self.store.playback.current_video.is_some()
+            && !self.store.cinema_audio_only
+            && !matches!(self.store.playback.status, PlaybackStatus::Error(_))
+            && self.video_engine.current_frame().is_none()
+            && self.video_engine.backend_kind() != crate::video::VideoBackendKind::Mpv
+    }
+
+    pub(crate) fn is_effectively_visible(&self) -> bool {
+        self.visible && self.hidden_since.is_none()
+    }
+
+    fn visual_ticker_state(&self, reduce_motion: bool) -> VisualTickerState {
+        let visible = self.is_effectively_visible();
+        let effective_fx = self.store.effective_waveform_fx(reduce_motion);
+        let playing = self.store.playback.status == PlaybackStatus::Playing;
+        let music_axis = self.store.axis == AppAxis::Music;
+        let mini_mode = self.store.mini_mode;
+        let music_visual_surface = music_axis
+            && !mini_mode
+            && matches!(self.store.music_view, MusicView::Stage | MusicView::Eq);
+        let cinema_active =
+            self.store.axis == AppAxis::YouTube && self.store.yt_view == YtView::Cinema;
+        let visualizer_active =
+            self.store.visualizer_mode != VisualizerMode::Off || self.store.music_view == MusicView::Eq;
+        let loading_anim = self.store.is_loading_any() || self.is_cinema_buffering();
+        let cover_flow_anim = self.store.cover_flow_animating
+            && music_axis
+            && self.store.music_view == MusicView::Stage
+            && !mini_mode;
+        VisualTickerState {
+            visible,
+            playing,
+            cinema_active,
+            music_axis,
+            music_visual_surface,
+            mini_mode,
+            effective_fx,
+            visualizer_active,
+            reduce_motion,
+            loading_anim,
+            cover_flow_anim,
+        }
+    }
+
     fn start_visual_ticker(&mut self, cx: &mut Context<Self>) {
         let runtime = self.store.runtime.clone();
         self.tasks.push(cx.spawn(async move |view, cx| {
             let mut last_tick = std::time::Instant::now();
             loop {
-                let (delay_ms, needs_spectrum, playing, loading_anim, cover_flow_anim) = cx
+                let delay_ms = cx
                     .update(|cx| {
-                        view.read_with(cx, |app, _| {
-                            let playing = app.store.playback.status == PlaybackStatus::Playing;
-                            let visual_surface = (app.store.axis == AppAxis::Music
-                                && matches!(
-                                    app.store.music_view,
-                                    MusicView::Stage | MusicView::Eq
-                                ))
-                                || (app.store.axis == AppAxis::YouTube
-                                    && app.store.yt_view == YtView::Cinema);
-                            let cinema_buffering = app.store.axis == AppAxis::YouTube
-                                && app.store.yt_view == YtView::Cinema
-                                && app.store.playback.current_video.is_some()
-                                && !app.store.cinema_audio_only
-                                && !matches!(app.store.playback.status, PlaybackStatus::Error(_))
-                                && app.video_engine.current_frame().is_none()
-                                && app.video_engine.backend_kind()
-                                    != crate::video::VideoBackendKind::Mpv;
-                            let loading_anim = app.store.is_loading_any() || cinema_buffering;
-                            let cover_flow_anim = app.store.cover_flow_animating
-                                && app.store.axis == AppAxis::Music
-                                && app.store.music_view == MusicView::Stage
-                                && !app.store.mini_mode;
-                            let delay = if app.visible
-                                && (cover_flow_anim || loading_anim || (playing && visual_surface))
-                            {
-                                16_u64
-                            } else if app.visible && playing {
-                                200_u64
-                            } else {
-                                350_u64
-                            };
-                            (
-                                delay,
-                                app.store.axis == AppAxis::Music,
-                                app.visible && playing,
-                                app.visible && loading_anim,
-                                app.visible && cover_flow_anim,
-                            )
+                        view.read_with(cx, |app, cx| {
+                            let ticker = app.visual_ticker_state(cx.reduce_motion());
+                            visual_ticker_delay_ms(ticker)
                         })
                     })
-                    .unwrap_or((350_u64, false, false, false, false));
+                    .unwrap_or(350_u64);
 
                 let sleeper = runtime.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 });
                 let _ = sleeper.await;
-                let dt = last_tick.elapsed().as_secs_f32().min(0.1);
+                let dt = last_tick.elapsed().as_secs_f32().clamp(0.0, 0.25);
                 last_tick = std::time::Instant::now();
 
                 let keep_going = cx
                     .update(|cx| {
                         view.update(cx, |app, cx| {
                             crate::video::drain_retired_surfaces();
-                            if needs_spectrum {
+                            let ticker = app.visual_ticker_state(cx.reduce_motion());
+
+                            if ticker.visible && ticker.music_axis && ticker.playing {
                                 app.store.step_spectrum_smoothing(dt);
+                                app.store.step_waveform_frame(dt, ticker.reduce_motion);
+                            } else if !ticker.playing
+                                && (app.store.waveform_frame.beat_pulse > 0.0
+                                    || app.store.waveform_frame.drop_impact > 0.0)
+                            {
+                                app.store.clear_waveform_transients();
                             }
-                            if playing || loading_anim || cover_flow_anim {
-                                app.store.step_anim_phase(dt);
+
+                            if should_visual_ticker_notify(ticker) {
+                                if !ticker.reduce_motion {
+                                    app.store.step_anim_phase(dt);
+                                }
                                 cx.notify();
                             }
                         })
@@ -1114,6 +1150,121 @@ impl UltraFastApp {
         );
     }
 
+    pub(crate) fn sync_waveform_for_current_track(&mut self, cx: &mut Context<Self>, force: bool) {
+        let Some(track_id) = self
+            .store
+            .playback
+            .current_track
+            .as_ref()
+            .map(|track| track.id.clone())
+        else {
+            self.waveform_fetch_track_id = None;
+            return;
+        };
+        if !rytm_core::is_valid_waveform_track_id(&track_id) {
+            return;
+        }
+        if !force && self.waveform_fetch_track_id.as_deref() == Some(track_id.as_str()) {
+            return;
+        }
+        if !force
+            && self
+                .store
+                .waveform
+                .as_ref()
+                .is_some_and(|wf| wf.track_id == track_id && wf.map.is_complete)
+        {
+            self.waveform_fetch_track_id = Some(track_id);
+            return;
+        }
+        self.waveform_fetch_track_id = Some(track_id.clone());
+        self.waveform_fetch_seq = self.waveform_fetch_seq.wrapping_add(1);
+        let expected_seq = self.waveform_fetch_seq;
+        let expected_id = track_id.clone();
+        let job = self
+            .store
+            .spawn_backend(move |backend| async move { backend.track_waveform(track_id).await });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(update))) = job.await else {
+                return;
+            };
+            let _ = view.update(cx, |app, cx| {
+                if app.waveform_fetch_seq == expected_seq
+                    && app
+                        .store
+                        .playback
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|track| track.id == expected_id)
+                    && app.store.apply_waveform_update(update)
+                    && app.is_effectively_visible()
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn jump_to_next_climax(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(wf) = self.store.waveform.as_ref() else {
+            return false;
+        };
+        let pos_ms = self.store.playback_position_ms();
+        let target_ms = wf
+            .next_climax_after(pos_ms)
+            .or_else(|| wf.climax_starts.first().copied())
+            .or(wf.map.peak_drop_ms)
+            .or(wf.map.climax_ms);
+        let Some(mut target_ms) = target_ms else {
+            return false;
+        };
+        if self.store.playback.duration_ms > 0 {
+            target_ms = target_ms.min(self.store.playback.duration_ms);
+        }
+        self.store.reset_clock(target_ms);
+        self.store.seed_waveform_seek(target_ms);
+        self.playback(PlaybackCommand::Seek(target_ms), cx);
+        cx.notify();
+        true
+    }
+
+    pub fn set_waveform_fx_mode(&mut self, mode: WaveformFxMode, cx: &mut Context<Self>) {
+        static WAVEFORM_FX_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        if self.store.config.waveform_fx_mode == mode {
+            return;
+        }
+        self.store.config.waveform_fx_mode = mode;
+        let effective = self.store.effective_waveform_fx(cx.reduce_motion());
+        self.store.waveform_frame.fx_mode = effective;
+        if effective == WaveformFxMode::Off {
+            self.store.clear_waveform_transients();
+        }
+        self.waveform_fx_seq = self.waveform_fx_seq.wrapping_add(1);
+        let expected_seq = self.waveform_fx_seq;
+        self.run_backend(
+            move |backend| async move {
+                let _guard = WAVEFORM_FX_WRITE.lock().await;
+                let mut config = backend.get_config().await?;
+                config.waveform_fx_mode = mode;
+                backend.update_config(config).await
+            },
+            move |app, config, cx| {
+                if app.waveform_fx_seq == expected_seq {
+                    app.apply_config(config, cx);
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn cycle_waveform_fx_mode(&mut self, cx: &mut Context<Self>) {
+        let next = self.store.config.waveform_fx_mode.cycle_next();
+        self.set_waveform_fx_mode(next, cx);
+    }
+
     pub(crate) fn sync_lyrics_offset_for_current_track(&mut self, cx: &mut Context<Self>) {
         let Some(track_id) = self
             .store
@@ -1307,6 +1458,7 @@ impl UltraFastApp {
         self.last_ui_controls = None;
         self.store.spectrum_peaks = [0.0; 64];
         self.store.spectrum_smooth = [0.0; 64];
+        self.store.clear_waveform_transients();
         let mut keep_keys = Vec::new();
         let active_cover = match self.store.axis {
             AppAxis::Music => self
@@ -1857,6 +2009,11 @@ impl UltraFastApp {
 
     pub fn apply_config(&mut self, config: rytm_core::AppConfig, cx: &mut Context<Self>) {
         self.store.set_config(config);
+        let effective = self.store.effective_waveform_fx(cx.reduce_motion());
+        self.store.waveform_frame.fx_mode = effective;
+        if effective == WaveformFxMode::Off {
+            self.store.clear_waveform_transients();
+        }
         self.sync_theme(cx);
         self.refresh_wallpaper(cx);
     }
@@ -2120,6 +2277,56 @@ impl Render for UltraFastApp {
         }
         shell
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VisualTickerState {
+    visible: bool,
+    playing: bool,
+    cinema_active: bool,
+    music_axis: bool,
+    music_visual_surface: bool,
+    mini_mode: bool,
+    effective_fx: WaveformFxMode,
+    visualizer_active: bool,
+    reduce_motion: bool,
+    loading_anim: bool,
+    cover_flow_anim: bool,
+}
+
+fn visual_ticker_delay_ms(state: VisualTickerState) -> u64 {
+    if !state.visible {
+        return 350;
+    }
+    if state.cover_flow_anim || state.loading_anim {
+        return 16;
+    }
+    if state.playing {
+        let fx_active = state.effective_fx != WaveformFxMode::Off;
+        if state.cinema_active
+            || (!state.reduce_motion
+                && state.music_visual_surface
+                && (fx_active || state.visualizer_active))
+        {
+            return 16;
+        }
+        if !state.reduce_motion
+            && state.music_axis
+            && state.mini_mode
+            && state.effective_fx == WaveformFxMode::Dynamic
+        {
+            return 100;
+        }
+        return 200;
+    }
+    350
+}
+
+fn should_visual_ticker_notify(state: VisualTickerState) -> bool {
+    if !state.visible {
+        return false;
+    }
+    state.loading_anim || state.cover_flow_anim || state.playing
 }
 
 fn initial_normal_size(config: &rytm_core::AppConfig) -> Size<Pixels> {
@@ -2632,5 +2839,112 @@ mod tests {
         // Past TTL, cooldown expires and `items` does not hold the old Err entry, allowing retry.
         assert!(!failed.check_fresh(key, t0 + Duration::from_secs(31)));
         assert!(!items.contains_key(&key));
+    }
+
+    #[test]
+    fn visual_ticker_cadence_and_playhead_clock_gating() {
+        use super::{VisualTickerState, should_visual_ticker_notify, visual_ticker_delay_ms};
+        use rytm_core::WaveformFxMode;
+
+        let base = VisualTickerState {
+            visible: true,
+            playing: false,
+            cinema_active: false,
+            music_axis: true,
+            music_visual_surface: false,
+            mini_mode: false,
+            effective_fx: WaveformFxMode::Dynamic,
+            visualizer_active: false,
+            reduce_motion: false,
+            loading_anim: false,
+            cover_flow_anim: false,
+        };
+
+        // Paused or stopped on visible Music Stage with Dynamic FX -> idle delay, ZERO repaints.
+        let paused_stage = VisualTickerState {
+            music_visual_surface: true,
+            visualizer_active: true,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(paused_stage), 350);
+        assert!(!should_visual_ticker_notify(paused_stage));
+
+        // Hidden or minimized window while playing -> idle delay, ZERO repaints.
+        let hidden_playing = VisualTickerState {
+            visible: false,
+            playing: true,
+            music_visual_surface: true,
+            visualizer_active: true,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(hidden_playing), 350);
+        assert!(!should_visual_ticker_notify(hidden_playing));
+
+        // Home/Library while playing with Dynamic FX -> lightweight 200ms cadence (never 16ms root starvation).
+        let playing_home = VisualTickerState {
+            playing: true,
+            music_visual_surface: false,
+            mini_mode: false,
+            effective_fx: WaveformFxMode::Dynamic,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(playing_home), 200);
+        assert!(should_visual_ticker_notify(playing_home));
+
+        // Mini player while playing with Dynamic FX -> lightweight 100ms cadence (never 16ms).
+        let playing_mini_dynamic = VisualTickerState {
+            playing: true,
+            music_visual_surface: false,
+            mini_mode: true,
+            effective_fx: WaveformFxMode::Dynamic,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(playing_mini_dynamic), 100);
+        assert!(should_visual_ticker_notify(playing_mini_dynamic));
+
+        // Stage/EQ while playing with Dynamic FX -> 16ms high-rate visual tick.
+        let playing_stage = VisualTickerState {
+            playing: true,
+            music_visual_surface: true,
+            effective_fx: WaveformFxMode::Dynamic,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(playing_stage), 16);
+        assert!(should_visual_ticker_notify(playing_stage));
+
+        // Playing with WaveformFxMode::Off -> 200ms clock tick still notifies so dock playhead advances.
+        let playing_fx_off = VisualTickerState {
+            playing: true,
+            music_visual_surface: true,
+            effective_fx: WaveformFxMode::Off,
+            visualizer_active: false,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(playing_fx_off), 200);
+        assert!(should_visual_ticker_notify(playing_fx_off));
+
+        // Playing with reduce_motion == true on Stage -> 200ms clock tick still notifies so dock playhead advances.
+        let playing_reduced_motion = VisualTickerState {
+            playing: true,
+            music_visual_surface: true,
+            effective_fx: WaveformFxMode::Off,
+            visualizer_active: true,
+            reduce_motion: true,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(playing_reduced_motion), 200);
+        assert!(should_visual_ticker_notify(playing_reduced_motion));
+
+        // Playing YouTube audio outside Cinema -> 200ms clock tick still notifies so dock playhead advances.
+        let playing_youtube_home = VisualTickerState {
+            playing: true,
+            music_axis: false,
+            music_visual_surface: false,
+            cinema_active: false,
+            effective_fx: WaveformFxMode::Off,
+            ..base
+        };
+        assert_eq!(visual_ticker_delay_ms(playing_youtube_home), 200);
+        assert!(should_visual_ticker_notify(playing_youtube_home));
     }
 }

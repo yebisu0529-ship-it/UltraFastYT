@@ -15,7 +15,12 @@ use gpui_component::{
 use rytm_core::{EQ_FREQUENCIES_HZ, EqSettings};
 
 use super::stage::active_palette;
-use crate::{app::UltraFastApp, i18n::Text, theme::RytmThemePalette};
+use crate::{
+    app::UltraFastApp,
+    components::waveform,
+    i18n::{Locale, Text},
+    theme::RytmThemePalette,
+};
 
 const LIMIT: f32 = 12.0;
 const GRAPH_HEIGHT: f32 = 264.0;
@@ -78,6 +83,16 @@ pub fn render(
         eq.bands_db
     }
     .map(clamp_gain);
+    let energy = compute_energy_bands(
+        (
+            app.store.waveform_frame.bass,
+            app.store.waveform_frame.mid,
+            app.store.waveform_frame.high,
+        ),
+        &app.store.playback.eq.bands_db,
+        &gains,
+        app.store.eq_dragging_band.is_some(),
+    );
     let selected_band = app.store.eq_dragging_band.or(app.store.eq_hover_band);
     let side = if app.store.focus_mode || app.store.fullscreen {
         0.0
@@ -222,6 +237,7 @@ pub fn render(
                                 }),
                         )
                         .child(graph(gains, selected_band, available_width, p, &editor, cx))
+                        .child(energy_synergy_strip(energy, available_width, app))
                         .child(band_controls(gains, available_width, app, &editor, cx)),
                 )
                 .child(
@@ -260,6 +276,25 @@ fn badge(text: impl Into<gpui::SharedString>, color: u32, p: RytmThemePalette) -
         .border_1()
         .border_color(rgb(color).alpha(0.25))
         .text_color(rgb(if p.dark { color } else { p.foreground }))
+        .child(text.into())
+}
+
+fn hsla_badge(text: impl Into<gpui::SharedString>, color: Hsla, p: RytmThemePalette) -> Div {
+    div()
+        .flex_none()
+        .rounded_full()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .font_semibold()
+        .bg(color.opacity(0.14))
+        .border_1()
+        .border_color(color.opacity(0.30))
+        .text_color(if p.dark {
+            color
+        } else {
+            rgb(p.foreground).into()
+        })
         .child(text.into())
 }
 
@@ -743,6 +778,246 @@ fn disk(center: Point<Pixels>, radius: f32, color: Hsla, window: &mut Window) {
         )
         .corner_radii(radius),
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EnergyBands {
+    low: f32,
+    mid: f32,
+    high: f32,
+    previewing: bool,
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn mean_gain_delta(baseline: &[f32; 10], live: &[f32; 10], range: std::ops::Range<usize>) -> f32 {
+    let count = range.len();
+    if count == 0 {
+        return 0.0;
+    }
+    let sum: f32 = range
+        .map(|i| clamp_gain(live[i]) - clamp_gain(baseline[i]))
+        .sum();
+    sum / count as f32
+}
+
+fn apply_db_gain(level: f32, delta_db: f32) -> f32 {
+    let base = sanitize_unit(level);
+    if !delta_db.is_finite() {
+        return base;
+    }
+    let scale = 10.0_f32.powf(delta_db / 20.0);
+    if scale.is_finite() {
+        (base * scale).clamp(0.0, 1.0)
+    } else {
+        base
+    }
+}
+
+fn compute_energy_bands(
+    measured: (f32, f32, f32),
+    baseline_gains: &[f32; 10],
+    live_gains: &[f32; 10],
+    dragging: bool,
+) -> EnergyBands {
+    let base_low = sanitize_unit(measured.0);
+    let base_mid = sanitize_unit(measured.1);
+    let base_high = sanitize_unit(measured.2);
+
+    let live_differs = baseline_gains
+        .iter()
+        .zip(live_gains.iter())
+        .any(|(&b, &l)| (clamp_gain(l) - clamp_gain(b)).abs() > 1e-3);
+
+    if !dragging && !live_differs {
+        return EnergyBands {
+            low: base_low,
+            mid: base_mid,
+            high: base_high,
+            previewing: false,
+        };
+    }
+
+    let low_db = mean_gain_delta(baseline_gains, live_gains, 0..3);
+    let mid_db = mean_gain_delta(baseline_gains, live_gains, 3..7);
+    let high_db = mean_gain_delta(baseline_gains, live_gains, 7..10);
+
+    EnergyBands {
+        low: apply_db_gain(base_low, low_db),
+        mid: apply_db_gain(base_mid, mid_db),
+        high: apply_db_gain(base_high, high_db),
+        previewing: true,
+    }
+}
+
+fn energy_synergy_strip(
+    energy: EnergyBands,
+    width: f32,
+    app: &UltraFastApp,
+) -> impl IntoElement + use<> {
+    let p = active_palette(app);
+    let store = &app.store;
+    let active_track_id = store.playback.current_track.as_ref().map(|t| t.id.as_str());
+    let waveform = store
+        .waveform
+        .as_deref()
+        .filter(|wf| active_track_id.is_none_or(|id| wf.track_id == id));
+
+    let bpm = waveform
+        .and_then(|wf| wf.map.bpm)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let dynamic_range = waveform
+        .and_then(|wf| wf.map.dynamic_range_db)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let section = waveform.and_then(|wf| {
+        store
+            .waveform_frame
+            .section_kind
+            .or_else(|| wf.section_at(store.playback_position_ms()).map(|s| s.kind))
+    });
+    let has_telemetry = bpm.is_some() || dynamic_range.is_some() || section.is_some();
+    let stacked = width < 720.0;
+
+    let meter_column = div()
+        .flex_1()
+        .min_w(px(200.0))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(rgb(p.secondary_text))
+                                .child(store.t("3-Band Energy", "3バンドエネルギー")),
+                        )
+                        .when(energy.previewing, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .rounded_full()
+                                    .px_2()
+                                    .py(px(1.0))
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .font_semibold()
+                                    .bg(rgb(p.warning).alpha(0.14))
+                                    .border_1()
+                                    .border_color(rgb(p.warning).alpha(0.30))
+                                    .text_color(rgb(if p.dark { p.warning } else { p.foreground }))
+                                    .child(store.t("Preview", "プレビュー")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(p.muted_text))
+                        .child(format!(
+                            "L {:.0}% · M {:.0}% · H {:.0}%",
+                            energy.low * 100.0,
+                            energy.mid * 100.0,
+                            energy.high * 100.0,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .h(px(38.0))
+                        .w(px(30.0))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .text_size(px(10.0))
+                        .line_height(px(10.0))
+                        .text_color(rgb(p.muted_text))
+                        .child("Low")
+                        .child("Mid")
+                        .child("High"),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            waveform::paint_energy_meters(
+                                bounds,
+                                energy.low,
+                                energy.mid,
+                                energy.high,
+                                &p,
+                                window,
+                            );
+                        },
+                    )
+                    .flex_1()
+                    .h(px(38.0)),
+                ),
+        );
+
+    div()
+        .id("eq-energy-strip")
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded(px(8.0))
+        .bg(rgb(p.elevated))
+        .border_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .gap_3()
+        .when(stacked, |row| row.flex_col())
+        .when(!stacked, |row| row.items_center().justify_between())
+        .child(meter_column)
+        .when(has_telemetry, |strip| {
+            strip.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when_some(bpm, |row, value| {
+                        row.child(badge(
+                            format!("{:.0} BPM", value.round()),
+                            p.secondary_accent,
+                            p,
+                        ))
+                    })
+                    .when_some(dynamic_range, |row, value| {
+                        row.child(badge(format!("DR {value:.1} dB"), p.accent, p))
+                    })
+                    .when_some(section, |row, kind| {
+                        row.child(hsla_badge(
+                            waveform::section_label(kind, store.locale == Locale::Ja),
+                            waveform::section_accent_color(&p, kind),
+                            p,
+                        ))
+                    }),
+            )
+        })
 }
 
 fn band_controls(
@@ -1346,5 +1621,62 @@ mod tests {
         assert_eq!(gain_from_unit_y(0.5), 0.0);
         assert_eq!(gain_from_unit_y(0.375), 3.0);
         assert_eq!(clamp_gain(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn energy_drag_preview_scales_clamps_and_sanitizes_nan() {
+        let flat = [0.0; 10];
+        let idle = compute_energy_bands((0.4, 0.5, 0.3), &flat, &flat, false);
+        assert!(!idle.previewing);
+        assert_eq!((idle.low, idle.mid, idle.high), (0.4, 0.5, 0.3));
+
+        let mut boosted_low = flat;
+        boosted_low[0] = 12.0;
+        boosted_low[1] = 12.0;
+        boosted_low[2] = 12.0;
+        let boosted = compute_energy_bands((0.4, 0.5, 0.3), &flat, &boosted_low, true);
+        assert!(boosted.previewing);
+        assert_eq!(boosted.low, 1.0);
+        assert!((boosted.mid - 0.5).abs() < 1e-6);
+        assert!((boosted.high - 0.3).abs() < 1e-6);
+
+        let mut cut_low = flat;
+        cut_low[0] = -12.0;
+        cut_low[1] = -12.0;
+        cut_low[2] = -12.0;
+        let attenuated = compute_energy_bands((0.8, 0.5, 0.6), &flat, &cut_low, true);
+        let expected_low = 0.8 * 10.0_f32.powf(-12.0 / 20.0);
+        assert!(attenuated.previewing);
+        assert!((attenuated.low - expected_low).abs() < 1e-5);
+        assert!(attenuated.low > 0.0 && attenuated.low < 0.8);
+        assert!((attenuated.mid - 0.5).abs() < 1e-6);
+        assert!((attenuated.high - 0.6).abs() < 1e-6);
+
+        let mut mid_high_shift = flat;
+        mid_high_shift[3] = 6.0;
+        mid_high_shift[4] = 6.0;
+        mid_high_shift[5] = 6.0;
+        mid_high_shift[6] = 6.0;
+        mid_high_shift[7] = -6.0;
+        mid_high_shift[8] = -6.0;
+        mid_high_shift[9] = -6.0;
+        let pending = compute_energy_bands((0.4, 0.4, 0.4), &flat, &mid_high_shift, false);
+        assert!(pending.previewing);
+        assert!((pending.low - 0.4).abs() < 1e-6);
+        assert!(pending.mid > 0.4 && pending.mid <= 1.0);
+        assert!(pending.high > 0.0 && pending.high < 0.4);
+
+        let nan_gains = [f32::NAN; 10];
+        let inf_gains = [f32::INFINITY; 10];
+        let safe = compute_energy_bands(
+            (f32::NAN, f32::INFINITY, -2.5),
+            &nan_gains,
+            &inf_gains,
+            true,
+        );
+        assert!(safe.low.is_finite() && (0.0..=1.0).contains(&safe.low));
+        assert!(safe.mid.is_finite() && (0.0..=1.0).contains(&safe.mid));
+        assert!(safe.high.is_finite() && (0.0..=1.0).contains(&safe.high));
+        assert_eq!((safe.low, safe.mid, safe.high), (0.0, 0.0, 0.0));
     }
 }

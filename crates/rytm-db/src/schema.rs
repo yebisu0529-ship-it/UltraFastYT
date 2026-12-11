@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use crate::error::Result;
 
 /// Schema generation recorded in `PRAGMA user_version` after a successful migration.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Every table and index, created only when missing so re-opening is a no-op.
 const MIGRATION_SQL: &str = "
@@ -109,6 +109,16 @@ CREATE TABLE IF NOT EXISTS lyrics_offsets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_video_progress_updated ON video_progress (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS waveform_cache (
+    track_id   TEXT PRIMARY KEY,
+    version    INTEGER NOT NULL,
+    map_json   TEXT NOT NULL,
+    vocal_json TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_waveform_cache_updated ON waveform_cache (updated_at DESC);
 ";
 
 /// Prepares a fresh or existing connection: WAL journaling, normal sync,
@@ -123,13 +133,43 @@ pub fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+struct TxRollbackGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl Drop for TxRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+fn migrate_with_version_writer(
+    conn: &Connection,
+    write_version: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let mut guard = TxRollbackGuard {
+        conn,
+        committed: false,
+    };
+    conn.execute_batch(MIGRATION_SQL)?;
+    ensure_liked_tracks_local_path(conn)?;
+    write_version(conn)?;
+    conn.execute_batch("COMMIT;")?;
+    guard.committed = true;
+    Ok(())
+}
+
 /// Creates every table and index that is missing; safe to run on every open.
 pub fn migrate(conn: &Connection) -> Result<()> {
     configure(conn)?;
-    conn.execute_batch(MIGRATION_SQL)?;
-    ensure_liked_tracks_local_path(conn)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok(())
+    migrate_with_version_writer(conn, |c| {
+        c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    })
 }
 
 fn ensure_liked_tracks_local_path(conn: &Connection) -> Result<()> {
@@ -180,6 +220,7 @@ mod tests {
             "queue_snapshot",
             "video_progress",
             "lyrics_offsets",
+            "waveform_cache",
         ] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -189,7 +230,7 @@ mod tests {
             assert!(exists, "missing table {table}");
         }
 
-        for index in ["idx_video_progress_updated"] {
+        for index in ["idx_video_progress_updated", "idx_waveform_cache_updated"] {
             let exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
                 params![index],
@@ -241,6 +282,155 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(legacy_local_path, None);
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_upgrades_v2_database_preserving_existing_rows() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("v2.db");
+        let conn = Connection::open(&db_path)?;
+
+        conn.execute_batch(
+            "CREATE TABLE liked_tracks (
+                id            TEXT PRIMARY KEY,
+                title         TEXT NOT NULL,
+                artist        TEXT NOT NULL,
+                artist_id     TEXT,
+                album         TEXT,
+                album_id      TEXT,
+                duration_ms   INTEGER NOT NULL,
+                thumbnail_url TEXT NOT NULL,
+                is_explicit   INTEGER NOT NULL DEFAULT 0,
+                source        TEXT NOT NULL,
+                liked_at      TEXT NOT NULL,
+                local_path    TEXT
+            );
+            CREATE TABLE lyrics_cache (
+                track_id    TEXT PRIMARY KEY,
+                bundle_json TEXT NOT NULL,
+                cached_at   TEXT NOT NULL
+            );
+            INSERT INTO liked_tracks
+                (id, title, artist, duration_ms, thumbnail_url, is_explicit, source, liked_at, local_path)
+            VALUES
+                ('v2-track', 'Kept Song', 'Kept Artist', 210000, 'https://example.test/thumb.jpg', 0, 'youtube_music', '2026-01-01T00:00:00+00:00', NULL);
+            INSERT INTO lyrics_cache
+                (track_id, bundle_json, cached_at)
+            VALUES
+                ('v2-track', '{\"track_id\":\"v2-track\"}', '2026-01-01T00:00:00+00:00');
+            PRAGMA user_version = 2;",
+        )?;
+
+        let before_version: i64 =
+            conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
+        assert_eq!(before_version, 2);
+
+        migrate(&conn)?;
+        migrate(&conn)?;
+
+        let after_version: i64 =
+            conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
+        assert_eq!(after_version, SCHEMA_VERSION);
+        assert_eq!(after_version, 3);
+
+        let has_waveform_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'waveform_cache')",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert!(
+            has_waveform_table,
+            "waveform_cache table must be created on v2->v3 upgrade"
+        );
+
+        let has_waveform_index: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_waveform_cache_updated')",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert!(
+            has_waveform_index,
+            "idx_waveform_cache_updated must be created on v2->v3 upgrade"
+        );
+
+        let liked_title: String = conn.query_row(
+            "SELECT title FROM liked_tracks WHERE id = 'v2-track'",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert_eq!(liked_title, "Kept Song");
+
+        let cached_lyrics: String = conn.query_row(
+            "SELECT bundle_json FROM lyrics_cache WHERE track_id = 'v2-track'",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert_eq!(cached_lyrics, "{\"track_id\":\"v2-track\"}");
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_rolls_back_atomically_when_version_write_fails() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("atomic_v2.db");
+        let conn = Connection::open(&db_path)?;
+
+        configure(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE liked_tracks (
+                id            TEXT PRIMARY KEY,
+                title         TEXT NOT NULL,
+                artist        TEXT NOT NULL,
+                artist_id     TEXT,
+                album         TEXT,
+                album_id      TEXT,
+                duration_ms   INTEGER NOT NULL,
+                thumbnail_url TEXT NOT NULL,
+                is_explicit   INTEGER NOT NULL DEFAULT 0,
+                source        TEXT NOT NULL,
+                liked_at      TEXT NOT NULL,
+                local_path    TEXT
+            );
+            PRAGMA user_version = 2;",
+        )?;
+
+        let err = migrate_with_version_writer(&conn, |_| {
+            Err(crate::error::DbError::Sql(rusqlite::Error::InvalidQuery))
+        });
+        assert!(err.is_err(), "injected version write error must fail migration");
+
+        let version_after_fail: i64 =
+            conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
+        assert_eq!(
+            version_after_fail, 2,
+            "failed migration must keep user_version at 2"
+        );
+
+        let has_waveform_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'waveform_cache')",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert!(
+            !has_waveform_table,
+            "failed migration must roll back waveform_cache creation"
+        );
+
+        let has_waveform_index: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_waveform_cache_updated')",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert!(
+            !has_waveform_index,
+            "failed migration must roll back waveform_cache index creation"
+        );
+
+        migrate(&conn)?;
+        let version_after_retry: i64 =
+            conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
+        assert_eq!(version_after_retry, SCHEMA_VERSION);
         Ok(())
     }
 }

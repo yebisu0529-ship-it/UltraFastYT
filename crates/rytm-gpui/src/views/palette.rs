@@ -10,19 +10,21 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
-use rytm_core::{AppAxis, Track, VideoItem};
+use rytm_core::{AppAxis, Track, VideoItem, WaveformSectionKind};
 use rytm_server::{BackendError, EnqueueRequest, PlayRequest};
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     icons::{IconName, icon},
-    state::{LibraryTab, MusicView},
+    state::{AppStore, LibraryTab, MusicView},
     theme::THEME_REGISTRY,
 };
 
 #[derive(Clone)]
 enum Action {
     Control(ControlAction),
+    JumpToClimax,
+    CycleWaveformFx,
     Track(Track),
     Video(VideoItem),
     Url(String, AppAxis),
@@ -123,8 +125,49 @@ fn parse_play_url(query: &str, youtube_enabled: bool) -> Option<(String, AppAxis
     Some((url.into(), axis))
 }
 
+fn format_mmss(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    }
+}
+
+fn next_climax_target_ms(store: &AppStore) -> Option<u64> {
+    let wf = store.waveform.as_ref()?;
+    let pos_ms = store.playback_position_ms();
+    let target_ms = wf
+        .next_climax_after(pos_ms)
+        .or_else(|| wf.climax_starts.first().copied())
+        .or(wf.map.peak_drop_ms)
+        .or(wf.map.climax_ms)
+        .or_else(|| {
+            wf.sections
+                .iter()
+                .find(|s| {
+                    matches!(
+                        s.kind,
+                        WaveformSectionKind::Chorus | WaveformSectionKind::Drop
+                    )
+                })
+                .map(|s| s.start_ms)
+        })?;
+    Some(if store.playback.duration_ms > 0 {
+        target_ms.min(store.playback.duration_ms)
+    } else {
+        target_ms
+    })
+}
+
 fn rows(app: &UltraFastApp) -> Vec<ResultRow> {
-    let store = &app.store;
+    rows_for_store(&app.store)
+}
+
+fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
     let query = store.palette_query.trim().to_lowercase();
     if let Some((url, axis)) =
         parse_play_url(&store.palette_query, store.config.youtube_axis_enabled)
@@ -191,6 +234,38 @@ fn rows(app: &UltraFastApp) -> Vec<ResultRow> {
                 "",
                 icon,
                 Action::Control(action),
+            ));
+        }
+    }
+    if let Some(target_ms) = next_climax_target_ms(store) {
+        let en = "Jump to Chorus / Drop";
+        let ja = "サビ・ドロップへジャンプ";
+        let keywords =
+            "jump chorus drop climax hook peak seek サビ ドロップ クライマックス 盛り上がり ジャンプ";
+        if is_match(&query, &[en, ja, keywords]) {
+            results.push(ResultRow::new(
+                Section::Quick,
+                store.t(en, ja),
+                format_mmss(target_ms),
+                IconName::Zap,
+                Action::JumpToClimax,
+            ));
+        }
+    }
+    {
+        let en = "Cycle Waveform FX";
+        let ja = "波形演出モード切替";
+        let keywords =
+            "cycle waveform fx mode animation motion dynamic subtle off 波形 波形演出 モード 切替";
+        let (mode_en, mode_ja) =
+            super::settings::waveform_fx_mode_labels(store.config.waveform_fx_mode);
+        if is_match(&query, &[en, ja, keywords, mode_en, mode_ja]) {
+            results.push(ResultRow::new(
+                Section::Quick,
+                store.t(en, ja),
+                store.t(mode_en, mode_ja),
+                IconName::Sparkles,
+                Action::CycleWaveformFx,
             ));
         }
     }
@@ -320,6 +395,10 @@ fn execute(
     }
     match action {
         Action::Control(action) => app.dispatch(action, window, cx),
+        Action::JumpToClimax => {
+            app.jump_to_next_climax(cx);
+        }
+        Action::CycleWaveformFx => app.cycle_waveform_fx_mode(cx),
         Action::Track(track) => play_track(app, track, cx),
         Action::Video(video) => play_request(
             app,
@@ -791,5 +870,140 @@ mod tests {
             step_selection(selected, rows.len(), SelectionStep::Down),
             None
         );
+    }
+
+    fn test_store() -> (tokio::runtime::Runtime, AppStore) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let backend = std::sync::Arc::new(rytm_server::MockBackend::new(std::env::temp_dir()));
+        let state = std::sync::Arc::new(rytm_server::ServerState::new(backend, "tok"));
+        let cfg = crate::GpuiDesktopConfig {
+            runtime: rt.handle().clone(),
+            server_state: state,
+            data_dir: std::env::temp_dir(),
+            local_base_url: "http://127.0.0.1:0".into(),
+            initial_axis: AppAxis::Music,
+            initial_config: rytm_core::AppConfig::default(),
+            initial_mini: false,
+            no_tray: true,
+            on_open_auth: std::sync::Arc::new(|_| {}),
+            on_window_action: std::sync::Arc::new(|_| {}),
+            on_drop_files: std::sync::Arc::new(|_| {}),
+            stop_playback: std::sync::Arc::new(|| {}),
+        };
+        let store = AppStore::new(&cfg);
+        (rt, store)
+    }
+
+    #[test]
+    fn quick_actions_match_english_and_japanese_drop_and_waveform_queries() {
+        use crate::{i18n::Locale, state::IndexedWaveform};
+        use rytm_core::{TrackWaveformMap, WaveformFxMode, WaveformSection, WaveformUpdate};
+
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+
+        for query in ["drop", "サビ"] {
+            store.palette_query = query.into();
+            assert!(
+                !rows_for_store(&store)
+                    .iter()
+                    .any(|row| matches!(row.action, Action::JumpToClimax)),
+                "drop jump must stay hidden without climax timestamps for query {query}"
+            );
+        }
+
+        store.waveform = Some(std::sync::Arc::new(IndexedWaveform::from_update(
+            WaveformUpdate {
+                track_id: "track-plain".into(),
+                playback_epoch: None,
+                map: TrackWaveformMap {
+                    duration_ms: 120_000,
+                    covered_ms: 120_000,
+                    sections: vec![WaveformSection {
+                        start_ms: 0,
+                        end_ms: 30_000,
+                        kind: WaveformSectionKind::Verse,
+                        intensity: 120,
+                    }],
+                    ..Default::default()
+                },
+            },
+        )));
+        store.palette_query = "drop".into();
+        assert!(
+            !rows_for_store(&store)
+                .iter()
+                .any(|row| matches!(row.action, Action::JumpToClimax)),
+            "drop jump must stay hidden when waveform only contains non-climax sections"
+        );
+
+        store.waveform = Some(std::sync::Arc::new(IndexedWaveform::from_update(
+            WaveformUpdate {
+                track_id: "track-climax".into(),
+                playback_epoch: None,
+                map: TrackWaveformMap {
+                    duration_ms: 180_000,
+                    covered_ms: 180_000,
+                    sections: vec![WaveformSection {
+                        start_ms: 64_000,
+                        end_ms: 92_000,
+                        kind: WaveformSectionKind::Chorus,
+                        intensity: 220,
+                    }],
+                    peak_drop_ms: Some(84_000),
+                    climax_ms: Some(90_000),
+                    ..Default::default()
+                },
+            },
+        )));
+
+        for (locale, expected_jump_title, expected_fx_title, mode, expected_fx_detail) in [
+            (
+                Locale::En,
+                "Jump to Chorus / Drop",
+                "Cycle Waveform FX",
+                WaveformFxMode::Dynamic,
+                "Dynamic",
+            ),
+            (
+                Locale::Ja,
+                "サビ・ドロップへジャンプ",
+                "波形演出モード切替",
+                WaveformFxMode::Subtle,
+                "さりげなく",
+            ),
+            (
+                Locale::En,
+                "Jump to Chorus / Drop",
+                "Cycle Waveform FX",
+                WaveformFxMode::Off,
+                "Off",
+            ),
+        ] {
+            store.locale = locale;
+            store.config.waveform_fx_mode = mode;
+
+            for query in ["drop", "サビ"] {
+                store.palette_query = query.into();
+                let matched = rows_for_store(&store);
+                let jump = matched
+                    .iter()
+                    .find(|row| matches!(row.action, Action::JumpToClimax))
+                    .unwrap_or_else(|| panic!("expected JumpToClimax for query {query}"));
+                assert_eq!(jump.title, expected_jump_title);
+                assert_eq!(jump.detail, "1:04");
+            }
+
+            for query in ["waveform", "波形"] {
+                store.palette_query = query.into();
+                let matched = rows_for_store(&store);
+                let fx = matched
+                    .iter()
+                    .find(|row| matches!(row.action, Action::CycleWaveformFx))
+                    .unwrap_or_else(|| panic!("expected CycleWaveformFx for query {query}"));
+                assert_eq!(fx.title, expected_fx_title);
+                assert_eq!(fx.detail, expected_fx_detail);
+            }
+        }
     }
 }

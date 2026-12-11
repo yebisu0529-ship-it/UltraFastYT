@@ -1,19 +1,136 @@
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
-use rytm_core::{AppAxis, PlaybackStatus};
+use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode, WaveformSectionKind};
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::SHORTCUT_CONTEXT,
-    i18n::Text,
+    components::{SHORTCUT_CONTEXT, waveform},
+    i18n::{Locale, Text},
     icons::{IconName, icon},
-    state::{LibraryTab, MusicView, YtView},
+    state::{IndexedWaveform, LibraryTab, MusicView, WaveformFrameSample, YtView},
     theme::RytmThemePalette,
 };
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
+
+const BPM_MIN: u16 = 30;
+const BPM_MAX: u16 = 300;
+const BPM_COUNT: usize = (BPM_MAX - BPM_MIN + 1) as usize;
+const BPM_STRIDE: usize = 7;
+
+const BPM_LABELS_BUF: [u8; BPM_COUNT * BPM_STRIDE] = {
+    let mut buf = [b' '; BPM_COUNT * BPM_STRIDE];
+    let mut i = 0;
+    while i < BPM_COUNT {
+        let bpm = BPM_MIN + i as u16;
+        let base = i * BPM_STRIDE;
+        if bpm >= 100 {
+            buf[base] = b'0' + (bpm / 100) as u8;
+            buf[base + 1] = b'0' + ((bpm / 10) % 10) as u8;
+            buf[base + 2] = b'0' + (bpm % 10) as u8;
+            buf[base + 3] = b' ';
+            buf[base + 4] = b'B';
+            buf[base + 5] = b'P';
+            buf[base + 6] = b'M';
+        } else {
+            buf[base] = b'0' + (bpm / 10) as u8;
+            buf[base + 1] = b'0' + (bpm % 10) as u8;
+            buf[base + 2] = b' ';
+            buf[base + 3] = b'B';
+            buf[base + 4] = b'P';
+            buf[base + 5] = b'M';
+        }
+        i += 1;
+    }
+    buf
+};
+
+fn bpm_static_label(bpm: f32) -> Option<&'static str> {
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return None;
+    }
+    let rounded = bpm.round().clamp(f32::from(BPM_MIN), f32::from(BPM_MAX)) as u16;
+    let idx = (rounded - BPM_MIN) as usize;
+    let start = idx * BPM_STRIDE;
+    let len = if rounded >= 100 { 7 } else { 6 };
+    std::str::from_utf8(&BPM_LABELS_BUF[start..start + len]).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SidebarTempoBadge {
+    bpm_label: Option<&'static str>,
+    tag_label: Option<&'static str>,
+    accent_color: Hsla,
+    in_climax: bool,
+    can_jump: bool,
+}
+
+fn active_track_waveform<'a>(
+    active_track_id: Option<&str>,
+    waveform: Option<&'a IndexedWaveform>,
+) -> Option<&'a IndexedWaveform> {
+    let track_id = active_track_id?;
+    waveform.filter(|wf| wf.track_id == track_id)
+}
+
+fn resolve_tempo_badge(
+    waveform: Option<&IndexedWaveform>,
+    frame: &WaveformFrameSample,
+    pos_ms: u64,
+    locale: Locale,
+    jump_label: &'static str,
+    palette: &RytmThemePalette,
+) -> Option<SidebarTempoBadge> {
+    let wf = waveform?;
+    let bpm_label = wf.map.bpm.and_then(bpm_static_label);
+    let can_jump =
+        !wf.climax_starts.is_empty() || wf.map.peak_drop_ms.is_some() || wf.map.climax_ms.is_some();
+
+    if bpm_label.is_none() && !can_jump {
+        return None;
+    }
+
+    let section_kind = frame
+        .section_kind
+        .or_else(|| wf.section_at(pos_ms).map(|s| s.kind));
+    let climax_kind = section_kind.filter(|kind| {
+        matches!(
+            kind,
+            WaveformSectionKind::Chorus | WaveformSectionKind::Drop
+        )
+    });
+    let is_ja = locale == Locale::Ja;
+
+    let (tag_label, accent_color, in_climax) = if let Some(kind) = climax_kind {
+        (
+            Some(waveform::section_label(kind, is_ja)),
+            waveform::section_accent_color(palette, kind),
+            true,
+        )
+    } else if can_jump {
+        (
+            Some(jump_label),
+            waveform::section_accent_color(palette, WaveformSectionKind::Chorus),
+            false,
+        )
+    } else {
+        let color = section_kind.map_or_else(
+            || Hsla::from(rgb(palette.accent)),
+            |kind| waveform::section_accent_color(palette, kind),
+        );
+        (None, color, false)
+    };
+
+    Some(SidebarTempoBadge {
+        bpm_label,
+        tag_label,
+        accent_color,
+        in_climax,
+        can_jump,
+    })
+}
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
@@ -42,12 +159,14 @@ fn section_header(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nav_item(
     id: &'static str,
     label: &'static str,
     ic: IconName,
     active: bool,
     action: ControlAction,
+    trailing: Option<AnyElement>,
     palette: &RytmThemePalette,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
@@ -97,9 +216,11 @@ fn nav_item(
         .child(
             icon(ic)
                 .size(px(15.0))
+                .flex_shrink_0()
                 .text_color(if active { accent } else { fg_muted }),
         )
-        .child(div().text_sm().truncate().child(label))
+        .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
+        .when_some(trailing, |el, right| el.child(right))
 }
 
 pub fn render(
@@ -126,6 +247,20 @@ pub fn render(
     let lib_tab = app.store.library_tab;
     let signed_in = app.store.account.signed_in;
     let diag_open = app.store.diagnostics_expanded;
+    let is_playing = app.store.playback.status == PlaybackStatus::Playing;
+    let has_active_track = app.store.playback.current_track.is_some();
+
+    let stage_trailing = (axis == AppAxis::Music && has_active_track).then(|| {
+        waveform::render_micro_bars_el(
+            "sidebar-stage-micro-bars",
+            16.0,
+            12.0,
+            app.store.waveform_frame,
+            app.store.anim_phase,
+            is_playing,
+            palette,
+        )
+    });
 
     let discover_heading = app.store.t("DISCOVER", "見つける");
     let studio_heading = app.store.t("STUDIO", "スタジオ");
@@ -157,6 +292,7 @@ pub fn render(
                             IconName::House,
                             music_view == MusicView::Home,
                             ControlAction::Music(MusicView::Home),
+                            None,
                             &palette,
                             cx,
                         ))
@@ -166,6 +302,7 @@ pub fn render(
                             IconName::Compass,
                             music_view == MusicView::Explore,
                             ControlAction::Music(MusicView::Explore),
+                            None,
                             &palette,
                             cx,
                         ))
@@ -175,6 +312,7 @@ pub fn render(
                             IconName::Sparkles,
                             music_view == MusicView::Discover,
                             ControlAction::Music(MusicView::Discover),
+                            None,
                             &palette,
                             cx,
                         )),
@@ -191,6 +329,7 @@ pub fn render(
                             IconName::Disc3,
                             music_view == MusicView::Stage,
                             ControlAction::Music(MusicView::Stage),
+                            stage_trailing,
                             &palette,
                             cx,
                         ))
@@ -200,6 +339,7 @@ pub fn render(
                             IconName::SlidersHorizontal,
                             music_view == MusicView::Eq,
                             ControlAction::Music(MusicView::Eq),
+                            None,
                             &palette,
                             cx,
                         )),
@@ -216,6 +356,7 @@ pub fn render(
                             IconName::Heart,
                             music_view == MusicView::Library && lib_tab == LibraryTab::Liked,
                             ControlAction::LibraryTab(LibraryTab::Liked),
+                            None,
                             &palette,
                             cx,
                         ))
@@ -225,6 +366,7 @@ pub fn render(
                             IconName::ListMusic,
                             music_view == MusicView::Library && lib_tab == LibraryTab::Playlists,
                             ControlAction::LibraryTab(LibraryTab::Playlists),
+                            None,
                             &palette,
                             cx,
                         ))
@@ -234,6 +376,7 @@ pub fn render(
                             IconName::Clock,
                             music_view == MusicView::Library && lib_tab == LibraryTab::History,
                             ControlAction::LibraryTab(LibraryTab::History),
+                            None,
                             &palette,
                             cx,
                         ))
@@ -243,6 +386,7 @@ pub fn render(
                             IconName::ChartBar,
                             music_view == MusicView::Library && lib_tab == LibraryTab::Stats,
                             ControlAction::LibraryTab(LibraryTab::Stats),
+                            None,
                             &palette,
                             cx,
                         )),
@@ -267,6 +411,7 @@ pub fn render(
                             IconName::Cloud,
                             music_view == MusicView::Library && lib_tab == LibraryTab::CloudLiked,
                             ControlAction::LibraryTab(LibraryTab::CloudLiked),
+                            None,
                             &palette,
                             cx,
                         ))
@@ -277,6 +422,7 @@ pub fn render(
                             music_view == MusicView::Library
                                 && lib_tab == LibraryTab::CloudPlaylists,
                             ControlAction::LibraryTab(LibraryTab::CloudPlaylists),
+                            None,
                             &palette,
                             cx,
                         ))
@@ -286,6 +432,7 @@ pub fn render(
                             IconName::Clock,
                             music_view == MusicView::Library && lib_tab == LibraryTab::CloudHistory,
                             ControlAction::LibraryTab(LibraryTab::CloudHistory),
+                            None,
                             &palette,
                             cx,
                         )),
@@ -302,6 +449,7 @@ pub fn render(
                         IconName::House,
                         yt_view == YtView::Home,
                         ControlAction::YouTube(YtView::Home),
+                        None,
                         &palette,
                         cx,
                     ))
@@ -311,6 +459,7 @@ pub fn render(
                         IconName::Layers,
                         yt_view == YtView::Subscriptions,
                         ControlAction::YouTube(YtView::Subscriptions),
+                        None,
                         &palette,
                         cx,
                     ))
@@ -320,6 +469,7 @@ pub fn render(
                         IconName::Clock,
                         yt_view == YtView::WatchLater,
                         ControlAction::YouTube(YtView::WatchLater),
+                        None,
                         &palette,
                         cx,
                     ))
@@ -329,6 +479,7 @@ pub fn render(
                         IconName::Clapperboard,
                         yt_view == YtView::Cinema,
                         ControlAction::YouTube(YtView::Cinema),
+                        None,
                         &palette,
                         cx,
                     ))
@@ -338,15 +489,14 @@ pub fn render(
                         IconName::Search,
                         yt_view == YtView::Search,
                         ControlAction::YouTube(YtView::Search),
+                        None,
                         &palette,
                         cx,
                     )),
             ),
         });
 
-    // Live telemetry computation for bottom pinned footer
     let pb = &app.store.playback;
-    let is_playing = pb.status == PlaybackStatus::Playing;
     let ram_label = if pb.ram_mb > 0.1 {
         format!("{:.0} MB", pb.ram_mb)
     } else {
@@ -613,6 +763,141 @@ pub fn render(
                 ),
         );
 
+    let active_waveform = active_track_waveform(
+        pb.current_track.as_ref().map(|t| t.id.as_str()),
+        app.store.waveform.as_deref(),
+    );
+    let jump_label = app.store.t("To Chorus", "サビへ");
+    let tempo_badge = resolve_tempo_badge(
+        active_waveform,
+        &app.store.waveform_frame,
+        pos_ms,
+        app.store.locale,
+        jump_label,
+        &palette,
+    );
+
+    let tempo_badge_row = tempo_badge.map(|badge| {
+        let pulse = if is_playing
+            && app.store.waveform_frame.fx_mode != WaveformFxMode::Off
+            && app.store.waveform_frame.beat_pulse.is_finite()
+        {
+            app.store.waveform_frame.beat_pulse.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bg_alpha = if badge.in_climax {
+            (0.16 + pulse * 0.08).clamp(0.0, 1.0)
+        } else if badge.can_jump {
+            (0.08 + pulse * 0.05).clamp(0.0, 1.0)
+        } else {
+            0.06
+        };
+        let border_alpha = if badge.in_climax {
+            (0.55 + pulse * 0.20).clamp(0.0, 1.0)
+        } else if badge.can_jump {
+            (0.32 + pulse * 0.14).clamp(0.0, 1.0)
+        } else {
+            0.22
+        };
+
+        div().flex_none().px_2p5().pb_2().child(
+            div()
+                .id("sidebar-climax-jump-pill")
+                .key_context(SHORTCUT_CONTEXT)
+                .w_full()
+                .min_w_0()
+                .h(px(28.0))
+                .px_2p5()
+                .rounded_full()
+                .bg(badge.accent_color.alpha(bg_alpha))
+                .border_1()
+                .border_color(badge.accent_color.alpha(border_alpha))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .when(badge.can_jump, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(badge.accent_color.alpha(if badge.in_climax {
+                                0.26
+                            } else {
+                                0.18
+                            }))
+                            .border_color(badge.accent_color.alpha(0.78))
+                        })
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.jump_to_next_climax(cx);
+                        }))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            icon(IconName::Zap)
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(badge.accent_color),
+                        )
+                        .when_some(badge.bpm_label, |row, bpm| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(bpm),
+                            )
+                        })
+                        .when(
+                            badge.bpm_label.is_some() && badge.tag_label.is_some(),
+                            |row| {
+                                row.child(
+                                    div().flex_none().text_xs().text_color(fg_muted).child("·"),
+                                )
+                            },
+                        )
+                        .when_some(badge.tag_label, |row, tag| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(if badge.in_climax {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if badge.in_climax {
+                                        badge.accent_color
+                                    } else {
+                                        Hsla::from(fg_sec)
+                                    })
+                                    .child(tag),
+                            )
+                        }),
+                )
+                .when(badge.can_jump, |el| {
+                    el.child(
+                        icon(IconName::ChevronRight)
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(if badge.in_climax {
+                                badge.accent_color
+                            } else {
+                                Hsla::from(fg_muted)
+                            }),
+                    )
+                }),
+        )
+    });
+
     div()
         .w(px(SIDEBAR_WIDTH))
         .h_full()
@@ -623,5 +908,187 @@ pub fn render(
         .border_r_1()
         .border_color(border)
         .child(nav_scroll)
+        .when_some(tempo_badge_row, |col, row| col.child(row))
         .child(telemetry_footer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::THEME_REGISTRY;
+    use rytm_core::{TrackWaveformMap, WaveformSection, WaveformUpdate};
+
+    fn mk_waveform(
+        track_id: &str,
+        bpm: Option<f32>,
+        sections: Vec<WaveformSection>,
+        peak_drop_ms: Option<u64>,
+    ) -> IndexedWaveform {
+        IndexedWaveform::from_update(WaveformUpdate {
+            track_id: track_id.to_string(),
+            playback_epoch: None,
+            map: TrackWaveformMap {
+                duration_ms: 180_000,
+                covered_ms: 180_000,
+                bpm,
+                sections,
+                peak_drop_ms,
+                ..TrackWaveformMap::default()
+            },
+        })
+    }
+
+    #[test]
+    fn bpm_static_label_formats_without_allocation_across_valid_range() {
+        assert_eq!(bpm_static_label(30.0), Some("30 BPM"));
+        assert_eq!(bpm_static_label(98.4), Some("98 BPM"));
+        assert_eq!(bpm_static_label(99.6), Some("100 BPM"));
+        assert_eq!(bpm_static_label(128.4), Some("128 BPM"));
+        assert_eq!(bpm_static_label(300.0), Some("300 BPM"));
+        assert_eq!(bpm_static_label(12.0), Some("30 BPM"));
+        assert_eq!(bpm_static_label(420.0), Some("300 BPM"));
+        assert_eq!(bpm_static_label(0.0), None);
+        assert_eq!(bpm_static_label(-10.0), None);
+        assert_eq!(bpm_static_label(f32::NAN), None);
+        assert_eq!(bpm_static_label(f32::INFINITY), None);
+    }
+
+    #[test]
+    fn active_track_waveform_requires_matching_music_track() {
+        let wf = mk_waveform("track-1", Some(128.0), Vec::new(), None);
+        assert!(active_track_waveform(None, Some(&wf)).is_none());
+        assert!(active_track_waveform(Some("track-2"), Some(&wf)).is_none());
+        assert!(active_track_waveform(Some("track-1"), Some(&wf)).is_some());
+    }
+
+    #[test]
+    fn resolve_tempo_badge_handles_climax_between_and_bpm_only_states() {
+        let palette = &THEME_REGISTRY[0];
+        let sections = vec![
+            WaveformSection {
+                kind: WaveformSectionKind::Verse,
+                start_ms: 0,
+                end_ms: 45_000,
+                intensity: 100,
+            },
+            WaveformSection {
+                kind: WaveformSectionKind::Chorus,
+                start_ms: 45_000,
+                end_ms: 90_000,
+                intensity: 230,
+            },
+            WaveformSection {
+                kind: WaveformSectionKind::Drop,
+                start_ms: 90_000,
+                end_ms: 120_000,
+                intensity: 250,
+            },
+        ];
+
+        let empty_wf = mk_waveform("t0", None, Vec::new(), None);
+        assert!(
+            resolve_tempo_badge(
+                Some(&empty_wf),
+                &WaveformFrameSample::default(),
+                10_000,
+                Locale::En,
+                "To Chorus",
+                palette,
+            )
+            .is_none()
+        );
+
+        let full_wf = mk_waveform("t1", Some(128.0), sections, Some(90_000));
+
+        let in_chorus_ja = resolve_tempo_badge(
+            Some(&full_wf),
+            &WaveformFrameSample {
+                section_kind: Some(WaveformSectionKind::Chorus),
+                is_climax: true,
+                ..WaveformFrameSample::default()
+            },
+            50_000,
+            Locale::Ja,
+            "サビへ",
+            palette,
+        )
+        .expect("chorus badge should appear");
+        assert_eq!(in_chorus_ja.bpm_label, Some("128 BPM"));
+        assert_eq!(in_chorus_ja.tag_label, Some("サビ"));
+        assert!(in_chorus_ja.in_climax);
+        assert!(in_chorus_ja.can_jump);
+        assert_eq!(
+            in_chorus_ja.accent_color,
+            waveform::section_accent_color(palette, WaveformSectionKind::Chorus)
+        );
+
+        let in_drop_en = resolve_tempo_badge(
+            Some(&full_wf),
+            &WaveformFrameSample {
+                section_kind: Some(WaveformSectionKind::Drop),
+                is_climax: true,
+                ..WaveformFrameSample::default()
+            },
+            95_000,
+            Locale::En,
+            "To Chorus",
+            palette,
+        )
+        .expect("drop badge should appear");
+        assert_eq!(in_drop_en.bpm_label, Some("128 BPM"));
+        assert_eq!(in_drop_en.tag_label, Some("Drop"));
+        assert!(in_drop_en.in_climax);
+        assert_eq!(
+            in_drop_en.accent_color,
+            waveform::section_accent_color(palette, WaveformSectionKind::Drop)
+        );
+
+        let between_ja = resolve_tempo_badge(
+            Some(&full_wf),
+            &WaveformFrameSample {
+                section_kind: Some(WaveformSectionKind::Verse),
+                is_climax: false,
+                ..WaveformFrameSample::default()
+            },
+            10_000,
+            Locale::Ja,
+            "サビへ",
+            palette,
+        )
+        .expect("between climax badge should appear");
+        assert_eq!(between_ja.bpm_label, Some("128 BPM"));
+        assert_eq!(between_ja.tag_label, Some("サビへ"));
+        assert!(!between_ja.in_climax);
+        assert!(between_ja.can_jump);
+
+        let climax_only_wf = mk_waveform("t2", None, Vec::new(), Some(60_000));
+        let climax_only = resolve_tempo_badge(
+            Some(&climax_only_wf),
+            &WaveformFrameSample::default(),
+            10_000,
+            Locale::En,
+            "To Chorus",
+            palette,
+        )
+        .expect("climax-only badge should appear");
+        assert_eq!(climax_only.bpm_label, None);
+        assert_eq!(climax_only.tag_label, Some("To Chorus"));
+        assert!(!climax_only.in_climax);
+        assert!(climax_only.can_jump);
+
+        let bpm_only_wf = mk_waveform("t3", Some(112.0), Vec::new(), None);
+        let bpm_only = resolve_tempo_badge(
+            Some(&bpm_only_wf),
+            &WaveformFrameSample::default(),
+            10_000,
+            Locale::En,
+            "To Chorus",
+            palette,
+        )
+        .expect("bpm-only badge should appear");
+        assert_eq!(bpm_only.bpm_label, Some("112 BPM"));
+        assert_eq!(bpm_only.tag_label, None);
+        assert!(!bpm_only.in_climax);
+        assert!(!bpm_only.can_jump);
+    }
 }

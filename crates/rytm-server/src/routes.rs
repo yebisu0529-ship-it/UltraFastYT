@@ -190,6 +190,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
             "/api/lyrics/{id}/offset",
             get(lyrics_offset).put(set_lyrics_offset),
         )
+        .route("/api/tracks/{id}/waveform", get(get_track_waveform))
         .route("/api/sponsorblock/{id}", get(sponsorblock))
         // Cloud playlists
         .route(
@@ -1395,6 +1396,24 @@ async fn set_lyrics_offset(
 ) -> Result<Json<Value>, BackendError> {
     state.backend.set_lyrics_offset(id, body.offset_ms).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_track_waveform(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Response, BackendError> {
+    if !rytm_core::is_valid_waveform_track_id(&id) {
+        return Err(BackendError::bad_request("invalid track id"));
+    }
+    let mut update = state.backend.track_waveform(id).await?;
+    if let Some(ref mut payload) = update {
+        payload.sanitize_for_wire();
+    }
+    let mut response = (StatusCode::OK, Json(update)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]

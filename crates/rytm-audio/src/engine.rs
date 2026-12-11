@@ -19,7 +19,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::{Mutex, RwLock};
 use rytm_core::{
     AudioDeviceInfo, EqSettings, LoudnessMeterSnapshot, PlaybackStatus, SignalPath, SignalStage,
-    VideoSyncFrame,
+    TrackWaveformMap, VideoSyncFrame,
 };
 
 use crate::AudioError;
@@ -30,7 +30,8 @@ use crate::dsp::EqProcessor;
 use crate::fft::SpectrumAnalyzer;
 use crate::gapless::{
     GaplessController, GaplessPromotion, PullResult, RingBuffer, SourceTap,
-    ring_samples_for_crossfade, spawn_standby_predecoder_with_error_hook,
+    invoke_waveform_callback, ring_samples_for_crossfade,
+    spawn_standby_predecoder_with_error_hook,
 };
 use crate::meter::{LoudnessMeter, METER_TAP_LABEL, MeterTelemetry};
 use crate::time_stretch::WsolaTimeStretcher;
@@ -191,6 +192,20 @@ pub enum MediaSeekResult {
     Stopped,
     MediaMismatch,
 }
+
+/// Incremental live waveform snapshot captured on the decoder thread for an
+/// active playback session (`capture_epoch`).
+#[derive(Debug, Clone)]
+pub struct LiveWaveformSnapshot {
+    pub track_id: Option<String>,
+    pub capture_epoch: u64,
+    pub revision: u32,
+    pub map: TrackWaveformMap,
+}
+
+/// Callback invoked on decoder threads (throttled to at most once every 250 ms)
+/// whenever the active track's captured waveform advances.
+pub type WaveformCallback = Arc<dyn Fn(LiveWaveformSnapshot) + Send + Sync>;
 
 /// A consistent snapshot of the engine state.
 #[derive(Debug, Clone, PartialEq)]
@@ -532,6 +547,9 @@ struct Inner {
     viz_ring: RingBuffer,
     analyzer: Mutex<SpectrumAnalyzer>,
     viz_scratch: Mutex<Vec<f32>>,
+    waveform_capture_epoch: Arc<AtomicU64>,
+    waveform_callback: Arc<RwLock<Option<WaveformCallback>>>,
+    active_waveform_track_id: RwLock<Option<String>>,
     // Live streams (dropped on switch or engine drop).
     stream: Mutex<Option<cpal::Stream>>,
     exclusive_stream: Mutex<Option<ExclusiveStreamHandle>>,
@@ -1111,7 +1129,7 @@ fn decoder_thread(
         }
     };
 
-    {
+    let decoded_duration = {
         let pipe = inner.pipeline.lock();
         if !pipe
             .gapless
@@ -1164,6 +1182,10 @@ fn decoder_thread(
         } else {
             *codec_guard = src_codec;
         }
+        duration
+    };
+    if decoded_duration > 0 {
+        tap.set_waveform_duration_hint(decoded_duration);
     }
 
     let chunk = (output_rate as usize * STEREO * DECODER_CHUNK_MS / 1_000).max(STEREO * 2);
@@ -1174,18 +1196,34 @@ fn decoder_thread(
         if tap.is_cancelled() || inner.generation.load(Ordering::Acquire) != my_generation {
             break;
         }
+        if inner.waveform_callback.read().is_some()
+            && let Some(snap) = tap.poll_waveform_callback_snapshot()
+        {
+            invoke_waveform_callback(&inner.waveform_callback, snap);
+        }
         let seek = tap.seek_req.lock().take();
         if let Some(ms) = seek {
             tap.eof.store(false, Ordering::Release);
-            if let Err(e) = decoded.seek_ms(ms) {
-                tracing::warn!(error = %e, "seek failed");
-                let pipe = inner.pipeline.lock();
-                if pipe
-                    .gapless
-                    .active()
-                    .is_some_and(|active| Arc::ptr_eq(active, &tap))
-                {
-                    inner.set_error(format!("seek: {e}"));
+            if ms > 0 {
+                tap.freeze_waveform_prefix();
+            }
+            match decoded.seek_ms(ms) {
+                Ok(()) => {
+                    if ms == 0 {
+                        let hint = tap.effective_duration_hint_ms();
+                        tap.reset_waveform(output_rate, hint);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "seek failed");
+                    let pipe = inner.pipeline.lock();
+                    if pipe
+                        .gapless
+                        .active()
+                        .is_some_and(|active| Arc::ptr_eq(active, &tap))
+                    {
+                        inner.set_error(format!("seek: {e}"));
+                    }
                 }
             }
         }
@@ -1237,12 +1275,24 @@ fn decoder_thread(
             tap.notify_pump();
             continue;
         }
-        tap.ring.push(&scratch[..read]);
+        let pushed = tap.ring.push(&scratch[..read]);
+        let aligned = pushed & !1;
+        let has_cb = inner.waveform_callback.read().is_some();
+        let maybe_snap = if aligned > 0 {
+            tap.push_waveform_samples(&scratch[..aligned], has_cb)
+        } else {
+            None
+        };
         if status == STATUS_LOADING && (tap.ring.len() >= prefill || decoded.is_eof()) {
             tap.ready.store(true, Ordering::Release);
             drop(seek_req);
             inner.finish_loading(&tap);
             tap.notify_pump();
+        } else {
+            drop(seek_req);
+        }
+        if let Some(snap) = maybe_snap {
+            invoke_waveform_callback(&inner.waveform_callback, snap);
         }
     }
 }
@@ -1583,6 +1633,7 @@ impl AudioEngine {
         } else {
             "Shared Output"
         };
+        let waveform_capture_epoch = Arc::new(AtomicU64::new(0));
 
         let inner = Arc::new(Inner {
             volume_bits: AtomicU32::new(f32_bits(DEFAULT_VOLUME)),
@@ -1637,7 +1688,9 @@ impl AudioEngine {
             wasapi_exclusive_active: AtomicBool::new(false),
             pipeline: Mutex::new(PlaybackPipeline {
                 adapter: RateAdapter::new(),
-                gapless: GaplessController::new(),
+                gapless: GaplessController::with_capture_epoch_counter(Arc::clone(
+                    &waveform_capture_epoch,
+                )),
             }),
             eq_proc: Mutex::new(initial_proc),
             meter: Mutex::new(LoudnessMeter::new(DEFAULT_RATE)),
@@ -1645,6 +1698,9 @@ impl AudioEngine {
             viz_ring: RingBuffer::new(VIZ_RING_SAMPLES),
             analyzer: Mutex::new(SpectrumAnalyzer::new(DEFAULT_RATE)),
             viz_scratch: Mutex::new(vec![0.0; 4_096]),
+            waveform_capture_epoch,
+            waveform_callback: Arc::new(RwLock::new(None)),
+            active_waveform_track_id: RwLock::new(None),
             stream: Mutex::new(None),
             exclusive_stream: Mutex::new(None),
         });
@@ -1687,7 +1743,18 @@ impl AudioEngine {
             codec_info
         };
         let media_id = self.inner.active_media_id.read().clone();
+        let waveform_track_id = self
+            .inner
+            .active_waveform_track_id
+            .read()
+            .clone()
+            .or_else(|| media_id.clone());
         let lkfs = self.inner.telemetry.snapshot().track_lkfs;
+        let capture_epoch = self
+            .inner
+            .waveform_capture_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
         let tap = SourceTap::new_with_input(
             ring_samples,
             duration_hint_ms,
@@ -1697,7 +1764,10 @@ impl AudioEngine {
             generation_id,
             true,
             Some(source.clone()),
+            output_rate,
+            capture_epoch,
         );
+        tap.set_waveform_track_id(waveform_track_id);
 
         {
             let mut pipe = self.inner.pipeline.lock();
@@ -1765,11 +1835,14 @@ impl AudioEngine {
             duration_hint_ms,
             label,
             track_lkfs,
-            media_id,
+            media_id.clone(),
             sb_gen,
             false,
             Some(source.clone()),
+            output_rate,
+            0,
         );
+        tap.set_waveform_track_id(media_id);
         self.start_standby(&mut pipe, tap, source, output_rate)
     }
 
@@ -1807,6 +1880,7 @@ impl AudioEngine {
                     inner.report_active_tap_error(tap, message);
                 }
             })),
+            Some(Arc::clone(&self.inner.waveform_callback)),
         );
         if result.is_err() {
             pipe.gapless.cancel_next();
@@ -1849,6 +1923,12 @@ impl AudioEngine {
             if let Some(ref id) = last.media_id {
                 *self.inner.active_media_id.write() = Some(id.clone());
             }
+            let promoted_wf_tid = pipe
+                .gapless
+                .active()
+                .and_then(|t| t.waveform_track_id())
+                .or_else(|| last.media_id.clone());
+            *self.inner.active_waveform_track_id.write() = promoted_wf_tid;
             if last.duration_ms > 0 {
                 self.inner
                     .decoded_duration_ms
@@ -1950,6 +2030,7 @@ impl AudioEngine {
         self.inner.gain_has_audio.store(false, Ordering::Release);
         self.inner.sync_epoch.fetch_add(1, Ordering::AcqRel);
         *self.inner.active_media_id.write() = None;
+        *self.inner.active_waveform_track_id.write() = None;
         *self.inner.active_decoder_desc.write() = None;
         *self.inner.codec_info.write() = "Idle".to_string();
         *self.inner.error.lock() = None;
@@ -1994,6 +2075,15 @@ impl AudioEngine {
             pipe.gapless.on_seek();
             if let Some(req) = seek_req.as_deref_mut() {
                 *req = Some(pos_ms);
+            }
+            if let Some(act) = tap.as_ref() {
+                if pos_ms == 0 {
+                    let hint = act.effective_duration_hint_ms();
+                    let rate = self.inner.output_rate.load(Ordering::Relaxed).max(8_000);
+                    act.reset_waveform(rate, hint);
+                } else {
+                    act.freeze_waveform_prefix();
+                }
             }
             self.inner.seek_base_ms.store(pos_ms, Ordering::Relaxed);
             self.inner
@@ -2613,6 +2703,16 @@ impl AudioEngine {
             && let Some(previous) = active
             && let Some(source) = previous.input.clone()
         {
+            let prev_snapshot = if position > 0 {
+                previous.freeze_waveform_prefix();
+                Some(previous.live_waveform_snapshot())
+            } else {
+                None
+            };
+            let capture_epoch = inner
+                .waveform_capture_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
             let tap = SourceTap::new_with_input(
                 ring_samples,
                 previous.duration_hint_ms,
@@ -2622,7 +2722,17 @@ impl AudioEngine {
                 generation,
                 true,
                 Some(source.clone()),
+                new_rate,
+                capture_epoch,
             );
+            tap.set_waveform_track_id(
+                previous
+                    .waveform_track_id()
+                    .or_else(|| previous.media_id.clone()),
+            );
+            if let Some(snap) = prev_snapshot {
+                tap.set_frozen_waveform_override(snap.revision, snap.map);
+            }
             *inner.codec_info.write() = tap.input_label.clone();
             pipe.gapless.set_active(Some(Arc::clone(&tap)));
             if let Err(error) = self.spawn_active_decoder(tap, source, new_rate, position) {
@@ -2644,6 +2754,13 @@ impl AudioEngine {
                 standby_generation,
                 false,
                 Some(source.clone()),
+                new_rate,
+                0,
+            );
+            tap.set_waveform_track_id(
+                previous
+                    .waveform_track_id()
+                    .or_else(|| previous.media_id.clone()),
             );
             if let Err(error) = self.start_standby(&mut pipe, tap, source, new_rate) {
                 tracing::warn!(%error, "could not rebuild the standby audio decoder");
@@ -2698,6 +2815,42 @@ impl AudioEngine {
             analyzer.analyze(&scratch[..n]);
         }
         analyzer.spectrum()
+    }
+
+    /// Latest live waveform capture snapshot for the currently active source.
+    ///
+    /// Returns `None` when stopped/idle. Computed strictly from the decoder
+    /// thread's pre-EQ/pre-volume accumulator, never blocking the audio callback.
+    pub fn live_waveform_snapshot(&self) -> Option<LiveWaveformSnapshot> {
+        let active_tap = {
+            let pipe = self.inner.pipeline.lock();
+            pipe.gapless.active().cloned()
+        }?;
+        Some(active_tap.live_waveform_snapshot())
+    }
+
+    /// Register (or clear) a callback invoked from decoder threads at most once
+    /// every 250 ms whenever the active source's captured waveform advances.
+    pub fn set_waveform_callback(&self, cb: Option<Arc<dyn Fn(LiveWaveformSnapshot) + Send + Sync>>) {
+        *self.inner.waveform_callback.write() = cb;
+    }
+
+    /// Stamp the active source (and future `play_source` calls) with the exact
+    /// waveform `track_id` used to guard live snapshot delivery across races.
+    pub fn set_active_waveform_track_id(&self, track_id: Option<String>) {
+        *self.inner.active_waveform_track_id.write() = track_id.clone();
+        let pipe = self.inner.pipeline.lock();
+        if let Some(active) = pipe.gapless.active() {
+            active.set_waveform_track_id(track_id);
+        }
+    }
+
+    /// Stamp the queued gapless standby source with its waveform `track_id`.
+    pub fn set_standby_waveform_track_id(&self, track_id: Option<String>) {
+        let pipe = self.inner.pipeline.lock();
+        if let Some(standby) = pipe.gapless.standby() {
+            standby.set_waveform_track_id(track_id);
+        }
     }
 
     /// The output sample rate the engine decodes for.
@@ -4327,5 +4480,227 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_waveform_capture_populates_snapshot_and_invokes_throttled_callback() {
+        let engine = manually_clocked_engine();
+        assert!(engine.live_waveform_snapshot().is_none());
+
+        let path = temp_wav("live_waveform_basic.wav", );
+        let rate = engine.output_sample_rate();
+        {
+            let frames = rate as usize * 2;
+            let mut pcm = Vec::with_capacity(frames * 4);
+            for i in 0..frames {
+                let t = i as f32 / rate as f32;
+                let low = (std::f32::consts::TAU * 80.0 * t).sin() * 0.25;
+                let mid = (std::f32::consts::TAU * 1_000.0 * t).sin() * 0.25;
+                let high = (std::f32::consts::TAU * 6_000.0 * t).sin() * 0.20;
+                let l = ((low + mid + high) * 32_767.0) as i16;
+                let r = ((low + mid * 0.8 + high) * 32_767.0) as i16;
+                pcm.extend_from_slice(&l.to_le_bytes());
+                pcm.extend_from_slice(&r.to_le_bytes());
+            }
+            let mut file = std::fs::File::create(&path).unwrap();
+            let data_len = pcm.len() as u32;
+            file.write_all(b"RIFF").unwrap();
+            file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
+            file.write_all(b"WAVEfmt ").unwrap();
+            file.write_all(&16_u32.to_le_bytes()).unwrap();
+            file.write_all(&1_u16.to_le_bytes()).unwrap();
+            file.write_all(&2_u16.to_le_bytes()).unwrap();
+            file.write_all(&rate.to_le_bytes()).unwrap();
+            file.write_all(&(rate * 4).to_le_bytes()).unwrap();
+            file.write_all(&4_u16.to_le_bytes()).unwrap();
+            file.write_all(&16_u16.to_le_bytes()).unwrap();
+            file.write_all(b"data").unwrap();
+            file.write_all(&data_len.to_le_bytes()).unwrap();
+            file.write_all(&pcm).unwrap();
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<LiveWaveformSnapshot>::new()));
+        let ev_clone = Arc::clone(&events);
+        engine.set_waveform_callback(Some(Arc::new(move |snap| {
+            ev_clone.lock().push(snap);
+        })));
+
+        engine
+            .play_source(AudioInput::File(path.clone()), 2_000, "wav".into())
+            .expect("play");
+        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while events.lock().is_empty() {
+            assert!(Instant::now() < deadline, "expected initial waveform callback from t=0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        render_until(&engine, || {
+            engine
+                .live_waveform_snapshot()
+                .is_some_and(|s| s.map.covered_ms >= 1_800)
+        });
+
+        let snap = engine.live_waveform_snapshot().expect("active snapshot");
+        assert!(snap.capture_epoch >= 1);
+        assert!(snap.revision >= 1);
+        assert_eq!(snap.revision, snap.map.revision);
+        assert!(snap.map.duration_ms >= 1_900);
+        assert!(snap.map.covered_ms >= 1_800);
+        assert!(!snap.map.peaks.is_empty());
+        assert_eq!(snap.map.low.len(), snap.map.peaks.len());
+        assert_eq!(snap.map.mid.len(), snap.map.peaks.len());
+        assert_eq!(snap.map.high.len(), snap.map.peaks.len());
+        assert_eq!(snap.map.vocal.len(), snap.map.peaks.len());
+        assert!(snap.map.peaks.iter().any(|&v| v > 0));
+        assert!(snap.map.low.iter().any(|&v| v > 0));
+        assert!(snap.map.mid.iter().any(|&v| v > 0));
+        assert!(snap.map.high.iter().any(|&v| v > 0));
+        assert!(snap.map.vocal.iter().any(|&v| v > 0));
+
+        let recorded = events.lock();
+        assert!(!recorded.is_empty());
+        for pair in recorded.windows(2) {
+            assert_eq!(pair[0].capture_epoch, pair[1].capture_epoch);
+            assert!(pair[1].revision > pair[0].revision);
+            assert!(pair[1].map.covered_ms > pair[0].map.covered_ms);
+        }
+        drop(recorded);
+
+        engine.stop();
+        assert!(engine.live_waveform_snapshot().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_waveform_freeze_on_nonzero_seek_and_reset_on_zero_seek() {
+        let engine = manually_clocked_engine();
+        let path = test_wav(&engine, "live_waveform_seek.wav", 4.0);
+        engine
+            .play_source(AudioInput::File(path.clone()), 4_000, "wav".into())
+            .expect("play");
+        assert!(wait_for_status(&engine, PlaybackStatus::Playing, Duration::from_secs(3)));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pre_seek = loop {
+            if let Some(s) = engine.live_waveform_snapshot()
+                && s.map.covered_ms >= 500
+            {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "never captured initial prefix");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        engine.seek_ms(2_000);
+        let mut out = vec![0.0_f32; 2_048];
+        for _ in 0..8 {
+            let _ = render_stereo(&engine.inner, &mut out);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let after_nonzero = engine.live_waveform_snapshot().expect("snapshot after nonzero seek");
+        assert_eq!(after_nonzero.capture_epoch, pre_seek.capture_epoch);
+        assert!(after_nonzero.revision >= pre_seek.revision);
+        assert!(
+            after_nonzero.map.covered_ms >= pre_seek.map.covered_ms,
+            "nonzero seek must preserve captured prefix"
+        );
+        let frozen_covered = after_nonzero.map.covered_ms;
+        let frozen_peaks = after_nonzero.map.peaks.clone();
+        std::thread::sleep(Duration::from_millis(30));
+        let settled_nonzero = engine.live_waveform_snapshot().expect("settled snapshot");
+        assert_eq!(settled_nonzero.map.covered_ms, frozen_covered);
+        assert_eq!(settled_nonzero.map.peaks, frozen_peaks);
+
+        engine.pause();
+        engine.seek_ms(0);
+        let reset_snap = engine.live_waveform_snapshot().expect("snapshot after zero seek");
+        assert_eq!(reset_snap.capture_epoch, pre_seek.capture_epoch);
+        assert!(reset_snap.revision > settled_nonzero.revision);
+        assert_eq!(reset_snap.map.covered_ms, 0);
+        assert!(reset_snap.map.peaks.is_empty());
+
+        engine.resume();
+        let repop_deadline = Instant::now() + Duration::from_secs(3);
+        let repopulated = loop {
+            if let Some(s) = engine.live_waveform_snapshot()
+                && s.map.covered_ms >= 200
+                && !s.map.peaks.is_empty()
+            {
+                break s;
+            }
+            assert!(Instant::now() < repop_deadline, "accumulator did not restart after seek(0)");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(repopulated.revision > reset_snap.revision);
+
+        engine.stop();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_waveform_gapless_promotion_carries_pre_captured_bins_and_bumps_epoch() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "live_wf_gapless_1.wav", 0.25);
+        let second = test_wav(&engine, "live_wf_gapless_2.wav", 2.0);
+
+        let cb_events = Arc::new(Mutex::new(Vec::<LiveWaveformSnapshot>::new()));
+        let cb_clone = Arc::clone(&cb_events);
+        engine.set_waveform_callback(Some(Arc::new(move |snap| {
+            cb_clone.lock().push(snap);
+        })));
+
+        engine.set_active_waveform_track_id(Some("first".into()));
+        stage_gapless_tracks(&engine, &first, AudioInput::File(second.clone()));
+
+        let snap_1 = engine.live_waveform_snapshot().expect("track 1 snapshot");
+        assert_eq!(snap_1.track_id.as_deref(), Some("first"));
+        assert!(snap_1.capture_epoch >= 1);
+        assert!(
+            cb_events
+                .lock()
+                .iter()
+                .all(|e| e.capture_epoch == snap_1.capture_epoch && e.track_id.as_deref() == Some("first")),
+            "standby predecode must not emit callbacks for track 2 before promotion"
+        );
+
+        render_until(&engine, || {
+            engine
+                .drain_promotions()
+                .iter()
+                .any(|p| p.media_id.as_deref() == Some("second"))
+        });
+
+        let snap_2 = engine.live_waveform_snapshot().expect("promoted track 2 snapshot");
+        assert_eq!(snap_2.track_id.as_deref(), Some("second"));
+        assert!(
+            snap_2.capture_epoch > snap_1.capture_epoch,
+            "promotion must bump capture_epoch ({} -> {})",
+            snap_1.capture_epoch,
+            snap_2.capture_epoch
+        );
+        assert!(
+            snap_2.map.covered_ms > 0 && !snap_2.map.peaks.is_empty(),
+            "promoted track 2 must immediately carry pre-captured waveform bins"
+        );
+
+        let cb_deadline = Instant::now() + Duration::from_secs(2);
+        while !cb_events
+            .lock()
+            .iter()
+            .any(|e| e.capture_epoch == snap_2.capture_epoch && !e.map.peaks.is_empty())
+        {
+            assert!(
+                Instant::now() < cb_deadline,
+                "promoted track 2 never emitted waveform callback"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        engine.stop();
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
     }
 }

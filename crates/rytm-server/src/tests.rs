@@ -2182,3 +2182,161 @@ async fn player_next_under_repeat_one_advances_multi_track_and_restarts_single_t
     assert_eq!(body["queue"]["current_index"], 0);
     assert_eq!(body["status"]["state"], "playing");
 }
+
+// ---------------------------------------------------------------------------------------
+// Track waveform endpoint & waveform_fx_mode settings
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn track_waveform_requires_auth() {
+    let app = app();
+
+    let (status, bytes) = call(&app, get("/api/tracks/demo/waveform")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(&bytes[..], br#"{"error":"unauthorized"}"#);
+}
+
+#[tokio::test]
+async fn track_waveform_known_local_and_missing_contract() {
+    let app = app();
+
+    let response = call_full(&app, get_auth("/api/tracks/t1/waveform")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body reads");
+    let update: rytm_core::WaveformUpdate =
+        serde_json::from_slice(&bytes).expect("valid WaveformUpdate json");
+    assert_eq!(update.track_id, "t1");
+    assert_eq!(update.map.version, rytm_core::WAVEFORM_VERSION);
+    assert_eq!(update.map.duration_ms, 184_000);
+    assert_eq!(update.map.covered_ms, 184_000);
+    assert!(update.map.is_complete);
+    assert_eq!(update.map.peaks.len(), 120);
+    assert_eq!(update.map.low.len(), 120);
+    assert_eq!(update.map.mid.len(), 120);
+    assert_eq!(update.map.high.len(), 120);
+    assert_eq!(update.map.vocal.len(), 120);
+    assert_eq!(update.map.bpm, Some(128.0));
+    assert!(!update.map.beat_times_ms.is_empty());
+    assert!(
+        update
+            .map
+            .beat_times_ms
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+    );
+    let kinds: Vec<rytm_core::WaveformSectionKind> =
+        update.map.sections.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            rytm_core::WaveformSectionKind::Intro,
+            rytm_core::WaveformSectionKind::Verse,
+            rytm_core::WaveformSectionKind::Chorus,
+            rytm_core::WaveformSectionKind::Drop,
+            rytm_core::WaveformSectionKind::Outro,
+        ]
+    );
+    assert!(update.map.peak_drop_ms.is_some_and(|ms| ms <= update.map.duration_ms));
+    assert!(update.map.climax_ms.is_some_and(|ms| ms <= update.map.duration_ms));
+    assert!(
+        update
+            .map
+            .dynamic_range_db
+            .is_some_and(|db| db.is_finite() && (0.0..=60.0).contains(&db))
+    );
+
+    let (_, repeat_bytes) = call(&app, get_auth("/api/tracks/t1/waveform")).await;
+    let repeat_update: rytm_core::WaveformUpdate =
+        serde_json::from_slice(&repeat_bytes).expect("deterministic repeat json");
+    assert_eq!(repeat_update, update);
+
+    let local_res = call_full(&app, get_auth("/api/tracks/local:sample_1.wav/waveform")).await;
+    assert_eq!(local_res.status(), StatusCode::OK);
+    assert_eq!(
+        local_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let local_bytes = axum::body::to_bytes(local_res.into_body(), 1 << 20)
+        .await
+        .expect("local body reads");
+    let local_update: rytm_core::WaveformUpdate =
+        serde_json::from_slice(&local_bytes).expect("valid local WaveformUpdate");
+    assert_eq!(local_update.track_id, "local:sample_1.wav");
+    assert_eq!(local_update.map.peaks.len(), 120);
+    assert_eq!(local_update.map.bpm, Some(128.0));
+
+    let missing_res = call_full(&app, get_auth("/api/tracks/missing-track/waveform")).await;
+    assert_eq!(missing_res.status(), StatusCode::OK);
+    assert_eq!(
+        missing_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let missing_bytes = axum::body::to_bytes(missing_res.into_body(), 1 << 20)
+        .await
+        .expect("missing body reads");
+    assert_eq!(json_body(&missing_bytes), Value::Null);
+}
+
+#[tokio::test]
+async fn track_waveform_rejects_malformed_ids() {
+    let app = app();
+    let oversized = format!("/api/tracks/{}/waveform", "a".repeat(129));
+
+    for uri in [
+        "/api/tracks/../waveform",
+        "/api/tracks/a..b/waveform",
+        "/api/tracks/bad%0Aid/waveform",
+        "/api/tracks/bad%20id/waveform",
+        "/api/tracks/bad%2Fid/waveform",
+        "/api/tracks/bad%5Cid/waveform",
+        oversized.as_str(),
+    ] {
+        let (status, bytes) = call(&app, get_auth(uri)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+        assert!(
+            json_body(&bytes)["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("invalid track id"),
+            "unexpected error body for {uri}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_roundtrip_waveform_fx_mode() {
+    let app = app();
+
+    let (status, bytes) = call(&app, get_auth("/api/settings")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["waveform_fx_mode"], "dynamic");
+
+    for (mode, expected) in [
+        (rytm_core::WaveformFxMode::Subtle, "subtle"),
+        (rytm_core::WaveformFxMode::Off, "off"),
+        (rytm_core::WaveformFxMode::Dynamic, "dynamic"),
+    ] {
+        let cfg = rytm_core::AppConfig {
+            waveform_fx_mode: mode,
+            ..Default::default()
+        };
+        let (status, bytes) = call(
+            &app,
+            put_json("/api/settings", &serde_json::to_value(&cfg).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&bytes)["waveform_fx_mode"], expected);
+
+        let (status, bytes) = call(&app, get_auth("/api/settings")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&bytes)["waveform_fx_mode"], expected);
+    }
+}

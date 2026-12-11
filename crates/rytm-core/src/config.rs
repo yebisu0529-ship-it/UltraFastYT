@@ -217,7 +217,9 @@ pub fn resolve_config_dir(portable: bool) -> Result<PathBuf, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{normalize_theme_id, CustomThemeConfig, EqSettings, CANONICAL_THEMES};
+    use crate::types::{
+        normalize_theme_id, CustomThemeConfig, EqSettings, WaveformFxMode, CANONICAL_THEMES,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -363,6 +365,7 @@ bass_boost = 0.0
         assert_eq!(cfg.custom_theme.accent_secondary_hex, None);
         assert_eq!(cfg.custom_theme.canvas_hex, None);
         assert_eq!(cfg.custom_theme.custom_css, None);
+        assert_eq!(cfg.waveform_fx_mode, WaveformFxMode::Dynamic);
     }
 
     #[test]

@@ -1,21 +1,26 @@
+use std::sync::Arc;
+
 use gpui::{
     Anchor, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PaintQuad, ParentElement, Pixels, StatefulInteractiveElement, Styled, StyledImage,
-    Window, anchored, canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder as _, px, rgb, size,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PaintQuad, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    StyledImage, Window, anchored, canvas, deferred, div, fill, img, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px, relative, rgb, size,
 };
 use gpui_component::tooltip::Tooltip;
-use rytm_core::{AppAxis, PlaybackSnapshot, PlaybackStatus, RepeatMode, SponsorSegment, Track};
+use rytm_core::{
+    AppAxis, PlaybackSnapshot, PlaybackStatus, RepeatMode, SponsorSegment, Track, WaveformFxMode,
+    WaveformSectionKind,
+};
 use rytm_server::EnqueueRequest;
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, loading},
+    components::{SHORTCUT_CONTEXT, loading, waveform},
     http_client::sized_cover_url,
-    i18n::Text,
+    i18n::{Locale, Text},
     icons::{IconName, icon},
-    state::{MusicView, PlaybackCommand},
+    state::{IndexedWaveform, MusicView, PlaybackCommand},
     theme::{RytmThemePalette, mix_accent},
 };
 
@@ -121,9 +126,253 @@ fn thumb_center_x(ratio: f32, canvas_w: f32, thumb_d: f32) -> Option<f32> {
     Some((clamped_ratio * canvas_w).clamp(half, canvas_w - half))
 }
 
+const MAX_SCRUB_BARS: usize = 140;
+const CLIMAX_MAGNET_PX: f32 = 6.0;
+const DROP_APPROACH_WINDOW_MS: u64 = 15_000;
+
+#[derive(Default)]
+struct DockScrubState {
+    canvas_w: f32,
+    alt_held: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrubBarSample {
+    amp: f32,
+    low: f32,
+    mid: f32,
+    high: f32,
+    is_measured: bool,
+    is_climax: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ScrubHoverPreview {
+    target_ms: u64,
+    display_ratio: f32,
+    time_label: String,
+    section_kind: Option<WaveformSectionKind>,
+    section_label: Option<&'static str>,
+    snapped_to_climax: bool,
+}
+
+fn is_climax_section(kind: WaveformSectionKind) -> bool {
+    matches!(
+        kind,
+        WaveformSectionKind::Chorus | WaveformSectionKind::Drop
+    )
+}
+
+fn active_track_waveform(app: &UltraFastApp) -> Option<&Arc<IndexedWaveform>> {
+    let track_id = app.store.playback.current_track.as_ref()?.id.as_str();
+    app.store
+        .waveform
+        .as_ref()
+        .filter(|wf| wf.track_id == track_id)
+}
+
+fn scrub_bar_count(canvas_w: f32) -> usize {
+    if !canvas_w.is_finite() || canvas_w <= 2.0 {
+        return 0;
+    }
+    let max_fit = (canvas_w / 2.2).floor().max(1.0) as usize;
+    ((canvas_w / 4.0).floor() as usize)
+        .min(MAX_SCRUB_BARS)
+        .min(max_fit)
+        .max(1)
+}
+
+fn ghost_waveform_amp(frac: f32) -> f32 {
+    let u = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let slow = 0.5 + 0.5 * (u * 13.5 + 0.6).sin();
+    let mid = 0.5 + 0.5 * (u * 31.0 + 1.4).cos();
+    let detail = 0.5 + 0.5 * (u * 67.0 + 2.3).sin();
+    (0.20 + slow * 0.24 + mid * 0.14 + detail * 0.08).clamp(0.18, 0.72)
+}
+
+fn sample_scrub_bar(
+    wf: Option<&IndexedWaveform>,
+    bar_idx: usize,
+    bar_count: usize,
+    dur_ms: u64,
+) -> ScrubBarSample {
+    if bar_count == 0 {
+        return ScrubBarSample {
+            amp: 0.25,
+            low: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            is_measured: false,
+            is_climax: false,
+        };
+    }
+
+    let frac = ((bar_idx as f32 + 0.5) / bar_count as f32).clamp(0.0, 1.0);
+    let effective_dur = if dur_ms > 0 {
+        dur_ms
+    } else {
+        wf.map_or(0, |w| w.map.duration_ms.max(w.map.covered_ms))
+    };
+
+    if let Some(wf) = wf
+        && effective_dur > 0
+        && !wf.map.peaks.is_empty()
+        && wf.map.covered_ms > 0
+    {
+        let bar_ms = ((frac as f64) * (effective_dur as f64)).round() as u64;
+        if bar_ms <= wf.map.covered_ms
+            && let Some((c_peak, c_low, c_mid, c_high, _)) = wf.sample_channels(bar_ms)
+        {
+            let t0 = (((bar_idx as f64) / (bar_count as f64)) * (effective_dur as f64))
+                .round()
+                .clamp(0.0, wf.map.covered_ms as f64) as u64;
+            let t1 = (((bar_idx as f64 + 1.0) / (bar_count as f64)) * (effective_dur as f64))
+                .round()
+                .clamp(0.0, wf.map.covered_ms as f64) as u64;
+
+            let mut best = (c_peak, c_low, c_mid, c_high);
+            for probe_ms in [t0, t1] {
+                if let Some((p, l, m, h, _)) = wf.sample_channels(probe_ms)
+                    && p > best.0
+                {
+                    best = (p, l, m, h);
+                }
+            }
+            let is_climax = wf
+                .section_at(bar_ms)
+                .is_some_and(|s| is_climax_section(s.kind));
+            return ScrubBarSample {
+                amp: best.0.clamp(0.0, 1.0),
+                low: best.1.clamp(0.0, 1.0),
+                mid: best.2.clamp(0.0, 1.0),
+                high: best.3.clamp(0.0, 1.0),
+                is_measured: true,
+                is_climax,
+            };
+        }
+    }
+
+    ScrubBarSample {
+        amp: ghost_waveform_amp(frac),
+        low: 0.0,
+        mid: 0.0,
+        high: 0.0,
+        is_measured: false,
+        is_climax: false,
+    }
+}
+
+fn snap_climax_seek_ms(
+    wf: Option<&IndexedWaveform>,
+    raw_ratio: f32,
+    canvas_w: f32,
+    dur_ms: u64,
+    alt_held: bool,
+) -> (u64, Option<f32>) {
+    let ratio = if raw_ratio.is_finite() {
+        raw_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if dur_ms == 0 {
+        return (0, None);
+    }
+    let raw_ms = ((ratio as f64) * (dur_ms as f64)).round() as u64;
+    if alt_held || !canvas_w.is_finite() || canvas_w <= 1.0 {
+        return (raw_ms, None);
+    }
+    let Some(wf) = wf else {
+        return (raw_ms, None);
+    };
+
+    let mut best: Option<(f32, u64, f32)> = None;
+    for sec in &wf.sections {
+        if !is_climax_section(sec.kind) || sec.start_ms > dur_ms {
+            continue;
+        }
+        let sec_frac = (sec.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+        let dist_px = ((ratio - sec_frac) * canvas_w).abs();
+        if dist_px <= CLIMAX_MAGNET_PX && best.is_none_or(|(best_d, _, _)| dist_px < best_d) {
+            best = Some((dist_px, sec.start_ms, sec_frac));
+        }
+    }
+
+    if let Some((_, sec_ms, sec_frac)) = best {
+        (sec_ms, Some(sec_frac))
+    } else {
+        (raw_ms, None)
+    }
+}
+
+fn active_scrub_hover_ratio(
+    hover_ratio: Option<f32>,
+    window_hovered: bool,
+    dragging: bool,
+) -> Option<f32> {
+    if window_hovered || dragging {
+        hover_ratio
+    } else {
+        None
+    }
+}
+
+fn resolve_scrub_hover_preview(
+    wf: Option<&IndexedWaveform>,
+    hover_ratio: f32,
+    canvas_w: f32,
+    dur_ms: u64,
+    ja: bool,
+    alt_held: bool,
+) -> Option<ScrubHoverPreview> {
+    if dur_ms == 0 || !hover_ratio.is_finite() {
+        return None;
+    }
+    let clamped_ratio = hover_ratio.clamp(0.0, 1.0);
+    let (target_ms, snapped_ratio) =
+        snap_climax_seek_ms(wf, clamped_ratio, canvas_w, dur_ms, alt_held);
+    let section = wf.and_then(|w| w.section_at(target_ms));
+    let section_kind = section.map(|s| s.kind);
+    let section_label = section_kind.map(|k| waveform::section_label(k, ja));
+    Some(ScrubHoverPreview {
+        target_ms,
+        display_ratio: snapped_ratio.unwrap_or(clamped_ratio),
+        time_label: format_mmss(target_ms),
+        section_kind,
+        section_label,
+        snapped_to_climax: snapped_ratio.is_some(),
+    })
+}
+
+fn play_halo_metrics(playing: bool, fx_mode: WaveformFxMode, beat_pulse: f32) -> (f32, f32) {
+    if !playing || fx_mode == WaveformFxMode::Off {
+        return (0.0, 0.0);
+    }
+    let pulse = if beat_pulse.is_finite() {
+        beat_pulse.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if pulse <= 0.005 {
+        return (0.0, 0.0);
+    }
+    let effective = match fx_mode {
+        WaveformFxMode::Dynamic => pulse,
+        WaveformFxMode::Subtle => pulse.min(0.35),
+        WaveformFxMode::Off => 0.0,
+    };
+    let expand_px = 1.0 + effective * 4.5;
+    let alpha = (effective * 0.32).clamp(0.0, 0.32);
+    (expand_px, alpha)
+}
+
 fn render_scrub_canvas(
     app: &UltraFastApp,
     palette: &RytmThemePalette,
+    scrub_state: gpui::Entity<DockScrubState>,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let pos_ms = app.store.playback_position_ms();
@@ -137,36 +386,26 @@ fn render_scrub_canvas(
             .ab_a_ms
             .map(|a| (a, app.store.ab_b_ms.unwrap_or(a)))
     });
+    let wf = active_track_waveform(app).cloned();
+    let palette_copy = *palette;
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let rail_bg = rgb(palette.border);
     let buf_bg = rgb(palette.secondary_text).alpha(0.32);
-    let wave_idle = rgb(palette.muted_text).alpha(0.28);
+    let ghost_unplayed = rgb(palette.muted_text).alpha(0.26);
     let fg = rgb(palette.foreground);
     let is_playing = app.store.playback.status == PlaybackStatus::Playing;
     let is_loading = app.store.playback.status == PlaybackStatus::Loading;
     let anim_phase = app.store.anim_phase;
-    let spectrum_peak = app.store.spectrum.peak;
-    let media_seed: u64 = app
-        .store
-        .playback
-        .current_track
-        .as_ref()
-        .map(|t| {
-            t.id.as_bytes()
-                .iter()
-                .fold(17u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64))
-        })
-        .or_else(|| {
-            app.store.playback.current_video.as_ref().map(|v| {
-                v.id.as_bytes()
-                    .iter()
-                    .fold(29u64, |acc, b| acc.wrapping_mul(31).wrapping_add(*b as u64))
-            })
-        })
-        .unwrap_or(42);
+    let fx_mode = if cx.reduce_motion() {
+        WaveformFxMode::Off
+    } else {
+        app.store.waveform_frame.fx_mode
+    };
+    let alt_held = scrub_state.read(cx).alt_held;
 
     let entity = cx.entity().downgrade();
+    let scrub_state_for_paint = scrub_state;
 
     let display_ratio = if dragging {
         hover_ratio.unwrap_or_else(|| {
@@ -195,43 +434,132 @@ fn render_scrub_canvas(
         move |bounds, (_, hitbox), window, _cx| {
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
-            if w <= 2.0 || h <= 2.0 {
+            if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
                 return;
             }
-            let hovered = hitbox.is_hovered(window) || dragging;
-            let rail_h = if hovered { 5.0 } else { 4.0 };
+            let window_hovered = window.is_window_hovered();
+            let hover_ratio = active_scrub_hover_ratio(hover_ratio, window_hovered, dragging);
+            let hovered = (window_hovered && hitbox.is_hovered(window)) || dragging;
+            let rail_h = if hovered { 3.5 } else { 2.5 };
             let rail_y = bounds.origin.y + px((h - rail_h) * 0.5);
+            let effective_dur = if dur_ms > 0 {
+                dur_ms
+            } else {
+                wf.as_deref()
+                    .map_or(0, |map| map.map.duration_ms.max(map.map.covered_ms))
+            };
 
-            // Subtle studio waveform silhouette behind the rail
-            let bar_count = ((w / 5.0) as usize).clamp(16, 96);
-            let step = w / bar_count as f32;
-            let bar_w = (step * 0.48).max(1.5);
-            if h >= 7.0 {
+            let (snapped_ms, snapped_ratio) = if hovered && !dragging {
+                hover_ratio
+                    .map(|hr| snap_climax_seek_ms(wf.as_deref(), hr, w, dur_ms, alt_held))
+                    .unwrap_or((0, None))
+            } else {
+                (0, None)
+            };
+
+            // A-B Loop soft range wash behind waveform bars
+            if dur_ms > 0
+                && let Some((a_ms, b_ms)) = ab_pair
+            {
+                let a_frac = (a_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                let b_frac = (b_ms as f32 / dur_ms as f32).clamp(a_frac, 1.0);
+                if b_frac > a_frac && h > 8.0 {
+                    let rx = bounds.origin.x + px(a_frac * w);
+                    let rw = ((b_frac - a_frac) * w).max(2.0);
+                    window.paint_quad(rounded_quad(
+                        Bounds::new(
+                            point(rx, bounds.origin.y + px(3.0)),
+                            size(px(rw), px(h - 6.0)),
+                        ),
+                        px(2.0),
+                        accent2.alpha(0.12),
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(rx, bounds.origin.y + px(3.0)), size(px(rw), px(1.5))),
+                        accent2.alpha(0.55),
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(rx, bounds.origin.y + px(h - 4.5)),
+                            size(px(rw), px(1.5)),
+                        ),
+                        accent2.alpha(0.55),
+                    ));
+                }
+            }
+
+            // Ghost-to-Truth 3-band mirrored spectral waveform bars
+            let bar_count = scrub_bar_count(w);
+            if bar_count > 0 && h >= 7.0 {
+                let step = w / bar_count as f32;
+                let bar_w = (step * 0.56).clamp(1.0, (step - 0.5).max(1.0)).min(3.0);
+                let bar_radius = px((bar_w * 0.5).min(1.5));
+                let playhead_x = display_ratio * w;
+
                 for i in 0..bar_count {
                     let frac = (i as f32 + 0.5) / bar_count as f32;
-                    let hash = media_seed
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add((i as u64).wrapping_mul(1442695040888963407));
-                    let norm = ((hash >> 33) as f32) / (u32::MAX as f32);
-                    let amp = (0.25 + norm * 0.75)
-                        * if is_playing {
-                            1.0 + spectrum_peak * 0.15
+                    let sample = sample_scrub_bar(wf.as_deref(), i, bar_count, effective_dur);
+                    let is_played = dur_ms > 0 && frac <= display_ratio;
+                    let is_buffered = dur_ms > 0 && !is_played && frac <= buf_ratio;
+                    let dist_px = (frac * w - playhead_x).abs();
+                    let playhead_prox = if dur_ms > 0 && dist_px < 14.0 {
+                        (1.0 - dist_px / 14.0).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+
+                    let amp = if sample.is_measured {
+                        let base = 0.14 + sample.amp * 0.86;
+                        if is_playing && fx_mode != WaveformFxMode::Off {
+                            (base + playhead_prox * 0.08).clamp(0.14, 1.0)
                         } else {
-                            0.8
-                        };
+                            base
+                        }
+                    } else {
+                        sample.amp
+                    };
                     let Some(bar_h) = waveform_bar_height(amp, h) else {
                         continue;
                     };
                     let bx = bounds.origin.x + px(i as f32 * step + (step - bar_w) * 0.5);
                     let by = bounds.origin.y + px((h - bar_h) * 0.5);
-                    let color = if frac <= display_ratio {
-                        accent.alpha(if hovered { 0.36 } else { 0.22 })
+
+                    let color: gpui::Hsla = if sample.is_measured {
+                        let mut c = waveform::spectral_bar_color(
+                            &palette_copy,
+                            sample.low,
+                            sample.mid,
+                            sample.high,
+                            is_played,
+                            sample.is_climax,
+                        );
+                        if is_played {
+                            if hovered {
+                                c.a = (c.a + 0.04).clamp(0.0, 1.0);
+                            }
+                        } else if is_buffered {
+                            c.a = (c.a + 0.12).clamp(0.0, 0.78);
+                        } else {
+                            c.a = (c.a * 0.88).clamp(0.24, 0.62);
+                        }
+                        if playhead_prox > 0.0 {
+                            c.a = (c.a + playhead_prox * 0.20).clamp(0.0, 1.0);
+                            if palette_copy.dark {
+                                c.l = (c.l + playhead_prox * 0.10).clamp(0.0, 0.94);
+                            } else {
+                                c.l = (c.l - playhead_prox * 0.08).clamp(0.10, 1.0);
+                            }
+                        }
+                        c
+                    } else if is_played {
+                        accent.alpha(if hovered { 0.36 } else { 0.28 }).into()
                     } else {
-                        wave_idle
+                        ghost_unplayed.into()
                     };
+
                     window.paint_quad(rounded_quad(
                         Bounds::new(point(bx, by), size(px(bar_w), px(bar_h))),
-                        px(1.0),
+                        bar_radius,
                         color,
                     ));
                 }
@@ -241,7 +569,7 @@ fn render_scrub_canvas(
             window.paint_quad(rounded_quad(
                 Bounds::new(point(bounds.origin.x, rail_y), size(px(w), px(rail_h))),
                 px(rail_h * 0.5),
-                rail_bg,
+                rail_bg.alpha(0.75),
             ));
 
             // Buffered track range
@@ -254,23 +582,6 @@ fn render_scrub_canvas(
                     px(rail_h * 0.5),
                     buf_bg,
                 ));
-            }
-
-            // SponsorBlock colored segment overlays
-            if dur_ms > 0 {
-                for seg in &segments {
-                    let s0 = (seg.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
-                    let s1 = (seg.end_ms as f32 / dur_ms as f32).clamp(s0, 1.0);
-                    let sw = ((s1 - s0) * w).max(2.0);
-                    window.paint_quad(rounded_quad(
-                        Bounds::new(
-                            point(bounds.origin.x + px(s0 * w), rail_y),
-                            size(px(sw), px(rail_h)),
-                        ),
-                        px(rail_h * 0.5),
-                        rgb(sponsor_color(&seg.category)).alpha(0.82),
-                    ));
-                }
             }
 
             // Played accent fill
@@ -309,53 +620,140 @@ fn render_scrub_canvas(
                 }
             }
 
-            // A-B Loop highlight + tick markers
+            // SponsorBlock colored segment overlays (painted above rail so played fill never hides them)
+            if dur_ms > 0 {
+                let sb_h = rail_h + 1.0;
+                let sb_y = bounds.origin.y + px((h - sb_h) * 0.5);
+                for seg in &segments {
+                    let s0 = (seg.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                    let s1 = (seg.end_ms as f32 / dur_ms as f32).clamp(s0, 1.0);
+                    let sw = ((s1 - s0) * w).max(2.0);
+                    window.paint_quad(rounded_quad(
+                        Bounds::new(
+                            point(bounds.origin.x + px(s0 * w), sb_y),
+                            size(px(sw), px(sb_h)),
+                        ),
+                        px(sb_h * 0.5),
+                        rgb(sponsor_color(&seg.category)).alpha(0.90),
+                    ));
+                }
+            }
+
+            // A-B Loop bracket ticks (non-overlapping top/bottom serifs + vertical stems)
             if dur_ms > 0
                 && let Some((a_ms, b_ms)) = ab_pair
+                && h > 6.0
             {
                 let a_frac = (a_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
                 let b_frac = (b_ms as f32 / dur_ms as f32).clamp(a_frac, 1.0);
-                if b_frac > a_frac {
+                let stem_h = h - 5.0;
+                let stem_y = bounds.origin.y + px(2.5);
+                for (idx, frac) in [a_frac, b_frac].into_iter().enumerate() {
+                    let bx = bounds.origin.x + px(frac * w - 1.0);
                     window.paint_quad(rounded_quad(
+                        Bounds::new(point(bx, stem_y), size(px(2.0), px(stem_h))),
+                        px(1.0),
+                        accent2,
+                    ));
+                    let cap_x = if idx == 0 { bx } else { bx - px(2.5) };
+                    window.paint_quad(fill(
+                        Bounds::new(point(cap_x, stem_y), size(px(4.5), px(1.5))),
+                        accent2,
+                    ));
+                    window.paint_quad(fill(
                         Bounds::new(
-                            point(bounds.origin.x + px(a_frac * w), rail_y - px(1.0)),
-                            size(px(((b_frac - a_frac) * w).max(2.0)), px(rail_h + 2.0)),
+                            point(cap_x, stem_y + px(stem_h - 1.5)),
+                            size(px(4.5), px(1.5)),
                         ),
-                        px(2.0),
-                        accent2.alpha(0.45),
+                        accent2,
                     ));
                 }
-                if h > 4.0 {
-                    for frac in [a_frac, b_frac] {
+            }
+
+            // Chorus / Drop jewel markers + subtle micro-ticks for other sections
+            if effective_dur > 0
+                && h >= 8.0
+                && let Some(wf_ref) = wf.as_deref()
+            {
+                for sec in &wf_ref.sections {
+                    if sec.start_ms > effective_dur {
+                        continue;
+                    }
+                    let sec_frac = (sec.start_ms as f32 / effective_dur as f32).clamp(0.0, 1.0);
+                    let sx = bounds.origin.x + px(sec_frac * w);
+                    let sec_col = waveform::section_accent_color(&palette_copy, sec.kind);
+                    if is_climax_section(sec.kind) {
+                        let is_snapped = snapped_ratio.is_some() && snapped_ms == sec.start_ms;
+                        let cap_w = if is_snapped { 5.0 } else { 3.5 };
+                        let cap_h = if is_snapped { 4.0 } else { 3.0 };
+                        let cap_col = sec_col.alpha(if is_snapped { 1.0 } else { 0.92 });
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(sx - px(0.5), bounds.origin.y + px(cap_h)),
+                                size(px(1.0), px((h - cap_h * 2.0).max(0.0))),
+                            ),
+                            sec_col.alpha(if is_snapped { 0.45 } else { 0.18 }),
+                        ));
                         window.paint_quad(rounded_quad(
                             Bounds::new(
-                                point(
-                                    bounds.origin.x + px(frac * w - 1.0),
-                                    bounds.origin.y + px(2.0),
-                                ),
-                                size(px(2.5), px(h - 4.0)),
+                                point(sx - px(cap_w * 0.5), bounds.origin.y),
+                                size(px(cap_w), px(cap_h)),
                             ),
-                            px(1.0),
-                            accent2,
+                            px(1.2),
+                            cap_col,
+                        ));
+                        window.paint_quad(rounded_quad(
+                            Bounds::new(
+                                point(sx - px(cap_w * 0.5), bounds.origin.y + px(h - cap_h)),
+                                size(px(cap_w), px(cap_h)),
+                            ),
+                            px(1.2),
+                            cap_col,
+                        ));
+                        window.paint_quad(rounded_quad(
+                            Bounds::new(
+                                point(sx - px(0.75), bounds.origin.y + px(0.75)),
+                                size(px(1.5), px(1.5)),
+                            ),
+                            px(0.75),
+                            fg.alpha(0.75),
+                        ));
+                    } else {
+                        window.paint_quad(rounded_quad(
+                            Bounds::new(
+                                point(sx - px(0.75), bounds.origin.y),
+                                size(px(1.5), px(2.5)),
+                            ),
+                            px(0.75),
+                            sec_col.alpha(0.42),
                         ));
                     }
                 }
             }
 
-            // Hover seek ghost hairline
+            // Hover seek ghost hairline (snaps visually to Chorus/Drop jewel when within magnet)
             if hovered
                 && !dragging
                 && h > 6.0
                 && let Some(hr) = hover_ratio
             {
-                let hx = bounds.origin.x + px(hr * w);
+                let draw_ratio = snapped_ratio.unwrap_or(hr);
+                let hx = bounds.origin.x + px(draw_ratio * w);
+                let hairline_col = if let Some(sec_kind) = snapped_ratio
+                    .and_then(|_| wf.as_deref().and_then(|w| w.section_at(snapped_ms)))
+                    .map(|s| s.kind)
+                {
+                    waveform::section_accent_color(&palette_copy, sec_kind).alpha(0.9)
+                } else {
+                    fg.alpha(0.55).into()
+                };
                 window.paint_quad(rounded_quad(
                     Bounds::new(
                         point(hx - px(1.0), bounds.origin.y + px(3.0)),
                         size(px(2.0), px(h - 6.0)),
                     ),
                     px(1.0),
-                    fg.alpha(0.55),
+                    hairline_col,
                 ));
             }
 
@@ -387,9 +785,10 @@ fn render_scrub_canvas(
                 }
             }
 
-            // Mouse interaction for click/drag scrub
+            // Mouse interaction for click/drag scrub with Chorus/Drop magnet snap
             let e_down = entity.clone();
             let hb_down = hitbox.clone();
+            let st_down = scrub_state_for_paint.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                     return;
@@ -399,27 +798,58 @@ fn render_scrub_canvas(
                 }
                 let x_px: f32 = (event.position.x - bounds.origin.x).into();
                 let ratio = (x_px / w).clamp(0.0, 1.0);
-                let target_ms = (ratio as f64 * dur_ms as f64).round() as u64;
+                let alt = event.modifiers.alt;
+                st_down.update(cx, |st, _| {
+                    st.canvas_w = w;
+                    st.alt_held = alt;
+                });
                 let _ = e_down.update(cx, |app, cx| {
+                    let (_, snapped_r) = snap_climax_seek_ms(
+                        active_track_waveform(app).map(Arc::as_ref),
+                        ratio,
+                        w,
+                        dur_ms,
+                        alt,
+                    );
                     app.store.scrub_dragging = true;
-                    app.store.scrub_hover_ratio = Some(ratio);
-                    app.playback(PlaybackCommand::Seek(target_ms), cx);
+                    app.store.scrub_hover_ratio = Some(snapped_r.unwrap_or(ratio));
                     cx.notify();
                 });
                 cx.stop_propagation();
             });
 
+            let e_exit = entity.clone();
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let _ = e_exit.update(cx, |app, cx| {
+                    if !app.store.scrub_dragging && app.store.scrub_hover_ratio.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            });
+
             let e_move = entity.clone();
             let hb_move = hitbox.clone();
+            let st_move = scrub_state_for_paint.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || w <= 1.0 {
                     return;
                 }
                 let x_px: f32 = (event.position.x - bounds.origin.x).into();
                 let ratio = (x_px / w).clamp(0.0, 1.0);
-                let is_over = hb_move.is_hovered(window);
+                let is_over = window.is_window_hovered() && hb_move.is_hovered(window);
+                let alt = event.modifiers.alt;
                 let _ = e_move.update(cx, |app, cx| {
+                    if app.store.scrub_dragging && event.pressed_button != Some(MouseButton::Left) {
+                        app.store.scrub_dragging = false;
+                    }
                     if app.store.scrub_dragging || is_over {
+                        st_move.update(cx, |st, _| {
+                            st.canvas_w = w;
+                            st.alt_held = alt;
+                        });
                         app.store.scrub_hover_ratio = Some(ratio);
                         cx.notify();
                     } else if app.store.scrub_hover_ratio.is_some() {
@@ -430,17 +860,39 @@ fn render_scrub_canvas(
             });
 
             let e_up = entity;
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+            let hb_up = hitbox;
+            let st_up = scrub_state_for_paint;
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || w <= 1.0 {
                     return;
                 }
                 let x_px: f32 = (event.position.x - bounds.origin.x).into();
                 let ratio = (x_px / w).clamp(0.0, 1.0);
+                let alt = event.modifiers.alt;
+                let is_over = window.is_window_hovered() && hb_up.is_hovered(window);
+                st_up.update(cx, |st, _| {
+                    st.canvas_w = w;
+                    st.alt_held = alt;
+                });
                 let _ = e_up.update(cx, |app, cx| {
                     if app.store.scrub_dragging {
                         app.store.scrub_dragging = false;
+                        if !is_over {
+                            app.store.scrub_hover_ratio = None;
+                        }
                         if dur_ms > 0 {
-                            let target_ms = (ratio as f64 * dur_ms as f64).round() as u64;
+                            let (target_ms, snapped_r) = snap_climax_seek_ms(
+                                active_track_waveform(app).map(Arc::as_ref),
+                                ratio,
+                                w,
+                                dur_ms,
+                                alt,
+                            );
+                            if is_over {
+                                app.store.scrub_hover_ratio = Some(snapped_r.unwrap_or(ratio));
+                            }
+                            app.store.reset_clock(target_ms);
+                            app.store.seed_waveform_seek(target_ms);
                             app.playback(PlaybackCommand::Seek(target_ms), cx);
                         }
                         cx.notify();
@@ -449,8 +901,8 @@ fn render_scrub_canvas(
             });
         },
     )
-    .flex_1()
-    .h(px(20.0))
+    .w_full()
+    .h(px(24.0))
     .cursor_pointer()
 }
 
@@ -633,11 +1085,48 @@ pub fn render(
     let ab_active = pb.ab_loop.is_some() || app.store.ab_a_ms.is_some();
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = pb.duration_ms;
-    let hover_pos_ms = app
+    let ja = app.store.locale == Locale::Ja;
+    let scrub_state = window.use_state(cx, |_, _| DockScrubState::default());
+    let (scrub_canvas_w, scrub_alt_held) = {
+        let st = scrub_state.read(cx);
+        (st.canvas_w, st.alt_held)
+    };
+    let window_hovered = window.is_window_hovered();
+    let dragging = app.store.scrub_dragging;
+    if !window_hovered && !dragging {
+        app.store.scrub_hover_ratio = None;
+    }
+    let active_wf = active_track_waveform(app).map(Arc::as_ref);
+    let hover_preview = active_scrub_hover_ratio(
+        app.store.scrub_hover_ratio,
+        window_hovered,
+        dragging,
+    )
+    .and_then(|hr| {
+        resolve_scrub_hover_preview(active_wf, hr, scrub_canvas_w, dur_ms, ja, scrub_alt_held)
+    });
+    let hover_pos_ms = hover_preview.as_ref().map(|p| p.target_ms);
+    let has_climax = active_wf.is_some_and(|wf| {
+        !wf.climax_starts.is_empty()
+            || wf.sections.iter().any(|s| is_climax_section(s.kind))
+            || wf.map.peak_drop_ms.is_some()
+            || wf.map.climax_ms.is_some()
+    });
+    let next_drop_approaching = app
         .store
-        .scrub_hover_ratio
-        .filter(|_| dur_ms > 0)
-        .map(|r| (r as f64 * dur_ms as f64).round() as u64);
+        .waveform_frame
+        .next_drop_ms
+        .is_some_and(|ms| ms > 0 && ms <= DROP_APPROACH_WINDOW_MS);
+    let effective_fx = if cx.reduce_motion() {
+        WaveformFxMode::Off
+    } else {
+        app.store.waveform_frame.fx_mode
+    };
+    let (halo_expand, halo_alpha) = play_halo_metrics(
+        is_playing,
+        effective_fx,
+        app.store.waveform_frame.beat_pulse,
+    );
 
     let speed_open = app.store.speed_popover_open;
     let sleep_open = app.store.sleep_popover_open;
@@ -902,42 +1391,69 @@ pub fn render(
                 )
                 .child(
                     div()
-                        .id("dock-play-pause")
-                        .key_context(SHORTCUT_CONTEXT)
+                        .relative()
                         .w(px(34.0))
                         .h(px(34.0))
-                        .rounded_full()
-                        .bg(linear_gradient(
-                            135.0,
-                            linear_color_stop(accent, 0.0),
-                            linear_color_stop(orb_grad_end, 1.0),
-                        ))
-                        .text_color(on_accent)
-                        .shadow_sm()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.92))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(
-                                ControlAction::Playback(PlaybackCommand::Toggle),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(if is_playback_loading {
-                            loading::music_wave_indicator(anim_phase, palette.on_accent, 20.0, 12.0)
-                                .into_any_element()
-                        } else {
-                            icon(if is_playing {
-                                IconName::Pause
-                            } else {
-                                IconName::Play
-                            })
-                            .size(px(16.0))
-                            .into_any_element()
-                        }),
+                        .flex_none()
+                        .when(halo_alpha > 0.001, |wrap| {
+                            let halo_d = 34.0 + halo_expand * 2.0;
+                            wrap.child(
+                                div()
+                                    .absolute()
+                                    .left(px(-halo_expand))
+                                    .top(px(-halo_expand))
+                                    .w(px(halo_d))
+                                    .h(px(halo_d))
+                                    .rounded_full()
+                                    .bg(accent.alpha(halo_alpha * 0.42))
+                                    .border_1()
+                                    .border_color(accent.alpha(halo_alpha)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("dock-play-pause")
+                                .key_context(SHORTCUT_CONTEXT)
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded_full()
+                                .bg(linear_gradient(
+                                    135.0,
+                                    linear_color_stop(accent, 0.0),
+                                    linear_color_stop(orb_grad_end, 1.0),
+                                ))
+                                .text_color(on_accent)
+                                .shadow_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.92))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.dispatch(
+                                        ControlAction::Playback(PlaybackCommand::Toggle),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(if is_playback_loading {
+                                    loading::music_wave_indicator(
+                                        anim_phase,
+                                        palette.on_accent,
+                                        20.0,
+                                        12.0,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    icon(if is_playing {
+                                        IconName::Pause
+                                    } else {
+                                        IconName::Play
+                                    })
+                                    .size(px(16.0))
+                                    .into_any_element()
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -1039,7 +1555,8 @@ pub fn render(
                     )
                 }),
         )
-        .child(
+        .child({
+            let drop_label = app.store.t("Drop", "サビへ");
             div()
                 .w_full()
                 .flex()
@@ -1058,7 +1575,84 @@ pub fn render(
                         })
                         .child(format_mmss(hover_pos_ms.unwrap_or(pos_ms))),
                 )
-                .child(render_scrub_canvas(app, &palette, cx))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_scrub_canvas(app, &palette, scrub_state, cx))
+                        .when_some(hover_preview, |wrap, preview| {
+                            let sec_col = preview
+                                .section_kind
+                                .map(|k| waveform::section_accent_color(&palette, k))
+                                .unwrap_or_else(|| accent.into());
+                            wrap.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(relative(preview.display_ratio))
+                                    .w(px(0.0))
+                                    .h(px(0.0))
+                                    .child(
+                                        deferred(
+                                            anchored()
+                                                .anchor(Anchor::BottomCenter)
+                                                .offset(point(px(0.0), px(-6.0)))
+                                                .snap_to_window_with_margin(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(3.0))
+                                                        .rounded(radius_sm)
+                                                        .bg(bg_elevated.alpha(0.96))
+                                                        .border_1()
+                                                        .border_color(
+                                                            if preview.snapped_to_climax {
+                                                                sec_col
+                                                            } else {
+                                                                border_strong.into()
+                                                            },
+                                                        )
+                                                        .shadow_lg()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .whitespace_nowrap()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(fg)
+                                                                .child(preview.time_label),
+                                                        )
+                                                        .when_some(
+                                                            preview.section_label,
+                                                            |pill, label| {
+                                                                pill.child(
+                                                                    div()
+                                                                        .w(px(5.0))
+                                                                        .h(px(5.0))
+                                                                        .rounded_full()
+                                                                        .bg(sec_col),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(sec_col)
+                                                                        .child(label),
+                                                                )
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                        .with_priority(25),
+                                    ),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .w(px(42.0))
@@ -1066,8 +1660,62 @@ pub fn render(
                         .text_xs()
                         .text_color(fg_muted)
                         .child(format_mmss(dur_ms)),
-                ),
-        );
+                )
+                .when(has_climax, |row| {
+                    let pill_tint = if next_drop_approaching {
+                        accent
+                    } else {
+                        accent2
+                    };
+                    row.child(
+                        div()
+                            .id("dock-drop-jump-btn")
+                            .key_context(SHORTCUT_CONTEXT)
+                            .h(px(20.0))
+                            .px_2()
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if next_drop_approaching {
+                                pill_tint.alpha(0.78)
+                            } else {
+                                border
+                            })
+                            .bg(if next_drop_approaching {
+                                pill_tint.alpha(0.18)
+                            } else {
+                                bg_panel
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if next_drop_approaching {
+                                pill_tint
+                            } else {
+                                fg_sec
+                            })
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(pill_tint.alpha(0.22))
+                                    .text_color(fg)
+                                    .border_color(pill_tint)
+                            })
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.jump_to_next_climax(cx);
+                            }))
+                            .child(icon(IconName::Sparkles).size(px(11.0)).text_color(
+                                if next_drop_approaching {
+                                    pill_tint
+                                } else {
+                                    accent.alpha(0.85)
+                                },
+                            ))
+                            .child(drop_label),
+                    )
+                })
+        });
 
     // RIGHT ZONE: Speed popover, Sleep Timer popover, Stage, EQ, Queue, Mute, Volume bar
     let speed_title = app.store.t("Playback Speed", "再生速度");
@@ -1529,7 +2177,79 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{loading_sweep_width, thumb_center_x, waveform_bar_height};
+    use rytm_core::{
+        TrackWaveformMap, WaveformFxMode, WaveformSection, WaveformSectionKind, WaveformUpdate,
+    };
+
+    use super::{
+        MAX_SCRUB_BARS, active_scrub_hover_ratio, loading_sweep_width, play_halo_metrics,
+        resolve_scrub_hover_preview, sample_scrub_bar, scrub_bar_count, snap_climax_seek_ms,
+        thumb_center_x, waveform_bar_height,
+    };
+    use crate::state::IndexedWaveform;
+
+    fn mk_test_waveform(is_complete: bool, covered_ms: u64) -> IndexedWaveform {
+        let bin_count = 100_usize;
+        let mut peaks = vec![40_u8; bin_count];
+        let mut low = vec![30_u8; bin_count];
+        let mut mid = vec![80_u8; bin_count];
+        let mut high = vec![20_u8; bin_count];
+        for i in 30..45 {
+            peaks[i] = 220;
+            low[i] = 200;
+            mid[i] = 140;
+            high[i] = 90;
+        }
+        IndexedWaveform::from_update(WaveformUpdate {
+            track_id: "track-dock-test".to_string(),
+            playback_epoch: Some("e1".to_string()),
+            map: TrackWaveformMap {
+                version: 1,
+                revision: 1,
+                duration_ms: 100_000,
+                covered_ms,
+                bin_width_ms: 1_000,
+                is_complete,
+                peaks,
+                low,
+                mid,
+                high,
+                vocal: vec![60_u8; bin_count],
+                bpm: Some(128.0),
+                beat_offset_ms: 0,
+                beat_times_ms: vec![0, 500, 1000],
+                sections: vec![
+                    WaveformSection {
+                        start_ms: 0,
+                        end_ms: 10_000,
+                        kind: WaveformSectionKind::Intro,
+                        intensity: 60,
+                    },
+                    WaveformSection {
+                        start_ms: 10_000,
+                        end_ms: 30_000,
+                        kind: WaveformSectionKind::Verse,
+                        intensity: 110,
+                    },
+                    WaveformSection {
+                        start_ms: 30_000,
+                        end_ms: 45_000,
+                        kind: WaveformSectionKind::Chorus,
+                        intensity: 210,
+                    },
+                    WaveformSection {
+                        start_ms: 60_000,
+                        end_ms: 80_000,
+                        kind: WaveformSectionKind::Drop,
+                        intensity: 240,
+                    },
+                ],
+                peak_drop_ms: Some(60_000),
+                climax_ms: Some(30_000),
+                dynamic_range_db: Some(8.5),
+            },
+        })
+    }
 
     #[test]
     fn narrow_canvas_geometry_never_panics() {
@@ -1562,5 +2282,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scrub_bar_count_respects_cap_and_narrow_widths() {
+        assert_eq!(scrub_bar_count(0.0), 0);
+        assert_eq!(scrub_bar_count(2.0), 0);
+        assert_eq!(scrub_bar_count(-10.0), 0);
+        assert_eq!(scrub_bar_count(f32::NAN), 0);
+        assert_eq!(scrub_bar_count(f32::INFINITY), 0);
+
+        for width in [3.0_f32, 10.0, 40.0, 160.0, 480.0, 600.0, 1600.0] {
+            let count = scrub_bar_count(width);
+            assert!((1..=MAX_SCRUB_BARS).contains(&count));
+        }
+        assert_eq!(scrub_bar_count(1600.0), MAX_SCRUB_BARS);
+    }
+
+    #[test]
+    fn real_waveform_bar_sampling_handles_partial_empty_and_narrow_inputs() {
+        let partial = mk_test_waveform(false, 50_000);
+        let bar_count = 100;
+
+        // Inside Chorus (30s..45s), measured and marked as climax
+        let chorus_bar = sample_scrub_bar(Some(&partial), 35, bar_count, 100_000);
+        assert!(chorus_bar.is_measured);
+        assert!(chorus_bar.is_climax);
+        assert!(chorus_bar.amp > 0.7);
+        assert!(chorus_bar.low > chorus_bar.high);
+
+        // Tail past covered_ms (50s) falls back to deterministic ghost silhouette
+        let tail_bar = sample_scrub_bar(Some(&partial), 70, bar_count, 100_000);
+        assert!(!tail_bar.is_measured);
+        assert!(tail_bar.amp.is_finite() && (0.0..=1.0).contains(&tail_bar.amp));
+
+        // Empty map and None map stay finite and non-panicking
+        let empty = IndexedWaveform::from_update(WaveformUpdate {
+            track_id: "empty".to_string(),
+            playback_epoch: None,
+            map: TrackWaveformMap::default(),
+        });
+        for i in 0..10 {
+            let s_empty = sample_scrub_bar(Some(&empty), i, 10, 0);
+            let s_none = sample_scrub_bar(None, i, 10, 120_000);
+            assert!(!s_empty.is_measured && s_empty.amp.is_finite());
+            assert!(!s_none.is_measured && s_none.amp.is_finite());
+        }
+        let zero_count = sample_scrub_bar(Some(&partial), 0, 0, 100_000);
+        assert!(!zero_count.is_measured && zero_count.amp.is_finite());
+    }
+
+    #[test]
+    fn hover_section_resolution_and_climax_magnet_behave_as_specified() {
+        let wf = mk_test_waveform(true, 100_000);
+        let canvas_w = 500.0_f32;
+        let dur_ms = 100_000_u64;
+
+        // Verse hover at 0.20 (20_000ms) -> not near climax start
+        let en = resolve_scrub_hover_preview(Some(&wf), 0.20, canvas_w, dur_ms, false, false)
+            .expect("valid hover preview");
+        assert_eq!(en.time_label, "0:20");
+        assert_eq!(en.section_label, Some("Verse"));
+        assert!(!en.snapped_to_climax);
+
+        let ja = resolve_scrub_hover_preview(Some(&wf), 0.20, canvas_w, dur_ms, true, false)
+            .expect("valid ja hover preview");
+        assert_eq!(ja.section_label, Some("Aメロ"));
+
+        // Near Chorus start (0.30 * 500 = 150px); 154px => ratio 0.308 (4px away <= 6px magnet)
+        let snapped = resolve_scrub_hover_preview(Some(&wf), 0.308, canvas_w, dur_ms, true, false)
+            .expect("snapped chorus preview");
+        assert!(snapped.snapped_to_climax);
+        assert_eq!(snapped.target_ms, 30_000);
+        assert_eq!(snapped.time_label, "0:30");
+        assert_eq!(snapped.section_label, Some("サビ"));
+
+        // Alt held disables magnet snap
+        let unsnapped = resolve_scrub_hover_preview(Some(&wf), 0.308, canvas_w, dur_ms, true, true)
+            .expect("alt-held unsnapped preview");
+        assert!(!unsnapped.snapped_to_climax);
+        assert_eq!(unsnapped.target_ms, 30_800);
+
+        // Near Drop start (0.60 * 500 = 300px); 295px => ratio 0.590 (5px away <= 6px magnet)
+        let (drop_ms, drop_ratio) = snap_climax_seek_ms(Some(&wf), 0.590, canvas_w, dur_ms, false);
+        assert_eq!(drop_ms, 60_000);
+        assert_eq!(drop_ratio, Some(0.6));
+
+        // Edge inputs never panic
+        assert_eq!(
+            resolve_scrub_hover_preview(Some(&wf), f32::NAN, canvas_w, dur_ms, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_scrub_hover_preview(Some(&wf), 0.5, canvas_w, 0, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn hover_preview_suppresses_when_window_not_hovered_and_not_dragging() {
+        let wf = mk_test_waveform(true, 100_000);
+        let canvas_w = 500.0_f32;
+        let dur_ms = 100_000_u64;
+
+        let suppressed = active_scrub_hover_ratio(Some(0.25), false, false).and_then(|hr| {
+            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, false, false)
+        });
+        assert_eq!(suppressed, None);
+
+        let while_dragging = active_scrub_hover_ratio(Some(0.25), false, true).and_then(|hr| {
+            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, false, false)
+        });
+        assert!(while_dragging.is_some());
+
+        let while_hovered = active_scrub_hover_ratio(Some(0.25), true, false).and_then(|hr| {
+            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, false, false)
+        });
+        assert!(while_hovered.is_some());
+    }
+
+    #[test]
+    fn play_halo_metrics_respects_playback_and_fx_modes() {
+        assert_eq!(
+            play_halo_metrics(false, WaveformFxMode::Dynamic, 1.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            play_halo_metrics(true, WaveformFxMode::Off, 1.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            play_halo_metrics(true, WaveformFxMode::Dynamic, f32::NAN),
+            (0.0, 0.0)
+        );
+
+        let (dyn_exp, dyn_alpha) = play_halo_metrics(true, WaveformFxMode::Dynamic, 1.0);
+        let (sub_exp, sub_alpha) = play_halo_metrics(true, WaveformFxMode::Subtle, 0.35);
+        let (sub_raw_exp, sub_raw_alpha) = play_halo_metrics(true, WaveformFxMode::Subtle, 1.0);
+
+        assert!(dyn_exp > sub_exp && sub_exp > 0.0);
+        assert!((sub_alpha - dyn_alpha * 0.35).abs() < 1e-4);
+        assert!((sub_raw_exp - sub_exp).abs() < 1e-4);
+        assert!((sub_raw_alpha - sub_alpha).abs() < 1e-4);
     }
 }

@@ -4,6 +4,7 @@ pub mod loading;
 pub mod motion;
 pub mod sidebar;
 pub mod titlebar;
+pub mod waveform;
 
 use gpui::{Context, InteractiveElement, IntoElement, ParentElement, div};
 use gpui_component::button::{Button, ButtonVariants as _};

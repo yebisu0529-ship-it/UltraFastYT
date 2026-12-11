@@ -276,6 +276,7 @@
           crossfeed: "off"
         },
         hide_shorts: true,
+        waveform_fx_mode: "dynamic",
         auto_check_updates: true,
         update_include_prereleases: true
       },
@@ -996,6 +997,9 @@
     }
     getSponsorBlock(id, axis = "music") {
       return this.request("GET", `/api/sponsorblock/${encodeURIComponent(id)}?axis=${encodeURIComponent(this.normalizeAxis(axis))}`);
+    }
+    getTrackWaveform(trackId) {
+      return this.request("GET", `/api/tracks/${encodeURIComponent(trackId)}/waveform`);
     }
 
     // ---- AI Copilot & DOM Automation ----
@@ -1801,6 +1805,74 @@
             { time_ms: 82000, end_ms: 108000, text: "Every harmonic rings clear till dawn arrives", translation: "夜明けまで、すべての倍音が澄んで響く" }
           ],
           plain: null
+        };
+      }
+      if (pn.startsWith("/api/tracks/") && pn.endsWith("/waveform") && method === "GET") {
+        const trackId = decodeURIComponent(pn.slice("/api/tracks/".length, -"/waveform".length));
+        const tr = p.tracks.find((t) => t.id === trackId) || snap.current_track;
+        const dur = Math.max(30000, Number(tr && tr.duration_ms) || 240000);
+        let seed = 2166136261;
+        for (let i = 0; i < trackId.length; i++) {
+          seed = Math.imul(seed ^ trackId.charCodeAt(i), 16777619) >>> 0;
+        }
+        const binCount = 140;
+        const binWidthMs = Math.max(1, Math.round(dur / binCount));
+        const sections = [
+          { start_ms: 0, end_ms: Math.round(dur * 0.12), kind: "intro", intensity: 92 },
+          { start_ms: Math.round(dur * 0.12), end_ms: Math.round(dur * 0.34), kind: "verse", intensity: 146 },
+          { start_ms: Math.round(dur * 0.34), end_ms: Math.round(dur * 0.56), kind: "chorus", intensity: 228 },
+          { start_ms: Math.round(dur * 0.56), end_ms: Math.round(dur * 0.68), kind: "bridge", intensity: 134 },
+          { start_ms: Math.round(dur * 0.68), end_ms: Math.round(dur * 0.88), kind: "drop", intensity: 248 },
+          { start_ms: Math.round(dur * 0.88), end_ms: dur, kind: "outro", intensity: 88 }
+        ];
+        const peaks = new Array(binCount);
+        const low = new Array(binCount);
+        const mid = new Array(binCount);
+        const high = new Array(binCount);
+        const vocal = new Array(binCount);
+        for (let i = 0; i < binCount; i++) {
+          const tMs = (i + 0.5) * binWidthMs;
+          const sec = sections.find((s) => tMs >= s.start_ms && tMs <= s.end_ms) || sections[1];
+          const secGain = sec.intensity / 255;
+          const phase = i * 0.37 + (seed % 97) * 0.11;
+          const mod = 0.55 + 0.45 * Math.abs(Math.sin(phase) * Math.cos(phase * 0.43));
+          const pVal = Math.max(18, Math.min(255, Math.round(255 * secGain * (0.45 + 0.55 * mod))));
+          const lVal = Math.max(12, Math.min(255, Math.round(pVal * (0.72 + 0.28 * Math.abs(Math.sin(i * 0.29 + 0.4))))));
+          const mVal = Math.max(12, Math.min(255, Math.round(pVal * (0.68 + 0.32 * Math.abs(Math.cos(i * 0.41 + 1.1))))));
+          const hVal = Math.max(8, Math.min(255, Math.round(pVal * (0.42 + 0.52 * Math.abs(Math.sin(i * 0.73 + 2.0))))));
+          const vVal = sec.kind === "verse" || sec.kind === "chorus" ? Math.round(mVal * 0.88) : Math.round(mVal * 0.35);
+          peaks[i] = pVal;
+          low[i] = lVal;
+          mid[i] = mVal;
+          high[i] = hVal;
+          vocal[i] = Math.min(255, vVal);
+        }
+        const bpm = 92 + (seed % 38);
+        const beatOffsetMs = 120 + (seed % 180);
+        const beatStepMs = 60000 / bpm;
+        const beatTimesMs = [];
+        for (let ms = beatOffsetMs; ms <= dur; ms += beatStepMs) {
+          beatTimesMs.push(Math.round(ms));
+        }
+        return {
+          version: 1,
+          revision: 1,
+          duration_ms: dur,
+          covered_ms: dur,
+          bin_width_ms: binWidthMs,
+          is_complete: true,
+          peaks,
+          low,
+          mid,
+          high,
+          vocal,
+          bpm,
+          beat_offset_ms: beatOffsetMs,
+          beat_times_ms: beatTimesMs,
+          sections,
+          peak_drop_ms: sections[4].start_ms,
+          climax_ms: Math.round((sections[4].start_ms + sections[4].end_ms) / 2),
+          dynamic_range_db: 9.2
         };
       }
       if (pn.startsWith("/api/sponsorblock/")) {

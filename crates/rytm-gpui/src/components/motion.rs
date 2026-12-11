@@ -15,6 +15,7 @@ impl SpringConfig {
     pub const HOVER: Self = Self::new(900.0, 60.0, 1.0);
     pub const PRESS: Self = Self::new(1600.0, 80.0, 1.0);
     pub const SCROLL: Self = Self::new(144.0, 24.0, 1.0).with_epsilons(0.25, 0.5);
+    pub const BEAT_BREATH: Self = Self::new(420.0, 41.0, 1.0).with_epsilons(0.001, 0.01);
 
     pub const fn new(stiffness: f32, damping: f32, mass: f32) -> Self {
         Self {
@@ -81,6 +82,19 @@ impl Spring {
 
     pub fn is_settled(&self) -> bool {
         self.settled
+    }
+
+    /// Injects an instantaneous velocity impulse (no-op when `reduce_motion` is enabled).
+    pub fn impulse(&mut self, delta_velocity: f32) {
+        if self.reduce_motion || !delta_velocity.is_finite() || delta_velocity == 0.0 {
+            return;
+        }
+        self.velocity += delta_velocity;
+        if (self.value - self.target).abs() >= self.config.settle_epsilon
+            || self.velocity.abs() >= self.config.velocity_epsilon
+        {
+            self.settled = false;
+        }
     }
 
     /// Advances the simulation by `dt` seconds and returns `true` while still animating.
@@ -245,6 +259,7 @@ mod tests {
             SpringConfig::HOVER,
             SpringConfig::PRESS,
             SpringConfig::SCROLL,
+            SpringConfig::BEAT_BREATH,
         ] {
             let mut spring = Spring::new(cfg, 0.0, false);
             spring.set_target(100.0);
@@ -399,5 +414,39 @@ mod tests {
         assert!(spring.is_settled());
         assert_eq!(spring.value, 0.0);
         assert_eq!(spring.velocity, 0.0);
+    }
+
+    #[test]
+    fn beat_breath_impulse_converges_smoothly_without_ringing() {
+        let mut spring = Spring::new(SpringConfig::BEAT_BREATH, 0.0, false);
+        spring.impulse(1.35);
+        assert!(!spring.is_settled());
+
+        let mut peak = 0.0_f32;
+        let mut min_val = f32::MAX;
+        for _ in 0..180 {
+            let active = spring.step(1.0 / 60.0);
+            peak = peak.max(spring.value);
+            min_val = min_val.min(spring.value);
+            if !active {
+                break;
+            }
+        }
+
+        assert!(spring.is_settled(), "BEAT_BREATH failed to settle");
+        assert_eq!(spring.value, 0.0);
+        assert_eq!(spring.velocity, 0.0);
+        assert!(peak > 0.015 && peak < 0.03, "unexpected peak: {peak}");
+        assert!(min_val >= -1e-6, "BEAT_BREATH rang negative: {min_val}");
+    }
+
+    #[test]
+    fn impulse_is_noop_when_reduce_motion_enabled() {
+        let mut spring = Spring::new(SpringConfig::BEAT_BREATH, 0.0, true);
+        spring.impulse(1.5);
+        assert!(spring.is_settled());
+        assert_eq!(spring.value, 0.0);
+        assert_eq!(spring.velocity, 0.0);
+        assert!(!spring.step(1.0 / 60.0));
     }
 }

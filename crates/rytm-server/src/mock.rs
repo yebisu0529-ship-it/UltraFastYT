@@ -16,8 +16,9 @@ use rytm_core::{
     PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal, PlaylistProposalTarget,
     PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus, SponsorSegment,
     TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track, TrackCount,
-    VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem, VideoStreamCatalog, WsEvent,
-    YouTubeComment, YouTubeHomeData, YouTubeSection,
+    TrackWaveformMap, VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem,
+    VideoStreamCatalog, WAVEFORM_VERSION, WaveformSection, WaveformSectionKind, WaveformUpdate,
+    WsEvent, YouTubeComment, YouTubeHomeData, YouTubeSection,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -651,6 +652,156 @@ fn migrate_legacy_theme(raw: &str) -> String {
         "phosphor-studio" => "amber-tape".to_string(),
         _ => raw.to_string(),
     }
+}
+
+fn mock_waveform_fixture(track_id: String, duration_ms: u64) -> WaveformUpdate {
+    const BIN_COUNT: usize = 120;
+    const BPM: f32 = 128.0;
+    const BEAT_OFFSET_MS: u32 = 240;
+
+    let duration_ms = duration_ms.max(12_000);
+    let bin_width_ms = (duration_ms / BIN_COUNT as u64).max(1);
+    let seed = track_id
+        .bytes()
+        .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(u64::from(b)));
+    let phase = (seed % 360) as f32 * (std::f32::consts::TAU / 360.0);
+
+    let mut peaks = Vec::with_capacity(BIN_COUNT);
+    let mut low = Vec::with_capacity(BIN_COUNT);
+    let mut mid = Vec::with_capacity(BIN_COUNT);
+    let mut high = Vec::with_capacity(BIN_COUNT);
+    let mut vocal = Vec::with_capacity(BIN_COUNT);
+
+    for i in 0..BIN_COUNT {
+        let frac = i as f32 / BIN_COUNT as f32;
+        let envelope = if frac < 0.15 {
+            0.30 + (frac / 0.15) * 0.22
+        } else if frac < 0.40 {
+            0.54 + ((frac - 0.15) / 0.25) * 0.14
+        } else if frac < 0.65 {
+            0.76 + ((frac - 0.40) / 0.25) * 0.12
+        } else if frac < 0.85 {
+            0.92 + ((frac - 0.65) / 0.20) * 0.06
+        } else {
+            0.52 - ((frac - 0.85) / 0.15) * 0.26
+        };
+
+        let pulse = 0.86 + 0.14 * (frac * 24.0 * std::f32::consts::TAU + phase).sin();
+        let l = (envelope
+            * (0.78 + 0.18 * (frac * 12.0 * std::f32::consts::TAU + phase).cos())
+            * 255.0)
+            .clamp(0.0, 255.0) as u8;
+        let m = (envelope
+            * (0.72 + 0.16 * (frac * 17.0 * std::f32::consts::TAU + phase * 1.3).sin())
+            * 255.0)
+            .clamp(0.0, 255.0) as u8;
+        let h = (envelope
+            * (0.58 + 0.20 * (frac * 29.0 * std::f32::consts::TAU + phase * 0.7).cos())
+            * 255.0)
+            .clamp(0.0, 255.0) as u8;
+        let v_weight = if (0.15..0.85).contains(&frac) {
+            0.82
+        } else {
+            0.30
+        };
+        let v = (envelope
+            * v_weight
+            * (0.80 + 0.20 * (frac * 9.0 * std::f32::consts::TAU + phase * 0.5).sin())
+            * 255.0)
+            .clamp(0.0, 255.0) as u8;
+        let p = ((envelope * pulse * 255.0).clamp(0.0, 255.0) as u8)
+            .max(l)
+            .max(m)
+            .max(h)
+            .max(v);
+
+        peaks.push(p);
+        low.push(l);
+        mid.push(m);
+        high.push(h);
+        vocal.push(v);
+    }
+
+    let beat_interval_ms = 60_000.0 / BPM;
+    let mut beat_times_ms = Vec::new();
+    let mut beat_idx = 0u32;
+    loop {
+        let t_ms = f64::from(BEAT_OFFSET_MS) + f64::from(beat_idx) * f64::from(beat_interval_ms);
+        let t_u64 = t_ms.round() as u64;
+        if t_u64 > duration_ms {
+            break;
+        }
+        if let Ok(t_u32) = u32::try_from(t_u64) {
+            beat_times_ms.push(t_u32);
+        }
+        beat_idx += 1;
+    }
+
+    let t15 = duration_ms * 15 / 100;
+    let t40 = duration_ms * 40 / 100;
+    let t65 = duration_ms * 65 / 100;
+    let t85 = duration_ms * 85 / 100;
+    let sections = vec![
+        WaveformSection {
+            start_ms: 0,
+            end_ms: t15,
+            kind: WaveformSectionKind::Intro,
+            intensity: 92,
+        },
+        WaveformSection {
+            start_ms: t15,
+            end_ms: t40,
+            kind: WaveformSectionKind::Verse,
+            intensity: 146,
+        },
+        WaveformSection {
+            start_ms: t40,
+            end_ms: t65,
+            kind: WaveformSectionKind::Chorus,
+            intensity: 212,
+        },
+        WaveformSection {
+            start_ms: t65,
+            end_ms: t85,
+            kind: WaveformSectionKind::Drop,
+            intensity: 244,
+        },
+        WaveformSection {
+            start_ms: t85,
+            end_ms: duration_ms,
+            kind: WaveformSectionKind::Outro,
+            intensity: 104,
+        },
+    ];
+
+    let dynamic_range_db = 7.5 + (seed % 30) as f32 * 0.1;
+
+    let mut update = WaveformUpdate {
+        track_id,
+        playback_epoch: None,
+        map: TrackWaveformMap {
+            version: WAVEFORM_VERSION,
+            revision: 1,
+            duration_ms,
+            covered_ms: duration_ms,
+            bin_width_ms,
+            is_complete: true,
+            peaks,
+            low,
+            mid,
+            high,
+            vocal,
+            bpm: Some(BPM),
+            beat_offset_ms: BEAT_OFFSET_MS,
+            beat_times_ms,
+            sections,
+            peak_drop_ms: Some(t65),
+            climax_ms: Some(duration_ms * 74 / 100),
+            dynamic_range_db: Some(dynamic_range_db),
+        },
+    };
+    update.sanitize_for_wire();
+    update
 }
 
 impl RytmBackend for MockBackend {
@@ -2368,6 +2519,47 @@ impl RytmBackend for MockBackend {
                 }
             });
             Ok(())
+        })
+    }
+
+    fn track_waveform(
+        &self,
+        track_id: String,
+    ) -> BoxedFut<'_, BackendResult<Option<WaveformUpdate>>> {
+        Box::pin(async move {
+            let known_duration = Self::seed_tracks()
+                .into_iter()
+                .find(|t| t.id == track_id)
+                .map(|t| t.duration_ms)
+                .or_else(|| {
+                    self.with_inner(|inner| {
+                        inner
+                            .player
+                            .snapshot
+                            .current_track
+                            .iter()
+                            .chain(inner.player.snapshot.queue.items.iter())
+                            .chain(inner.liked.iter())
+                            .chain(inner.history.iter())
+                            .chain(inner.playlists.iter().flat_map(|pl| pl.tracks.iter()))
+                            .find(|t| t.id == track_id)
+                            .map(|t| t.duration_ms)
+                    })
+                })
+                .or_else(|| {
+                    if track_id == "demo"
+                        || (track_id.starts_with("local:") && track_id.len() > "local:".len())
+                    {
+                        Some(180_000)
+                    } else {
+                        None
+                    }
+                });
+
+            Ok(known_duration.map(|dur| {
+                let resolved_dur = if dur == 0 { 180_000 } else { dur };
+                mock_waveform_fixture(track_id, resolved_dur)
+            }))
         })
     }
 

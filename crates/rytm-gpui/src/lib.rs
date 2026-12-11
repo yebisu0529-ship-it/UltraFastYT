@@ -284,6 +284,24 @@ pub fn run_gpui_desktop(
     std::mem::replace(&mut *result.borrow_mut(), Ok(()))
 }
 
+fn should_refresh_on_spectrum(
+    effectively_visible: bool,
+    playing: bool,
+    axis: AppAxis,
+    mini_mode: bool,
+    music_view: state::MusicView,
+    effective_fx: rytm_core::WaveformFxMode,
+    visualizer_mode: state::VisualizerMode,
+) -> bool {
+    effectively_visible
+        && playing
+        && axis == AppAxis::Music
+        && !mini_mode
+        && music_view == state::MusicView::Stage
+        && (effective_fx != rytm_core::WaveformFxMode::Off
+            || visualizer_mode != state::VisualizerMode::Off)
+}
+
 fn subscribe(
     app: &UltraFastApp,
     mut signals: mpsc::UnboundedReceiver<GpuiSignal>,
@@ -307,6 +325,7 @@ fn subscribe(
                 if let Ok(playback) = playback {
                     app.store.set_playback(playback);
                     app.sync_lyrics_offset_for_current_track(cx);
+                    app.sync_waveform_for_current_track(cx, false);
                 }
                 if let Ok(account) = account { app.store.account = account; }
                 if let Ok(output) = output { app.store.audio_output = output; }
@@ -329,11 +348,34 @@ fn subscribe(
                 event = events.recv() => match event {
                     Ok(event) => {
                         if cx.update(|window, cx| view.update(cx, |app, cx| {
-                            let palette_changed = matches!(event, WsEvent::State(_));
-                            let refresh = match &event {
-                                WsEvent::Spectrum { .. } => {
-                                    app.store.music_view == state::MusicView::Stage || app.store.mini_mode
+                            let effectively_visible = app.is_effectively_visible()
+                                && !crate::app::is_window_minimized(window);
+                            if let WsEvent::WaveformUpdated(update) = event {
+                                if app.store.apply_waveform_update(update) && effectively_visible {
+                                    cx.notify();
                                 }
+                                return;
+                            }
+                            let palette_changed = matches!(event, WsEvent::State(_));
+                            let prev_track_id = if palette_changed {
+                                app.store
+                                    .playback
+                                    .current_track
+                                    .as_ref()
+                                    .map(|track| track.id.clone())
+                            } else {
+                                None
+                            };
+                            let refresh = match &event {
+                                WsEvent::Spectrum { .. } => should_refresh_on_spectrum(
+                                    effectively_visible,
+                                    app.store.playback.status == PlaybackStatus::Playing,
+                                    app.store.axis,
+                                    app.store.mini_mode,
+                                    app.store.music_view,
+                                    app.store.effective_waveform_fx(cx.reduce_motion()),
+                                    app.store.visualizer_mode,
+                                ),
                                 WsEvent::Loudness(_) | WsEvent::SignalPath(_) => app.store.music_view == state::MusicView::Eq,
                                 WsEvent::VideoSync(_) => app.store.axis == AppAxis::YouTube && app.store.yt_view == state::YtView::Cinema,
                                 WsEvent::AiStep(_) => app.store.copilot_open,
@@ -353,8 +395,16 @@ fn subscribe(
                                 app.sync_theme(cx);
                                 app.sync_dwm_backdrop(window);
                                 app.sync_lyrics_offset_for_current_track(cx);
+                                let next_track_id = app
+                                    .store
+                                    .playback
+                                    .current_track
+                                    .as_ref()
+                                    .map(|track| track.id.as_str());
+                                let track_changed = prev_track_id.as_deref() != next_track_id;
+                                app.sync_waveform_for_current_track(cx, track_changed);
                             }
-                            if app.visible && refresh { cx.notify(); }
+                            if effectively_visible && refresh { cx.notify(); }
                         })).is_err() { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -369,6 +419,7 @@ fn subscribe(
                                 if let Ok(state) = state {
                                     app.store.set_playback(state);
                                     app.sync_lyrics_offset_for_current_track(cx);
+                                    app.sync_waveform_for_current_track(cx, true);
                                 }
                                 if let Ok(account) = account { app.store.account = account; }
                                 if let Ok(sleep) = sleep { app.store.sleep_timer = sleep; }
@@ -643,7 +694,8 @@ fn poll_integrations(
                             .toasts
                             .retain(|toast| toast.received_at.elapsed() < Duration::from_secs(5));
                     }
-                    if app.visible
+                    if app.is_effectively_visible()
+                        && !crate::app::is_window_minimized(window)
                         && (expired || app.store.playback.status == PlaybackStatus::Playing)
                     {
                         cx.notify();
@@ -852,5 +904,81 @@ mod tests {
         );
         assert_eq!(cached, next);
         assert!(retry_after.is_none());
+    }
+
+    #[test]
+    fn spectrum_refresh_gate_blocks_minimized_youtube_mini_and_fx_off() {
+        use super::should_refresh_on_spectrum;
+        use crate::state::{MusicView, VisualizerMode};
+        use rytm_core::{AppAxis, WaveformFxMode};
+
+        assert!(should_refresh_on_spectrum(
+            true,
+            true,
+            AppAxis::Music,
+            false,
+            MusicView::Stage,
+            WaveformFxMode::Dynamic,
+            VisualizerMode::Off,
+        ));
+        assert!(should_refresh_on_spectrum(
+            true,
+            true,
+            AppAxis::Music,
+            false,
+            MusicView::Stage,
+            WaveformFxMode::Off,
+            VisualizerMode::NeonBar,
+        ));
+        // Minimized / hidden
+        assert!(!should_refresh_on_spectrum(
+            false,
+            true,
+            AppAxis::Music,
+            false,
+            MusicView::Stage,
+            WaveformFxMode::Dynamic,
+            VisualizerMode::NeonBar,
+        ));
+        // YouTube axis
+        assert!(!should_refresh_on_spectrum(
+            true,
+            true,
+            AppAxis::YouTube,
+            false,
+            MusicView::Stage,
+            WaveformFxMode::Dynamic,
+            VisualizerMode::NeonBar,
+        ));
+        // Mini player (handled by 100ms/200ms ticker, not 20Hz WS)
+        assert!(!should_refresh_on_spectrum(
+            true,
+            true,
+            AppAxis::Music,
+            true,
+            MusicView::Stage,
+            WaveformFxMode::Dynamic,
+            VisualizerMode::NeonBar,
+        ));
+        // Both FX and visualizer off on Stage
+        assert!(!should_refresh_on_spectrum(
+            true,
+            true,
+            AppAxis::Music,
+            false,
+            MusicView::Stage,
+            WaveformFxMode::Off,
+            VisualizerMode::Off,
+        ));
+        // Non-Stage Music view
+        assert!(!should_refresh_on_spectrum(
+            true,
+            true,
+            AppAxis::Music,
+            false,
+            MusicView::Home,
+            WaveformFxMode::Dynamic,
+            VisualizerMode::NeonBar,
+        ));
     }
 }

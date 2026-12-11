@@ -27,6 +27,7 @@ pub mod mix;
 pub(crate) mod time_stretch;
 pub mod vocal_map;
 pub mod wasapi_excl;
+pub mod waveform;
 
 pub use decoder::{DecodedSource, DecoderDescription, ResamplerKind, UrlRefreshFn};
 pub use dsp::{BiquadFilter, EqProcessor};

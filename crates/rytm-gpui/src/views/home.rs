@@ -15,6 +15,8 @@ use crate::{
     theme::{RytmThemePalette, mix_accent},
 };
 
+use super::library::{ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill};
+
 fn card_radii(palette: &RytmThemePalette) -> (f32, f32) {
     let r_card = (u16::from(palette.radius_large) + 6).clamp(8, 14) as f32;
     let r_thumb = (r_card - 4.0).max(4.0);
@@ -241,11 +243,12 @@ fn play_video(app: &UltraFastApp, video: VideoItem, cx: &mut Context<UltraFastAp
 fn render_quick_pick_row(
     idx: usize,
     track: Track,
-    is_current: bool,
+    active_pill: Option<ActiveTrackPill>,
     scale: f32,
     palette: &RytmThemePalette,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let is_current = active_pill.is_some();
     let accent = rgb(palette.accent);
     let bg_panel = rgb(palette.panel);
     let bg_well = rgb(palette.well);
@@ -354,6 +357,15 @@ fn render_quick_pick_row(
                         .child(format!("{artist} · {dur}")),
                 ),
         )
+        .when_some(active_pill, |row, pill| {
+            row.child(render_active_waveform_pill(
+                ("home-qp-wf-pill", idx),
+                "home-qp-sparkline",
+                "home-qp-micro-bars",
+                pill,
+                palette,
+            ))
+        })
         .child(
             div()
                 .flex_none()
@@ -419,11 +431,12 @@ fn render_quick_pick_row(
 fn render_track_card(
     key: String,
     track: Track,
-    is_current: bool,
+    active_pill: Option<ActiveTrackPill>,
     scale: f32,
     palette: &RytmThemePalette,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let is_current = active_pill.is_some();
     let accent = rgb(palette.accent);
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
@@ -563,7 +576,22 @@ fn render_track_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_size(px(11.0)).text_color(fg_muted).child(dur))
+                .child(if let Some(pill) = active_pill {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().text_size(px(11.0)).text_color(fg_muted).child(dur))
+                        .child(render_active_waveform_pill(
+                            "home-card-wf-pill",
+                            "home-card-sparkline",
+                            "home-card-micro-bars",
+                            pill,
+                            palette,
+                        ))
+                } else {
+                    div().text_size(px(11.0)).text_color(fg_muted).child(dur)
+                })
                 .child(
                     div()
                         .flex()
@@ -771,6 +799,9 @@ pub fn render(
         .as_ref()
         .map(|t| t.id.clone());
     let current_track = app.store.playback.current_track.clone();
+    let active_pill = current_track
+        .as_ref()
+        .map(|t| resolve_active_track_pill(t.id.as_str(), t.duration_ms, app, cx.reduce_motion()));
 
     let header = div()
         .flex()
@@ -1061,17 +1092,30 @@ pub fn render(
                         .flex_col()
                         .gap_2()
                         .child(
-                            div().flex().items_center().gap_1p5().child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(accent.alpha(0.2))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(accent)
-                                    .child(badge_text),
-                            ),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(accent.alpha(0.2))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .child(badge_text),
+                                )
+                                .when_some(active_pill.filter(|_| is_now_playing), |row, pill| {
+                                    row.child(render_active_waveform_pill(
+                                        "home-hero-wf-pill",
+                                        "home-hero-sparkline",
+                                        "home-hero-micro-bars",
+                                        pill,
+                                        &palette,
+                                    ))
+                                }),
                         )
                         .child(
                             div()
@@ -1208,8 +1252,8 @@ pub fn render(
                     ))),
             )
             .children(data.quick_picks.iter().take(4).enumerate().map(|(i, t)| {
-                let is_cur = current_id.as_deref() == Some(t.id.as_str());
-                render_quick_pick_row(i, t.clone(), is_cur, scale, &palette, cx)
+                let row_pill = active_pill.filter(|_| current_id.as_deref() == Some(t.id.as_str()));
+                render_quick_pick_row(i, t.clone(), row_pill, scale, &palette, cx)
             }));
 
         content = content.child(
@@ -1240,11 +1284,13 @@ pub fn render(
                             div().flex().flex_wrap().gap(px(16.0)).children(
                                 data.quick_picks.iter().skip(4).take(12).enumerate().map(
                                     |(i, t)| {
-                                        let is_cur = current_id.as_deref() == Some(t.id.as_str());
+                                        let card_pill = active_pill.filter(|_| {
+                                            current_id.as_deref() == Some(t.id.as_str())
+                                        });
                                         render_track_card(
                                             format!("qp-{i}"),
                                             t.clone(),
-                                            is_cur,
+                                            card_pill,
                                             scale,
                                             &palette,
                                             cx,
@@ -1322,11 +1368,12 @@ pub fn render(
                     )
                     .child(div().flex().flex_wrap().gap(px(16.0)).children(
                         section.items.iter().take(12).enumerate().map(|(i, t)| {
-                            let is_cur = current_id.as_deref() == Some(t.id.as_str());
+                            let card_pill = active_pill
+                                .filter(|_| current_id.as_deref() == Some(t.id.as_str()));
                             render_track_card(
                                 format!("sec-{sec_idx}-{i}"),
                                 t.clone(),
-                                is_cur,
+                                card_pill,
                                 scale,
                                 &palette,
                                 cx,

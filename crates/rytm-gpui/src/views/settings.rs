@@ -11,7 +11,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
-use rytm_core::AppConfig;
+use rytm_core::{AppConfig, WaveformFxMode};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
@@ -19,6 +19,40 @@ use crate::{
     state::{MusicView, SettingsTab},
     theme::THEME_REGISTRY,
 };
+
+pub(super) const WAVEFORM_FX_OPTIONS: [(WaveformFxMode, &str, &str, &str); 3] = [
+    (
+        WaveformFxMode::Dynamic,
+        "settings-waveform-fx-dynamic",
+        "Dynamic",
+        "ダイナミック",
+    ),
+    (
+        WaveformFxMode::Subtle,
+        "settings-waveform-fx-subtle",
+        "Subtle",
+        "さりげなく",
+    ),
+    (
+        WaveformFxMode::Off,
+        "settings-waveform-fx-off",
+        "Off",
+        "オフ",
+    ),
+];
+
+pub(super) const WAVEFORM_FX_REDUCE_MOTION_NOTE: (&str, &str) = (
+    "OS Reduce Motion automatically pauses dynamic motion while keeping the static waveform visible.",
+    "OS の視差効果を減らす設定時は動的な演出を自動停止し、静止波形のみを表示します。",
+);
+
+pub(super) const fn waveform_fx_mode_labels(mode: WaveformFxMode) -> (&'static str, &'static str) {
+    match mode {
+        WaveformFxMode::Dynamic => ("Dynamic", "ダイナミック"),
+        WaveformFxMode::Subtle => ("Subtle", "さりげなく"),
+        WaveformFxMode::Off => ("Off", "オフ"),
+    }
+}
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
 
@@ -186,6 +220,37 @@ fn choices(
                     }))
             })),
     )
+}
+
+fn waveform_fx_control(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
+    let current = app.store.config.waveform_fx_mode;
+    let (note_en, note_ja) = WAVEFORM_FX_REDUCE_MOTION_NOTE;
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(property(
+            app.store.t("Waveform FX", "波形演出"),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(WAVEFORM_FX_OPTIONS.iter().map(|&(mode, id, en, ja)| {
+                    Button::new(id)
+                        .small()
+                        .selected(current == mode)
+                        .label(app.store.t(en, ja))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.set_waveform_fx_mode(mode, cx);
+                        }))
+                })),
+        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(app.store.t(note_en, note_ja)),
+        )
 }
 
 fn stepper(
@@ -435,7 +500,8 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                     app,
                     cx,
                     |config| config.tray_hibernate_webview = !config.tray_hibernate_webview,
-                )),
+                ))
+                .child(waveform_fx_control(app, cx)),
             cx,
         ))
         .child(group(
@@ -1229,4 +1295,28 @@ pub fn render(
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_fx_options_cover_three_modes_with_bilingual_labels() {
+        let modes: Vec<WaveformFxMode> = WAVEFORM_FX_OPTIONS.iter().map(|opt| opt.0).collect();
+        assert_eq!(
+            modes,
+            vec![
+                WaveformFxMode::Dynamic,
+                WaveformFxMode::Subtle,
+                WaveformFxMode::Off,
+            ]
+        );
+        for &(mode, id, en, ja) in &WAVEFORM_FX_OPTIONS {
+            assert!(!id.is_empty());
+            assert_eq!(waveform_fx_mode_labels(mode), (en, ja));
+        }
+        assert!(WAVEFORM_FX_REDUCE_MOTION_NOTE.0.contains("Reduce Motion"));
+        assert!(WAVEFORM_FX_REDUCE_MOTION_NOTE.1.contains("静止波形"));
+    }
 }

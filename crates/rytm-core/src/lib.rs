@@ -20,9 +20,13 @@ pub mod types;
 pub use signal::*;
 pub use talk_translate::*;
 pub use types::*;
-// Named re-export next to the glob above so the Custom Theme Extension
-// contract stays discoverable even if `types` gains submodules.
-pub use types::{CustomThemeConfig, UpdateStatus};
+// Named re-export next to the glob above so the Custom Theme Extension and
+// Waveform contracts stay discoverable even if `types` gains submodules.
+pub use types::{
+    is_valid_waveform_track_id, CustomThemeConfig, TrackWaveformMap, UpdateStatus, WaveformFxMode,
+    WaveformSection, WaveformSectionKind, WaveformUpdate, MAX_WAVEFORM_BEATS, MAX_WAVEFORM_BINS,
+    MAX_WAVEFORM_SECTIONS, MAX_WAVEFORM_TRACK_ID_BYTES, MAX_WAVEFORM_WIRE_BYTES, WAVEFORM_VERSION,
+};
 
 /// Returns `true` only for globally routable public IP addresses.
 ///

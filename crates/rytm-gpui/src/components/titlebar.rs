@@ -1,12 +1,13 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
-    Anchor, Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, Window, anchored, deferred, div, img,
-    point, prelude::FluentBuilder as _, px, rgb,
+    Anchor, Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, StyledImage, Window, anchored,
+    canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _, px, rgb, size,
 };
 use gpui_component::{ActiveTheme as _, TitleBar};
-use rytm_core::AppAxis;
+use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode};
 
 static BRAND_APP_ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
     Arc::new(gpui::Image::from_bytes(
@@ -26,9 +27,235 @@ use crate::{
     http_client::image_url,
     i18n::{Locale, Text},
     icons::{IconName, icon},
-    state::{LibraryTab, SettingsTab},
-    theme::{RytmThemePalette, THEME_REGISTRY},
+    state::{LibraryTab, SettingsTab, WaveformFrameSample},
+    theme::{RytmThemePalette, THEME_REGISTRY, mix_accent},
 };
+
+const HAIRLINE_MIN_THICKNESS: f32 = 1.5;
+const HAIRLINE_MAX_THICKNESS: f32 = 2.0;
+
+#[inline]
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_hsla(color: Hsla) -> Hsla {
+    let h = if color.h.is_finite() {
+        color.h.rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    Hsla {
+        h,
+        s: sanitize_unit(color.s),
+        l: sanitize_unit(color.l),
+        a: sanitize_unit(color.a),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TitlebarPlaybackSignal {
+    axis: AppAxis,
+    playing: bool,
+    has_track: bool,
+    effective_fx: WaveformFxMode,
+    pos_ms: u64,
+    duration_ms: u64,
+    anim_phase: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TitlebarEnergyHairline {
+    progress: Option<f32>,
+    thickness: f32,
+    bed_color: Hsla,
+    tail_color: Hsla,
+    head_color: Hsla,
+    pulse_tip_color: Hsla,
+    pulse_tip_span: f32,
+    tab_pulse_color: Hsla,
+}
+
+fn resolve_energy_hairline(
+    signal: TitlebarPlaybackSignal,
+    frame: &WaveformFrameSample,
+    palette: &RytmThemePalette,
+) -> Option<TitlebarEnergyHairline> {
+    if signal.axis != AppAxis::Music
+        || !signal.playing
+        || !signal.has_track
+        || signal.effective_fx == WaveformFxMode::Off
+        || frame.fx_mode == WaveformFxMode::Off
+    {
+        return None;
+    }
+
+    let fx_scale = match signal.effective_fx {
+        WaveformFxMode::Dynamic => 1.0,
+        WaveformFxMode::Subtle => 0.35,
+        WaveformFxMode::Off => return None,
+    };
+
+    let energy = sanitize_unit(frame.energy);
+    let beat = sanitize_unit(frame.beat_pulse);
+    let drop_impact = sanitize_unit(frame.drop_impact);
+    let bass = sanitize_unit(frame.bass);
+    let phase = if signal.anim_phase.is_finite() {
+        signal.anim_phase
+    } else {
+        0.0
+    };
+
+    let progress = (signal.duration_ms > 0)
+        .then(|| ((signal.pos_ms as f64 / signal.duration_ms as f64).clamp(0.0, 1.0)) as f32);
+
+    let climax_lift = if frame.is_climax { 0.20 } else { 0.0 };
+    let thickness = (HAIRLINE_MIN_THICKNESS + (0.30 * beat + climax_lift) * fx_scale)
+        .clamp(HAIRLINE_MIN_THICKNESS, HAIRLINE_MAX_THICKNESS);
+
+    let warm_target = mix_accent(palette.warning, palette.danger, 0.28);
+    let warm_blend = if frame.is_climax {
+        let mode_warm_scale = if signal.effective_fx == WaveformFxMode::Subtle {
+            0.65
+        } else {
+            1.0
+        };
+        ((0.42 + 0.16 * energy + 0.10 * beat + 0.12 * drop_impact).clamp(0.38, 0.70)
+            * mode_warm_scale)
+            .clamp(0.24, 0.70)
+    } else {
+        ((0.08 * bass + 0.16 * drop_impact) * fx_scale).clamp(0.0, 0.22)
+    };
+
+    let core_hex = mix_accent(palette.accent, warm_target, warm_blend);
+    let tail_hex = if frame.is_climax {
+        mix_accent(palette.accent, warm_target, warm_blend * 0.65)
+    } else {
+        mix_accent(palette.accent, palette.secondary_accent, 0.18)
+    };
+    let luminous_mix = if palette.dark { 0.32 } else { 0.14 };
+    let tip_target = if frame.is_climax {
+        mix_accent(warm_target, palette.foreground, luminous_mix)
+    } else {
+        mix_accent(palette.accent, palette.foreground, luminous_mix)
+    };
+    let tip_hex = mix_accent(
+        core_hex,
+        tip_target,
+        ((0.42 + 0.36 * beat) * fx_scale).clamp(0.0, 0.82),
+    );
+
+    let ambient_breath = ((phase * 2.2).sin() * 0.5 + 0.5) * 0.04 * fx_scale;
+    let base_alpha = if palette.dark { 0.36 } else { 0.42 };
+    let climax_alpha_boost = if frame.is_climax { 0.09 } else { 0.0 };
+    let head_alpha = (base_alpha
+        + (0.34 * energy + 0.24 * beat + 0.10 * drop_impact + climax_alpha_boost) * fx_scale
+        + ambient_breath)
+        .clamp(0.28, 0.94);
+    let tail_alpha = (head_alpha * 0.68).clamp(0.18, 0.76);
+    let bed_base = if palette.dark { 0.05 } else { 0.07 };
+    let bed_alpha = (bed_base
+        + (0.10 * energy + 0.07 * beat + if frame.is_climax { 0.05 } else { 0.0 }) * fx_scale)
+        .clamp(0.0, 0.25);
+    let tip_alpha = (head_alpha + (0.12 + 0.20 * beat) * fx_scale).clamp(head_alpha, 0.98);
+    let pulse_tip_span = (12.0 + (10.0 * energy + 14.0 * beat) * fx_scale).clamp(10.0, 36.0);
+    let tab_alpha = (0.82 + (0.10 * energy + 0.08 * beat) * fx_scale).clamp(0.80, 1.0);
+
+    Some(TitlebarEnergyHairline {
+        progress,
+        thickness,
+        bed_color: sanitize_hsla(Hsla::from(rgb(core_hex)).alpha(bed_alpha)),
+        tail_color: sanitize_hsla(Hsla::from(rgb(tail_hex)).alpha(tail_alpha)),
+        head_color: sanitize_hsla(Hsla::from(rgb(core_hex)).alpha(head_alpha)),
+        pulse_tip_color: sanitize_hsla(Hsla::from(rgb(tip_hex)).alpha(tip_alpha)),
+        pulse_tip_span,
+        tab_pulse_color: sanitize_hsla(Hsla::from(rgb(core_hex)).alpha(tab_alpha)),
+    })
+}
+
+fn paint_ambient_energy_hairline(
+    bounds: Bounds<Pixels>,
+    hairline: &TitlebarEnergyHairline,
+    window: &mut Window,
+) {
+    let w: f32 = bounds.size.width.into();
+    let h: f32 = bounds.size.height.into();
+    if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 0.5 {
+        return;
+    }
+
+    let bed_h = HAIRLINE_MIN_THICKNESS.min(h);
+    let bed_y = bounds.origin.y + px((h - bed_h).max(0.0));
+    window.paint_quad(fill(
+        Bounds::new(point(bounds.origin.x, bed_y), size(px(w), px(bed_h))),
+        hairline.bed_color,
+    ));
+
+    let line_h = hairline
+        .thickness
+        .clamp(HAIRLINE_MIN_THICKNESS, HAIRLINE_MAX_THICKNESS)
+        .min(h);
+    let line_y = bounds.origin.y + px((h - line_h).max(0.0));
+
+    if let Some(progress) = hairline.progress {
+        let fill_w = (w * sanitize_unit(progress)).clamp(0.0, w);
+        if fill_w >= 1.0 {
+            window.paint_quad(fill(
+                Bounds::new(point(bounds.origin.x, line_y), size(px(fill_w), px(line_h))),
+                linear_gradient(
+                    90.0,
+                    linear_color_stop(hairline.tail_color, 0.0),
+                    linear_color_stop(hairline.head_color, 1.0),
+                ),
+            ));
+
+            let tip_w = hairline.pulse_tip_span.min(fill_w);
+            if tip_w >= 1.5 {
+                let tip_h = HAIRLINE_MAX_THICKNESS.min(h);
+                let tip_y = bounds.origin.y + px((h - tip_h).max(0.0));
+                let tip_x = bounds.origin.x + px(fill_w - tip_w);
+                let mut tip_fade = hairline.pulse_tip_color;
+                tip_fade.a = 0.0;
+                window.paint_quad(fill(
+                    Bounds::new(point(tip_x, tip_y), size(px(tip_w), px(tip_h))),
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(tip_fade, 0.0),
+                        linear_color_stop(hairline.pulse_tip_color, 1.0),
+                    ),
+                ));
+            }
+        }
+    } else {
+        let half_w = w * 0.5;
+        let mut edge_fade = hairline.tail_color;
+        edge_fade.a = 0.0;
+        window.paint_quad(fill(
+            Bounds::new(point(bounds.origin.x, line_y), size(px(half_w), px(line_h))),
+            linear_gradient(
+                90.0,
+                linear_color_stop(edge_fade, 0.0),
+                linear_color_stop(hairline.head_color, 1.0),
+            ),
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(bounds.origin.x + px(half_w), line_y),
+                size(px(w - half_w), px(line_h)),
+            ),
+            linear_gradient(
+                90.0,
+                linear_color_stop(hairline.head_color, 0.0),
+                linear_color_stop(edge_fade, 1.0),
+            ),
+        ));
+    }
+}
 
 fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
     app.active_palette()
@@ -71,6 +298,31 @@ pub fn render(
     let locale = app.store.locale;
     let current_theme_id = app.store.config.theme.clone();
     let tray_available = app.tray_available;
+
+    let track_duration_ms = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map_or(0, |t| t.duration_ms);
+    let duration_ms = if app.store.playback.duration_ms > 0 {
+        app.store.playback.duration_ms
+    } else {
+        track_duration_ms
+    };
+    let hairline = resolve_energy_hairline(
+        TitlebarPlaybackSignal {
+            axis,
+            playing: app.store.playback.status == PlaybackStatus::Playing,
+            has_track: app.store.playback.current_track.is_some(),
+            effective_fx: app.store.effective_waveform_fx(cx.reduce_motion()),
+            pos_ms: app.store.playback_position_ms(),
+            duration_ms,
+            anim_phase: app.store.anim_phase,
+        },
+        &app.store.waveform_frame,
+        &palette,
+    );
 
     let account = app.store.account.clone();
     let avatar_url = account.avatar_url.as_deref().and_then(image_url);
@@ -236,6 +488,9 @@ pub fn render(
                 .gap_1()
                 .child({
                     let active = axis == AppAxis::Music;
+                    let music_tab_accent = hairline
+                        .as_ref()
+                        .map_or_else(|| Hsla::from(accent), |h| h.tab_pulse_color);
                     div()
                         .id("axis-tab-music")
                         .key_context(SHORTCUT_CONTEXT)
@@ -258,11 +513,13 @@ pub fn render(
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.dispatch(ControlAction::Music(music_view), window, cx);
                         }))
-                        .child(icon(IconName::Music).size(px(13.0)).text_color(if active {
-                            accent
-                        } else {
-                            fg_muted
-                        }))
+                        .child(icon(IconName::Music).size(px(13.0)).text_color(
+                            if active || hairline.is_some() {
+                                music_tab_accent
+                            } else {
+                                Hsla::from(fg_muted)
+                            },
+                        ))
                         .child(music_label)
                         .when(active, |el| {
                             el.child(
@@ -273,7 +530,7 @@ pub fn render(
                                     .bottom_0()
                                     .h(px(2.0))
                                     .rounded_full()
-                                    .bg(accent),
+                                    .bg(music_tab_accent),
                             )
                         })
                 })
@@ -1072,26 +1329,254 @@ pub fn render(
                 .child(icon(IconName::Settings).size(px(14.0))),
         );
 
-    TitleBar::new()
-        .h(px(44.0))
-        .bg(bg_elevated)
-        .border_b_1()
-        .border_color(cx.theme().border)
+    div()
+        .relative()
+        .flex_shrink_0()
         .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .pr_2()
-                .child(left_zone)
-                .child(center_zone)
-                .child(right_zone),
+            TitleBar::new()
+                .h(px(44.0))
+                .bg(bg_elevated)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pr_2()
+                        .child(left_zone)
+                        .child(center_zone)
+                        .child(right_zone),
+                )
+                .on_close_window(cx.listener(|app, _, window, cx| {
+                    app.dispatch(ControlAction::Window(WindowAction::Close), window, cx);
+                })),
         )
-        .on_close_window(cx.listener(|app, _, window, cx| {
-            app.dispatch(ControlAction::Window(WindowAction::Close), window, cx);
-        }))
+        .when_some(hairline, |bar, hairline| {
+            // Paint-only overlay with zero hitboxes so window drag and caption controls remain untouched.
+            bar.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(HAIRLINE_MAX_THICKNESS))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_ambient_energy_hairline(bounds, &hairline, window);
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_valid_hsla(c: Hsla, ctx: &str) {
+        assert!(
+            c.h.is_finite() && (0.0..=1.0).contains(&c.h),
+            "invalid h={} in {ctx}",
+            c.h
+        );
+        assert!(
+            c.s.is_finite() && (0.0..=1.0).contains(&c.s),
+            "invalid s={} in {ctx}",
+            c.s
+        );
+        assert!(
+            c.l.is_finite() && (0.0..=1.0).contains(&c.l),
+            "invalid l={} in {ctx}",
+            c.l
+        );
+        assert!(
+            c.a.is_finite() && (0.0..=1.0).contains(&c.a),
+            "invalid a={} in {ctx}",
+            c.a
+        );
+    }
+
+    fn base_signal() -> TitlebarPlaybackSignal {
+        TitlebarPlaybackSignal {
+            axis: AppAxis::Music,
+            playing: true,
+            has_track: true,
+            effective_fx: WaveformFxMode::Dynamic,
+            pos_ms: 45_000,
+            duration_ms: 180_000,
+            anim_phase: 0.0,
+        }
+    }
+
+    fn base_frame() -> WaveformFrameSample {
+        WaveformFrameSample {
+            position_ms: 45_000,
+            energy: 0.35,
+            bass: 0.30,
+            mid: 0.35,
+            high: 0.25,
+            vocal: 0.30,
+            beat_pulse: 0.0,
+            drop_impact: 0.0,
+            beat_serial: 1,
+            section_kind: None,
+            is_climax: false,
+            next_drop_ms: None,
+            has_waveform: true,
+            fx_mode: WaveformFxMode::Dynamic,
+        }
+    }
+
+    #[test]
+    fn hairline_is_absent_when_fx_off_paused_idle_or_youtube_axis() {
+        let palette = &THEME_REGISTRY[0];
+        let frame = base_frame();
+
+        let mut off_signal = base_signal();
+        off_signal.effective_fx = WaveformFxMode::Off;
+        assert!(resolve_energy_hairline(off_signal, &frame, palette).is_none());
+
+        let mut off_frame = base_frame();
+        off_frame.fx_mode = WaveformFxMode::Off;
+        assert!(resolve_energy_hairline(base_signal(), &off_frame, palette).is_none());
+
+        for status in [
+            PlaybackStatus::Paused,
+            PlaybackStatus::Stopped,
+            PlaybackStatus::Loading,
+            PlaybackStatus::Error("err".into()),
+        ] {
+            let mut sig = base_signal();
+            sig.playing = status == PlaybackStatus::Playing;
+            assert!(resolve_energy_hairline(sig, &frame, palette).is_none());
+        }
+
+        let mut no_track = base_signal();
+        no_track.has_track = false;
+        assert!(resolve_energy_hairline(no_track, &frame, palette).is_none());
+
+        let mut yt_axis = base_signal();
+        yt_axis.axis = AppAxis::YouTube;
+        assert!(resolve_energy_hairline(yt_axis, &frame, palette).is_none());
+    }
+
+    #[test]
+    fn hairline_reflects_progress_breathes_with_energy_and_beat_and_warms_on_climax() {
+        let palette = &THEME_REGISTRY[0];
+        let sig = base_signal();
+
+        let mut quiet = base_frame();
+        quiet.energy = 0.10;
+        quiet.beat_pulse = 0.0;
+
+        let mut loud = quiet;
+        loud.energy = 0.85;
+
+        let mut pulsing = loud;
+        pulsing.beat_pulse = 0.90;
+
+        let mut climax = loud;
+        climax.is_climax = true;
+
+        let h_quiet = resolve_energy_hairline(sig, &quiet, palette).expect("active hairline");
+        let h_loud = resolve_energy_hairline(sig, &loud, palette).expect("active hairline");
+        let h_pulse = resolve_energy_hairline(sig, &pulsing, palette).expect("active hairline");
+        let h_climax = resolve_energy_hairline(sig, &climax, palette).expect("active hairline");
+
+        assert!((h_quiet.progress.expect("known duration") - 0.25).abs() < 1e-5);
+        assert!(h_loud.head_color.a > h_quiet.head_color.a);
+        assert!(h_pulse.head_color.a > h_loud.head_color.a);
+        assert!(h_pulse.pulse_tip_span > h_loud.pulse_tip_span);
+        assert!(h_pulse.thickness > h_loud.thickness);
+        assert!(h_climax.head_color.a > h_loud.head_color.a);
+        assert_ne!(
+            (
+                h_climax.head_color.h,
+                h_climax.head_color.s,
+                h_climax.head_color.l
+            ),
+            (
+                h_loud.head_color.h,
+                h_loud.head_color.s,
+                h_loud.head_color.l
+            )
+        );
+
+        let mut subtle_sig = sig;
+        subtle_sig.effective_fx = WaveformFxMode::Subtle;
+        let mut subtle_frame = pulsing;
+        subtle_frame.fx_mode = WaveformFxMode::Subtle;
+        let h_subtle =
+            resolve_energy_hairline(subtle_sig, &subtle_frame, palette).expect("subtle hairline");
+        assert!(h_subtle.head_color.a < h_pulse.head_color.a);
+    }
+
+    #[test]
+    fn hairline_outputs_stay_finite_and_bounded_across_all_themes_and_edge_floats() {
+        let edge_frames = [
+            WaveformFrameSample {
+                energy: f32::NAN,
+                bass: f32::INFINITY,
+                beat_pulse: f32::NEG_INFINITY,
+                drop_impact: f32::NAN,
+                fx_mode: WaveformFxMode::Dynamic,
+                ..Default::default()
+            },
+            WaveformFrameSample {
+                energy: 5.0,
+                bass: -2.0,
+                beat_pulse: 3.0,
+                drop_impact: 4.0,
+                is_climax: true,
+                fx_mode: WaveformFxMode::Dynamic,
+                ..Default::default()
+            },
+        ];
+
+        for palette in THEME_REGISTRY {
+            for frame in &edge_frames {
+                for &(pos_ms, duration_ms, phase) in &[
+                    (0_u64, 0_u64, f32::NAN),
+                    (500_000, 100_000, f32::INFINITY),
+                    (30_000, 120_000, -12.5),
+                ] {
+                    let sig = TitlebarPlaybackSignal {
+                        pos_ms,
+                        duration_ms,
+                        anim_phase: phase,
+                        ..base_signal()
+                    };
+                    let h = resolve_energy_hairline(sig, frame, palette).expect("active hairline");
+                    assert!(
+                        (HAIRLINE_MIN_THICKNESS..=HAIRLINE_MAX_THICKNESS).contains(&h.thickness),
+                        "thickness out of range: {}",
+                        h.thickness
+                    );
+                    if duration_ms == 0 {
+                        assert!(h.progress.is_none());
+                    } else {
+                        let p = h.progress.expect("bounded progress");
+                        assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+                    }
+                    assert!(
+                        h.pulse_tip_span.is_finite() && (10.0..=36.0).contains(&h.pulse_tip_span)
+                    );
+                    assert_valid_hsla(h.bed_color, palette.id);
+                    assert_valid_hsla(h.tail_color, palette.id);
+                    assert_valid_hsla(h.head_color, palette.id);
+                    assert_valid_hsla(h.pulse_tip_color, palette.id);
+                    assert_valid_hsla(h.tab_pulse_color, palette.id);
+                }
+            }
+        }
+    }
 }

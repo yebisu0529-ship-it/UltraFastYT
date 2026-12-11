@@ -8,15 +8,17 @@ use gpui::{
     linear_gradient, point, px, rgb, size,
 };
 use gpui_component::StyledExt as _;
-use rytm_core::{QueueState, RepeatMode, Track};
+use rytm_core::{PlaybackStatus, QueueState, RepeatMode, Track, WaveformFxMode};
 
 use crate::{
     app::UltraFastApp,
     components::motion::{self, CoverSlotGeometry, Spring, SpringConfig},
     icons::{IconName, icon},
-    state::PlaybackCommand,
+    state::{PlaybackCommand, WaveformFrameSample},
     theme::RytmThemePalette,
 };
+
+const MAX_BASS_BREATH_SCALE: f32 = 0.03;
 
 #[derive(Clone, Debug)]
 struct CoverFlowState {
@@ -26,6 +28,8 @@ struct CoverFlowState {
     hover_phase: Spring,
     pressed_offset: Option<isize>,
     press_phase: Spring,
+    bass_breath: Spring,
+    last_beat_serial: u64,
     mounted: bool,
     track_key: Option<(Option<usize>, String)>,
     prev_slots: Vec<(isize, String, String)>,
@@ -42,6 +46,8 @@ impl CoverFlowState {
             hover_phase: Spring::new(SpringConfig::HOVER, 0.0, reduce_motion),
             pressed_offset: None,
             press_phase: Spring::new(SpringConfig::PRESS, 0.0, reduce_motion),
+            bass_breath: Spring::new(SpringConfig::BEAT_BREATH, 0.0, reduce_motion),
+            last_beat_serial: 0,
             mounted: false,
             track_key: None,
             prev_slots: Vec::new(),
@@ -286,7 +292,7 @@ fn reconcile_track_change(
     show_outer: bool,
     is_error: bool,
     now: Instant,
-) {
+) -> bool {
     if !st.mounted {
         st.mounted = true;
         st.track_key = new_key;
@@ -296,7 +302,7 @@ fn reconcile_track_change(
         st.pos.settled = true;
         st.departing_cover = None;
         st.pending_jump = None;
-        return;
+        return true;
     }
 
     if let Some((_, _, at)) = st.pending_jump
@@ -310,7 +316,7 @@ fn reconcile_track_change(
         let prev_track_id = st.track_key.as_ref().map(|(_, id)| id.as_str());
         if prev_track_id.is_some() && prev_track_id == new_track_id && st.pending_jump.is_none() {
             st.track_key = new_key;
-            return;
+            return false;
         }
 
         let pending_off = st.pending_jump.map(|(_, off, _)| off);
@@ -379,7 +385,139 @@ fn reconcile_track_change(
 
         st.track_key = new_key;
         st.pending_jump = None;
+        return true;
     }
+    false
+}
+
+#[inline]
+fn unit_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn beat_impulse_velocity(bass: f32, drop_impact: f32) -> f32 {
+    let b = unit_f32(bass);
+    let d = unit_f32(drop_impact);
+    ((0.4 + 0.6 * b) * (1.0 + 0.25 * d) * 1.35).clamp(0.0, 1.75)
+}
+
+pub(crate) fn cover_flow_breath_scale(raw_breath: f32) -> f32 {
+    if raw_breath.is_finite() {
+        raw_breath.clamp(0.0, MAX_BASS_BREATH_SCALE)
+    } else {
+        0.0
+    }
+}
+
+fn snap_bass_breath_zero(st: &mut CoverFlowState) {
+    st.bass_breath.value = 0.0;
+    st.bass_breath.target = 0.0;
+    st.bass_breath.velocity = 0.0;
+    st.bass_breath.settled = true;
+}
+
+fn step_beat_breath(
+    st: &mut CoverFlowState,
+    frame: &WaveformFrameSample,
+    playing: bool,
+    reduce_motion: bool,
+    track_switched: bool,
+    dt: f32,
+) {
+    st.bass_breath.reduce_motion = reduce_motion;
+    let fx_mode = if reduce_motion {
+        WaveformFxMode::Off
+    } else {
+        frame.fx_mode
+    };
+
+    if !playing || fx_mode != WaveformFxMode::Dynamic || reduce_motion {
+        snap_bass_breath_zero(st);
+        st.last_beat_serial = frame.beat_serial;
+        return;
+    }
+
+    if track_switched {
+        st.last_beat_serial = frame.beat_serial;
+        snap_bass_breath_zero(st);
+    } else if frame.beat_serial != st.last_beat_serial {
+        st.last_beat_serial = frame.beat_serial;
+        let impulse_v = beat_impulse_velocity(frame.bass, frame.drop_impact);
+        st.bass_breath.impulse(impulse_v);
+        st.bass_breath.velocity = st.bass_breath.velocity.min(2.0);
+    }
+
+    st.bass_breath.step(dt);
+}
+
+pub(crate) fn reflection_glow_multiplier(
+    frame: &WaveformFrameSample,
+    playing: bool,
+    reduce_motion: bool,
+) -> f32 {
+    let fx_mode = if reduce_motion {
+        WaveformFxMode::Off
+    } else {
+        frame.fx_mode
+    };
+    if !playing || fx_mode == WaveformFxMode::Off || reduce_motion {
+        return 1.0;
+    }
+    let drive = 0.6 * unit_f32(frame.bass) + 0.4 * unit_f32(frame.energy);
+    match fx_mode {
+        WaveformFxMode::Off => 1.0,
+        WaveformFxMode::Subtle => 1.0 + 0.10 * drive,
+        WaveformFxMode::Dynamic => 1.0 + 0.28 * drive + 0.10 * unit_f32(frame.drop_impact),
+    }
+}
+
+pub(crate) fn reflection_row_alpha_modulated(
+    row: usize,
+    total_rows: usize,
+    dark: bool,
+    shadow_factor: f32,
+    glow_mul: f32,
+) -> f32 {
+    let mul = if glow_mul.is_finite() {
+        glow_mul.max(0.0)
+    } else {
+        1.0
+    };
+    (reflection_row_alpha(row, total_rows, dark, shadow_factor) * mul).clamp(0.0, 0.55)
+}
+
+pub(crate) fn climax_rim_aura_intensity(
+    frame: &WaveformFrameSample,
+    playing: bool,
+    reduce_motion: bool,
+) -> f32 {
+    let fx_mode = if reduce_motion {
+        WaveformFxMode::Off
+    } else {
+        frame.fx_mode
+    };
+    if !playing || fx_mode == WaveformFxMode::Off || reduce_motion {
+        return 0.0;
+    }
+    let drop_impact = unit_f32(frame.drop_impact);
+    if !frame.is_climax && drop_impact <= 0.05 {
+        return 0.0;
+    }
+    let mode_scale = match fx_mode {
+        WaveformFxMode::Dynamic => 1.0,
+        WaveformFxMode::Subtle => 0.35,
+        WaveformFxMode::Off => 0.0,
+    };
+    let climax_base = if frame.is_climax {
+        0.55 + 0.25 * unit_f32(frame.energy)
+    } else {
+        0.0
+    };
+    (climax_base.max(drop_impact) * mode_scale).clamp(0.0, 1.0)
 }
 
 fn thumb_is_empty(off: &isize, prev: &[(isize, String, String)]) -> bool {
@@ -497,12 +635,20 @@ pub fn render(
     let prev_queue_index = app.store.playback.prev_queue_index;
     let next_queue_index = app.store.playback.next_queue_index;
     let show_outer = !(stacked || hero_col_w < 400.0 || queue.shuffle);
-    let is_error = matches!(
-        app.store.playback.status,
-        rytm_core::PlaybackStatus::Error(_)
-    );
+    let is_error = matches!(app.store.playback.status, PlaybackStatus::Error(_));
+    let playing = app.store.playback.status == PlaybackStatus::Playing;
+    let waveform_frame = app.store.waveform_frame;
 
-    let (pos_val, hovered_offset, hover_t, pressed_offset, press_t, animating, departing_cover) = {
+    let (
+        pos_val,
+        hovered_offset,
+        hover_t,
+        pressed_offset,
+        press_t,
+        breath_scale,
+        animating,
+        departing_cover,
+    ) = {
         let now = Instant::now();
         let new_key = current_idx
             .map(|idx| (Some(idx), queue.items[idx].id.clone()))
@@ -517,7 +663,7 @@ pub fn render(
             st.hover_phase.reduce_motion = reduce_motion;
             st.press_phase.reduce_motion = reduce_motion;
 
-            reconcile_track_change(
+            let track_switched = reconcile_track_change(
                 st,
                 new_key,
                 new_track_id,
@@ -536,6 +682,14 @@ pub fn render(
             st.pos.step(dt);
             st.hover_phase.step(dt);
             st.press_phase.step(dt);
+            step_beat_breath(
+                st,
+                &waveform_frame,
+                playing,
+                reduce_motion,
+                track_switched,
+                dt,
+            );
 
             if st.pos.is_settled() {
                 st.departing_cover = None;
@@ -551,6 +705,7 @@ pub fn render(
                 st.hover_phase.value,
                 st.pressed_offset,
                 st.press_phase.value,
+                cover_flow_breath_scale(st.bass_breath.value),
                 is_animating,
                 st.departing_cover.clone(),
             )
@@ -800,43 +955,67 @@ pub fn render(
         .filter(|ps| !ps.slot.is_ghost)
         .map(|ps| (1.0 - ps.u.abs()).clamp(0.0, 1.0))
         .fold(0.0f32, f32::max);
+    let reflection_glow_mul = reflection_glow_multiplier(&waveform_frame, playing, reduce_motion);
+    let climax_aura = climax_rim_aura_intensity(&waveform_frame, playing, reduce_motion);
+    let hero_breath_px = s * breath_scale * hero_frame_t;
 
-    // 1. Hero shadows behind canvases.
+    // 1. Hero shadows & climax rim bloom behind canvases.
+    let mut hero_shadow_list = vec![
+        BoxShadow {
+            color: gpui::black().opacity((if p.dark { 0.50 } else { 0.22 }) * shadow_factor),
+            offset: point(px(0.0), px(18.0)),
+            blur_radius: px(44.0 + 12.0 * hero_hover_t),
+            spread_radius: px(-10.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: gpui::black().opacity((if p.dark { 0.35 } else { 0.14 }) * shadow_factor),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: luminous.opacity((if p.dark { 0.16 } else { 0.10 }) * shadow_factor),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(60.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ];
+    if climax_aura > 0.001 && shadow_factor > 0.01 {
+        hero_shadow_list.push(BoxShadow {
+            color: rgb(p.accent)
+                .alpha((if p.dark { 0.34 } else { 0.24 }) * climax_aura * shadow_factor)
+                .into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(22.0 + 14.0 * climax_aura),
+            spread_radius: px(2.0 + 3.0 * climax_aura),
+            inset: false,
+        });
+        hero_shadow_list.push(BoxShadow {
+            color: luminous
+                .opacity((if p.dark { 0.22 } else { 0.14 }) * climax_aura * shadow_factor),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(52.0 + 18.0 * climax_aura),
+            spread_radius: px(4.0 * climax_aura),
+            inset: false,
+        });
+    }
     let hero_shadows = div()
         .absolute()
-        .left(px(cx_mid - s * 0.5))
-        .top(px(14.0 + hero_lift_y))
-        .w(px(s))
-        .h(px(s))
+        .left(px(cx_mid - (s + hero_breath_px) * 0.5))
+        .top(px(14.0 + hero_lift_y - hero_breath_px * 0.5))
+        .w(px(s + hero_breath_px))
+        .h(px(s + hero_breath_px))
         .rounded(px(10.0))
-        .shadow(vec![
-            BoxShadow {
-                color: gpui::black().opacity((if p.dark { 0.50 } else { 0.22 }) * shadow_factor),
-                offset: point(px(0.0), px(18.0)),
-                blur_radius: px(44.0 + 12.0 * hero_hover_t),
-                spread_radius: px(-10.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: gpui::black().opacity((if p.dark { 0.35 } else { 0.14 }) * shadow_factor),
-                offset: point(px(0.0), px(4.0)),
-                blur_radius: px(12.0),
-                spread_radius: px(-2.0),
-                inset: false,
-            },
-            BoxShadow {
-                color: luminous.opacity((if p.dark { 0.16 } else { 0.10 }) * shadow_factor),
-                offset: point(px(0.0), px(0.0)),
-                blur_radius: px(60.0),
-                spread_radius: px(0.0),
-                inset: false,
-            },
-        ]);
+        .shadow(hero_shadow_list);
 
     // 2. Floor hairline at y = 14 + S + 1.
     let hairline_y = 14.0 + s + 1.0;
     let hairline_w = (s * 1.65).min(hero_col_w - 16.0).max(s);
     let hairline_left = cx_mid - hairline_w * 0.5;
+    let hairline_alpha = (0.10 + 0.10 * (reflection_glow_mul - 1.0)).clamp(0.10, 0.20);
     let floor_hairline = div()
         .absolute()
         .left(px(hairline_left))
@@ -847,11 +1026,11 @@ pub fn render(
         .child(div().flex_1().h_full().bg(gradient(
             90.0,
             rgb(p.foreground).alpha(0.0).into(),
-            rgb(p.foreground).alpha(0.10).into(),
+            rgb(p.foreground).alpha(hairline_alpha).into(),
         )))
         .child(div().flex_1().h_full().bg(gradient(
             90.0,
-            rgb(p.foreground).alpha(0.10).into(),
+            rgb(p.foreground).alpha(hairline_alpha).into(),
             rgb(p.foreground).alpha(0.0).into(),
         )));
 
@@ -867,7 +1046,13 @@ pub fn render(
             .overflow_hidden();
 
         for i in 0..n_rows {
-            let alpha = reflection_row_alpha(i, n_rows, p.dark, shadow_factor);
+            let alpha = reflection_row_alpha_modulated(
+                i,
+                n_rows,
+                p.dark,
+                shadow_factor,
+                reflection_glow_mul,
+            );
             if alpha <= 0.002 {
                 continue;
             }
@@ -996,6 +1181,16 @@ pub fn render(
 
         let slot_image = ps.image.clone();
         let side_t = u.abs().clamp(0.0, 1.0);
+        let slot_breath = if offset == 0 {
+            breath_scale * (1.0 - side_t)
+        } else {
+            0.0
+        };
+        let paint_scale = 1.0 + slot_breath;
+        let paint_w = g.width * paint_scale;
+        let paint_x0 = cover_cx - paint_w * 0.5;
+        let paint_h_outer = h_outer * paint_scale;
+        let paint_h_inner = h_inner * paint_scale;
 
         let cover_canvas = div()
             .absolute()
@@ -1006,15 +1201,15 @@ pub fn render(
                 canvas(
                     |bounds, _, _| bounds,
                     move |bounds, _, window, _| {
-                        let x0 = f32::from(bounds.origin.x) + cover_left;
-                        let x1 = x0 + g.width;
+                        let x0 = f32::from(bounds.origin.x) + paint_x0;
+                        let x1 = x0 + paint_w;
                         let yc = f32::from(bounds.origin.y) + y_c + lift_y;
                         let (hl, hr) = if u < 0.0 {
-                            (h_outer, h_inner)
+                            (paint_h_outer, paint_h_inner)
                         } else if u > 0.0 {
-                            (h_inner, h_outer)
+                            (paint_h_inner, paint_h_outer)
                         } else {
-                            (h_outer, h_outer)
+                            (paint_h_outer, paint_h_outer)
                         };
 
                         if let Some(img) = &slot_image {
@@ -1022,13 +1217,13 @@ pub fn render(
                             let fw = (fsize.width.0.max(1)) as f32;
                             let fh = (fsize.height.0.max(1)) as f32;
                             let aspect = (fw / fh).max(1.0);
-                            let img_w = g.width * aspect;
-                            let img_x = x0 - (img_w - g.width) * 0.5;
+                            let img_w = paint_w * aspect;
+                            let img_x = x0 - (img_w - paint_w) * 0.5;
 
-                            if (h_outer - h_inner).abs() < 0.5 {
+                            if (paint_h_outer - paint_h_inner).abs() < 0.5 {
                                 let cover_bounds = Bounds::new(
                                     point(px(x0), px(yc - hl * 0.5)),
-                                    size(px(g.width), px(hl)),
+                                    size(px(paint_w), px(hl)),
                                 );
                                 let img_bounds = Bounds::new(
                                     point(px(img_x), px(yc - hl * 0.5)),
@@ -1043,7 +1238,7 @@ pub fn render(
                                     false,
                                 );
                             } else {
-                                let steps = (g.width / 2.0).ceil().max(1.0) as usize;
+                                let steps = (paint_w / 2.0).ceil().max(1.0) as usize;
                                 for j in 0..steps {
                                     let sx = x0 + (j as f32) * 2.0;
                                     let sw = (x1 - sx).clamp(0.5, 2.0);
@@ -1083,7 +1278,7 @@ pub fn render(
                         let br = point(px(x1), px(yc + hr * 0.5));
                         let bl = point(px(x0), px(yc + hl * 0.5));
 
-                        if side_t > 0.01 && (h_outer - h_inner).abs() >= 0.5 {
+                        if side_t > 0.01 && (paint_h_outer - paint_h_inner).abs() >= 0.5 {
                             let (fog_l, fog_r) = if u < 0.0 {
                                 (
                                     g.fog_outer * fog_mul * side_t,
@@ -1108,9 +1303,9 @@ pub fn render(
                             // 28px hero-cast shadow on +/-1 inner edge.
                             if u.abs() <= 1.5 {
                                 let cast_a = (if p.dark { 0.42 } else { 0.22 }) * side_t;
-                                let band = 28.0_f32.min(g.width);
+                                let band = 28.0_f32.min(paint_w);
                                 if u < 0.0 {
-                                    let t_band = ((g.width - band) / g.width).clamp(0.0, 1.0);
+                                    let t_band = ((paint_w - band) / paint_w).clamp(0.0, 1.0);
                                     let h_band = hl + (hr - hl) * t_band;
                                     let b_tl = point(px(x1 - band), px(yc - h_band * 0.5));
                                     let b_bl = point(px(x1 - band), px(yc + h_band * 0.5));
@@ -1124,7 +1319,7 @@ pub fn render(
                                         window,
                                     );
                                 } else {
-                                    let t_band = (band / g.width).clamp(0.0, 1.0);
+                                    let t_band = (band / paint_w).clamp(0.0, 1.0);
                                     let h_band = hl + (hr - hl) * t_band;
                                     let b_tr = point(px(x0 + band), px(yc - h_band * 0.5));
                                     let b_br = point(px(x0 + band), px(yc + h_band * 0.5));
@@ -1141,7 +1336,7 @@ pub fn render(
                             }
 
                             // 3px outer spine glint.
-                            let spine_w = 3.0_f32.min(g.width);
+                            let spine_w = 3.0_f32.min(paint_w);
                             let (s_top, s_bot) = if p.dark {
                                 (0.26 * side_t, 0.04 * side_t)
                             } else {
@@ -1153,7 +1348,7 @@ pub fn render(
                                 gpui::white().opacity(s_bot),
                             );
                             if u < 0.0 {
-                                let t_s = (spine_w / g.width).clamp(0.0, 1.0);
+                                let t_s = (spine_w / paint_w).clamp(0.0, 1.0);
                                 let h_s = hl + (hr - hl) * t_s;
                                 paint_quad_path(
                                     [
@@ -1166,7 +1361,7 @@ pub fn render(
                                     window,
                                 );
                             } else {
-                                let t_s = ((g.width - spine_w) / g.width).clamp(0.0, 1.0);
+                                let t_s = ((paint_w - spine_w) / paint_w).clamp(0.0, 1.0);
                                 let h_s = hl + (hr - hl) * t_s;
                                 paint_quad_path(
                                     [
@@ -1215,15 +1410,16 @@ pub fn render(
 
     // Rounded hero frame overlay (replaces square 4-line stroke).
     let hero_frame_overlay = (hero_frame_t > 0.01).then(|| {
+        let hero_vis_s = s + hero_breath_px;
         div()
             .absolute()
-            .left(px(cx_mid - s * 0.5))
-            .top(px(14.0 + hero_lift_y))
-            .w(px(s))
-            .h(px(s))
+            .left(px(cx_mid - hero_vis_s * 0.5))
+            .top(px(14.0 + hero_lift_y - hero_breath_px * 0.5))
+            .w(px(hero_vis_s))
+            .h(px(hero_vis_s))
             .rounded(px(10.0))
             .border_1()
-            .border_color(luminous.opacity(0.28 * hero_frame_t))
+            .border_color(luminous.opacity((0.28 + 0.16 * climax_aura) * hero_frame_t))
     });
 
     // Compute pairwise-disjoint hit rects for -2..=2.
@@ -2035,5 +2231,221 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn dynamic_frame(beat_serial: u64, bass: f32, drop_impact: f32) -> WaveformFrameSample {
+        WaveformFrameSample {
+            beat_serial,
+            bass,
+            energy: bass,
+            drop_impact,
+            fx_mode: WaveformFxMode::Dynamic,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn beat_serial_deduplication_prevents_mount_track_switch_and_double_impulses() {
+        let t0 = Instant::now();
+        let mut st = CoverFlowState::new(false);
+
+        // Mount with non-zero beat_serial must initialize last_beat_serial without firing a fake kick.
+        let mount_switched = reconcile_track_change(
+            &mut st,
+            Some((Some(0), "a".into())),
+            Some("a"),
+            Some(0),
+            true,
+            false,
+            t0,
+        );
+        assert!(mount_switched);
+        let mount_frame = dynamic_frame(7, 1.0, 1.0);
+        step_beat_breath(
+            &mut st,
+            &mount_frame,
+            true,
+            false,
+            mount_switched,
+            1.0 / 60.0,
+        );
+        assert_eq!(st.last_beat_serial, 7);
+        assert_eq!(st.bass_breath.value, 0.0);
+        assert_eq!(st.bass_breath.velocity, 0.0);
+        assert!(st.bass_breath.is_settled());
+
+        // New beat_serial triggers exactly one impulse; calling twice with same serial does not double-impulse.
+        let kick_frame = dynamic_frame(8, 0.8, 0.0);
+        step_beat_breath(&mut st, &kick_frame, true, false, false, 1.0 / 60.0);
+        let vel_after_first = st.bass_breath.velocity;
+        let val_after_first = st.bass_breath.value;
+        assert!(vel_after_first > 0.0 && val_after_first > 0.0);
+
+        let mut single_ref = st.clone();
+        step_beat_breath(&mut st, &kick_frame, true, false, false, 1.0 / 60.0);
+        single_ref.bass_breath.step(1.0 / 60.0);
+        assert_eq!(st.bass_breath.velocity, single_ref.bass_breath.velocity);
+        assert_eq!(st.bass_breath.value, single_ref.bass_breath.value);
+
+        // Track switch snaps breath to zero and adopts new beat_serial without firing a kick.
+        let switched = reconcile_track_change(
+            &mut st,
+            Some((Some(1), "b".into())),
+            Some("b"),
+            Some(1),
+            true,
+            false,
+            t0 + Duration::from_millis(50),
+        );
+        assert!(switched);
+        let next_track_frame = dynamic_frame(9, 1.0, 1.0);
+        step_beat_breath(
+            &mut st,
+            &next_track_frame,
+            true,
+            false,
+            switched,
+            1.0 / 60.0,
+        );
+        assert_eq!(st.last_beat_serial, 9);
+        assert_eq!(st.bass_breath.value, 0.0);
+        assert_eq!(st.bass_breath.velocity, 0.0);
+        assert!(st.bass_breath.is_settled());
+    }
+
+    #[test]
+    fn bass_breath_scale_is_strictly_clamped_and_snaps_when_inactive() {
+        let mut st = CoverFlowState::new(false);
+        st.mounted = true;
+        st.track_key = Some((Some(0), "a".into()));
+        st.last_beat_serial = 1;
+
+        // Even under max bass + max drop_impact + rapid consecutive beats, scale boost never exceeds 3%.
+        let mut max_scale = 0.0_f32;
+        for serial in 2..=12 {
+            let f = dynamic_frame(serial, 1.0, 1.0);
+            step_beat_breath(&mut st, &f, true, false, false, 1.0 / 60.0);
+            let scale = cover_flow_breath_scale(st.bass_breath.value);
+            max_scale = max_scale.max(scale);
+            assert!(scale <= 0.03, "scale boost exceeded 3%: {scale}");
+        }
+        assert!(
+            max_scale > 0.015,
+            "expected visible breath, got {max_scale}"
+        );
+        assert_eq!(cover_flow_breath_scale(f32::NAN), 0.0);
+        assert_eq!(cover_flow_breath_scale(0.15), 0.03);
+
+        // Pausing immediately snaps bass_breath to 0.0 and settles.
+        let active_frame = dynamic_frame(12, 1.0, 1.0);
+        step_beat_breath(&mut st, &active_frame, false, false, false, 1.0 / 60.0);
+        assert_eq!(st.bass_breath.value, 0.0);
+        assert!(st.bass_breath.is_settled());
+
+        // Re-excite, then switch to Off and reduce_motion: both snap to 0.0.
+        step_beat_breath(
+            &mut st,
+            &dynamic_frame(13, 1.0, 0.5),
+            true,
+            false,
+            false,
+            1.0 / 60.0,
+        );
+        assert!(st.bass_breath.value > 0.0);
+        let off_frame = WaveformFrameSample {
+            fx_mode: WaveformFxMode::Off,
+            ..dynamic_frame(14, 1.0, 1.0)
+        };
+        step_beat_breath(&mut st, &off_frame, true, false, false, 1.0 / 60.0);
+        assert_eq!(st.bass_breath.value, 0.0);
+        assert!(st.bass_breath.is_settled());
+
+        step_beat_breath(
+            &mut st,
+            &dynamic_frame(15, 1.0, 0.5),
+            true,
+            false,
+            false,
+            1.0 / 60.0,
+        );
+        assert!(st.bass_breath.value > 0.0);
+        step_beat_breath(
+            &mut st,
+            &dynamic_frame(16, 1.0, 1.0),
+            true,
+            true,
+            false,
+            1.0 / 60.0,
+        );
+        assert_eq!(st.bass_breath.value, 0.0);
+        assert!(st.bass_breath.is_settled());
+    }
+
+    #[test]
+    fn bass_breath_60hz_and_120hz_peak_parity() {
+        let run_at_hz = |hz: usize| -> f32 {
+            let dt = 1.0 / hz as f32;
+            let mut st = CoverFlowState::new(false);
+            st.mounted = true;
+            st.track_key = Some((Some(0), "a".into()));
+            st.last_beat_serial = 1;
+
+            let kick = dynamic_frame(2, 0.9, 0.25);
+            let mut peak = 0.0_f32;
+            for _ in 0..hz {
+                step_beat_breath(&mut st, &kick, true, false, false, dt);
+                peak = peak.max(cover_flow_breath_scale(st.bass_breath.value));
+            }
+            peak
+        };
+
+        let peak_60 = run_at_hz(60);
+        let peak_120 = run_at_hz(120);
+        assert!(peak_60 > 0.015 && peak_60 <= 0.03);
+        assert!(
+            (peak_60 - peak_120).abs() <= 0.001,
+            "60Hz ({peak_60}) vs 120Hz ({peak_120}) peak drift exceeded tolerance"
+        );
+    }
+
+    #[test]
+    fn reflection_glow_and_climax_aura_respect_fx_modes_and_monotonic_decay() {
+        let mut frame = WaveformFrameSample {
+            bass: 0.9,
+            energy: 0.8,
+            drop_impact: 0.6,
+            is_climax: true,
+            fx_mode: WaveformFxMode::Dynamic,
+            ..Default::default()
+        };
+
+        let dyn_mul = reflection_glow_multiplier(&frame, true, false);
+        assert!(dyn_mul > 1.15 && dyn_mul <= 1.38);
+
+        let a0 = reflection_row_alpha_modulated(0, 10, true, 1.0, dyn_mul);
+        let a5 = reflection_row_alpha_modulated(5, 10, true, 1.0, dyn_mul);
+        let a9 = reflection_row_alpha_modulated(9, 10, true, 1.0, dyn_mul);
+        assert!(a0 > a5 && a5 > a9 && a9 > 0.0);
+
+        let dyn_aura = climax_rim_aura_intensity(&frame, true, false);
+        assert!(dyn_aura > 0.7);
+
+        // Subtle mode softens aura to 35% and reduces reflection modulation.
+        frame.fx_mode = WaveformFxMode::Subtle;
+        frame.drop_impact = 0.0;
+        let sub_mul = reflection_glow_multiplier(&frame, true, false);
+        let sub_aura = climax_rim_aura_intensity(&frame, true, false);
+        assert!(sub_mul > 1.0 && sub_mul < dyn_mul);
+        assert!((sub_aura - (0.55 + 0.25 * 0.8) * 0.35).abs() < 1e-5);
+
+        // Paused, Off, or reduce_motion disable aura and restore static reflection.
+        assert_eq!(reflection_glow_multiplier(&frame, false, false), 1.0);
+        assert_eq!(climax_rim_aura_intensity(&frame, false, false), 0.0);
+        assert_eq!(reflection_glow_multiplier(&frame, true, true), 1.0);
+        assert_eq!(climax_rim_aura_intensity(&frame, true, true), 0.0);
+
+        frame.fx_mode = WaveformFxMode::Off;
+        assert_eq!(reflection_glow_multiplier(&frame, true, false), 1.0);
+        assert_eq!(climax_rim_aura_intensity(&frame, true, false), 0.0);
     }
 }

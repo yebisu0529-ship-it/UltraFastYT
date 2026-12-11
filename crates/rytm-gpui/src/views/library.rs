@@ -3,8 +3,8 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use chrono::{Days, NaiveDate, Utc};
 use gpui::{
-    AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    AppContext, Bounds, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     UniformListScrollHandle, Window, canvas, div, img, point, px, quad, rgb, size, uniform_list,
 };
 use gpui_component::{
@@ -14,17 +14,17 @@ use gpui_component::{
     scroll::Scrollbar,
     tooltip::Tooltip,
 };
-use rytm_core::{AccountStatus, ListeningStats, Playlist, Track};
+use rytm_core::{AccountStatus, ListeningStats, PlaybackStatus, Playlist, Track, WaveformFxMode};
 use rytm_server::{BackendError, EnqueueRequest, ExportFormat};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
-    components::loading,
+    components::{loading, waveform},
     http_client::track_cover_url,
     i18n::Text,
     icons::{IconName, icon},
-    state::LibraryTab,
-    theme::{mix_accent, theme},
+    state::{IndexedWaveform, LibraryTab, WaveformFrameSample},
+    theme::{RytmThemePalette, mix_accent, theme},
 };
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
@@ -201,6 +201,192 @@ fn track_cover_thumb(
         })
 }
 
+pub(super) const WAVEFORM_PILL_WIDTH: f32 = 34.0;
+pub(super) const WAVEFORM_PILL_HEIGHT: f32 = 16.0;
+const SPARKLINE_INNER_WIDTH: f32 = 26.0;
+const SPARKLINE_INNER_HEIGHT: f32 = 10.0;
+const MICRO_BARS_INNER_WIDTH: f32 = 16.0;
+const MICRO_BARS_INNER_HEIGHT: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum ActiveTrackPill {
+    Sparkline {
+        peaks: [f32; 16],
+        progress: f32,
+    },
+    MicroBars {
+        sample: WaveformFrameSample,
+        anim_phase: f32,
+        playing: bool,
+    },
+}
+
+fn sample_sparkline_pill(
+    track_id: &str,
+    pos_ms: u64,
+    fallback_duration_ms: u64,
+    waveform: Option<&IndexedWaveform>,
+) -> Option<ActiveTrackPill> {
+    let wf = waveform.filter(|wf| wf.track_id == track_id)?;
+    let peaks = wf.map.peaks.as_slice();
+    let n = peaks.len();
+    if n == 0 {
+        return None;
+    }
+
+    let total_ms = wf
+        .map
+        .duration_ms
+        .max(fallback_duration_ms)
+        .max(wf.map.covered_ms);
+    let progress = if total_ms > 0 {
+        (pos_ms as f64 / total_ms as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+
+    let covered_ratio = if wf.map.is_complete || total_ms == 0 {
+        1.0
+    } else if wf.map.covered_ms == 0 {
+        return None;
+    } else {
+        (wf.map.covered_ms as f64 / total_ms as f64).clamp(0.0, 1.0)
+    };
+    if covered_ratio <= 0.0 {
+        return None;
+    }
+
+    let mut bins = [0.0_f32; 16];
+    for (i, slot) in bins.iter_mut().enumerate() {
+        let r0 = i as f64 / 16.0;
+        if r0 >= covered_ratio {
+            *slot = 0.0;
+            continue;
+        }
+        let r1 = ((i + 1) as f64 / 16.0).min(covered_ratio);
+        let u0 = (r0 / covered_ratio).clamp(0.0, 1.0);
+        let u1 = (r1 / covered_ratio).clamp(u0, 1.0);
+
+        if n == 1 {
+            *slot = (f32::from(peaks[0]) / 255.0).clamp(0.0, 1.0);
+        } else if (u1 - u0) * (n as f64) >= 1.0 {
+            let b_start = ((u0 * n as f64).floor() as usize).min(n - 1);
+            let b_end = (((u1 * n as f64).floor() as usize).max(b_start + 1)).min(n);
+            let max_byte = peaks[b_start..b_end].iter().copied().max().unwrap_or(0);
+            *slot = (f32::from(max_byte) / 255.0).clamp(0.0, 1.0);
+        } else {
+            let center = ((u0 + u1) * 0.5 * (n - 1) as f64).clamp(0.0, (n - 1) as f64);
+            let i0 = (center.floor() as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = (center - i0 as f64) as f32;
+            let a = f32::from(peaks[i0]);
+            let b = f32::from(peaks[i1]);
+            *slot = ((a + (b - a) * frac) / 255.0).clamp(0.0, 1.0);
+        }
+    }
+
+    Some(ActiveTrackPill::Sparkline {
+        peaks: bins,
+        progress,
+    })
+}
+
+fn build_micro_bars_pill(
+    mut sample: WaveformFrameSample,
+    effective_fx: WaveformFxMode,
+    anim_phase: f32,
+    playing: bool,
+) -> ActiveTrackPill {
+    sample.fx_mode = effective_fx;
+    if !playing || effective_fx == WaveformFxMode::Off {
+        sample.beat_pulse = 0.0;
+        sample.drop_impact = 0.0;
+    }
+    let phase = if playing && effective_fx != WaveformFxMode::Off && anim_phase.is_finite() {
+        anim_phase
+    } else {
+        0.0
+    };
+    ActiveTrackPill::MicroBars {
+        sample,
+        anim_phase: phase,
+        playing,
+    }
+}
+
+pub(super) fn resolve_active_track_pill(
+    track_id: &str,
+    track_duration_ms: u64,
+    app: &UltraFastApp,
+    reduce_motion: bool,
+) -> ActiveTrackPill {
+    let effective_fx = app.store.effective_waveform_fx(reduce_motion);
+    let playing = app.store.playback.status == PlaybackStatus::Playing;
+    let pos_ms = app.store.playback_position_ms();
+    let fallback_duration_ms = app.store.playback.duration_ms.max(track_duration_ms);
+
+    sample_sparkline_pill(
+        track_id,
+        pos_ms,
+        fallback_duration_ms,
+        app.store.waveform.as_deref(),
+    )
+    .unwrap_or_else(|| {
+        build_micro_bars_pill(
+            app.store.waveform_frame,
+            effective_fx,
+            app.store.anim_phase,
+            playing,
+        )
+    })
+}
+
+pub(super) fn render_active_waveform_pill(
+    pill_id: impl Into<ElementId>,
+    sparkline_id: &'static str,
+    micro_bars_id: &'static str,
+    pill: ActiveTrackPill,
+    palette: &RytmThemePalette,
+) -> impl IntoElement {
+    let accent = Hsla::from(rgb(palette.accent));
+    let inner = match pill {
+        ActiveTrackPill::Sparkline { peaks, progress } => waveform::render_sparkline_el(
+            sparkline_id,
+            SPARKLINE_INNER_WIDTH,
+            SPARKLINE_INNER_HEIGHT,
+            peaks,
+            progress,
+            *palette,
+        ),
+        ActiveTrackPill::MicroBars {
+            sample,
+            anim_phase,
+            playing,
+        } => waveform::render_micro_bars_el(
+            micro_bars_id,
+            MICRO_BARS_INNER_WIDTH,
+            MICRO_BARS_INNER_HEIGHT,
+            sample,
+            anim_phase,
+            playing,
+            *palette,
+        ),
+    };
+    div()
+        .id(pill_id)
+        .w(px(WAVEFORM_PILL_WIDTH))
+        .h(px(WAVEFORM_PILL_HEIGHT))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(accent.alpha(0.12))
+        .border_1()
+        .border_color(accent.alpha(0.30))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+}
+
 fn track_row(
     track: &Track,
     row: usize,
@@ -208,65 +394,119 @@ fn track_row(
     app: &UltraFastApp,
     cx: &AppCx<'_>,
 ) -> Div {
+    let is_active = app
+        .store
+        .playback
+        .current_track
+        .as_ref()
+        .map(|t| t.id.as_str())
+        == Some(track.id.as_str());
     let (play, queue) = (track.clone(), track.clone());
     let theme = cx.theme();
     let queued = app.store.t("Added to the queue", "キューに追加しました");
     let row_height = px(46.) + super::settings::row_padding(app) * 2.0;
-    div()
-        .h(row_height)
-        .flex()
-        .gap_2p5()
-        .items_center()
-        .border_b_1()
-        .border_color(theme.border)
-        .child(track_cover_thumb(track, 36.0, 6.0, scale_factor, cx))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().child(track.title.clone()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(track.artist.clone()),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!(
-                    "{}:{:02}",
-                    track.duration_ms / 60_000,
-                    track.duration_ms / 1_000 % 60,
-                )),
-        )
-        .child(
-            action(("lib-play", row), app.store.tr(Text::Play)).on_click(
-                cx.listener(move |app, _, _, cx| super::palette::play_track(app, play.clone(), cx)),
-            ),
-        )
-        .child(
-            action(("lib-queue", row), app.store.t("Queue", "キューに追加")).on_click(cx.listener(
-                move |app, _, _, cx| {
-                    let track = queue.clone();
-                    app.run_backend(
-                        move |backend| async move {
-                            backend
-                                .enqueue(EnqueueRequest {
-                                    tracks: vec![track],
-                                    ..Default::default()
-                                })
-                                .await
-                        },
-                        move |app, _, _| app.store.toast("info", queued),
-                        cx,
-                    );
-                },
+
+    let base = if is_active {
+        let palette = app.active_palette();
+        let accent = Hsla::from(rgb(palette.accent));
+        let pill = resolve_active_track_pill(
+            track.id.as_str(),
+            track.duration_ms,
+            app,
+            cx.reduce_motion(),
+        );
+        div()
+            .h(row_height)
+            .flex()
+            .gap_2p5()
+            .items_center()
+            .border_b_1()
+            .border_color(accent.alpha(0.32))
+            .bg(accent.alpha(0.08))
+            .child(track_cover_thumb(track, 36.0, 6.0, scale_factor, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(accent)
+                            .child(track.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(track.artist.clone()),
+                    ),
+            )
+            .child(render_active_waveform_pill(
+                ("lib-wf-pill", row),
+                "lib-wf-sparkline",
+                "lib-wf-micro-bars",
+                pill,
+                &palette,
+            ))
+    } else {
+        div()
+            .h(row_height)
+            .flex()
+            .gap_2p5()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(track_cover_thumb(track, 36.0, 6.0, scale_factor, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(track.title.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(track.artist.clone()),
+                    ),
+            )
+    };
+
+    base.child(
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(format!(
+                "{}:{:02}",
+                track.duration_ms / 60_000,
+                track.duration_ms / 1_000 % 60,
             )),
-        )
+    )
+    .child(
+        action(("lib-play", row), app.store.tr(Text::Play)).on_click(
+            cx.listener(move |app, _, _, cx| super::palette::play_track(app, play.clone(), cx)),
+        ),
+    )
+    .child(
+        action(("lib-queue", row), app.store.t("Queue", "キューに追加")).on_click(cx.listener(
+            move |app, _, _, cx| {
+                let track = queue.clone();
+                app.run_backend(
+                    move |backend| async move {
+                        backend
+                            .enqueue(EnqueueRequest {
+                                tracks: vec![track],
+                                ..Default::default()
+                            })
+                            .await
+                    },
+                    move |app, _, _| app.store.toast("info", queued),
+                    cx,
+                );
+            },
+        )),
+    )
 }
 
 fn empty(label: &'static str, cx: &AppCx<'_>) -> Div {
@@ -460,8 +700,7 @@ fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                         range
                             .filter_map(|index| {
                                 let track = matches.get(index)?;
-                                let (unlike, add, ui) =
-                                    (track.clone(), track.clone(), ui.clone());
+                                let (unlike, add, ui) = (track.clone(), track.clone(), ui.clone());
                                 Some(
                                     track_row(track, index, scale, app, cx)
                                         .child(
@@ -469,23 +708,25 @@ fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                                                 ("liked-unlike", index),
                                                 app.store.t("Unlike", "高評価を取り消す"),
                                             )
-                                            .on_click(cx.listener(move |app, _, _, cx| {
-                                                let track = unlike.clone();
-                                                let id = track.id.clone();
-                                                app.run_backend(
-                                                    move |backend| async move {
-                                                        backend.toggle_like(track).await
-                                                    },
-                                                    move |app, liked, _| {
-                                                        if !liked {
-                                                            app.store
-                                                                .liked
-                                                                .retain(|track| track.id != id);
-                                                        }
-                                                    },
-                                                    cx,
-                                                );
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |app, _, _, cx| {
+                                                    let track = unlike.clone();
+                                                    let id = track.id.clone();
+                                                    app.run_backend(
+                                                        move |backend| async move {
+                                                            backend.toggle_like(track).await
+                                                        },
+                                                        move |app, liked, _| {
+                                                            if !liked {
+                                                                app.store
+                                                                    .liked
+                                                                    .retain(|track| track.id != id);
+                                                            }
+                                                        },
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             action(
@@ -493,12 +734,14 @@ fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                                                 app.store
                                                     .t("Add to playlist", "プレイリストに追加"),
                                             )
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                ui.update(cx, |state, cx| {
-                                                    state.adding = Some(add.clone());
-                                                    cx.notify();
-                                                });
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |_, _, _, cx| {
+                                                    ui.update(cx, |state, cx| {
+                                                        state.adding = Some(add.clone());
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            ),
                                         ),
                                 )
                             })
@@ -691,43 +934,51 @@ fn playlists(
                             uniform_list(
                                 list_id,
                                 tracks_arc.len(),
-                                cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
-                                    let scale = window.scale_factor();
-                                    let tracks = &tracks_arc;
-                                    range
-                                        .filter_map(|index| {
-                                            let track = tracks.get(index)?;
-                                            let (playlist_id, track_id) =
-                                                (playlist_id.clone(), track.id.clone());
-                                            Some(
-                                                track_row(track, index, scale, app, cx).child(
-                                                    action(
-                                                        ("playlist-remove", index),
-                                                        app.store.t("Remove", "削除"),
-                                                    )
-                                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                                        let (playlist_id, track_id) =
-                                                            (playlist_id.clone(), track_id.clone());
-                                                        app.run_backend(
-                                                            move |backend| async move {
-                                                                backend
-                                                                    .remove_playlist_track(
-                                                                        playlist_id,
-                                                                        track_id,
-                                                                    )
-                                                                    .await
+                                cx.processor(
+                                    move |app, range: std::ops::Range<usize>, window, cx| {
+                                        let scale = window.scale_factor();
+                                        let tracks = &tracks_arc;
+                                        range
+                                            .filter_map(|index| {
+                                                let track = tracks.get(index)?;
+                                                let (playlist_id, track_id) =
+                                                    (playlist_id.clone(), track.id.clone());
+                                                Some(
+                                                    track_row(track, index, scale, app, cx).child(
+                                                        action(
+                                                            ("playlist-remove", index),
+                                                            app.store.t("Remove", "削除"),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |app, _, _, cx| {
+                                                                let (playlist_id, track_id) = (
+                                                                    playlist_id.clone(),
+                                                                    track_id.clone(),
+                                                                );
+                                                                app.run_backend(
+                                                                    move |backend| async move {
+                                                                        backend
+                                                                            .remove_playlist_track(
+                                                                                playlist_id,
+                                                                                track_id,
+                                                                            )
+                                                                            .await
+                                                                    },
+                                                                    |app, playlist, _| {
+                                                                        update_playlist(
+                                                                            app, playlist,
+                                                                        )
+                                                                    },
+                                                                    cx,
+                                                                );
                                                             },
-                                                            |app, playlist, _| {
-                                                                update_playlist(app, playlist)
-                                                            },
-                                                            cx,
-                                                        );
-                                                    })),
-                                                ),
-                                            )
-                                        })
-                                        .collect()
-                                }),
+                                                        )),
+                                                    ),
+                                                )
+                                            })
+                                            .collect()
+                                    },
+                                ),
                             )
                             .size_full()
                             .track_scroll(&playlist_scroll),
@@ -1106,7 +1357,12 @@ fn stats(app: &UltraFastApp, scale_factor: f32, cx: &AppCx<'_>) -> Div {
                                             scale_factor,
                                             cx,
                                         ))
-                                        .child(div().min_w_0().truncate().child(row.track.title.clone())),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(row.track.title.clone()),
+                                        ),
                                 )
                                 .child(row.play_count.to_string())
                         })),
@@ -1573,4 +1829,152 @@ pub fn render(
                 .filter(|_| tab == LibraryTab::Playlists),
             |view, id| view.child(delete_dialog(app, id, cx)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rytm_core::{TrackWaveformMap, WAVEFORM_VERSION, WaveformUpdate};
+
+    fn mk_indexed(track_id: &str, map: TrackWaveformMap) -> IndexedWaveform {
+        IndexedWaveform::from_update(WaveformUpdate {
+            track_id: track_id.to_owned(),
+            playback_epoch: Some("epoch-1".to_owned()),
+            map,
+        })
+    }
+
+    #[test]
+    fn pill_dimensions_are_exact_34x16() {
+        assert_eq!(WAVEFORM_PILL_WIDTH, 34.0);
+        assert_eq!(WAVEFORM_PILL_HEIGHT, 16.0);
+    }
+
+    #[test]
+    fn complete_waveform_samples_16_bins_and_clamps_progress() {
+        let mut peaks = Vec::with_capacity(32);
+        for i in 0..32 {
+            peaks.push((i * 8) as u8);
+        }
+        let wf = mk_indexed(
+            "trk-1",
+            TrackWaveformMap {
+                version: WAVEFORM_VERSION,
+                revision: 1,
+                duration_ms: 200_000,
+                covered_ms: 200_000,
+                bin_width_ms: 6_250,
+                is_complete: true,
+                peaks: peaks.clone(),
+                low: vec![0; 32],
+                mid: vec![0; 32],
+                high: vec![0; 32],
+                vocal: vec![0; 32],
+                ..Default::default()
+            },
+        );
+
+        let pill = sample_sparkline_pill("trk-1", 50_000, 200_000, Some(&wf));
+        let Some(ActiveTrackPill::Sparkline {
+            peaks: out,
+            progress,
+        }) = pill
+        else {
+            panic!("expected sparkline pill");
+        };
+        assert!((progress - 0.25).abs() < 1e-5);
+        for (i, &val) in out.iter().enumerate() {
+            let expected = f32::from(peaks[i * 2 + 1]) / 255.0;
+            assert!((val - expected).abs() < 1e-5, "bin {i}");
+        }
+    }
+
+    #[test]
+    fn partial_streaming_waveform_aligns_covered_prefix_with_progress() {
+        let wf = mk_indexed(
+            "trk-live",
+            TrackWaveformMap {
+                version: WAVEFORM_VERSION,
+                revision: 2,
+                duration_ms: 160_000,
+                covered_ms: 40_000,
+                bin_width_ms: 2_500,
+                is_complete: false,
+                peaks: vec![255; 16],
+                low: vec![128; 16],
+                mid: vec![128; 16],
+                high: vec![128; 16],
+                vocal: vec![128; 16],
+                ..Default::default()
+            },
+        );
+
+        let Some(ActiveTrackPill::Sparkline { peaks, progress }) =
+            sample_sparkline_pill("trk-live", 20_000, 160_000, Some(&wf))
+        else {
+            panic!("expected sparkline pill");
+        };
+        assert!((progress - 0.125).abs() < 1e-5);
+        for &filled in &peaks[..4] {
+            assert!((filled - 1.0).abs() < 1e-5);
+        }
+        for &unbuffered in &peaks[4..] {
+            assert_eq!(unbuffered, 0.0);
+        }
+    }
+
+    #[test]
+    fn mismatched_or_empty_waveform_falls_back_and_respects_fx_off_or_paused() {
+        let other = mk_indexed(
+            "other-track",
+            TrackWaveformMap {
+                is_complete: true,
+                duration_ms: 10_000,
+                covered_ms: 10_000,
+                peaks: vec![200; 16],
+                ..Default::default()
+            },
+        );
+        assert!(sample_sparkline_pill("trk-1", 1_000, 10_000, Some(&other)).is_none());
+        assert!(sample_sparkline_pill("trk-1", 1_000, 10_000, None).is_none());
+
+        let raw_sample = WaveformFrameSample {
+            energy: 0.7,
+            bass: 0.8,
+            mid: 0.5,
+            high: 0.4,
+            vocal: 0.6,
+            beat_pulse: 0.9,
+            drop_impact: 0.8,
+            fx_mode: WaveformFxMode::Dynamic,
+            ..Default::default()
+        };
+
+        let ActiveTrackPill::MicroBars {
+            sample: off_sample,
+            anim_phase: off_phase,
+            playing: off_playing,
+        } = build_micro_bars_pill(raw_sample, WaveformFxMode::Off, 2.5, true)
+        else {
+            panic!("expected micro bars");
+        };
+        assert!(off_playing);
+        assert_eq!(off_sample.fx_mode, WaveformFxMode::Off);
+        assert_eq!(off_sample.beat_pulse, 0.0);
+        assert_eq!(off_sample.drop_impact, 0.0);
+        assert_eq!(off_phase, 0.0);
+
+        let ActiveTrackPill::MicroBars {
+            sample: paused_sample,
+            anim_phase: paused_phase,
+            playing: paused_playing,
+        } = build_micro_bars_pill(raw_sample, WaveformFxMode::Dynamic, 2.5, false)
+        else {
+            panic!("expected micro bars");
+        };
+        assert!(!paused_playing);
+        assert_eq!(paused_sample.beat_pulse, 0.0);
+        assert_eq!(paused_sample.drop_impact, 0.0);
+        assert_eq!(paused_phase, 0.0);
+    }
 }

@@ -259,14 +259,14 @@ impl Drop for StreamingCachePart {
         }
         // Close the write handle first so the removal cannot race with it.
         self.file = None;
-        if let Err(err) = fs::remove_file(&self.part_path) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::debug!(
-                    path = %self.part_path.display(),
-                    error = %err,
-                    "failed to remove uncommitted audio cache .part file"
-                );
-            }
+        if let Err(err) = fs::remove_file(&self.part_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                path = %self.part_path.display(),
+                error = %err,
+                "failed to remove uncommitted audio cache .part file"
+            );
         }
     }
 }
@@ -373,11 +373,12 @@ fn commit_part_and_index(
 
     // Delete the superseded file only after the new index row is durably
     // committed and the stored filename is verified safe.
-    if let Some(previous) = previous {
-        if previous.file_name != committed_name && is_safe_cache_filename(&previous.file_name) {
-            let previous_path = cache_dir.join(&previous.file_name);
-            let _ = fs::remove_file(&previous_path);
-        }
+    if let Some(previous) = previous
+        && previous.file_name != committed_name
+        && is_safe_cache_filename(&previous.file_name)
+    {
+        let previous_path = cache_dir.join(&previous.file_name);
+        let _ = fs::remove_file(&previous_path);
     }
 
     // The entry is already on disk and in the index: a transient LRU
@@ -789,8 +790,8 @@ mod tests {
         let dir = tempdir()?;
         let cache = manager(dir.path(), 4);
 
-        cache.write_cached_bytes("a", "m4a", "audio/mp4", &vec![0u8; 100])?;
-        cache.write_cached_bytes("b", "webm", "audio/webm", &vec![0u8; 200])?;
+        cache.write_cached_bytes("a", "m4a", "audio/mp4", &[0u8; 100])?;
+        cache.write_cached_bytes("b", "webm", "audio/webm", &[0u8; 200])?;
         cache.clear_all()?;
 
         let summary = cache.summary()?;

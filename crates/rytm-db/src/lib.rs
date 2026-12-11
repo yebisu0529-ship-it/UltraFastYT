@@ -17,4 +17,6 @@ pub mod schema;
 pub use artwork_cache::ArtworkCache;
 pub use cache::AudioCacheManager;
 pub use error::{DbError, Result};
-pub use library::{AudioCacheEntry, LibraryDb, VideoProgress};
+pub use library::{
+    AudioCacheEntry, CachedWaveformRow, LibraryDb, VideoProgress, WAVEFORM_CACHE_MAX_ROWS,
+};

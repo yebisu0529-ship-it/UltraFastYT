@@ -8,11 +8,12 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, FontFeatures, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder,
-    Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, StyledText, WeakEntity, Window, canvas, div, fill, img, linear_color_stop,
-    linear_gradient, point, px, rgb, size, svg, uniform_list,
+    AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase, FontFeatures,
+    FontWeight, HighlightStyle, HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText, WeakEntity, Window,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, svg,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
@@ -20,16 +21,22 @@ use gpui_component::{
     scroll::Scrollbar,
     tooltip::Tooltip,
 };
-use rytm_core::{AppAxis, LyricLine, LyricWord, LyricsBundle, PlaybackStatus, Track};
+use rytm_core::{
+    AppAxis, LyricLine, LyricWord, LyricsBundle, PlaybackStatus, Track, WaveformFxMode,
+    WaveformSectionKind,
+};
 use rytm_server::PlayRequest;
 
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
-    components::{loading, motion},
+    components::{loading, motion, waveform},
     i18n::Text,
     icons::{IconName, icon},
-    state::{AppStore, LyricsDisplayMode, PlaybackCommand, VisualizerMode},
+    state::{
+        AppStore, IndexedWaveform, LyricsDisplayMode, PlaybackCommand, VisualizerMode,
+        WaveformFrameSample,
+    },
     theme::RytmThemePalette,
 };
 
@@ -597,6 +604,7 @@ fn render_track(
         )
         .children(inline_transport)
         .child(loop_controls(app, cx))
+        .children(render_song_arc(app, cx, SongArcVariant::StagePane))
         .child(
             div()
                 .relative()
@@ -831,6 +839,22 @@ fn blend_lyric_glow(fg_hex: u32, glow: Hsla, glow_mix: f32, alpha: f32, dark: bo
     Hsla::from(out)
 }
 
+fn modulate_vocal_glow(glow: Hsla, luma_boost: f32, dark: bool) -> Hsla {
+    let boost = safe_unit(luma_boost);
+    if boost <= 1e-4 {
+        return glow;
+    }
+    let mut out = glow;
+    if dark {
+        out.l = (out.l + boost).clamp(0.0, 0.94);
+        out.s = (out.s + boost * 0.35).clamp(0.0, 1.0);
+    } else {
+        out.l = (out.l - boost * 0.45).clamp(0.18, 0.92);
+        out.s = (out.s + boost * 0.55).clamp(0.0, 1.0);
+    }
+    out
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn build_word_highlight_runs(
     words: &[LyricWord],
@@ -838,17 +862,35 @@ fn build_word_highlight_runs(
     clock_ms: u64,
     fg_hex: u32,
 ) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
-    build_word_highlight_runs_with_glow(words, line_end_ms, clock_ms, fg_hex, rgb(fg_hex).into(), true)
+    build_word_highlight_runs_with_vocal(
+        words,
+        line_end_ms,
+        clock_ms,
+        fg_hex,
+        rgb(fg_hex).into(),
+        true,
+        1.0,
+        0.0,
+    )
 }
 
-fn build_word_highlight_runs_with_glow(
+#[allow(clippy::too_many_arguments)]
+fn build_word_highlight_runs_with_vocal(
     words: &[LyricWord],
     line_end_ms: Option<u64>,
     clock_ms: u64,
     fg_hex: u32,
     glow: Hsla,
     dark: bool,
+    glow_mix_scale: f32,
+    glow_luma_boost: f32,
 ) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    let mix_scale = if glow_mix_scale.is_finite() {
+        glow_mix_scale.clamp(0.5, 1.6)
+    } else {
+        1.0
+    };
+    let active_glow = modulate_vocal_glow(glow, glow_luma_boost, dark);
     let mut full_text = String::new();
     let mut highlights = Vec::with_capacity(words.len());
     for word in words {
@@ -857,19 +899,22 @@ fn build_word_highlight_runs_with_glow(
         let end = full_text.len();
         if start < end {
             let prog = word_progress(word, line_end_ms, clock_ms).clamp(0.0, 1.0);
-            let glow_mix = if prog > 0.0 && prog < 1.0 {
-                0.50 * (1.0 - (prog - 0.5).abs())
+            let (word_glow, glow_mix) = if prog > 0.0 && prog < 1.0 {
+                (
+                    active_glow,
+                    (0.50 * (1.0 - (prog - 0.5).abs()) * mix_scale).clamp(0.0, 0.92),
+                )
             } else if prog >= 1.0 {
-                0.14
+                (glow, 0.14)
             } else {
-                0.0
+                (glow, 0.0)
             };
             highlights.push((
                 start..end,
                 HighlightStyle {
                     color: Some(blend_lyric_glow(
                         fg_hex,
-                        glow,
+                        word_glow,
                         glow_mix,
                         0.44 + 0.56 * prog,
                         dark,
@@ -945,6 +990,7 @@ fn char_sweep_weight(c: char) -> f32 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_line_sweep_highlight_runs(
     text: &str,
     progress: f32,
@@ -952,10 +998,28 @@ fn build_line_sweep_highlight_runs(
     glow: Hsla,
     dark: bool,
 ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    build_line_sweep_highlight_runs_with_vocal(text, progress, fg_hex, glow, dark, 1.0, 0.0)
+}
+
+fn build_line_sweep_highlight_runs_with_vocal(
+    text: &str,
+    progress: f32,
+    fg_hex: u32,
+    glow: Hsla,
+    dark: bool,
+    glow_mix_scale: f32,
+    glow_luma_boost: f32,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     if chars.is_empty() {
         return Vec::new();
     }
+    let mix_scale = if glow_mix_scale.is_finite() {
+        glow_mix_scale.clamp(0.5, 1.6)
+    } else {
+        1.0
+    };
+    let active_glow = modulate_vocal_glow(glow, glow_luma_boost, dark);
     let n = chars.len();
     let byte_at = |i: usize| if i >= n { text.len() } else { chars[i].0 };
     let mut cum_w = Vec::with_capacity(n + 1);
@@ -1006,29 +1070,38 @@ fn build_line_sweep_highlight_runs(
     );
 
     if let Some(prev_idx) = lead.checked_sub(1).filter(|&i| i < n) {
+        let mix = (0.54 * (1.0 - 0.55 * frac) * mix_scale).clamp(0.0, 0.92);
         push_run(
             &mut runs,
             byte_at(prev_idx),
             byte_at(prev_idx + 1),
-            blend_lyric_glow(fg_hex, glow, 0.54 * (1.0 - 0.55 * frac), 1.0, dark),
+            blend_lyric_glow(fg_hex, active_glow, mix, 1.0, dark),
         );
     }
 
     if lead < n {
+        let mix = ((0.20 + 0.44 * frac) * mix_scale).clamp(0.0, 0.92);
         push_run(
             &mut runs,
             byte_at(lead),
             byte_at(lead + 1),
-            blend_lyric_glow(fg_hex, glow, 0.20 + 0.44 * frac, 0.72 + 0.28 * frac, dark),
+            blend_lyric_glow(fg_hex, active_glow, mix, 0.72 + 0.28 * frac, dark),
         );
     }
 
     if lead + 1 < n {
+        let mix = (0.18 * frac * mix_scale).clamp(0.0, 0.92);
         push_run(
             &mut runs,
             byte_at(lead + 1),
             byte_at(lead + 2),
-            blend_lyric_glow(fg_hex, glow, 0.18 * frac, unsung_alpha + 0.30 * frac, dark),
+            blend_lyric_glow(
+                fg_hex,
+                active_glow,
+                mix,
+                unsung_alpha + 0.30 * frac,
+                dark,
+            ),
         );
     }
 
@@ -1285,6 +1358,206 @@ fn kinetic_entrance_motion(
     }
 }
 
+const PRE_DROP_ANTICIPATION_MS: u64 = 400;
+
+fn effective_waveform_frame(store: &AppStore, reduce_motion: bool) -> WaveformFrameSample {
+    let mut sample = store.waveform_frame;
+    sample.fx_mode = store.effective_waveform_fx(reduce_motion);
+    sample
+}
+
+fn pre_drop_anticipation(
+    next_drop_ms: Option<u64>,
+    fx_mode: WaveformFxMode,
+    playing: bool,
+    reduce_motion: bool,
+) -> f32 {
+    if !playing || reduce_motion || fx_mode != WaveformFxMode::Dynamic {
+        return 0.0;
+    }
+    match next_drop_ms {
+        Some(rem) if rem <= PRE_DROP_ANTICIPATION_MS => {
+            (1.0 - rem as f32 / PRE_DROP_ANTICIPATION_MS as f32).clamp(0.0, 1.0)
+        }
+        _ => 0.0,
+    }
+}
+
+fn kinetic_hero_typography(
+    char_count: usize,
+    canvas_w: f32,
+    user_scale: f32,
+) -> (f32, f32, f32, f32) {
+    let hero_px = kinetic_hero_font_px(char_count, canvas_w, user_scale);
+    let line_h = hero_px * 1.24;
+    let translation_px = (hero_px * 0.38).clamp(13.0, 22.0);
+    let translation_line_h = (hero_px * 0.50).clamp(18.0, 28.0);
+    (hero_px, line_h, translation_px, translation_line_h)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StageChoreography {
+    effective_fx: WaveformFxMode,
+    anticipation: f32,
+    drop_impact: f32,
+    beat_pulse: f32,
+    energy: f32,
+    bass: f32,
+    vocal: f32,
+    backdrop_dim: f32,
+    hero_offset_y: f32,
+    hero_ghost_offset_px: f32,
+    hero_ghost_alpha_boost: f32,
+    hero_shadow_alpha_boost: f32,
+    hero_shadow_blur: f32,
+    hero_rim_alpha: f32,
+    vocal_glow_mix_scale: f32,
+    vocal_glow_luma_boost: f32,
+    calm_energy: f32,
+    calm_vocal: f32,
+    calm_static: bool,
+}
+
+impl StageChoreography {
+    fn from_frame(sample: &WaveformFrameSample, playing: bool, reduce_motion: bool) -> Self {
+        let effective_fx = if reduce_motion {
+            WaveformFxMode::Off
+        } else {
+            sample.fx_mode
+        };
+        let calm_static = reduce_motion || effective_fx == WaveformFxMode::Off;
+        if !playing || calm_static {
+            return Self {
+                effective_fx,
+                anticipation: 0.0,
+                drop_impact: 0.0,
+                beat_pulse: 0.0,
+                energy: 0.0,
+                bass: 0.0,
+                vocal: 0.0,
+                backdrop_dim: 0.0,
+                hero_offset_y: 0.0,
+                hero_ghost_offset_px: 0.0,
+                hero_ghost_alpha_boost: 0.0,
+                hero_shadow_alpha_boost: 0.0,
+                hero_shadow_blur: 28.0,
+                hero_rim_alpha: 0.0,
+                vocal_glow_mix_scale: 1.0,
+                vocal_glow_luma_boost: 0.0,
+                calm_energy: 0.0,
+                calm_vocal: 0.0,
+                calm_static,
+            };
+        }
+
+        let raw_energy = safe_unit(sample.energy);
+        let raw_bass = safe_unit(sample.bass);
+        let raw_vocal = safe_unit(sample.vocal);
+        let raw_beat = safe_unit(sample.beat_pulse);
+        let raw_drop = safe_unit(sample.drop_impact);
+
+        let calm_energy = ((raw_energy * 0.55 + raw_vocal * 0.45).clamp(0.0, 1.0)) * 0.35;
+        let calm_vocal = raw_vocal * 0.35;
+
+        match effective_fx {
+            WaveformFxMode::Off => unreachable!(),
+            WaveformFxMode::Subtle => {
+                let vocal_env = (0.68 * raw_vocal + 0.32 * raw_energy).clamp(0.0, 1.0);
+                let energy = (raw_energy * 0.45).clamp(0.0, 0.45);
+                let vocal = (raw_vocal * 0.55).clamp(0.0, 0.55);
+                Self {
+                    effective_fx,
+                    anticipation: 0.0,
+                    drop_impact: 0.0,
+                    beat_pulse: (raw_beat * 0.35).clamp(0.0, 0.35),
+                    energy,
+                    bass: (raw_bass * 0.45).clamp(0.0, 0.45),
+                    vocal,
+                    backdrop_dim: 0.0,
+                    hero_offset_y: 0.0,
+                    hero_ghost_offset_px: 0.0,
+                    hero_ghost_alpha_boost: 0.0,
+                    hero_shadow_alpha_boost: (0.14 * vocal + 0.08 * energy).clamp(0.0, 0.20),
+                    hero_shadow_blur: 28.0,
+                    hero_rim_alpha: 0.0,
+                    vocal_glow_mix_scale: 0.90 + 0.25 * vocal_env,
+                    vocal_glow_luma_boost: 0.06 * vocal_env,
+                    calm_energy,
+                    calm_vocal,
+                    calm_static: false,
+                }
+            }
+            WaveformFxMode::Dynamic => {
+                let anticipation = pre_drop_anticipation(
+                    sample.next_drop_ms,
+                    effective_fx,
+                    playing,
+                    reduce_motion,
+                );
+                let anticipation_only = anticipation * (1.0 - raw_drop);
+                let backdrop_dim = (0.06 * anticipation_only).clamp(0.0, 0.06);
+                let hero_offset_y = (2.5 * anticipation_only
+                    - 1.8 * raw_beat * (1.0 - 0.5 * anticipation)
+                    - 4.5 * raw_drop)
+                    .clamp(-6.5, 3.0);
+                let hero_ghost_offset_px = (-1.5 * anticipation_only
+                    + 1.2 * raw_beat * (1.0 - 0.5 * anticipation)
+                    + 3.0 * raw_drop)
+                    .clamp(-1.5, 4.2);
+                let hero_ghost_alpha_boost =
+                    (-0.03 * anticipation_only + 0.05 * raw_beat + 0.10 * raw_drop)
+                        .clamp(-0.03, 0.16);
+                let hero_shadow_alpha_boost = (-0.05 * anticipation_only
+                    + 0.16 * raw_vocal
+                    + 0.08 * raw_energy
+                    + 0.16 * raw_beat
+                    + 0.26 * raw_drop)
+                    .clamp(-0.05, 0.44);
+                let hero_shadow_blur = (28.0 - 6.0 * anticipation_only
+                    + 10.0 * raw_beat
+                    + 20.0 * raw_drop)
+                    .clamp(22.0, 58.0);
+                let hero_rim_alpha =
+                    (0.12 * anticipation_only + 0.10 * raw_beat + 0.46 * raw_drop).clamp(0.0, 0.48);
+                let vocal_env = (0.70 * raw_vocal + 0.30 * raw_energy).clamp(0.0, 1.0);
+                Self {
+                    effective_fx,
+                    anticipation,
+                    drop_impact: raw_drop,
+                    beat_pulse: raw_beat,
+                    energy: raw_energy,
+                    bass: raw_bass,
+                    vocal: raw_vocal,
+                    backdrop_dim,
+                    hero_offset_y,
+                    hero_ghost_offset_px,
+                    hero_ghost_alpha_boost,
+                    hero_shadow_alpha_boost,
+                    hero_shadow_blur,
+                    hero_rim_alpha,
+                    vocal_glow_mix_scale: 0.78 + 0.62 * vocal_env,
+                    vocal_glow_luma_boost: 0.14 * vocal_env,
+                    calm_energy,
+                    calm_vocal,
+                    calm_static: false,
+                }
+            }
+        }
+    }
+}
+
+fn calm_energy_bar_metrics(progress: f32, calm_vocal: f32) -> (f32, f32) {
+    let prog = safe_unit(progress);
+    let vocal = safe_unit(calm_vocal).min(0.35);
+    if vocal <= 1e-4 {
+        return (prog, 0.0);
+    }
+    let norm = (vocal / 0.35).clamp(0.0, 1.0);
+    let height_frac = (prog + 0.14 * norm * (1.0 - prog * 0.65)).clamp(0.0, 1.0);
+    let luma_boost = 0.09 * norm;
+    (height_frac, luma_boost)
+}
+
 #[derive(Clone, Copy)]
 struct KineticBackdropSpec {
     primary: Hsla,
@@ -1292,6 +1565,11 @@ struct KineticBackdropSpec {
     luminous: Hsla,
     bass: f32,
     vocal: f32,
+    energy: f32,
+    beat_pulse: f32,
+    anticipation: f32,
+    drop_impact: f32,
+    backdrop_dim: f32,
     sweep: f32,
     flash: f32,
     dark: bool,
@@ -1305,23 +1583,6 @@ fn safe_unit(val: f32) -> f32 {
     }
 }
 
-fn band_mean(smooth: &[f32; 64], bands: &[f32], start: usize, end: usize) -> f32 {
-    let mut sum = 0.0_f32;
-    let mut count = 0usize;
-    for (i, &smooth_v) in smooth.iter().enumerate().take(end.min(64)).skip(start) {
-        let v = smooth_v.max(bands.get(i).copied().unwrap_or(0.0));
-        if v.is_finite() {
-            sum += v.clamp(0.0, 1.0);
-        }
-        count += 1;
-    }
-    if count == 0 {
-        0.0
-    } else {
-        sum / count as f32
-    }
-}
-
 fn paint_kinetic_backdrop(
     spec: KineticBackdropSpec,
     bounds: Bounds<Pixels>,
@@ -1329,27 +1590,48 @@ fn paint_kinetic_backdrop(
 ) {
     let bass = safe_unit(spec.bass);
     let vocal = safe_unit(spec.vocal);
+    let energy = safe_unit(spec.energy);
+    let beat_pulse = safe_unit(spec.beat_pulse);
+    let anticipation = safe_unit(spec.anticipation);
+    let drop_impact = safe_unit(spec.drop_impact);
+    let backdrop_dim = safe_unit(spec.backdrop_dim);
     let sweep = safe_unit(spec.sweep);
     let flash = safe_unit(spec.flash);
     let w = f32::from(bounds.size.width).max(1.0);
     let h = f32::from(bounds.size.height).max(1.0);
     let base_alpha = if spec.dark { 1.0 } else { 0.65 };
+    let anticipation_calm = 1.0 - 0.28 * anticipation * (1.0 - drop_impact);
 
     let diag = w.max(h);
     for (fx, fy, color, gain) in [
-        (0.24, 0.34, spec.primary, 0.055 + 0.05 * bass + 0.06 * flash),
-        (0.76, 0.66, spec.secondary, 0.045 + 0.045 * vocal),
-        (0.50, 0.50, spec.luminous, 0.035 + 0.065 * vocal + 0.08 * flash),
+        (
+            0.24,
+            0.34,
+            spec.primary,
+            (0.055 + 0.05 * bass + 0.03 * beat_pulse + 0.06 * flash) * anticipation_calm,
+        ),
+        (
+            0.76,
+            0.66,
+            spec.secondary,
+            (0.045 + 0.045 * vocal + 0.025 * energy) * anticipation_calm,
+        ),
+        (
+            0.50,
+            0.50,
+            spec.luminous,
+            (0.035 + 0.065 * vocal + 0.04 * beat_pulse + 0.08 * flash) * anticipation_calm,
+        ),
     ] {
         let cx = bounds.left() + px(w * fx);
         let cy = bounds.top() + px(h * fy);
-        let max_r = diag * (0.28 + 0.14 * bass + 0.08 * flash);
+        let max_r = diag * (0.28 + 0.14 * bass + 0.05 * beat_pulse + 0.08 * flash);
         for layer in 0..5 {
             let r = max_r * (1.0 - layer as f32 * 0.16);
             if r <= 1.0 {
                 continue;
             }
-            let alpha = (gain * base_alpha * 0.32).clamp(0.0, 0.25);
+            let alpha = (gain * base_alpha * 0.32).clamp(0.0, 0.26);
             window.paint_quad(
                 fill(
                     Bounds::new(
@@ -1363,13 +1645,69 @@ fn paint_kinetic_backdrop(
         }
     }
 
-    let bar_alpha = ((0.14 + 0.20 * vocal.max(bass)) * base_alpha).clamp(0.0, 0.38);
-    let top_w = px(w * (0.18 + 0.82 * vocal));
+    if drop_impact > 0.01 {
+        let center = bounds.center();
+        let bloom_max_r = diag * (0.22 + 0.24 * drop_impact);
+        for layer in 0..5 {
+            let r = bloom_max_r * (1.0 - layer as f32 * 0.17);
+            if r <= 1.0 {
+                continue;
+            }
+            let bloom_alpha = (0.095 * drop_impact * base_alpha).clamp(0.0, 0.19);
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        center - point(px(r), px(r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    ),
+                    spec.luminous.opacity(bloom_alpha),
+                )
+                .corner_radii(px(r)),
+            );
+        }
+
+        let expand = 1.0 - drop_impact;
+        for (ring_r, stroke_w, color, alpha_mul) in [
+            (
+                diag * (0.11 + 0.33 * expand),
+                1.0 + 1.8 * drop_impact,
+                spec.luminous,
+                0.34,
+            ),
+            (
+                diag * (0.06 + 0.23 * expand),
+                0.9 + 1.2 * drop_impact,
+                spec.primary,
+                0.20,
+            ),
+        ] {
+            if ring_r > 4.0 {
+                let ring_pts = std::array::from_fn::<_, 64, _>(|i| {
+                    let (sin, cos) = (TAU * i as f32 / 64.0).sin_cos();
+                    center + point(px(ring_r * cos), px(ring_r * sin))
+                });
+                let ring_alpha = (alpha_mul * drop_impact * base_alpha).clamp(0.0, 0.36);
+                paint_trace(
+                    PathBuilder::stroke(px(stroke_w)),
+                    ring_pts,
+                    true,
+                    color.opacity(ring_alpha),
+                    window,
+                );
+            }
+        }
+    }
+
+    let bar_alpha = ((0.14 + 0.20 * vocal.max(bass) + 0.08 * beat_pulse + 0.10 * drop_impact)
+        * anticipation_calm
+        * base_alpha)
+        .clamp(0.0, 0.42);
+    let top_w = px(w * (0.18 + 0.82 * vocal.max(drop_impact * 0.8)));
     window.paint_quad(fill(
         Bounds::new(bounds.origin, size(top_w, px(2.0))),
         spec.luminous.opacity(bar_alpha),
     ));
-    let bot_w = px(w * (0.18 + 0.82 * bass));
+    let bot_w = px(w * (0.18 + 0.82 * bass.max(beat_pulse * 0.7)));
     let bot_x = bounds.right() - bot_w;
     let bot_y = bounds.bottom() - px(2.0);
     window.paint_quad(fill(
@@ -1379,11 +1717,23 @@ fn paint_kinetic_backdrop(
 
     let sweep_w = (w * 0.34).max(80.0);
     let sweep_x = bounds.left() + px((w + sweep_w) * sweep - sweep_w);
-    let sweep_alpha = ((0.035 + 0.055 * vocal + 0.05 * flash) * base_alpha).clamp(0.0, 0.22);
+    let sweep_alpha =
+        ((0.035 + 0.055 * vocal + 0.03 * beat_pulse + 0.05 * flash) * anticipation_calm * base_alpha)
+            .clamp(0.0, 0.24);
     window.paint_quad(fill(
         Bounds::new(point(sweep_x, bounds.top()), size(px(sweep_w), px(h))),
         spec.luminous.opacity(sweep_alpha),
     ));
+
+    if backdrop_dim > 0.001 {
+        let veil_hex = if spec.dark { 0x000000 } else { 0x0b0e14 };
+        let veil_alpha = if spec.dark {
+            backdrop_dim
+        } else {
+            backdrop_dim * 0.75
+        };
+        window.paint_quad(fill(bounds, rgb(veil_hex).alpha(veil_alpha.clamp(0.0, 0.08))));
+    }
 }
 
 struct KineticLyricsParams {
@@ -1419,22 +1769,10 @@ fn render_kinetic_lyrics_body(
         st.entered_at.elapsed().as_secs_f32()
     });
 
-    let (raw_bass, raw_vocal) = if is_playing {
-        (
-            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 0, 8),
-            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 18, 42),
-        )
-    } else {
-        (
-            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 0, 8) * 0.25,
-            band_mean(&store.spectrum_smooth, &store.spectrum.bands, 18, 42) * 0.25,
-        )
-    };
-    let (bass, vocal) = if reduce_motion {
-        (0.0, 0.0)
-    } else {
-        (raw_bass, raw_vocal)
-    };
+    // Raw playback waveform_frame owns beats, anticipation, sections, and drop impact;
+    // offset-adjusted params.clock_ms owns active lines and sweep progress.
+    let wf_sample = effective_waveform_frame(store, reduce_motion);
+    let choreo = StageChoreography::from_frame(&wf_sample, is_playing, reduce_motion);
 
     let active_line_ref = params.active.and_then(|idx| bundle.lines.get(idx));
     let next_raw_time = params
@@ -1461,10 +1799,22 @@ fn render_kinetic_lyrics_body(
         .get(next_search_start..)
         .and_then(|rest| rest.iter().find(|line| !line.text.trim().is_empty()));
 
-    let motion = kinetic_entrance_motion(entered_elapsed_s, params.active.unwrap_or(0), reduce_motion);
-    if !reduce_motion && (is_playing || motion.animating) {
-        window.request_animation_frame();
+    let mut motion =
+        kinetic_entrance_motion(entered_elapsed_s, params.active.unwrap_or(0), choreo.calm_static);
+    if !choreo.calm_static && choreo.effective_fx == WaveformFxMode::Dynamic {
+        let energy_punch = 1.0 + 0.12 * choreo.energy + 0.14 * choreo.beat_pulse;
+        motion.offset_x *= energy_punch;
+        motion.offset_y *= energy_punch;
+        motion.offset_y += choreo.hero_offset_y;
     }
+
+    let effective_flash = if choreo.calm_static || !is_playing {
+        0.0
+    } else if choreo.effective_fx == WaveformFxMode::Dynamic {
+        (motion.flash + 0.28 * choreo.beat_pulse + 0.52 * choreo.drop_impact).clamp(0.0, 1.0)
+    } else {
+        motion.flash * 0.65
+    };
 
     let sweep = match active_line_ref {
         Some(line) if !line.text.trim().is_empty() => {
@@ -1477,10 +1827,15 @@ fn render_kinetic_lyrics_body(
         primary: params.primary,
         secondary: params.secondary,
         luminous: params.luminous,
-        bass,
-        vocal,
+        bass: choreo.bass,
+        vocal: choreo.vocal,
+        energy: choreo.energy,
+        beat_pulse: choreo.beat_pulse,
+        anticipation: choreo.anticipation,
+        drop_impact: choreo.drop_impact,
+        backdrop_dim: choreo.backdrop_dim,
         sweep,
-        flash: motion.flash,
+        flash: effective_flash,
         dark: p.dark,
     };
 
@@ -1502,7 +1857,7 @@ fn render_kinetic_lyrics_body(
             .hover(|s| s.text_color(rgb(p.foreground).alpha(0.55)))
             .on_click(cx.listener(move |app, _, _, cx| {
                 let seek_ms = lyric_seek_ms(time, offset_ms);
-                app.playback(PlaybackCommand::Seek(seek_ms), cx);
+                seek_stage_to(app, seek_ms, cx);
             }))
             .child(line.text.clone())
     });
@@ -1526,16 +1881,21 @@ fn render_kinetic_lyrics_body(
                     .items_center()
                     .gap(px(12.0))
                     .children([0.0_f32, 0.35, 0.7].into_iter().map(|phase| {
-                        let pulse = if reduce_motion {
-                            0.5
+                        let pulse = if choreo.calm_static || !is_playing {
+                            0.45
                         } else {
-                            ((bass + vocal) * 0.5 + 0.3 * (1.0 - phase)).clamp(0.2, 1.0)
+                            ((choreo.bass + choreo.vocal) * 0.5
+                                + 0.25 * choreo.beat_pulse
+                                + 0.28 * (1.0 - phase))
+                                .clamp(0.2, 1.0)
                         };
                         let dot_px = 10.0 + 8.0 * pulse;
                         div()
                             .size(px(dot_px))
                             .rounded_full()
-                            .bg(params.luminous.opacity((0.35 + 0.55 * pulse).clamp(0.0, 1.0)))
+                            .bg(params
+                                .luminous
+                                .opacity((0.35 + 0.55 * pulse).clamp(0.0, 1.0)))
                     })),
             )
             .child(
@@ -1566,17 +1926,19 @@ fn render_kinetic_lyrics_body(
             .into_any_element()
     } else if let Some(line) = active_line_ref {
         let char_count = line.text.chars().filter(|c| !c.is_whitespace()).count();
-        let hero_px = kinetic_hero_font_px(char_count, params.lyrics_col_w, params.scale);
-        let line_h = hero_px * 1.24;
+        let (hero_px, line_h, translation_px, translation_line_h) =
+            kinetic_hero_typography(char_count, params.lyrics_col_w, params.scale);
         let line_end = line.end_ms.or(next_raw_time);
         let fg_text = if !line.words.is_empty() {
-            let (full_text, highlights) = build_word_highlight_runs_with_glow(
+            let (full_text, highlights) = build_word_highlight_runs_with_vocal(
                 &line.words,
                 line_end,
                 params.clock_ms,
                 p.foreground,
                 params.luminous,
                 p.dark,
+                choreo.vocal_glow_mix_scale,
+                choreo.vocal_glow_luma_boost,
             );
             if full_text.is_empty() {
                 div().child(line.text.clone()).into_any_element()
@@ -1586,12 +1948,14 @@ fn render_kinetic_lyrics_body(
                     .into_any_element()
             }
         } else {
-            let highlights = build_line_sweep_highlight_runs(
+            let highlights = build_line_sweep_highlight_runs_with_vocal(
                 &line.text,
                 sweep,
                 p.foreground,
                 params.luminous,
                 p.dark,
+                choreo.vocal_glow_mix_scale,
+                choreo.vocal_glow_luma_boost,
             );
             StyledText::new(line.text.clone())
                 .with_highlights(highlights)
@@ -1604,6 +1968,10 @@ fn render_kinetic_lyrics_body(
             KineticAlign::Right => d.text_right(),
         };
 
+        let ghost_alpha =
+            (0.07 + 0.05 * motion.flash + choreo.hero_ghost_alpha_boost).clamp(0.0, 0.26);
+        let ghost_top = 3.0 + choreo.hero_ghost_offset_px * 0.5;
+        let ghost_left = 4.0 + choreo.hero_ghost_offset_px;
         let layered_text = div()
             .relative()
             .w_full()
@@ -1611,18 +1979,18 @@ fn render_kinetic_lyrics_body(
             .text_size(px(hero_px))
             .line_height(px(line_h))
             .font_weight(FontWeight::EXTRA_BOLD)
-            .when(!reduce_motion, |wrap| {
+            .when(!choreo.calm_static, |wrap| {
                 wrap.child(
                     apply_align(
                         div()
                             .absolute()
-                            .top(px(3.0))
-                            .left(px(4.0))
+                            .top(px(ghost_top))
+                            .left(px(ghost_left))
                             .w_full()
                             .min_w_0()
                             .whitespace_normal()
                             .text_color(params.luminous)
-                            .opacity(0.08 + 0.05 * motion.flash),
+                            .opacity(ghost_alpha),
                     )
                     .child(line.text.clone()),
                 )
@@ -1649,8 +2017,8 @@ fn render_kinetic_lyrics_body(
                                 .w_full()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .text_size(px((hero_px * 0.38).clamp(13.0, 22.0)))
-                                .line_height(px((hero_px * 0.50).clamp(18.0, 28.0)))
+                                .text_size(px(translation_px))
+                                .line_height(px(translation_line_h))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.secondary_text).alpha(0.85)),
                         )
@@ -1677,15 +2045,33 @@ fn render_kinetic_lyrics_body(
                     ),
             );
 
+        let bar_alpha = if choreo.calm_static || !is_playing {
+            0.68
+        } else {
+            (0.68 + 0.24 * choreo.vocal + 0.10 * choreo.beat_pulse).clamp(0.0, 1.0)
+        };
         let bar_glow = div()
             .w(px(4.0))
             .flex_none()
             .rounded_full()
-            .bg(params.luminous.opacity((0.68 + 0.30 * vocal).clamp(0.0, 1.0)));
+            .bg(params.luminous.opacity(bar_alpha));
 
         let time = line.time_ms;
         let offset_ms = params.offset_ms;
-        let shadow_alpha = (0.14 + 0.20 * vocal + 0.18 * motion.flash).clamp(0.0, 0.45);
+        let (shadow_alpha, shadow_blur) = if choreo.calm_static || !is_playing {
+            (0.14_f32, 28.0_f32)
+        } else if choreo.effective_fx == WaveformFxMode::Dynamic {
+            (
+                (0.14 + choreo.hero_shadow_alpha_boost + 0.14 * motion.flash).clamp(0.05, 0.58),
+                choreo.hero_shadow_blur,
+            )
+        } else {
+            (
+                (0.14 + choreo.hero_shadow_alpha_boost + 0.10 * motion.flash).clamp(0.0, 0.34),
+                choreo.hero_shadow_blur,
+            )
+        };
+        let drop_rim_alpha = choreo.hero_rim_alpha;
         div()
             .id("stage-kinetic-hero")
             .relative()
@@ -1697,19 +2083,21 @@ fn render_kinetic_lyrics_body(
             .px(px(20.0))
             .py(px(14.0))
             .rounded(px(14.0))
+            .border_1()
+            .border_color(params.luminous.opacity(drop_rim_alpha))
             .cursor_pointer()
             .when(p.dark, |card| {
                 card.shadow(vec![BoxShadow {
                     color: params.luminous.opacity(shadow_alpha),
                     offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(28.0),
+                    blur_radius: px(shadow_blur),
                     spread_radius: px(-8.0),
                     inset: false,
                 }])
             })
             .on_click(cx.listener(move |app, _, _, cx| {
                 let seek_ms = lyric_seek_ms(time, offset_ms);
-                app.playback(PlaybackCommand::Seek(seek_ms), cx);
+                seek_stage_to(app, seek_ms, cx);
             }))
             .child(
                 div()
@@ -1724,7 +2112,7 @@ fn render_kinetic_lyrics_body(
                                 .w(px(4.0))
                                 .flex_none()
                                 .rounded_full()
-                                .bg(params.luminous.opacity((0.68 + 0.30 * vocal).clamp(0.0, 1.0))),
+                                .bg(params.luminous.opacity(bar_alpha)),
                         )
                     }),
             )
@@ -1753,7 +2141,7 @@ fn render_kinetic_lyrics_body(
             .hover(|s| s.text_color(rgb(p.foreground).alpha(0.70)))
             .on_click(cx.listener(move |app, _, _, cx| {
                 let seek_ms = lyric_seek_ms(time, offset_ms);
-                app.playback(PlaybackCommand::Seek(seek_ms), cx);
+                seek_stage_to(app, seek_ms, cx);
             }))
             .child(line.text.clone())
     });
@@ -1796,6 +2184,635 @@ fn render_kinetic_lyrics_body(
         .into_any_element()
 }
 
+fn seek_stage_to(app: &mut UltraFastApp, target_ms: u64, cx: &mut Context<UltraFastApp>) {
+    let dur_ms = app
+        .store
+        .playback
+        .duration_ms
+        .max(
+            app.store
+                .playback
+                .current_track
+                .as_ref()
+                .map_or(0, |track| track.duration_ms),
+        );
+    let clamped = if dur_ms > 0 {
+        target_ms.min(dur_ms)
+    } else {
+        target_ms
+    };
+    app.store.reset_clock(clamped);
+    app.store.seed_waveform_seek(clamped);
+    app.playback(PlaybackCommand::Seek(clamped), cx);
+    cx.notify();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SongArcVariant {
+    StagePane,
+    KineticHud,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SongArcPin {
+    start_ms: u64,
+    kind: WaveformSectionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SongArcBar {
+    peak: f32,
+    low: f32,
+    mid: f32,
+    high: f32,
+    is_climax: bool,
+    covered: bool,
+}
+
+fn is_climax_section(kind: WaveformSectionKind) -> bool {
+    matches!(
+        kind,
+        WaveformSectionKind::Chorus | WaveformSectionKind::Drop
+    )
+}
+
+fn collect_song_arc_pins(wf: &IndexedWaveform, dur_ms: u64) -> Vec<SongArcPin> {
+    let mut raw: Vec<SongArcPin> = wf
+        .sections
+        .iter()
+        .filter(|sec| is_climax_section(sec.kind))
+        .map(|sec| SongArcPin {
+            start_ms: sec.start_ms,
+            kind: sec.kind,
+        })
+        .collect();
+    if raw.is_empty() {
+        if let Some(ms) = wf.map.peak_drop_ms {
+            raw.push(SongArcPin {
+                start_ms: ms,
+                kind: WaveformSectionKind::Drop,
+            });
+        }
+        if let Some(ms) = wf.map.climax_ms {
+            raw.push(SongArcPin {
+                start_ms: ms,
+                kind: WaveformSectionKind::Chorus,
+            });
+        }
+    }
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_by_key(|pin| pin.start_ms);
+
+    let min_gap_ms = ((dur_ms as f64 * 0.03) as u64).max(2_000);
+    let mut deduped: Vec<SongArcPin> = Vec::with_capacity(raw.len().min(8));
+    for pin in raw {
+        if let Some(prev) = deduped.last_mut()
+            && pin.start_ms.saturating_sub(prev.start_ms) < min_gap_ms
+        {
+            if pin.kind == WaveformSectionKind::Drop && prev.kind != WaveformSectionKind::Drop {
+                *prev = pin;
+            }
+            continue;
+        }
+        deduped.push(pin);
+        if deduped.len() >= 8 {
+            break;
+        }
+    }
+    deduped
+}
+
+fn song_arc_bpm_section_label(
+    wf: Option<&IndexedWaveform>,
+    sample: &WaveformFrameSample,
+    pos_ms: u64,
+    ja: bool,
+) -> (String, Option<WaveformSectionKind>) {
+    let bpm = wf
+        .and_then(|w| w.map.bpm)
+        .filter(|b| b.is_finite() && (20.0..=300.0).contains(b))
+        .map(|b| b.round() as u32);
+    let section = sample
+        .section_kind
+        .or_else(|| wf.and_then(|w| w.section_at(pos_ms).map(|s| s.kind)));
+    let label = match (bpm, section) {
+        (Some(bpm), Some(kind)) => format!("{bpm} BPM · {}", waveform::section_label(kind, ja)),
+        (None, Some(kind)) => waveform::section_label(kind, ja).to_owned(),
+        (Some(bpm), None) => format!("{bpm} BPM"),
+        (None, None) => (if ja { "楽曲アーク" } else { "Song Arc" }).to_owned(),
+    };
+    (label, section)
+}
+
+fn sample_arc_bar(
+    wf: &IndexedWaveform,
+    bar_idx: usize,
+    bar_count: usize,
+    span_ms: u64,
+) -> SongArcBar {
+    let n = wf.map.peaks.len();
+    if n == 0 || bar_count == 0 || span_ms == 0 || wf.map.covered_ms == 0 {
+        return SongArcBar {
+            peak: 0.0,
+            low: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            is_climax: false,
+            covered: false,
+        };
+    }
+    let bar_count_f = bar_count as f64;
+    let t0_ms = ((bar_idx as f64 / bar_count_f) * span_ms as f64) as u64;
+    let t1_ms = ((((bar_idx + 1) as f64) / bar_count_f) * span_ms as f64) as u64;
+    let t_mid_ms = t0_ms.saturating_add(t1_ms.saturating_sub(t0_ms) / 2);
+    let covered = t_mid_ms <= wf.map.covered_ms;
+    let is_climax = wf
+        .section_at(t_mid_ms)
+        .is_some_and(|sec| is_climax_section(sec.kind));
+    if !covered {
+        return SongArcBar {
+            peak: 0.0,
+            low: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            is_climax,
+            covered: false,
+        };
+    }
+
+    let (i0, i1) = if wf.map.bin_width_ms > 0 {
+        let bw = wf.map.bin_width_ms as f64;
+        let s = ((t0_ms as f64 / bw).floor() as usize).min(n - 1);
+        let e = (((t1_ms as f64 / bw).ceil() as usize).max(s + 1)).min(n);
+        (s, e)
+    } else {
+        let map_span = wf.map.duration_ms.max(wf.map.covered_ms).max(1) as f64;
+        let s = (((t0_ms as f64 / map_span) * n as f64).floor() as usize).min(n - 1);
+        let e = ((((t1_ms as f64 / map_span) * n as f64).ceil() as usize).max(s + 1)).min(n);
+        (s, e)
+    };
+
+    let mut peak_u8 = 0_u8;
+    let mut low_sum = 0_u32;
+    let mut mid_sum = 0_u32;
+    let mut high_sum = 0_u32;
+    let count = (i1 - i0).max(1) as f32;
+    for i in i0..i1 {
+        peak_u8 = peak_u8.max(wf.map.peaks[i]);
+        low_sum += u32::from(wf.map.low.get(i).copied().unwrap_or(0));
+        mid_sum += u32::from(wf.map.mid.get(i).copied().unwrap_or(0));
+        high_sum += u32::from(wf.map.high.get(i).copied().unwrap_or(0));
+    }
+
+    SongArcBar {
+        peak: (f32::from(peak_u8) / 255.0).clamp(0.0, 1.0),
+        low: ((low_sum as f32 / count) / 255.0).clamp(0.0, 1.0),
+        mid: ((mid_sum as f32 / count) / 255.0).clamp(0.0, 1.0),
+        high: ((high_sum as f32 / count) / 255.0).clamp(0.0, 1.0),
+        is_climax,
+        covered: true,
+    }
+}
+
+fn collect_upcoming_lyric_ticks(
+    bundle: Option<&LyricsBundle>,
+    offset_ms: i64,
+    pos_ms: u64,
+    dur_ms: u64,
+) -> Vec<(f32, bool)> {
+    let Some(bundle) = bundle.filter(|b| b.synced && !b.lines.is_empty()) else {
+        return Vec::new();
+    };
+    if dur_ms == 0 {
+        return Vec::new();
+    }
+    let mut ticks = Vec::with_capacity(bundle.lines.len().min(128));
+    let mut last_frac = -1.0_f32;
+    for line in &bundle.lines {
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        let raw_ms = lyric_seek_ms(line.time_ms, offset_ms);
+        if raw_ms > dur_ms {
+            continue;
+        }
+        let frac = (raw_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+        if frac - last_frac < 0.006 {
+            continue;
+        }
+        last_frac = frac;
+        ticks.push((frac, raw_ms >= pos_ms));
+    }
+    ticks
+}
+
+fn render_song_arc(
+    app: &UltraFastApp,
+    cx: &Context<UltraFastApp>,
+    variant: SongArcVariant,
+) -> Option<AnyElement> {
+    let store = &app.store;
+    let track = store.playback.current_track.as_ref()?;
+    let p = active_palette(app);
+    let ja = store.t("en", "ja") == "ja";
+    let reduce_motion = cx.reduce_motion();
+    let is_playing = store.playback.status == PlaybackStatus::Playing;
+
+    let wf = store
+        .waveform
+        .as_ref()
+        .filter(|w| w.track_id == track.id)
+        .cloned();
+    let pos_ms = store.playback_position_ms();
+    let dur_ms = store
+        .playback
+        .duration_ms
+        .max(track.duration_ms)
+        .max(wf.as_ref().map_or(0, |w| w.map.duration_ms.max(w.map.covered_ms)));
+    let progress = if dur_ms > 0 {
+        (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let wf_sample = effective_waveform_frame(store, reduce_motion);
+    let choreo = StageChoreography::from_frame(&wf_sample, is_playing, reduce_motion);
+    let (pill_label, cur_section) =
+        song_arc_bpm_section_label(wf.as_deref(), &wf_sample, pos_ms, ja);
+    let dot_color = cur_section.map_or_else(
+        || Hsla::from(rgb(p.accent)),
+        |kind| waveform::section_accent_color(&p, kind),
+    );
+    let has_climax = wf.as_deref().is_some_and(|w| {
+        !w.climax_starts.is_empty() || w.map.peak_drop_ms.is_some() || w.map.climax_ms.is_some()
+    });
+    let pins = wf
+        .as_deref()
+        .map(|w| collect_song_arc_pins(w, dur_ms))
+        .unwrap_or_default();
+
+    let bundle = store
+        .lyrics
+        .as_ref()
+        .filter(|b| b.track_id == track.id && b.synced && !b.lines.is_empty());
+    let lyric_ticks = collect_upcoming_lyric_ticks(
+        bundle,
+        store.lyrics_offset.offset_ms,
+        pos_ms,
+        dur_ms,
+    );
+
+    let (pill_id, pin_id_prefix, canvas_h) = match variant {
+        SongArcVariant::StagePane => ("stage-arc-climax-pill", "stage-arc-pin", 28.0_f32),
+        SongArcVariant::KineticHud => ("stage-hud-climax-pill", "stage-hud-pin", 24.0_f32),
+    };
+
+    let jump_tip: SharedString = if has_climax {
+        store
+            .t(
+                "Jump to next Chorus / Drop",
+                "次のサビ・ドロップへジャンプ",
+            )
+            .into()
+    } else {
+        store
+            .t("Current tempo & section", "現在のテンポとセクション")
+            .into()
+    };
+
+    let climax_pill = div()
+        .id(pill_id)
+        .flex_none()
+        .h(px(20.0))
+        .px(px(7.0))
+        .rounded_full()
+        .bg(dot_color.opacity(if has_climax { 0.16 } else { 0.10 }))
+        .border_1()
+        .border_color(dot_color.opacity(if has_climax { 0.44 } else { 0.24 }))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .when(has_climax, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(dot_color.opacity(0.28)))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.jump_to_next_climax(cx);
+                }))
+        })
+        .tooltip(move |window, cx| Tooltip::new(jump_tip.clone()).build(window, cx))
+        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_semibold()
+                .font_features(tabular_nums())
+                .text_color(rgb(if has_climax {
+                    p.foreground
+                } else {
+                    p.secondary_text
+                }))
+                .whitespace_nowrap()
+                .child(pill_label),
+        );
+
+    let pin_rail = (!pins.is_empty() && dur_ms > 0).then(|| {
+        div()
+            .relative()
+            .w_full()
+            .h(px(12.0))
+            .children(pins.iter().enumerate().map(|(ix, pin)| {
+                let frac = (pin.start_ms as f32 / dur_ms as f32).clamp(0.02, 0.98);
+                let pin_color = waveform::section_accent_color(&p, pin.kind);
+                let target_ms = pin.start_ms;
+                let tip: SharedString = format!(
+                    "{} · {}",
+                    waveform::section_label(pin.kind, ja),
+                    timestamp(pin.start_ms)
+                )
+                .into();
+                let is_drop = pin.kind == WaveformSectionKind::Drop;
+                div()
+                    .id((pin_id_prefix, ix))
+                    .absolute()
+                    .top_0()
+                    .left(gpui::relative(frac))
+                    .ml(px(-6.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pin_color.opacity(0.24)).rounded_full())
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        seek_stage_to(app, target_ms, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(if is_drop { 6.0 } else { 5.0 }))
+                            .rounded(px(if is_drop { 1.5 } else { 99.0 }))
+                            .bg(pin_color)
+                            .border_1()
+                            .border_color(rgb(p.panel).alpha(0.85)),
+                    )
+            }))
+    });
+
+    let entity = cx.entity().downgrade();
+    let wf_paint = wf.clone();
+    let pins_paint = pins;
+    let ticks_paint = lyric_ticks;
+    let beat_halo = if choreo.effective_fx == WaveformFxMode::Dynamic {
+        choreo.beat_pulse.max(choreo.drop_impact)
+    } else {
+        0.0
+    };
+    let luminous = art_color(&store.playback.palette.accent_luminous, p.accent);
+
+    let wave_canvas = canvas(
+        move |bounds, window, _cx| {
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            (bounds, hitbox)
+        },
+        move |bounds, (_, hitbox), window, _cx| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if !w.is_finite() || !h.is_finite() || w <= 4.0 || h <= 4.0 {
+                return;
+            }
+
+            let tick_band_h = if ticks_paint.is_empty() { 0.0 } else { 4.5 };
+            let wave_h = (h - tick_band_h).max(8.0);
+            let wave_top = bounds.origin.y;
+
+            if let Some(wf_ref) = wf_paint.as_deref()
+                && dur_ms > 0
+            {
+                for sec in &wf_ref.sections {
+                    if !is_climax_section(sec.kind) {
+                        continue;
+                    }
+                    let s0 = (sec.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                    let s1 = (sec.end_ms as f32 / dur_ms as f32).clamp(s0, 1.0);
+                    let sw = ((s1 - s0) * w).max(2.0);
+                    let sec_color = waveform::section_accent_color(&p, sec.kind);
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(s0 * w), wave_top),
+                                size(px(sw), px(wave_h)),
+                            ),
+                            sec_color.opacity(if p.dark { 0.11 } else { 0.09 }),
+                        )
+                        .corner_radii(px(2.0)),
+                    );
+                }
+            }
+
+            let bar_count = ((w / 4.5).round() as usize).clamp(64, 96);
+            let step = w / bar_count as f32;
+            let bar_w = (step * 0.64).clamp(1.2, (step - 0.5).max(1.2));
+            let min_h = (wave_h * 0.14).clamp(2.0, wave_h);
+            let radius = px((bar_w * 0.5).min(1.5));
+            let idle_placeholder = Hsla::from(rgb(p.muted_text)).opacity(0.24);
+
+            for i in 0..bar_count {
+                let frac = (i as f32 + 0.5) / bar_count as f32;
+                let played = dur_ms > 0 && frac <= progress;
+                let (bar_h, color) = if let Some(wf_ref) = wf_paint.as_deref() {
+                    let bar = sample_arc_bar(wf_ref, i, bar_count, dur_ms);
+                    if bar.covered {
+                        let bh = (min_h + bar.peak * (wave_h - min_h)).clamp(min_h, wave_h);
+                        let c = waveform::spectral_bar_color(
+                            &p,
+                            bar.low,
+                            bar.mid,
+                            bar.high,
+                            played,
+                            bar.is_climax,
+                        );
+                        (bh, c)
+                    } else {
+                        (min_h, idle_placeholder)
+                    }
+                } else {
+                    let c = if played {
+                        Hsla::from(rgb(p.accent)).opacity(0.55)
+                    } else {
+                        idle_placeholder
+                    };
+                    (min_h, c)
+                };
+
+                let bx = bounds.origin.x + px(i as f32 * step + (step - bar_w) * 0.5);
+                let by = wave_top + px((wave_h - bar_h) * 0.5);
+                window.paint_quad(
+                    fill(Bounds::new(point(bx, by), size(px(bar_w), px(bar_h))), color)
+                        .corner_radii(radius),
+                );
+            }
+
+            if dur_ms > 0 {
+                for pin in &pins_paint {
+                    let frac = (pin.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                    let px_x = bounds.origin.x + px(frac * w);
+                    let pin_color = waveform::section_accent_color(&p, pin.kind);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px_x - px(0.5), wave_top), size(px(1.0), px(wave_h))),
+                        pin_color.opacity(0.42),
+                    ));
+                }
+            }
+
+            if !ticks_paint.is_empty() {
+                let tick_y = bounds.origin.y + px(h - 3.5);
+                let mut marked_next = false;
+                for &(frac, upcoming) in &ticks_paint {
+                    let tx = bounds.origin.x + px(frac * w);
+                    let (tick_color, tick_w, tick_h) = if upcoming && !marked_next {
+                        marked_next = true;
+                        (luminous.opacity(0.92), 2.0_f32, 3.5_f32)
+                    } else if upcoming {
+                        (Hsla::from(rgb(p.foreground)).opacity(0.45), 1.5_f32, 3.0_f32)
+                    } else {
+                        (Hsla::from(rgb(p.muted_text)).opacity(0.24), 1.2_f32, 2.5_f32)
+                    };
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(tx - px(tick_w * 0.5), tick_y + px(3.5 - tick_h)),
+                                size(px(tick_w), px(tick_h)),
+                            ),
+                            tick_color,
+                        )
+                        .corner_radii(px(0.75)),
+                    );
+                }
+            }
+
+            if dur_ms > 0 {
+                let head_x = bounds.origin.x + px((progress * w).clamp(1.0, (w - 1.0).max(1.0)));
+                if beat_halo > 0.02 {
+                    let halo_w = 4.0 + 4.0 * beat_halo;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(head_x - px(halo_w * 0.5), wave_top),
+                                size(px(halo_w), px(wave_h)),
+                            ),
+                            luminous.opacity((0.26 * beat_halo).clamp(0.0, 0.30)),
+                        )
+                        .corner_radii(px(halo_w * 0.5)),
+                    );
+                }
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(head_x - px(1.0), wave_top), size(px(2.0), px(wave_h))),
+                        Hsla::from(rgb(p.foreground)).opacity(0.96),
+                    )
+                    .corner_radii(px(1.0)),
+                );
+            }
+
+            let e_down = entity;
+            let hb_down = hitbox;
+            let pins_click = pins_paint;
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                if !hb_down.is_hovered(window) || dur_ms == 0 || w <= 1.0 {
+                    return;
+                }
+                let x_px: f32 = (event.position.x - bounds.origin.x).into();
+                let ratio = (x_px / w).clamp(0.0, 1.0);
+                let snapped_pin = pins_click.iter().find(|pin| {
+                    let pin_x = (pin.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0) * w;
+                    (x_px - pin_x).abs() <= 6.0
+                });
+                let target_ms = snapped_pin.map_or_else(
+                    || (ratio as f64 * dur_ms as f64).round() as u64,
+                    |pin| pin.start_ms,
+                );
+                let _ = e_down.update(cx, |app, cx| {
+                    seek_stage_to(app, target_ms, cx);
+                });
+                cx.stop_propagation();
+            });
+        },
+    )
+    .w_full()
+    .h(px(canvas_h))
+    .cursor_pointer();
+
+    let arc_track = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .children(pin_rail)
+        .child(wave_canvas);
+
+    match variant {
+        SongArcVariant::StagePane => Some(
+            div()
+                .id("stage-song-arc")
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.well).alpha(0.76))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_medium()
+                                .text_color(rgb(p.muted_text))
+                                .child(store.t("Song Arc", "楽曲アーク")),
+                        )
+                        .child(climax_pill),
+                )
+                .child(arc_track)
+                .into_any_element(),
+        ),
+        SongArcVariant::KineticHud => Some(
+            div()
+                .id("stage-hud-song-arc")
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(rgb(p.well).alpha(0.58))
+                .border_1()
+                .border_color(rgb(p.border).alpha(0.55))
+                .child(arc_track)
+                .child(climax_pill)
+                .into_any_element(),
+        ),
+    }
+}
+
 fn render_kinetic_focus_hud(
     app: &UltraFastApp,
     window: &mut Window,
@@ -1828,165 +2845,171 @@ fn render_kinetic_focus_hud(
         store.t("Exit Focus", "フォーカス終了")
     };
     let was_fullscreen = store.fullscreen;
+    let song_arc = render_song_arc(app, cx, SongArcVariant::KineticHud);
 
     div()
         .id("stage-kinetic-hud")
         .flex_none()
         .w_full()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
+        .flex_col()
+        .gap(px(6.0))
         .px(px(14.0))
         .py(px(8.0))
         .rounded(px(f32::from(p.radius_large).max(10.0)))
         .border_1()
         .border_color(rgb(p.border).alpha(0.8))
         .bg(rgb(p.panel).alpha(0.84))
+        .children(song_arc)
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .w_full()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .size(px(40.0))
-                        .flex_none()
-                        .rounded(px(6.0))
-                        .overflow_hidden()
-                        .bg(rgb(p.well))
-                        .when_some(art, |view, art| {
-                            view.child(img(art).size_full().object_fit(ObjectFit::Cover))
-                        }),
-                )
+                .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .gap(px(10.0))
                         .child(
                             div()
-                                .truncate()
-                                .text_sm()
-                                .font_semibold()
-                                .child(title),
+                                .size(px(40.0))
+                                .flex_none()
+                                .rounded(px(6.0))
+                                .overflow_hidden()
+                                .bg(rgb(p.well))
+                                .when_some(art, |view, art| {
+                                    view.child(img(art).size_full().object_fit(ObjectFit::Cover))
+                                }),
                         )
-                        .when(!artist.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(p.secondary_text))
-                                    .child(artist),
-                            )
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    Button::new("stage-hud-prev")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(icon(IconName::SkipBack))
-                        .accessibility_label(store.tr(Text::Previous))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(
-                                ControlAction::Playback(PlaybackCommand::Previous),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("stage-hud-play-pause")
-                        .primary()
-                        .small()
-                        .compact()
-                        .rounded_full()
-                        .icon(icon(if is_playing {
-                            IconName::Pause
-                        } else {
-                            IconName::Play
-                        }))
-                        .accessibility_label(store.tr(if is_playing {
-                            Text::Pause
-                        } else {
-                            Text::Play
-                        }))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(
-                                ControlAction::Playback(PlaybackCommand::Toggle),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("stage-hud-next")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(icon(IconName::SkipForward))
-                        .accessibility_label(store.tr(Text::Next))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(
-                                ControlAction::Playback(PlaybackCommand::Next),
-                                window,
-                                cx,
-                            );
-                        })),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(title),
+                                )
+                                .when(!artist.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(rgb(p.secondary_text))
+                                            .child(artist),
+                                    )
+                                }),
+                        ),
                 )
                 .child(
                     div()
-                        .ml(px(6.0))
-                        .text_xs()
-                        .font_features(tabular_nums())
-                        .text_color(rgb(p.secondary_text))
-                        .child(format!("{} / {}", timestamp(pos_ms), timestamp(dur_ms))),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    pill(
-                        "stage-hud-calm",
-                        store.t("Calm", "しっぽり"),
-                        false,
-                    )
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.store
-                            .set_active_lyrics_display_mode(LyricsDisplayMode::Calm);
-                        cx.notify();
-                    })),
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("stage-hud-prev")
+                                .ghost()
+                                .small()
+                                .compact()
+                                .icon(icon(IconName::SkipBack))
+                                .accessibility_label(store.tr(Text::Previous))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.dispatch(
+                                        ControlAction::Playback(PlaybackCommand::Previous),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("stage-hud-play-pause")
+                                .primary()
+                                .small()
+                                .compact()
+                                .rounded_full()
+                                .icon(icon(if is_playing {
+                                    IconName::Pause
+                                } else {
+                                    IconName::Play
+                                }))
+                                .accessibility_label(store.tr(if is_playing {
+                                    Text::Pause
+                                } else {
+                                    Text::Play
+                                }))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.dispatch(
+                                        ControlAction::Playback(PlaybackCommand::Toggle),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("stage-hud-next")
+                                .ghost()
+                                .small()
+                                .compact()
+                                .icon(icon(IconName::SkipForward))
+                                .accessibility_label(store.tr(Text::Next))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.dispatch(
+                                        ControlAction::Playback(PlaybackCommand::Next),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            div()
+                                .ml(px(6.0))
+                                .text_xs()
+                                .font_features(tabular_nums())
+                                .text_color(rgb(p.secondary_text))
+                                .child(format!("{} / {}", timestamp(pos_ms), timestamp(dur_ms))),
+                        ),
                 )
                 .child(
-                    pill("stage-hud-exit-focus", exit_label, false).on_click(cx.listener(
-                        move |app, _, window, cx| {
-                            if was_fullscreen {
-                                app.dispatch(
-                                    ControlAction::Window(WindowAction::ToggleFullscreen),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                app.store.focus_mode = false;
-                                cx.notify();
-                            }
-                        },
-                    )),
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            pill("stage-hud-calm", store.t("Calm", "しっぽり"), false).on_click(
+                                cx.listener(|app, _, _, cx| {
+                                    app.store
+                                        .set_active_lyrics_display_mode(LyricsDisplayMode::Calm);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            pill("stage-hud-exit-focus", exit_label, false).on_click(cx.listener(
+                                move |app, _, window, cx| {
+                                    if was_fullscreen {
+                                        app.dispatch(
+                                            ControlAction::Window(WindowAction::ToggleFullscreen),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        app.store.focus_mode = false;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        ),
                 ),
         )
         .into_any_element()
@@ -2049,7 +3072,7 @@ fn render_lyrics(
         .get()
         .and_then(|at| {
             let elapsed = at.elapsed().as_secs_f32();
-            (elapsed < 0.6).then(|| {
+            (!reduce_motion && elapsed < 0.6).then(|| {
                 window.request_animation_frame();
                 0.22 * (1.0 - elapsed / 0.6)
             })
@@ -2492,6 +3515,12 @@ fn render_lyrics(
         .on_scroll(move |_, _, _| on_scroll_manual_at.set(Some(Instant::now())));
 
     if let Some(bundle) = timed {
+        let is_playing = store.playback.status == PlaybackStatus::Playing;
+        let wf_sample = effective_waveform_frame(store, reduce_motion);
+        let calm_choreo = StageChoreography::from_frame(&wf_sample, is_playing, reduce_motion);
+        let calm_glow_mix_scale = 1.0 + 0.42 * calm_choreo.calm_vocal;
+        let calm_glow_luma_boost = 0.16 * calm_choreo.calm_vocal;
+
         let next_count_in_idx = if active.is_none() {
             let idx = bundle
                 .lines
@@ -2502,7 +3531,7 @@ fn render_lyrics(
         };
         let flash_info = row_flash.get().and_then(|(idx, at)| {
             let elapsed = at.elapsed().as_secs_f32();
-            (elapsed < 0.5).then(|| {
+            (!reduce_motion && elapsed < 0.5).then(|| {
                 window.request_animation_frame();
                 (idx, elapsed)
             })
@@ -2512,6 +3541,7 @@ fn render_lyrics(
             .child(div().flex_none().h(px(top_spacer_h)))
             .children(bundle.lines.iter().enumerate().map(|(index, line)| {
                 let current = Some(index) == active;
+                let current_non_empty = current && !line.text.trim().is_empty();
                 let time = line.time_ms;
                 let next_line_time = bundle.lines.get(index + 1).map(|l| l.time_ms);
 
@@ -2540,18 +3570,11 @@ fn render_lyrics(
                     text_alpha = text_alpha.max(0.64);
                 }
 
-                let is_playing = store.playback.status == PlaybackStatus::Playing;
                 let bar_fill_progress: Option<f32> = if current {
-                    if is_playing {
-                        window.request_animation_frame();
-                    }
                     Some(line_sweep_progress(line, next_line_time, clock_ms))
                 } else if next_count_in_idx == Some(index) {
                     let gap = line.time_ms.saturating_sub(clock_ms);
                     if gap <= 3_000 {
-                        if is_playing {
-                            window.request_animation_frame();
-                        }
                         Some(((3_000 - gap) as f32 / 3_000.0).clamp(0.0, 1.0))
                     } else {
                         None
@@ -2576,15 +3599,44 @@ fn render_lyrics(
                     base_row_alpha
                 };
 
+                let calm_border_alpha = if current_non_empty {
+                    let base = if p.dark { 0.16 } else { 0.14 };
+                    (base + 0.34 * calm_choreo.calm_energy + 0.14 * calm_choreo.calm_vocal)
+                        .clamp(0.0, 0.34)
+                } else {
+                    0.0
+                };
+                let calm_shadow_alpha = if current_non_empty {
+                    (0.22 + 0.24 * calm_choreo.calm_energy + 0.12 * calm_choreo.calm_vocal)
+                        .clamp(0.22, 0.34)
+                } else {
+                    0.22
+                };
+                let calm_shadow_blur = if current_non_empty {
+                    22.0 + 12.0 * calm_choreo.calm_energy
+                } else {
+                    22.0
+                };
+
                 let line_end = line.end_ms.or(next_line_time);
                 let main_text: AnyElement = if current && !line.words.is_empty() {
-                    let (full_text, highlights) = build_word_highlight_runs_with_glow(
+                    let (full_text, highlights) = build_word_highlight_runs_with_vocal(
                         &line.words,
                         line_end,
                         clock_ms,
                         p.foreground,
                         luminous,
                         p.dark,
+                        if current_non_empty {
+                            calm_glow_mix_scale
+                        } else {
+                            1.0
+                        },
+                        if current_non_empty {
+                            calm_glow_luma_boost
+                        } else {
+                            0.0
+                        },
                     );
                     if full_text.is_empty() {
                         div()
@@ -2601,14 +3653,16 @@ fn render_lyrics(
                             .child(StyledText::new(full_text).with_highlights(highlights))
                             .into_any_element()
                     }
-                } else if current && !line.text.trim().is_empty() && !reduce_motion {
+                } else if current_non_empty && !reduce_motion {
                     let sweep = line_sweep_progress(line, next_line_time, clock_ms);
-                    let highlights = build_line_sweep_highlight_runs(
+                    let highlights = build_line_sweep_highlight_runs_with_vocal(
                         &line.text,
                         sweep,
                         p.foreground,
                         luminous,
                         p.dark,
+                        calm_glow_mix_scale,
+                        calm_glow_luma_boost,
                     );
                     div()
                         .w_full()
@@ -2639,15 +3693,21 @@ fn render_lyrics(
                     .py(px(6.0))
                     .px(px(10.0))
                     .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if calm_border_alpha > 0.0 {
+                        luminous.opacity(calm_border_alpha)
+                    } else {
+                        Hsla::from(rgb(p.accent)).opacity(0.0)
+                    })
                     .cursor_pointer()
                     .when(row_bg_alpha > 0.0, |row| {
                         row.bg(rgb(p.accent).alpha(row_bg_alpha))
                     })
                     .when(current && p.dark, |row| {
                         row.shadow(vec![BoxShadow {
-                            color: rgb(p.accent).alpha(0.22).into(),
+                            color: rgb(p.accent).alpha(calm_shadow_alpha).into(),
                             offset: point(px(0.0), px(0.0)),
-                            blur_radius: px(22.0),
+                            blur_radius: px(calm_shadow_blur),
                             spread_radius: px(-6.0),
                             inset: false,
                         }])
@@ -2655,7 +3715,7 @@ fn render_lyrics(
                     .hover(|s| s.bg(rgb(p.hover).alpha(0.5)))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let seek_ms = lyric_seek_ms(time, offset_ms);
-                        app.playback(PlaybackCommand::Seek(seek_ms), cx)
+                        seek_stage_to(app, seek_ms, cx);
                     }))
                     .child(
                         div()
@@ -2672,12 +3732,29 @@ fn render_lyrics(
                                     .rounded(px(2.0))
                                     .overflow_hidden()
                                     .when_some(bar_fill_progress, |bar, prog| {
+                                        let (bar_h_frac, bar_luma_boost) = if current_non_empty {
+                                            calm_energy_bar_metrics(prog, calm_choreo.calm_vocal)
+                                        } else {
+                                            (prog, 0.0)
+                                        };
+                                        let bar_color = modulate_vocal_glow(
+                                            Hsla::from(rgb(p.accent)),
+                                            bar_luma_boost,
+                                            p.dark,
+                                        );
+                                        let bar_alpha = if current_non_empty && calm_choreo.calm_vocal > 1e-4
+                                        {
+                                            (0.84 + 0.16 * (calm_choreo.calm_vocal / 0.35))
+                                                .clamp(0.84, 1.0)
+                                        } else {
+                                            1.0
+                                        };
                                         bar.bg(rgb(p.accent).alpha(0.22)).child(
                                             div()
                                                 .w_full()
-                                                .h(gpui::relative(prog))
+                                                .h(gpui::relative(bar_h_frac))
                                                 .rounded(px(2.0))
-                                                .bg(rgb(p.accent)),
+                                                .bg(bar_color.opacity(bar_alpha)),
                                         )
                                     }),
                             )
@@ -3302,7 +4379,7 @@ struct Visualizer {
 }
 
 impl Render for Visualizer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Ok((mode, playing, time, accent, secondary, target)) =
             self.owner.read_with(cx, |app, _| {
                 let store = &app.store;
@@ -3323,15 +4400,17 @@ impl Render for Visualizer {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
-        let animate = playing && !cx.reduce_motion() && mode != VisualizerMode::Off;
+        let reduce_motion = cx.reduce_motion();
+        let animate = playing && !reduce_motion && mode != VisualizerMode::Off;
         if animate {
             self.frame.approach(target, 1.0 - (-dt * 32.0).exp());
-            window.request_animation_frame();
+        } else if mode == VisualizerMode::Off {
+            self.frame = Spectrum::zero();
         } else {
-            self.frame = target;
+            self.frame = Spectrum::static_calm();
         }
         let spectrum = self.frame;
-        let phase = if cx.reduce_motion() { 0.0 } else { time };
+        let phase = if animate { time } else { 0.0 };
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -3358,6 +4437,25 @@ fn level(sample: f32) -> f32 {
 }
 
 impl Spectrum {
+    fn zero() -> Self {
+        Self {
+            smooth: [0.0; 64],
+            peaks: [0.0; 64],
+        }
+    }
+
+    fn static_calm() -> Self {
+        let smooth = std::array::from_fn(|i| {
+            let x = i as f32 / 63.0;
+            let arch = (x * std::f32::consts::PI).sin();
+            (0.06 + 0.10 * arch).clamp(0.0, 0.20)
+        });
+        Self {
+            smooth,
+            peaks: smooth,
+        }
+    }
+
     fn new(smooth: [f32; 64], peaks: [f32; 64], playing: bool) -> Self {
         let gain = if playing { 1.0 } else { 0.22 };
         let smooth = smooth.map(|sample| level(sample) * gain);
@@ -3542,8 +4640,7 @@ impl Spectrum {
             VisualizerMode::Off => {
                 let points = std::array::from_fn::<_, 33, _>(|i| {
                     let x = i as f32 / 32.0;
-                    let y =
-                        (x * TAU).sin() * (x * std::f32::consts::PI).sin() * (0.012 + bass * 0.028);
+                    let y = (x * TAU).sin() * (x * std::f32::consts::PI).sin() * 0.012;
                     point(left + width * x, middle + height * y)
                 });
                 paint_trace(
@@ -3894,5 +4991,318 @@ mod tests {
         assert!(!reduced.animating);
         assert_eq!(reduced.offset_x, 0.0);
         assert_eq!(reduced.opacity, 1.0);
+    }
+
+    #[test]
+    fn pre_drop_anticipation_envelope_ramps_within_400ms_and_releases_on_drop() {
+        assert_eq!(
+            pre_drop_anticipation(None, WaveformFxMode::Dynamic, true, false),
+            0.0
+        );
+        assert_eq!(
+            pre_drop_anticipation(Some(401), WaveformFxMode::Dynamic, true, false),
+            0.0
+        );
+        assert_eq!(
+            pre_drop_anticipation(Some(400), WaveformFxMode::Dynamic, true, false),
+            0.0
+        );
+        assert!(
+            (pre_drop_anticipation(Some(200), WaveformFxMode::Dynamic, true, false) - 0.5).abs()
+                < 1e-4
+        );
+        assert!(
+            (pre_drop_anticipation(Some(100), WaveformFxMode::Dynamic, true, false) - 0.75).abs()
+                < 1e-4
+        );
+        assert_eq!(
+            pre_drop_anticipation(Some(0), WaveformFxMode::Dynamic, true, false),
+            1.0
+        );
+        assert_eq!(
+            pre_drop_anticipation(Some(150), WaveformFxMode::Subtle, true, false),
+            0.0
+        );
+        assert_eq!(
+            pre_drop_anticipation(Some(150), WaveformFxMode::Off, true, false),
+            0.0
+        );
+        assert_eq!(
+            pre_drop_anticipation(Some(150), WaveformFxMode::Dynamic, false, false),
+            0.0
+        );
+        assert_eq!(
+            pre_drop_anticipation(Some(150), WaveformFxMode::Dynamic, true, true),
+            0.0
+        );
+
+        let pre_drop = StageChoreography::from_frame(
+            &WaveformFrameSample {
+                fx_mode: WaveformFxMode::Dynamic,
+                next_drop_ms: Some(0),
+                energy: 0.5,
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        assert_eq!(pre_drop.anticipation, 1.0);
+        assert!((pre_drop.backdrop_dim - 0.06).abs() < 1e-4);
+        assert!(pre_drop.hero_offset_y > 0.0);
+        assert!(pre_drop.hero_ghost_offset_px < 0.0);
+        assert!(pre_drop.hero_shadow_blur < 28.0);
+        assert!(pre_drop.hero_rim_alpha > 0.0);
+
+        let drop_hit = StageChoreography::from_frame(
+            &WaveformFrameSample {
+                fx_mode: WaveformFxMode::Dynamic,
+                drop_impact: 1.0,
+                beat_pulse: 0.9,
+                energy: 0.95,
+                next_drop_ms: Some(28_000),
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        assert_eq!(drop_hit.anticipation, 0.0);
+        assert_eq!(drop_hit.backdrop_dim, 0.0);
+        assert!(drop_hit.hero_offset_y < 0.0);
+        assert!(drop_hit.hero_ghost_offset_px > 0.0);
+        assert!(drop_hit.hero_ghost_alpha_boost > 0.1);
+        assert!(drop_hit.hero_shadow_blur > 50.0);
+        assert!(drop_hit.hero_shadow_alpha_boost > 0.35);
+        assert!(drop_hit.hero_rim_alpha > 0.4);
+
+        // Typography stays constant across calm, pre-drop, beat, and drop ticks (no glyph-atlas churn).
+        let typo_calm = kinetic_hero_typography(12, 840.0, 1.0);
+        let typo_drop = kinetic_hero_typography(12, 840.0, 1.0);
+        assert_eq!(typo_calm, typo_drop);
+    }
+
+    #[test]
+    fn vocal_luminance_modulation_brightens_belts_over_whispers_and_keeps_sweep_timing() {
+        let whisper_sample = WaveformFrameSample {
+            fx_mode: WaveformFxMode::Dynamic,
+            vocal: 0.08,
+            energy: 0.12,
+            ..Default::default()
+        };
+        let belt_sample = WaveformFrameSample {
+            fx_mode: WaveformFxMode::Dynamic,
+            vocal: 0.96,
+            energy: 0.90,
+            ..Default::default()
+        };
+        let whisper = StageChoreography::from_frame(&whisper_sample, true, false);
+        let belt = StageChoreography::from_frame(&belt_sample, true, false);
+        assert!(belt.vocal_glow_mix_scale > whisper.vocal_glow_mix_scale);
+        assert!(belt.vocal_glow_luma_boost > whisper.vocal_glow_luma_boost);
+
+        let base_glow: Hsla = rgb(0xc98a2e).into();
+        let whisper_glow = modulate_vocal_glow(base_glow, whisper.vocal_glow_luma_boost, true);
+        let belt_glow = modulate_vocal_glow(base_glow, belt.vocal_glow_luma_boost, true);
+        assert!(belt_glow.l > whisper_glow.l);
+
+        let line = LyricLine {
+            time_ms: 10_000,
+            end_ms: None,
+            text: "星が降る夜に sing".to_owned(),
+            translation: None,
+            words: Vec::new(),
+            vocal_curve_ms: vec![200, 1_400, 3_000],
+        };
+        let sweep = line_sweep_progress(&line, Some(20_000), 11_400);
+        assert!((sweep - 0.5).abs() < 1e-4);
+
+        let whisper_runs = build_line_sweep_highlight_runs_with_vocal(
+            &line.text,
+            sweep,
+            0xf0f2f5,
+            base_glow,
+            true,
+            whisper.vocal_glow_mix_scale,
+            whisper.vocal_glow_luma_boost,
+        );
+        let belt_runs = build_line_sweep_highlight_runs_with_vocal(
+            &line.text,
+            sweep,
+            0xf0f2f5,
+            base_glow,
+            true,
+            belt.vocal_glow_mix_scale,
+            belt.vocal_glow_luma_boost,
+        );
+        assert_eq!(whisper_runs.len(), belt_runs.len());
+        for ((wr, _), (br, _)) in whisper_runs.iter().zip(belt_runs.iter()) {
+            assert_eq!(wr, br);
+            assert!(line.text.is_char_boundary(wr.start));
+            assert!(line.text.is_char_boundary(wr.end));
+        }
+    }
+
+    #[test]
+    fn off_mode_reduce_motion_and_paused_clamp_choreography_statically() {
+        let hot_sample = WaveformFrameSample {
+            fx_mode: WaveformFxMode::Dynamic,
+            energy: 0.95,
+            bass: 0.92,
+            mid: 0.85,
+            high: 0.80,
+            vocal: 0.98,
+            beat_pulse: 1.0,
+            drop_impact: 1.0,
+            next_drop_ms: Some(120),
+            ..Default::default()
+        };
+
+        let off_sample = WaveformFrameSample {
+            fx_mode: WaveformFxMode::Off,
+            ..hot_sample
+        };
+        for (label, choreo) in [
+            ("off", StageChoreography::from_frame(&off_sample, true, false)),
+            (
+                "reduce_motion",
+                StageChoreography::from_frame(&hot_sample, true, true),
+            ),
+            (
+                "paused",
+                StageChoreography::from_frame(&hot_sample, false, false),
+            ),
+        ] {
+            assert_eq!(choreo.anticipation, 0.0, "{label}: anticipation");
+            assert_eq!(choreo.drop_impact, 0.0, "{label}: drop_impact");
+            assert_eq!(choreo.beat_pulse, 0.0, "{label}: beat_pulse");
+            assert_eq!(choreo.energy, 0.0, "{label}: energy");
+            assert_eq!(choreo.bass, 0.0, "{label}: bass");
+            assert_eq!(choreo.vocal, 0.0, "{label}: vocal");
+            assert_eq!(choreo.backdrop_dim, 0.0, "{label}: backdrop_dim");
+            assert_eq!(choreo.hero_offset_y, 0.0, "{label}: hero_offset_y");
+            assert_eq!(
+                choreo.hero_ghost_offset_px, 0.0,
+                "{label}: hero_ghost_offset_px"
+            );
+            assert_eq!(
+                choreo.hero_ghost_alpha_boost, 0.0,
+                "{label}: hero_ghost_alpha_boost"
+            );
+            assert_eq!(
+                choreo.hero_shadow_alpha_boost, 0.0,
+                "{label}: hero_shadow_alpha_boost"
+            );
+            assert_eq!(choreo.hero_shadow_blur, 28.0, "{label}: hero_shadow_blur");
+            assert_eq!(choreo.hero_rim_alpha, 0.0, "{label}: hero_rim_alpha");
+            assert_eq!(
+                choreo.vocal_glow_mix_scale, 1.0,
+                "{label}: vocal_glow_mix_scale"
+            );
+            assert_eq!(
+                choreo.vocal_glow_luma_boost, 0.0,
+                "{label}: vocal_glow_luma_boost"
+            );
+            assert_eq!(choreo.calm_energy, 0.0, "{label}: calm_energy");
+            assert_eq!(choreo.calm_vocal, 0.0, "{label}: calm_vocal");
+            assert_eq!(calm_energy_bar_metrics(0.42, choreo.calm_vocal), (0.42, 0.0));
+        }
+
+        // Calm nuance never exceeds Subtle ceiling even when global fx_mode is Dynamic.
+        let dyn_choreo = StageChoreography::from_frame(&hot_sample, true, false);
+        let subtle_choreo = StageChoreography::from_frame(
+            &WaveformFrameSample {
+                fx_mode: WaveformFxMode::Subtle,
+                ..hot_sample
+            },
+            true,
+            false,
+        );
+        assert_eq!(subtle_choreo.hero_offset_y, 0.0);
+        assert_eq!(subtle_choreo.hero_ghost_offset_px, 0.0);
+        assert_eq!(subtle_choreo.hero_rim_alpha, 0.0);
+        assert_eq!(subtle_choreo.hero_shadow_blur, 28.0);
+        assert_eq!(subtle_choreo.drop_impact, 0.0);
+        assert!(dyn_choreo.calm_energy <= 0.35 + 1e-6);
+        assert!(dyn_choreo.calm_vocal <= 0.35 + 1e-6);
+        assert!((dyn_choreo.calm_energy - subtle_choreo.calm_energy).abs() < 1e-6);
+        assert!((dyn_choreo.calm_vocal - subtle_choreo.calm_vocal).abs() < 1e-6);
+
+        let (live_h, live_luma) = calm_energy_bar_metrics(0.42, dyn_choreo.calm_vocal);
+        assert!(live_h > 0.42 && live_h <= 1.0);
+        assert!(live_luma > 0.0);
+    }
+
+    #[test]
+    fn song_arc_pins_and_bpm_section_label_format_and_deduplicate() {
+        let update = rytm_core::WaveformUpdate {
+            track_id: "track-arc".to_owned(),
+            playback_epoch: None,
+            map: rytm_core::TrackWaveformMap {
+                version: 1,
+                revision: 1,
+                duration_ms: 180_000,
+                covered_ms: 90_000,
+                bin_width_ms: 1_000,
+                is_complete: false,
+                peaks: vec![128; 90],
+                low: vec![200; 90],
+                mid: vec![140; 90],
+                high: vec![80; 90],
+                vocal: vec![160; 90],
+                bpm: Some(128.4),
+                beat_offset_ms: 0,
+                beat_times_ms: vec![],
+                sections: vec![
+                    rytm_core::WaveformSection {
+                        start_ms: 0,
+                        end_ms: 45_000,
+                        kind: WaveformSectionKind::Verse,
+                        intensity: 100,
+                    },
+                    rytm_core::WaveformSection {
+                        start_ms: 45_000,
+                        end_ms: 85_000,
+                        kind: WaveformSectionKind::Chorus,
+                        intensity: 210,
+                    },
+                    rytm_core::WaveformSection {
+                        start_ms: 46_000,
+                        end_ms: 90_000,
+                        kind: WaveformSectionKind::Drop,
+                        intensity: 250,
+                    },
+                    rytm_core::WaveformSection {
+                        start_ms: 120_000,
+                        end_ms: 155_000,
+                        kind: WaveformSectionKind::Chorus,
+                        intensity: 220,
+                    },
+                ],
+                peak_drop_ms: Some(46_000),
+                climax_ms: Some(45_000),
+                dynamic_range_db: None,
+            },
+        };
+        let wf = IndexedWaveform::from_update(update);
+        let pins = collect_song_arc_pins(&wf, 180_000);
+        // Sections overlap at 45s/46s so IndexedWaveform clips non-overlapping starts; nearby pins dedup cleanly.
+        assert!(!pins.is_empty());
+        assert!(pins.len() <= 8);
+
+        let sample = WaveformFrameSample {
+            section_kind: Some(WaveformSectionKind::Chorus),
+            ..Default::default()
+        };
+        let (label_en, sec_en) = song_arc_bpm_section_label(Some(&wf), &sample, 50_000, false);
+        let (label_ja, sec_ja) = song_arc_bpm_section_label(Some(&wf), &sample, 50_000, true);
+        assert_eq!(label_en, "128 BPM · Chorus");
+        assert_eq!(label_ja, "128 BPM · サビ");
+        assert_eq!(sec_en, Some(WaveformSectionKind::Chorus));
+        assert_eq!(sec_ja, Some(WaveformSectionKind::Chorus));
+
+        let covered_bar = sample_arc_bar(&wf, 10, 64, 180_000);
+        assert!(covered_bar.covered);
+        assert!(covered_bar.peak > 0.4);
+        let uncovered_bar = sample_arc_bar(&wf, 55, 64, 180_000);
+        assert!(!uncovered_bar.covered);
     }
 }

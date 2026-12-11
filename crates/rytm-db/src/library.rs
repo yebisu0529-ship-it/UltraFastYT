@@ -27,6 +27,20 @@ const TOP_LIST_LIMIT: usize = 10;
 /// watched for less than the first 5 s restarts from the beginning.
 const MIN_RESUME_POSITION_MS: u64 = 5_000;
 
+/// Maximum number of waveform analysis rows retained in `waveform_cache`.
+pub const WAVEFORM_CACHE_MAX_ROWS: usize = 2000;
+
+/// One row of `waveform_cache`, holding serialized waveform map data and an
+/// optional vocal overlay payload for a single track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedWaveformRow {
+    pub track_id: String,
+    pub version: u8,
+    pub map_json: String,
+    pub vocal_json: Option<String>,
+    pub updated_at: String,
+}
+
 /// One row of `video_progress`, describing where a video's playback left off
 /// so it can be resumed later.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -103,12 +117,11 @@ pub struct LibraryDb {
 impl LibraryDb {
     /// Opens (creating if needed) the database file at `db_path` and migrates it.
     pub fn open(db_path: &Path) -> Result<Self> {
-        if should_create_parent_dir(db_path) {
-            if let Some(parent) = db_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
+        if should_create_parent_dir(db_path)
+            && let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
         schema::migrate(&conn)?;
@@ -359,16 +372,14 @@ impl LibraryDb {
                  WHERE playlist_id = ?1
                  ORDER BY position ASC, rowid ASC",
             )?;
-            let mapped = stmt
-                .query_map(params![playlist_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            mapped
+            stmt.query_map(params![playlist_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
         let mut target_rowid: Option<i64> = None;
@@ -1140,6 +1151,136 @@ impl LibraryDb {
             updated_at: row.get(3)?,
         })
     }
+
+    // ------------------------------------------------- waveform cache (LRU)
+
+    /// Reads one cached waveform row by `track_id` and refreshes its
+    /// `updated_at` timestamp on hit so LRU eviction reflects reads.
+    pub fn get_waveform(&self, track_id: &str) -> Result<Option<CachedWaveformRow>> {
+        let conn = self.conn.lock();
+        let mut row = conn
+            .query_row(
+                "SELECT track_id, version, map_json, vocal_json, updated_at
+                 FROM waveform_cache
+                 WHERE track_id = ?1",
+                params![track_id],
+                Self::waveform_row,
+            )
+            .optional()?;
+        if let Some(ref mut cached) = row {
+            let touched_at = now_iso();
+            conn.execute(
+                "UPDATE waveform_cache SET updated_at = ?2 WHERE track_id = ?1",
+                params![track_id, touched_at],
+            )?;
+            cached.updated_at = touched_at;
+        }
+        Ok(row)
+    }
+
+    /// Inserts or replaces a cached waveform row and prunes the table to at
+    /// most [`WAVEFORM_CACHE_MAX_ROWS`] most recently used entries.
+    pub fn upsert_waveform(
+        &self,
+        track_id: &str,
+        version: u8,
+        map_json: &str,
+        vocal_json: Option<&str>,
+    ) -> Result<()> {
+        self.upsert_waveform_at(track_id, version, map_json, vocal_json, &now_iso())
+    }
+
+    /// Inserts or replaces a cached waveform row with an explicit `updated_at`
+    /// timestamp, then enforces [`WAVEFORM_CACHE_MAX_ROWS`].
+    pub(crate) fn upsert_waveform_at(
+        &self,
+        track_id: &str,
+        version: u8,
+        map_json: &str,
+        vocal_json: Option<&str>,
+        updated_at: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO waveform_cache (track_id, version, map_json, vocal_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (track_id) DO UPDATE SET
+                version = excluded.version,
+                map_json = excluded.map_json,
+                vocal_json = excluded.vocal_json,
+                updated_at = excluded.updated_at",
+            params![
+                track_id,
+                i64::from(version),
+                map_json,
+                vocal_json,
+                updated_at
+            ],
+        )?;
+        prune_waveform_cache_conn(&tx, WAVEFORM_CACHE_MAX_ROWS)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retains at most `max_rows` newest waveform cache entries ordered by
+    /// `(updated_at DESC, rowid DESC)` and returns how many rows were evicted.
+    pub fn prune_waveform_cache(&self, max_rows: usize) -> Result<usize> {
+        let conn = self.conn.lock();
+        prune_waveform_cache_conn(&conn, max_rows)
+    }
+
+    /// Removes one cached waveform row; returns whether it existed.
+    pub fn delete_waveform(&self, track_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let removed = conn.execute(
+            "DELETE FROM waveform_cache WHERE track_id = ?1",
+            params![track_id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Returns the number of rows currently stored in `waveform_cache`.
+    pub fn count_waveform_cache(&self) -> Result<usize> {
+        self.with_reader(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM waveform_cache", params![], |row| {
+                    row.get(0)
+                })?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+    }
+
+    fn waveform_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedWaveformRow> {
+        Ok(CachedWaveformRow {
+            track_id: row.get(0)?,
+            version: row.get(1)?,
+            map_json: row.get(2)?,
+            vocal_json: row.get(3)?,
+            updated_at: row.get(4)?,
+        })
+    }
+}
+
+fn prune_waveform_cache_conn(conn: &Connection, max_rows: usize) -> Result<usize> {
+    let limit = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM waveform_cache", params![], |row| {
+        row.get(0)
+    })?;
+    if total <= limit {
+        return Ok(0);
+    }
+    let deleted = conn.execute(
+        "DELETE FROM waveform_cache
+         WHERE rowid NOT IN (
+             SELECT rowid
+             FROM waveform_cache
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT ?1
+         )",
+        params![limit],
+    )?;
+    Ok(deleted)
 }
 
 /// Reads one `playlists` row (without its tracks).
@@ -2165,10 +2306,8 @@ mod tests {
         // Read-only pool connections reject write statements at SQLite level.
         let pool = db.readers.as_ref().expect("file-backed reader pool");
         let reader_conn = pool.readers[0].lock();
-        let write_attempt = reader_conn.execute(
-            "DELETE FROM liked_tracks WHERE id = 'W1'",
-            params![],
-        );
+        let write_attempt =
+            reader_conn.execute("DELETE FROM liked_tracks WHERE id = 'W1'", params![]);
         assert!(write_attempt.is_err());
         Ok(())
     }
@@ -2189,6 +2328,158 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let file_db = LibraryDb::open(&dir.path().join("file_backed.db"))?;
         assert!(file_db.readers.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_cache_round_trip_overwrite_and_delete() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        assert_eq!(db.count_waveform_cache()?, 0);
+        assert_eq!(db.get_waveform("missing")?, None);
+        assert!(!db.delete_waveform("missing")?);
+
+        db.upsert_waveform("t1", 1, r#"{"peaks":[0.1,0.5]}"#, None)?;
+        assert_eq!(db.count_waveform_cache()?, 1);
+        let row1 = db.get_waveform("t1")?.expect("t1 should be cached");
+        assert_eq!(row1.track_id, "t1");
+        assert_eq!(row1.version, 1);
+        assert_eq!(row1.map_json, r#"{"peaks":[0.1,0.5]}"#);
+        assert_eq!(row1.vocal_json, None);
+        assert!(!row1.updated_at.is_empty());
+
+        db.upsert_waveform(
+            "t2",
+            2,
+            r#"{"peaks":[0.2,0.8]}"#,
+            Some(r#"{"spans":[[10,20]]}"#),
+        )?;
+        assert_eq!(db.count_waveform_cache()?, 2);
+        let row2 = db.get_waveform("t2")?.expect("t2 should be cached");
+        assert_eq!(row2.track_id, "t2");
+        assert_eq!(row2.version, 2);
+        assert_eq!(row2.map_json, r#"{"peaks":[0.2,0.8]}"#);
+        assert_eq!(row2.vocal_json.as_deref(), Some(r#"{"spans":[[10,20]]}"#));
+
+        // Overwrite existing row: update version, map_json, and toggle vocal_json.
+        db.upsert_waveform("t1", 3, r#"{"peaks":[0.9]}"#, Some(r#"{"spans":[[1,2]]}"#))?;
+        assert_eq!(db.count_waveform_cache()?, 2);
+        let updated1 = db.get_waveform("t1")?.expect("overwritten t1 should exist");
+        assert_eq!(updated1.version, 3);
+        assert_eq!(updated1.map_json, r#"{"peaks":[0.9]}"#);
+        assert_eq!(updated1.vocal_json.as_deref(), Some(r#"{"spans":[[1,2]]}"#));
+
+        db.upsert_waveform("t1", 3, r#"{"peaks":[0.4]}"#, None)?;
+        let cleared_vocal = db.get_waveform("t1")?.expect("t1 with cleared vocal");
+        assert_eq!(cleared_vocal.vocal_json, None);
+        assert_eq!(cleared_vocal.map_json, r#"{"peaks":[0.4]}"#);
+
+        assert!(db.delete_waveform("t1")?);
+        assert!(!db.delete_waveform("t1")?);
+        assert_eq!(db.get_waveform("t1")?, None);
+        assert_eq!(db.count_waveform_cache()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_cache_persists_across_reopen() -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("waveform.db");
+        {
+            let db = LibraryDb::open(&db_path)?;
+            db.upsert_waveform(
+                "persist-1",
+                2,
+                r#"{"bins":[1,2,3]}"#,
+                Some(r#"{"v":[0.5]}"#),
+            )?;
+        }
+        let reopened = LibraryDb::open(&db_path)?;
+        assert_eq!(reopened.count_waveform_cache()?, 1);
+        let row = reopened
+            .get_waveform("persist-1")?
+            .expect("persisted waveform row");
+        assert_eq!(row.version, 2);
+        assert_eq!(row.map_json, r#"{"bins":[1,2,3]}"#);
+        assert_eq!(row.vocal_json.as_deref(), Some(r#"{"v":[0.5]}"#));
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_cache_prune_evicts_oldest_deterministically() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        for (idx, id) in ["t1", "t2", "t3", "t4", "t5"].iter().enumerate() {
+            let ts = format!("2025-01-01T00:00:0{}+00:00", idx + 1);
+            db.upsert_waveform_at(id, 1, r#"{"p":[]}"#, None, &ts)?;
+        }
+        assert_eq!(db.count_waveform_cache()?, 5);
+
+        assert_eq!(db.prune_waveform_cache(3)?, 2);
+        assert_eq!(db.count_waveform_cache()?, 3);
+        assert_eq!(db.prune_waveform_cache(3)?, 0);
+
+        assert_eq!(db.get_waveform("t1")?, None);
+        assert_eq!(db.get_waveform("t2")?, None);
+        assert!(db.get_waveform("t3")?.is_some());
+        assert!(db.get_waveform("t4")?.is_some());
+        assert!(db.get_waveform("t5")?.is_some());
+
+        assert_eq!(db.prune_waveform_cache(0)?, 3);
+        assert_eq!(db.count_waveform_cache()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_cache_prune_breaks_timestamp_ties_by_rowid_desc() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let same_ts = "2025-01-01T00:00:00+00:00";
+        for id in ["a", "b", "c", "d"] {
+            db.upsert_waveform_at(id, 1, r#"{"p":[]}"#, None, same_ts)?;
+        }
+
+        assert_eq!(db.prune_waveform_cache(2)?, 2);
+        assert_eq!(db.count_waveform_cache()?, 2);
+        assert_eq!(db.get_waveform("a")?, None);
+        assert_eq!(db.get_waveform("b")?, None);
+        assert!(db.get_waveform("c")?.is_some());
+        assert!(db.get_waveform("d")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_cache_get_touches_lru_timestamp() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        db.upsert_waveform_at(
+            "oldest",
+            1,
+            r#"{"p":[1]}"#,
+            None,
+            "2025-01-01T00:00:01+00:00",
+        )?;
+        db.upsert_waveform_at(
+            "middle",
+            1,
+            r#"{"p":[2]}"#,
+            None,
+            "2025-01-01T00:00:02+00:00",
+        )?;
+        db.upsert_waveform_at(
+            "newest",
+            1,
+            r#"{"p":[3]}"#,
+            None,
+            "2025-01-01T00:00:03+00:00",
+        )?;
+
+        let touched = db.get_waveform("oldest")?.expect("oldest should hit");
+        assert!(
+            touched.updated_at.as_str() > "2025-01-01T00:00:03+00:00",
+            "get_waveform should refresh updated_at on cache hit"
+        );
+
+        assert_eq!(db.prune_waveform_cache(2)?, 1);
+        assert_eq!(db.get_waveform("middle")?, None);
+        assert!(db.get_waveform("oldest")?.is_some());
+        assert!(db.get_waveform("newest")?.is_some());
         Ok(())
     }
 }

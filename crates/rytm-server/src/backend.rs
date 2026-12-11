@@ -20,8 +20,8 @@ use rytm_core::{
     MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, Playlist,
     PlaylistProposal, PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus,
     SponsorSegment, TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track,
-    UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, YouTubeComment,
-    YouTubeHomeData,
+    UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WaveformUpdate,
+    YouTubeComment, YouTubeHomeData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -684,6 +684,13 @@ pub trait RytmBackend: Send + Sync + 'static {
         _offset_ms: i64,
     ) -> BoxedFut<'_, BackendResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+    /// `GET /api/tracks/{id}/waveform` — return the precomputed waveform map for `track_id`, if any.
+    fn track_waveform(
+        &self,
+        _track_id: String,
+    ) -> BoxedFut<'_, BackendResult<Option<WaveformUpdate>>> {
+        Box::pin(async { Ok(None) })
     }
     /// `GET /api/sponsorblock/:id?axis=..`.
     fn sponsorblock(
