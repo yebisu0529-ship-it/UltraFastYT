@@ -302,6 +302,18 @@ impl InnerTubeClient {
     ) -> Result<String> {
         self.resolver.fetch_captions_vtt(video_id, lang).await
     }
+
+    /// Fetch closed-caption subtitles matching `preferred_langs` as `WEBVTT` text.
+    pub async fn fetch_captions_vtt_preferred(
+        &self,
+        video_id: &str,
+        preferred_langs: &[&str],
+        allow_any_fallback: bool,
+    ) -> Result<String> {
+        self.resolver
+            .fetch_captions_vtt_preferred(video_id, preferred_langs, allow_any_fallback)
+            .await
+    }
 }
 
 #[cfg(test)]

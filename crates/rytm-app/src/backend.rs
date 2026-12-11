@@ -3393,7 +3393,7 @@ impl LiveBackend {
     }
 
     fn enrich_cached_lyrics_with_envelope(&self, track_id: &str, envelope: &VocalEnvelope) {
-        let cache_key = format!("v3:{track_id}");
+        let cache_key = lyrics_cache_key(track_id);
         let Ok(Some(mut bundle)) = self.inner.db.get_cached_lyrics(&cache_key) else {
             return;
         };
@@ -3481,7 +3481,7 @@ impl LiveBackend {
         if self.apply_cached_vocal_if_ready(&track_id, &mut bundle) {
             bundle.track_id = track_id.clone();
             let mut cached_bundle = bundle.clone();
-            cached_bundle.track_id = format!("v3:{track_id}");
+            cached_bundle.track_id = lyrics_cache_key(&track_id);
             let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
             self.emit_ws(WsEvent::LyricsUpdated(bundle));
             return;
@@ -3533,7 +3533,7 @@ impl LiveBackend {
                 Ok(Ok((true, mut enriched))) => {
                     enriched.sanitize();
                     let mut cached_bundle = enriched.clone();
-                    cached_bundle.track_id = format!("v3:{track_id}");
+                    cached_bundle.track_id = lyrics_cache_key(&track_id);
                     let _ = bg.inner.db.put_cached_lyrics(&cached_bundle);
                     bg.emit_ws(WsEvent::LyricsUpdated(enriched));
                 }
@@ -3549,7 +3549,7 @@ impl LiveBackend {
     }
 
     fn maybe_enrich_cached_lyrics_with_vocal_map(&self, track_id: String) {
-        let cache_key = format!("v3:{track_id}");
+        let cache_key = lyrics_cache_key(&track_id);
         if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
             cached.sanitize();
             if bundle_has_lyrics(&cached) {
@@ -7988,7 +7988,7 @@ impl RytmBackend for LiveBackend {
         duration_ms: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<LyricsBundle>> {
         Box::pin(async move {
-            let cache_key = format!("v3:{id}");
+            let cache_key = lyrics_cache_key(&id);
             if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
                 cached.sanitize();
                 if bundle_has_lyrics(&cached) {
@@ -8026,6 +8026,7 @@ impl RytmBackend for LiveBackend {
                 .or_else(|| fallback.as_ref().map(|t| t.duration_ms))
                 .unwrap_or(0);
 
+            let app_locale = self.resolved_locale().code();
             let innertube = self.innertube();
             let mut bundle = resolve_lyrics_cascade(
                 &self.inner.lyrics,
@@ -8034,6 +8035,7 @@ impl RytmBackend for LiveBackend {
                 &title,
                 &artist,
                 duration_ms,
+                app_locale,
             )
             .await;
 
@@ -9935,6 +9937,66 @@ fn bundle_has_lyrics(bundle: &LyricsBundle) -> bool {
             .is_some_and(|p| !p.trim().is_empty())
 }
 
+fn lyrics_cache_key(track_id: &str) -> String {
+    format!("v4:{track_id}")
+}
+
+fn preferred_lyrics_caption_langs(title: &str, artist: &str, app_locale: &str) -> Vec<String> {
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_thai = false;
+    let mut has_cyrillic = false;
+    let mut has_arabic = false;
+    let mut has_cjk = false;
+
+    for ch in title.chars().chain(artist.chars()) {
+        match ch {
+            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{FF66}'..='\u{FF9F}' => {
+                has_kana = true;
+            }
+            '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+                has_hangul = true;
+            }
+            '\u{0E00}'..='\u{0E7F}' => has_thai = true,
+            '\u{0400}'..='\u{04FF}' => has_cyrillic = true,
+            '\u{0600}'..='\u{06FF}' => has_arabic = true,
+            '\u{4E00}'..='\u{9FFF}' => has_cjk = true,
+            _ => {}
+        }
+    }
+
+    let locale_base = app_locale
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if has_kana {
+        vec!["ja".to_string()]
+    } else if has_hangul {
+        vec!["ko".to_string()]
+    } else if has_thai {
+        vec!["th".to_string()]
+    } else if has_cyrillic {
+        vec!["ru".to_string()]
+    } else if has_arabic {
+        vec!["ar".to_string()]
+    } else if has_cjk {
+        if locale_base.starts_with("ja") {
+            vec!["ja".to_string(), "zh".to_string()]
+        } else {
+            vec!["zh".to_string(), "ja".to_string()]
+        }
+    } else {
+        let mut langs = vec!["en".to_string()];
+        if !locale_base.is_empty() && locale_base != "auto" && locale_base != "en" {
+            langs.push(locale_base);
+        }
+        langs
+    }
+}
+
 async fn resolve_lyrics_cascade(
     lyrics_client: &LyricsClient,
     innertube: Option<&InnerTubeClient>,
@@ -9942,7 +10004,9 @@ async fn resolve_lyrics_cascade(
     title: &str,
     artist: &str,
     duration_ms: u64,
+    app_locale: &str,
 ) -> LyricsBundle {
+    let preferred_langs = preferred_lyrics_caption_langs(title, artist, app_locale);
     resolve_lyrics_cascade_with(
         lyrics_client,
         innertube.is_some(),
@@ -9956,7 +10020,8 @@ async fn resolve_lyrics_cascade(
             let Some(it) = innertube else {
                 return Err("innertube unavailable".to_string());
             };
-            it.fetch_captions_vtt(id, None)
+            let lang_refs: Vec<&str> = preferred_langs.iter().map(String::as_str).collect();
+            it.fetch_captions_vtt_preferred(id, &lang_refs, false)
                 .await
                 .map_err(|e| e.to_string())
         },
@@ -12800,7 +12865,7 @@ mod tests {
             .with_base_url(lrclib_base)
             .with_lyrics_ovh_base_url(ovh_base);
 
-        let bundle = resolve_lyrics_cascade(&client, None, "vid-ovh-1", "Song", "Artist", 0).await;
+        let bundle = resolve_lyrics_cascade(&client, None, "vid-ovh-1", "Song", "Artist", 0, "en").await;
         assert!(!bundle.synced);
         assert_eq!(bundle.source, "lyrics.ovh");
         assert_eq!(
@@ -13371,10 +13436,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn preferred_lyrics_caption_langs_matches_script_and_locale() {
+        assert_eq!(
+            preferred_lyrics_caption_langs("KEY TERUYA2 〜キテルヤツ〜", "KEY TO LIT", "ja"),
+            vec!["ja"]
+        );
+        assert_eq!(
+            preferred_lyrics_caption_langs("Tonight", "Timecop1983", "ja"),
+            vec!["en", "ja"]
+        );
+        assert_eq!(
+            preferred_lyrics_caption_langs("봄날", "BTS", "ja"),
+            vec!["ko"]
+        );
+    }
+
     #[tokio::test]
-    async fn lyrics_cache_v3_key_bypasses_pre_v3_entries() {
+    async fn lyrics_cache_v4_key_bypasses_pre_v4_entries() {
         let dir = std::env::temp_dir().join(format!(
-            "rytm-app-lyrics-v3-cache-test-{}-{}",
+            "rytm-app-lyrics-v4-cache-test-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
@@ -13388,7 +13469,7 @@ mod tests {
         )
         .expect("construct backend");
 
-        let track_id = "local:cache-v3-test".to_string();
+        let track_id = "local:cache-v4-test".to_string();
         let stale_unversioned = LyricsBundle {
             track_id: track_id.clone(),
             synced: false,
@@ -13415,7 +13496,20 @@ mod tests {
             .put_cached_lyrics(&stale_v2)
             .expect("seed v2 cache");
 
-        // Both unversioned and v2: entries must be bypassed.
+        let stale_v3 = LyricsBundle {
+            track_id: format!("v3:{track_id}"),
+            synced: false,
+            source: "youtube:captions".into(),
+            lines: Vec::new(),
+            plain: Some("stale v3".into()),
+        };
+        backend
+            .inner
+            .db
+            .put_cached_lyrics(&stale_v3)
+            .expect("seed v3 cache");
+
+        // Unversioned, v2:, and v3: entries must all be bypassed.
         let bypassed = backend
             .lyrics(track_id.clone(), None, None, None)
             .await
@@ -13423,26 +13517,26 @@ mod tests {
         assert_eq!(bypassed.track_id, track_id);
         assert_eq!(bypassed.plain, None);
 
-        // Versioned v3: entry hits and restores track_id to the unprefixed id.
+        // Versioned v4: entry hits and restores track_id to the unprefixed id.
         let fresh = LyricsBundle {
-            track_id: format!("v3:{track_id}"),
+            track_id: format!("v4:{track_id}"),
             synced: false,
             source: "lrclib".into(),
             lines: Vec::new(),
-            plain: Some("fresh v3".into()),
+            plain: Some("fresh v4".into()),
         };
         backend
             .inner
             .db
             .put_cached_lyrics(&fresh)
-            .expect("seed v3 cache");
+            .expect("seed v4 cache");
 
         let hit = backend
             .lyrics(track_id.clone(), None, None, None)
             .await
-            .expect("lyrics v3 cache hit");
+            .expect("lyrics v4 cache hit");
         assert_eq!(hit.track_id, track_id);
-        assert_eq!(hit.plain.as_deref(), Some("fresh v3"));
+        assert_eq!(hit.plain.as_deref(), Some("fresh v4"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14498,7 +14592,7 @@ mod tests {
         std::fs::remove_file(&wav_path).expect("remove wav");
 
         let cached_bundle = LyricsBundle {
-            track_id: format!("v3:{track_id}"),
+            track_id: lyrics_cache_key(track_id),
             synced: true,
             source: "test".to_string(),
             lines: vec![

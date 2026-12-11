@@ -521,19 +521,13 @@ impl StreamResolver {
             .await
     }
 
-    /// Fetch the selected caption track as `WEBVTT` text.
-    pub async fn fetch_captions_vtt(
+    async fn fetch_selected_caption_vtt(
         &self,
-        video_id: &str,
-        lang: Option<&str>,
+        id: &str,
+        track: Option<&CaptionTrack>,
     ) -> Result<String> {
-        let id = video_id.trim();
-        if id.is_empty() {
-            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
-        }
-        let catalog = self.resolve_video_catalog(id).await?;
-        let track = select_caption_track(&catalog.captions, lang)
-            .ok_or_else(|| InnerTubeError::NoStream(format!("no captions for {id}")))?;
+        let track =
+            track.ok_or_else(|| InnerTubeError::NoStream(format!("no captions for {id}")))?;
         let url = ensure_vtt_format_url(&track.base_url);
         let resp = self
             .http
@@ -553,6 +547,41 @@ impl StreamResolver {
             )));
         }
         Ok(normalized.to_string())
+    }
+
+    /// Fetch a caption track matching `preferred_langs` as `WEBVTT` text.
+    pub async fn fetch_captions_vtt_preferred(
+        &self,
+        video_id: &str,
+        preferred_langs: &[&str],
+        allow_any_fallback: bool,
+    ) -> Result<String> {
+        let id = video_id.trim();
+        if id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        let catalog = self.resolve_video_catalog(id).await?;
+        let track = select_caption_track_preferred(
+            &catalog.captions,
+            preferred_langs,
+            allow_any_fallback,
+        );
+        self.fetch_selected_caption_vtt(id, track).await
+    }
+
+    /// Fetch the selected caption track as `WEBVTT` text.
+    pub async fn fetch_captions_vtt(
+        &self,
+        video_id: &str,
+        lang: Option<&str>,
+    ) -> Result<String> {
+        let id = video_id.trim();
+        if id.is_empty() {
+            return Err(InnerTubeError::InvalidUrl("empty video id".into()));
+        }
+        let catalog = self.resolve_video_catalog(id).await?;
+        let track = select_caption_track(&catalog.captions, lang);
+        self.fetch_selected_caption_vtt(id, track).await
     }
 
     async fn resolve(&self, video_id: &str, want_video: bool) -> Result<ResolvedStream> {
@@ -1861,39 +1890,67 @@ fn compute_catalog_expires_at(
     now + effective_ttl
 }
 
-pub(crate) fn select_caption_track<'a>(
+fn match_caption_track<'a>(
     tracks: &'a [CaptionTrack],
-    lang: Option<&str>,
+    req: &str,
+    want_asr: bool,
+) -> Option<&'a CaptionTrack> {
+    if let Some(exact) = tracks
+        .iter()
+        .find(|t| t.is_asr == want_asr && t.lang_code.eq_ignore_ascii_case(req))
+    {
+        return Some(exact);
+    }
+    let req_lower = req.to_ascii_lowercase();
+    let req_base = req_lower.split(['-', '_']).next().unwrap_or(&req_lower);
+    tracks.iter().find(|t| {
+        if t.is_asr != want_asr {
+            return false;
+        }
+        let code = t.lang_code.to_ascii_lowercase();
+        let code_base = code.split(['-', '_']).next().unwrap_or(&code);
+        code_base == req_base
+    })
+}
+
+pub(crate) fn select_caption_track_preferred<'a>(
+    tracks: &'a [CaptionTrack],
+    preferred_langs: &[&str],
+    allow_any_fallback: bool,
 ) -> Option<&'a CaptionTrack> {
     if tracks.is_empty() {
         return None;
     }
-    if let Some(req) = lang.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(exact) = tracks
+    // Check manual tracks in priority order before ASR tracks so native ASR beats foreign fan subs.
+    for want_asr in [false, true] {
+        for req in preferred_langs
             .iter()
-            .filter(|t| t.lang_code.eq_ignore_ascii_case(req))
-            .min_by_key(|t| t.is_asr)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
         {
-            return Some(exact);
-        }
-        let req_lower = req.to_ascii_lowercase();
-        let req_base = req_lower.split(['-', '_']).next().unwrap_or(&req_lower);
-        if let Some(prefix) = tracks
-            .iter()
-            .filter(|t| {
-                let code = t.lang_code.to_ascii_lowercase();
-                let code_base = code.split(['-', '_']).next().unwrap_or(&code);
-                code.starts_with(&req_lower) || code_base == req_base
-            })
-            .min_by_key(|t| t.is_asr)
-        {
-            return Some(prefix);
+            if let Some(track) = match_caption_track(tracks, req, want_asr) {
+                return Some(track);
+            }
         }
     }
-    tracks
-        .iter()
-        .find(|t| !t.is_asr)
-        .or_else(|| tracks.first())
+    if allow_any_fallback {
+        tracks
+            .iter()
+            .find(|t| !t.is_asr)
+            .or_else(|| tracks.first())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn select_caption_track<'a>(
+    tracks: &'a [CaptionTrack],
+    lang: Option<&str>,
+) -> Option<&'a CaptionTrack> {
+    match lang {
+        Some(l) => select_caption_track_preferred(tracks, &[l], true),
+        None => select_caption_track_preferred(tracks, &[], true),
+    }
 }
 
 pub(crate) fn ensure_vtt_format_url(base_url: &str) -> String {
@@ -3066,6 +3123,76 @@ mod tests {
         assert_eq!(
             ensure_vtt_format_url(&tracks[1].base_url),
             "https://www.youtube.com/api/timedtext?v=1&lang=en&fmt=vtt"
+        );
+    }
+
+    #[test]
+    fn select_caption_track_preferred_respects_priority_and_fallback() {
+        let manual_and_foreign = vec![
+            CaptionTrack {
+                lang_code: "th".into(),
+                name: "Thai".into(),
+                is_asr: false,
+                base_url: "https://example.invalid/th".into(),
+            },
+            CaptionTrack {
+                lang_code: "en".into(),
+                name: "English".into(),
+                is_asr: false,
+                base_url: "https://example.invalid/en".into(),
+            },
+            CaptionTrack {
+                lang_code: "ja".into(),
+                name: "Japanese".into(),
+                is_asr: false,
+                base_url: "https://example.invalid/ja".into(),
+            },
+        ];
+        assert_eq!(
+            select_caption_track_preferred(&manual_and_foreign, &["ja"], false)
+                .map(|t| t.lang_code.as_str()),
+            Some("ja")
+        );
+
+        let foreign_manual_and_native_asr = vec![
+            CaptionTrack {
+                lang_code: "th".into(),
+                name: "Thai".into(),
+                is_asr: false,
+                base_url: "https://example.invalid/th".into(),
+            },
+            CaptionTrack {
+                lang_code: "ja".into(),
+                name: "Japanese (auto)".into(),
+                is_asr: true,
+                base_url: "https://example.invalid/ja".into(),
+            },
+        ];
+        assert_eq!(
+            select_caption_track_preferred(&foreign_manual_and_native_asr, &["ja"], false)
+                .map(|t| t.lang_code.as_str()),
+            Some("ja")
+        );
+
+        let unrelated_only = vec![
+            CaptionTrack {
+                lang_code: "th".into(),
+                name: "Thai".into(),
+                is_asr: false,
+                base_url: "https://example.invalid/th".into(),
+            },
+            CaptionTrack {
+                lang_code: "id".into(),
+                name: "Indonesian".into(),
+                is_asr: false,
+                base_url: "https://example.invalid/id".into(),
+            },
+        ];
+        assert!(select_caption_track_preferred(&unrelated_only, &["ja"], false).is_none());
+        assert_eq!(
+            select_caption_track_preferred(&unrelated_only, &["ja"], true)
+                .map(|t| t.lang_code.as_str()),
+            Some("th")
         );
     }
 

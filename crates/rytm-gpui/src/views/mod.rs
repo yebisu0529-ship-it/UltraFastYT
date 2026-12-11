@@ -4,6 +4,7 @@ pub mod discover;
 pub mod eq;
 pub mod explore;
 pub mod home;
+pub(super) mod kinetic_pv;
 pub mod library;
 pub mod mini_player;
 pub mod palette;
