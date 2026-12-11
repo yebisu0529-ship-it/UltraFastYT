@@ -855,53 +855,87 @@ impl StreamResolver {
         Ok((candidates, captions))
     }
 
-    async fn probe_url_reachable(&self, url: &str, user_agent: Option<&str>) -> bool {
-        let mut req = self
-            .http
-            .get(url)
-            .header(reqwest::header::ACCEPT_ENCODING, "identity")
-            .header(reqwest::header::RANGE, "bytes=0-0")
-            .timeout(Duration::from_secs(4));
-        if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header(reqwest::header::USER_AGENT, ua);
-        }
-        match req.send().await {
-            Ok(resp) => {
-                resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+    async fn probe_url_reachable(
+        &self,
+        url: &str,
+        user_agent: Option<&str>,
+        content_length: Option<u64>,
+    ) -> bool {
+        let ua = user_agent.map(str::trim).filter(|s| !s.is_empty());
+        let build_req = |range: &str| {
+            let mut req = self
+                .http
+                .get(url)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .header(reqwest::header::RANGE, range)
+                .timeout(Duration::from_secs(4));
+            if let Some(ua) = ua {
+                req = req.header(reqwest::header::USER_AGENT, ua);
             }
-            Err(_) => false,
+            req
+        };
+        let Ok(resp) = build_req("bytes=0-0").send().await else {
+            return false;
+        };
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return false;
         }
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+                .or(content_length);
+            // Keyless device clients without PO tokens often serve the first
+            // 512 KiB-1 MiB with HTTP 206 and return 403 for any later range.
+            if let Some(total) = total.filter(|&len| len > 65_536) {
+                let tail = total - 1;
+                let tail_range = format!("bytes={tail}-{tail}");
+                return match build_req(&tail_range).send().await {
+                    Ok(tail_resp) => {
+                        tail_resp.status().is_success()
+                            || tail_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    }
+                    Err(_) => false,
+                };
+            }
+        }
+        true
     }
 
     /// Probe one direct HTTP(S) candidate before caching a client's catalog so
     /// 403/broken clients (for instance signed-in endpoints returning stale URLs)
     /// fall through to the next playable client.
     async fn probe_stream_reachable(&self, candidates: &[StreamCandidate]) -> bool {
-        let direct_video: Vec<StreamCandidate> = candidates
+        let direct_audio: Vec<StreamCandidate> = candidates
             .iter()
             .filter(|c| {
                 !c.is_hls
-                    && c.has_video
+                    && c.has_audio
                     && (c.url.starts_with("http://") || c.url.starts_with("https://"))
             })
             .cloned()
             .collect();
-        let probe_stream = select_video_with_max_height(&direct_video, 1080).or_else(|| {
-            let direct_audio: Vec<StreamCandidate> = candidates
-                .iter()
-                .filter(|c| {
-                    !c.is_hls
-                        && c.has_audio
-                        && (c.url.starts_with("http://") || c.url.starts_with("https://"))
-                })
-                .cloned()
-                .collect();
-            select_best_audio_candidate(&direct_audio).map(|c| to_resolved(c, false))
-        });
+        let probe_stream = select_best_audio_candidate(&direct_audio)
+            .map(|c| to_resolved(c, false))
+            .or_else(|| {
+                let direct_video: Vec<StreamCandidate> = candidates
+                    .iter()
+                    .filter(|c| {
+                        !c.is_hls
+                            && c.has_video
+                            && (c.url.starts_with("http://") || c.url.starts_with("https://"))
+                    })
+                    .cloned()
+                    .collect();
+                select_video_with_max_height(&direct_video, 1080)
+            });
         let Some(stream) = probe_stream else {
             return false;
         };
-        self.probe_url_reachable(&stream.url, stream.user_agent.as_deref())
+        self.probe_url_reachable(&stream.url, stream.user_agent.as_deref(), stream.content_length)
             .await
     }
 
@@ -935,6 +969,8 @@ impl StreamResolver {
 
     async fn resolve_innertube_catalog(&self, video_id: &str) -> Result<CatalogCacheEntry> {
         let auth = self.auth_snapshot();
+        let had_cached_visitor = self.visitor_data.read().is_some();
+        let mut refreshed_visitor = false;
         let mut cached_visitor_data: Option<String> = None;
         // Meaningful gating reason captured from the authenticated attempts,
         // preferred over a generic last error when every client fails.
@@ -991,31 +1027,45 @@ impl StreamResolver {
         // Keyless device clients: used signed-out, and as the fallback after
         // the authenticated roster failed — the fastest clients first.
         for spec in PLAYER_CLIENTS {
-            if spec.needs_visitor_data && cached_visitor_data.is_none() {
-                cached_visitor_data = self.get_visitor_data(video_id).await;
-            }
-            let vd = if spec.needs_visitor_data {
-                cached_visitor_data.as_deref()
-            } else {
-                None
-            };
-            match self.try_innertube_client(video_id, spec, None, vd).await {
-                Ok((candidates, captions)) => {
-                    if let Some(entry) = self
-                        .accept_verified_catalog(
-                            spec.client,
-                            video_id,
-                            candidates,
-                            captions,
-                            &mut hls_fallback,
-                        )
-                        .await
-                    {
-                        return Ok(entry);
-                    }
-                    last_err = Some(InnerTubeError::HttpStatus(403));
+            loop {
+                if spec.needs_visitor_data && cached_visitor_data.is_none() {
+                    cached_visitor_data = self.get_visitor_data(video_id).await;
                 }
-                Err(e) => last_err = Some(e),
+                let vd = if spec.needs_visitor_data {
+                    cached_visitor_data.as_deref()
+                } else {
+                    None
+                };
+                match self.try_innertube_client(video_id, spec, None, vd).await {
+                    Ok((candidates, captions)) => {
+                        if let Some(entry) = self
+                            .accept_verified_catalog(
+                                spec.client,
+                                video_id,
+                                candidates,
+                                captions,
+                                &mut hls_fallback,
+                            )
+                            .await
+                        {
+                            return Ok(entry);
+                        }
+                        last_err = Some(InnerTubeError::HttpStatus(403));
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+                // Refresh a stale or previously-tainted visitorData once before
+                // dropping down to IOS (whose unauthenticated URLs can 403 past 1 MiB).
+                if spec.needs_visitor_data
+                    && !refreshed_visitor
+                    && (had_cached_visitor || auth.is_some())
+                {
+                    *self.visitor_data.write() = None;
+                    cached_visitor_data = self.get_visitor_data(video_id).await;
+                    refreshed_visitor = true;
+                    continue;
+                }
+                break;
             }
         }
         if let Some((candidates, captions)) = hls_fallback {
@@ -1577,6 +1627,15 @@ pub(crate) fn extract_visitor_data_from_html(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let (_, total) = header.rsplit_once('/')?;
+    let trimmed = total.trim();
+    if trimmed == "*" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
 }
 
 async fn probe_ytdlp(exe: &Path) -> Result<()> {
@@ -3312,6 +3371,124 @@ mod tests {
 
         assert!(!resolver.probe_stream_reachable(&[make_cand(Some("WrongUA/1.0"))]).await);
         assert!(resolver.probe_stream_reachable(&[make_cand(Some("custom-client-ua/9.0"))]).await);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn probe_stream_reachable_rejects_partial_prefix_403_at_tail() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // 4 requests: partial (0-0 -> 206, tail -> 403), then ok (0-0 -> 206, tail -> 206).
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = if req.contains("range: bytes=5270356-5270356") {
+                    if req.contains("/ok") {
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 5270356-5270356/5270357\r\nConnection: close\r\n\r\nz"
+                    } else {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/5270357\r\nConnection: close\r\n\r\na"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        let mk_audio = |path: &str| StreamCandidate {
+            itag: 251,
+            url: format!("http://127.0.0.1:{port}/{path}"),
+            mime_type: "audio/webm".into(),
+            codec: "opus".into(),
+            bitrate: 133_000,
+            content_length: Some(5_270_357),
+            has_audio: true,
+            has_video: false,
+            height: None,
+            width: None,
+            fps: None,
+            is_hls: false,
+            sample_rate: Some(48_000),
+            loudness_lkfs: None,
+            audio_track_kind: AudioTrackKind::Unspecified,
+            user_agent: None,
+        };
+
+        assert!(!resolver.probe_stream_reachable(&[mk_audio("prefix-only")]).await);
+        assert!(resolver.probe_stream_reachable(&[mk_audio("ok")]).await);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn probe_stream_reachable_prefers_audio_candidate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let resp = if req.contains("/video") {
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/10\r\nConnection: close\r\n\r\na"
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        let video = StreamCandidate {
+            itag: 137,
+            url: format!("http://127.0.0.1:{port}/video"),
+            mime_type: "video/mp4".into(),
+            codec: "avc1.640028".into(),
+            bitrate: 2_000_000,
+            content_length: Some(10),
+            has_audio: false,
+            has_video: true,
+            height: Some(1080),
+            width: Some(1920),
+            fps: Some(30),
+            is_hls: false,
+            sample_rate: None,
+            loudness_lkfs: None,
+            audio_track_kind: AudioTrackKind::Unspecified,
+            user_agent: None,
+        };
+        let audio = StreamCandidate {
+            itag: 251,
+            url: format!("http://127.0.0.1:{port}/audio"),
+            mime_type: "audio/webm".into(),
+            codec: "opus".into(),
+            bitrate: 133_000,
+            content_length: Some(10),
+            has_audio: true,
+            has_video: false,
+            height: None,
+            width: None,
+            fps: None,
+            is_hls: false,
+            sample_rate: Some(48_000),
+            loudness_lkfs: None,
+            audio_track_kind: AudioTrackKind::Unspecified,
+            user_agent: None,
+        };
+
+        assert!(!resolver.probe_stream_reachable(&[video, audio]).await);
         let _ = server.await;
     }
 

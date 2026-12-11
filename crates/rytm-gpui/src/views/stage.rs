@@ -76,18 +76,46 @@ pub fn render(
         0.0
     };
     let inner = (width - 2.0 * pad - queue_w).max(320.0);
-    let container_w = inner.min(1160.0);
-    let hero_col_w = if stacked {
-        container_w
-    } else {
-        (0.46 * container_w).clamp(340.0, 534.0)
-    };
+    let container_w = inner.min(1680.0);
     let lyrics_col_w = if stacked {
         container_w
     } else {
-        (container_w - 24.0 - hero_col_w).max(280.0)
+        ((container_w - 24.0) * 0.48).clamp(300.0, 720.0)
     };
-    let lyrics = render_lyrics(app, window, cx, stacked, lyrics_col_w, track.is_some());
+    let left_pane_w = if stacked {
+        container_w
+    } else {
+        (container_w - 24.0 - lyrics_col_w).max(340.0)
+    };
+    let hero_col_w = if stacked {
+        container_w
+    } else {
+        left_pane_w.clamp(340.0, 534.0)
+    };
+    let track_scroll = window
+        .use_state(cx, |_, _| ScrollHandle::default())
+        .read(cx)
+        .clone();
+    let chrome_est = if app.store.focus_mode || app.store.fullscreen {
+        0.0
+    } else {
+        118.0
+    };
+    let measured_pane_h = f32::from(track_scroll.bounds().size.height);
+    let pane_h = if measured_pane_h > 64.0 {
+        measured_pane_h
+    } else {
+        (stage_h - chrome_est - 2.0 * pad).max(320.0)
+    };
+    let lyrics = render_lyrics(
+        app,
+        window,
+        cx,
+        stacked,
+        lyrics_col_w,
+        track.is_some(),
+        luminous,
+    );
     let track_panel = render_track(
         app,
         window,
@@ -97,7 +125,9 @@ pub fn render(
             luminous,
             hero_col_w,
             stage_h,
+            pane_h,
             stacked,
+            track_scroll,
         },
     );
     let queue_panel = app.store.stage_queue_open.then(|| {
@@ -279,7 +309,9 @@ struct TrackPanelLayout {
     luminous: Hsla,
     hero_col_w: f32,
     stage_h: f32,
+    pane_h: f32,
     stacked: bool,
+    track_scroll: ScrollHandle,
 }
 
 fn render_track(
@@ -293,7 +325,9 @@ fn render_track(
         luminous,
         hero_col_w,
         stage_h,
+        pane_h,
         stacked,
+        track_scroll,
     } = layout;
     let p = active_palette(app);
     let cover_flow = crate::components::cover_flow::render(
@@ -448,133 +482,159 @@ fn render_track(
                 },
             ))
         });
-    div()
-        .id("stage-track")
+    let meta_and_visualizer = div()
         .flex()
         .flex_col()
-        .min_h_0()
+        .flex_none()
+        .w_full()
+        .max_w(px(hero_col_w))
         .gap(px(14.0))
-        .items_center()
-        .when(stacked, |view| view.w_full().flex_none())
-        .when(!stacked, |view| {
-            view.w(px(hero_col_w))
-                .flex_none()
-                .overflow_y_scroll()
-                .pb_2()
-        })
-        .child(cover_flow)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .flex_none()
-                .w_full()
-                .max_w(px(hero_col_w))
-                .gap(px(14.0))
+                .gap(px(4.0))
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
+                        .items_center()
+                        .gap_2()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(20.0))
-                                        .line_height(px(26.0))
-                                        .font_semibold()
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .when_some(track, |view, track| {
-                                    let label = if track.is_liked {
-                                        store.t("Unlike track", "高評価を取り消す")
-                                    } else {
-                                        store.t("Like track", "高評価にする")
-                                    };
-                                    view.child(
-                                        Button::new("stage-like")
-                                            .small()
-                                            .ghost()
-                                            .icon(icon(IconName::Heart).text_color(rgb(
-                                                if track.is_liked {
-                                                    p.danger
-                                                } else {
-                                                    p.secondary_text
-                                                },
-                                            )))
-                                            .accessibility_label(label)
-                                            .tooltip(label)
-                                            .on_click(cx.listener(move |app, _, _, cx| {
-                                                let track = track.clone();
-                                                app.run_backend(
-                                                    move |backend| async move {
-                                                        backend.toggle_like(track).await
-                                                    },
-                                                    |_, _, _| {},
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                }),
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(20.0))
+                                .line_height(px(26.0))
+                                .font_semibold()
+                                .truncate()
+                                .child(title),
                         )
-                        .when_some(artist, |view, artist| {
+                        .when_some(track, |view, track| {
+                            let label = if track.is_liked {
+                                store.t("Unlike track", "高評価を取り消す")
+                            } else {
+                                store.t("Like track", "高評価にする")
+                            };
                             view.child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(18.0))
-                                    .text_color(rgb(p.secondary_text))
-                                    .truncate()
-                                    .child(artist),
-                            )
-                        })
-                        .when_some(album, |view, album| {
-                            view.child(
-                                div()
-                                    .mt(px(2.0))
-                                    .self_start()
-                                    .max_w_full()
-                                    .truncate()
-                                    .rounded_full()
-                                    .bg(rgb(p.panel))
-                                    .text_color(rgb(p.secondary_text))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .child(album),
+                                Button::new("stage-like")
+                                    .small()
+                                    .ghost()
+                                    .icon(icon(IconName::Heart).text_color(rgb(
+                                        if track.is_liked {
+                                            p.danger
+                                        } else {
+                                            p.secondary_text
+                                        },
+                                    )))
+                                    .accessibility_label(label)
+                                    .tooltip(label)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        let track = track.clone();
+                                        app.run_backend(
+                                            move |backend| async move {
+                                                backend.toggle_like(track).await
+                                            },
+                                            |_, _, _| {},
+                                            cx,
+                                        );
+                                    })),
                             )
                         }),
                 )
-                .children(inline_transport)
-                .child(loop_controls(app, cx))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(72.0))
-                        .rounded(px(9.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .bg(rgb(p.well).alpha(0.8))
-                        .child(visualizer),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .justify_center()
-                        .gap_1()
-                        .children(modes),
-                ),
+                .when_some(artist, |view, artist| {
+                    view.child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .text_color(rgb(p.secondary_text))
+                            .truncate()
+                            .child(artist),
+                    )
+                })
+                .when_some(album, |view, album| {
+                    view.child(
+                        div()
+                            .mt(px(2.0))
+                            .self_start()
+                            .max_w_full()
+                            .truncate()
+                            .rounded_full()
+                            .bg(rgb(p.panel))
+                            .text_color(rgb(p.secondary_text))
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .px_2()
+                            .py(px(2.0))
+                            .child(album),
+                    )
+                }),
         )
-        .into_any_element()
+        .children(inline_transport)
+        .child(loop_controls(app, cx))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(72.0))
+                .rounded(px(9.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.well).alpha(0.8))
+                .child(visualizer),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_1()
+                .children(modes),
+        );
+
+    let hero_stack = div()
+        .w(px(hero_col_w))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(14.0))
+        .child(cover_flow)
+        .child(meta_and_visualizer);
+
+    if stacked {
+        div()
+            .id("stage-track")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .w_full()
+            .flex_none()
+            .items_center()
+            .child(hero_stack)
+            .into_any_element()
+    } else {
+        div()
+            .id("stage-track")
+            .flex_1()
+            .min_w(px(340.0))
+            .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&track_scroll)
+            .child(
+                div()
+                    .w_full()
+                    .min_h(px((pane_h - 1.0).max(0.0)))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .py(px(8.0))
+                    .child(hero_stack),
+            )
+            .into_any_element()
+    }
 }
 
 fn loop_controls(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoElement + use<> {
@@ -732,11 +792,36 @@ fn word_progress(word: &LyricWord, line_end_ms: Option<u64>, clock_ms: u64) -> f
     ((clock_ms - word.start_ms) as f32 / (end_ms - word.start_ms) as f32).clamp(0.0, 1.0)
 }
 
+fn blend_lyric_glow(fg_hex: u32, glow: Hsla, glow_mix: f32, alpha: f32, dark: bool) -> Hsla {
+    let base: gpui::Rgba = rgb(fg_hex);
+    let mut glow_rgb = gpui::Rgba::from(glow);
+    if dark {
+        // Lift deep or saturated cover hues toward pearl light so dark themes keep contrast.
+        glow_rgb = glow_rgb.blend(rgb(0xffffff).alpha(0.35));
+    }
+    glow_rgb.a = glow_mix.clamp(0.0, 1.0);
+    let mut out = base.blend(glow_rgb);
+    out.a = alpha.clamp(0.0, 1.0);
+    Hsla::from(out)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_word_highlight_runs(
     words: &[LyricWord],
     line_end_ms: Option<u64>,
     clock_ms: u64,
     fg_hex: u32,
+) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    build_word_highlight_runs_with_glow(words, line_end_ms, clock_ms, fg_hex, rgb(fg_hex).into(), true)
+}
+
+fn build_word_highlight_runs_with_glow(
+    words: &[LyricWord],
+    line_end_ms: Option<u64>,
+    clock_ms: u64,
+    fg_hex: u32,
+    glow: Hsla,
+    dark: bool,
 ) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
     let mut full_text = String::new();
     let mut highlights = Vec::with_capacity(words.len());
@@ -746,16 +831,134 @@ fn build_word_highlight_runs(
         let end = full_text.len();
         if start < end {
             let prog = word_progress(word, line_end_ms, clock_ms).clamp(0.0, 1.0);
+            let glow_mix = if prog > 0.0 && prog < 1.0 {
+                0.50 * (1.0 - (prog - 0.5).abs())
+            } else if prog >= 1.0 {
+                0.14
+            } else {
+                0.0
+            };
             highlights.push((
                 start..end,
                 HighlightStyle {
-                    color: Some(rgb(fg_hex).alpha(0.50 + 0.50 * prog).into()),
+                    color: Some(blend_lyric_glow(
+                        fg_hex,
+                        glow,
+                        glow_mix,
+                        0.44 + 0.56 * prog,
+                        dark,
+                    )),
                     ..Default::default()
                 },
             ));
         }
     }
     (full_text, highlights)
+}
+
+fn line_sweep_progress(line: &LyricLine, next_line_time_ms: Option<u64>, clock_ms: u64) -> f32 {
+    if clock_ms <= line.time_ms {
+        return 0.0;
+    }
+    let span = if let Some(end_ms) = line.end_ms {
+        end_ms.saturating_sub(line.time_ms)
+    } else {
+        let char_count = line.text.chars().filter(|c| !c.is_whitespace()).count().max(1) as u64;
+        let natural_cap_ms = char_count.saturating_mul(280).clamp(2_400, 7_200);
+        match next_line_time_ms {
+            Some(next) => {
+                let gap = next.saturating_sub(line.time_ms);
+                (gap.saturating_mul(92) / 100)
+                    .max(gap.min(400))
+                    .min(natural_cap_ms)
+            }
+            None => natural_cap_ms,
+        }
+    };
+    if span == 0 {
+        return 1.0;
+    }
+    ((clock_ms - line.time_ms) as f32 / span as f32).clamp(0.0, 1.0)
+}
+
+fn build_line_sweep_highlight_runs(
+    text: &str,
+    progress: f32,
+    fg_hex: u32,
+    glow: Hsla,
+    dark: bool,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let n = starts.len();
+    let byte_at = |i: usize| if i >= n { text.len() } else { starts[i] };
+    let cursor = progress.clamp(0.0, 1.0) * (n as f32 + 1.5);
+    let lead = cursor.floor() as usize;
+    let frac = cursor.fract();
+    let unsung_alpha = if dark { 0.40 } else { 0.44 };
+
+    let mut runs = Vec::with_capacity(5);
+    let push_run = |runs: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>,
+                    start: usize,
+                    end: usize,
+                    color: Hsla| {
+        if start < end {
+            runs.push((
+                start..end,
+                HighlightStyle {
+                    color: Some(color),
+                    ..Default::default()
+                },
+            ));
+        }
+    };
+
+    let prefix_end = byte_at(lead.saturating_sub(1).min(n));
+    push_run(
+        &mut runs,
+        0,
+        prefix_end,
+        blend_lyric_glow(fg_hex, glow, 0.14, 1.0, dark),
+    );
+
+    if let Some(prev_idx) = lead.checked_sub(1).filter(|&i| i < n) {
+        push_run(
+            &mut runs,
+            byte_at(prev_idx),
+            byte_at(prev_idx + 1),
+            blend_lyric_glow(fg_hex, glow, 0.54 * (1.0 - 0.55 * frac), 1.0, dark),
+        );
+    }
+
+    if lead < n {
+        push_run(
+            &mut runs,
+            byte_at(lead),
+            byte_at(lead + 1),
+            blend_lyric_glow(fg_hex, glow, 0.20 + 0.44 * frac, 0.72 + 0.28 * frac, dark),
+        );
+    }
+
+    if lead + 1 < n {
+        push_run(
+            &mut runs,
+            byte_at(lead + 1),
+            byte_at(lead + 2),
+            blend_lyric_glow(fg_hex, glow, 0.18 * frac, unsung_alpha + 0.30 * frac, dark),
+        );
+    }
+
+    let suffix_start = byte_at((lead + 2).min(n));
+    push_run(
+        &mut runs,
+        suffix_start,
+        text.len(),
+        rgb(fg_hex).alpha(unsung_alpha).into(),
+    );
+
+    runs
 }
 
 fn lyric_follow_target_y(
@@ -911,6 +1114,7 @@ fn render_lyrics(
     stacked: bool,
     lyrics_col_w: f32,
     has_track: bool,
+    luminous: Hsla,
 ) -> AnyElement {
     let p = active_palette(app);
     let store = &app.store;
@@ -1409,8 +1613,14 @@ fn render_lyrics(
 
                 let line_end = line.end_ms.or(next_line_time);
                 let main_text: AnyElement = if current && !line.words.is_empty() {
-                    let (full_text, highlights) =
-                        build_word_highlight_runs(&line.words, line_end, clock_ms, p.foreground);
+                    let (full_text, highlights) = build_word_highlight_runs_with_glow(
+                        &line.words,
+                        line_end,
+                        clock_ms,
+                        p.foreground,
+                        luminous,
+                        p.dark,
+                    );
                     if full_text.is_empty() {
                         div()
                             .w_full()
@@ -1426,6 +1636,20 @@ fn render_lyrics(
                             .child(StyledText::new(full_text).with_highlights(highlights))
                             .into_any_element()
                     }
+                } else if current && !line.text.trim().is_empty() && !reduce_motion {
+                    let sweep = line_sweep_progress(line, next_line_time, clock_ms);
+                    let highlights = build_line_sweep_highlight_runs(
+                        &line.text,
+                        sweep,
+                        p.foreground,
+                        luminous,
+                        p.dark,
+                    );
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(StyledText::new(line.text.clone()).with_highlights(highlights))
+                        .into_any_element()
                 } else {
                     div()
                         .w_full()
@@ -2586,5 +2810,50 @@ mod tests {
         assert_eq!(lyric_seek_ms(u64::MAX, -100), u64::MAX);
         assert_eq!(lyric_seek_ms(u64::MAX, 500), u64::MAX - 560);
         assert_eq!(lyric_seek_ms(10, 500), 0);
+    }
+
+    #[test]
+    fn build_line_sweep_highlight_runs_preserves_utf8_and_bounds_run_count() {
+        let text = "君が笑えたら ✨ run";
+        let glow: Hsla = rgb(0xe5a94c).into();
+        for progress in [0.0_f32, 0.35, 0.75, 1.0] {
+            let runs = build_line_sweep_highlight_runs(text, progress, 0xf0f2f5, glow, true);
+            assert!(!runs.is_empty());
+            assert!(
+                runs.len() <= 5,
+                "expected at most 5 runs at progress={progress}, got {}",
+                runs.len()
+            );
+            let mut cursor = 0usize;
+            for (range, _) in &runs {
+                assert!(text.is_char_boundary(range.start));
+                assert!(text.is_char_boundary(range.end));
+                assert_eq!(range.start, cursor);
+                assert!(range.start < range.end);
+                cursor = range.end;
+            }
+            assert_eq!(cursor, text.len());
+        }
+    }
+
+    #[test]
+    fn line_sweep_progress_respects_natural_cap_and_gap() {
+        let line = LyricLine {
+            time_ms: 10_000,
+            end_ms: None,
+            text: "あいうえお".to_owned(),
+            translation: None,
+            words: Vec::new(),
+        };
+        assert_eq!(line_sweep_progress(&line, Some(15_000), 10_000), 0.0);
+        // 5 chars * 280ms = 1400ms -> clamped to min natural cap 2400ms; 1200ms elapsed -> 0.5.
+        assert!((line_sweep_progress(&line, Some(30_000), 11_200) - 0.5).abs() < 1e-4);
+        assert_eq!(line_sweep_progress(&line, Some(30_000), 12_500), 1.0);
+
+        let with_end = LyricLine {
+            end_ms: Some(12_000),
+            ..line
+        };
+        assert!((line_sweep_progress(&with_end, Some(20_000), 11_000) - 0.5).abs() < 1e-4);
     }
 }

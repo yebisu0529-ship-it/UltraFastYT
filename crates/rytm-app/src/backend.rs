@@ -2947,9 +2947,17 @@ impl LiveBackend {
                 }
             }
 
+            let unplayable = Self::is_unplayable_failure(&err_msg);
+            tracing::warn!(
+                track_id = %failed_track.id,
+                unplayable,
+                error = %err_msg,
+                "music playback failure"
+            );
+
             if failed_track.source != MediaSource::Local
                 && !self.innertube().is_premium()
-                && Self::is_unplayable_failure(&err_msg)
+                && unplayable
             {
                 self.inner
                     .unplayable_ids
@@ -2958,6 +2966,7 @@ impl LiveBackend {
             }
 
             if allow_counterpart
+                && unplayable
                 && failed_track.source != MediaSource::Local
                 && !failed_track.title.trim().is_empty()
             {
@@ -3059,9 +3068,14 @@ impl LiveBackend {
 
             if let Some(next) = next_track {
                 self.persist_queue_best_effort();
+                let skip_msg = if unplayable {
+                    format!("Skipped unplayable track: {}", failed_track.title)
+                } else {
+                    format!("Skipped track (stream error): {}", failed_track.title)
+                };
                 self.emit_ws(WsEvent::Toast {
                     level: "warn".to_string(),
-                    message: format!("Skipped unplayable track: {}", failed_track.title),
+                    message: skip_msg,
                 });
                 self.start_music_track(next, Some(0)).await;
             } else {
@@ -13413,5 +13427,16 @@ mod tests {
             super::validate_unranged_cache_response(StatusCode::NO_CONTENT, None),
             None
         );
+    }
+
+    #[test]
+    fn http_403_range_error_is_not_classified_as_unplayable() {
+        assert!(!LiveBackend::is_unplayable_failure(
+            "HTTP 403 reading range bytes=0-2097151"
+        ));
+        assert!(LiveBackend::is_unplayable_failure(
+            "This video requires Music Premium"
+        ));
+        assert!(LiveBackend::is_unplayable_failure("LOGIN_REQUIRED"));
     }
 }
