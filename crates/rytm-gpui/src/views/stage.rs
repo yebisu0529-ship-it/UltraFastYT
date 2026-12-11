@@ -856,29 +856,67 @@ fn build_word_highlight_runs_with_glow(
     (full_text, highlights)
 }
 
+fn eval_vocal_curve(line: &LyricLine, clock_ms: u64) -> Option<f32> {
+    let curve = &line.vocal_curve_ms;
+    if curve.len() < 2 {
+        return None;
+    }
+    let rel_ms = clock_ms.saturating_sub(line.time_ms).min(u32::MAX as u64) as u32;
+    if rel_ms <= curve[0] {
+        return Some(0.0);
+    }
+    let last_idx = curve.len() - 1;
+    if rel_ms >= curve[last_idx] {
+        return Some(1.0);
+    }
+    for idx in 0..last_idx {
+        let a = curve[idx];
+        let b = curve[idx + 1];
+        if b >= rel_ms {
+            let frac = (rel_ms.saturating_sub(a) as f32) / (b.saturating_sub(a).max(1) as f32);
+            return Some(((idx as f32 + frac) / last_idx as f32).clamp(0.0, 1.0));
+        }
+    }
+    Some(1.0)
+}
+
 fn line_sweep_progress(line: &LyricLine, next_line_time_ms: Option<u64>, clock_ms: u64) -> f32 {
     if clock_ms <= line.time_ms {
         return 0.0;
     }
-    let span = if let Some(end_ms) = line.end_ms {
-        end_ms.saturating_sub(line.time_ms)
-    } else {
-        let char_count = line.text.chars().filter(|c| !c.is_whitespace()).count().max(1) as u64;
-        let natural_cap_ms = char_count.saturating_mul(280).clamp(2_400, 7_200);
-        match next_line_time_ms {
-            Some(next) => {
-                let gap = next.saturating_sub(line.time_ms);
-                (gap.saturating_mul(92) / 100)
-                    .max(gap.min(400))
-                    .min(natural_cap_ms)
-            }
-            None => natural_cap_ms,
-        }
+    if let Some(vocal_prog) = eval_vocal_curve(line, clock_ms) {
+        return vocal_prog;
+    }
+    let char_count = line.text.chars().filter(|c| !c.is_whitespace()).count().max(1) as u64;
+    let natural_cap_ms = char_count.saturating_mul(280).clamp(2_400, 7_200);
+    let span = match next_line_time_ms
+        .or(line.end_ms)
+        .map(|end_ms| end_ms.saturating_sub(line.time_ms))
+    {
+        Some(gap) => (gap.saturating_mul(90) / 100)
+            .max(gap.min(400))
+            .min(natural_cap_ms),
+        None => natural_cap_ms,
     };
     if span == 0 {
         return 1.0;
     }
     ((clock_ms - line.time_ms) as f32 / span as f32).clamp(0.0, 1.0)
+}
+
+fn char_sweep_weight(c: char) -> f32 {
+    if c.is_whitespace()
+        || matches!(
+            c,
+            '、' | '。' | ',' | '.' | '!' | '?' | '！' | '？' | '…' | '・'
+        )
+    {
+        0.25
+    } else if c.is_ascii_alphanumeric() {
+        0.55
+    } else {
+        1.0
+    }
 }
 
 fn build_line_sweep_highlight_runs(
@@ -888,15 +926,33 @@ fn build_line_sweep_highlight_runs(
     glow: Hsla,
     dark: bool,
 ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
-    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-    if starts.is_empty() {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
         return Vec::new();
     }
-    let n = starts.len();
-    let byte_at = |i: usize| if i >= n { text.len() } else { starts[i] };
-    let cursor = progress.clamp(0.0, 1.0) * (n as f32 + 1.5);
-    let lead = cursor.floor() as usize;
-    let frac = cursor.fract();
+    let n = chars.len();
+    let byte_at = |i: usize| if i >= n { text.len() } else { chars[i].0 };
+    let mut cum_w = Vec::with_capacity(n + 1);
+    cum_w.push(0.0_f32);
+    let mut total_w = 0.0_f32;
+    for &(_, ch) in &chars {
+        total_w += char_sweep_weight(ch);
+        cum_w.push(total_w);
+    }
+    let avg_w = (total_w / n as f32).max(0.25);
+    let cursor_w = progress.clamp(0.0, 1.0) * (total_w + 1.5 * avg_w);
+    let (lead, frac) = if cursor_w < total_w {
+        let mut idx = 0usize;
+        while idx + 1 < n && cum_w[idx + 1] <= cursor_w {
+            idx += 1;
+        }
+        let span = (cum_w[idx + 1] - cum_w[idx]).max(1e-6);
+        (idx, ((cursor_w - cum_w[idx]) / span).clamp(0.0, 1.0))
+    } else if cursor_w < total_w + avg_w {
+        (n, ((cursor_w - total_w) / avg_w).clamp(0.0, 1.0))
+    } else {
+        (n + 1, 0.0)
+    };
     let unsung_alpha = if dark { 0.40 } else { 0.44 };
 
     let mut runs = Vec::with_capacity(5);
@@ -970,21 +1026,6 @@ fn lyric_follow_target_y(
     (viewport_top + viewport_h * 0.36 - line_center_y).clamp(-max_offset_y.max(0.0), 0.0)
 }
 
-fn line_timer_progress(line: &LyricLine, next_line_time_ms: Option<u64>, clock_ms: u64) -> f32 {
-    if clock_ms <= line.time_ms {
-        return 0.0;
-    }
-    let end_ms = line
-        .end_ms
-        .or(next_line_time_ms)
-        .unwrap_or_else(|| line.time_ms.saturating_add(8_000));
-    let span = end_ms.saturating_sub(line.time_ms).min(8_000);
-    if span == 0 {
-        return 1.0;
-    }
-    ((clock_ms - line.time_ms) as f32 / span as f32).clamp(0.0, 1.0)
-}
-
 fn lyric_seek_ms(line_time_ms: u64, offset_ms: i64) -> u64 {
     (line_time_ms as i128 - offset_ms as i128 - 60).clamp(0, u64::MAX as i128) as u64
 }
@@ -1046,9 +1087,14 @@ fn source_pill_spec(
         };
     }
     let has_words = bundle.lines.iter().any(|line| !line.words.is_empty());
+    let has_vocal_map = !has_words
+        && bundle
+            .lines
+            .iter()
+            .any(|line| line.vocal_curve_ms.len() >= 2);
     let src = bundle.source.trim();
     let lower = src.to_ascii_lowercase();
-    let (dot_color, text_color, mut label, tooltip) = if lower == "ytmusic"
+    let (dot_color, text_color, mut label, mut tooltip) = if lower == "ytmusic"
         || lower.starts_with("ytmusic:")
     {
         (
@@ -1098,6 +1144,14 @@ fn source_pill_spec(
     };
     if has_words {
         label.push_str(" · Word");
+    } else if has_vocal_map {
+        label.push_str(store.t(" · Vocal", " · 声同期"));
+        if tooltip.is_none() {
+            tooltip = Some(store.t(
+                "Timing refined from vocal frequencies (350-2800 Hz)",
+                "ボーカル帯域(350-2800Hz)から自動生成した歌唱マップで同期中",
+            ));
+        }
     }
     SourcePillSpec {
         dot_color,
@@ -1580,7 +1634,7 @@ fn render_lyrics(
                     if is_playing {
                         window.request_animation_frame();
                     }
-                    Some(line_timer_progress(line, next_line_time, clock_ms))
+                    Some(line_sweep_progress(line, next_line_time, clock_ms))
                 } else if next_count_in_idx == Some(index) {
                     let gap = line.time_ms.saturating_sub(clock_ms);
                     if gap <= 3_000 {
@@ -2658,6 +2712,7 @@ mod tests {
                     text: String::new(),
                     translation: None,
                     words: Vec::new(),
+                    vocal_curve_ms: Vec::new(),
                 })
                 .collect(),
             plain: None,
@@ -2712,6 +2767,7 @@ mod tests {
                     text: "line".to_owned(),
                     translation: None,
                     words: Vec::new(),
+                    vocal_curve_ms: Vec::new(),
                 })
                 .collect(),
             plain: None,
@@ -2789,6 +2845,7 @@ mod tests {
                     text: "late".to_owned(),
                     translation: None,
                     words: Vec::new(),
+                    vocal_curve_ms: Vec::new(),
                 },
                 LyricLine {
                     time_ms: u64::MAX,
@@ -2796,6 +2853,7 @@ mod tests {
                     text: "end".to_owned(),
                     translation: None,
                     words: Vec::new(),
+                    vocal_curve_ms: Vec::new(),
                 },
             ],
             plain: None,
@@ -2844,16 +2902,27 @@ mod tests {
             text: "あいうえお".to_owned(),
             translation: None,
             words: Vec::new(),
+            vocal_curve_ms: Vec::new(),
         };
         assert_eq!(line_sweep_progress(&line, Some(15_000), 10_000), 0.0);
         // 5 chars * 280ms = 1400ms -> clamped to min natural cap 2400ms; 1200ms elapsed -> 0.5.
         assert!((line_sweep_progress(&line, Some(30_000), 11_200) - 0.5).abs() < 1e-4);
         assert_eq!(line_sweep_progress(&line, Some(30_000), 12_500), 1.0);
 
-        let with_end = LyricLine {
-            end_ms: Some(12_000),
+        // Long LRCLIB end_ms (with trailing accompaniment) still caps to natural_cap_ms.
+        let with_long_end = LyricLine {
+            end_ms: Some(18_000),
+            ..line.clone()
+        };
+        assert!((line_sweep_progress(&with_long_end, Some(18_000), 11_200) - 0.5).abs() < 1e-4);
+
+        // Vocal-frequency curve overrides linear timing, pausing mid-line and finishing early.
+        let with_vocal = LyricLine {
+            vocal_curve_ms: vec![200, 1_500, 3_500],
             ..line
         };
-        assert!((line_sweep_progress(&with_end, Some(20_000), 11_000) - 0.5).abs() < 1e-4);
+        assert_eq!(line_sweep_progress(&with_vocal, Some(30_000), 10_150), 0.0);
+        assert!((line_sweep_progress(&with_vocal, Some(30_000), 11_500) - 0.5).abs() < 1e-4);
+        assert_eq!(line_sweep_progress(&with_vocal, Some(30_000), 13_600), 1.0);
     }
 }

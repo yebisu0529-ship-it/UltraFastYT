@@ -161,6 +161,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 text,
                 translation: None,
                 words,
+                vocal_curve_ms: Vec::new(),
             });
         }
     }
@@ -871,6 +872,7 @@ fn push_vtt_cue(
         text,
         translation: None,
         words: Vec::new(),
+        vocal_curve_ms: Vec::new(),
     });
 }
 
@@ -2637,6 +2639,7 @@ mod tests {
                 } else {
                     Vec::new()
                 },
+                vocal_curve_ms: Vec::new(),
             });
         }
         let mut bundle = LyricsBundle {

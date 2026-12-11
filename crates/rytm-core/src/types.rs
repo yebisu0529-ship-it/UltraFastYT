@@ -418,6 +418,11 @@ pub struct LyricLine {
     pub translation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<LyricWord>,
+    /// Optional 17-point (`0/16 ..= 16/16`) vocal-mapped progress curve as
+    /// millisecond offsets from `time_ms`, derived from center-vocal audio
+    /// frequencies (`350-2800 Hz`). Empty when unavailable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocal_curve_ms: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -607,6 +612,17 @@ impl LyricsBundle {
                 }
             }
             line.words = kept_words;
+            if !line.vocal_curve_ms.is_empty() {
+                line.vocal_curve_ms.truncate(33);
+                let mut prev = 0u32;
+                for v in &mut line.vocal_curve_ms {
+                    *v = (*v).clamp(prev, 60_000);
+                    prev = *v;
+                }
+                if line.vocal_curve_ms.len() < 2 {
+                    line.vocal_curve_ms.clear();
+                }
+            }
             kept.push(line);
         }
         self.lines = kept;
@@ -889,6 +905,7 @@ pub enum WsEvent {
         action: serde_json::Value,
     },
     AiStep(serde_json::Value),
+    LyricsUpdated(LyricsBundle),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1409,6 +1426,7 @@ mod tests {
                     text: "<b>Hello</b> <script>alert(1)</script>world & 1 < 2".to_string(),
                     translation: Some("<i>訳</i><style>body{}</style >!".to_string()),
                     words: vec![],
+                    vocal_curve_ms: vec![],
                 },
                 LyricLine {
                     time_ms: 2000,
@@ -1416,6 +1434,7 @@ mod tests {
                     text: "<span title=\"a > b\" data-x='1 > 0'>Quoted</span><script>x()</script \n>After".to_string(),
                     translation: Some("<!-- c > d -->İstanbul".to_string()),
                     words: vec![],
+                    vocal_curve_ms: vec![],
                 },
                 LyricLine {
                     time_ms: 3000,
@@ -1423,6 +1442,7 @@ mod tests {
                     text: "Before<!-- <script> -->After".to_string(),
                     translation: Some("<span title=\"<style>\">Chorus</span>".to_string()),
                     words: vec![],
+                    vocal_curve_ms: vec![],
                 },
             ],
             plain: Some("Line 1<br>Line 2 <3 <img src=x onerror=alert(1)>".to_string()),

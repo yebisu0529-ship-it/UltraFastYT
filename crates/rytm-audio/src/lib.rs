@@ -25,6 +25,7 @@ pub mod gapless;
 pub mod meter;
 pub mod mix;
 pub(crate) mod time_stretch;
+pub mod vocal_map;
 pub mod wasapi_excl;
 
 pub use decoder::{DecodedSource, DecoderDescription, ResamplerKind, UrlRefreshFn};

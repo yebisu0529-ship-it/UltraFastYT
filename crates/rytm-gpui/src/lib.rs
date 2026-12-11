@@ -337,6 +337,9 @@ fn subscribe(
                                 WsEvent::Loudness(_) | WsEvent::SignalPath(_) => app.store.music_view == state::MusicView::Eq,
                                 WsEvent::VideoSync(_) => app.store.axis == AppAxis::YouTube && app.store.yt_view == state::YtView::Cinema,
                                 WsEvent::AiStep(_) => app.store.copilot_open,
+                                WsEvent::LyricsUpdated(_) => {
+                                    app.store.music_view == state::MusicView::Stage
+                                }
                                 _ => true,
                             };
                             if matches!(event, WsEvent::Auth(_) | WsEvent::Handoff(_)) {

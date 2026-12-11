@@ -2320,6 +2320,7 @@ impl RytmBackend for MockBackend {
                     text: text.clone(),
                     translation: None,
                     words: Vec::new(),
+                    vocal_curve_ms: Vec::new(),
                 })
                 .collect();
             Ok(LyricsBundle {

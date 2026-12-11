@@ -727,6 +727,16 @@ impl AppStore {
                 self.video_sync = Some(frame);
             }
             WsEvent::SleepTimer(status) => self.sleep_timer = status,
+            WsEvent::LyricsUpdated(bundle) => {
+                if self
+                    .playback
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.id == bundle.track_id)
+                {
+                    self.lyrics = Some(bundle);
+                }
+            }
             WsEvent::UiCommand { request_id, action } => return Some((request_id, action)),
             WsEvent::AiStep(step) => {
                 match step.get("kind").and_then(Value::as_str) {

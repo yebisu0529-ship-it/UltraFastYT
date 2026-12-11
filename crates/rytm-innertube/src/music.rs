@@ -1349,6 +1349,7 @@ pub fn parse_ytmusic_lyrics(video_id: &str, root: &Value) -> Option<LyricsBundle
                 text,
                 translation: None,
                 words: Vec::new(),
+                vocal_curve_ms: Vec::new(),
             });
         }
     }

@@ -386,6 +386,7 @@ struct LiveInner {
     web_shutdown: OnceLock<DesktopSignalSender>,
     wallpaper_lock: Mutex<()>,
     in_flight_cache_ids: Mutex<HashSet<String>>,
+    in_flight_vocal_map: Mutex<HashSet<String>>,
     consecutive_skip_failures: AtomicU32,
     pending_pause_while_loading: AtomicBool,
     last_error_handled_gen: AtomicU64,
@@ -634,6 +635,7 @@ impl LiveBackend {
                 web_shutdown: OnceLock::new(),
                 wallpaper_lock: Mutex::new(()),
                 in_flight_cache_ids: Mutex::new(HashSet::new()),
+                in_flight_vocal_map: Mutex::new(HashSet::new()),
                 consecutive_skip_failures: AtomicU32::new(0),
                 pending_pause_while_loading: AtomicBool::new(false),
                 last_error_handled_gen: AtomicU64::new(0),
@@ -2898,8 +2900,106 @@ impl LiveBackend {
             }
             if let Err(err) = part.finish() {
                 tracing::debug!(track_id = %track_id, error = %err, "failed to commit offline cache entry");
+            } else {
+                bg.maybe_enrich_cached_lyrics_with_vocal_map(track_id.clone());
             }
         });
+    }
+
+    fn resolve_local_audio_path_for_analysis(&self, track_id: &str) -> Option<PathBuf> {
+        if let Some((path, _mime)) = self.inner.cache.read().get_cached_file(track_id) {
+            return Some(path);
+        }
+        if track_id.starts_with("local:") {
+            let player = self.inner.player.read();
+            let candidate = player
+                .snapshot
+                .current_track
+                .iter()
+                .chain(player.snapshot.queue.items.iter())
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.local_path.as_deref())
+                .map(PathBuf::from);
+            if let Some(path) = candidate
+                && path.is_file()
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn spawn_vocal_lyric_map_if_ready(&self, track_id: String, mut bundle: LyricsBundle) {
+        if !bundle.synced {
+            return;
+        }
+        let needs_map = bundle.lines.iter().any(|line| {
+            !line.text.trim().is_empty() && line.words.is_empty() && line.vocal_curve_ms.is_empty()
+        });
+        if !needs_map {
+            return;
+        }
+        let Some(path) = self.resolve_local_audio_path_for_analysis(&track_id) else {
+            return;
+        };
+        {
+            let mut in_flight = self.inner.in_flight_vocal_map.lock();
+            if !in_flight.insert(track_id.clone()) {
+                return;
+            }
+        }
+
+        let bg = self.clone();
+        tokio::spawn(async move {
+            struct VocalMapGuard {
+                inner: Arc<LiveInner>,
+                id: String,
+            }
+            impl Drop for VocalMapGuard {
+                fn drop(&mut self) {
+                    self.inner.in_flight_vocal_map.lock().remove(&self.id);
+                }
+            }
+            let _guard = VocalMapGuard {
+                inner: Arc::clone(&bg.inner),
+                id: track_id.clone(),
+            };
+
+            bundle.track_id = track_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let applied = rytm_audio::vocal_map::analyze_file_and_apply(&path, &mut bundle)?;
+                Ok::<_, rytm_audio::AudioError>((applied, bundle))
+            })
+            .await;
+
+            match res {
+                Ok(Ok((true, mut enriched))) => {
+                    enriched.sanitize();
+                    let mut cached_bundle = enriched.clone();
+                    cached_bundle.track_id = format!("v3:{track_id}");
+                    let _ = bg.inner.db.put_cached_lyrics(&cached_bundle);
+                    bg.emit_ws(WsEvent::LyricsUpdated(enriched));
+                }
+                Ok(Ok((false, _))) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(track_id = %track_id, error = %err, "vocal lyric analysis skipped");
+                }
+                Err(err) => {
+                    tracing::debug!(track_id = %track_id, error = %err, "vocal lyric analysis task panicked");
+                }
+            }
+        });
+    }
+
+    fn maybe_enrich_cached_lyrics_with_vocal_map(&self, track_id: String) {
+        let cache_key = format!("v3:{track_id}");
+        if let Ok(Some(mut cached)) = self.inner.db.get_cached_lyrics(&cache_key) {
+            cached.sanitize();
+            if bundle_has_lyrics(&cached) {
+                cached.track_id = track_id.clone();
+                self.spawn_vocal_lyric_map_if_ready(track_id, cached);
+            }
+        }
     }
 
     fn handle_music_playback_failure(
@@ -7290,6 +7390,7 @@ impl RytmBackend for LiveBackend {
                 cached.sanitize();
                 if bundle_has_lyrics(&cached) {
                     cached.track_id = id;
+                    self.spawn_vocal_lyric_map_if_ready(cached.track_id.clone(), cached.clone());
                     return Ok(cached);
                 }
             }
@@ -7331,6 +7432,7 @@ impl RytmBackend for LiveBackend {
                 let mut cached_bundle = bundle.clone();
                 cached_bundle.track_id = cache_key;
                 let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
+                self.spawn_vocal_lyric_map_if_ready(id, bundle.clone());
             }
             Ok(bundle)
         })
@@ -12570,6 +12672,7 @@ mod tests {
                 text: "YTM synced line".into(),
                 translation: None,
                 words: Vec::new(),
+                vocal_curve_ms: Vec::new(),
             }],
             plain: Some("YTM synced line".into()),
         };

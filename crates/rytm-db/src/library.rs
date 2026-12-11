@@ -1661,6 +1661,7 @@ mod tests {
                 text: "First line".to_string(),
                 translation: None,
                 words: Vec::new(),
+                vocal_curve_ms: Vec::new(),
             }],
             plain: Some("First line".to_string()),
         };
