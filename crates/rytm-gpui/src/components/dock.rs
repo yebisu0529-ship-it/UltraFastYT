@@ -916,7 +916,7 @@ fn render_scrub_canvas(
     .cursor_pointer()
 }
 
-fn render_volume_canvas(
+pub(crate) fn render_volume_canvas(
     app: &UltraFastApp,
     palette: &RytmThemePalette,
     cx: &Context<UltraFastApp>,
@@ -1077,16 +1077,17 @@ pub fn render(
         .and_then(|raw| sized_cover_url(raw, 48.0, scale));
     let next_tooltip =
         next_queued_track(pb).map(|t| format!("{}: {}", app.store.t("Next", "次"), t.title));
-    let media_id = current_track
-        .as_ref()
-        .map(|t| t.id.clone())
-        .or_else(|| current_video.as_ref().map(|v| v.id.clone()));
+    let in_video = current_video.is_some() && (current_track.is_none() || pb.video_mode.is_some());
 
     let is_liked = current_track
         .as_ref()
         .is_some_and(|t| t.is_liked || app.store.liked.iter().any(|l| l.id == t.id));
     let axis = app.store.axis;
-    let yt_enabled = app.store.config.youtube_axis_enabled;
+    let yt_enabled = app.store.config.youtube_axis_enabled
+        && (in_video
+            || current_track
+                .as_ref()
+                .is_some_and(|track| track.source != rytm_core::MediaSource::Local));
     let shuffle = pb.queue.shuffle;
     let repeat = pb.queue.repeat;
     let rate = pb.playback_rate;
@@ -1170,8 +1171,12 @@ pub fn render(
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.border_color(accent))
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if in_video && yt_enabled {
+                        app.open_current_video(window, cx);
+                    } else {
+                        app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
+                    }
                 }))
                 .map(|box_el| {
                     if let Some(url) = art_url {
@@ -1249,13 +1254,7 @@ pub fn render(
                 .child(icon(IconName::Heart).size(px(14.0)))
         })
         .when(yt_enabled, |left| {
-            let handoff_id = media_id.clone();
-            let handoff_pos = pos_ms;
-            let to_axis = if axis == AppAxis::Music {
-                AppAxis::YouTube
-            } else {
-                AppAxis::Music
-            };
+            let label = app.store.t("Open video (V)", "動画を開く (V)");
             left.child(
                 div()
                     .id("dock-handoff-cinema")
@@ -1265,12 +1264,8 @@ pub fn render(
                     .flex_none()
                     .rounded(radius_sm)
                     .border_1()
-                    .border_color(if axis == AppAxis::YouTube {
-                        accent
-                    } else {
-                        border
-                    })
-                    .bg(if axis == AppAxis::YouTube {
+                    .border_color(if in_video { accent } else { border })
+                    .bg(if in_video {
                         accent.alpha(0.16)
                     } else {
                         bg_panel
@@ -1280,37 +1275,11 @@ pub fn render(
                     .gap_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if axis == AppAxis::YouTube {
-                        accent
-                    } else {
-                        fg_sec
-                    })
+                    .text_color(if in_video { accent } else { fg_sec })
                     .cursor_pointer()
                     .hover(|s| s.bg(bg_hover).text_color(fg).border_color(border_strong))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if let Some(id) = handoff_id.clone() {
-                            app.run_backend(
-                                move |backend| async move {
-                                    backend.handoff(to_axis, Some(id), Some(handoff_pos)).await
-                                },
-                                |app, snap, _| {
-                                    app.store.set_playback(snap);
-                                    if app.store.axis == AppAxis::YouTube {
-                                        app.store.yt_view = crate::state::YtView::Cinema;
-                                    }
-                                },
-                                cx,
-                            );
-                        } else if to_axis == AppAxis::YouTube {
-                            app.dispatch(
-                                ControlAction::YouTube(crate::state::YtView::Cinema),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            app.dispatch(ControlAction::Music(MusicView::Home), window, cx);
-                        }
-                    }))
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .on_click(cx.listener(|app, _, window, cx| app.open_current_video(window, cx)))
                     .child(icon(IconName::Clapperboard).size(px(12.0)))
                     .child("V"),
             )

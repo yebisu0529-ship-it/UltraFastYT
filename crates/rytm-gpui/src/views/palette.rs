@@ -3,30 +3,32 @@ use std::{collections::HashSet, time::Duration};
 
 use gpui::{
     AppContext, Context, Div, ElementId, Entity, Focusable, InteractiveElement, IntoElement,
-    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
-use rytm_core::{AppAxis, Track, VideoItem, WaveformSectionKind};
-use rytm_server::{BackendError, EnqueueRequest, PlayRequest};
+use rytm_core::{AppAxis, MusicSearchResults, Track, VideoItem, WaveformSectionKind};
+use rytm_server::{BackendError, BackendResult, EnqueueRequest, PlayRequest};
+use tokio::task::JoinSet;
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
+    i18n::Text,
     icons::{IconName, icon},
     state::{AppStore, LibraryTab, MusicView},
     theme::THEME_REGISTRY,
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Action {
     Control(ControlAction),
     JumpToClimax,
     CycleWaveformFx,
-    Track(Track),
-    Video(VideoItem),
+    Track(String),
+    Video(String),
     Url(String, AppAxis),
     Theme(&'static str),
     LocalPlaylist(String),
@@ -86,18 +88,18 @@ enum SelectionStep {
     Down,
 }
 
-fn normalize_selection(selected: Option<usize>, count: usize) -> Option<usize> {
-    if count == 0 {
-        None
-    } else {
-        Some(selected.unwrap_or(0).min(count - 1))
-    }
+fn selected_index(rows: &[ResultRow], selected: Option<&Action>) -> Option<usize> {
+    let selected = selected?;
+    rows.iter().position(|row| &row.action == selected)
 }
 
 fn step_selection(selected: Option<usize>, count: usize, step: SelectionStep) -> Option<usize> {
-    let current = normalize_selection(selected, count)?;
+    let last = count.checked_sub(1)?;
+    let Some(current) = selected else {
+        return Some(0);
+    };
     let next = match step {
-        SelectionStep::Down => current.saturating_add(1).min(count - 1),
+        SelectionStep::Down => (current + 1).min(last),
         SelectionStep::Up => current.saturating_sub(1),
     };
     Some(next)
@@ -137,6 +139,18 @@ fn format_mmss(ms: u64) -> String {
     }
 }
 
+fn media_detail(name: &str, duration_ms: u64) -> String {
+    if duration_ms == 0 {
+        return name.to_owned();
+    }
+    let time = format_mmss(duration_ms);
+    if name.is_empty() {
+        time
+    } else {
+        format!("{time}  ·  {name}")
+    }
+}
+
 fn next_climax_target_ms(store: &AppStore) -> Option<u64> {
     let wf = store.waveform.as_ref()?;
     let pos_ms = store.playback_position_ms();
@@ -163,8 +177,47 @@ fn next_climax_target_ms(store: &AppStore) -> Option<u64> {
     })
 }
 
-fn rows(app: &UltraFastApp) -> Vec<ResultRow> {
-    rows_for_store(&app.store)
+fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Track> {
+    store
+        .liked
+        .iter()
+        .chain(&store.history)
+        .chain(&store.playback.queue.items)
+        .chain(store.playlists.iter().flat_map(|playlist| &playlist.tracks))
+        .filter(move |track| {
+            is_match(
+                query,
+                &[
+                    &track.title,
+                    &track.artist,
+                    track.album.as_deref().unwrap_or(""),
+                ],
+            )
+        })
+        .chain(
+            store
+                .palette_search
+                .music
+                .data()
+                .into_iter()
+                .flat_map(|data| &data.tracks),
+        )
+}
+
+fn find_track(store: &AppStore, id: &str) -> Option<Track> {
+    matching_tracks(store, &store.palette_query.to_lowercase())
+        .find(|track| track.id == id)
+        .cloned()
+}
+
+fn video_results(store: &AppStore) -> impl Iterator<Item = &VideoItem> {
+    store
+        .palette_search
+        .videos
+        .data()
+        .filter(|_| store.config.youtube_axis_enabled)
+        .into_iter()
+        .flatten()
 }
 
 fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
@@ -240,8 +293,7 @@ fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
     if let Some(target_ms) = next_climax_target_ms(store) {
         let en = "Jump to Chorus / Drop";
         let ja = "サビ・ドロップへジャンプ";
-        let keywords =
-            "jump chorus drop climax hook peak seek サビ ドロップ クライマックス 盛り上がり ジャンプ";
+        let keywords = "jump chorus drop climax hook peak seek サビ ドロップ クライマックス 盛り上がり ジャンプ";
         if is_match(&query, &[en, ja, keywords]) {
             results.push(ResultRow::new(
                 Section::Quick,
@@ -271,49 +323,39 @@ fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
     }
 
     if !query.is_empty() {
+        let media_start = results.len();
         let mut track_ids = HashSet::new();
-        let local = store
-            .liked
-            .iter()
-            .chain(&store.history)
-            .chain(&store.playback.queue.items)
-            .chain(store.playlists.iter().flat_map(|playlist| &playlist.tracks))
-            .filter(|track| {
-                is_match(
-                    &query,
-                    &[
-                        &track.title,
-                        &track.artist,
-                        track.album.as_deref().unwrap_or(""),
-                    ],
-                )
-            });
-        let remote = store
-            .palette_music_results
-            .iter()
-            .flat_map(|data| &data.tracks);
-        for track in local
-            .chain(remote)
+        for track in matching_tracks(store, &query)
             .filter(|track| track_ids.insert(&track.id))
             .take(24)
         {
             results.push(ResultRow::new(
                 Section::Music,
                 &track.title,
-                &track.artist,
+                media_detail(&track.artist, track.duration_ms),
                 IconName::Music,
-                Action::Track(track.clone()),
+                Action::Track(track.id.clone()),
             ));
         }
-        results.extend(store.palette_yt_results.iter().take(18).map(|video| {
-            ResultRow::new(
-                Section::Videos,
-                &video.title,
-                &video.channel,
-                IconName::Play,
-                Action::Video(video.clone()),
-            )
-        }));
+        let track_count = results.len() - media_start;
+        let mut video_ids = HashSet::new();
+        results.extend(
+            video_results(store)
+                .filter(|video| video_ids.insert(&video.id))
+                .take(18)
+                .map(|video| {
+                    ResultRow::new(
+                        Section::Videos,
+                        &video.title,
+                        media_detail(&video.channel, video.duration_ms),
+                        IconName::Play,
+                        Action::Video(video.id.clone()),
+                    )
+                }),
+        );
+        if store.axis == AppAxis::YouTube {
+            results[media_start..].rotate_left(track_count);
+        }
     }
 
     for theme in THEME_REGISTRY {
@@ -345,8 +387,10 @@ fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
         ));
     }
     for playlist in store
-        .palette_music_results
-        .iter()
+        .palette_search
+        .music
+        .data()
+        .into_iter()
         .flat_map(|data| &data.playlists)
         .take(12)
     {
@@ -357,6 +401,9 @@ fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
             IconName::ListMusic,
             Action::CloudPlaylist(playlist.id.clone()),
         ));
+    }
+    if let Some(section) = store.palette_search.filter {
+        results.retain(|row| row.section == section);
     }
     results
 }
@@ -399,15 +446,19 @@ fn execute(
             app.jump_to_next_climax(cx);
         }
         Action::CycleWaveformFx => app.cycle_waveform_fx_mode(cx),
-        Action::Track(track) => play_track(app, track, cx),
-        Action::Video(video) => play_request(
-            app,
-            PlayRequest {
-                video: Some(video),
-                ..Default::default()
-            },
-            cx,
-        ),
+        Action::Track(id) => {
+            if let Some(track) = find_track(&app.store, &id) {
+                play_track(app, track, cx);
+            }
+        }
+        Action::Video(id) => {
+            let video = video_results(&app.store)
+                .find(|video| video.id == id)
+                .cloned();
+            if let Some(video) = video {
+                super::cinema::play_video(app, video, None, window, cx);
+            }
+        }
         Action::Url(url, axis) => play_request(
             app,
             PlayRequest {
@@ -453,9 +504,232 @@ fn execute(
     cx.notify();
 }
 
+fn queue_track(app: &UltraFastApp, id: &str, next: bool, cx: &mut Context<UltraFastApp>) {
+    let Some(track) = find_track(&app.store, id) else {
+        return;
+    };
+    let status = if next {
+        app.store.t("Up next", "次に再生")
+    } else {
+        app.store.t("Added to queue", "キューに追加")
+    };
+    let message = format!("{status}: {}", track.title);
+    app.run_backend(
+        move |backend| async move {
+            if next {
+                backend.play_next(track).await
+            } else {
+                backend
+                    .enqueue(EnqueueRequest {
+                        tracks: vec![track],
+                        play_now: Some(false),
+                        ..Default::default()
+                    })
+                    .await
+            }
+        },
+        move |app, _, _| app.store.toast("info", message),
+        cx,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchSurface {
+    Palette,
+    Inline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SearchScope {
+    surface: SearchSurface,
+    hide_shorts: Option<bool>,
+}
+
+impl SearchScope {
+    fn active(store: &AppStore) -> Option<Self> {
+        let surface = if store.palette_open {
+            SearchSurface::Palette
+        } else if !store.mini_mode
+            && store.axis == AppAxis::Music
+            && store.music_view == MusicView::Search
+        {
+            SearchSurface::Inline
+        } else {
+            return None;
+        };
+        Some(Self {
+            surface,
+            hide_shorts: store
+                .config
+                .youtube_axis_enabled
+                .then_some(store.config.hide_shorts),
+        })
+    }
+}
+
 #[derive(Default)]
-struct SearchJobs {
-    search: Option<gpui::Task<()>>,
+enum RemoteSearch<T> {
+    #[default]
+    Idle,
+    Pending,
+    Ready(T),
+    Failed,
+}
+
+impl<T> RemoteSearch<T> {
+    fn data(&self) -> Option<&T> {
+        match self {
+            Self::Ready(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    fn complete(&mut self, result: BackendResult<T>) -> bool {
+        if !matches!(self, Self::Pending) {
+            return false;
+        }
+        *self = match result {
+            Ok(data) => Self::Ready(data),
+            Err(error) => {
+                tracing::debug!(%error, "Search provider failed");
+                Self::Failed
+            }
+        };
+        true
+    }
+}
+
+enum SearchResponse {
+    Music(BackendResult<MusicSearchResults>),
+    Videos(BackendResult<Vec<VideoItem>>),
+}
+
+#[derive(Default)]
+pub(crate) struct PaletteSearch {
+    generation: u64,
+    filter: Option<Section>,
+    scope: Option<SearchScope>,
+    jobs: Option<WeakEntity<SearchJob>>,
+    selected: Option<(Action, usize)>,
+    music: RemoteSearch<MusicSearchResults>,
+    videos: RemoteSearch<Vec<VideoItem>>,
+}
+
+impl PaletteSearch {
+    fn begin(&mut self, scope: SearchScope, search_remote: bool) -> u64 {
+        self.generation += 1;
+        if !search_remote || self.scope != Some(scope) {
+            self.filter = None;
+        }
+        self.scope = Some(scope);
+        self.selected = None;
+        self.music = if search_remote {
+            RemoteSearch::Pending
+        } else {
+            RemoteSearch::Idle
+        };
+        self.videos = if search_remote && scope.hide_shorts.is_some() {
+            RemoteSearch::Pending
+        } else {
+            RemoteSearch::Idle
+        };
+        self.generation
+    }
+
+    fn apply(&mut self, response: SearchResponse) -> bool {
+        match response {
+            SearchResponse::Music(result) => self.music.complete(result),
+            SearchResponse::Videos(result) => self.videos.complete(result),
+        }
+    }
+
+    fn selected_action(&self) -> Option<&Action> {
+        self.selected.as_ref().map(|(action, _)| action)
+    }
+}
+
+#[derive(Default)]
+struct SearchJob {
+    task: Option<gpui::Task<()>>,
+}
+
+fn is_current_search(store: &AppStore, generation: u64) -> bool {
+    let search = &store.palette_search;
+    search.generation == generation && SearchScope::active(store) == search.scope
+}
+
+fn apply_search_response(store: &mut AppStore, generation: u64, response: SearchResponse) -> bool {
+    if !is_current_search(store, generation) {
+        return false;
+    }
+    store.palette_search.apply(response)
+}
+
+fn start_search(
+    store: &mut AppStore,
+    jobs: &Entity<SearchJob>,
+    scope: SearchScope,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let query = store.palette_query.clone();
+    let search_remote =
+        !query.is_empty() && parse_play_url(&query, scope.hide_shorts.is_some()).is_none();
+    let generation = store.palette_search.begin(scope, search_remote);
+    let task = search_remote.then(|| {
+        let runtime = store.runtime.clone();
+        let backend = store.server_state.backend.clone();
+        let timer = cx.background_executor().timer(Duration::from_millis(180));
+        cx.spawn(async move |view, cx| {
+            timer.await;
+            if !view
+                .update(cx, |app, _| is_current_search(&app.store, generation))
+                .unwrap_or(false)
+            {
+                return;
+            }
+
+            let mut providers = JoinSet::new();
+            let music = backend.clone();
+            let music_query = query.clone();
+            let music_job = providers.spawn_on(
+                async move {
+                    SearchResponse::Music(music.music_search(music_query, "all".into()).await)
+                },
+                &runtime,
+            );
+            if let Some(hide_shorts) = scope.hide_shorts {
+                providers.spawn_on(
+                    async move {
+                        SearchResponse::Videos(backend.youtube_search(query, hide_shorts).await)
+                    },
+                    &runtime,
+                );
+            }
+
+            while let Some(result) = providers.join_next().await {
+                let response = result.unwrap_or_else(|error| {
+                    let music_failed = error.id() == music_job.id();
+                    let error = BackendError::internal(error.to_string());
+                    if music_failed {
+                        SearchResponse::Music(Err(error))
+                    } else {
+                        SearchResponse::Videos(Err(error))
+                    }
+                });
+                let current = view.update(cx, |app, cx| {
+                    let applied = apply_search_response(&mut app.store, generation, response);
+                    if applied {
+                        cx.notify();
+                    }
+                    applied
+                });
+                if !current.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+    });
+    jobs.update(cx, |jobs, _| jobs.task = task);
 }
 
 fn input(
@@ -466,13 +740,9 @@ fn input(
     if let Some(input) = &app.store.palette_input {
         return input.clone();
     }
-    let placeholder = app.store.t(
-        "Search or paste a media URL",
-        "検索またはメディア URL を貼り付け",
-    );
+    let placeholder = app.store.tr(Text::SearchOrPaste);
     let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-    let jobs = cx.new(|_| SearchJobs::default());
-    cx.subscribe_in(&input, window, move |app, input, event, window, cx| {
+    cx.subscribe_in(&input, window, |app, input, event, window, cx| {
         let state = input.read(cx);
         if state.is_composing() {
             return;
@@ -483,68 +753,32 @@ fn input(
                 if query == app.store.palette_query {
                     return;
                 }
-                app.store.palette_query.clone_from(&query);
-                app.store.palette_selected = 0;
-                app.store.palette_music_results = None;
-                app.store.palette_yt_results.clear();
-                let mut search = None;
-                if !query.is_empty()
-                    && parse_play_url(&query, app.store.config.youtube_axis_enabled).is_none()
+                app.store.palette_query = query;
+                if let Some(scope) = SearchScope::active(&app.store)
+                    && app.store.palette_search.scope == Some(scope)
+                    && let Some(jobs) = app
+                        .store
+                        .palette_search
+                        .jobs
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
                 {
-                    let runtime = app.store.runtime.clone();
-                    let backend = app.store.server_state.backend.clone();
-                    let hide_shorts = app.store.config.hide_shorts;
-                    let videos_enabled = app.store.config.youtube_axis_enabled;
-                    let timer = cx.background_executor().timer(Duration::from_millis(180));
-                    search = Some(cx.spawn(async move |view, cx| {
-                        timer.await;
-                        let result = runtime
-                            .spawn(async move {
-                                tokio::join!(
-                                    backend.music_search(query.clone(), "all".into()),
-                                    async {
-                                        if videos_enabled {
-                                            backend
-                                                .youtube_search(query.clone(), hide_shorts)
-                                                .await
-                                                .map(Some)
-                                        } else {
-                                            Ok(None)
-                                        }
-                                    },
-                                )
-                            })
-                            .await;
-                        let _ = view.update(cx, |app, cx| {
-                            match result {
-                                Ok((music, videos)) => {
-                                    let no_remote_results = music.is_err()
-                                        && videos.as_ref().map_or(true, Option::is_none);
-                                    if no_remote_results && let Err(error) = &music {
-                                        app.store.toast("error", error.to_string());
-                                    }
-                                    app.store.palette_music_results = music.ok();
-                                    app.store.palette_yt_results =
-                                        videos.ok().flatten().unwrap_or_default();
-                                }
-                                Err(error) => app.store.toast("error", error.to_string()),
-                            }
-                            cx.notify();
-                        });
-                    }));
+                    start_search(&mut app.store, &jobs, scope, cx);
+                } else {
+                    let search = &mut app.store.palette_search;
+                    *search = PaletteSearch {
+                        generation: search.generation + 1,
+                        ..Default::default()
+                    };
                 }
-                jobs.update(cx, |jobs, _| jobs.search = search);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                let rows = rows(app);
-                if let Some(selected) =
-                    normalize_selection(Some(app.store.palette_selected), rows.len())
+                if state.value().trim() == app.store.palette_query
+                    && SearchScope::active(&app.store) == app.store.palette_search.scope
+                    && let Some(action) = app.store.palette_search.selected_action().cloned()
                 {
-                    app.store.palette_selected = selected;
-                    if let Some(row) = rows.into_iter().nth(selected) {
-                        execute(app, row.action, window, cx);
-                    }
+                    execute(app, action, window, cx);
                 }
             }
             _ => {}
@@ -579,15 +813,68 @@ fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
     );
 }
 
+fn search_status(store: &AppStore, empty: bool) -> Option<&'static str> {
+    use RemoteSearch::{Failed, Pending};
+    let search = &store.palette_search;
+    let music = if search.filter == Some(Section::Videos) {
+        &RemoteSearch::Idle
+    } else {
+        &search.music
+    };
+    let videos = if matches!(search.filter, Some(Section::Music | Section::Playlists)) {
+        &RemoteSearch::Idle
+    } else {
+        &search.videos
+    };
+    let status = match (music, videos) {
+        (Pending, Pending) => store.t("Searching…", "検索中…"),
+        (Pending, _) => store.t("Searching music…", "楽曲を検索中…"),
+        (_, Pending) => store.t("Searching YouTube…", "YouTube を検索中…"),
+        (Failed, Failed) => store.t("Search is unavailable", "現在検索できません"),
+        (Failed, _) => store.t("Music search is unavailable", "現在楽曲を検索できません"),
+        (_, Failed) => store.t(
+            "YouTube search is unavailable",
+            "現在 YouTube を検索できません",
+        ),
+        _ if empty => store.t("No matches", "一致する結果がありません"),
+        _ => return None,
+    };
+    Some(status)
+}
+
+fn scroll_to_row(scroll: &ScrollHandle, rows: &[ResultRow], index: usize) {
+    let sections = rows[..=index]
+        .chunk_by(|a, b| a.section == b.section)
+        .count();
+    scroll.scroll_to_item(index + sections);
+}
+
 fn results(
-    app: &UltraFastApp,
+    app: &mut UltraFastApp,
     scroll: &ScrollHandle,
+    active: bool,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let rows = rows(app);
-    let selected = normalize_selection(Some(app.store.palette_selected), rows.len());
-    let empty = rows.is_empty();
+    let rows = rows_for_store(&app.store);
+    let matched = selected_index(&rows, app.store.palette_search.selected_action());
+    let selected = matched.or_else(|| (!rows.is_empty()).then_some(0));
+    if active {
+        let selection = &mut app.store.palette_search.selected;
+        if let (Some(index), Some((_, previous))) = (matched, selection.as_mut()) {
+            if index != *previous {
+                scroll_to_row(scroll, &rows, index);
+                *previous = index;
+            }
+        } else {
+            if selected.is_some() {
+                scroll.scroll_to_item(0);
+            }
+            *selection = selected.map(|index| (rows[index].action.clone(), index));
+        }
+    }
+    let generation = app.store.palette_search.generation;
+    let status = search_status(&app.store, rows.is_empty());
     let mut body = div()
         .id("command-results")
         .track_scroll(scroll)
@@ -609,42 +896,142 @@ fn results(
                     .child(row.section.title(app)),
             );
         }
-        body = body.child(
-            div()
-                .id(("command-result", index))
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py(super::settings::row_padding(app))
-                .rounded_md()
-                .cursor_pointer()
-                .when(Some(index) == selected, |row| row.bg(theme.accent))
-                .hover(|row| row.bg(theme.accent))
-                .child(icon(row.icon).small())
-                .child(div().flex_1().min_w_0().truncate().child(row.title))
-                .child(
-                    div()
-                        .max_w(px(200.))
-                        .truncate()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(row.detail),
-                )
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    execute(app, row.action.clone(), window, cx)
-                })),
-        );
+        let track_id = match &row.action {
+            Action::Track(id) => Some(id.clone()),
+            _ => None,
+        };
+        let mut item = div()
+            .id(("command-result", index))
+            .flex()
+            .items_center()
+            .pr_2()
+            .rounded_md()
+            .when(Some(index) == selected, |row| row.bg(theme.accent))
+            .hover(|row| row.bg(theme.accent))
+            .child(
+                div()
+                    .id("play-result")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py(super::settings::row_padding(app))
+                    .cursor_pointer()
+                    .child(icon(row.icon).small())
+                    .child(div().flex_1().min_w_0().truncate().child(row.title))
+                    .child(
+                        div()
+                            .max_w(px(200.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(row.detail),
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if active && is_current_search(&app.store, generation) {
+                            execute(app, row.action.clone(), window, cx);
+                        }
+                    })),
+            );
+        if let Some(track_id) = track_id {
+            for (next, id, name, label) in [
+                (
+                    true,
+                    "queue-next",
+                    IconName::CornerDownRight,
+                    app.store.t("Play next", "次に再生"),
+                ),
+                (
+                    false,
+                    "queue-last",
+                    IconName::ListPlus,
+                    app.store.t("Add to end of queue", "キューの最後に追加"),
+                ),
+            ] {
+                let track_id = track_id.clone();
+                item = item.child(
+                    Button::new(id)
+                        .ghost()
+                        .xsmall()
+                        .icon(icon(name))
+                        .accessibility_label(label)
+                        .tooltip(label)
+                        .on_click(
+                            cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
+                                if active && is_current_search(&app.store, generation) {
+                                    queue_track(app, &track_id, next, cx);
+                                    if !event.is_keyboard()
+                                        && let Some(input) = &app.store.palette_input
+                                    {
+                                        input.read(cx).focus_handle(cx).focus(window, cx);
+                                    }
+                                }
+                            }),
+                        ),
+                );
+            }
+        }
+        body = body.child(item);
     }
-    body.when(empty, |body| {
+    body.when_some(status, |body, status| {
         body.child(
             div()
                 .p_4()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(app.store.t("No matches", "一致する結果がありません")),
+                .child(status),
         )
     })
+}
+
+fn filters(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Div {
+    let search = &app.store.palette_search;
+    let mut bar = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .pt_2();
+    for (id, section, label) in [
+        ("all", None, app.store.t("All", "すべて")),
+        ("songs", Some(Section::Music), app.store.t("Songs", "楽曲")),
+        (
+            "videos",
+            Some(Section::Videos),
+            app.store.t("Videos", "動画"),
+        ),
+        (
+            "lists",
+            Some(Section::Playlists),
+            app.store.t("Playlists", "プレイリスト"),
+        ),
+    ] {
+        if section == Some(Section::Videos) && !app.store.config.youtube_axis_enabled {
+            continue;
+        }
+        bar = bar.child(
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(label)
+                .when(search.filter == section, |button| button.primary())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    let search = &mut app.store.palette_search;
+                    if search.filter != section {
+                        search.filter = section;
+                        search.selected = None;
+                    }
+                    if let Some(input) = &app.store.palette_input {
+                        input.read(cx).focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    bar
 }
 
 fn search_view(
@@ -655,6 +1042,26 @@ fn search_view(
     cx: &mut Context<UltraFastApp>,
 ) -> Div {
     let show_input = !inline || !app.store.palette_open;
+    if show_input && let Some(scope) = SearchScope::active(&app.store) {
+        let key = if inline {
+            "inline-search-job"
+        } else {
+            "palette-search-job"
+        };
+        let jobs = window.use_keyed_state(key, cx, |_, _| SearchJob::default());
+        let search = &mut app.store.palette_search;
+        if search.scope != Some(scope)
+            || search
+                .jobs
+                .as_ref()
+                .is_none_or(|job| job.entity_id() != jobs.entity_id())
+        {
+            if let Some(previous) = search.jobs.replace(jobs.downgrade()) {
+                let _ = previous.update(cx, |job, _| job.task = None);
+            }
+            start_search(&mut app.store, &jobs, scope, cx);
+        }
+    }
     let paste_target = cx.entity().downgrade();
     let key_input = input.clone();
     let border = cx.theme().border;
@@ -684,22 +1091,18 @@ fn search_view(
             {
                 return;
             }
-            let rows = rows(app);
-            let count = rows.len();
             let step = match event.keystroke.key.as_str() {
                 "down" => SelectionStep::Down,
                 "up" => SelectionStep::Up,
                 _ => return,
             };
-            let Some(next) = step_selection(Some(app.store.palette_selected), count, step) else {
-                app.store.palette_selected = 0;
+            let rows = rows_for_store(&app.store);
+            let selected = selected_index(&rows, app.store.palette_search.selected_action());
+            let Some(next) = step_selection(selected, rows.len(), step) else {
                 return;
             };
-            app.store.palette_selected = next;
-            let sections = rows[..=next]
-                .chunk_by(|a, b| a.section == b.section)
-                .count();
-            keyboard_scroll.scroll_to_item(next + sections);
+            app.store.palette_search.selected = Some((rows[next].action.clone(), next));
+            scroll_to_row(&keyboard_scroll, &rows, next);
             cx.stop_propagation();
             cx.notify();
         }))
@@ -718,10 +1121,7 @@ fn search_view(
                                 .large()
                                 .prefix(icon(IconName::Search))
                                 .cleanable(true)
-                                .aria_label(app.store.t(
-                                    "Search or paste a media URL",
-                                    "検索またはメディア URL を貼り付け",
-                                ))
+                                .aria_label(app.store.tr(Text::SearchOrPaste))
                                 .on_paste(move |item, window, cx| {
                                     let Some(text) = item.text() else {
                                         return false;
@@ -753,7 +1153,17 @@ fn search_view(
                     }),
             )
         })
-        .child(results(app, &scroll, cx))
+        .when(
+            show_input
+                && !app.store.palette_query.is_empty()
+                && parse_play_url(
+                    &app.store.palette_query,
+                    app.store.config.youtube_axis_enabled,
+                )
+                .is_none(),
+            |view| view.child(filters(app, cx)),
+        )
+        .child(results(app, &scroll, show_input, cx))
 }
 
 pub fn render(
@@ -841,35 +1251,48 @@ mod tests {
     }
 
     #[test]
-    fn selection_normalizes_after_dynamic_list_shrink() {
-        let mut rows: Vec<usize> = (0..9).collect();
-        let mut selected = Some(8);
-        assert_eq!(normalize_selection(selected, rows.len()), Some(8));
+    fn selection_stays_with_the_item_when_rows_shift() {
+        let (_rt, mut store) = test_store();
+        store.palette_open = true;
+        store.config.youtube_axis_enabled = true;
+        store.palette_query = "test123".into();
+        let scope = SearchScope::active(&store).unwrap();
+        let generation = store.palette_search.begin(scope, true);
 
-        rows.truncate(3);
-        let up = step_selection(selected, rows.len(), SelectionStep::Up);
-        assert_eq!(up, Some(1));
-        assert_eq!(rows[..=up.unwrap()].len(), 2);
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            video_response()
+        ));
+        let visible = rows_for_store(&store);
+        assert_eq!(visible.len(), 1);
+        assert!(matches!(visible[0].action, Action::Video(_)));
+        store.palette_search.selected = Some((visible[0].action.clone(), 0));
 
-        let down = step_selection(selected, rows.len(), SelectionStep::Down);
-        assert_eq!(down, Some(2));
-        assert_eq!(rows[..=down.unwrap()].len(), 3);
-
-        let enter = normalize_selection(selected, rows.len());
-        assert_eq!(enter, Some(2));
-        assert_eq!(rows.get(enter.unwrap()), Some(&2));
-
-        selected = enter;
-        rows.clear();
-        assert_eq!(normalize_selection(selected, rows.len()), None);
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            music_response()
+        ));
+        let expanded = rows_for_store(&store);
+        assert_eq!(expanded.len(), 2);
+        assert!(matches!(expanded[0].action, Action::Track(_)));
+        let index = selected_index(&expanded, store.palette_search.selected_action());
+        assert_eq!(index, Some(1));
         assert_eq!(
-            step_selection(selected, rows.len(), SelectionStep::Up),
-            None
+            step_selection(index, expanded.len(), SelectionStep::Up),
+            Some(0)
         );
         assert_eq!(
-            step_selection(selected, rows.len(), SelectionStep::Down),
+            step_selection(index, expanded.len(), SelectionStep::Down),
+            Some(1)
+        );
+        assert_eq!(
+            selected_index(&expanded[..1], store.palette_search.selected_action()),
             None
         );
+        assert_eq!(step_selection(None, 1, SelectionStep::Down), Some(0));
+        assert_eq!(step_selection(None, 0, SelectionStep::Up), None);
     }
 
     fn test_store() -> (tokio::runtime::Runtime, AppStore) {
@@ -892,6 +1315,159 @@ mod tests {
         };
         let store = AppStore::new(&cfg);
         (rt, store)
+    }
+
+    fn music_response() -> SearchResponse {
+        SearchResponse::Music(Ok(MusicSearchResults {
+            tracks: vec![Track {
+                id: "song".into(),
+                title: "A song".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+
+    fn video_response() -> SearchResponse {
+        SearchResponse::Videos(Ok(vec![VideoItem {
+            id: "video".into(),
+            title: "A video".into(),
+            channel: String::new(),
+            channel_id: None,
+            channel_avatar: None,
+            duration_ms: 0,
+            view_count_text: None,
+            published_text: None,
+            thumbnail_url: String::new(),
+            description: None,
+            is_short: false,
+            chapters: Vec::new(),
+        }]))
+    }
+
+    #[test]
+    fn filters_use_live_results_without_waiting_for_the_other_provider() {
+        let (_rt, mut store) = test_store();
+        store.palette_open = true;
+        store.config.youtube_axis_enabled = true;
+        store.palette_query = "test123".into();
+        store.axis = AppAxis::YouTube;
+        let scope = SearchScope::active(&store).unwrap();
+        store.palette_search.begin(scope, true);
+        store.palette_search.filter = Some(Section::Videos);
+        store.palette_search.apply(video_response());
+        assert_eq!(search_status(&store, false), None);
+        store.palette_search.apply(music_response());
+        let filtered = rows_for_store(&store);
+        assert_eq!(filtered.len(), 1);
+        assert!(matches!(filtered[0].action, Action::Video(_)));
+        store.palette_search.filter = Some(Section::Music);
+        assert!(matches!(rows_for_store(&store)[0].action, Action::Track(_)));
+        store.palette_search.filter = None;
+        assert!(matches!(rows_for_store(&store)[0].action, Action::Video(_)));
+        store.palette_search.filter = Some(Section::Videos);
+        store.palette_search.begin(scope, true);
+        assert!(store.palette_search.filter == Some(Section::Videos));
+        store.palette_search.begin(scope, false);
+        assert!(store.palette_search.filter.is_none());
+    }
+
+    #[test]
+    fn music_appears_while_video_search_is_pending_and_survives_video_failure() {
+        use crate::i18n::Locale;
+
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.music_view = MusicView::Search;
+        store.config.youtube_axis_enabled = true;
+        store.palette_query = "test123".into();
+        let scope = SearchScope::active(&store).unwrap();
+        assert!(scope.surface == SearchSurface::Inline);
+        let generation = store.palette_search.begin(scope, true);
+        assert_eq!(search_status(&store, true), Some("Searching…"));
+
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            music_response()
+        ));
+        let rows = rows_for_store(&store);
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0].action, Action::Track(_)));
+        assert_eq!(search_status(&store, false), Some("Searching YouTube…"));
+
+        let error = SearchResponse::Videos(Err(BackendError::internal("test error")));
+        assert!(apply_search_response(&mut store, generation, error));
+        assert_eq!(rows_for_store(&store).len(), 1);
+        assert_eq!(
+            search_status(&store, false),
+            Some("YouTube search is unavailable")
+        );
+        store.locale = Locale::Ja;
+        assert_eq!(
+            search_status(&store, false),
+            Some("現在 YouTube を検索できません")
+        );
+    }
+
+    #[test]
+    fn closed_and_superseded_searches_cannot_publish_with_the_same_query() {
+        let (_rt, mut store) = test_store();
+        store.palette_open = true;
+        store.config.youtube_axis_enabled = false;
+        store.palette_query = "test123".into();
+        let scope = SearchScope::active(&store).unwrap();
+        assert!(scope.hide_shorts.is_none());
+        let before_close = store.palette_search.begin(scope, true);
+        store.palette_open = false;
+        assert!(!apply_search_response(
+            &mut store,
+            before_close,
+            music_response()
+        ));
+
+        store.palette_open = true;
+        let reopened = store.palette_search.begin(scope, true);
+        assert!(!apply_search_response(
+            &mut store,
+            before_close,
+            music_response()
+        ));
+        assert!(!apply_search_response(
+            &mut store,
+            reopened,
+            video_response()
+        ));
+        assert!(rows_for_store(&store).is_empty());
+
+        store.palette_query = "other test".into();
+        let other = store.palette_search.begin(scope, true);
+        store.palette_query = "test123".into();
+        let current = store.palette_search.begin(scope, true);
+        assert!(!apply_search_response(
+            &mut store,
+            reopened,
+            music_response()
+        ));
+        assert!(!apply_search_response(&mut store, other, music_response()));
+        assert!(apply_search_response(&mut store, current, music_response()));
+        assert_eq!(rows_for_store(&store).len(), 1);
+    }
+
+    #[test]
+    fn successful_empty_search_has_no_failure_message() {
+        let (_rt, mut store) = test_store();
+        store.locale = crate::i18n::Locale::En;
+        store.palette_open = true;
+        store.config.youtube_axis_enabled = false;
+        let scope = SearchScope::active(&store).unwrap();
+        let generation = store.palette_search.begin(scope, true);
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            SearchResponse::Music(Ok(MusicSearchResults::default())),
+        ));
+        assert_eq!(search_status(&store, true), Some("No matches"));
     }
 
     #[test]

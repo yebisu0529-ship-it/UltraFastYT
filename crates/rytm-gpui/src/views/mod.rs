@@ -53,17 +53,61 @@ pub fn yt_view(
     cinema::render(app, window, cx).into_any_element()
 }
 
-pub fn shortcuts(app: &UltraFastApp) -> impl IntoElement {
+pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoElement + use<> {
+    use gpui_component::ActiveTheme;
+    let store = &app.store;
+    let video = app.watching_video() && !store.mini_mode;
+    let mut rows = Vec::new();
+    if video {
+        rows.extend([
+            (
+                store.t("Back / forward 10 seconds", "10秒戻る・進む"),
+                "J  /  L",
+            ),
+            (store.t("Jump to 0–90%", "0〜90％の位置へ移動"), "0 – 9"),
+            (store.t("Captions", "字幕"), "C"),
+            (store.t("Theater mode", "シアターモード"), "T"),
+            (store.t("Loop this video", "この動画をリピート"), "Shift+L"),
+            (store.t("Continue in Music", "音楽で続きを聴く"), "Shift+M"),
+        ]);
+    }
+    for shortcut in crate::app::SHORTCUTS {
+        let row = match shortcut.keys {
+            "L" | "Shift+M" if video => continue,
+            "V" if !store.config.youtube_axis_enabled || video => continue,
+            "Space" => (
+                store.t("Play / pause", "再生・一時停止"),
+                if video { "Space  /  K" } else { "Space" },
+            ),
+            "Ctrl+K" => (
+                store.t("Search and commands", "検索とコマンド"),
+                store.t("Ctrl+K or /", "Ctrl+K または /"),
+            ),
+            _ => (store.tr(shortcut.label), shortcut.keys),
+        };
+        rows.push(row);
+    }
+    let muted = cx.theme().muted;
     div()
         .flex()
         .flex_col()
-        .gap_2()
-        .children(crate::app::SHORTCUTS.iter().map(|shortcut| {
+        .gap_1()
+        .text_sm()
+        .children(rows.into_iter().map(|(label, keys)| {
             div()
                 .flex()
+                .items_center()
                 .justify_between()
                 .gap_2()
-                .child(app.store.tr(shortcut.label))
-                .child(shortcut.keys)
+                .child(label)
+                .child(
+                    div()
+                        .bg(muted)
+                        .rounded_md()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .child(keys),
+                )
         }))
 }

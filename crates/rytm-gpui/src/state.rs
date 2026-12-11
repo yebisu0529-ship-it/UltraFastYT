@@ -16,6 +16,7 @@ use tokio::{runtime::Handle, sync::broadcast, task::JoinHandle};
 use crate::{
     GpuiDesktopConfig, WindowAction,
     i18n::{Locale, Text, tr_pair},
+    views::palette::PaletteSearch,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,14 @@ pub enum YtView {
     Subscriptions,
     WatchLater,
     Search,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YtSearchStatus {
+    #[default]
+    Ready,
+    Loading,
+    Failed,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -669,6 +678,8 @@ pub struct AppStore {
     pub cinema_caption_vtt: Option<String>,
     pub cinema_quality: String,
     pub cinema_search_query: String,
+    pub(crate) cinema_search_status: YtSearchStatus,
+    cinema_search_generation: u64,
     pub ai_messages: Vec<AiUiMessage>,
     pub ai_proposals: HashMap<String, ProposalUiState>,
     pub ai_busy: bool,
@@ -696,9 +707,7 @@ pub struct AppStore {
     pub lyrics_loading_for: Option<String>,
     pub last_watch_video_id: Option<String>,
     pub palette_query: String,
-    pub palette_selected: usize,
-    pub palette_music_results: Option<MusicSearchResults>,
-    pub palette_yt_results: Vec<VideoItem>,
+    pub(crate) palette_search: PaletteSearch,
     pub palette_input: Option<Entity<InputState>>,
     pub copilot_input: Option<Entity<TextareaState>>,
     pub copilot_api_key_input: Option<Entity<InputState>>,
@@ -819,6 +828,8 @@ impl AppStore {
             cinema_caption_vtt: None,
             cinema_quality: config.video_preferred_quality.clone(),
             cinema_search_query: String::new(),
+            cinema_search_status: YtSearchStatus::Ready,
+            cinema_search_generation: 0,
             ai_messages: Vec::new(),
             ai_proposals: HashMap::new(),
             ai_busy: false,
@@ -846,9 +857,7 @@ impl AppStore {
             lyrics_loading_for: None,
             last_watch_video_id: None,
             palette_query: String::new(),
-            palette_selected: 0,
-            palette_music_results: None,
-            palette_yt_results: Vec::new(),
+            palette_search: PaletteSearch::default(),
             palette_input: None,
             copilot_input: None,
             copilot_api_key_input: None,
@@ -873,6 +882,37 @@ impl AppStore {
         self.anim_phase = (self.anim_phase + dt_secs.max(0.0)) % (std::f32::consts::TAU * 100.0);
     }
 
+    pub(crate) fn begin_video_search(&mut self, query: &str) -> u64 {
+        self.cinema_search_generation = self.cinema_search_generation.wrapping_add(1);
+        self.cinema_search_query = query.to_owned();
+        self.yt_search_results.clear();
+        self.cinema_search_status = if query.is_empty() {
+            YtSearchStatus::Ready
+        } else {
+            YtSearchStatus::Loading
+        };
+        self.cinema_search_generation
+    }
+
+    pub(crate) fn finish_video_search(
+        &mut self,
+        generation: u64,
+        results: Option<Vec<VideoItem>>,
+    ) -> bool {
+        if self.cinema_search_generation != generation
+            || self.cinema_search_status != YtSearchStatus::Loading
+        {
+            return false;
+        }
+        self.cinema_search_status = if let Some(results) = results {
+            self.yt_search_results = results;
+            YtSearchStatus::Ready
+        } else {
+            YtSearchStatus::Failed
+        };
+        true
+    }
+
     pub fn is_loading_any(&self) -> bool {
         matches!(self.playback.status, PlaybackStatus::Loading)
             || self.home_loading
@@ -881,6 +921,7 @@ impl AppStore {
             || self.library_loading
             || self.yt_home_loading
             || self.yt_watch_loading
+            || self.cinema_search_status == YtSearchStatus::Loading
             || self.lyrics_loading_for.is_some()
             || self.ai_busy
     }
@@ -890,6 +931,38 @@ impl AppStore {
         self.account_popover_open = false;
         self.speed_popover_open = false;
         self.sleep_popover_open = false;
+    }
+
+    pub(crate) fn loading_indicator_visible(&self) -> bool {
+        if matches!(self.playback.status, PlaybackStatus::Loading) {
+            return true;
+        }
+        if self.mini_mode {
+            return false;
+        }
+        if self.ai_busy && self.copilot_open {
+            return true;
+        }
+        match self.axis {
+            AppAxis::Music => match self.music_view {
+                MusicView::Home => {
+                    self.home_loading
+                        && self.home.is_none()
+                        && self.playback.current_track.is_none()
+                }
+                MusicView::Explore => self.explore_loading,
+                MusicView::Discover => self.discover_loading,
+                MusicView::Library => self.library_loading,
+                MusicView::Stage => self.lyrics_loading_for.is_some(),
+                MusicView::Eq | MusicView::Search => false,
+            },
+            AppAxis::YouTube => match self.yt_view {
+                YtView::Home => self.yt_home_loading,
+                YtView::Cinema => self.yt_watch_loading,
+                YtView::Search => self.cinema_search_status == YtSearchStatus::Loading,
+                YtView::WatchLater | YtView::Subscriptions => false,
+            },
+        }
     }
 
     pub fn step_spectrum_smoothing(&mut self, dt_secs: f32) {
@@ -1314,10 +1387,11 @@ impl AppStore {
             .as_ref()
             .map(|track| track.id.as_str());
         let track_changed = prev_track_id != next_track_id;
+        let video_changed = self.playback.current_video.as_ref().map(|video| &video.id)
+            != snapshot.current_video.as_ref().map(|video| &video.id);
         let media_changed = self.playback.audio_media_id != snapshot.audio_media_id
             || track_changed
-            || self.playback.current_video.as_ref().map(|video| &video.id)
-                != snapshot.current_video.as_ref().map(|video| &video.id);
+            || video_changed;
         if track_changed
             || self
                 .waveform
@@ -1336,7 +1410,10 @@ impl AppStore {
         if media_changed {
             self.lyrics = None;
             self.lyrics_offset.reset_for_track();
-            if snapshot.axis == AppAxis::YouTube && snapshot.current_video.is_some() {
+            if video_changed
+                && snapshot.axis == AppAxis::YouTube
+                && snapshot.current_video.is_some()
+            {
                 self.yt_view = YtView::Cinema;
             }
         }
@@ -1627,7 +1704,7 @@ impl PlaybackCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::AppStore;
+    use super::{AppStore, MusicView, YtSearchStatus, YtView};
     use crate::GpuiDesktopConfig;
     use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, PlaybackStatus};
 
@@ -1664,6 +1741,55 @@ mod tests {
         assert!((store.anim_phase - 0.5).abs() < 1e-4);
         store.step_anim_phase(700.0);
         assert!(store.anim_phase >= 0.0 && store.anim_phase < std::f32::consts::TAU * 100.0);
+    }
+
+    #[test]
+    fn video_search_survives_axis_changes_and_rejects_previous_requests() {
+        let (_rt, mut store) = test_store();
+        store.axis = AppAxis::YouTube;
+        store.yt_view = YtView::Search;
+        let first = store.begin_video_search("first");
+        assert!(store.loading_indicator_visible());
+        store.axis = AppAxis::Music;
+        assert!(!store.loading_indicator_visible());
+        store.axis = AppAxis::YouTube;
+        assert!(store.loading_indicator_visible());
+        let second = store.begin_video_search("second");
+        assert!(!store.finish_video_search(first, Some(Vec::new())));
+        assert!(store.finish_video_search(second, None));
+        assert_eq!(store.cinema_search_status, YtSearchStatus::Failed);
+        let retry = store.begin_video_search("second");
+        assert!(!store.finish_video_search(second, None));
+        assert!(store.finish_video_search(retry, Some(Vec::new())));
+        assert_eq!(store.cinema_search_status, YtSearchStatus::Ready);
+        let cleared = store.begin_video_search("third");
+        store.begin_video_search("");
+        assert!(!store.finish_video_search(cleared, None));
+        assert!(!store.loading_indicator_visible());
+    }
+
+    #[test]
+    fn loading_in_the_background_does_not_animate_the_current_page() {
+        let (_rt, mut store) = test_store();
+        store.lyrics_loading_for = Some("track".into());
+        store.yt_home_loading = true;
+        store.ai_busy = true;
+        assert!(store.is_loading_any());
+        assert!(!store.loading_indicator_visible());
+        store.copilot_open = true;
+        assert!(store.loading_indicator_visible());
+        store.copilot_open = false;
+        store.music_view = MusicView::Stage;
+        assert!(store.loading_indicator_visible());
+        store.axis = AppAxis::YouTube;
+        store.yt_view = YtView::Home;
+        assert!(store.loading_indicator_visible());
+        store.yt_view = YtView::Cinema;
+        assert!(!store.loading_indicator_visible());
+        store.yt_watch_loading = true;
+        assert!(store.loading_indicator_visible());
+        store.mini_mode = true;
+        assert!(!store.loading_indicator_visible());
     }
 
     fn test_store() -> (tokio::runtime::Runtime, AppStore) {
@@ -1821,9 +1947,26 @@ mod tests {
     }
 
     #[test]
-    fn video_sync_rejects_stale_media_epoch_and_seq() {
+    fn late_audio_updates_do_not_pull_the_viewer_out_of_browse() {
         let (_rt, mut store) = test_store();
-        store.set_playback(PlaybackSnapshot {
+        let mut snapshot = video_snapshot();
+        store.set_playback(snapshot.clone());
+        assert_eq!(store.yt_view, YtView::Cinema);
+        store.yt_view = YtView::Home;
+        snapshot.audio_media_id = Some("v1".into());
+        store.set_playback(snapshot.clone());
+        assert_eq!(store.yt_view, YtView::Home);
+        snapshot.audio_media_id = None;
+        snapshot.status = PlaybackStatus::Stopped;
+        store.set_playback(snapshot.clone());
+        assert_eq!(store.yt_view, YtView::Home);
+        snapshot.current_video.as_mut().unwrap().id = "v2".into();
+        store.set_playback(snapshot);
+        assert_eq!(store.yt_view, YtView::Cinema);
+    }
+
+    fn video_snapshot() -> PlaybackSnapshot {
+        PlaybackSnapshot {
             axis: AppAxis::YouTube,
             status: PlaybackStatus::Playing,
             position_ms: 1_000,
@@ -1844,8 +1987,13 @@ mod tests {
                 chapters: Vec::new(),
             }),
             ..Default::default()
-        });
+        }
+    }
 
+    #[test]
+    fn video_sync_rejects_stale_media_epoch_and_seq() {
+        let (_rt, mut store) = test_store();
+        store.set_playback(video_snapshot());
         let mk_frame = |media_id: &str, sync_epoch: u64, seq: u64, media_pts_ms: u64| {
             rytm_core::WsEvent::VideoSync(rytm_core::VideoSyncFrame {
                 media_id: media_id.into(),

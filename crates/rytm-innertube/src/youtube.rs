@@ -45,7 +45,7 @@ pub struct YouTubeClient {
 
 /// Curated fallback search sections when `FEwhat_to_watch` and `FEtrending`
 /// return no items (e.g., signed-out `feedNudgeRenderer` responses).
-const HOME_FALLBACK_QUERIES: &[(&str, &str)] = &[
+const HOME_FALLBACK_QUERIES: [(&str, &str); 3] = [
     ("Music Live & 4K", "music live concert 4K"),
     ("Acoustic Sessions", "acoustic session"),
     ("Tech Documentaries", "tech documentary"),
@@ -228,8 +228,12 @@ impl YouTubeClient {
 
         let mut sections = Vec::new();
         let mut last_err = None;
-        for &(section_title, query) in HOME_FALLBACK_QUERIES {
-            match self.search_videos(query, hide_shorts).await {
+        let queries = HOME_FALLBACK_QUERIES;
+        let [live, acoustic, tech] =
+            queries.map(|(_, query)| self.search_videos(query, hide_shorts));
+        let (live, acoustic, tech) = tokio::join!(live, acoustic, tech);
+        for ((section_title, _), result) in queries.into_iter().zip([live, acoustic, tech]) {
+            match result {
                 Ok(items) => {
                     let mut filtered = filter_shorts(items, hide_shorts);
                     filtered.truncate(20);
@@ -2132,6 +2136,7 @@ fn xml_unescape(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
 
     #[test]
     fn parses_description_chapters() {

@@ -18,6 +18,9 @@ use rytm_core::{SponsorSegment, VideoFormatInfo, VideoStreamCatalog};
 use url::Url;
 
 const RESEEK_MS: u64 = 450;
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const NO_VIDEO_DECODER: &str =
+    "Install libmpv or an FFmpeg build with HTTP input to enable native video playback.";
 const FRAME_TOLERANCE_MS: u64 = 35;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +81,14 @@ pub trait NativeVideoEngine {
 
     fn status(&self) -> Option<&str> {
         None
+    }
+
+    fn needs_frame_poll(&self) -> bool {
+        false
+    }
+
+    fn viewport_hidden(&self) -> bool {
+        false
     }
 }
 
@@ -460,11 +471,19 @@ impl HybridVideoEngine {
         if self.ffmpeg.is_some() {
             return;
         }
-        if let FfmpegProbeState::Ready(Some(path)) = &*self.ffmpeg_probe.lock() {
-            self.ffmpeg = Some(FfmpegFrameBackend::new(path.clone()));
-            if self.active == Some(VideoBackendKind::Stub) {
-                self.active = Some(VideoBackendKind::FfmpegNative);
+        match &*self.ffmpeg_probe.lock() {
+            FfmpegProbeState::Ready(Some(path)) => {
+                self.ffmpeg = Some(FfmpegFrameBackend::new(path.clone()));
+                if self.active == Some(VideoBackendKind::Stub) {
+                    self.active = Some(VideoBackendKind::FfmpegNative);
+                }
             }
+            FfmpegProbeState::Ready(None)
+                if self.active == Some(VideoBackendKind::Stub) && self.source.is_some() =>
+            {
+                self.status = Some(NO_VIDEO_DECODER)
+            }
+            _ => {}
         }
     }
 
@@ -631,9 +650,7 @@ impl NativeVideoEngine for HybridVideoEngine {
                 self.status = Some("Detecting native video decoder…");
                 return Ok(());
             }
-            bail!(
-                "Install libmpv or an FFmpeg build with HTTP input to enable native video playback."
-            );
+            bail!(NO_VIDEO_DECODER);
         }
         let format = select_video_format_for_quality(&streams.formats, quality)
             .ok_or_else(|| anyhow::anyhow!("No playable video formats are available."))?;
@@ -693,6 +710,15 @@ impl NativeVideoEngine for HybridVideoEngine {
         }
         if self.active == Some(VideoBackendKind::Mpv) {
             self.present(window, false);
+        } else if self.viewport_hidden() {
+            if let Some(engine) = &mut self.ffmpeg {
+                engine.resize_pending = false;
+                engine.standby = None;
+                engine.standby_pending = None;
+            }
+        } else if let (Some(source), Some(engine)) = (&self.source, &mut self.ffmpeg) {
+            let dims = decode_size(&source.format, bounds, window.scale_factor());
+            engine.resize_pending = engine.needs_resize(engine.target_dimensions(dims));
         }
     }
 
@@ -740,6 +766,30 @@ impl NativeVideoEngine for HybridVideoEngine {
 
     fn status(&self) -> Option<&str> {
         self.status
+    }
+
+    fn viewport_hidden(&self) -> bool {
+        self.viewport.is_some_and(|bounds| {
+            bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO
+        })
+    }
+
+    fn needs_frame_poll(&self) -> bool {
+        self.source.is_some()
+            && !self.viewport_hidden()
+            && match self.active {
+                Some(VideoBackendKind::FfmpegNative) => {
+                    self.ffmpeg.as_ref().is_some_and(|engine| {
+                        !engine.failed
+                            && (engine.current.is_none()
+                                || engine.standby.is_some()
+                                || engine.resize_pending
+                                || engine.restart)
+                    })
+                }
+                Some(VideoBackendKind::Mpv) => self.status.is_some(),
+                _ => self.status == Some("Detecting native video decoder…"),
+            }
     }
 }
 
@@ -1010,6 +1060,31 @@ struct Decoder {
 }
 
 impl Decoder {
+    fn try_frame(&mut self, now: Instant) -> Option<RawFrame> {
+        let rx = self.receiver.as_ref()?;
+        loop {
+            match rx.try_recv() {
+                Ok(frame) if frame.session_id == self.session_id => {
+                    self.first_frame_at.get_or_insert(now);
+                    return Some(frame);
+                }
+                Ok(_) => continue,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if self.first_frame_at.is_none()
+                        && now.saturating_duration_since(self.started) >= FIRST_FRAME_TIMEOUT
+                    {
+                        self.exhausted = true;
+                    }
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.exhausted = true;
+                    return None;
+                }
+            }
+        }
+    }
+
     fn start(
         binary: &Path,
         source: &Source,
@@ -1053,7 +1128,7 @@ impl Decoder {
             "-rw_timeout",
             "10000000",
             "-multiple_requests",
-            "1",
+            "0",
         ]);
         if source.url.scheme() == "https" {
             command.args(["-tls_verify", "1"]);
@@ -1184,6 +1259,8 @@ struct FfmpegFrameBackend {
     pending: Option<RawFrame>,
     standby: Option<Decoder>,
     standby_pending: Option<RawFrame>,
+    failed_resize: Option<(u32, u32)>,
+    resize_pending: bool,
     current: Option<VideoFrame>,
     retired: Vec<Arc<RenderImage>>,
     restart: bool,
@@ -1202,6 +1279,8 @@ impl FfmpegFrameBackend {
             pending: None,
             standby: None,
             standby_pending: None,
+            failed_resize: None,
+            resize_pending: false,
             current: None,
             retired: Vec::new(),
             restart: false,
@@ -1224,6 +1303,8 @@ impl FfmpegFrameBackend {
         self.pending = None;
         self.standby = None;
         self.standby_pending = None;
+        self.failed_resize = None;
+        self.resize_pending = false;
         if let Some(frame) = self.current.take() {
             self.retired.push(frame.image);
         }
@@ -1238,30 +1319,31 @@ impl FfmpegFrameBackend {
         self.failed = false;
     }
 
+    fn target_dimensions(&self, dimensions: (u32, u32)) -> (u32, u32) {
+        if self.downscale_fallback {
+            cap_dimensions_720p(dimensions)
+        } else {
+            dimensions
+        }
+    }
+
+    fn needs_resize(&self, target: (u32, u32)) -> bool {
+        self.failed_resize != Some(target)
+            && self.decoder.as_ref().is_some_and(|decoder| {
+                let (width, height) = decoder.dimensions;
+                width.abs_diff(target.0) >= 128 || height.abs_diff(target.1) >= 128
+            })
+    }
+
     fn poll_standby(&mut self, now: Instant) {
         let Some(standby) = self.standby.as_mut() else {
             return;
         };
-        if self.standby_pending.is_none()
-            && let Some(rx) = standby.receiver.as_ref()
-        {
-            loop {
-                match rx.try_recv() {
-                    Ok(frame) if frame.session_id == standby.session_id => {
-                        standby.first_frame_at.get_or_insert(now);
-                        self.standby_pending = Some(frame);
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        standby.exhausted = true;
-                        break;
-                    }
-                }
-            }
+        if self.standby_pending.is_none() {
+            self.standby_pending = standby.try_frame(now);
         }
         if standby.exhausted && standby.first_frame_at.is_none() {
+            self.failed_resize = Some(standby.dimensions);
             self.standby = None;
             self.standby_pending = None;
         }
@@ -1290,6 +1372,7 @@ impl FfmpegFrameBackend {
             self.last_clock = Some((now, position));
         }
         if self.restart || jump {
+            self.failed_resize = None;
             self.decoder = None;
             self.pending = None;
             self.standby = None;
@@ -1306,11 +1389,18 @@ impl FfmpegFrameBackend {
         if self.failed {
             bail!("FFmpeg failed to open the video stream");
         }
-        let target_dims = if self.downscale_fallback {
-            cap_dimensions_720p(dimensions)
-        } else {
-            dimensions
-        };
+        let target_dims = self.target_dimensions(dimensions);
+        if self.failed_resize != Some(target_dims) {
+            self.failed_resize = None;
+        }
+        if self
+            .standby
+            .as_ref()
+            .is_some_and(|s| s.dimensions != target_dims)
+        {
+            self.standby = None;
+            self.standby_pending = None;
+        }
         self.poll_standby(now);
 
         if self.decoder.is_none() {
@@ -1326,21 +1416,20 @@ impl FfmpegFrameBackend {
                     }
                 }
             }
-        } else if let Some(decoder) = self.decoder.as_ref() {
-            let (width, height) = decoder.dimensions;
-            let resized = decoder.started.elapsed() >= Duration::from_millis(350)
-                && (width.abs_diff(target_dims.0) >= 128 || height.abs_diff(target_dims.1) >= 128);
-            if resized
-                && self
-                    .standby
-                    .as_ref()
-                    .is_none_or(|s| s.dimensions != target_dims)
-            {
-                self.standby_pending = None;
-                self.standby =
-                    Decoder::start(&self.binary, source, target_dims, position, self.hardware).ok();
-                self.poll_standby(now);
+        } else if self.needs_resize(target_dims)
+            && self.standby.is_none()
+            && self
+                .decoder
+                .as_ref()
+                .is_some_and(|decoder| decoder.started.elapsed() >= Duration::from_millis(350))
+        {
+            self.standby_pending = None;
+            self.standby =
+                Decoder::start(&self.binary, source, target_dims, position, self.hardware).ok();
+            if self.standby.is_none() {
+                self.failed_resize = Some(target_dims);
             }
+            self.poll_standby(now);
         }
 
         if self
@@ -1373,23 +1462,10 @@ impl FfmpegFrameBackend {
         let mut candidate = None;
         for _ in 0..32 {
             if self.pending.is_none() {
-                match decoder
-                    .receiver
-                    .as_ref()
-                    .expect("active frame reader")
-                    .try_recv()
-                {
-                    Ok(frame) if frame.session_id == decoder.session_id => {
-                        decoder.first_frame_at.get_or_insert(now);
-                        self.pending = Some(frame);
-                    }
-                    Ok(_) => continue,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        decoder.exhausted = true;
-                        break;
-                    }
-                }
+                let Some(frame) = decoder.try_frame(now) else {
+                    break;
+                };
+                self.pending = Some(frame);
             }
             let frame_pts = self.pending.as_ref().expect("pending frame").pts_ms;
             if frame_pts > position {
@@ -1399,6 +1475,8 @@ impl FfmpegFrameBackend {
         }
         if decoder.exhausted && decoder.first_frame_at.is_none() {
             self.decoder = None;
+            self.standby = None;
+            self.standby_pending = None;
             if self.hardware {
                 self.hardware = false;
                 return Ok(false);
@@ -2851,9 +2929,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn set_speed_matches_core_playback_rate_clamp() {
-        let mut engine = HybridVideoEngine {
+    fn test_engine() -> HybridVideoEngine {
+        HybridVideoEngine {
             mpv: None,
             ffmpeg: None,
             ffmpeg_probe: Arc::new(Mutex::new(FfmpegProbeState::Ready(None))),
@@ -2865,7 +2942,12 @@ mod tests {
             playing: false,
             speed: 1.0,
             viewport: None,
-        };
+        }
+    }
+
+    #[test]
+    fn set_speed_matches_core_playback_rate_clamp() {
+        let mut engine = test_engine();
         engine.set_speed(0.1);
         assert_eq!(engine.speed, 0.25);
         engine.set_speed(0.25);
@@ -2880,6 +2962,112 @@ mod tests {
         assert_eq!(engine.speed, 1.0);
         engine.set_speed(f32::INFINITY);
         assert_eq!(engine.speed, 1.0);
+    }
+
+    #[test]
+    fn covered_video_suspends_frame_polling_until_the_viewport_returns() {
+        let mut engine = test_engine();
+        engine.active = Some(VideoBackendKind::FfmpegNative);
+        engine.source = Some(Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 24, false),
+        });
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        backend.resize_pending = true;
+        engine.ffmpeg = Some(backend);
+        for (width, height, poll) in [
+            (970., 544., true),
+            (0., 0., false),
+            (970., 0., false),
+            (970., 544., true),
+        ] {
+            engine.viewport = Some(Bounds::new(
+                gpui::Point::default(),
+                gpui::size(gpui::px(width), gpui::px(height)),
+            ));
+            assert_eq!(engine.needs_frame_poll(), poll);
+        }
+    }
+
+    #[test]
+    fn unsuccessful_decoder_discovery_stops_waiting_even_with_a_pending_video() {
+        let mut engine = test_engine();
+        engine.active = Some(VideoBackendKind::Stub);
+        engine.status = Some("Detecting native video decoder…");
+        engine.source = Some(Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 24, false),
+        });
+        assert!(engine.needs_frame_poll());
+        engine.adopt_probed_ffmpeg();
+        assert!(!engine.needs_frame_poll());
+        assert_eq!(engine.status(), Some(NO_VIDEO_DECODER));
+    }
+
+    fn test_decoder(started: Instant, dimensions: (u32, u32)) -> (mpsc::Sender<RawFrame>, Decoder) {
+        let (tx, rx) = mpsc::channel();
+        (
+            tx,
+            Decoder {
+                session_id: 8,
+                child: None,
+                receiver: Some(rx),
+                reader: None,
+                dimensions,
+                started,
+                first_frame_at: None,
+                exhausted: false,
+            },
+        )
+    }
+
+    #[test]
+    fn first_frame_deadline_checks_queued_frames_before_timing_out() {
+        let start = Instant::now();
+        let deadline = start + FIRST_FRAME_TIMEOUT;
+        let (_tx, mut stuck) = test_decoder(start, (192, 108));
+        assert!(
+            stuck
+                .try_frame(deadline - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(!stuck.exhausted);
+        assert!(stuck.try_frame(deadline).is_none());
+        assert!(stuck.exhausted);
+
+        let (tx, mut decoder) = test_decoder(start, (192, 108));
+        for session_id in [7, 8] {
+            tx.send(RawFrame {
+                session_id,
+                pts_ms: 100_680,
+                pixels: vec![],
+            })
+            .unwrap();
+        }
+        assert_eq!(decoder.try_frame(deadline).unwrap().session_id, 8);
+        assert!(decoder.try_frame(deadline + FIRST_FRAME_TIMEOUT).is_none());
+        assert!(!decoder.exhausted);
+    }
+
+    #[test]
+    fn stalled_resize_preserves_playback_without_spawning_the_same_decoder_again() {
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        let start = Instant::now();
+        let target = (970, 544);
+        let (_tx, playing) = test_decoder(start, (746, 418));
+        backend.decoder = Some(playing);
+        assert!(backend.needs_resize(target));
+        let (_tx2, larger) = test_decoder(start, target);
+        backend.standby = Some(larger);
+        backend.poll_standby(start + FIRST_FRAME_TIMEOUT);
+        assert!(backend.standby.is_none());
+        assert!(backend.decoder.is_some());
+        assert!(!backend.needs_resize(target));
+        assert!(backend.needs_resize((1280, 720)));
+        backend.stop(None);
+        assert!(backend.failed_resize.is_none());
     }
 
     #[test]
@@ -3079,6 +3267,10 @@ mod tests {
                         if request.read_line(&mut line)? == 0 {
                             break;
                         }
+                        assert!(
+                            !line.trim().eq_ignore_ascii_case("Connection: keep-alive"),
+                            "a seek must not wait for the preceding response body to drain"
+                        );
                         if let Some((value, _)) = line
                             .to_ascii_lowercase()
                             .strip_prefix("range: bytes=")

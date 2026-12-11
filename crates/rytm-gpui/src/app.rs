@@ -394,6 +394,7 @@ pub struct UltraFastApp {
     pub(crate) tasks: Vec<gpui::Task<()>>,
     normal_size: Size<Pixels>,
     applied_palette: RytmThemePalette,
+    refresh_search_labels: bool,
     artwork_cache: Entity<BoundedImageCache>,
     pub(crate) queue_scroll: gpui::UniformListScrollHandle,
     pub(crate) queue_scroll_target: Option<usize>,
@@ -645,6 +646,7 @@ impl UltraFastApp {
             tasks: Vec::new(),
             normal_size: initial_normal_size(&cfg.initial_config),
             applied_palette,
+            refresh_search_labels: false,
             artwork_cache,
             queue_scroll: gpui::UniformListScrollHandle::new(),
             queue_scroll_target: None,
@@ -708,14 +710,16 @@ impl UltraFastApp {
         app
     }
 
-    fn is_cinema_buffering(&self) -> bool {
+    pub(crate) fn watching_video(&self) -> bool {
         self.store.axis == AppAxis::YouTube
             && self.store.yt_view == YtView::Cinema
             && self.store.playback.current_video.is_some()
-            && !self.store.cinema_audio_only
-            && !matches!(self.store.playback.status, PlaybackStatus::Error(_))
-            && self.video_engine.current_frame().is_none()
-            && self.video_engine.backend_kind() != crate::video::VideoBackendKind::Mpv
+    }
+
+    pub(crate) fn show_sidebar(&self) -> bool {
+        !(self.store.fullscreen
+            || self.store.focus_mode
+            || (self.watching_video() && self.store.cinema_theater))
     }
 
     pub(crate) fn is_effectively_visible(&self) -> bool {
@@ -731,11 +735,15 @@ impl UltraFastApp {
         let music_visual_surface = music_axis
             && !mini_mode
             && matches!(self.store.music_view, MusicView::Stage | MusicView::Eq);
-        let cinema_active =
-            self.store.axis == AppAxis::YouTube && self.store.yt_view == YtView::Cinema;
+        let cinema_active = self.watching_video()
+            && !self.store.cinema_audio_only
+            && !mini_mode
+            && self.video_engine.is_loaded()
+            && !self.video_engine.viewport_hidden()
+            && self.video_engine.status().is_none();
         let visualizer_active =
             self.store.visualizer_mode != VisualizerMode::Off || self.store.music_view == MusicView::Eq;
-        let loading_anim = self.store.is_loading_any() || self.is_cinema_buffering();
+        let loading_anim = !reduce_motion && self.store.loading_indicator_visible();
         let cover_flow_anim = self.store.cover_flow_animating
             && music_axis
             && self.store.music_view == MusicView::Stage
@@ -756,7 +764,6 @@ impl UltraFastApp {
     }
 
     fn start_visual_ticker(&mut self, cx: &mut Context<Self>) {
-        let runtime = self.store.runtime.clone();
         self.tasks.push(cx.spawn(async move |view, cx| {
             let mut last_tick = std::time::Instant::now();
             loop {
@@ -769,10 +776,9 @@ impl UltraFastApp {
                     })
                     .unwrap_or(350_u64);
 
-                let sleeper = runtime.spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                });
-                let _ = sleeper.await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
                 let dt = last_tick.elapsed().as_secs_f32().clamp(0.0, 0.25);
                 last_tick = std::time::Instant::now();
 
@@ -965,6 +971,31 @@ impl UltraFastApp {
             IconName::CircleUser,
             ControlAction::Auth(signed_in),
         )
+    }
+
+    pub(crate) fn open_current_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.store.config.youtube_axis_enabled {
+            return;
+        }
+        let playback = &self.store.playback;
+        if playback.video_mode.is_none()
+            && let Some(track) = &playback.current_track
+            && track.source != rytm_core::MediaSource::Local
+        {
+            let id = track.id.clone();
+            self.run_backend(
+                move |backend| async move { backend.handoff(AppAxis::YouTube, Some(id), None).await },
+                |app, snapshot, _| {
+                    app.store.set_playback(snapshot);
+                    if app.store.axis == AppAxis::YouTube {
+                        app.store.yt_view = YtView::Cinema;
+                    }
+                },
+                cx,
+            );
+        } else {
+            self.dispatch(ControlAction::YouTube(YtView::Cinema), window, cx);
+        }
     }
 
     pub fn dispatch(&mut self, action: ControlAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -1598,6 +1629,10 @@ impl UltraFastApp {
             } else if !input_focused && window.is_fullscreen() {
                 self.dispatch(ControlAction::CloseOverlay, window, cx);
                 cx.stop_propagation();
+            } else if !input_focused && self.watching_video() && self.store.cinema_theater {
+                self.store.cinema_theater = false;
+                cx.notify();
+                cx.stop_propagation();
             } else if !input_focused && self.store.focus_mode {
                 self.store.focus_mode = false;
                 cx.notify();
@@ -1657,6 +1692,24 @@ impl UltraFastApp {
                 },
             )
         };
+        if modifier == Modifier::None && key_name == "/" && self.overlay().is_none() {
+            if !event.is_held {
+                self.dispatch(ControlAction::Toggle(Overlay::Palette), window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if modifier != Modifier::Control && views::cinema::handle_watch_key(self, event, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if key_name == "v" && modifier == Modifier::None && self.overlay().is_none() {
+            if !event.is_held {
+                self.open_current_video(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some(shortcut) = SHORTCUTS
             .iter()
             .find(|item| item.key == key_name && item.modifier == modifier)
@@ -1970,10 +2023,14 @@ impl UltraFastApp {
         }
         if self.store.mini_mode {
             controls.push(MINI_CONTROL);
-        } else if !self.store.fullscreen && !self.store.focus_mode {
+        } else if self.show_sidebar() {
             controls.extend(self.sidebar_controls());
         }
-        controls.extend(self.dock_controls());
+        if self.watching_video() && !self.store.mini_mode {
+            controls.push(self.dock_controls()[1]);
+        } else {
+            controls.extend(self.dock_controls());
+        }
         controls
     }
 
@@ -2031,7 +2088,12 @@ impl UltraFastApp {
     }
 
     pub fn apply_config(&mut self, config: rytm_core::AppConfig, cx: &mut Context<Self>) {
+        let locale = self.store.locale;
         self.store.set_config(config);
+        if self.store.locale != locale {
+            self.refresh_search_labels = true;
+            self.last_ui_controls = None;
+        }
         let effective = self.store.effective_waveform_fx(cx.reduce_motion());
         self.store.waveform_frame.fx_mode = effective;
         if effective == WaveformFxMode::Off {
@@ -2100,6 +2162,18 @@ impl UltraFastApp {
 
 impl Render for UltraFastApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refresh_search_labels) {
+            for (input, label) in [
+                (&self.store.palette_input, Text::SearchOrPaste),
+                (&self.store.cinema_search_input, Text::SearchYouTube),
+            ] {
+                if let Some(input) = input {
+                    input.update(cx, |input, cx| {
+                        input.set_placeholder(self.store.tr(label), window, cx);
+                    });
+                }
+            }
+        }
         self.artwork_cache
             .update(cx, |cache, _| cache.begin_frame());
         self.store.fullscreen = window.is_fullscreen();
@@ -2164,7 +2238,7 @@ impl Render for UltraFastApp {
                                     )),
                             )
                         })
-                        .when(!self.store.fullscreen && !self.store.focus_mode, |view| {
+                        .when(self.show_sidebar(), |view| {
                             view.child(sidebar::render(self, window, cx))
                         })
                         .child(
@@ -2180,9 +2254,10 @@ impl Render for UltraFastApp {
                         )
                         .when_some(copilot_drawer, |view, drawer| view.child(drawer)),
                 )
-                .when(!self.store.fullscreen && !self.store.focus_mode, |view| {
-                    view.child(dock::render(self, window, cx))
-                });
+                .when(
+                    !self.store.fullscreen && !self.store.focus_mode && !self.watching_video(),
+                    |view| view.child(dock::render(self, window, cx)),
+                );
         }
         if let Some(overlay) = self.overlay() {
             match overlay {
@@ -2199,7 +2274,7 @@ impl Render for UltraFastApp {
                 }
                 Overlay::Shortcuts => {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
-                    let body = views::shortcuts(self).into_any_element();
+                    let body = views::shortcuts(self, cx).into_any_element();
                     let shortcut_title = self.store.tr(Text::Shortcuts);
                     let border_c = cx.theme().border;
                     let popover_c = cx.theme().popover;
@@ -2223,7 +2298,8 @@ impl Render for UltraFastApp {
                                     .id("shortcuts-modal")
                                     .w(px(460.0))
                                     .max_w_full()
-                                    .max_h(px(560.0))
+                                    .max_h(px((f32::from(window.viewport_size().height) - 48.0)
+                                        .clamp(160.0, 680.0)))
                                     .overflow_y_scroll()
                                     .p_5()
                                     .rounded(px(self.applied_palette.radius_large as f32))

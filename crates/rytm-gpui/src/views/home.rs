@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gpui::{
     BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
@@ -100,6 +102,9 @@ fn format_duration(ms: u64) -> String {
 }
 
 fn fetch_home(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    if app.store.home_loading {
+        return;
+    }
     app.store.home_loading = true;
     app.run_backend(
         |backend| async move { Ok(backend.music_home().await.map_err(|e| e.to_string())) },
@@ -107,9 +112,13 @@ fn fetch_home(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
             app.store.home_loading = false;
             match outcome {
                 Ok(data) => app.store.home = Some(data),
-                Err(error) => {
-                    app.store.home = Some(MusicHomeData::default());
-                    app.store.toast("error", error);
+                Err(_) => {
+                    app.store.home.get_or_insert_with(MusicHomeData::default);
+                    let message = app.store.t(
+                        "Couldn't refresh Home. Try again later.",
+                        "ホームを更新できませんでした。時間をおいてもう一度お試しください。",
+                    );
+                    app.store.toast("error", message);
                 }
             }
         },
@@ -123,6 +132,23 @@ fn hero_transport(current: Option<&PlaybackStatus>) -> Option<PlaybackCommand> {
         PlaybackStatus::Paused | PlaybackStatus::Stopped | PlaybackStatus::Error(_) => {
             PlaybackCommand::Play
         }
+    })
+}
+
+fn resume_time(status: Option<&PlaybackStatus>, position: u64, duration: u64) -> Option<String> {
+    if !matches!(
+        status,
+        Some(PlaybackStatus::Stopped | PlaybackStatus::Paused)
+    ) || position < 1_000
+        || (duration != 0 && position >= duration)
+    {
+        return None;
+    }
+    let elapsed = format_duration(position);
+    Some(if duration == 0 {
+        elapsed
+    } else {
+        format!("{elapsed} / {}", format_duration(duration))
     })
 }
 
@@ -272,6 +298,7 @@ fn render_quick_pick_row(
     let title = track.title.clone();
     let artist = track.artist.clone();
     let dur = format_duration(track.duration_ms);
+    let track = Rc::new(track);
     let t_play = track.clone();
     let t_next = track.clone();
     let t_queue = track.clone();
@@ -301,7 +328,7 @@ fn render_quick_pick_row(
         .cursor_pointer()
         .hover(|s| s.bg(bg_hover))
         .on_click(cx.listener(move |app, _, _, cx| {
-            play_track(app, t_play.clone(), cx);
+            play_track(app, (*t_play).clone(), cx);
         }))
         .when(is_current, |row| {
             row.child(
@@ -396,7 +423,8 @@ fn render_quick_pick_row(
                         .hover(|s| s.bg(bg_well).text_color(fg))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            play_next_track(app, t_next.clone(), cx);
+                            cx.stop_propagation();
+                            play_next_track(app, (*t_next).clone(), cx);
                         }))
                         .child(icon(IconName::CornerDownRight).size(px(12.0))),
                 )
@@ -413,7 +441,8 @@ fn render_quick_pick_row(
                         .hover(|s| s.bg(bg_well).text_color(fg))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            enqueue_track(app, t_queue.clone(), cx);
+                            cx.stop_propagation();
+                            enqueue_track(app, (*t_queue).clone(), cx);
                         }))
                         .child(icon(IconName::ListPlus).size(px(12.0))),
                 )
@@ -430,7 +459,8 @@ fn render_quick_pick_row(
                         .hover(|s| s.bg(bg_well).text_color(accent))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            toggle_like_track(app, t_like.clone(), cx);
+                            cx.stop_propagation();
+                            toggle_like_track(app, (*t_like).clone(), cx);
                         }))
                         .child(icon(IconName::Heart).size(px(12.0))),
                 ),
@@ -463,6 +493,7 @@ fn render_track_card(
     let title = track.title.clone();
     let artist = track.artist.clone();
     let dur = format_duration(track.duration_ms);
+    let track = Rc::new(track);
     let t_play = track.clone();
     let t_next = track.clone();
     let t_queue = track.clone();
@@ -493,7 +524,7 @@ fn render_track_card(
                 .shadow(vec![card_hover_shadow(dark)])
         })
         .on_click(cx.listener(move |app, _, _, cx| {
-            play_track(app, t_play.clone(), cx);
+            play_track(app, (*t_play).clone(), cx);
         }))
         .child(
             div()
@@ -623,7 +654,8 @@ fn render_track_card(
                                     cx.stop_propagation()
                                 })
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    play_next_track(app, t_next.clone(), cx);
+                                    cx.stop_propagation();
+                                    play_next_track(app, (*t_next).clone(), cx);
                                 }))
                                 .child(icon(IconName::CornerDownRight).size(px(11.0))),
                         )
@@ -644,7 +676,8 @@ fn render_track_card(
                                     cx.stop_propagation()
                                 })
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    enqueue_track(app, t_queue.clone(), cx);
+                                    cx.stop_propagation();
+                                    enqueue_track(app, (*t_queue).clone(), cx);
                                 }))
                                 .child(icon(IconName::ListPlus).size(px(11.0))),
                         )
@@ -665,7 +698,8 @@ fn render_track_card(
                                     cx.stop_propagation()
                                 })
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    toggle_like_track(app, t_like.clone(), cx);
+                                    cx.stop_propagation();
+                                    toggle_like_track(app, (*t_like).clone(), cx);
                                 }))
                                 .child(icon(IconName::Heart).size(px(11.0))),
                         ),
@@ -799,8 +833,8 @@ pub fn render(
     let ambient_primary = art_color(&app.store.playback.palette.ambient_primary, palette.accent);
 
     let loading = app.store.home_loading;
-    let home = app.store.home.clone();
-    let yt_home = app.store.yt_home.clone();
+    let home = app.store.home.as_ref();
+    let yt_home = app.store.yt_home.as_ref();
     let current_track = app.store.playback.current_track.as_ref();
     let current_id = current_track.map(|t| t.id.as_str());
     let current_status = current_track.map(|_| &app.store.playback.status);
@@ -866,7 +900,11 @@ pub fn render(
                     }
                 }))
                 .child(icon(IconName::RefreshCw).size(px(13.0)))
-                .child(app.store.t("Refresh", "更新")),
+                .child(if loading {
+                    app.store.t("Refreshing…", "更新中…")
+                } else {
+                    app.store.t("Refresh", "更新")
+                }),
         );
 
     let mut content = div()
@@ -970,7 +1008,8 @@ pub fn render(
         return content.child(skeleton_bento);
     }
 
-    let data = home.unwrap_or_default();
+    let empty = MusicHomeData::default();
+    let data = home.unwrap_or(&empty);
     let is_empty = data.quick_picks.is_empty()
         && data.sections.is_empty()
         && data.featured_playlists.is_empty();
@@ -994,8 +1033,8 @@ pub fn render(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .child(app.store.t(
-                            "No music home feed available yet",
-                            "音楽ホームフィードを取得できませんでした",
+                            "Couldn't load recommendations",
+                            "おすすめを読み込めませんでした",
                         )),
                 )
                 .child(
@@ -1022,11 +1061,10 @@ pub fn render(
                 ),
         );
     } else {
-        // Studio Bento Hero: Featured/Current Track + Quick Picks Grid
         let hero_track = current_track
             .cloned()
             .or_else(|| data.quick_picks.first().cloned())
-            .or_else(|| data.sections.first().and_then(|s| s.items.first().cloned()));
+            .or_else(|| data.sections.iter().find_map(|s| s.items.first().cloned()));
         let transport = hero_transport(current_status);
         let available = f32::from(window.viewport_size().width)
             - crate::components::sidebar::SIDEBAR_WIDTH
@@ -1059,6 +1097,11 @@ pub fn render(
                 let album = track.album.clone().unwrap_or_default();
                 let play_t = track.clone();
                 let queue_t = track;
+                let elapsed = resume_time(
+                    current_status,
+                    app.store.playback.position_ms,
+                    app.store.playback.duration_ms,
+                );
                 let (badge_text, play_label) = match current_status {
                     Some(PlaybackStatus::Playing) => (
                         app.store.t("Now playing", "再生中"),
@@ -1071,6 +1114,10 @@ pub fn render(
                     Some(PlaybackStatus::Loading) => (
                         app.store.t("Loading", "読み込み中"),
                         app.store.t("Pause", "一時停止"),
+                    ),
+                    Some(PlaybackStatus::Stopped) if elapsed.is_some() => (
+                        app.store.t("Continue listening", "前回の続き"),
+                        app.store.t("Resume", "再開"),
                     ),
                     Some(PlaybackStatus::Stopped) => (
                         app.store.t("In queue", "再生待ち"),
@@ -1155,6 +1202,9 @@ pub fn render(
                                         .text_color(accent)
                                         .child(badge_text),
                                 )
+                                .when_some(elapsed, |row, time| {
+                                    row.child(div().text_xs().text_color(fg_sec).child(time))
+                                })
                                 .when_some(active_pill, |row, pill| {
                                     row.child(render_active_waveform_pill(
                                         "home-hero-wf-pill",
@@ -1559,6 +1609,27 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_time_is_only_shown_for_an_unfinished_current_song() {
+        for status in [PlaybackStatus::Stopped, PlaybackStatus::Paused] {
+            assert_eq!(resume_time(Some(&status), 0, 180_000), None);
+            assert_eq!(resume_time(Some(&status), 180_000, 180_000), None);
+            assert_eq!(
+                resume_time(Some(&status), 65_000, 180_000).as_deref(),
+                Some("1:05 / 3:00")
+            );
+            assert_eq!(
+                resume_time(Some(&status), 65_000, 0).as_deref(),
+                Some("1:05")
+            );
+        }
+        assert_eq!(resume_time(None, 65_000, 180_000), None);
+        assert_eq!(
+            resume_time(Some(&PlaybackStatus::Playing), 65_000, 180_000),
+            None
+        );
+    }
 
     #[test]
     fn home_controls_current_session_and_only_starts_featured_picks_from_scratch() {

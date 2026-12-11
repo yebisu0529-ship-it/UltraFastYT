@@ -33,6 +33,8 @@ labels! {
     Discover => "Discover", "見つける";
     Library => "Library", "ライブラリ";
     Search => "Search", "検索";
+    SearchOrPaste => "Search or paste a media URL", "検索またはメディア URL を貼り付け";
+    SearchYouTube => "Search YouTube", "YouTube を検索";
     Liked => "Liked", "高評価";
     Playlists => "Playlists", "プレイリスト";
     History => "History", "再生履歴";
