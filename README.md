@@ -38,6 +38,8 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 - **Metering and volume** · Momentary/Short-Term LUFS and True-Peak metering, a 60 dB perceptual logarithmic volume curve, and a live Signal Path inspector.
 - **Playback options** · Sleep Timer with smooth fade-out, drag-and-drop for local audio files, and repeat cycling (`off -> all -> one`).
 - **Track transitions** · Gapless playback and equal-power crossfade.
+- **Resume music** · The app saves the queue, track, and playback position on this device. After restart, press **Resume** on Home or `Space` to pick up where you left off. Playback stays stopped until you choose to resume.
+- **Search** · Press `Ctrl+K` or `/`. Songs and videos appear as each service responds. Your selection stays on the same item when more results arrive. Filter by Songs, Videos, or Playlists, or use the buttons on a song to play it next or add it to the end of the queue.
 - **Windows output** · Opt-in, event-driven WASAPI Exclusive (`IAudioClient`) with automatic WASAPI Shared fallback when unavailable or busy.
 - **Device switcher** · Change the audio output live while the app is running.
 
@@ -47,8 +49,9 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 - **Availability** · Enabled by default through the Cargo feature `rustyoutube` (`--features rustyoutube`). Toggle it at runtime with `youtube_axis_enabled`.
 - **Video streams** · Hover or focus to prefetch. Instant adaptive HD/4K quality and codec switching up to 2160p (H.264 / VP9 / AV1), with a quality/codec picker.
 - **Audio sync** · `SyncedNative` pairs native 48 kHz Opus audio with video, with automatic `MuxedBrowser` fallback.
-- **Handoff** · Press `Shift+M` to switch to Music or `V` to switch to YouTube Cinema. Playback position, queue, and A-B loop carry over.
-- **Player controls** · Closed captions (`WEBVTT`), chapter timeline, Auto-Resume Progress bars, `Shift+L` single-video loop, and SponsorBlock skipping.
+- **Handoff** · Press `V` during a streamed song to open its video, then `Shift+M` to return to Music. When the native audio stream carries over, playback position, pause state, queue, and A–B repeat stay intact.
+- **Continue watching** · Return to a video from YouTube Home. The native player saves your position on this device from five seconds in until you reach 95% of the video. It skips live streams and videos of unknown length. Use the × on a card to clear its saved position.
+- **Player controls** · Closed captions (`WEBVTT`), chapters, video looping, and SponsorBlock skipping. Press `?` while watching for video shortcuts.
 - **Browse while watching** · Browse and control playback in the same view, or use Corner Mini-Cinema PiP while browsing Music.
 - **Video discovery** · Infinite Home Feed paging (`continuation`), YouTube Comments drawer, Channel Videos pages, and Subscriptions RSS.
 - **Shorts Default-Off** · `hide_shorts = true` filters search, Home Feed, related videos, channel pages, and subscriptions. Change it anytime in settings.
@@ -314,16 +317,16 @@ The first command builds both axes. The second builds Music only.
 | `Ctrl+K` or `/` | Command Palette |
 | `Ctrl+J` / `Cmd+J` | Toggle AI Copilot Drawer |
 | `M` | Mute |
-| `Shift+M` | Switch to Music Axis |
-| `V` | Switch to YouTube Cinema Axis |
+| `Shift+M` | Continue listening in Music |
+| `V` | Open the streamed song as a video or switch to Cinema |
 | `L` | Lyrics Stage (Music) / Seek +10s (Cinema) |
 | `Shift+L` | Single-video loop (Cinema) |
 | `E` | EQ Studio (Music) |
 | `Q` | Show or hide the queue |
 | `J` / `K` / `Left` / `Right` | Seek -10s / Play-Pause / Seek -5s / +5s (Cinema) |
 | `F` | Toggle fullscreen |
-| `Esc` | Close the top panel, exit fullscreen, or leave Focus mode |
-| `T` / `C` / `0-9` | Theater / Captions CC / Jump % (Cinema) |
+| `Esc` | Close the top panel or exit fullscreen, theater, or focus mode |
+| `T` / `C` / `0-9` | Theater / Captions / Jump to 0–90% of the video |
 | `Ctrl+Alt+Space` | Global play / pause |
 | `Ctrl+Alt+Left` | Global previous track |
 | `Ctrl+Alt+Right` | Global next track |
