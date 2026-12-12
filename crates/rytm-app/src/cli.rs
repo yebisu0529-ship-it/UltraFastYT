@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::Method;
+use rytm_core::copilot::{ActionReply, SAMPLES, sample as copilot_sample};
+use rytm_core::i18n::Locale;
 use rytm_core::{
     AppAxis, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, Playlist, QueueState, Track,
 };
@@ -141,11 +143,26 @@ pub enum CliCommand {
         #[arg(long)]
         no_ui_tools: bool,
     },
-    /// Run a natural-language task via the built-in AI assistant.
+    /// Run a Copilot sample or ask the configured AI assistant.
     Ai {
         /// Natural-language prompt for the assistant.
-        #[arg(trailing_var_arg = true, required = true)]
+        #[arg(trailing_var_arg = true, required_unless_present_any = ["samples", "sample", "eq"], conflicts_with_all = ["samples", "sample", "eq"])]
         prompt: Vec<String>,
+        /// List Copilot samples offline. Entries marked AI use your configured provider.
+        #[arg(long, conflicts_with_all = ["sample", "eq"])]
+        samples: bool,
+        /// Run the sample with this ID. See --samples for IDs and connection requirements.
+        #[arg(long, conflicts_with = "eq")]
+        sample: Option<String>,
+        /// Language for the sample catalog and requests.
+        #[arg(long, value_parser = ["ja", "en"], conflicts_with_all = ["prompt", "eq"])]
+        lang: Option<String>,
+        /// Preview for 20 seconds, use just this track, restore, save globally or undo a save.
+        #[arg(long, requires = "offer", value_parser = ["preview","track","restore","save","undo"])]
+        eq: Option<String>,
+        /// EQ offer ID from a previous sample on this player.
+        #[arg(long, requires = "eq")]
+        offer: Option<String>,
     },
     /// Manage local and YouTube Music cloud playlists.
     Playlist {
@@ -434,7 +451,30 @@ pub async fn execute_subcommand_with_format(
                 .to_string(),
         ),
         CliCommand::Update { .. } => Err("`rytm update` runs locally via `run_app`".into()),
-        CliCommand::Ai { prompt } => {
+        CliCommand::Ai { prompt, samples, sample, lang, eq, offer } => {
+            let language = lang.as_deref().and_then(Locale::from_code).unwrap_or_else(Locale::detect);
+            if *samples {
+                return format_samples(language,json_output);
+            }
+            if let Some(id) = sample {
+                let item = copilot_sample(id).ok_or_else(||format!("Unknown sample '{id}'. Run ai --samples to see the available IDs."))?.localized(language);
+                if let Some(text) = item.prompt {
+                    return run_ai_on_instance(data_dir, text, json_output).await;
+                }
+                let client = LocalInstanceClient::connect(data_dir, LOCAL_HTTP_TIMEOUT)?;
+                let reply: ActionReply = client.post_typed("/api/ai/action",&json!({
+                    "action":id,"locale":language.code(),"publish":true
+                })).await?;
+                return if json_output { pretty_json(&reply) } else { Ok(format_local_reply(reply)) };
+            }
+            if let (Some(operation),Some(id)) = (eq,offer) {
+                let client = LocalInstanceClient::connect(data_dir, LOCAL_HTTP_TIMEOUT)?;
+                let receipt = client.post_json("/api/ai/eq",&json!({"operation":operation,"id":id})).await?;
+                return if json_output {pretty_json(&receipt)} else {
+                    let status = receipt["status"].as_str().ok_or("Missing EQ status from player")?;
+                    Ok(format!("EQ · {status} · {id}"))
+                };
+            }
             let prompt_str = join_non_empty(prompt)
                 .ok_or_else(|| "AI prompt cannot be empty".to_string())?;
             run_ai_on_instance(data_dir, &prompt_str, json_output).await
@@ -674,6 +714,44 @@ async fn search_on_instance(
         ));
     }
     Ok(lines.join("\n"))
+}
+
+fn format_samples(locale: Locale, json_output: bool) -> Result<String, String> {
+    let list: Vec<_> = SAMPLES.iter().map(|s| s.localized(locale)).collect();
+    if json_output {
+        return pretty_json(&list);
+    }
+    let mut lines = Vec::with_capacity(list.len());
+    for item in list {
+        let mode = if item.prompt.is_some() {
+            "AI"
+        } else if locale == Locale::Ja {
+            "端末内"
+        } else {
+            "Local"
+        };
+        lines.push(format!(
+            "[{mode}] {}  {} · {}",
+            item.id,
+            item.group.label(locale),
+            item.title
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn format_local_reply(reply: ActionReply) -> String {
+    let mut lines = vec![reply.reply];
+    if let Some(eq) = reply.eq {
+        lines.push(format!("{} · {:?} dB", eq.title, eq.bands_db));
+        lines.push(format!("--offer {}", eq.id));
+    }
+    if let Some(proposal) = reply.proposal {
+        for (i, track) in proposal.tracks.iter().enumerate() {
+            lines.push(format!("{}. {} · {}", i + 1, track.title, track.artist));
+        }
+    }
+    lines.join("\n")
 }
 
 async fn run_ai_on_instance(
@@ -1387,6 +1465,79 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn copilot_cli_preserves_prompts_and_rejects_ambiguous_writes() {
+        let args = CliArgs::try_parse_from(["rytm", "ai", "あと", "何分？"]).unwrap();
+        let Some(CliCommand::Ai { prompt, .. }) = args.command else {
+            panic!("ai prompt")
+        };
+        assert_eq!(prompt, ["あと", "何分？"]);
+        for invalid in [
+            &[][..],
+            &["--sample"],
+            &["--lang", "ja"],
+            &["--samples", "--sample", "eq_flat"],
+            &["--lang", "xx", "--samples"],
+            &["--eq", "save"],
+            &["--offer", "x"],
+            &["--eq", "undo", "--offer", "x", "play"],
+            &["--eq", "set", "--offer", "x"],
+            &["--sample", "eq_flat", "ask"],
+            &["--eq", "save", "--offer", "x", "--sample", "eq_flat"],
+        ] {
+            assert!(
+                CliArgs::try_parse_from(["rytm", "ai"].into_iter().chain(invalid.iter().copied()))
+                    .is_err(),
+                "{invalid:?}"
+            );
+        }
+        for kind in ["preview", "track", "restore", "save", "undo"] {
+            let args = CliArgs::try_parse_from([
+                "rytm", "--json", "ai", "--eq", kind, "--offer", "test-id",
+            ])
+            .unwrap();
+            assert!(
+                matches!(args.command,Some(CliCommand::Ai{eq:Some(op),offer:Some(id),..}) if op==kind && id=="test-id")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn copilot_catalog_and_unknown_samples_need_no_running_player() {
+        let missing = std::env::temp_dir().join(format!("missing-{}", uuid::Uuid::new_v4()));
+        for lang in ["ja", "en"] {
+            let cmd = CliArgs::try_parse_from(["rytm", "ai", "--samples", "--lang", lang])
+                .unwrap()
+                .command
+                .unwrap();
+            let raw = execute_subcommand_with_format(&missing, &cmd, true)
+                .await
+                .unwrap();
+            let rows = serde_json::from_str::<Vec<Value>>(&raw).unwrap();
+            assert_eq!(rows.len(), SAMPLES.len());
+            let display = execute_subcommand(&missing, &cmd).await.unwrap();
+            assert_eq!(display.lines().count(), rows.len());
+            for row in rows {
+                let id = row["id"].as_str().unwrap();
+                let mode = if row["prompt"].is_string() {
+                    "AI"
+                } else if lang == "ja" {
+                    "端末内"
+                } else {
+                    "Local"
+                };
+                assert!(display.contains(&format!("[{mode}] {id} ")));
+            }
+        }
+        let cmd = CliArgs::try_parse_from(["rytm", "ai", "--sample", "nonexistent"])
+            .unwrap()
+            .command
+            .unwrap();
+        let err = execute_subcommand(&missing, &cmd).await.unwrap_err();
+        assert!(err.contains("Unknown sample"));
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn parses_top_level_flags() {
         let args = CliArgs::try_parse_from([
             "rytm",
@@ -1582,6 +1733,41 @@ mod tests {
         assert!(args.command.is_none());
     }
 
+    #[tokio::test]
+    async fn copilot_samples_are_discoverable_offline_and_bad_ids_never_start_ai() {
+        let data = Path::new("no-running-player-needed");
+        let args =
+            CliArgs::try_parse_from(["rytm", "--json", "ai", "--samples", "--lang", "ja"]).unwrap();
+        let output = execute_subcommand_with_format(data, &args.command.unwrap(), true)
+            .await
+            .unwrap();
+        let list: Vec<Value> = serde_json::from_str(&output).unwrap();
+        assert_eq!(list.len(), SAMPLES.len());
+        assert!(
+            list.iter()
+                .any(|row| row["id"] == "eq_balance" && row.get("prompt").is_none())
+        );
+        assert!(list.iter().any(
+            |row| row["id"] == "night_drive" && row["prompt"].as_str().unwrap().contains('曲')
+        ));
+        let args = CliArgs::try_parse_from(["rytm", "ai", "--sample", "bad-id"]).unwrap();
+        let msg = execute_subcommand(data, &args.command.unwrap())
+            .await
+            .unwrap_err();
+        assert!(msg.contains("--samples"));
+        for invalid in [
+            vec!["ai"],
+            vec!["ai", "--samples", "pause"],
+            vec!["ai", "--samples", "--sample", "sleep_end"],
+            vec!["ai", "--sample", "sleep_end", "--lang", "bad"],
+            vec!["ai", "--eq", "save"],
+            vec!["ai", "--eq", "unknown", "--offer", "draft"],
+            vec!["ai", "--offer", "draft"],
+        ] {
+            assert!(CliArgs::try_parse_from(std::iter::once("rytm").chain(invalid)).is_err());
+        }
+    }
+
     #[test]
     fn help_text_documents_flags_and_target() {
         let help = CliArgs::command().render_help().to_string();
@@ -1643,6 +1829,11 @@ mod tests {
         assert_eq!(
             ai_before.command,
             Some(CliCommand::Ai {
+                samples: false,
+                sample: None,
+                lang: None,
+                eq: None,
+                offer: None,
                 prompt: vec![
                     "create".into(),
                     "night".into(),

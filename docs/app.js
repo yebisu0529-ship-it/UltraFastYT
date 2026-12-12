@@ -102,16 +102,16 @@
       src: 'assets/screen-copilot.png',
       shortcut: 'Ctrl+J',
       tone: 'emerald',
-      tags: ['19 MCP Tools', '--no-ui-tools', 'Ollama / OAuth'],
+      tags: ['21 MCP Tools', '--no-ui-tools', 'Ollama / OAuth'],
       en: {
         title: 'AI Copilot & MCP Headless Control',
         alt: 'UltraFastYT AI Copilot slide-over drawer and MCP headless control',
-        desc: 'Slide-over AI Copilot drawer with compact action traces, DPAPI-encrypted provider credentials, local Ollama discovery, OpenRouter PKCE OAuth, and 19 MCP tools.',
+        desc: 'Choose from 62 tasks. Try a track-specific EQ for 20 seconds, draft a focus mix or ask about your listening habits. 38 actions work without an AI connection.',
       },
       ja: {
         title: 'AI Copilot & MCP ヘッドレス制御',
         alt: 'UltraFastYT の AI Copilot ドロワーと MCP ヘッドレス制御画面',
-        desc: '簡潔な実行ログを確認できるスライド式 AI Copilot ドロワー。DPAPI 暗号化保存、ローカル Ollama 自動検出、OpenRouter PKCE OAuth、19 種の MCP ツールに対応します。',
+        desc: '62 個のサンプルから選んで、曲に合わせた EQ を 20 秒試聴。25 分の集中ミックスや再生記録の確認など、38 項目は AI 接続なしで使えます。',
       },
     },
     home: {
@@ -182,7 +182,7 @@
     },
     codex: {
       file: 'Headless MCP & AI CLI',
-      proto: '19 Tools · --no-ui-tools',
+      proto: '21 Tools · 19 with --no-ui-tools',
       noteKey: 'snippetNoteCodex',
       code: `# Start MCP stdio in headless mode (audio, queue, playlist & EQ only)
 rytm mcp --no-ui-tools
@@ -269,7 +269,7 @@ rytm axis youtube`,
       alphaNow2:
         '4K 同期 YouTube Cinema 視聴（V で Cinema・Shift+M で Music へ瞬時切替、M はミュート、Shorts は既定オフ）',
       alphaNow3:
-        'AI Copilot と 19 ツール MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI）',
+        'AI Copilot と 21 ツール MCP サーバーによるヘッドレス制御（--no-ui-tools・CLI）',
       alphaNow4:
         'SHA-256 検証付きの自己更新（設定 > アップデート確認、または rytm update）',
       alphaWipTitle: '開発中・改善中',
@@ -293,7 +293,7 @@ rytm axis youtube`,
       galStageTab: '3カラム同期歌詞 & 公式 MV',
       galStageSub: '同期 LRC · 再生キュー · オプトイン MV',
       galCopilotTab: 'AI Copilot & MCP ヘッドレス制御',
-      galCopilotSub: 'Ctrl+J · 19 ツール · Ollama / OAuth',
+      galCopilotSub: 'Ctrl+J · 62 サンプル · 端末内で 38 項目',
       galHomeTab: 'ホーム & Discovery Lab',
       galHomeSub: '未知楽曲発掘 · チャート · Quick Picks',
       galEqTab: '10バンド EQ & 音質調整',
@@ -315,7 +315,7 @@ rytm axis youtube`,
         '音程を保つ WSOLA 速度変更と、5 Hz DC ブロッカー付きの 64-bit 10バンド PEQ を内蔵しています。BS2B クロスフィード、EBU R128 LUFS メーター、-1.0 dBTP リミッターも備えます。',
       feat5Title: 'AI Copilot & MCP ヘッドレス制御',
       feat5Desc:
-        'Ctrl+J の AI Copilot や JSON-RPC 2.0 MCP サーバー（19 ツール・4 リソース）から再生・検索・EQ を操作できます。--no-ui-tools ヘッドレス制御に加え、Codex CLI・Ollama・OpenRouter OAuth に対応します。',
+        'Ctrl+J の AI Copilot や JSON-RPC 2.0 MCP サーバー（21 ツール・4 リソース）から再生・検索・EQ を操作できます。--no-ui-tools ヘッドレス制御に加え、Codex CLI・Ollama・OpenRouter OAuth に対応します。',
       feat6Title: '軽快な単一バイナリ（Win / Mac / Linux）',
       feat6Desc:
         'DirectX 11 / Metal / Vulkan 描画のネイティブ GPU デスクトップアプリとして動作します。ホーム画面は 127.4 MB（WebView 子プロセス 0、従来 WebView2 比 72% 削減）で、SQLite WAL キャッシュやメディアキー（SMTC）にも対応します。',
@@ -375,7 +375,7 @@ rytm axis youtube`,
       heroTitleLine2Suffix: '.',
       heroSubtitleLine1: 'Skip heavy browser tabs with a fast native Rust desktop player.',
       heroSubtitleLine2:
-        'Hi-fi YouTube Music, 4K synced YouTube Cinema, synced lyrics, 10-band EQ, and 19-tool MCP control in one early-alpha binary.',
+        'Hi-fi YouTube Music, 4K synced YouTube Cinema, synced lyrics, 10-band EQ, and 21-tool MCP control in one early-alpha binary.',
       editionFull: 'Full (Music + 4K Cinema)',
       editionMusicOnly: 'Music-Only',
       detectedAuto: 'Auto-detected',
@@ -413,7 +413,7 @@ rytm axis youtube`,
       alphaNow2:
         '4K synced YouTube Cinema with instant V (Cinema) / Shift+M (Music) handoff (M mutes) and Shorts hidden by default',
       alphaNow3:
-        'AI Copilot drawer and 19-tool MCP server for headless control (--no-ui-tools, JSON CLI)',
+        'AI Copilot drawer and 21-tool MCP server for headless control (--no-ui-tools, JSON CLI)',
       alphaNow4:
         'Built-in self-update with SHA-256 verification (Settings > Check for Updates or rytm update)',
       alphaWipTitle: 'In Progress',
@@ -437,7 +437,7 @@ rytm axis youtube`,
       galStageTab: '3-Column Synced Lyrics & MV',
       galStageSub: 'Synced LRC · Queue · Opt-In MV',
       galCopilotTab: 'AI Copilot & Headless MCP',
-      galCopilotSub: 'Ctrl+J · 19 Tools · Local & OAuth',
+      galCopilotSub: 'Ctrl+J · 62 samples · 38 on-device',
       galHomeTab: 'Home & Discovery Lab',
       galHomeSub: 'Discovery Lab · Charts · Quick Picks',
       galEqTab: '10-Band EQ & Audio Shaping',
@@ -459,7 +459,7 @@ rytm axis youtube`,
         'Changes playback speed without pitch drift via WSOLA alongside a 64-bit 10-band PEQ and 5 Hz DC blocker. Also includes BS2B crossfeed, EBU R128 LUFS metering, and a -1.0 dBTP True-Peak limiter.',
       feat5Title: 'AI Copilot & Headless MCP',
       feat5Desc:
-        'Control playback, search, playlists, and EQ from the Ctrl+J AI Copilot or the 19-tool MCP server. Supports --no-ui-tools headless mode alongside Codex CLI, local Ollama, and OpenRouter PKCE OAuth.',
+        'Control playback, search, playlists, and EQ from the Ctrl+J AI Copilot or the 21-tool MCP server. Supports --no-ui-tools headless mode alongside Codex CLI, local Ollama, and OpenRouter PKCE OAuth.',
       feat6Title: 'Lightweight Binary (Win / Mac / Linux)',
       feat6Desc:
         'Renders natively on DirectX 11, Metal, and Vulkan inside a single binary. Settles at 127.4 MB RAM on Music Home with zero WebView child processes (down 72% from 454.8 MB on legacy WebView2), with SQLite WAL caching and SMTC.',

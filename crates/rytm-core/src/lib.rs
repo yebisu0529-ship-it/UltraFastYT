@@ -9,6 +9,7 @@
 //! * [`i18n`] — locale detection and core localized labels.
 
 pub mod config;
+pub mod copilot;
 pub mod i18n;
 pub mod palette;
 pub mod request_policy;

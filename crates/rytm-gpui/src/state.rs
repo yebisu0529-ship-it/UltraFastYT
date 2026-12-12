@@ -77,6 +77,7 @@ pub enum SettingsTab {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CopilotTab {
     #[default]
+    Samples,
     Chat,
     Connection,
 }
@@ -111,6 +112,8 @@ pub struct AiUiMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposalUiStatus {
     Pending,
+    Queuing,
+    Queued,
     Applying,
     Approved {
         playlist_id: String,
@@ -124,6 +127,30 @@ pub enum ProposalUiStatus {
 pub struct ProposalUiState {
     pub proposal: PlaylistProposal,
     pub status: ProposalUiStatus,
+}
+
+impl ProposalUiState {
+    pub fn editable(&self) -> bool {
+        matches!(
+            self.status,
+            ProposalUiStatus::Pending | ProposalUiStatus::Error(_)
+        )
+    }
+
+    pub fn remove_at(&mut self, index: usize, id: &str) {
+        if self.editable()
+            && self.proposal.queue_copy.is_none()
+            && self.proposal.tracks.len() > 1
+            && self
+                .proposal
+                .tracks
+                .get(index)
+                .is_some_and(|track| track.id == id)
+        {
+            self.proposal.tracks.remove(index);
+            self.status = ProposalUiStatus::Pending;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -240,7 +267,10 @@ fn sanitize_unit(v: f32) -> f32 {
 
 #[inline]
 fn is_climax_kind(kind: WaveformSectionKind) -> bool {
-    matches!(kind, WaveformSectionKind::Chorus | WaveformSectionKind::Drop)
+    matches!(
+        kind,
+        WaveformSectionKind::Chorus | WaveformSectionKind::Drop
+    )
 }
 
 #[inline]
@@ -681,8 +711,14 @@ pub struct AppStore {
     pub(crate) cinema_search_status: YtSearchStatus,
     cinema_search_generation: u64,
     pub ai_messages: Vec<AiUiMessage>,
+    pub ai_reply_context: Option<String>,
+    pub ai_message_seq: u64,
     pub ai_proposals: HashMap<String, ProposalUiState>,
     pub ai_busy: bool,
+    pub ai_run_id: Option<String>,
+    pub ai_local_busy: bool,
+    pub ai_eq_busy: bool,
+    pub ai_listening: Option<(String, rytm_core::copilot::EqStatus)>,
     pub pending_ai_confirm: Option<Value>,
     pub ai_settings: Option<Value>,
     pub ai_mcp_snippet: String,
@@ -775,7 +811,7 @@ impl AppStore {
             spectrum_smooth: [0.0; 64],
             library_tab: LibraryTab::Liked,
             settings_tab: SettingsTab::General,
-            copilot_tab: CopilotTab::Chat,
+            copilot_tab: CopilotTab::Samples,
             theme_popover_open: false,
             account_popover_open: false,
             speed_popover_open: false,
@@ -831,8 +867,14 @@ impl AppStore {
             cinema_search_status: YtSearchStatus::Ready,
             cinema_search_generation: 0,
             ai_messages: Vec::new(),
+            ai_reply_context: None,
+            ai_message_seq: 0,
             ai_proposals: HashMap::new(),
             ai_busy: false,
+            ai_run_id: None,
+            ai_local_busy: false,
+            ai_eq_busy: false,
+            ai_listening: None,
             pending_ai_confirm: None,
             ai_settings: None,
             ai_mcp_snippet: String::new(),
@@ -1016,10 +1058,7 @@ impl AppStore {
         self.waveform_runtime.drop_impact = 0.0;
         self.waveform_runtime.last_live_beat_ms = None;
         self.waveform_runtime.last_pos_ms = Some(pos_ms);
-        let section = self
-            .waveform
-            .as_ref()
-            .and_then(|wf| wf.section_at(pos_ms));
+        let section = self.waveform.as_ref().and_then(|wf| wf.section_at(pos_ms));
         self.waveform_runtime.last_section_start = section.map(|s| s.start_ms);
         self.waveform_frame.position_ms = pos_ms;
         self.waveform_frame.beat_pulse = 0.0;
@@ -1218,8 +1257,7 @@ impl AppStore {
             if track_changed {
                 self.waveform_runtime.live_bass_baseline = 0.0;
                 self.waveform_runtime.prev_live_bass = 0.0;
-                self.waveform_runtime.last_map_revision =
-                    waveform.as_ref().map(|w| w.map.revision);
+                self.waveform_runtime.last_map_revision = waveform.as_ref().map(|w| w.map.revision);
             }
             self.waveform_runtime.last_pos_ms = Some(pos_ms);
             self.waveform_runtime.last_track_id = cur_track_key;
@@ -1325,7 +1363,10 @@ impl AppStore {
         let (beat_pulse, drop_impact) = if !playing || fx_mode == WaveformFxMode::Off {
             (0.0, 0.0)
         } else if fx_mode == WaveformFxMode::Subtle {
-            ((self.waveform_runtime.beat_pulse * 0.35).clamp(0.0, 1.0), 0.0)
+            (
+                (self.waveform_runtime.beat_pulse * 0.35).clamp(0.0, 1.0),
+                0.0,
+            )
         } else {
             (
                 self.waveform_runtime.beat_pulse.clamp(0.0, 1.0),
@@ -1518,6 +1559,53 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn push_ai(&mut self, message: AiUiMessage) {
+        self.ai_message_seq = self.ai_message_seq.wrapping_add(1);
+        if self.ai_messages.len() >= 256 {
+            let oldest = self.ai_messages.remove(0);
+            if let Some(step) = oldest.step
+                && let Some(id) = step["proposal"]["proposal_id"].as_str()
+            {
+                self.ai_proposals.remove(id);
+            }
+        }
+        self.ai_messages.push(message);
+    }
+
+    pub(crate) fn update_eq_card(&mut self, id: &str, status: Value) {
+        use rytm_core::copilot::EqStatus;
+        let Ok(next) = serde_json::from_value::<EqStatus>(status.clone()) else {
+            return;
+        };
+        if let Some(step) = self
+            .ai_messages
+            .iter_mut()
+            .rev()
+            .filter_map(|m| m.step.as_mut())
+            .find(|step| step["kind"] == "eq_offer" && step["eq"]["id"] == id)
+        {
+            match (step["status"].as_str(), next) {
+                (Some("saved"), EqStatus::Expired) => {
+                    step["undo_expired"] = true.into();
+                    return;
+                }
+                (Some("saved"), EqStatus::Undone) => {}
+                (Some("expired" | "undone" | "saved"), _) => return,
+                _ => {}
+            }
+            step["status"] = status;
+        }
+        if matches!(next, EqStatus::Preview | EqStatus::Track) {
+            self.ai_listening = Some((id.into(), next));
+        } else if self
+            .ai_listening
+            .as_ref()
+            .is_some_and(|(active, _)| active == id)
+        {
+            self.ai_listening = None;
+        }
+    }
+
     pub fn apply_ws_event(&mut self, event: WsEvent) -> Option<(String, Value)> {
         match event {
             WsEvent::State(snapshot) => self.set_playback(snapshot),
@@ -1612,13 +1700,42 @@ impl AppStore {
             }
             WsEvent::UiCommand { request_id, action } => return Some((request_id, action)),
             WsEvent::AiStep(step) => {
+                let incoming = step["run_id"].as_str();
+                let own_run = self.ai_run_id.is_none() || self.ai_run_id.as_deref() == incoming;
                 match step.get("kind").and_then(Value::as_str) {
-                    Some("tool_start" | "tool_result") => self.ai_busy = true,
+                    Some("eq_status") => {
+                        if let Some(id) = step["id"].as_str() {
+                            self.update_eq_card(id, step["status"].clone());
+                        }
+                        return None;
+                    }
+                    _ if incoming.is_some() && !own_run => return None,
+                    Some("tool_start" | "tool_result" | "final" | "cancelled" | "error")
+                        if incoming.is_some()
+                            && self
+                                .ai_messages
+                                .iter()
+                                .rev()
+                                .filter_map(|msg| msg.step.as_ref())
+                                .any(|previous| {
+                                    previous["full_reply"] == true
+                                        && previous["run_id"] == step["run_id"]
+                                }) =>
+                    {
+                        return None;
+                    }
+                    Some("tool_start" | "tool_result") if own_run => {
+                        self.ai_busy = true;
+                        self.ai_run_id = incoming.map(str::to_owned);
+                    }
                     Some("playlist_proposal") => {
                         if let Some(raw_proposal) = step.get("proposal")
                             && let Ok(proposal) =
                                 serde_json::from_value::<PlaylistProposal>(raw_proposal.clone())
                         {
+                            if self.ai_proposals.contains_key(&proposal.proposal_id) {
+                                return None;
+                            }
                             self.ai_proposals.insert(
                                 proposal.proposal_id.clone(),
                                 ProposalUiState {
@@ -1628,16 +1745,14 @@ impl AppStore {
                             );
                         }
                     }
-                    Some("final" | "cancelled" | "error") => {
+                    Some("final" | "cancelled" | "error") if own_run => {
                         self.ai_busy = false;
+                        self.ai_run_id = None;
                         self.pending_ai_confirm = None;
                     }
                     _ => {}
                 }
-                if self.ai_messages.len() >= 256 {
-                    self.ai_messages.remove(0);
-                }
-                self.ai_messages.push(AiUiMessage {
+                self.push_ai(AiUiMessage {
                     role: "assistant".into(),
                     text: step
                         .get("summary")
@@ -1704,9 +1819,9 @@ impl PlaybackCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppStore, MusicView, YtSearchStatus, YtView};
+    use super::{AiUiMessage, AppStore, MusicView, YtSearchStatus, YtView};
     use crate::GpuiDesktopConfig;
-    use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, PlaybackStatus};
+    use rytm_core::{AppAxis, AppConfig, PlaybackSnapshot, PlaybackStatus, WsEvent};
 
     #[test]
     fn anim_phase_wraps_and_loading_flag_tracks_pending_surfaces() {
@@ -1812,6 +1927,153 @@ mod tests {
         };
         let store = AppStore::new(&cfg);
         (rt, store)
+    }
+
+    #[test]
+    fn copilot_stream_keeps_other_runs_and_preview_receipts_out_of_active_chat() {
+        let (_rt, mut store) = test_store();
+        let step = |data| WsEvent::AiStep(data);
+        let tool = |id: &str| serde_json::json!({"run_id":id,"kind":"tool_start","tool_name":"copilot_action"});
+        store.apply_ws_event(step(tool("current")));
+        store.apply_ws_event(step(
+            serde_json::json!({"run_id":"other","kind":"final","summary":"Other client"}),
+        ));
+        assert_eq!(store.ai_run_id.as_deref(), Some("current"));
+        assert_eq!(store.ai_messages.len(), 1);
+        store.apply_ws_event(step(tool("other")));
+        assert_eq!(store.ai_messages.len(), 1);
+        assert!(store.ai_busy);
+        store.apply_ws_event(step(
+            serde_json::json!({"kind":"eq_offer","eq":{"id":"one"}}),
+        ));
+        store.apply_ws_event(step(
+            serde_json::json!({"kind":"eq_offer","eq":{"id":"two"}}),
+        ));
+        let count = store.ai_messages.len();
+        for status in ["preview", "track", "restored", "saved", "undone"] {
+            store.apply_ws_event(step(
+                serde_json::json!({"kind":"eq_status","id":"one","status":status}),
+            ));
+            assert_eq!(
+                store.ai_messages[count - 2].step.as_ref().unwrap()["status"],
+                status
+            );
+            assert!(store.ai_messages[count - 1].step.as_ref().unwrap()["status"].is_null());
+            assert_eq!(store.ai_messages.len(), count);
+        }
+        store.apply_ws_event(step(
+            serde_json::json!({"run_id":"current","kind":"final","summary":"Done"}),
+        ));
+        assert!(!store.ai_busy);
+        assert!(store.ai_run_id.is_none());
+    }
+
+    #[test]
+    fn copilot_eq_expiry_closes_undo_without_erasing_a_saved_or_undone_receipt() {
+        let (_rt, mut store) = test_store();
+        for (index, status) in ["saved", "undone", "preview"].into_iter().enumerate() {
+            let id = format!("offer-{index}");
+            store.apply_ws_event(WsEvent::AiStep(serde_json::json!({
+                "kind":"eq_offer","eq":{"id":id}
+            })));
+            store.update_eq_card(&id, status.into());
+            store.update_eq_card(&id, "expired".into());
+            store.update_eq_card(&id, "preview".into());
+            let step = store.ai_messages[index].step.as_ref().unwrap();
+            assert_eq!(
+                step["status"],
+                if status == "preview" {
+                    "expired"
+                } else {
+                    status
+                }
+            );
+            assert_eq!(step["undo_expired"] == true, status == "saved");
+            assert!(store.ai_listening.is_none());
+        }
+    }
+
+    #[test]
+    fn copilot_delayed_summary_does_not_overwrite_full_reply() {
+        let (_rt, mut store) = test_store();
+        store.push_ai(AiUiMessage {
+            role: "assistant".into(),
+            text: "Unabridged".into(),
+            step: Some(serde_json::json!({"run_id":"r","kind":"final","full_reply":true})),
+        });
+        store.apply_ws_event(WsEvent::AiStep(
+            serde_json::json!({"run_id":"r","kind":"final","summary":"Unab…"}),
+        ));
+        assert_eq!(store.ai_messages.len(), 1);
+        assert_eq!(store.ai_messages[0].text, "Unabridged");
+        store.apply_ws_event(WsEvent::AiStep(
+            serde_json::json!({"run_id":"r","kind":"tool_start"}),
+        ));
+        assert!(!store.ai_busy);
+        assert_eq!(store.ai_messages.len(), 1);
+    }
+
+    #[test]
+    fn copilot_removal_changes_only_the_selected_occurrence_and_updates_duration() {
+        let (_rt, mut store) = test_store();
+        let track = |id: &str, duration_ms| rytm_core::Track {
+            id: id.into(),
+            duration_ms,
+            ..Default::default()
+        };
+        let proposal = serde_json::json!({"kind":"playlist_proposal","proposal":{
+            "proposal_id":"mix","name":"Set","created_at_ms":1,"tracks":[track("a",1_000),track("b",19_000),track("a",60_000)]
+        }});
+        store.apply_ws_event(WsEvent::AiStep(proposal.clone()));
+        let entry = store.ai_proposals.get_mut("mix").unwrap();
+        entry.remove_at(2, "a");
+        store.apply_ws_event(WsEvent::AiStep(proposal));
+        assert_eq!(store.ai_messages.len(), 1);
+        let entry = store.ai_proposals.get_mut("mix").unwrap();
+        assert_eq!(
+            rytm_core::copilot::mix_duration(&entry.proposal.tracks).as_deref(),
+            Some("0:20")
+        );
+        entry.remove_at(0, "wrong");
+        entry.status = super::ProposalUiStatus::Queuing;
+        entry.remove_at(0, "a");
+        assert_eq!(entry.proposal.tracks.len(), 2);
+        entry.status = super::ProposalUiStatus::Pending;
+        entry.remove_at(0, "a");
+        entry.remove_at(0, "b");
+        assert_eq!(entry.proposal.tracks, [track("b", 19_000)]);
+    }
+
+    #[test]
+    fn copilot_previous_eq_restoration_does_not_hide_new_audition() {
+        let (_rt, mut store) = test_store();
+        let ack = |id: &str, status: &str| {
+            WsEvent::AiStep(serde_json::json!({"kind":"eq_status","id":id,"status":status}))
+        };
+        store.apply_ws_event(ack("a", "preview"));
+        store.apply_ws_event(ack("b", "track"));
+        store.apply_ws_event(ack("a", "restored"));
+        assert_eq!(
+            store.ai_listening,
+            Some(("b".into(), rytm_core::copilot::EqStatus::Track))
+        );
+        store.apply_ws_event(ack("b", "restored"));
+        assert_eq!(store.ai_listening, None);
+        assert!(store.ai_messages.is_empty());
+    }
+
+    #[test]
+    fn copilot_releases_old_proposals_with_bounded_history() {
+        let (_rt, mut store) = test_store();
+        for i in 0..270 {
+            store.apply_ws_event(WsEvent::AiStep(serde_json::json!({
+                "kind":"playlist_proposal","proposal":{"proposal_id":i.to_string(),"name":"test","created_at_ms":i}
+            })));
+        }
+        assert_eq!(store.ai_messages.len(), 256);
+        assert_eq!(store.ai_proposals.len(), 256);
+        assert!(!store.ai_proposals.contains_key("0"));
+        assert!(store.ai_proposals.contains_key("269"));
     }
 
     #[test]
@@ -2220,7 +2482,11 @@ mod tests {
         assert_eq!(wf.sample_channels(10_001), None);
         let spark = wf.sparkline_peaks(16);
         assert_eq!(spark.len(), 16);
-        assert!(spark.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(
+            spark
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
     }
 
     #[test]

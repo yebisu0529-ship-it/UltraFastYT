@@ -752,6 +752,17 @@ impl PlayerEngineState {
         self.snapshot.queue.items.len()
     }
 
+    /// Current item through the end of this pass, before repeat or radio can start a new one.
+    pub fn queue_tail(&self) -> &[usize] {
+        let start = self
+            .snapshot
+            .queue
+            .current_index
+            .and_then(|index| self.shuffle_order.iter().position(|&i| i == index))
+            .unwrap_or(0);
+        &self.shuffle_order[start..]
+    }
+
     /// Focused queue index, if any.
     pub fn current_index(&self) -> Option<usize> {
         self.snapshot.queue.current_index
@@ -1171,6 +1182,27 @@ mod tests {
         state2.enqueue(track("c", 120_000));
         state2.set_shuffle(true);
         assert_eq!(state2.shuffle_order(), order.as_slice());
+    }
+
+    #[test]
+    fn queue_tail_reports_exactly_what_is_left_in_this_pass() {
+        for shuffle in [false, true] {
+            for seed in 1..=12 {
+                let mut state = playing_queue(seed);
+                state.enqueue(track("b", 111_000));
+                state.set_shuffle(shuffle);
+                let order = state.queue_tail().to_vec();
+                assert_eq!(order.len(), 4);
+                for (pos, index) in order.iter().enumerate() {
+                    assert_eq!(state.current_index(), Some(*index));
+                    assert_eq!(state.queue_tail(), &order[pos..]);
+                    assert_eq!(state.peek_next_index(), order.get(pos + 1).copied());
+                    state.next();
+                }
+                state.clear_queue();
+                assert!(state.queue_tail().is_empty());
+            }
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@
 
 UltraFastYT（`YT & YTM UltraFast`）は Windows、macOS、Linux 向けのデスクトップアプリで、Rust 製の音声エンジン（`rytm`）と 4K 同期再生の YouTube Cinema（`ryt`）を搭載しています。
 Lyrics Stage はウィンドウの幅に合わせて、歌詞の横に再生キューを並べます。集中モードでは歌詞を広く表示し、必要なときに `Q` でキューを開けます。
-内蔵 AI Copilot の操作は履歴で確認でき、MCP からはヘッドレスで操作できます。
+AI Copilot では目的からサンプルを選べます。曲に合わせた EQ や選曲など、38 項目は AI 接続なしで使えます。
 
 ### 主な特徴
 
@@ -27,7 +27,7 @@ Lyrics Stage はウィンドウの幅に合わせて、歌詞の横に再生キ�
 | 4K シネマ | ネイティブ音声同期、字幕、チャプター、Music / YouTube のシームレス切替 |
 | 歌詞・楽曲発掘 | 3 列の Lyrics Stage、Discovery Lab、グローバルチャート |
 | UI・OS 連携 | 20 種のテーマ、カスタム壁紙、オフラインキャッシュ、ミニプレイヤー |
-| AI・MCP | 内蔵 AI Copilot、19 種の MCP ツール、ヘッドレス DJ |
+| AI・MCP | [Copilot の 62 サンプル](docs/COPILOT.md)、21 種の MCP ツール、ヘッドレス DJ |
 
 ### オーディオエンジン
 
@@ -90,14 +90,15 @@ Lyrics Stage はウィンドウの幅に合わせて、歌詞の横に再生キ�
 - **デスクトップ操作** · SMTC メディアコントロール、システムトレイ、グローバルホットキー、Discord RPC、360x112 ミニプレイヤー。
 - **実測フットプリントとトレイ休止** · 58.3 MiB の単一ネイティブバイナリでホーム画面の作業メモリを **127.4 MB**（WebView2 子プロセス **0** 個、`--legacy-webview` 時の本体 + 子プロセス 6 個の計 **454.8 MB** から 72% 削減）に抑え、トレイ格納時も音声再生を維持したまま UI キャッシュを解放します。
 
-### 内蔵 AI Copilot（`Ctrl+J`）と 19 ツールの MCP サーバー
+### AI Copilot（`Ctrl+J`）と MCP サーバー
 
-- **AI Copilot を開く** · サイドバーの固定項目、タイトルバーのボタン、`Ctrl+J`（macOS は `Cmd+J`）、またはコマンドパレット（`Ctrl+K`）の **Open AI Copilot**。
-- **ヘッドレス DJ** · ツールで楽曲を直接検索し、キューに追加して再生。Codex CLI は `mcp --no-ui-tools` で UI 自動操作を無効化し、選曲中の検索画面を開きません。
-- **その他の操作** · ローカル・クラウドプレイリストの作成、再生軸の切替、10 バンド EQ やテーマの変更。
+- **選ぶだけで始める** · `Ctrl+J` またはタイトルバーの **AI Copilot** から「サンプル」を開きます。音質・選曲・再生・記録・発見・動画の 6 分野から選ぶか、キーワードで探せます。
+- **曲に合わせる** · デスクトップ版で曲を数秒再生し、「この曲に合わせてEQを調整」を選びます。補正前の音を解析した 10 バンドの候補を、20 秒試聴するか、その曲だけに適用できます。「全曲に適用して保存」は全体の設定を変更します。
+- **選曲と相談** · 「25分の集中ミックス」は端末内で曲を並べて候補を表示します。「AI に依頼」の例はそのまま送るか、文面を編集できます。回答を選んで追加質問もできます。[一覧と使い方](docs/COPILOT.md)
 
 | プロバイダー | 接続方法 |
 | --- | --- |
+| Codex CLI（`codex_cli`） | 「接続と MCP」で自動選択か GPT-6.3 Astra などのモデルを指定。使えるモデルは接続先のアカウントに依存します |
 | OpenRouter（`openrouter`） | ブラウザでワンクリック OAuth PKCE。Client ID の設定は不要で、API キーの手動入力にも対応 |
 | ローカル Ollama（`ollama`） | `http://127.0.0.1:11434/v1` で完全オフライン・無料実行。`GET /api/ai/ollama/models` で導入済みモデルを自動検出 |
 | OpenAI（`openai_api`） | 公式 API キーを Windows DPAPI で暗号化し、`ai-secrets.dpapi` に保存 |
@@ -116,15 +117,17 @@ Claude Desktop、Cursor、VS Code、Codex CLI から接続できます。UltraFa
 - **HTTP** · `POST /mcp` の JSON-RPC を `X-Rytm-Token` または `?token=` で認証。
 - **CLI の自動化** · `mcp`、`ai`、`playlist`、`queue`、`axis`、`ui` などにグローバルフラグ `--json` を指定できます。
 
-#### 19 種の MCP ツール
+#### 21 種の MCP ツール
 
 | 分野 | ツール |
 | --- | --- |
 | 再生とキュー | `get_player_state`、`control_playback`、`play_music`、`enqueue_tracks` |
 | 検索と楽曲発掘 | `search_music`、`search_youtube`、`play_youtube_video`、`get_charts`、`get_lyrics` |
-| プレイリスト | `list_playlists`、`create_playlist`、`add_to_playlist`、`remove_from_playlist`、`delete_playlist` |
+| プレイリスト | `list_playlists`、`propose_playlist`、`create_playlist`、`add_to_playlist`、`remove_from_playlist`、`delete_playlist` |
 | 設定 | `set_eq`、`set_theme` |
-| UI と AI | `ui_snapshot`、`ui_act`、`run_ai_task` |
+| UI と AI | `ui_snapshot`、`ui_act`、`copilot_action`、`run_ai_task` |
+
+`mcp --no-ui-tools` では 19 ツール・3 リソースを利用できます。`copilot_action` は端末内の操作 ID を 1 つ受け取ります。EQ の保存やプレイリストの承認は画面で行います。
 
 - `enqueue_tracks` は複数の曲を 1 回でキューに追加します。
 - `play_music` に `append_queue: true` を指定すると、再生中の曲を切り替えずに指定曲をキューに追加できます。
@@ -283,6 +286,8 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `rytm search <QUERY>` | 起動中インスタンス経由で YouTube Music を検索 |
 | `rytm yt [QUERY_OR_URL]` | YouTube 軸へ切替（検索語を指定可能） |
 | `rytm mcp [--url <URL>] [--token <TOKEN>]` | MCP stdio JSON-RPC 2.0 サーバーを起動 |
+| `rytm ai --samples --lang ja` | 日本語でサンプルと ID を表示（アプリの起動不要） |
+| `rytm ai --sample focus_25` | 25 分以内の選曲案を作成 |
 | `rytm ai <PROMPT>...` | 内蔵 AI アシスタントで自然言語タスクを実行 |
 | `ryt [QUERY_OR_URL]` | YouTube シネマを直接起動 |
 

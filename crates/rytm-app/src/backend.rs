@@ -51,6 +51,9 @@ use crate::ai_agent::{AiRunResult, AiStepEvent};
 use crate::desktop::{DesktopSignal, DesktopSignalSender};
 use crate::updater::{self, InstallTarget, RelaunchOptions, ReleaseUpdate};
 
+#[path = "copilot/mod.rs"]
+mod copilot;
+
 /// Discord application client id for UltraFastYT Rich Presence (optional best-effort decoration).
 const DISCORD_CLIENT_ID: &str = "1314000000000000000";
 
@@ -517,6 +520,7 @@ struct LiveInner {
     visitor_warm_started: AtomicBool,
     eq_from_set_eq: AtomicBool,
     stale_eq_baselines: Mutex<Vec<EqSettings>>,
+    eq_studio: Mutex<copilot::Studio>,
     last_sleep_emit: Mutex<Option<(String, u64, bool)>>,
     local_endpoint: RwLock<Option<(String, String)>>,
     ai_settings: RwLock<AiProviderSettings>,
@@ -789,6 +793,7 @@ impl LiveBackend {
                 visitor_warm_started: AtomicBool::new(visitor_warm_started),
                 eq_from_set_eq: AtomicBool::new(false),
                 stale_eq_baselines: Mutex::new(Vec::new()),
+                eq_studio: Mutex::new(copilot::Studio::default()),
                 last_sleep_emit: Mutex::new(None),
                 local_endpoint: RwLock::new(None),
                 ai_settings: RwLock::new(ai_settings),
@@ -1509,6 +1514,7 @@ impl LiveBackend {
     }
 
     async fn ticker_step(&self, tick_count: u64) {
+        self.expire_eq_preview(Instant::now());
         self.tick_sleep_timer().await;
 
         let use_native = self.should_use_native_audio();
@@ -1654,7 +1660,12 @@ impl LiveBackend {
                                 player.snapshot.position_ms = a;
                                 seeked = true;
                             }
-                        } else {
+                        } else if b < player.snapshot.duration_ms
+                            || !matches!(
+                                self.inner.sleep_timer.lock().mode,
+                                SleepTimerMode::EndOfTrack
+                            )
+                        {
                             ab_wrap_to = Some(a);
                             player.snapshot.position_ms = a;
                         }
@@ -4902,18 +4913,33 @@ impl LiveBackend {
         self.reset_music_recovery();
         self.invalidate_gapless_standby();
 
-        let (outcome, next_track, is_music_axis) = {
+        let (outcome, next_track, is_music_axis, loop_start) = {
             let mut player = self.inner.player.write();
             let is_music = player.snapshot.axis == AppAxis::Music;
-            let outcome = player.next();
+            let loop_start = player.snapshot.ab_loop.and_then(|(a, b)| {
+                (a < b
+                    && a < player.snapshot.duration_ms
+                    && player.snapshot.current_track.is_some())
+                .then_some(a)
+            });
+            let outcome = if let Some(a) = loop_start {
+                player.set_position(a);
+                Advance::Restarted
+            } else {
+                player.next()
+            };
             let current = player.snapshot.current_track.clone();
-            (outcome, current, is_music)
+            (outcome, current, is_music, loop_start)
         };
 
         match outcome {
             Advance::Restarted => {
                 if let Some(track) = next_track {
-                    self.restart_or_start_track(track).await;
+                    if let Some(a) = loop_start {
+                        self.start_music_track(track, Some(a)).await;
+                    } else {
+                        self.restart_or_start_track(track).await;
+                    }
                 }
             }
             Advance::Advanced => {
@@ -5881,6 +5907,7 @@ impl RytmBackend for LiveBackend {
             config.theme = normalize_config_theme(&config.theme);
             rytm_core::config::sanitize_config_floats(&mut config);
 
+            let mut studio = self.inner.eq_studio.lock();
             let (prev, live_eq, eq_was_set, is_stale_baseline) = {
                 let prev = self.inner.config.read().clone();
                 let live_eq = self.inner.player.read().snapshot.eq.clone();
@@ -5986,10 +6013,12 @@ impl RytmBackend for LiveBackend {
             }
 
             if apply_eq {
+                studio.reset(self);
                 self.inner.audio.set_eq(config.eq.clone());
                 self.inner.player.write().apply_eq(config.eq.clone());
             }
             *self.inner.config.write() = config.clone();
+            drop(studio);
             if prev.locale != config.locale {
                 self.invalidate_feed_caches();
             }
@@ -6986,6 +7015,10 @@ impl RytmBackend for LiveBackend {
         Box::pin(async { Ok(self.current_snapshot()) })
     }
 
+    fn copilot_snapshot(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        Box::pin(async { Ok(self.copilot_readings()) })
+    }
+
     fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let mut request = request;
@@ -7573,33 +7606,8 @@ impl RytmBackend for LiveBackend {
         })
     }
 
-    fn set_eq(&self, mut eq: EqSettings) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
-        Box::pin(async move {
-            eq.crossfade_secs = sanitize_crossfade(eq.crossfade_secs);
-            self.inner.audio.set_eq(eq.clone());
-            self.inner.player.write().apply_eq(eq.clone());
-            {
-                let mut cfg = self.inner.config.write();
-                if cfg.eq != eq {
-                    let mut baselines = self.inner.stale_eq_baselines.lock();
-                    if !baselines.contains(&cfg.eq) {
-                        if baselines.len() >= 16 {
-                            baselines.remove(0);
-                        }
-                        baselines.push(cfg.eq.clone());
-                    }
-                }
-                self.inner.eq_from_set_eq.store(true, Ordering::Release);
-                cfg.eq = eq;
-                let _ = self.inner.config_manager.save(&cfg);
-            }
-            let snap = self.current_snapshot();
-            if self.should_use_native_audio() {
-                self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
-            }
-            self.emit_ws(WsEvent::State(snap.clone()));
-            Ok(snap)
-        })
+    fn set_eq(&self, eq: EqSettings) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        Box::pin(async move { self.manual_eq(eq) })
     }
 
     fn set_ab_loop(
@@ -8219,12 +8227,13 @@ impl RytmBackend for LiveBackend {
                     .and_then(|(a, b)| (b > a).then_some(a))
             };
 
-            if let Some(a_ms) = ab_start {
+            let sleep = self.disarm_end_of_track_sleep_timer();
+            if let Some(a_ms) = ab_start.filter(|_| !sleep) {
                 return self.seek(a_ms).await;
             }
             self.finish_video_progress(&media_id);
 
-            if self.disarm_end_of_track_sleep_timer() {
+            if sleep {
                 self.inner.audio.set_sleep_fade_gain(1.0);
                 self.emit_ws(WsEvent::Toast {
                     level: "info".to_string(),
@@ -8860,6 +8869,20 @@ impl RytmBackend for LiveBackend {
 
     // ---------------------------------------------------------------- AI assistant & credentials
 
+    fn ai_action(
+        &self,
+        request: rytm_core::copilot::ActionRequest,
+    ) -> BoxedFut<'_, BackendResult<rytm_core::copilot::ActionReply>> {
+        Box::pin(self.run_local_action(request))
+    }
+
+    fn ai_eq(
+        &self,
+        request: rytm_core::copilot::EqRequest,
+    ) -> BoxedFut<'_, BackendResult<rytm_core::copilot::EqReceipt>> {
+        Box::pin(async move { self.operate_eq(request) })
+    }
+
     fn ai_get_config(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         Box::pin(async move {
             let settings = self.inner.ai_settings.read().clone();
@@ -9280,7 +9303,10 @@ impl RytmBackend for LiveBackend {
                 let result = tokio::select! {
                     biased;
                     _ = &mut cancel => None,
-                    outcome = backend.run_copilot(&settings, store, &prompt, on_step) => Some(outcome),
+                    outcome = crate::mcp::COPILOT_RUN.scope(
+                        id.clone(),
+                        backend.run_copilot(&settings, store, &prompt, on_step),
+                    ) => Some(outcome),
                 };
                 cancel.close();
                 let result = if cancel.try_recv().is_ok() {
@@ -9293,7 +9319,10 @@ impl RytmBackend for LiveBackend {
                         for step in &mut result.steps {
                             step.run_id = Some(id.clone());
                             if step.kind == "final" {
-                                backend.emit_ai_step(step.clone());
+                                let mut event = step.clone();
+                                event.summary =
+                                    crate::ai_agent::truncate_tool_output(&result.reply, 32 * 1024);
+                                backend.emit_ai_step(event);
                             }
                         }
                         serde_json::to_value(result)
@@ -9364,6 +9393,8 @@ impl RytmBackend for LiveBackend {
                 let status = crate::ai_agent::probe_codex_status().await;
                 let models = vec![
                     "auto".to_string(),
+                    "gpt-6.3-astra".to_string(),
+                    "gpt-6.2-sol".to_string(),
                     "gpt-5.4".to_string(),
                     "gpt-5.3-codex".to_string(),
                     "gpt-oss:20b".to_string(),
@@ -9377,9 +9408,10 @@ impl RytmBackend for LiveBackend {
                         status.status_text
                     )
                 } else {
-                    format!("Connected via OpenAI Codex CLI ({}).", status.status_text)
+                    "Codex CLI is signed in. Model access is checked on the first request."
+                        .to_string()
                 };
-                return Ok(build_ai_test_response(
+                let mut response = build_ai_test_response(
                     &settings,
                     started,
                     status.installed && status.logged_in,
@@ -9387,7 +9419,10 @@ impl RytmBackend for LiveBackend {
                     models,
                     &message,
                     &[],
-                ));
+                );
+                response["model_verified"] = false.into();
+                response["models_source"] = "suggestions".into();
+                return Ok(response);
             }
 
             let mut extra_refresh_secret: Option<String> = None;
@@ -9845,6 +9880,7 @@ impl RytmBackend for LiveBackend {
             }
             .to_string();
             let proposal = PlaylistProposal {
+                queue_copy: None,
                 proposal_id: format!("prop-{}", uuid::Uuid::new_v4()),
                 name,
                 description: req
@@ -9865,8 +9901,7 @@ impl RytmBackend for LiveBackend {
             let run_id = req
                 .run_id
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| self.inner.ai_runs.lock().last().map(|r| r.id.clone()));
+                .filter(|s| !s.is_empty());
             self.emit_ws(WsEvent::AiStep(serde_json::json!({
                 "run_id": run_id,
                 "step": 0,
@@ -9891,6 +9926,7 @@ impl RytmBackend for LiveBackend {
             if req.tracks.is_empty() {
                 return Err(BackendError::bad_request("tracks must not be empty"));
             }
+            self.expand_queue_copy(&mut req)?;
             self.hydrate_tracks(&mut req.tracks);
             let description = req
                 .description
@@ -10310,7 +10346,16 @@ fn sanitized_ai_config_json(
         } else {
             let oa_ok = oauth_token.is_some_and(|t| !t.access_token.trim().is_empty());
             let has_creds = store.resolve_secret(settings.provider).is_some();
-            let conn = has_creds || settings.provider == AiProviderKind::Ollama;
+            let local_server = settings.provider == AiProviderKind::CustomOpenAiCompatible
+                && settings
+                    .base_url
+                    .as_deref()
+                    .and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
+                    .is_some_and(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.host_str().is_some_and(is_loopback_host)
+                    });
+            let conn = has_creds || settings.provider == AiProviderKind::Ollama || local_server;
             let label = oauth_token.and_then(|t| t.account_label.clone());
             (oa_ok, has_creds, conn, label)
         };
@@ -10324,9 +10369,14 @@ fn sanitized_ai_config_json(
         })
         .map(AiProviderKind::key)
         .collect();
+    let defaults = ALL_PROVIDERS
+        .into_iter()
+        .map(|provider| (provider.key(), provider.default_model()))
+        .collect::<std::collections::BTreeMap<_, _>>();
 
     serde_json::json!({
         "provider": settings.provider.key(),
+        "provider_default_models": defaults,
         "model": settings.model,
         "base_url": settings.base_url,
         "oauth_client_id": settings.oauth_client_id,
@@ -13443,6 +13493,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn copilot_recognizes_a_configured_keyless_local_server_without_claiming_credentials() {
+        let store = AiSecretStore::default();
+        for (url, ready) in [
+            (Some("http://127.0.0.1:8080/v1"), true),
+            (Some("http://localhost:8091"), true),
+            (Some("https://[::1]:8044/v1"), true),
+            (Some("https://localhost.example.org/v1"), false),
+            (Some("not a URL"), false),
+            (None, false),
+        ] {
+            let settings = AiProviderSettings {
+                provider: AiProviderKind::CustomOpenAiCompatible,
+                base_url: url.map(str::to_owned),
+                ..Default::default()
+            };
+            let config = sanitized_ai_config_json(&settings, &store, None);
+            assert_eq!(config["connected"], ready, "{url:?}");
+            assert_eq!(config["has_credentials"], false);
+            assert_eq!(config["has_api_key"], false);
+            assert_eq!(config["oauth_connected"], false);
+        }
+    }
+
     #[tokio::test]
     async fn ai_config_and_dpapi_credentials_never_leak_secrets() {
         let dir = std::env::temp_dir().join(format!(
@@ -13648,7 +13722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_handle_rpc_lists_19_tools_and_4_resources() {
+    async fn mcp_handle_rpc_exposes_copilot_and_the_four_resources() {
         let dir = std::env::temp_dir().join(format!(
             "rytm-app-mcp-rpc-test-{}-{}",
             std::process::id(),
@@ -13673,10 +13747,9 @@ mod tests {
             .await
             .expect("mcp tools/list")
             .expect("jsonrpc response");
-        assert_eq!(
-            tools_resp["result"]["tools"].as_array().map(Vec::len),
-            Some(20)
-        );
+        let listed = tools_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), crate::mcp::tool_definitions().len());
+        assert!(listed.iter().any(|tool| tool["name"] == "copilot_action"));
 
         let resources_resp = backend
             .mcp_handle_rpc(serde_json::json!({
@@ -15467,7 +15540,7 @@ mod tests {
         assert!(LiveBackend::is_unplayable_failure("LOGIN_REQUIRED"));
     }
 
-    fn write_vocal_sine_wav(path: &Path, duration_secs: f32) {
+    pub(super) fn write_vocal_sine_wav(path: &Path, duration_secs: f32) {
         let sr = 48_000u32;
         let frames = (duration_secs * sr as f32) as usize;
         let data_bytes = (frames * 4) as u32;

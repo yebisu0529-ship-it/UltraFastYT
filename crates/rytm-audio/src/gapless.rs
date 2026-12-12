@@ -12,6 +12,7 @@ use rytm_core::TrackWaveformMap;
 
 use crate::decoder::{DecodedSource, DecoderDescription, UrlRefreshFn};
 use crate::engine::{LiveWaveformSnapshot, WaveformCallback};
+use crate::eq_advice::{EqAdvice, TonalBalance};
 use crate::waveform::LiveWaveformAccumulator;
 use crate::AudioError;
 
@@ -471,6 +472,7 @@ pub struct SourceTap {
     cancelled: AtomicBool,
     capture_epoch: AtomicU64,
     waveform: Mutex<LiveWaveformState>,
+    tonal_balance: Mutex<TonalBalance>,
 }
 
 impl SourceTap {
@@ -538,6 +540,7 @@ impl SourceTap {
             cancelled: AtomicBool::new(false),
             capture_epoch: AtomicU64::new(capture_epoch),
             waveform: Mutex::new(LiveWaveformState::new(output_rate, duration_hint_ms)),
+            tonal_balance: Mutex::new(TonalBalance::new(output_rate)),
         })
     }
 
@@ -671,6 +674,26 @@ impl SourceTap {
     pub(crate) fn live_waveform_snapshot(&self) -> LiveWaveformSnapshot {
         let epoch = self.capture_epoch();
         self.waveform.lock().snapshot(epoch)
+    }
+
+    /// Feed the decoder's raw PCM to this source's own tonal-balance analysis.
+    pub(crate) fn push_tonal_balance(&self, samples: &[f32]) {
+        self.tonal_balance.lock().push(samples);
+    }
+
+    /// Keep the next analysis window from spanning a seek.
+    pub(crate) fn restart_tonal_balance_window(&self) {
+        self.tonal_balance.lock().restart_window();
+    }
+
+    /// Continue the analysis `earlier` made of this same source.
+    pub(crate) fn inherit_tonal_balance(&self, earlier: &SourceTap) {
+        let totals = earlier.tonal_balance.lock().totals();
+        self.tonal_balance.lock().absorb(totals);
+    }
+
+    pub(crate) fn eq_advice(&self) -> Option<EqAdvice> {
+        self.tonal_balance.lock().advice()
     }
 }
 
@@ -1291,6 +1314,7 @@ pub(crate) fn spawn_standby_predecoder_with_error_hook(
                 let seek = tap.seek_req.lock().take();
                 if let Some(ms) = seek {
                     tap.eof.store(false, Ordering::Release);
+                    tap.restart_tonal_balance_window();
                     if ms > 0 {
                         tap.freeze_waveform_prefix();
                     }
@@ -1352,6 +1376,7 @@ pub(crate) fn spawn_standby_predecoder_with_error_hook(
                     tap.ready.store(true, Ordering::Release);
                 }
                 drop(seek_req);
+                tap.push_tonal_balance(&scratch[..aligned]);
                 if let Some(snap) = maybe_snap
                     && let Some(cb_lock) = waveform_callback.as_ref()
                 {

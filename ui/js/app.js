@@ -1274,6 +1274,7 @@
 
     const playing = isPlayingSnapshot(snap);
     document.body.classList.toggle("is-playing", playing);
+    RYTM.aiAgent?.onPlaybackState?.(snap.status);
 
     const snapAxis = RYTM.api.normalizeAxis(snap.axis);
     const cornerMiniActive = Boolean(RYTM.youtubeAxis?.cornerMiniActive);
@@ -3783,6 +3784,23 @@
     `;
   }
 
+  async function openMusicPlaylist(pid, kind) {
+    if (state.axis === "youtube") await switchAxis("music", { allowCornerMini: true });
+    if (kind === "local") {
+      state.selectedLocalPlaylistId = pid;
+      navigateView("playlists");
+      return;
+    }
+    const meta = state.cloudPlaylists.find((p) => p.id === pid);
+    const full = await RYTM.api.getMusicPlaylist(pid).catch(() => null);
+    state.activeCloudPlaylist = full ? {
+      ...full,
+      name: full.name || meta?.title || "Playlist",
+      cover_url: full.cover_url || meta?.thumbnail_url || null
+    } : null;
+    navigateView("cloud-playlists");
+  }
+
   function renderHomeView() {
     const el = document.getElementById("view-home");
     if (!el) return;
@@ -4002,25 +4020,7 @@
     });
 
     el.querySelectorAll("[data-home-pl-open]").forEach((card) => {
-      const openHomePl = async () => {
-        const pid = card.dataset.homePlOpen;
-        const kind = card.dataset.homePlKind;
-        if (kind === "local") {
-          state.selectedLocalPlaylistId = pid;
-          navigateView("playlists");
-          return;
-        }
-        const meta = state.cloudPlaylists.find((p) => p.id === pid);
-        const full = await RYTM.api.getMusicPlaylist(pid).catch(() => null);
-        if (full) {
-          state.activeCloudPlaylist = {
-            ...full,
-            name: full.name || meta?.title || "Playlist",
-            cover_url: full.cover_url || meta?.thumbnail_url || null
-          };
-        }
-        navigateView("cloud-playlists");
-      };
+      const openHomePl = () => openMusicPlaylist(card.dataset.homePlOpen, card.dataset.homePlKind);
       card.querySelector(".media-card-trigger").addEventListener("click", openHomePl);
     });
 
@@ -7118,30 +7118,85 @@
     }
   }
 
-  async function playUrlById(id, axis, startPositionMs = 0) {
-    if (!id) return false;
-    const startMs = typeof startPositionMs === "number" && startPositionMs > 0 ? Math.round(startPositionMs) : 0;
-    if (axis === "youtube" && isYoutubeEnabled()) {
-      hideAndDetachCornerMini({ pauseIfPlaying: false });
-      const playPayload = { video_id: id, axis: "youtube" };
-      if (startMs > 0) playPayload.position_ms = startMs;
-      const snap = await RYTM.api.play(playPayload).catch(() => null);
-      if (snap) applySnapshot(snap);
-      setAxisUI("youtube");
-      await RYTM.youtubeAxis.activate(
-        id,
-        startMs > 0 ? startMs : null,
-        { notifyBackend: false, videoHint: snap?.current_video || null }
-      );
-    } else {
-      hideAndDetachCornerMini({ pauseIfPlaying: true });
-      setAxisUI("music");
-      const snap = await RYTM.api.play({ video_id: id, axis: "music" }).catch(() => null);
-      if (snap) applySnapshot(snap);
-      openLyricsPlayerForTrack(snap?.current_track || null);
-      if (startMs > 0) {
-        await seekTo(startMs);
+  function matchesPlayback(snap, id, axis) {
+    const status = snap?.status?.state ?? snap?.status;
+    if (status !== "playing" && status !== "loading") return false;
+    if (axis === "youtube") {
+      return isYoutubeEnabled() && (snap.axis === "youtube" || snap.axis === "you_tube") &&
+        snap.current_video?.id === id && snap.video_mode !== "audio_only";
+    }
+    return axis === "music" && snap.axis === "music" && snap.current_track?.id === id;
+  }
+
+  function mediaStarted(el) {
+    return el?.readyState >= 2 && !el.paused && !el.ended && !el.error && !el.seeking;
+  }
+
+  async function waitForMediaStart(id, axis) {
+    const deadline = performance.now() + 20000;
+    while (performance.now() < deadline) {
+      const snap = state.snapshot;
+      if (!matchesPlayback(snap, id, axis)) return false;
+      const playing = isPlayingSnapshot(snap);
+      if (axis === "youtube") {
+        const yt = RYTM.youtubeAxis;
+        if (yt.currentVideo?.id !== id || yt.stream.audioOnly) return false;
+        const video = yt.getVideoEl();
+        if (RYTM.api.previewMode) {
+          if (playing && yt.previewPlaying) return true;
+        } else if (playing && !yt.loadingVideoId && yt.recovery.retryTimer === null &&
+            yt.isCurrentMedia(video) && mediaStarted(video) &&
+            (!yt.shouldUseCompanionAudio() || (yt.isCurrentMedia(yt.companionAudioEl) &&
+              mediaStarted(yt.companionAudioEl)))) {
+          return true;
+        }
+      } else if (isBrowserAudioMode(snap) && !RYTM.api.previewMode) {
+        const session = browserAudio.session;
+        if (session?.id !== id || session.failed) return false;
+        if (playing && mediaStarted(session.audio)) return true;
+      } else if (playing) {
+        return true;
       }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return false;
+  }
+
+  async function playUrlById(id, axis, startPositionMs = 0) {
+    if (!id || (axis !== "music" && (axis !== "youtube" || !isYoutubeEnabled()))) return false;
+    const startMs = typeof startPositionMs === "number" && startPositionMs > 0 ? Math.round(startPositionMs) : 0;
+    const payload = { video_id: id, axis };
+    if (axis === "youtube" && startMs > 0) payload.position_ms = startMs;
+    const prior = state.snapshot;
+    const response = await RYTM.api.play(payload).catch(() => null);
+    if (!matchesPlayback(response, id, axis)) return false;
+
+    // The matching state event can arrive before the POST (including a decoder error).
+    const latest = state.snapshot;
+    const useLatest = response.sync_epoch && latest?.sync_epoch &&
+      (latest.sync_epoch > response.sync_epoch ||
+        (latest !== prior && latest.sync_epoch === response.sync_epoch));
+    const snap = useLatest ? latest : response;
+    if (!matchesPlayback(snap, id, axis)) return false;
+
+    // The backend already switched tracks. A pause here would stop the new song.
+    hideAndDetachCornerMini({ pauseIfPlaying: false });
+    setAxisUI(axis);
+    if (axis === "youtube") {
+      const yt = RYTM.youtubeAxis;
+      const opts = { notifyBackend: false, videoHint: snap.current_video, abLoop: snap.ab_loop };
+      const activated = yt.currentVideo?.id === id && yt.stream.audioOnly
+        ? yt.loadVideoById(id, startMs || null, opts)
+        : yt.activate(id, startMs || null, opts);
+      applySnapshot(snap, { skipVideoActivate: true });
+      await activated;
+    } else {
+      if (isBrowserAudioMode(snap) && browserAudio.session?.id === id && browserAudio.session.failed) {
+        browserAudio.session = null;
+      }
+      applySnapshot(snap);
+      openLyricsPlayerForTrack(snap.current_track);
+      if (startMs > 0) await seekTo(startMs);
     }
     return true;
   }
@@ -8076,6 +8131,13 @@
       navigateView("stage");
       return Promise.resolve();
     };
+    RYTM.openMusicPlaylist = openMusicPlaylist;
+    RYTM.isYoutubeEnabled = isYoutubeEnabled;
+    // Copilot candidates play through the pasted-link path. A video never falls back to the music axis.
+    RYTM.playMediaById = (id, axis) =>
+      axis === "music" || (axis === "youtube" && isYoutubeEnabled())
+        ? playUrlById(id, axis).then(ok => ok && waitForMediaStart(id, axis))
+        : Promise.resolve(false);
     RYTM.refreshPlaylists = () => loadPlaylistsData({ render: state.view === "playlists" });
 
     RYTM.youtubeAxis.mount(document.getElementById("youtubeAxisRoot"), {

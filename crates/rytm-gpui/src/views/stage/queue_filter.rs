@@ -172,8 +172,7 @@ fn compose(out: &mut String, voicing: Voicing) {
     }
 }
 
-#[cfg(test)]
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     let mut out = String::new();
     fold_into(&mut out, text);
     out

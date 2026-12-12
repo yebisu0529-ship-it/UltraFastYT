@@ -35,6 +35,13 @@ jobs:
 
       - run: cargo test --workspace
 
+      - name: Test Copilot without the desktop feature
+        if: runner.os == 'Linux'
+        run: 'cargo test -p rytm-app --no-default-features --features rustyoutube --lib -- ai_agent:: mcp:: copilot'
+
+      - name: Test Copilot interactions
+        run: node --test scripts/ui-tests/ai-agent.test.js
+
       - name: Check JavaScript and shell scripts
         shell: bash
         run: |

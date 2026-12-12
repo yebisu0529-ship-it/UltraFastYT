@@ -35,6 +35,7 @@
       needsBaseUrl: false,
       presetModels: [
         "auto",
+        "gpt-6.3-astra",
         "gpt-5.4",
         "gpt-5.3-codex",
         "o4-mini",
@@ -119,6 +120,21 @@
       labelKey: "ai_chip_status_label",
       promptKey: "ai_chip_status_prompt"
     }
+  ];
+
+  // Mirrors rytm_core::copilot::Group::ALL. A group from a newer server sorts after these, in arrival order.
+  const SAMPLE_GROUP_ORDER = ["sound", "mix", "playback", "insights", "discover", "video"];
+  const SAMPLE_GROUP_FALLBACK = "other";
+  // The API carries neither value: they mirror rytm_core::EQ_FREQUENCIES_HZ and rytm_core::copilot::PREVIEW_SECS.
+  const EQ_BAND_HZ = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+  const EQ_PREVIEW_SECS = 20;
+  const EQ_STATUSES = new Set(["preview", "track", "restored", "saved", "undone", "expired"]);
+  const EQ_OPERATIONS = new Set(["preview", "track", "restore", "save", "undo"]);
+  const LOCAL_ACTION_TIMEOUT_MS = 30000;
+
+  const CODEX_MODEL_CHOICES = [
+    { model: "auto", labelKey: "ai_codex_model_auto" },
+    { model: "gpt-6.3-astra", labelKey: "ai_codex_model_astra" }
   ];
 
   const MCP_CLAUDE_CURSOR_JSON = JSON.stringify(
@@ -270,6 +286,27 @@
     return rawSummary ? clipStepText(rawSummary, 140) : "";
   }
 
+  const TRACE_LABELS = new Map([
+    ["search_music", "ai_step_search_music"],
+    ["search_youtube", "ai_step_search_youtube"],
+    ["get_player_state", "ai_step_get_player_state"],
+    ["get_lyrics", "ai_step_get_lyrics"],
+    ["get_charts", "ai_step_get_charts"],
+    ["list_playlists", "ai_step_list_playlists"],
+    ["propose_playlist", "ai_step_propose_playlist"],
+    ["create_playlist", "ai_step_create_playlist"],
+    ["add_to_playlist", "ai_step_add_to_playlist"],
+    ["remove_from_playlist", "ai_step_remove_from_playlist"],
+    ["delete_playlist", "ai_step_delete_playlist"],
+    ["enqueue_tracks", "ai_step_enqueue_tracks"],
+    ["play_music", "ai_step_play_music"],
+    ["play_youtube_video", "ai_step_play_youtube_video"],
+    ["control_playback", "ai_step_control_playback"],
+    ["set_eq", "ai_step_set_eq"],
+    ["set_theme", "ai_step_set_theme"],
+    ["copilot_action", "ai_step_copilot_action"],
+  ]);
+
   function stepStatusLabel(status) {
     if (status === "error") return tr("ai_trace_status_error");
     if (status === "ok") return tr("ai_trace_status_ok");
@@ -340,6 +377,14 @@
 
   function createRunId() {
     return `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  let messageSeq = 0;
+
+  // The counter keeps ids apart when two messages are made in the same millisecond. Lookups by message id depend on that.
+  function createMessageId(prefix) {
+    messageSeq += 1;
+    return `${prefix}_${Date.now()}_${messageSeq}`;
   }
 
   function isAbortError(err) {
@@ -424,6 +469,400 @@
       }
     }
     return out;
+  }
+
+  function uiLocale() {
+    return RYTM.i18n?.getLocale?.() === "ja" ? "ja" : "en";
+  }
+
+  function describeRequestError(err) {
+    if (isAbortError(err) || isNetworkOrTimeoutError(err)) return tr("ai_network_error");
+    return err && err.message ? err.message : tr("ai_request_failed");
+  }
+
+  function trackTime(durationMs) {
+    if (!Number.isSafeInteger(durationMs) || durationMs < 1) return "";
+    const seconds = Math.floor(durationMs / 1000);
+    const hours = Math.floor(seconds / 3600);
+    const mins = Math.floor(seconds / 60) % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return (hours ? hours + ":" + pad(mins) : mins) + ":" + pad(seconds % 60);
+  }
+
+  function toProposalCard(proposal) {
+    if (!proposal || typeof proposal !== "object") return null;
+    return {
+      ...proposal,
+      tracks: Array.isArray(proposal.tracks) ? proposal.tracks.map((t) => ({ ...t })) : [],
+      _status: "pending",
+      _error: null,
+      _result: null
+    };
+  }
+
+  const MEDIA_LIMIT = 6;
+  const MEDIA_PREVIEW = 3;
+  const MEDIA_MAX_MS = 100 * 3600 * 1000;
+  const MEDIA_ID = /^[A-Za-z0-9_-]{11}$/;
+  const MEDIA_AXES = new Set(["music", "youtube"]);
+
+  // Server text ends up on a button: drop control and bidi-override characters, collapse spaces, cap the length.
+  function mediaText(raw, limit) {
+    if (typeof raw !== "string") return "";
+    const text = raw
+      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ")
+      .replace(/[\u200b\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const chars = Array.from(text);
+    return chars.length > limit ? `${chars.slice(0, limit - 1).join("").trimEnd()}…` : text;
+  }
+
+  // Candidates are the search results the server attached to a final step as detail.media. The answer text is never read for them.
+  function normalizeMedia(raw) {
+    const out = [];
+    const seen = new Set();
+    for (const item of Array.isArray(raw) ? raw.slice(0, MEDIA_LIMIT) : []) {
+      if (!item || typeof item !== "object") continue;
+      const { axis, id } = item;
+      const title = mediaText(item.title, 160);
+      if (!MEDIA_AXES.has(axis) || typeof id !== "string" || !MEDIA_ID.test(id) || !title) continue;
+      const key = `${axis}:${id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const ms = item.duration_ms;
+      out.push({
+        key,
+        axis,
+        id,
+        title,
+        byline: mediaText(item.byline, 120),
+        duration_ms: Number.isSafeInteger(ms) && ms > 0 && ms <= MEDIA_MAX_MS ? ms : 0
+      });
+    }
+    return out;
+  }
+
+  function nearFeedEnd(feed, height = feed.clientHeight) {
+    return feed.scrollHeight - feed.scrollTop - height <= 40;
+  }
+
+  function youtubeAvailable() {
+    return typeof RYTM.isYoutubeEnabled === "function" && RYTM.isYoutubeEnabled() === true;
+  }
+
+  // A step in an HTTP result belongs to the run that was sent. Only a step naming another run is refused.
+  function isFinalOf(step, runId) {
+    if (!step || typeof step !== "object" || String(step.kind || "").toLowerCase() !== "final") return false;
+    const owner = step.run_id || step.runId;
+    return !owner || String(owner) === runId;
+  }
+
+  function mediaFocusKey(el) {
+    const d = el && el.dataset;
+    if (!d) return "";
+    if (d.aiMedia !== undefined) return `pick|${d.aiMedia}|${d.mediaAxis}|${d.mediaId}`;
+    return d.aiMediaMore !== undefined ? `more|${d.aiMediaMore}` : "";
+  }
+
+  function mediaItemHtml(msgId, item, status, locked) {
+    const axis = tr(item.axis === "youtube" ? "ai_media_axis_youtube" : "ai_media_axis_music");
+    const time = trackTime(item.duration_ms);
+    const label = tr("ai_media_play_aria", { title: item.title, detail: [item.byline, axis, time].filter(Boolean).join(" · ") });
+    const mine = status && status.key === item.key ? status.kind : "";
+    const state = mine === "busy" ? " is-busy" : mine === "ok" ? " is-done" : "";
+    return `
+      <li>
+        <button type="button" class="rytm-ai-media-item${state}" data-ai-media="${escapeAttr(msgId)}" data-media-axis="${escapeAttr(item.axis)}" data-media-id="${escapeAttr(item.id)}" title="${escapeAttr(item.title)}" aria-label="${escapeAttr(label)}"${locked ? " disabled" : ""}>
+          <span class="rytm-ai-media-main">
+            <span class="rytm-ai-media-name">${escapeHtml(item.title)}</span>
+            ${item.byline ? `<span class="rytm-ai-media-byline">${escapeHtml(item.byline)}</span>` : ""}
+          </span>
+          <span class="rytm-ai-media-side">
+            <span class="rytm-ai-media-axis" data-axis="${escapeAttr(item.axis)}">${escapeHtml(axis)}</span>
+            ${time ? `<span class="rytm-ai-media-time">${escapeHtml(time)}</span>` : ""}
+          </span>
+        </button>
+      </li>
+    `;
+  }
+
+  function mediaStatusHtml(msgId, media) {
+    const status = media.status;
+    if (!status) return "";
+    const title = (media.items.find((item) => item.key === status.key) || {}).title || "";
+    if (status.kind === "busy") {
+      return `<span class="rytm-ai-media-status" role="status">${escapeHtml(tr("ai_media_starting"))}</span>`;
+    }
+    if (status.kind === "error") {
+      const text = tr(status.reason === "youtube" ? "ai_media_err_youtube" : "ai_media_err_failed", { title });
+      return `<span class="rytm-ai-media-status is-error" role="alert">${escapeHtml(text)}</span>`;
+    }
+    return `<span class="rytm-ai-media-status" role="status">✓ ${escapeHtml(tr("ai_media_started", { title }))}</span>
+      <button type="button" class="btn btn-sm rytm-ai-media-open" data-ai-media-open="${escapeAttr(msgId)}">${escapeHtml(tr("ai_media_open_player"))}</button>`;
+  }
+
+  function foldText(raw) {
+    return String(raw ?? "").normalize("NFKC").toLowerCase();
+  }
+
+  // The server owns the catalog. A sample with a prompt runs through the AI; one without runs on this device.
+  function normalizeSamples(raw) {
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw && raw.samples) ? raw.samples : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      const title = typeof item.title === "string" ? item.title.trim() : "";
+      if (!id || !title || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        group: typeof item.group === "string" && item.group.trim() ? item.group.trim() : SAMPLE_GROUP_FALLBACK,
+        title,
+        detail: typeof item.detail === "string" ? item.detail.trim() : "",
+        prompt: typeof item.prompt === "string" && item.prompt.trim() ? item.prompt : null
+      });
+    }
+    return out;
+  }
+
+  function sampleGroupLabel(group) {
+    const key = `ai_gallery_group_${group}`;
+    const label = tr(key);
+    return label !== key ? label : group.charAt(0).toUpperCase() + group.slice(1);
+  }
+
+  function buildGalleryView(items, { query = "", group = "all" } = {}) {
+    const tokens = foldText(query).split(/\s+/).filter(Boolean);
+    const buckets = new Map();
+    for (const item of items) {
+      if (!buckets.has(item.group)) buckets.set(item.group, []);
+      buckets.get(item.group).push(item);
+    }
+    const rank = (id) => {
+      const at = SAMPLE_GROUP_ORDER.indexOf(id);
+      return at < 0 ? SAMPLE_GROUP_ORDER.length : at;
+    };
+    const ids = [...buckets.keys()].sort((a, b) => rank(a) - rank(b));
+    const active = ids.includes(group) ? group : "all";
+    const chips = [];
+    const sections = [];
+    let matched = 0;
+    let shown = 0;
+    for (const id of ids) {
+      const label = sampleGroupLabel(id);
+      const hits = tokens.length
+        ? buckets.get(id).filter((item) => {
+            const haystack = foldText(`${item.title} ${item.detail} ${label}`);
+            return tokens.every((token) => haystack.includes(token));
+          })
+        : buckets.get(id);
+      chips.push({ id, label, count: hits.length });
+      matched += hits.length;
+      if (active === "all" || active === id) {
+        sections.push({ id, label, items: hits });
+        shown += hits.length;
+      }
+    }
+    return { query, group: active, total: items.length, matched, shown, chips, sections };
+  }
+
+  function galleryDomId(group) {
+    return `rytmAiGalleryGroup-${String(group).replace(/[^A-Za-z0-9_-]/g, "_")}`;
+  }
+
+  function sampleItemHtml(sample, busy) {
+    const ai = Boolean(sample.prompt);
+    const badge = tr(ai ? "ai_gallery_badge_ai" : "ai_gallery_badge_local");
+    const hint = ai ? `${badge}: ${sample.prompt}` : sample.detail || sample.title;
+    return `
+      <li>
+        <button type="button" class="rytm-ai-sample ${ai ? "is-ai" : "is-local"}" data-ai-sample="${escapeAttr(sample.id)}" data-ai-kind="${ai ? "ai" : "local"}" title="${escapeAttr(hint)}"${busy ? " disabled" : ""}>
+          <span class="rytm-ai-sample-main">
+            <span class="rytm-ai-sample-title">${escapeHtml(sample.title)}</span>
+            ${sample.detail ? `<span class="rytm-ai-sample-detail">${escapeHtml(sample.detail)}</span>` : ""}
+          </span>
+          <span class="rytm-ai-sample-badge">${escapeHtml(badge)}</span>
+        </button>
+        ${ai ? `<button type="button" class="btn btn-sm" data-ai-edit-sample="${escapeAttr(sample.id)}" aria-label="${escapeAttr(tr("ai_edit_sample") + " " + sample.title)}"${busy ? " disabled" : ""}>${escapeHtml(tr("ai_edit_sample"))}</button>` : ""}
+      </li>
+    `;
+  }
+
+  function gallerySectionHtml(section, busy) {
+    const domId = galleryDomId(section.id);
+    return `
+      <section data-ai-gallery-section="${escapeAttr(section.id)}" aria-labelledby="${escapeAttr(domId)}">
+        <h3 class="rytm-ai-gallery-group-title" id="${escapeAttr(domId)}">
+          <span>${escapeHtml(section.label)}</span>
+          <span class="rytm-ai-gallery-group-count">${section.items.length}</span>
+        </h3>
+        <ul class="rytm-ai-gallery-items">${section.items.map((item) => sampleItemHtml(item, busy)).join("")}</ul>
+      </section>
+    `;
+  }
+
+  function galleryMessageHtml(text, { error = false, action = "" } = {}) {
+    return `<div class="rytm-ai-gallery-message${error ? " is-error" : ""}"><span>${escapeHtml(text)}</span>${action}</div>`;
+  }
+
+  function galleryParts(model) {
+    const blank = { chips: "", notice: "", status: "", list: "" };
+    if (model.mode === "preview") return { ...blank, list: galleryMessageHtml(tr("ai_gallery_preview")) };
+    if (model.mode === "loading") return { ...blank, list: galleryMessageHtml(tr("ai_gallery_loading")) };
+    if (model.mode === "error") {
+      const retry = `<button type="button" class="btn btn-sm" data-ai-gallery-retry="1">${escapeHtml(tr("common_retry"))}</button>`;
+      return { ...blank, list: galleryMessageHtml(tr("ai_gallery_failed", { msg: model.error }), { error: true, action: retry }) };
+    }
+
+    const { view, busy } = model;
+    const chips = [{ id: "all", label: tr("ai_gallery_group_all"), count: view.matched }, ...view.chips]
+      .map(
+        (chip) =>
+          `<button type="button" class="rytm-ai-chip rytm-ai-gallery-chip${chip.count ? "" : " is-empty"}" data-ai-gallery-group="${escapeAttr(chip.id)}" aria-pressed="${view.group === chip.id ? "true" : "false"}">${escapeHtml(chip.label)}<span class="rytm-ai-gallery-chip-count">${chip.count}</span></button>`
+      )
+      .join("");
+    const sections = view.sections.filter((section) => section.items.length);
+    const list = sections.length
+      ? sections.map((section) => gallerySectionHtml(section, busy)).join("")
+      : galleryMessageHtml(tr("ai_gallery_no_match", { query: view.query.trim() }));
+    const filtered = Boolean(view.query.trim()) || view.group !== "all";
+
+    let notice = "";
+    if (busy) {
+      notice = `<div class="rytm-ai-gallery-notice">${escapeHtml(tr("ai_gallery_busy"))}</div>`;
+    } else if (model.needAi) {
+      notice = `<div class="rytm-ai-gallery-notice"><span>${escapeHtml(tr("ai_gallery_need_ai"))}</span><button type="button" class="btn btn-sm" data-ai-gallery-setup="1">${escapeHtml(tr("ai_gallery_open_setup"))}</button></div>`;
+    }
+    return {
+      chips,
+      notice,
+      status: filtered ? tr("ai_gallery_count", { shown: view.shown, total: view.total }) : "",
+      list
+    };
+  }
+
+  function makeEqCard(raw, extra = {}) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id) return null;
+    const bands = EQ_BAND_HZ.map((_, i) => {
+      const db = Array.isArray(raw.bands_db) ? Number(raw.bands_db[i]) : 0;
+      return Number.isFinite(db) ? db : 0;
+    });
+    const dominant = raw.dominant_band;
+    return {
+      id,
+      title: typeof raw.title === "string" ? raw.title : "",
+      bands,
+      dominant: Number.isInteger(dominant) && dominant >= 0 && dominant < EQ_BAND_HZ.length ? dominant : null,
+      native: raw.native === true,
+      measured: Boolean(raw.media_id),
+      action: typeof extra.action === "string" && extra.action ? extra.action : null,
+      summary: typeof extra.summary === "string" ? extra.summary.trim() : "",
+      phase: "offered",
+      canUndo: false,
+      busy: null,
+      error: null
+    };
+  }
+
+  function applyEqStatus(card, status) {
+    if (!EQ_STATUSES.has(status)) return false;
+    const before = `${card.phase}|${card.canUndo}`;
+    if (status === "preview") {
+      if (card.phase === "offered") card.phase = "previewing";
+    } else if (status === "track") {
+      if (card.phase === "offered" || card.phase === "previewing") card.phase = "track";
+    } else if (status === "restored") {
+      if (card.phase === "previewing" || card.phase === "track") card.phase = "offered";
+    } else if (status === "saved") {
+      card.phase = "saved";
+      card.canUndo = true;
+    } else if (status === "undone") {
+      if (card.phase === "saved") {
+        card.phase = "undone";
+        card.canUndo = false;
+      }
+    } else if (status === "expired") {
+      if (card.phase === "saved") card.canUndo = false;
+      else if (card.phase !== "undone") card.phase = "expired";
+    }
+    return before !== `${card.phase}|${card.canUndo}`;
+  }
+
+  function formatHz(hz) {
+    return hz >= 1000 ? `${hz / 1000}k` : String(hz);
+  }
+
+  function formatDb(db) {
+    const rounded = Math.round(db * 100) / 100;
+    return `${rounded > 0 ? "+" : ""}${rounded.toFixed(Number.isInteger(rounded * 10) ? 1 : 2)}`;
+  }
+
+  function eqAvailable(card, operation, playback) {
+    if (operation !== "preview" && operation !== "track") return true;
+    return card.native && (playback == null || playback === "playing" || (operation === "track" && playback === "paused"));
+  }
+
+  function eqNote(card, playback) {
+    if (card.phase === "track") return tr("ai_eq_note_track");
+    if (card.phase === "previewing") return tr("ai_eq_note_preview", { secs: EQ_PREVIEW_SECS });
+    if (card.phase === "saved") return tr(card.canUndo ? "ai_eq_note_saved" : "ai_eq_note_saved_final");
+    if (card.phase === "undone") return tr("ai_eq_note_undone");
+    if (card.phase === "expired") return tr(card.measured ? "ai_eq_note_previous" : "ai_eq_note_expired");
+    if (!card.native) return tr("ai_eq_note_no_preview");
+    return tr(eqAvailable(card, "preview", playback) ? "ai_eq_note_offer" : "ai_eq_note_wait", { secs: EQ_PREVIEW_SECS });
+  }
+
+  function eqActionsHtml(card, playback) {
+    const id = escapeAttr(card.id);
+    const op = (name, labelKey, { primary = false, disabled = false } = {}) =>
+      `<button type="button" class="btn btn-sm${primary ? " btn-accent" : ""}" data-ai-eq-op="${name}" data-eq-id="${id}"${card.busy || disabled ? " disabled" : ""}>${escapeHtml(tr(labelKey))}</button>`;
+    const track = card.native ? op("track", "ai_eq_btn_track", { disabled: !eqAvailable(card, "track", playback) }) : "";
+    if (card.phase === "offered") {
+      const preview = eqAvailable(card, "preview", playback);
+      return (
+        op("preview", "ai_eq_btn_preview", { primary: preview, disabled: !preview }) +
+        track +
+        op("save", "ai_eq_btn_save", { primary: !card.native })
+      );
+    }
+    if (card.phase === "previewing" || card.phase === "track") {
+      return op("restore", "ai_eq_btn_restore") + (card.phase === "previewing" ? track : "") + op("save", "ai_eq_btn_save", { primary: true });
+    }
+    if (card.phase === "saved" && card.canUndo) return op("undo", "ai_eq_btn_undo");
+    if (card.phase === "expired" && card.action) {
+      return `<button type="button" class="btn btn-sm" data-ai-eq-again="${id}"${card.busy ? " disabled" : ""}>${escapeHtml(tr(card.measured ? "ai_eq_btn_analyze" : "ai_eq_btn_again"))}</button>`;
+    }
+    return "";
+  }
+
+  function eqCardHtml(card, playback) {
+    const scale = Math.max(3, ...card.bands.map((db) => Math.abs(db)));
+    const bars = card.bands
+      .map((db, i) => {
+        const strongest = card.dominant === i;
+        const hint = `${EQ_BAND_HZ[i]} Hz: ${formatDb(db)} dB${strongest ? ` (${tr("ai_eq_dominant_title")})` : ""}`;
+        return `<span class="rytm-ai-eq-band${strongest ? " is-strongest" : ""}" title="${escapeAttr(hint)}" aria-hidden="true"><span class="rytm-ai-eq-plot"><span class="rytm-ai-eq-bar ${db < 0 ? "is-cut" : "is-boost"}" style="--eq-h:${Math.round((Math.abs(db) / scale) * 100)}%"></span></span><span class="rytm-ai-eq-hz">${formatHz(EQ_BAND_HZ[i])}</span></span>`;
+      })
+      .join("");
+    const list = card.bands.map((db, i) => `${EQ_BAND_HZ[i]} Hz ${formatDb(db)} dB`).join(", ");
+    return `
+      <div class="rytm-ai-eq-card" data-eq-id="${escapeAttr(card.id)}" data-eq-phase="${card.phase}">
+        <div class="rytm-ai-eq-head">
+          <span class="rytm-ai-eq-title">${escapeHtml(card.title || tr("ai_eq_badge"))}</span>
+          <span class="rytm-ai-eq-badge">${escapeHtml(tr("ai_eq_badge"))}</span>
+        </div>
+        ${card.summary ? `<div class="rytm-ai-eq-summary">${escapeHtml(card.summary)}</div>` : ""}
+        <div class="rytm-ai-eq-bands" role="img" aria-label="${escapeAttr(tr("ai_eq_bands_aria", { list }))}">${bars}</div>
+        <div class="rytm-ai-eq-note">${escapeHtml(card.busy ? tr("ai_working") : eqNote(card, playback))}</div>
+        ${card.error ? `<div class="rytm-ai-eq-error">${escapeHtml(card.error)}</div>` : ""}
+        <div class="rytm-ai-eq-actions">${eqActionsHtml(card, playback)}</div>
+      </div>
+    `;
   }
 
   function injectStyles() {
@@ -569,7 +1008,7 @@
 
       .rytm-ai-tabs {
         display: grid;
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 6px;
         padding: 8px 14px;
         border-bottom: 1px solid var(--border-subtle, var(--border-hairline, #252832));
@@ -583,7 +1022,10 @@
         color: var(--text-secondary, #a1a8b8);
         font-size: 12px;
         font-weight: 600;
-        padding: 6px 10px;
+        padding: 6px 8px;
+        min-width: 0;
+        line-height: 1.25;
+        overflow-wrap: anywhere;
         border-radius: var(--radius-md, 4px);
         cursor: pointer;
         transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
@@ -1189,9 +1631,10 @@
     constructor() {
       this.drawer = null;
       this.backdrop = null;
-      this.activeTab = "chat";
+      this.activeTab = null;
       this.activeMcpTab = "claude";
       this.messages = [];
+      this.eqPlayback = null;
       this.activeRun = null;
       this.activeRunId = null;
       this.activeAbort = null;
@@ -1209,6 +1652,12 @@
       this.oauthWaiting = false;
       this.oauthPollTimer = null;
       this.lastFeedback = null;
+      this.localBusy = false;
+      this.gallery = { query: "", group: "all" };
+      this.sampleCache = new Map();
+      this.sampleInflight = new Set();
+      this.sampleErrors = new Map();
+      this.galleryScroll = 0;
       this.previewConfig = {
         provider: "codex_cli",
         model: "auto",
@@ -1261,6 +1710,7 @@
       this.subscribeI18n();
       this.syncProviderFormFromSelection();
       this.renderMessages();
+      this.renderGallery();
       this.renderMcpSnippet();
       this.refreshConfig({ silent: true });
       this.syncTriggerButtons(this.isOpen());
@@ -1303,6 +1753,10 @@
         (p) => `<option value="${escapeAttr(p.id)}">${escapeHtml(tr(p.labelKey))}</option>`
       ).join("");
 
+      const codexPicksHtml = CODEX_MODEL_CHOICES.map(
+        (c) => `<button class="btn btn-sm rytm-ai-codex-pick" type="button" data-codex-model="${escapeAttr(c.model)}" aria-pressed="false">${escapeHtml(tr(c.labelKey))}</button>`
+      ).join("");
+
       return `
         <div class="rytm-ai-header">
           <div class="rytm-ai-title-wrap">
@@ -1330,6 +1784,9 @@
           <button class="rytm-ai-tab-btn active" type="button" role="tab" aria-selected="true" data-ai-tab="chat">
             ${escapeHtml(tr("ai_tab_chat"))}
           </button>
+          <button class="rytm-ai-tab-btn" type="button" role="tab" aria-selected="false" data-ai-tab="samples">
+            ${escapeHtml(tr("ai_tab_samples"))}
+          </button>
           <button class="rytm-ai-tab-btn" type="button" role="tab" aria-selected="false" data-ai-tab="providers">
             ${escapeHtml(tr("ai_tab_providers"))}
           </button>
@@ -1339,6 +1796,7 @@
           <div class="rytm-ai-chips" id="rytmAiChipsRow">${chipsHtml}</div>
           <div class="rytm-ai-feed" id="rytmAiFeed"></div>
           <div class="rytm-ai-composer">
+            <button id="rytmAiQuote" type="button" class="btn btn-sm" hidden></button>
             <label class="sr-only" for="rytmAiPromptInput">${escapeHtml(promptLabel())}</label>
             <textarea
               class="rytm-ai-textarea"
@@ -1355,6 +1813,18 @@
               </div>
             </div>
           </div>
+        </section>
+
+        <section class="rytm-ai-panel" id="rytmAiTabSamples" role="tabpanel">
+          <div class="rytm-ai-gallery-head">
+            <p class="rytm-ai-gallery-intro" id="rytmAiGalleryIntro">${escapeHtml(tr("ai_gallery_intro"))}</p>
+            <label class="sr-only" id="rytmAiGallerySearchLabel" for="rytmAiGallerySearch">${escapeHtml(tr("ai_gallery_search_label"))}</label>
+            <input class="rytm-ai-input rytm-ai-gallery-search" id="rytmAiGallerySearch" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" placeholder="${escapeAttr(tr("ai_gallery_search_placeholder"))}">
+            <div class="rytm-ai-gallery-groups" id="rytmAiGalleryGroups" role="group" aria-label="${escapeAttr(tr("ai_gallery_groups_aria"))}"></div>
+            <div id="rytmAiGalleryNotice"></div>
+            <div class="rytm-ai-gallery-status" id="rytmAiGalleryStatus" role="status" aria-live="polite"></div>
+          </div>
+          <div class="rytm-ai-gallery-list" id="rytmAiGalleryList"></div>
         </section>
 
         <section class="rytm-ai-panel" id="rytmAiTabProviders" role="tabpanel">
@@ -1433,6 +1903,11 @@
                 <label class="rytm-ai-label" id="rytmAiModelLabel" for="rytmAiModelInput">${escapeHtml(tr("ai_model_label"))}</label>
                 <input class="rytm-ai-input" id="rytmAiModelInput" type="text" list="rytmAiModelDatalist" autocomplete="off" placeholder="${escapeAttr(tr("ai_model_placeholder"))}">
                 <datalist id="rytmAiModelDatalist"></datalist>
+                <div class="rytm-ai-codex-picks hidden" id="rytmAiCodexModelPicks">
+                  <span class="rytm-ai-label" id="rytmAiCodexModelLabel">${escapeHtml(tr("ai_codex_model_label"))}</span>
+                  <div class="rytm-ai-btn-row" role="group" aria-labelledby="rytmAiCodexModelLabel">${codexPicksHtml}</div>
+                  <span class="rytm-ai-hint" id="rytmAiCodexModelHint">${escapeHtml(tr("ai_codex_model_hint"))}</span>
+                </div>
               </div>
 
               <div class="rytm-ai-field" id="rytmAiApiKeyField">
@@ -1504,6 +1979,7 @@
         });
       }
 
+      this.drawer.querySelector("#rytmAiQuote")?.addEventListener("click", () => this.quoteAnswer(""));
       this.drawer.querySelector("#rytmAiSendBtn")?.addEventListener("click", () => {
         if (this.sending) this.cancelActiveRun();
         else this.submitFromInput();
@@ -1511,14 +1987,54 @@
       this.drawer.querySelector("#rytmAiClearChatBtn")?.addEventListener("click", () => {
         if (this.sending) this.cancelActiveRun();
         this.messages = [];
+        this.quoteAnswer("");
         this.activeRun = null;
         this.renderMessages();
       });
 
+      const feed = this.drawer.querySelector("#rytmAiFeed");
+      feed?.addEventListener("click", (e) => this.onFeedClick(e));
+      if (feed && typeof ResizeObserver !== "undefined") {
+        let height = feed.clientHeight;
+        new ResizeObserver(() => {
+          const next = feed.clientHeight;
+          if (next > 0 && next < height && nearFeedEnd(feed, height)) {
+            feed.scrollTop = feed.scrollHeight;
+          }
+          height = next;
+        }).observe(feed);
+      }
+      this.drawer.querySelector("#rytmAiTabSamples")?.addEventListener("click", (e) => this.onGalleryClick(e));
+      const gallerySearch = this.drawer.querySelector("#rytmAiGallerySearch");
+      if (gallerySearch) {
+        gallerySearch.addEventListener("input", () => this.setGalleryQuery(gallerySearch.value));
+        gallerySearch.addEventListener("keydown", (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if (e.key === "Escape" && gallerySearch.value) {
+            e.preventDefault();
+            e.stopPropagation();
+            gallerySearch.value = "";
+            this.setGalleryQuery("");
+          }
+        });
+      }
+      // A hidden panel loses its scroll offset, so it is kept here and put back when the tab is shown again.
+      const galleryList = this.drawer.querySelector("#rytmAiGalleryList");
+      galleryList?.addEventListener(
+        "scroll",
+        () => {
+          if (this.activeTab === "samples") this.galleryScroll = galleryList.scrollTop;
+        },
+        { passive: true }
+      );
+      this.drawer.querySelector("#rytmAiModelInput")?.addEventListener("input", () => this.syncCodexModelPicks());
+      this.drawer.querySelector("#rytmAiCodexModelPicks")?.addEventListener("click", (e) => this.onCodexPick(e));
+
       const providerSel = this.drawer.querySelector("#rytmAiProviderSelect");
       if (providerSel) {
         providerSel.addEventListener("change", () => {
-          this.selectedProvider = providerSel.value;
+        this.quoteAnswer("");
+        this.selectedProvider = providerSel.value;
           this.ollamaGuideVisible = false;
           this.stopOAuthPolling();
           this.syncProviderFormFromSelection({ resetDefaults: true });
@@ -1663,6 +2179,7 @@
       const tabList = this.drawer.querySelector("#rytmAiTabList");
       if (tabList) tabList.setAttribute("aria-label", tr("ai_tabs_aria"));
       setText('[data-ai-tab="chat"]', tr("ai_tab_chat"));
+      setText('[data-ai-tab="samples"]', tr("ai_tab_samples"));
       setText('[data-ai-tab="providers"]', tr("ai_tab_providers"));
 
       QUICK_CHIPS.forEach((chip) => {
@@ -1698,6 +2215,16 @@
       setText("#rytmAiTestBtn", tr("ai_btn_test_connection"));
       setText("#rytmAiClearCredsBtn", tr("ai_btn_clear_auth"));
 
+      setText("#rytmAiGalleryIntro", tr("ai_gallery_intro"));
+      setText("#rytmAiGallerySearchLabel", tr("ai_gallery_search_label"));
+      this.drawer.querySelector("#rytmAiGallerySearch")?.setAttribute("placeholder", tr("ai_gallery_search_placeholder"));
+      this.drawer.querySelector("#rytmAiGalleryGroups")?.setAttribute("aria-label", tr("ai_gallery_groups_aria"));
+      setText("#rytmAiCodexModelLabel", tr("ai_codex_model_label"));
+      setText("#rytmAiCodexModelHint", tr("ai_codex_model_hint"));
+      CODEX_MODEL_CHOICES.forEach((choice) => {
+        setText(`[data-codex-model="${choice.model}"]`, tr(choice.labelKey));
+      });
+
       setText("#rytmAiMcpTitle", tr("ai_mcp_title"));
       setText("#rytmAiCopyMcpBtn", tr("ai_mcp_copy"));
       setText("#rytmAiMcpDesc", tr("ai_mcp_desc"));
@@ -1717,6 +2244,8 @@
       this.renderLegacyBanner();
       this.refreshStatusBadgeFromState();
       this.renderMessages();
+      this.renderGallery();
+      if (this.activeTab === "samples" || this.sampleCache.size > 0) this.ensureSamples({ force: true });
     }
 
     syncTriggerButtons(isOpen) {
@@ -1745,9 +2274,14 @@
       if (!this.configLoaded) {
         this.refreshConfig({ silent: true });
       }
+      if (!this.activeTab) {
+        this.switchTab(this.messages.length || isPreviewMode() ? "chat" : "samples");
+      } else if (this.activeTab === "samples") {
+        this.ensureSamples({ force: true });
+      }
       if (this.activeTab === "chat") {
         requestAnimationFrame(() => {
-          this.drawer.querySelector("#rytmAiPromptInput")?.focus();
+          if (this.activeTab === "chat" && this.isOpen()) this.drawer.querySelector("#rytmAiPromptInput")?.focus();
         });
       }
       this.syncTriggerButtons(true);
@@ -1773,7 +2307,7 @@
     }
 
     switchTab(tab) {
-      this.activeTab = tab === "providers" ? "providers" : "chat";
+      this.activeTab = tab === "providers" || tab === "samples" ? tab : "chat";
       if (!this.drawer) return;
       this.drawer.querySelectorAll("[data-ai-tab]").forEach((btn) => {
         const isActive = btn.dataset.aiTab === this.activeTab;
@@ -1781,7 +2315,9 @@
         btn.setAttribute("aria-selected", isActive ? "true" : "false");
       });
       this.drawer.querySelector("#rytmAiTabChat")?.classList.toggle("active", this.activeTab === "chat");
+      this.drawer.querySelector("#rytmAiTabSamples")?.classList.toggle("active", this.activeTab === "samples");
       this.drawer.querySelector("#rytmAiTabProviders")?.classList.toggle("active", this.activeTab === "providers");
+      if (this.activeTab === "samples") this.ensureSamples({ force: true });
     }
 
     renderLegacyBanner() {
@@ -1967,6 +2503,7 @@
       }
 
       this.updateModelDatalist(meta);
+      this.syncCodexModelPicks(meta);
     }
 
     getMcpSnippetText() {
@@ -1992,6 +2529,7 @@
       const text = this.drawer.querySelector("#rytmAiStatusText");
       if (badge) badge.setAttribute("data-state", state || "idle");
       if (text) text.textContent = label || tr("ai_status_setup_needed");
+      this.renderGallery();
     }
 
     refreshStatusBadgeFromState() {
@@ -2517,13 +3055,533 @@
       }
     }
 
+    isBusy() {
+      return Boolean(this.sending || this.localBusy);
+    }
+
+    needsAiConnection() {
+      return !isPreviewMode() && this.configLoaded && !this.isProviderConnected();
+    }
+
+    findSample(id) {
+      for (const list of [this.sampleCache.get(uiLocale()), ...this.sampleCache.values()]) {
+        const hit = list && list.find((sample) => sample.id === id);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    async ensureSamples({ force = false } = {}) {
+      if (isPreviewMode()) {
+        this.renderGallery();
+        return;
+      }
+      const locale = uiLocale();
+      if (force) this.sampleErrors.delete(locale);
+      if (this.sampleCache.has(locale) || this.sampleInflight.has(locale) || this.sampleErrors.has(locale)) {
+        this.renderGallery();
+        return;
+      }
+      this.sampleInflight.add(locale);
+      this.renderGallery();
+      try {
+        const raw = await apiCall("GET", `/api/ai/samples?locale=${encodeURIComponent(locale)}`);
+        const items = normalizeSamples(raw);
+        if (!items.length) throw new Error(tr("ai_gallery_none"));
+        this.sampleCache.set(locale, items);
+      } catch (err) {
+        this.sampleErrors.set(locale, describeRequestError(err));
+      } finally {
+        this.sampleInflight.delete(locale);
+        this.renderGallery();
+        if (this.messages.some((m) => m.playbackOffers?.length)) this.renderMessages({ preserveScroll: true });
+      }
+    }
+
+    galleryModel() {
+      const busy = this.isBusy();
+      if (isPreviewMode()) return { mode: "preview", busy };
+      const locale = uiLocale();
+      const items = this.sampleCache.get(locale);
+      if (items) {
+        return { mode: "ready", busy, needAi: this.needsAiConnection(), view: buildGalleryView(items, this.gallery) };
+      }
+      if (this.sampleErrors.has(locale)) return { mode: "error", busy, error: this.sampleErrors.get(locale) };
+      return { mode: "loading", busy };
+    }
+
+    renderGallery({ resetScroll = false } = {}) {
+      if (!this.drawer) return;
+      const list = this.drawer.querySelector("#rytmAiGalleryList");
+      const chips = this.drawer.querySelector("#rytmAiGalleryGroups");
+      const notice = this.drawer.querySelector("#rytmAiGalleryNotice");
+      const status = this.drawer.querySelector("#rytmAiGalleryStatus");
+      if (!list || !chips || !notice || !status) return;
+      const parts = galleryParts(this.galleryModel());
+      if (resetScroll) this.galleryScroll = 0;
+      const focused = document.activeElement;
+      const focusedGroup = focused && chips.contains(focused) ? focused.dataset.aiGalleryGroup : undefined;
+      chips.innerHTML = parts.chips;
+      notice.innerHTML = parts.notice;
+      status.textContent = parts.status;
+      list.innerHTML = parts.list;
+      if (this.activeTab === "samples") list.scrollTop = this.galleryScroll;
+      if (focusedGroup !== undefined) {
+        const same = Array.from(chips.querySelectorAll("[data-ai-gallery-group]")).find(
+          (el) => el.dataset.aiGalleryGroup === focusedGroup
+        );
+        if (same) same.focus();
+      }
+    }
+
+    setGalleryQuery(value) {
+      this.gallery.query = String(value ?? "");
+      this.renderGallery({ resetScroll: true });
+    }
+
+    setGalleryGroup(group) {
+      this.gallery.group = group || "all";
+      this.renderGallery({ resetScroll: true });
+    }
+
+    onGalleryClick(e) {
+      const target = e && e.target;
+      const hit = (selector) => (target && typeof target.closest === "function" ? target.closest(selector) : null);
+      const edit = hit("[data-ai-edit-sample]");
+      if (edit) {
+        if (e.isTrusted === false || edit.disabled || this.isBusy()) return;
+        const sample = this.findSample(edit.dataset.aiEditSample);
+        const input = this.drawer.querySelector("#rytmAiPromptInput");
+        if (!input || !sample?.prompt) return;
+        this.switchTab("chat");
+        if (!input.value.trim()) {
+          this.quoteAnswer("");
+          input.value = sample.prompt;
+        }
+        input.focus();
+        return;
+      }
+      const sampleBtn = hit("[data-ai-sample]");
+      if (sampleBtn) {
+        if (e.isTrusted !== false && !sampleBtn.disabled) this.runSample(sampleBtn.dataset.aiSample);
+        return;
+      }
+      const chip = hit("[data-ai-gallery-group]");
+      if (chip) {
+        this.setGalleryGroup(chip.dataset.aiGalleryGroup);
+        return;
+      }
+      if (hit("[data-ai-gallery-retry]")) {
+        this.ensureSamples({ force: true });
+        return;
+      }
+      if (hit("[data-ai-gallery-setup]")) this.switchTab("providers");
+    }
+
+    onFeedClick(e) {
+      const target = e && e.target;
+      const hit = (selector) => (target && typeof target.closest === "function" ? target.closest(selector) : null);
+      const quote = hit("[data-ai-quote]");
+      if (quote) {
+        if (e.isTrusted === false) return;
+        const source = this.messages.find((m) => m.id === quote.dataset.aiQuote && m.role === "assistant");
+        if (source?.text && !source.error && !source.pending && source.via !== "local") {
+          this.quoteAnswer(source.text);
+          this.drawer.querySelector("#rytmAiPromptInput")?.focus();
+        }
+        return;
+      }
+      const choice = hit("[data-ai-playback]");
+      if (choice) {
+        if (e.isTrusted !== false && !choice.disabled) this.decidePlayback(choice.dataset.aiPlayback, choice.dataset.decision);
+        return;
+      }
+      const op = hit("[data-ai-eq-op]");
+      if (op) {
+        if (e.isTrusted !== false) this.operateEq(op.dataset.eqId, op.dataset.aiEqOp);
+        return;
+      }
+      const again = hit("[data-ai-eq-again]");
+      if (again) {
+        if (e.isTrusted !== false) this.rerunEq(again.dataset.aiEqAgain);
+        return;
+      }
+      const pick = hit("[data-ai-media]");
+      if (pick) {
+        if (e.isTrusted !== false && !pick.disabled) this.playMedia(pick.dataset.aiMedia, pick.dataset.mediaAxis, pick.dataset.mediaId);
+        return;
+      }
+      const fold = hit("[data-ai-media-more]");
+      if (fold) {
+        if (e.isTrusted !== false) this.toggleMedia(fold.dataset.aiMediaMore);
+        return;
+      }
+      const watch = hit("[data-ai-media-open]");
+      if (watch) {
+        if (e.isTrusted !== false) this.openMediaPlayer(watch.dataset.aiMediaOpen);
+        return;
+      }
+      if (hit("[data-ai-open-samples]")) this.switchTab("samples");
+    }
+
+    syncCodexModelPicks(meta = this.getProviderMeta(this.selectedProvider)) {
+      const picks = this.drawer?.querySelector("#rytmAiCodexModelPicks");
+      if (!picks) return;
+      picks.classList.toggle("hidden", meta.id !== "codex_cli");
+      const current = (this.drawer.querySelector("#rytmAiModelInput")?.value || "").trim();
+      picks.querySelectorAll("[data-codex-model]").forEach((btn) => {
+        const active = btn.dataset.codexModel === current;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
+
+    // Fills the field only. Nothing is saved until the user presses Save & Test.
+    onCodexPick(e) {
+      const target = e && e.target;
+      const btn = target && typeof target.closest === "function" ? target.closest("[data-codex-model]") : null;
+      if (!btn || e.isTrusted === false) return;
+      const input = this.drawer?.querySelector("#rytmAiModelInput");
+      if (!input) return;
+      input.value = btn.dataset.codexModel || "";
+      this.syncCodexModelPicks();
+    }
+
+    runSample(id) {
+      const sample = this.findSample(id);
+      if (!sample) return null;
+      return sample.prompt ? this.sendPrompt(sample.prompt, { sample }) : this.runLocalAction(sample);
+    }
+
+    async runLocalAction(sample) {
+      if (!sample || !sample.id || this.isBusy()) return null;
+      this.open();
+      this.switchTab("chat");
+      this.localBusy = true;
+      this.renderGallery();
+
+      this.messages.push({
+        id: createMessageId("u"),
+        role: "user",
+        text: sample.title,
+        steps: [],
+        sample: { id: sample.id, ai: false }
+      });
+      const msg = {
+        id: createMessageId("a"),
+        via: "local",
+        localAction: { id: sample.id, title: sample.title },
+        role: "assistant",
+        text: "",
+        steps: [],
+        traceOpen: false,
+        pending: true,
+        error: null
+      };
+      this.messages.push(msg);
+      this.renderMessages({ forceScrollBottom: true });
+
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), LOCAL_ACTION_TIMEOUT_MS) : null;
+      try {
+        if (isPreviewMode()) {
+          msg.text = tr("ai_preview_reply");
+        } else {
+          const res = await apiCall(
+            "POST",
+            "/api/ai/action",
+            { action: sample.id, locale: uiLocale(), publish: false },
+            controller ? { signal: controller.signal } : {}
+          );
+          this.applyActionReply(msg, res);
+        }
+      } catch (err) {
+        msg.error = describeRequestError(err);
+      } finally {
+        if (timer) clearTimeout(timer);
+        msg.pending = false;
+        this.localBusy = false;
+        this.renderGallery();
+        this.renderMessages({ preserveScroll: true });
+      }
+      return msg;
+    }
+
+    applyActionReply(msg, res) {
+      const reply = res && typeof res === "object" ? res : {};
+      const text = typeof reply.reply === "string" ? reply.reply.trim() : "";
+      const proposal = reply.proposal && reply.proposal.proposal_id ? toProposalCard(reply.proposal) : null;
+      if (proposal) {
+        const pid = String(proposal.proposal_id);
+        const known = this.messages.some(
+          (m) => Array.isArray(m.proposals) && m.proposals.some((p) => String(p.proposal_id) === pid)
+        );
+        if (!known) msg.proposals = [proposal];
+      }
+      const eq = makeEqCard(reply.eq, { action: reply.action, summary: text });
+      if (eq && !this.findEqCard(eq.id)) msg.eqOffers = [eq];
+      const holdsReply = Array.isArray(msg.eqOffers) && msg.eqOffers.length > 0;
+      msg.text = holdsReply ? "" : text || (msg.proposals && msg.proposals.length ? "" : tr("ai_completed"));
+    }
+
+    findEqCard(id) {
+      for (const msg of this.messages) {
+        const hit = Array.isArray(msg.eqOffers) && msg.eqOffers.find((card) => card.id === id);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    onPlaybackState(status) {
+      const state = status?.state ?? status;
+      const next = state === "playing" || state === "paused" ? state : "stopped";
+      if (next === this.eqPlayback) return;
+      this.eqPlayback = next;
+      if (this.messages.some(m => m.eqOffers?.some(c => c.native && (c.phase === "offered" || c.phase === "previewing")))) {
+        this.renderMessages({ preserveScroll: true });
+      }
+    }
+
+    async operateEq(id, operation) {
+      const card = this.findEqCard(id);
+      if (!card || card.busy || !EQ_OPERATIONS.has(operation)) return;
+      if (!eqAvailable(card, operation, this.eqPlayback)) return;
+      card.busy = operation;
+      card.error = null;
+      this.renderMessages({ preserveScroll: true });
+      try {
+        const res = await apiCall("POST", "/api/ai/eq", { id: card.id, operation });
+        const status = res && typeof res.status === "string" ? res.status : "";
+        if (res?.id !== card.id || !EQ_STATUSES.has(status)) throw new Error(tr("ai_eq_unexpected"));
+        applyEqStatus(card, status);
+      } catch (err) {
+        // A rejected restore or undo means the server holds nothing to restore or undo. The card follows that
+        // instead of keeping a button that cannot work, for example after a missed eq_status event.
+        const rejected = err && typeof err.status === "number" && err.status >= 400 && err.status < 500;
+        if (rejected && operation === "restore") applyEqStatus(card, "restored");
+        else if (rejected && operation === "undo") applyEqStatus(card, "expired");
+        else card.error = describeRequestError(err);
+      } finally {
+        card.busy = null;
+        this.renderMessages({ preserveScroll: true });
+      }
+    }
+
+    rerunEq(id) {
+      const card = this.findEqCard(id);
+      if (!card || !card.action) return null;
+      const sample = this.findSample(card.action);
+      return this.runLocalAction({ id: card.action, title: sample ? sample.title : card.title });
+    }
+
+    syncEqStatus(id, status) {
+      const card = this.findEqCard(id);
+      if (card && applyEqStatus(card, status)) this.renderMessages({ preserveScroll: true });
+    }
+
+    messageForRun(runId) {
+      const known = runId && this.messages.find((m) => m.role === "assistant" && m.runId === runId);
+      if (known) return known;
+      const msg = { id: createMessageId("a"), runId, role: "assistant", text: "", steps: [], traceOpen: false, pending: Boolean(runId), error: null };
+      this.messages.push(msg);
+      if (runId) this.activeRun = msg;
+      return msg;
+    }
+
+    playbackSample(action) {
+      const sample = this.findSample(action);
+      return sample && sample.group === "playback" && !sample.prompt ? sample : null;
+    }
+
+    playbackOfferHtml(offer) {
+      const item = this.playbackSample(offer.action);
+      if (!item) return "";
+      const decided = offer.accepted != null;
+      const hint = decided ? tr(offer.accepted ? "ai_playback_approved" : "ai_playback_dismissed") : tr("ai_playback_offer");
+      const buttons = decided ? "" : `<div class="rytm-ai-proposal-actions">
+        <button type="button" class="btn btn-sm btn-accent" data-ai-playback="${escapeAttr(offer.id)}" data-decision="apply" ${this.isBusy() ? "disabled" : ""}>${escapeHtml(tr("ai_playback_apply"))}</button>
+        <button type="button" class="btn btn-sm" data-ai-playback="${escapeAttr(offer.id)}" data-decision="dismiss">${escapeHtml(tr("ai_playback_dismiss"))}</button>
+      </div>`;
+      return `<div class="rytm-ai-proposal-card">
+        <div class="rytm-ai-proposal-head"><span class="rytm-ai-proposal-title">${escapeHtml(item.title)}</span></div>
+        <div class="rytm-ai-proposal-rationale">${escapeHtml(hint)}</div>${buttons}
+      </div>`;
+    }
+
+    findPlaybackOffer(id) {
+      for (const msg of this.messages) {
+        const offer = msg.playbackOffers?.find((item) => item.id === id);
+        if (offer) return offer;
+      }
+      return null;
+    }
+
+    decidePlayback(id, decision) {
+      const offer = this.findPlaybackOffer(id);
+      if (!offer || offer.accepted != null || !["apply", "dismiss"].includes(decision)) return;
+      const item = this.playbackSample(offer.action);
+      if (!item || (decision === "apply" && this.isBusy())) return;
+      offer.accepted = decision === "apply";
+      if (offer.accepted) return this.runLocalAction(item);
+      this.renderMessages({ preserveScroll: true });
+    }
+
+    attachEqOffer(step, stepRunId) {
+      const card = makeEqCard(step.eq, { action: step.action, summary: step.summary });
+      if (!card || this.findEqCard(card.id)) return;
+      const target = this.messageForRun(stepRunId);
+      target.eqOffers = Array.isArray(target.eqOffers) ? target.eqOffers : [];
+      target.eqOffers.push(card);
+      this.renderMessages({ preserveScroll: true });
+    }
+
+    // The same list reaches the page on the socket and in the HTTP result. The first one a message receives is the one it keeps.
+    attachMedia(msg, detail) {
+      if (!msg || msg.role !== "assistant" || msg.media || msg.error || msg.cancelled || msg.via === "local") return false;
+      const items = normalizeMedia(detail && typeof detail === "object" ? detail.media : null);
+      if (!items.length) return false;
+      msg.media = { items, open: false, status: null };
+      return true;
+    }
+
+    mediaReady(msg) {
+      return Boolean(
+        msg && msg.media && msg.text && !msg.pending && !msg.error && !msg.cancelled && msg.via !== "local" &&
+        typeof RYTM.playMediaById === "function"
+      );
+    }
+
+    visibleMedia(msg) {
+      if (!this.mediaReady(msg)) return [];
+      const video = youtubeAvailable();
+      return msg.media.items.filter((item) => item.axis === "music" || video);
+    }
+
+    findMediaMessage(id) {
+      return this.messages.find((m) => m.id === id && m.role === "assistant") || null;
+    }
+
+    mediaHtml(msg) {
+      if (!this.mediaReady(msg)) return "";
+      const media = msg.media;
+      const items = this.visibleMedia(msg);
+      const status = mediaStatusHtml(msg.id, media);
+      if (!items.length) {
+        return media.status && media.status.kind === "error" ? `<div class="rytm-ai-media-foot">${status}</div>` : "";
+      }
+      const folded = items.length > MEDIA_PREVIEW && !media.open;
+      const listId = `rytmAiMedia_${String(msg.id).replace(/[^A-Za-z0-9_-]/g, "_")}`;
+      const more = items.length > MEDIA_PREVIEW
+        ? `<button type="button" class="btn btn-sm btn-ghost rytm-ai-media-more" data-ai-media-more="${escapeAttr(msg.id)}" aria-expanded="${folded ? "false" : "true"}" aria-controls="${listId}">${escapeHtml(folded ? tr("ai_media_more", { count: items.length - MEDIA_PREVIEW }) : tr("ai_media_less"))}</button>`
+        : "";
+      const rows = (folded ? items.slice(0, MEDIA_PREVIEW) : items)
+        .map((item) => mediaItemHtml(msg.id, item, media.status, Boolean(this.mediaBusy)))
+        .join("");
+      return `
+        <div class="rytm-ai-media" role="group" aria-label="${escapeAttr(tr("ai_media_title"))}">
+          <div class="rytm-ai-media-head">
+            <span class="rytm-ai-media-title">${escapeHtml(tr("ai_media_title"))}</span>
+            <span class="rytm-ai-media-hint">${escapeHtml(tr("ai_media_hint"))}</span>
+          </div>
+          <ul class="rytm-ai-media-list" id="${listId}">${rows}</ul>
+          ${more || status ? `<div class="rytm-ai-media-foot">${more}${status}</div>` : ""}
+        </div>
+      `;
+    }
+
+    restoreMediaFocus(key) {
+      const active = document.activeElement;
+      const feed = this.drawer && this.drawer.querySelector("#rytmAiFeed");
+      if (!key || !feed || (active && active !== document.body)) return;
+      const targets = [...feed.querySelectorAll("[data-ai-media]"), ...feed.querySelectorAll("[data-ai-media-more]")];
+      const hit = targets.find((el) => mediaFocusKey(el) === key && !el.disabled);
+      if (hit) hit.focus();
+    }
+
+    // One click starts one item on its own axis. The stored list decides what may play, never the attributes on the clicked element.
+    async playMedia(msgId, axis, id) {
+      if (this.mediaBusy) return false;
+      const msg = this.findMediaMessage(msgId);
+      const item = this.mediaReady(msg) ? msg.media.items.find((it) => it.axis === axis && it.id === id) : null;
+      if (!item) return false;
+      const media = msg.media;
+      const focusKey = mediaFocusKey(document.activeElement);
+      const mark = (kind, reason) => {
+        media.status = { kind, key: item.key, axis: item.axis, reason };
+        this.renderMessages({ preserveScroll: true });
+      };
+      if (item.axis === "youtube" && !youtubeAvailable()) {
+        mark("error", "youtube");
+        return false;
+      }
+      for (const other of this.messages) {
+        if (other.media && other !== msg) other.media.status = null;
+      }
+      this.mediaBusy = true;
+      mark("busy");
+      let started = false;
+      try {
+        started = (await RYTM.playMediaById(item.id, item.axis)) === true;
+      } catch (_) {
+        started = false;
+      } finally {
+        this.mediaBusy = false;
+      }
+      mark(started ? "ok" : "error", "failed");
+      this.restoreMediaFocus(focusKey);
+      return started;
+    }
+
+    toggleMedia(msgId) {
+      const msg = this.findMediaMessage(msgId);
+      if (!msg || this.visibleMedia(msg).length <= MEDIA_PREVIEW) return;
+      const focusKey = mediaFocusKey(document.activeElement);
+      msg.media.open = !msg.media.open;
+      this.renderMessages({ preserveScroll: true });
+      this.restoreMediaFocus(focusKey);
+    }
+
+    openMediaPlayer(msgId) {
+      const msg = this.findMediaMessage(msgId);
+      const status = msg && msg.media && msg.media.status;
+      if (!status || status.kind !== "ok") return;
+      this.close();
+      if (status.axis === "music" && typeof RYTM.openPlayer === "function") RYTM.openPlayer();
+    }
+
+    retryMessage(msgId) {
+      const msg = this.messages.find((m) => m.id === msgId);
+      if (msg && msg.localAction) return this.runLocalAction(msg.localAction);
+      const text = this.resolveRetryPrompt(msgId);
+      return text ? this.sendPrompt(text, { sample: msg?.sample, quote: msg?.quote }) : null;
+    }
+
+    quoteAnswer(text) {
+      const excerpt = Array.from(text.trim());
+      this.quotedAnswer = excerpt.slice(0, 1800).join("") + (excerpt.length > 1800 ? "…" : "");
+      const quote = this.drawer?.querySelector("#rytmAiQuote");
+      if (quote) {
+        quote.hidden = !this.quotedAnswer;
+        quote.textContent = this.quotedAnswer ? `${tr("ai_quote_remove")} · ${this.quotedAnswer}` : "";
+      }
+    }
+
     submitFromInput() {
       const input = this.drawer?.querySelector("#rytmAiPromptInput");
       if (!input) return;
       const text = input.value.trim();
-      if (!text || this.sending) return;
+      if (!text || this.isBusy()) return;
       input.value = "";
-      this.sendPrompt(text);
+      const quote = this.quotedAnswer;
+      this.quoteAnswer("");
+      this.sendPrompt(text, { quote });
+    }
+
+    stepLabel(step) {
+      const title = step.action && this.sampleCache.get(uiLocale())?.find((item) => item.id === step.action)?.title;
+      if (title) return title;
+      const key = TRACE_LABELS.get(step.tool);
+      return key ? tr(key) : step.tool;
     }
 
     normalizeStep(raw) {
@@ -2544,12 +3602,16 @@
         status = "ok";
       }
       const stepId = raw.call_id || raw.step_id || raw.id || (raw.step != null ? `step_${raw.step}` : null);
+      const action = tool === "copilot_action" && typeof raw.detail?.action === "string" ? raw.detail.action : null;
+      const detail = formatStepSummary(raw);
+      const generic = detail === `${tool} completed` || detail === action || (action && detail === `${action} completed`);
       return {
         id: stepId ? String(stepId) : null,
         kind,
         tool: String(tool),
+        action,
         status,
-        detail: formatStepSummary(raw)
+        detail: generic ? "" : detail
       };
     }
 
@@ -2628,6 +3690,11 @@
         return;
       }
 
+      if (step && String(step.kind || "").toLowerCase() === "eq_status") {
+        this.syncEqStatus(step.id, step.status);
+        return;
+      }
+
       const stepRunId = step && (step.run_id || step.runId) ? String(step.run_id || step.runId) : null;
       if (stepRunId && this.cancelledRunIds.has(stepRunId)) {
         return;
@@ -2637,90 +3704,65 @@
       }
 
       const kind = String((step && step.kind) || "").toLowerCase();
-      if (kind === "final") {
-        const targetMsg = stepRunId
-          ? (this.activeRun && this.activeRun.runId === stepRunId
-              ? this.activeRun
-              : this.messages.find((m) => m.role === "assistant" && m.runId === stepRunId))
-          : this.activeRun;
-        if (targetMsg) {
+      if (kind === "final" || kind === "error" || kind === "cancelled") {
+        const targetMsg = stepRunId && this.messages.find((m) => m.role === "assistant" && m.runId === stepRunId);
+        const gotMedia = kind === "final" && this.attachMedia(targetMsg, step.detail);
+        if (targetMsg && targetMsg.pending) {
           targetMsg.pending = false;
-          if (this.activeRun === targetMsg && !this.sending) {
-            this.activeRun = null;
+          if (!targetMsg.promptText && step.summary) {
+            if (kind === "final") targetMsg.text = String(step.summary);
+            else targetMsg.error = String(step.summary);
           }
+          if (this.activeRun === targetMsg && !this.sending) this.activeRun = null;
+          this.renderMessages({ preserveScroll: true });
+        } else if (gotMedia) {
           this.renderMessages({ preserveScroll: true });
         }
         return;
       }
 
-      if (kind === "playlist_proposal" && step && step.proposal) {
-        let targetMsg = this.activeRun;
-        if (stepRunId && (!targetMsg || (targetMsg.runId && targetMsg.runId !== stepRunId))) {
-          targetMsg = this.messages.find((m) => m.role === "assistant" && m.runId === stepRunId) || null;
-        }
-        if (!targetMsg) {
-          targetMsg = {
-            id: `run_${Date.now()}`,
-            runId: stepRunId,
-            role: "assistant",
-            text: "",
-            steps: [],
-            proposals: [],
-            traceOpen: false,
-            pending: true,
-            error: null
-          };
-          this.messages.push(targetMsg);
-          this.activeRun = targetMsg;
-        } else if (stepRunId && !targetMsg.runId) {
-          targetMsg.runId = stepRunId;
-        }
-        targetMsg.proposals = Array.isArray(targetMsg.proposals) ? targetMsg.proposals : [];
-        const pid = String(step.proposal.proposal_id || "");
-        if (pid && !targetMsg.proposals.some((p) => String(p.proposal_id) === pid)) {
-          targetMsg.proposals.push({
-            ...step.proposal,
-            tracks: Array.isArray(step.proposal.tracks) ? step.proposal.tracks.map((t) => ({ ...t })) : [],
-            _status: "pending",
-            _error: null,
-            _result: null
-          });
-        }
+      if (kind === "playback_offer") {
+        if (!step.id || typeof step.id !== "string" || !step.action || typeof step.action !== "string" || this.findPlaybackOffer(step.id)) return;
+        if (this.sampleCache.has(uiLocale()) && !this.playbackSample(step.action)) return;
+        const targetMsg = this.messageForRun(stepRunId);
+        (targetMsg.playbackOffers ||= []).push({ id: step.id, action: step.action });
+        if (!this.sampleCache.has(uiLocale())) this.ensureSamples({ force: true });
         this.renderMessages({ preserveScroll: true });
+        return;
+      }
+
+      if (kind === "playlist_proposal" && step && step.proposal) {
+        const pid = String(step.proposal.proposal_id || "");
+        if (!pid || this.messages.some((m) => m.proposals?.some((p) => String(p.proposal_id) === pid))) return;
+        const targetMsg = this.messageForRun(stepRunId);
+        (targetMsg.proposals ||= []).push(toProposalCard(step.proposal));
+        this.renderMessages({ preserveScroll: true });
+        return;
+      }
+
+      if (kind === "eq_offer") {
+        if (step.eq) this.attachEqOffer(step, stepRunId);
         return;
       }
 
       const norm = this.normalizeStep(step);
       if (!norm) return;
 
-      let targetMsg = this.activeRun;
-      if (stepRunId && (!targetMsg || (targetMsg.runId && targetMsg.runId !== stepRunId))) {
-        targetMsg = this.messages.find((m) => m.role === "assistant" && m.runId === stepRunId) || null;
-      }
-      if (!targetMsg) {
-        targetMsg = {
-          id: `run_${Date.now()}`,
-          runId: stepRunId,
-          role: "assistant",
-          text: "",
-          steps: [],
-          traceOpen: false,
-          pending: true,
-          error: null
-        };
-        this.messages.push(targetMsg);
-        this.activeRun = targetMsg;
-      } else if (stepRunId && !targetMsg.runId) {
-        targetMsg.runId = stepRunId;
-      }
+      const targetMsg = this.messageForRun(stepRunId);
+      if (stepRunId && !targetMsg.pending) return;
 
       upsertStep(targetMsg.steps, norm);
       this.renderMessages({ preserveScroll: true });
     }
 
-    async sendPrompt(prompt) {
+    async sendPrompt(prompt, options) {
       const clean = String(prompt || "").trim();
-      if (!clean || this.sending) return;
+      if (!clean || this.isBusy()) return;
+      const quote = options?.quote;
+      const submitted = quote
+        ? `${tr("ai_quote_reference")}\n${JSON.stringify({ previous_answer: quote })}\n\n${tr("ai_quote_new_question")}\n${clean}`
+        : clean;
+      const sample = options && options.sample ? { id: options.sample.id, ai: true } : undefined;
 
       this.open();
       this.switchTab("chat");
@@ -2732,11 +3774,13 @@
       this.activeRunId = runId;
       this.activeAbort = controller;
 
-      this.messages.push({ id: `u_${Date.now()}`, role: "user", text: clean, steps: [] });
+      this.messages.push({ id: createMessageId("u"), role: "user", text: clean, steps: [], sample });
       const assistantMsg = {
-        id: `a_${Date.now()}`,
+        id: createMessageId("a"),
         runId,
         promptText: clean,
+        quote: quote || null,
+        sample,
         role: "assistant",
         text: "",
         steps: [],
@@ -2770,7 +3814,7 @@
       try {
         const effectiveProvider = this.legacyProvider || this.selectedProvider;
         const payload = {
-          prompt: clean,
+          prompt: submitted,
           run_id: runId,
           provider: effectiveProvider || undefined
         };
@@ -2796,6 +3840,7 @@
           for (const rawStep of returnedSteps) {
             const norm = this.normalizeStep(rawStep);
             if (norm) upsertStep(assistantMsg.steps, norm);
+            else if (isFinalOf(rawStep, runId)) this.attachMedia(assistantMsg, rawStep.detail);
           }
         }
 
@@ -2838,6 +3883,7 @@
         sendBtn.classList.toggle("is-stop", isRunning);
         sendBtn.textContent = isRunning ? tr("ai_stop") : tr("ai_send");
       }
+      this.renderGallery();
     }
 
     resolveRetryPrompt(msgId) {
@@ -2859,7 +3905,7 @@
       if (!feed) return;
 
       const prevScrollTop = feed.scrollTop;
-      const wasNearBottom = (feed.scrollHeight - feed.scrollTop - feed.clientHeight) <= 40;
+      const wasNearBottom = nearFeedEnd(feed);
 
       if (!this.messages.length) {
         const connected = this.isProviderConnected();
@@ -2868,6 +3914,7 @@
             <div class="rytm-ai-empty">
               <div class="rytm-ai-empty-title">${escapeHtml(tr("ai_empty_title"))}</div>
               <div class="rytm-ai-empty-desc">${escapeHtml(tr("ai_empty_desc_connected"))}</div>
+              <button class="btn btn-sm btn-accent rytm-ai-empty-cta" type="button" data-ai-open-samples="1">${escapeHtml(tr("ai_gallery_browse"))}</button>
             </div>
           `;
           return;
@@ -2929,6 +3976,7 @@
           <div class="rytm-ai-empty">
             <div class="rytm-ai-empty-title">${escapeHtml(tr("ai_empty_title"))}</div>
             <div class="rytm-ai-empty-desc">${escapeHtml(tr("ai_empty_desc_setup"))}</div>
+            <button class="btn btn-sm btn-accent rytm-ai-empty-cta" type="button" data-ai-open-samples="1">${escapeHtml(tr("ai_gallery_browse"))}</button>
           </div>
           <div class="rytm-ai-onboard-section">
             <div class="rytm-ai-onboard-heading">${escapeHtml(tr("ai_onboard_heading"))}</div>
@@ -2959,7 +4007,7 @@
           if (msg.role === "user") {
             return `
               <div class="rytm-ai-msg user">
-                <div class="rytm-ai-msg-role"><span>${escapeHtml(tr("ai_role_you"))}</span></div>
+                <div class="rytm-ai-msg-role"><span>${escapeHtml(tr("ai_role_you"))}</span>${msg.sample ? `<span class="rytm-ai-msg-tag">${escapeHtml(tr(msg.sample.ai ? "ai_sample_tag_ai" : "ai_sample_tag_local"))}</span>` : ""}</div>
                 <div class="rytm-ai-msg-body">${formatRichText(msg.text)}</div>
               </div>
             `;
@@ -2971,7 +4019,7 @@
             const errorCount = msg.steps.filter((s) => s.status === "error").length;
             const activeStep = [...msg.steps].reverse().find((s) => s.status === "running") || msg.steps[count - 1];
             const summaryLabel = msg.pending
-              ? tr("ai_trace_running", { tool: activeStep?.tool || "step", count })
+              ? tr("ai_trace_running", { tool: this.stepLabel(activeStep), count })
               : (errorCount > 0
                   ? tr("ai_trace_summary_errors", { count, errors: errorCount })
                   : tr("ai_trace_summary", { count }));
@@ -2993,7 +4041,7 @@
                       (s) => `
                         <div class="rytm-ai-step">
                           <div class="rytm-ai-step-head">
-                            <span class="rytm-ai-tool-name">${escapeHtml(s.tool)}</span>
+                            <span class="rytm-ai-tool-name" title="${escapeAttr(s.tool)}">${escapeHtml(this.stepLabel(s))}</span>
                             <span class="rytm-ai-step-status ${escapeAttr(s.status)}">${escapeHtml(stepStatusLabel(s.status))}</span>
                           </div>
                           ${s.detail ? `<div class="rytm-ai-step-detail">${escapeHtml(s.detail)}</div>` : ""}
@@ -3017,19 +4065,24 @@
                   const tracks = Array.isArray(prop.tracks) ? prop.tracks : [];
                   const status = prop._status || "pending";
                   const isPending = status === "pending" || status === "error";
-                  const canRemove = isPending && tracks.length > 1;
+                  const copy = prop.queue_copy;
+                  const canRemove = isPending && !copy && tracks.length > 1;
                   const targetLabel = prop.target === "youtube_cloud"
                     ? "YouTube Music"
                     : (isJa ? "ローカル" : "Local");
-                  const tracksLabel = isJa ? `${tracks.length}曲` : `${tracks.length} tracks`;
+                  const n = copy && Number.isSafeInteger(copy.track_count) ? copy.track_count : tracks.length;
+                  const count = isJa ? `${n}曲` : `${n} ${n === 1 ? "track" : "tracks"}`;
+                  const total = copy ? trackTime(copy.duration_ms) : tracks.every((t) => trackTime(t.duration_ms)) ? trackTime(tracks.reduce((sum, t) => sum + t.duration_ms, 0)) : "";
+                  const preview = n > tracks.length ? (isJa ? `先頭${tracks.length}曲を表示中。保存対象は全${n}曲です。` : `Showing the first ${tracks.length} tracks. All ${n} will be saved.`) : "";
+                  const tracksLabel = total ? `${count} · ${total}` : count;
                   const rowsHtml = tracks
-                    .map((t) => {
+                    .map((t, index) => {
                       const cover = t.thumbnail_url || (/^[A-Za-z0-9_-]{11}$/.test(t.id || "") ? `https://i.ytimg.com/vi/${t.id}/mqdefault.jpg` : "");
                       const thumb = cover
                         ? `<img class="rytm-ai-proposal-thumb" src="${escapeAttr(cover)}" alt="" loading="lazy" />`
                         : `<span class="rytm-ai-proposal-thumb placeholder">♪</span>`;
                       const rmBtn = canRemove
-                        ? `<button type="button" class="rytm-ai-proposal-rm" data-ai-proposal-remove="${escapeAttr(prop.proposal_id)}" data-track-id="${escapeAttr(t.id)}" aria-label="${isJa ? "削除" : "Remove"}">×</button>`
+                        ? `<button type="button" class="rytm-ai-proposal-rm" data-ai-proposal-remove="${escapeAttr(prop.proposal_id)}" data-track-index="${index}" data-track-id="${escapeAttr(t.id)}" aria-label="${escapeAttr((isJa ? "候補から外す " : "Remove from draft ") + (t.title || ""))}">×</button>`
                         : "";
                       return `
                         <div class="rytm-ai-proposal-track">
@@ -3038,6 +4091,7 @@
                             <div class="rytm-ai-proposal-track-title">${escapeHtml(t.title || "")}</div>
                             <div class="rytm-ai-proposal-track-artist">${escapeHtml(t.artist || "")}</div>
                           </div>
+                          ${trackTime(t.duration_ms) ? `<span class="rytm-ai-proposal-time">${trackTime(t.duration_ms)}</span>` : ""}
                           ${rmBtn}
                         </div>
                       `;
@@ -3049,6 +4103,8 @@
                   let actionsHtml = "";
                   if (status === "applying") {
                     actionsHtml = `<div class="rytm-ai-proposal-status">${escapeHtml(isJa ? "プレイリストを作成中…" : "Creating playlist…")}</div>`;
+                  } else if (status === "queuing" || status === "queued") {
+                    actionsHtml = `<div class="rytm-ai-proposal-status">${escapeHtml(tr(status === "queued" ? "ai_proposal_queued" : "ai_proposal_queuing"))}</div>`;
                   } else if (status === "approved") {
                     const doneText = prop._result?.started_playback
                       ? (isJa ? "作成して再生中" : "Saved & Playing")
@@ -3056,7 +4112,11 @@
                     actionsHtml = `
                       <div class="rytm-ai-proposal-actions">
                         <span class="rytm-ai-proposal-done">✓ ${escapeHtml(doneText)}</span>
-                        <button type="button" class="btn btn-sm" data-ai-proposal-open-player="1">${escapeHtml(isJa ? "プレイヤーを開く" : "Open Player")}</button>
+                        ${prop._result?.started_playback
+                          ? `<button type="button" class="btn btn-sm" data-ai-proposal-open-player="1">${escapeHtml(isJa ? "プレイヤーを開く" : "Open player")}</button>`
+                          : prop._result?.playlist_id
+                            ? `<button type="button" class="btn btn-sm" data-ai-proposal-open="${escapeAttr(prop.proposal_id)}">${isJa ? "プレイリストを開く" : "Open playlist"}</button>`
+                            : ""}
                       </div>
                     `;
                   } else if (status === "dismissed") {
@@ -3064,8 +4124,11 @@
                   } else {
                     actionsHtml = `
                       <div class="rytm-ai-proposal-actions">
-                        <button type="button" class="btn btn-sm btn-accent" data-ai-proposal-approve="${escapeAttr(prop.proposal_id)}">${escapeHtml(isJa ? "承認して再生開始" : "Approve & Play")}</button>
+                        ${copy ? `<button type="button" class="btn btn-sm btn-accent" data-ai-proposal-save="${escapeAttr(prop.proposal_id)}">${isJa ? "コピーを保存" : "Save a copy"}</button>` : `
+                        <button type="button" class="btn btn-sm btn-accent" data-ai-proposal-approve="${escapeAttr(prop.proposal_id)}">${escapeHtml(isJa ? "保存して再生" : "Save & play")}</button>
                         <button type="button" class="btn btn-sm" data-ai-proposal-save="${escapeAttr(prop.proposal_id)}">${escapeHtml(isJa ? "保存のみ" : "Save Only")}</button>
+                        <button type="button" class="btn btn-sm" data-ai-proposal-queue="${escapeAttr(prop.proposal_id)}">${escapeHtml(tr("ai_proposal_queue"))}</button>
+                        `}
                         <button type="button" class="btn btn-sm btn-ghost" data-ai-proposal-dismiss="${escapeAttr(prop.proposal_id)}">${escapeHtml(isJa ? "却下" : "Dismiss")}</button>
                       </div>
                     `;
@@ -3080,6 +4143,7 @@
                         </span>
                       </div>
                       ${subHtml}
+                      ${preview ? `<div class="rytm-ai-proposal-rationale">${escapeHtml(preview)}</div>` : ""}
                       <div class="rytm-ai-proposal-tracks">${rowsHtml}</div>
                       ${errBanner}
                       ${actionsHtml}
@@ -3088,6 +4152,10 @@
                 })
                 .join("")
             : "";
+
+          const localTagHtml = msg.via === "local" ? `<span class="rytm-ai-msg-tag">${escapeHtml(tr("ai_reply_tag_local"))}</span>` : "";
+          const roleEndHtml = localTagHtml || statusHtml ? `<span class="rytm-ai-msg-role-end">${localTagHtml}${statusHtml}</span>` : "";
+          const eqHtml = Array.isArray(msg.eqOffers) && msg.eqOffers.length ? msg.eqOffers.map(card => eqCardHtml(card, this.eqPlayback)).join("") : "";
 
           const bodyHtml = msg.text ? `<div class="rytm-ai-msg-body">${formatRichText(msg.text)}</div>` : "";
           const retryPrompt = msg.error ? this.resolveRetryPrompt(msg.id) : "";
@@ -3102,11 +4170,17 @@
             <div class="rytm-ai-msg assistant">
               <div class="rytm-ai-msg-role">
                 <span>${escapeHtml(tr("ai_role_copilot"))}</span>
-                ${statusHtml}
+                ${roleEndHtml}
               </div>
               ${stepsHtml}
               ${proposalsHtml}
+              ${eqHtml}
+              ${(msg.playbackOffers || []).map((offer) => this.playbackOfferHtml(offer)).join("")}
               ${bodyHtml}
+              ${this.mediaHtml(msg)}
+              ${msg.text && msg.via !== "local" && !msg.pending && !msg.error && !msg.cancelled
+                ? `<button type="button" class="btn btn-sm" data-ai-quote="${escapeAttr(msg.id)}">${escapeHtml(tr("ai_ask_followup"))}</button>`
+                : ""}
               ${errHtml}
             </div>
           `;
@@ -3121,10 +4195,10 @@
       });
 
       feed.querySelectorAll("[data-ai-retry]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          if (this.sending) return;
-          const retryText = this.resolveRetryPrompt(btn.dataset.aiRetry);
-          if (retryText) this.sendPrompt(retryText);
+        btn.addEventListener("click", (e) => {
+          const target = this.messages.find((m) => m.id === btn.dataset.aiRetry);
+          if (target && target.localAction && e && e.isTrusted === false) return;
+          this.retryMessage(btn.dataset.aiRetry);
         });
       });
 
@@ -3136,27 +4210,32 @@
         return null;
       };
 
-      const submitProposal = async (pid, startPlayback) => {
+      const editable = (prop) => prop && ["pending", "error"].includes(prop._status);
+      const submitProposal = async (pid, operation) => {
         const prop = findProposal(pid);
-        if (!prop || prop._status === "applying" || prop._status === "approved" || prop._status === "dismissed") return;
-        if (!Array.isArray(prop.tracks) || !prop.tracks.length) return;
-        prop._status = "applying";
+        if (!editable(prop) || !Array.isArray(prop.tracks) || !prop.tracks.length) return;
+        if (prop.queue_copy && operation !== "save") return;
+        const enqueue = operation === "queue";
+        prop._status = enqueue ? "queuing" : "applying";
         prop._error = null;
         this.renderMessages({ preserveScroll: true });
         try {
-          const res = await apiCall("POST", "/api/ai/approve-playlist", {
+          const res = enqueue ? await apiCall("POST", "/api/player/queue", {
+            tracks: prop.tracks,
+            play_now: false
+          }) : await apiCall("POST", "/api/ai/approve-playlist", {
             proposal_id: prop.proposal_id,
             name: prop.name,
             description: prop.description || null,
             target: prop.target || "local",
             privacy: prop.privacy || "private",
             tracks: prop.tracks,
-            start_playback: Boolean(startPlayback)
+            start_playback: operation === "approve"
           });
-          prop._status = "approved";
+          prop._status = enqueue ? "queued" : "approved";
           prop._result = res;
-          if (typeof RYTM.refreshPlaylists === "function") {
-            RYTM.refreshPlaylists();
+          if (!enqueue && typeof RYTM.refreshPlaylists === "function") {
+            Promise.resolve().then(() => RYTM.refreshPlaylists()).catch(() => {});
           }
         } catch (err) {
           prop._status = "error";
@@ -3166,35 +4245,47 @@
       };
 
       feed.querySelectorAll("[data-ai-proposal-remove]").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (e) => {
           const prop = findProposal(btn.dataset.aiProposalRemove);
-          if (!prop || !Array.isArray(prop.tracks) || prop.tracks.length <= 1) return;
-          const tid = btn.dataset.trackId;
-          prop.tracks = prop.tracks.filter((t) => String(t.id) !== String(tid));
+          if (e.isTrusted === false || !editable(prop) || prop.queue_copy || !Array.isArray(prop.tracks) || prop.tracks.length <= 1) return;
+          const index = Number(btn.dataset.trackIndex);
+          if (!Number.isSafeInteger(index) || prop.tracks[index]?.id !== btn.dataset.trackId) return;
+          prop.tracks.splice(index, 1);
           this.renderMessages({ preserveScroll: true });
         });
       });
 
-      feed.querySelectorAll("[data-ai-proposal-approve]").forEach((btn) => {
-        btn.addEventListener("click", () => submitProposal(btn.dataset.aiProposalApprove, true));
-      });
-
-      feed.querySelectorAll("[data-ai-proposal-save]").forEach((btn) => {
-        btn.addEventListener("click", () => submitProposal(btn.dataset.aiProposalSave, false));
-      });
+      for (const operation of ["approve", "save", "queue"]) {
+        const key = "aiProposal" + operation[0].toUpperCase() + operation.slice(1);
+        feed.querySelectorAll(`[data-ai-proposal-${operation}]`).forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            if (e.isTrusted !== false) submitProposal(btn.dataset[key], operation);
+          });
+        });
+      }
 
       feed.querySelectorAll("[data-ai-proposal-dismiss]").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (e) => {
           const prop = findProposal(btn.dataset.aiProposalDismiss);
-          if (!prop) return;
+          if (e.isTrusted === false || !editable(prop)) return;
           prop._status = "dismissed";
           this.renderMessages({ preserveScroll: true });
         });
       });
 
+      feed.querySelectorAll("[data-ai-proposal-open]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          const prop = findProposal(btn.dataset.aiProposalOpen);
+          if (e.isTrusted === false || !prop?._result?.playlist_id || typeof RYTM.openMusicPlaylist !== "function") return;
+          this.close();
+          RYTM.openMusicPlaylist(prop._result.playlist_id, prop.target || "local");
+        });
+      });
+
       feed.querySelectorAll("[data-ai-proposal-open-player]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          if (typeof RYTM.openPlayer === "function") {
+        btn.addEventListener("click", (e) => {
+          if (e.isTrusted !== false && typeof RYTM.openPlayer === "function") {
+            this.close();
             RYTM.openPlayer();
           }
         });

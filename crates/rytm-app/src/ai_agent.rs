@@ -9,6 +9,9 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+pub(crate) mod discovery;
+mod guide;
+mod results;
 
 use reqwest::{Client, Method};
 use rytm_core::{AppConfig, CANONICAL_THEMES, EqSettings, MediaSource, PlaybackSnapshot, Track};
@@ -27,8 +30,9 @@ const MAX_STEP_DETAIL_BYTES: usize = 2 * 1024;
 const LOCAL_API_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_EXEC_TIMEOUT: Duration = Duration::from_secs(180);
-const HEADLESS_TOOLS: &str = "Operate headlessly using only direct UltraFastYT tools: search_music, enqueue_tracks, play_music, search_youtube, play_youtube_video, control_playback, get_player_state, get_charts, get_lyrics, list_playlists, propose_playlist, create_playlist, add_to_playlist, remove_from_playlist, delete_playlist, set_eq, and set_theme.";
-const QUEUE_GUIDANCE: &str = "Use enqueue_tracks to curate a queue in one call. For a fresh queue that starts immediately, pass clear_first: true and play_now: true. When the user asks to create, recommend, or curate a playlist or mix, search concrete tracks via search_music or get_charts first and call propose_playlist with real video_ids so the interactive Approve & Play card appears in Copilot. Never open search modals or drive the DOM.";
+const HEADLESS_TOOLS: &str = "Operate headlessly using only direct UltraFastYT tools: search_music, enqueue_tracks, play_music, search_youtube, play_youtube_video, control_playback, get_player_state, get_charts, get_lyrics, list_playlists, propose_playlist, create_playlist, add_to_playlist, remove_from_playlist, delete_playlist, copilot_action, set_eq, and set_theme.";
+const QUEUE_GUIDANCE: &str = "For a draft using the existing queue, history, likes, album or artist on this device, use copilot_action directly. Examples: queue_unique drafts a deduplicated queue as a card (重複を省いて選曲), queue_report only counts duplicates and time (残り時間), focus_25 drafts a 25-minute mix. Drafts never change the queue. For discovery beyond this device search real tracks with search_music or get_charts, then call propose_playlist with concrete video_ids for an interactive Approve & Play card. Only use target youtube_cloud when explicitly requested. For a fresh queue that starts immediately use enqueue_tracks with clear_first: true and play_now: true. Never open search modals or drive the DOM.";
+const SOUND_GUIDANCE: &str = "For EQ explanations use changes_by_size, listed strongest first in absolute dB. Quote exact frequency and gain pairs. Do not guess instruments, voices or sound quality from band energy. Reply in the user's language, in plain text without Markdown headings or tables.";
 
 #[cfg(windows)]
 fn apply_no_window(cmd: &mut Command) {
@@ -143,11 +147,12 @@ pub fn build_system_prompt() -> String {
         "You are the UltraFastYT built-in AI Copilot controlling a dual-axis Rust desktop player (YouTube Music audio axis and YouTube Cinema video axis).",
         "",
         "Core operating rules:",
-        "Playlists (YouTube Music cloud & local): When asked to build or curate a playlist/mix from a mood, artist, genre, or topic prompt, first search real tracks with `search_music` or `get_charts`, collect concrete `video_ids`, and call `propose_playlist` with those `video_ids` so the user gets an interactive Approve & Play card (use `target: \"youtube_cloud\"` when the user asks for a YouTube / cloud playlist; if signed out, clearly explain that instead of pretending a cloud playlist was created).",
+        SOUND_GUIDANCE,
         HEADLESS_TOOLS,
         QUEUE_GUIDANCE,
         mcp::PLAYLIST_CONFIRMATION_GUIDANCE,
-        "Accuracy & security: Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language with what was actually executed.",
+        mcp::COPILOT_ACTION_GUIDANCE,
+        "Accuracy & security: Never fabricate track IDs, playlist IDs, approvals, saves, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language with what was actually executed.",
     ]
     .join("\n")
 }
@@ -428,8 +433,17 @@ pub fn agent_tool_specs() -> Vec<AiToolSpec> {
             }),
         },
         AiToolSpec {
+            name: "copilot_action".to_string(),
+            description: mcp::copilot_action_description(),
+            parameters: json!({
+                "type": "object",
+                "properties": mcp::copilot_action_properties(),
+                "required": ["action"]
+            }),
+        },
+        AiToolSpec {
             name: "set_eq".to_string(),
-            description: "Update the 10-band equalizer and DSP settings (preset name, bands_db, loudness_norm, bass_boost, crossfeed, pure_direct)."
+            description: "Update the 10-band equalizer and DSP settings (preset name, bands_db, loudness_norm, bass_boost, crossfeed, pure_direct). Change the EQ only when the user asks for specific values; to fit it to the current track, call copilot_action with eq_balance instead."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -513,28 +527,47 @@ where
         .map_err(|e| format!("failed to build local API HTTP client: {e}"))?;
 
     let max_steps = settings.max_steps.clamp(1, 16);
-    let tools = agent_tool_specs();
+    let guide = guide::for_prompt(trimmed_prompt);
+    let (prompt, mut steps) = if let Some(guide) = guide {
+        guide
+            .prepare(
+                &local_http,
+                normalized_base,
+                api_token,
+                auth_secret,
+                trimmed_prompt,
+                &mut on_step,
+            )
+            .await?
+    } else {
+        (trimmed_prompt.to_owned(), Vec::new())
+    };
+    let mut tools = agent_tool_specs();
+    if let Some(guide) = guide {
+        tools.retain(|tool| guide.allows(&tool.name));
+    }
     let mut messages = vec![
-        AiChatMessage::system(build_system_prompt()),
-        AiChatMessage::user(trimmed_prompt),
+        AiChatMessage::system(guide.map_or_else(build_system_prompt, guide::Guide::instructions)),
+        AiChatMessage::user(&prompt),
     ];
-    let mut steps = Vec::new();
-    let mut tool_calls_executed = 0usize;
-    let mut last_assistant_text = String::new();
+    let reads = steps.len();
+    let mut tool_calls_executed = reads;
+    let mut matches = results::Matches::default();
+    let mut last_failure = None;
+    let mut last_feedback = String::new();
 
-    for step in 1..=max_steps {
+    for step in 1 + reads..=max_steps + reads {
         let turn = client
             .chat_with_tools(settings, auth_secret, &messages, &tools)
             .await
             .map_err(|e| redact_secrets(&e.to_string(), auth_secret, api_token))?;
 
-        if !turn.content.trim().is_empty() {
-            last_assistant_text = redact_secrets(turn.content.trim(), auth_secret, api_token);
-        }
-
         if turn.tool_calls.is_empty() {
             let reply = if turn.content.trim().is_empty() {
-                "Done.".to_string()
+                if let Some(error) = last_failure {
+                    return Err(error);
+                }
+                last_feedback
             } else {
                 redact_secrets(turn.content.trim(), auth_secret, api_token)
             };
@@ -548,7 +581,7 @@ where
                     kind: "final".to_string(),
                     tool_name: None,
                     summary: truncate_tool_output(&reply, 240),
-                    detail: None,
+                    detail: matches.for_reply(&reply, guide, auth_secret, api_token),
                     proposal: None,
                 },
             );
@@ -561,11 +594,21 @@ where
             });
         }
 
+        if turn.tool_calls.len() > 16 {
+            return Err("The model requested more than 16 tools at once. No action was taken for that response.".into());
+        }
+        if let Some(scope) = guide
+            && turn.tool_calls.iter().any(|call| !scope.allows(&call.name))
+        {
+            return Err("The model requested an operation outside this sample. No action was taken for that response.".into());
+        }
         messages.push(AiChatMessage::assistant_tool_calls(
             turn.content.clone(),
             turn.tool_calls.clone(),
         ));
 
+        last_failure = None;
+        last_feedback.clear();
         for call in &turn.tool_calls {
             emit_step(
                 &mut steps,
@@ -598,15 +641,50 @@ where
             let (raw_tool_json, summary, detail_val) = match outcome {
                 Ok(val) => {
                     let serialized = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
-                    let summary = format!("{} completed", call.name);
+                    let failure = reported_failure(&val);
+                    matches.record(&call.name, &val);
+                    let summary = match &failure {
+                        Some(reason) => format!(
+                            "{} failed: {}",
+                            call.name,
+                            truncate_tool_output(
+                                &redact_secrets(
+                                    &mcp::mask_device_paths(reason),
+                                    auth_secret,
+                                    api_token
+                                ),
+                                140
+                            )
+                        ),
+                        None => format!("{} completed", call.name),
+                    };
+                    if failure.is_some() {
+                        last_failure = Some(summary.clone());
+                    } else {
+                        if !last_feedback.is_empty() {
+                            last_feedback.push('\n');
+                        }
+                        let reply = val
+                            .get("reply")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&summary);
+                        last_feedback.push_str(&redact_secrets(
+                            &mcp::mask_device_paths(reply),
+                            auth_secret,
+                            api_token,
+                        ));
+                    }
                     let detail = summarize_detail_value(&val, auth_secret, api_token);
                     (serialized, summary, detail)
                 }
                 Err(err_msg) => {
-                    let clean_err = redact_secrets(&err_msg, auth_secret, api_token);
+                    let clean_err =
+                        redact_secrets(&mcp::mask_device_paths(&err_msg), auth_secret, api_token);
                     let err_val = json!({ "ok": false, "error": clean_err });
                     let serialized = err_val.to_string();
                     let summary = format!("{} failed: {}", call.name, truncate_tool_output(&clean_err, 140));
+                    last_failure = Some(summary.clone());
                     (serialized, summary, err_val)
                 }
             };
@@ -638,24 +716,26 @@ where
         }
     }
 
-    let reply = if last_assistant_text.is_empty() {
-        format!(
+    if let Some(error) = last_failure {
+        return Err(error);
+    }
+    let reply = match guide {
+        Some(sample) => sample.limit_message(max_steps),
+        None => format!(
             "Reached maximum step limit ({max_steps}) after executing {tool_calls_executed} tool call(s)."
-        )
-    } else {
-        last_assistant_text
+        ),
     };
     emit_step(
         &mut steps,
         &mut on_step,
         AiStepEvent {
             run_id: None,
-            step: max_steps,
+            step: max_steps + reads + 1,
             call_id: None,
             kind: "final".to_string(),
             tool_name: None,
             summary: truncate_tool_output(&reply, 240),
-            detail: None,
+            detail: matches.for_reply("", guide, auth_secret, api_token),
             proposal: None,
         },
     );
@@ -675,6 +755,18 @@ where
 {
     steps.push(event.clone());
     on_step(event);
+}
+
+/// A tool call that got an HTTP success can still report that nothing happened
+/// (`{"ok": false, "error": ...}`); the step trace must not call that "completed".
+fn reported_failure(result: &Value) -> Option<String> {
+    (result.get("ok").and_then(Value::as_bool) == Some(false)).then(|| {
+        result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the tool reported ok=false")
+            .to_string()
+    })
 }
 
 /// Login and installation status probed strictly from `codex login status`.
@@ -978,9 +1070,10 @@ fn build_codex_system_prompt() -> String {
         HEADLESS_TOOLS,
         QUEUE_GUIDANCE,
         mcp::PLAYLIST_CONFIRMATION_GUIDANCE,
-        "When the user asks to create, recommend, or curate a playlist or mix, search real tracks via search_music or get_charts first and call propose_playlist with concrete video_ids so the interactive Approve & Play card appears in Copilot.",
-        "Never call run_ai_task recursively. Never run shell commands or edit files when MCP tools can fulfill the user's request.",
-        "Never fabricate track IDs, playlist IDs, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language.",
+        mcp::COPILOT_ACTION_GUIDANCE,
+        SOUND_GUIDANCE,
+        "Never call run_ai_task recursively. Never run shell commands, edit files, browse the web, or search outside the ultrafastyt MCP tools listed above.",
+        "Never fabricate track IDs, playlist IDs, approvals, saves, or tool results. Never expose API keys, OAuth tokens, or session tokens. Reply concisely in the user's language.",
     ]
     .join("\n")
 }
@@ -1000,6 +1093,7 @@ fn codex_allowed_mcp_tools(confirm_destructive: bool) -> Vec<&'static str> {
         "propose_playlist",
         "create_playlist",
         "add_to_playlist",
+        "copilot_action",
         "set_eq",
         "set_theme",
     ];
@@ -1010,7 +1104,16 @@ fn codex_allowed_mcp_tools(confirm_destructive: bool) -> Vec<&'static str> {
     tools
 }
 
+#[cfg(test)]
 fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> Vec<OsString> {
+    scoped_codex_args(settings, mcp_command, None)
+}
+
+fn scoped_codex_args(
+    settings: &AiProviderSettings,
+    mcp_command: &Path,
+    scope: Option<guide::Guide>,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "exec".into(),
         "--json".into(),
@@ -1036,7 +1139,14 @@ fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> V
     }
 
     let mcp_cmd_str = mcp_command.to_string_lossy();
-    let allowed_tools = codex_allowed_mcp_tools(settings.confirm_destructive);
+    let mut allowed_tools = codex_allowed_mcp_tools(settings.confirm_destructive);
+    if let Some(scope) = scope {
+        allowed_tools.retain(|name| scope.allows(name));
+        if allowed_tools.is_empty() {
+            args.push("-".into());
+            return args;
+        }
+    }
     let quoted_tools: Vec<String> = allowed_tools
         .iter()
         .map(|tool| toml_quote_str(tool))
@@ -1046,7 +1156,10 @@ fn build_codex_exec_args(settings: &AiProviderSettings, mcp_command: &Path) -> V
     args.push("-c".into());
     args.push(r#"mcp_servers.ultrafastyt.args=["mcp","--no-ui-tools"]"#.into());
     args.push("-c".into());
-    args.push(r#"mcp_servers.ultrafastyt.env_vars=["RYTM_MCP_URL","RYTM_MCP_TOKEN"]"#.into());
+    args.push(
+        r#"mcp_servers.ultrafastyt.env_vars=["RYTM_MCP_URL","RYTM_MCP_TOKEN","RYTM_COPILOT_RUN"]"#
+            .into(),
+    );
     args.push("-c".into());
     args.push("mcp_servers.ultrafastyt.required=true".into());
     args.push("-c".into());
@@ -1121,12 +1234,37 @@ where
         return Err("local server base_url cannot be empty".to_string());
     }
 
-    let args = build_codex_exec_args(settings, mcp_command);
+    let scope = guide::for_prompt(trimmed_prompt);
+    let (prompt, mut steps) = if let Some(scope) = scope {
+        let http = Client::builder()
+            .no_proxy()
+            .timeout(LOCAL_API_TIMEOUT)
+            .build()
+            .map_err(|e| e.to_string())?;
+        scope
+            .prepare(
+                &http,
+                normalized_base,
+                api_token,
+                None,
+                trimmed_prompt,
+                &mut on_step,
+            )
+            .await?
+    } else {
+        (trimmed_prompt.to_owned(), Vec::new())
+    };
+    let args = scoped_codex_args(settings, mcp_command, scope);
     let mut cmd = Command::new(codex_bin);
     cmd.args(&args);
-    let mut child = spawn_codex_turn(cmd, normalized_base, api_token)?;
+    let mut child = if scope.is_some_and(guide::Guide::data_only) {
+        spawn_codex_turn(cmd, "", "")?
+    } else {
+        spawn_codex_turn(cmd, normalized_base, api_token)?
+    };
 
-    let full_prompt = format!("{}\n\nUser request:\n{}", build_codex_system_prompt(), trimmed_prompt);
+    let system = scope.map_or_else(build_codex_system_prompt, guide::Guide::instructions);
+    let full_prompt = format!("{system}\n\nUser request:\n{prompt}");
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(full_prompt.as_bytes())
@@ -1150,11 +1288,11 @@ where
         String::from_utf8_lossy(&buf).into_owned()
     };
 
-    let mut steps = Vec::new();
     let mut active_tool_steps: HashMap<String, usize> = HashMap::new();
     let mut completed_tool_ids: HashSet<String> = HashSet::new();
-    let mut step_counter = 0usize;
-    let mut tool_calls_executed = 0usize;
+    let mut step_counter = steps.len();
+    let mut tool_calls_executed = step_counter;
+    let mut matches = results::Matches::default();
     let mut last_agent_message = String::new();
     let mut stream_error: Option<String> = None;
 
@@ -1179,6 +1317,7 @@ where
                 &mut active_tool_steps,
                 &mut completed_tool_ids,
                 &mut tool_calls_executed,
+                &mut matches,
                 &mut last_agent_message,
                 &mut stream_error,
                 &mut steps,
@@ -1206,7 +1345,7 @@ where
             ));
         }
     };
-    if !exit_status.success() && last_agent_message.is_empty() {
+    if !exit_status.success() {
         let detail = stream_error
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
@@ -1225,7 +1364,14 @@ where
         if let Some(err) = stream_error {
             return Err(redact_secrets(&err, None, api_token));
         }
-        "Done.".to_string()
+        let reason = steps
+            .iter()
+            .rev()
+            .find(|s| s.kind == "tool_result")
+            .filter(|s| s.detail.as_ref().and_then(reported_failure).is_some())
+            .map(|s| s.summary.clone())
+            .unwrap_or_else(|| "Codex CLI returned no answer.".into());
+        return Err(reason);
     } else {
         redact_secrets(last_agent_message.trim(), None, api_token)
     };
@@ -1241,7 +1387,7 @@ where
             kind: "final".to_string(),
             tool_name: None,
             summary: truncate_tool_output(&reply, 240),
-            detail: None,
+            detail: matches.for_reply(&reply, scope, None, api_token),
             proposal: None,
         },
     );
@@ -1260,9 +1406,20 @@ fn spawn_codex_turn(
     base_url: &str,
     api_token: &str,
 ) -> Result<Child, String> {
+    command.env_remove("RYTM_COPILOT_RUN");
+    if api_token.is_empty() {
+        command
+            .env_remove("RYTM_MCP_URL")
+            .env_remove("RYTM_MCP_TOKEN");
+    } else {
+        command
+            .env("RYTM_MCP_URL", base_url)
+            .env("RYTM_MCP_TOKEN", api_token);
+        if let Ok(id) = mcp::COPILOT_RUN.try_with(Clone::clone) {
+            command.env("RYTM_COPILOT_RUN", id);
+        }
+    }
     command
-        .env("RYTM_MCP_URL", base_url)
-        .env("RYTM_MCP_TOKEN", api_token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1273,6 +1430,41 @@ fn spawn_codex_turn(
         .map_err(|err| redact_secrets(&format!("failed to start Codex CLI: {err}"), None, api_token))
 }
 
+/// Why a finished Codex `mcp_tool_call` item failed, if it did. Codex reports an MCP tool that
+/// answered `isError: true` as `status: "failed"` with the message only in `result`, so an
+/// explicit `error` object is not the only failure signal.
+fn codex_tool_error(item: &Value, status: &str) -> Option<String> {
+    let explicit = item
+        .get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+        })
+        .filter(|s| !s.trim().is_empty());
+    if let Some(message) = explicit {
+        return Some(message.to_string());
+    }
+    let result = item.get("result");
+    let flagged = result
+        .and_then(|r| r.get("isError").or_else(|| r.get("is_error")))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if status != "failed" && !flagged {
+        return None;
+    }
+    let text = result
+        .and_then(|r| r.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|parts| {
+            parts
+                .iter()
+                .find_map(|part| part.get("text").and_then(Value::as_str))
+        })
+        .filter(|s| !s.trim().is_empty());
+    Some(text.unwrap_or("the tool reported an error").to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_codex_jsonl_event<F>(
     event: &Value,
@@ -1281,6 +1473,7 @@ fn process_codex_jsonl_event<F>(
     active_tool_steps: &mut HashMap<String, usize>,
     completed_tool_ids: &mut HashSet<String>,
     tool_calls_executed: &mut usize,
+    matches: &mut results::Matches,
     last_agent_message: &mut String,
     stream_error: &mut Option<String>,
     steps: &mut Vec<AiStepEvent>,
@@ -1373,12 +1566,8 @@ fn process_codex_jsonl_event<F>(
                         };
                         *tool_calls_executed += 1;
 
-                        let err_msg = item
-                            .get("error")
-                            .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
-                            .filter(|s| !s.trim().is_empty());
-                        if let Some(err) = err_msg {
-                            let clean_err = redact_secrets(err, None, api_token);
+                        if let Some(err) = codex_tool_error(item, status) {
+                            let clean_err = redact_secrets(&err, None, api_token);
                             emit_step(
                                 steps,
                                 on_step,
@@ -1397,6 +1586,7 @@ fn process_codex_jsonl_event<F>(
                                 },
                             );
                         } else {
+                            matches.record_codex(&tool_name, item);
                             let detail = item
                                 .get("result")
                                 .map(|res| summarize_detail_value(res, None, api_token));
@@ -1429,7 +1619,23 @@ fn process_codex_jsonl_event<F>(
     }
 }
 
+/// Run one model tool call. The result is what the model and the step trace see, so on-device
+/// file paths are removed here, after the tool has used the full local data.
 async fn execute_tool_call(
+    http: &Client,
+    base_url: &str,
+    api_token: &str,
+    call: &AiToolCall,
+    confirm_destructive: bool,
+) -> Result<Value, String> {
+    let mut result = run_tool_call(http, base_url, api_token, call, confirm_destructive).await?;
+    mcp::compact_player_context(&mut result);
+    discovery::compact(&call.name, &mut result);
+    mcp::strip_local_paths(&mut result);
+    Ok(result)
+}
+
+async fn run_tool_call(
     http: &Client,
     base_url: &str,
     api_token: &str,
@@ -1527,7 +1733,7 @@ async fn execute_tool_call(
             local_request(
                 http,
                 Method::GET,
-                &format!("{base_url}/api/player/state"),
+                &format!("{base_url}/api/player/state?view=copilot"),
                 api_token,
                 &[],
                 None,
@@ -1557,6 +1763,7 @@ async fn execute_tool_call(
         }
         "set_eq" => execute_set_eq(http, base_url, api_token, args).await,
         "set_theme" => execute_set_theme(http, base_url, api_token, args).await,
+        "copilot_action" => execute_copilot_action(http, base_url, api_token, args, None).await,
         "ui_snapshot" | "ui_act" => Err(
             "UI DOM automation is disabled in Copilot; use direct headless playback, queue, search, playlist, EQ, and theme tools instead."
                 .to_string(),
@@ -1580,6 +1787,26 @@ async fn execute_enqueue_tracks(
         api_token.to_string(),
     );
     mcp::tool_enqueue_tracks(args, &bridge)
+        .await
+        .map_err(ToolError::into_message)
+}
+
+async fn execute_copilot_action(
+    http: &Client,
+    base_url: &str,
+    api_token: &str,
+    args: &Value,
+    locale: Option<rytm_core::i18n::Locale>,
+) -> Result<Value, String> {
+    let args = args
+        .as_object()
+        .ok_or_else(|| "copilot_action arguments must be an object".to_string())?;
+    let bridge = McpBridgeClient::with_http_client(
+        http.clone(),
+        base_url.to_string(),
+        api_token.to_string(),
+    );
+    mcp::tool_copilot_action(args, &bridge, locale)
         .await
         .map_err(ToolError::into_message)
 }
@@ -1913,7 +2140,7 @@ async fn execute_propose_playlist(
     if video_ids.is_empty() && queries.is_empty() {
         return Err("propose_playlist requires non-empty 'video_ids' or 'queries'".to_string());
     }
-    let body = json!({
+    let mut body = json!({
         "name": name,
         "description": opt_str(args, "description"),
         "target": opt_str(args, "target").unwrap_or("local"),
@@ -1922,6 +2149,7 @@ async fn execute_propose_playlist(
         "queries": queries,
         "rationale": opt_str(args, "rationale"),
     });
+    mcp::attach_run(&mut body);
     local_request(
         http,
         Method::POST,
@@ -2228,7 +2456,7 @@ async fn execute_set_theme(
     }
 
     let body = serde_json::to_value(&config).map_err(|e| e.to_string())?;
-    local_request(
+    let saved = local_request(
         http,
         Method::PUT,
         &format!("{base_url}/api/settings"),
@@ -2237,7 +2465,8 @@ async fn execute_set_theme(
         Some(body),
         LOCAL_API_TIMEOUT,
     )
-    .await
+    .await?;
+    Ok(mcp::theme_summary(&saved))
 }
 
 async fn search_first_music_track(
@@ -2349,11 +2578,13 @@ async fn local_request(
         return Err(format!("HTTP {}: {detail}", status.as_u16()));
     }
 
-    if text.trim().is_empty() {
+    if status == reqwest::StatusCode::NO_CONTENT {
         return Ok(json!({ "ok": true }));
     }
-    serde_json::from_str::<Value>(&text)
-        .or_else(|_| Ok(json!({ "raw": text })))
+    serde_json::from_str::<Value>(&text).map_err(|_| {
+        "Invalid local API response. The outcome is unconfirmed. Do not retry automatically."
+            .to_owned()
+    })
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -2906,6 +3137,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_disallowed_or_excessive_tool_batches_before_the_first_call() {
+        let sample = rytm_core::copilot::SAMPLES
+            .iter()
+            .find(|s| s.id == "night_drive")
+            .unwrap()
+            .localized(rytm_core::i18n::Locale::En);
+        let search = json!({"type":"function","function":{"name":"search_music","arguments":"{\"query\":\"test\"}"}});
+        let change = json!({"type":"function","function":{"name":"copilot_action","arguments":"{\"action\":\"sleep_25\"}"}});
+        for (prompt, calls, problem) in [
+            (
+                sample.prompt.unwrap(),
+                vec![search.clone(), change],
+                "outside this sample",
+            ),
+            ("Search my music", vec![search; 17], "more than 16"),
+        ] {
+            let url=spawn_mock_http(vec![(200,json!({
+                "choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":calls}}]
+            }).to_string())]).await;
+            let settings = AiProviderSettings {
+                provider: AiProviderKind::CustomOpenAiCompatible,
+                base_url: Some(format!("{url}/v1")),
+                model: "stub".into(),
+                confirm_destructive: false,
+                ..Default::default()
+            };
+            let mut events = Vec::new();
+            let error = run_agent_loop(
+                &AiClient::new(Client::new()),
+                &settings,
+                None,
+                "http://127.0.0.1:1",
+                "test",
+                prompt,
+                |event| events.push(event),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains(problem), "{error}");
+            assert!(events.is_empty(), "No partial execution: {events:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn run_agent_loop_executes_tool_calls_and_redacts_secrets() {
         let auth_secret = "sk-very-secret-key-123";
         let api_token = "local-rytm-token-999";
@@ -3239,3 +3514,6 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"ou
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod copilot_action_tests;

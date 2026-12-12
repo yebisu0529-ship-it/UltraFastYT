@@ -518,6 +518,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     // ---------------------------------------------------------------- player / queue / handoff
     /// `GET /api/player/state`.
     fn snapshot(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
+
+    fn copilot_snapshot(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
+        Box::pin(async { Err(BackendError::not_found("Copilot readings are unavailable")) })
+    }
     /// `POST /api/player/play`.
     fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// `POST /api/player/pause`.
@@ -768,6 +772,20 @@ pub trait RytmBackend: Send + Sync + 'static {
     }
 
     // ---------------------------------------------------------------- AI assistant & credentials
+    fn ai_action(
+        &self,
+        _request: rytm_core::copilot::ActionRequest,
+    ) -> BoxedFut<'_, BackendResult<rytm_core::copilot::ActionReply>> {
+        Box::pin(async { Err(BackendError::not_found("Copilot actions are unavailable")) })
+    }
+
+    fn ai_eq(
+        &self,
+        _request: rytm_core::copilot::EqRequest,
+    ) -> BoxedFut<'_, BackendResult<rytm_core::copilot::EqReceipt>> {
+        Box::pin(async { Err(BackendError::not_found("Copilot EQ is unavailable")) })
+    }
+
     /// `GET /api/ai/config` — return current AI provider configuration.
     fn ai_get_config(&self) -> BoxedFut<'_, BackendResult<serde_json::Value>> {
         Box::pin(async { Err(BackendError::not_found("not implemented")) })

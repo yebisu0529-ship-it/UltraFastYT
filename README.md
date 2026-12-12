@@ -17,7 +17,7 @@
 
 UltraFastYT (`YT & YTM UltraFast`) is a desktop client for Windows, macOS, and Linux with a native Rust audio engine (`rytm`) and synced 4K YouTube Cinema (`ryt`).
 Lyrics Stage shows the queue beside the lyrics when there is room. In Focus mode, press `Q` to bring up the queue without leaving the song.
-Built-in AI Copilot shows its actions in a compact trace, and MCP supports headless control.
+Pick a task in AI Copilot. Run 38 actions on-device, including EQ suggestions based on the playing audio.
 
 ### At a Glance
 
@@ -27,7 +27,7 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 | 4K Cinema | Synced native audio, captions, chapters, seamless Music / YouTube handoff |
 | Lyrics & Discovery | Three-column Lyrics Stage, Discovery Lab, global charts |
 | UI & Integration | 20 themes, custom wallpaper, offline cache, Mini-Player |
-| AI & MCP | Built-in AI Copilot, 19 MCP tools, headless DJ |
+| AI & MCP | [62 Copilot samples](docs/COPILOT.md), 21 MCP tools, headless DJ |
 
 ### Audio Engine
 
@@ -90,14 +90,15 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 - **Desktop controls** · SMTC media controls, system tray, global hotkeys, Discord RPC, and a 360x112 Mini-Player.
 - **Tray hibernation & footprint** · The 58.3 MiB single native binary settles at **127.4 MB** RAM on Music Home with **0** WebView2 child processes (vs. **454.8 MB** across host + 6 child processes under `--legacy-webview`), and tray hibernation releases heavy UI surfaces while native audio continues.
 
-### Built-in AI Copilot (`Ctrl+J`) & 19-Tool MCP Server
+### AI Copilot (`Ctrl+J`) and MCP
 
-- **Open AI Copilot** · Use the pinned sidebar entry, titlebar button, `Ctrl+J` (`Cmd+J` on macOS), or **Open AI Copilot** in the Command Palette (`Ctrl+K`).
-- **Headless DJ** · Search, queue, and play tracks directly. Codex CLI starts `mcp --no-ui-tools` to disable UI automation and keep search popups closed during queue curation.
-- **More actions** · Create local and cloud playlists, switch playback axes, adjust the 10-band EQ, and change the theme.
+- **Pick a task** · Press `Ctrl+J` or select **AI Copilot** in the title bar. Open **Samples** to search or browse sound, mixes, playback, listening history, discovery and video.
+- **Match the sound** · Play a few seconds in the desktop player, then choose **Match this track**. Audition the 10-band suggestion for 20 seconds or keep it for this track. Saving applies it to all tracks.
+- **Listen or ask** · The 25-minute focus mix drafts a playlist locally for review. Send or edit a guided AI prompt, then select an answer to ask a follow-up. [See every sample and the CLI guide](docs/COPILOT.md).
 
 | Provider | Setup |
 | --- | --- |
+| Codex CLI (`codex_cli`) | Use automatic selection or choose a model such as GPT-6.3 Astra if your account has access |
 | OpenRouter (`openrouter`) | One-click OAuth PKCE in the browser, with no Client ID setup and an optional manual API key |
 | Local Ollama (`ollama`) | Free, fully offline at `http://127.0.0.1:11434/v1`, with automatic model discovery via `GET /api/ai/ollama/models` |
 | OpenAI (`openai_api`) | Official API key stored in Windows DPAPI-encrypted `ai-secrets.dpapi` |
@@ -116,15 +117,17 @@ Claude Desktop, Cursor, VS Code, and Codex CLI can connect without an AI provide
 - **HTTP** · Authenticated JSON-RPC via `POST /mcp` with `X-Rytm-Token` or `?token=`.
 - **CLI automation** · Use the global `--json` flag with subcommands such as `mcp`, `ai`, `playlist`, `queue`, `axis`, and `ui`.
 
-#### 19 MCP tools
+#### 21 MCP tools
 
 | Area | Tools |
 | --- | --- |
 | Playback and queue | `get_player_state`, `control_playback`, `play_music`, `enqueue_tracks` |
 | Search and discovery | `search_music`, `search_youtube`, `play_youtube_video`, `get_charts`, `get_lyrics` |
-| Playlists | `list_playlists`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist` |
+| Playlists | `list_playlists`, `propose_playlist`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist` |
 | Settings | `set_eq`, `set_theme` |
-| UI and AI | `ui_snapshot`, `ui_act`, `run_ai_task` |
+| UI and AI | `ui_snapshot`, `ui_act`, `copilot_action`, `run_ai_task` |
+
+`mcp --no-ui-tools` exposes 19 tools and 3 resources. `copilot_action` takes one local action ID. EQ and playlist proposals wait for your approval.
 
 - Use `enqueue_tracks` to queue multiple tracks in one call.
 - Pass `append_queue: true` to `play_music` to add a track to Up Next without replacing current playback.
@@ -283,6 +286,8 @@ The first command builds both axes. The second builds Music only.
 | `rytm search <QUERY>` | Search YouTube Music through the running instance |
 | `rytm yt [QUERY_OR_URL]` | Switch to the YouTube axis (optionally searching a query) |
 | `rytm mcp [--url <URL>] [--token <TOKEN>]` | Start the MCP stdio JSON-RPC 2.0 server |
+| `rytm ai --samples --lang en` | Browse the English catalog, even when the player is closed |
+| `rytm ai --sample focus_25` | Draft a mix up to 25 minutes long |
 | `rytm ai <PROMPT>...` | Run a natural-language task via the built-in AI assistant |
 | `ryt [QUERY_OR_URL]` | Launch the YouTube cinema directly |
 

@@ -598,7 +598,12 @@ pub fn render(
     );
     let music_label = app.store.tr(Text::Music);
     let yt_label = app.store.tr(Text::YouTube);
-    let copilot_label = app.store.tr(Text::Copilot);
+    let listening = app.store.ai_listening.as_ref().map(|(_, kind)| *kind);
+    let copilot_label = match listening {
+        Some(rytm_core::copilot::EqStatus::Preview) => app.store.t("EQ preview", "EQ 試聴中"),
+        Some(rytm_core::copilot::EqStatus::Track) => app.store.t("Track EQ", "曲別 EQ"),
+        _ => app.store.tr(Text::Copilot),
+    };
     let update_label = if update_available {
         latest_version
             .as_deref()
@@ -1497,12 +1502,12 @@ pub fn render(
                 .border_1()
                 .text_xs()
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .when(copilot_open, |el| {
+                .when(copilot_open || listening.is_some(), |el| {
                     el.bg(accent.alpha(0.18))
                         .border_color(accent)
                         .text_color(accent)
                 })
-                .when(!copilot_open, |el| {
+                .when(!copilot_open && listening.is_none(), |el| {
                     el.bg(bg_panel.alpha(0.75))
                         .border_color(border)
                         .text_color(fg)
@@ -1513,7 +1518,15 @@ pub fn render(
                     app.store.close_popovers();
                     app.dispatch(ControlAction::Toggle(Overlay::Copilot), window, cx);
                 }))
-                .child(icon(IconName::Bot).size(px(13.0)).text_color(accent))
+                .child(
+                    icon(if listening.is_some() {
+                        IconName::Headphones
+                    } else {
+                        IconName::Bot
+                    })
+                    .size(px(13.0))
+                    .text_color(accent),
+                )
                 .when(!compact, |el| el.child(copilot_label))
                 .when(compact, |el| {
                     el.tooltip(move |window, cx| Tooltip::new(copilot_label).build(window, cx))

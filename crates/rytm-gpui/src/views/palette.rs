@@ -531,7 +531,7 @@ fn prepare_link(store: &mut AppStore, mut request: PlayRequest) -> PlayRequest {
     request
 }
 
-fn play_link(
+pub(super) fn play_link(
     app: &mut UltraFastApp,
     request: PlayRequest,
     window: &mut Window,

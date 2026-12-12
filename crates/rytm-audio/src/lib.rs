@@ -20,6 +20,7 @@
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
+mod eq_advice;
 pub mod fft;
 pub mod gapless;
 pub mod meter;

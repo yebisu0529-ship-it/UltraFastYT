@@ -3031,6 +3031,7 @@ impl RytmBackend for MockBackend {
             }
             .to_string();
             let proposal = PlaylistProposal {
+                queue_copy: None,
                 proposal_id: format!("prop-{}", uuid::Uuid::new_v4()),
                 name: name.clone(),
                 description: req.description,

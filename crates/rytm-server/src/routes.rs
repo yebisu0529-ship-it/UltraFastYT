@@ -10,6 +10,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use rytm_core::copilot::{
+    ActionReply, ActionRequest, EqReceipt, EqRequest, LocalizedSample, SAMPLES,
+};
+use rytm_core::i18n::Locale;
 use rytm_core::{
     AppAxis, AppConfig, ApprovePlaylistProposalRequest, PlaybackSnapshot, ProposePlaylistRequest,
     QueueState, TalkTranslateRequest, UpdateStatus, WsEvent,
@@ -213,6 +217,9 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         )
         .route("/api/ai/oauth/start", post(ai_start_oauth))
         .route("/api/ai/run", post(ai_run))
+        .route("/api/ai/samples", get(ai_samples))
+        .route("/api/ai/action", post(ai_action))
+        .route("/api/ai/eq", post(ai_eq))
         .route("/api/ai/cancel", post(ai_cancel))
         .route("/api/ai/test", post(ai_test_connection))
         .route("/api/ai/ollama/models", get(ai_list_ollama_models))
@@ -909,10 +916,19 @@ async fn youtube_remove_watch_later(
 // Player, queue & handoff
 // ---------------------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+struct PlayerStateParams {
+    view: Option<String>,
+}
+
 async fn player_state(
     State(state): State<Arc<ServerState>>,
-) -> Result<Json<PlaybackSnapshot>, BackendError> {
-    Ok(Json(state.backend.snapshot().await?))
+    Query(params): Query<PlayerStateParams>,
+) -> Result<Response, BackendError> {
+    if params.view.as_deref() == Some("copilot") {
+        return Ok(Json(state.backend.copilot_snapshot().await?).into_response());
+    }
+    Ok(Json(state.backend.snapshot().await?).into_response())
 }
 
 async fn player_play(
@@ -1559,6 +1575,36 @@ struct AiRunBody {
     provider: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SampleParams {
+    locale: Option<String>,
+}
+
+async fn ai_samples(
+    State(state): State<Arc<ServerState>>,
+    Query(params): Query<SampleParams>,
+) -> Result<Json<Vec<LocalizedSample>>, BackendError> {
+    let locale = match params.locale.as_deref().and_then(Locale::from_code) {
+        Some(locale) => locale,
+        None => Locale::resolve(&state.backend.get_config().await?.locale),
+    };
+    Ok(Json(SAMPLES.iter().map(|s| s.localized(locale)).collect()))
+}
+
+async fn ai_action(
+    State(state): State<Arc<ServerState>>,
+    Json(request): Json<ActionRequest>,
+) -> Result<Json<ActionReply>, BackendError> {
+    Ok(Json(state.backend.ai_action(request).await?))
+}
+
+async fn ai_eq(
+    State(state): State<Arc<ServerState>>,
+    Json(request): Json<EqRequest>,
+) -> Result<Json<EqReceipt>, BackendError> {
+    Ok(Json(state.backend.ai_eq(request).await?))
+}
+
 async fn ai_run(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<AiRunBody>,
@@ -2049,6 +2095,45 @@ mod route_tests {
         assert_eq!(snap["position_ms"], 0);
         assert_eq!(snap["duration_ms"], 0);
         assert_eq!(snap["buffered_ms"], 0);
+    }
+
+    #[tokio::test]
+    async fn copilot_samples_are_localized_and_action_bodies_are_strict() {
+        let app = app();
+        for (locale, expected) in [("ja", "この曲"), ("en", "track")] {
+            let (status, _, bytes) = call(
+                &app,
+                req("GET", &format!("/api/ai/samples?locale={locale}")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let list = json_of(&bytes);
+            let entries = list.as_array().unwrap();
+            assert_eq!(entries.len(), rytm_core::copilot::SAMPLES.len());
+            let eq = entries
+                .iter()
+                .find(|row| row["id"] == "eq_balance")
+                .unwrap();
+            assert!(eq["title"].as_str().unwrap().contains(expected));
+            assert!(eq.get("prompt").is_none());
+            assert!(
+                entries
+                    .iter()
+                    .any(|row| row["id"] == "official_mv" && row["prompt"].is_string())
+            );
+        }
+        for (path, body) in [
+            ("/api/ai/action", json!({"prompt":"sleep_25"})),
+            (
+                "/api/ai/action",
+                json!({"action":"eq_vocal","bands_db":[9]}),
+            ),
+            ("/api/ai/eq", json!({"operation":"save"})),
+            ("/api/ai/eq", json!({"id":"x","operation":"force"})),
+        ] {
+            let (status, _, _) = call(&app, json_req("POST", path, &body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
     }
 
     #[tokio::test]

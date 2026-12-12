@@ -19,6 +19,7 @@ use crate::{
     app::UltraFastApp,
     components::waveform,
     i18n::{Locale, Text},
+    icons::{IconName, icon},
     theme::RytmThemePalette,
 };
 
@@ -202,6 +203,19 @@ pub fn render(
                                         cx,
                                     )
                                 }),
+                        )
+                        .child(
+                            Button::new("eq-copilot")
+                                .small()
+                                .rounded_full()
+                                .icon(icon(IconName::Sparkles).small())
+                                .label(store.t("Match this track", "この曲に合わせる"))
+                                .tooltip(store.t(
+                                    "Copilot will measure the audio and show a suggestion before making any change.",
+                                    "Copilot が原音を解析します。音を変える前に補正案を確認できます。",
+                                ))
+                                .disabled(editor.read(cx).saving || store.ai_local_busy || store.ai_eq_busy || store.ai_busy)
+                                .on_click(cx.listener(super::copilot::suggest_eq)),
                         ),
                 )
                 .child(

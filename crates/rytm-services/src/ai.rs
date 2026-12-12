@@ -6,7 +6,7 @@
 //! Credentials enter exclusively as user-supplied API keys or official
 //! user-initiated OAuth 2.0 + PKCE grants stored via Windows DPAPI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const ANTHROPIC_MAX_TOKENS: u32 = 4096;
 const MAX_AI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// How much of a failed response is read; the status line matters more than the page.
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+const MAX_ERROR_DETAIL_CHARS: usize = 500;
+const MAX_NON_JSON_EXCERPT_CHARS: usize = 160;
 
 fn invalid_input(msg: impl Into<String>) -> ServiceError {
     ServiceError::Io(std::io::Error::new(
@@ -1048,6 +1052,14 @@ impl AiClient {
         Self { http }
     }
 
+    /// Runs one model turn.
+    ///
+    /// A turn is returned only if it can be acted on: a reply with neither
+    /// text nor tool calls, a refusal, and tool calls from a reply that ended
+    /// early or whose arguments are not a JSON object are errors. The one
+    /// exception is an empty reply right after tool results, which means the
+    /// model has nothing to add. Returned tool calls always carry ids that are
+    /// non-empty and unique within `messages`.
     pub async fn chat_with_tools(
         &self,
         settings: &AiProviderSettings,
@@ -1066,7 +1078,7 @@ impl AiClient {
 
         validate_ai_base_url(settings)?;
         let secret = non_empty_trimmed(auth_secret);
-        match settings.provider {
+        let turn = match settings.provider {
             AiProviderKind::OpenAiOAuth
             | AiProviderKind::OpenAiApi
             | AiProviderKind::OpenRouter
@@ -1079,7 +1091,10 @@ impl AiClient {
                 self.chat_anthropic(settings, secret, messages, tools).await
             }
             AiProviderKind::CodexCli => unreachable!("handled above"),
-        }
+        }?;
+        let mut turn = vet_turn(turn, messages)?;
+        ensure_unique_call_ids(&mut turn.tool_calls, messages);
+        Ok(turn)
     }
 
     async fn chat_openai(
@@ -1107,17 +1122,28 @@ impl AiClient {
         } else {
             &self.http
         };
-        let mut req = http
-            .post(&url)
-            .timeout(request_timeout_for(settings.provider))
-            .json(&body);
+        let timeout = request_timeout_for(settings.provider);
+        let mut req = http.post(&url).timeout(timeout).json(&body);
         if let Some(token) = secret {
             req = req.bearer_auth(token);
         }
 
-        let response = req.send().await?;
-        let text = read_success_body(response).await?;
-        let parsed: Value = serde_json::from_str(&text)?;
+        let response = req
+            .send()
+            .await
+            .map_err(|err| transport_error(err, timeout))?;
+        let text = read_success_body(response, secret).await?;
+        let parsed = parse_json_body(&text, secret)?;
+        let has_choice = parsed
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| !choices.is_empty());
+        if !has_choice && let Some(message) = error_message(&parsed) {
+            return Err(invalid_data(format!(
+                "AI provider returned an error: {}",
+                clip_detail(&message, secret, MAX_ERROR_DETAIL_CHARS)
+            )));
+        }
         parse_openai_response(&parsed)
     }
 
@@ -1138,10 +1164,11 @@ impl AiClient {
             .header("x-goog-api-key", api_key)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(|err| transport_error(err, REQUEST_TIMEOUT))?;
 
-        let text = read_success_body(response).await?;
-        let parsed: Value = serde_json::from_str(&text)?;
+        let text = read_success_body(response, secret).await?;
+        let parsed = parse_json_body(&text, secret)?;
         parse_gemini_response(&parsed)
     }
 
@@ -1163,24 +1190,216 @@ impl AiClient {
             .header("anthropic-version", ANTHROPIC_API_VERSION)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(|err| transport_error(err, REQUEST_TIMEOUT))?;
 
-        let text = read_success_body(response).await?;
-        let parsed: Value = serde_json::from_str(&text)?;
+        let text = read_success_body(response, secret).await?;
+        let parsed = parse_json_body(&text, secret)?;
         parse_anthropic_response(&parsed)
     }
 }
 
-async fn read_success_body(response: reqwest::Response) -> Result<String> {
+/// Returns the body of a 2xx response, size-capped. Any other status becomes a
+/// [`ServiceError::Status`] whose `body` is one short, redacted line.
+async fn read_success_body(response: reqwest::Response, secret: Option<&str>) -> Result<String> {
     let status = response.status();
-    let text = crate::lyrics::read_bounded_text(response, MAX_AI_RESPONSE_BYTES).await?;
-    if !status.is_success() {
-        return Err(ServiceError::Status {
-            status: status.as_u16(),
-            body: text,
-        });
+    if status.is_success() {
+        return crate::lyrics::read_bounded_text(response, MAX_AI_RESPONSE_BYTES).await;
     }
-    Ok(text)
+    let excerpt = read_error_excerpt(response).await;
+    let mut detail = summarize_error_body(&excerpt, secret);
+    if detail.is_empty() {
+        detail = status
+            .canonical_reason()
+            .unwrap_or("no details")
+            .to_string();
+    }
+    Err(ServiceError::Status {
+        status: status.as_u16(),
+        body: detail,
+    })
+}
+
+/// Reads at most [`MAX_ERROR_BODY_BYTES`] of a failed response. A hostile or
+/// broken server can only shorten the excerpt, never hide the status.
+async fn read_error_excerpt(mut response: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < MAX_ERROR_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    buf.truncate(MAX_ERROR_BODY_BYTES);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Message carried by the error shapes of OpenAI, Ollama, Gemini, Anthropic
+/// and common gateways: `{"error":{"message":..}}`, `{"error":".."}`,
+/// `{"message":..}` and `{"detail":..}`.
+fn error_message(body: &Value) -> Option<String> {
+    let error = body.get("error");
+    [
+        error.and_then(|e| e.get("message")),
+        error,
+        body.get("message"),
+        body.get("detail"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+    .map(str::to_owned)
+}
+
+fn summarize_error_body(body: &str, secret: Option<&str>) -> String {
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|parsed| error_message(&parsed));
+    clip_detail(
+        message.as_deref().unwrap_or(body),
+        secret,
+        MAX_ERROR_DETAIL_CHARS,
+    )
+}
+
+/// Makes upstream text safe to show: the credential is masked before anything
+/// is cut, control characters and line breaks collapse to single spaces, and
+/// the result is at most `max_chars` long.
+fn clip_detail(text: &str, secret: Option<&str>, max_chars: usize) -> String {
+    let masked = match secret {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "[REDACTED]"),
+        _ => text.to_string(),
+    };
+    let flat = masked
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let mut clipped: String = flat.chars().take(max_chars).collect();
+    clipped.push('…');
+    clipped
+}
+
+fn parse_json_body(text: &str, secret: Option<&str>) -> Result<Value> {
+    serde_json::from_str(text).map_err(|_| {
+        let shown = clip_detail(text, secret, MAX_NON_JSON_EXCERPT_CHARS);
+        let shown = if shown.is_empty() {
+            "(empty body)"
+        } else {
+            &shown
+        };
+        invalid_data(format!(
+            "AI endpoint returned a response that is not JSON: {shown}"
+        ))
+    })
+}
+
+/// Turns a failed `send()` into something a person can act on, and drops the
+/// query string and fragment from the URL reqwest would otherwise print: those
+/// are where gateways keep API keys.
+fn transport_error(mut err: reqwest::Error, timeout: Duration) -> ServiceError {
+    let origin = err
+        .url()
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "the AI endpoint".to_string());
+    if let Some(url) = err.url_mut() {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    if err.is_timeout() {
+        return ServiceError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("request to {origin} timed out after {}s", timeout.as_secs()),
+        ));
+    }
+    if err.is_connect() {
+        return ServiceError::Io(std::io::Error::other(format!(
+            "could not connect to {origin}"
+        )));
+    }
+    ServiceError::Http(err)
+}
+
+/// A finish reason that says the reply stopped before the model was done.
+fn is_cut_off(finish_reason: &str) -> bool {
+    ["length", "max_tokens", "content_filter"]
+        .iter()
+        .any(|reason| finish_reason.eq_ignore_ascii_case(reason))
+}
+
+fn vet_turn(turn: AiTurnResponse, history: &[AiChatMessage]) -> Result<AiTurnResponse> {
+    let reason = turn.finish_reason.as_deref().unwrap_or("").trim();
+    if matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "content_filter"
+            | "refusal"
+            | "safety"
+            | "recitation"
+            | "blocklist"
+            | "prohibited_content"
+            | "spii"
+            | "malformed_function_call"
+            | "unexpected_tool_call"
+            | "cancelled"
+            | "error"
+    ) {
+        return Err(invalid_data(format!(
+            "model stopped without completing the request (finish_reason: {reason})"
+        )));
+    }
+    if !turn.tool_calls.is_empty() {
+        if is_cut_off(reason) {
+            return Err(invalid_data(format!(
+                "model reply ended early (finish_reason: {reason}); not running tool calls that may be incomplete"
+            )));
+        }
+        return Ok(turn);
+    }
+    let follows_tool_results = history
+        .last()
+        .is_some_and(|message| message.role == AiChatRole::Tool);
+    if turn.content.trim().is_empty() && (!follows_tool_results || is_cut_off(reason)) {
+        let detail = if reason.is_empty() {
+            String::new()
+        } else {
+            format!(" (finish_reason: {reason})")
+        };
+        return Err(invalid_data(format!(
+            "model returned an empty reply{detail}"
+        )));
+    }
+    Ok(turn)
+}
+
+/// Locally served models often leave tool-call ids out or repeat them, and
+/// results are matched to calls by id. Give every call an id that is neither
+/// blank nor used anywhere else in the conversation.
+fn ensure_unique_call_ids(calls: &mut [AiToolCall], history: &[AiChatMessage]) {
+    let mut taken: HashSet<String> = history
+        .iter()
+        .flat_map(|message| {
+            message
+                .tool_calls
+                .iter()
+                .map(|call| call.id.clone())
+                .chain(message.tool_call_id.clone())
+        })
+        .collect();
+    for (idx, call) in calls.iter_mut().enumerate() {
+        if call.id.trim().is_empty() || taken.contains(&call.id) {
+            let mut fresh = format!("call_{}_{idx}", history.len());
+            while taken.contains(&fresh) {
+                fresh.push('_');
+            }
+            call.id = fresh;
+        }
+        taken.insert(call.id.clone());
+    }
 }
 
 fn request_timeout_for(provider: AiProviderKind) -> Duration {
@@ -1282,7 +1501,7 @@ fn build_openai_payload(
     }
 
     let mut payload = serde_json::Map::new();
-    payload.insert("model".to_string(), json!(settings.model));
+    payload.insert("model".to_string(), json!(settings.model.trim()));
     payload.insert("messages".to_string(), Value::Array(encoded_messages));
     if !tools.is_empty() {
         let tool_defs: Vec<Value> = tools
@@ -1319,6 +1538,13 @@ fn parse_openai_response(body: &Value) -> Result<AiTurnResponse> {
         .get("message")
         .ok_or_else(|| invalid_data("OpenAI response missing choices[0].message"))?;
 
+    if let Some(refusal) = non_empty_trimmed(message.get("refusal").and_then(Value::as_str)) {
+        return Err(invalid_data(format!(
+            "model refused the request: {}",
+            clip_detail(refusal, None, MAX_ERROR_DETAIL_CHARS)
+        )));
+    }
+
     let content = match message.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => parts
@@ -1338,6 +1564,7 @@ fn parse_openai_response(body: &Value) -> Result<AiTurnResponse> {
             let name = func
                 .get("name")
                 .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
                 .ok_or_else(|| invalid_data("OpenAI tool_call missing function.name"))?
                 .to_string();
             let id = tc
@@ -1345,18 +1572,7 @@ fn parse_openai_response(body: &Value) -> Result<AiTurnResponse> {
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("openai-call-{idx}"));
-            let arguments = match func.get("arguments") {
-                Some(Value::String(raw)) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_str(trimmed)?
-                    }
-                }
-                Some(other) => other.clone(),
-                None => json!({}),
-            };
+            let arguments = tool_arguments(&name, func.get("arguments"), finish_reason.as_deref())?;
             tool_calls.push(AiToolCall {
                 id,
                 name,
@@ -1370,6 +1586,52 @@ fn parse_openai_response(body: &Value) -> Result<AiTurnResponse> {
         tool_calls,
         finish_reason,
     })
+}
+
+/// Decodes the arguments of one tool call into a JSON object.
+///
+/// OpenAI-style servers send JSON text, Ollama-native and llama.cpp style
+/// servers an object, and many small models nothing (`""`, `"null"`) for tools
+/// without parameters. Text that holds an object, an object, and a missing or
+/// null value (no arguments) are accepted. Anything else, such as broken JSON
+/// or an array, is refused so that a garbled call can never run as an empty one.
+fn tool_arguments(name: &str, raw: Option<&Value>, finish_reason: Option<&str>) -> Result<Value> {
+    let parsed = match raw {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            serde_json::from_str(text.trim()).map_err(|err| format!("not valid JSON ({err})"))
+        }
+        Some(Value::String(_)) | None => Ok(Value::Null),
+        Some(other) => Ok(other.clone()),
+    };
+    parsed
+        .and_then(|value| match value {
+            Value::Null => Ok(json!({})),
+            Value::Object(_) => Ok(value),
+            other => Err(format!(
+                "expected a JSON object but got {}",
+                json_kind(&other)
+            )),
+        })
+        .map_err(|reason| {
+            let ended_early = finish_reason
+                .filter(|reason| is_cut_off(reason))
+                .map(|reason| format!("; the reply ended early (finish_reason: {reason})"))
+                .unwrap_or_default();
+            invalid_data(format!(
+                "model sent unusable arguments for tool call '{name}': {reason}{ended_early}"
+            ))
+        })
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 fn collect_system_instruction(messages: &[AiChatMessage]) -> Option<String> {
@@ -1388,14 +1650,19 @@ fn collect_system_instruction(messages: &[AiChatMessage]) -> Option<String> {
 
 fn build_gemini_payload(messages: &[AiChatMessage], tools: &[AiToolSpec]) -> Value {
     let mut contents = Vec::new();
-    for msg in messages {
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
         match msg.role {
-            AiChatRole::System => {}
+            AiChatRole::System => {
+                i += 1;
+            }
             AiChatRole::User => {
                 contents.push(json!({
                     "role": "user",
                     "parts": [{ "text": msg.content }],
                 }));
+                i += 1;
             }
             AiChatRole::Assistant => {
                 let mut parts = Vec::new();
@@ -1416,26 +1683,35 @@ fn build_gemini_payload(messages: &[AiChatMessage], tools: &[AiToolSpec]) -> Val
                         "parts": parts,
                     }));
                 }
+                i += 1;
             }
             AiChatRole::Tool => {
-                let tool_name = msg
-                    .name
-                    .as_deref()
-                    .or(msg.tool_call_id.as_deref())
-                    .unwrap_or("tool");
-                let response_value = match serde_json::from_str::<Value>(&msg.content) {
-                    Ok(Value::Object(map)) => Value::Object(map),
-                    Ok(val) => json!({ "result": val }),
-                    Err(_) => json!({ "content": msg.content }),
-                };
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{
+                // Gemini expects the results of one model turn in a single user
+                // turn, with one response part per call.
+                let mut parts = Vec::new();
+                while i < messages.len() && messages[i].role == AiChatRole::Tool {
+                    let tool_msg = &messages[i];
+                    let tool_name = tool_msg
+                        .name
+                        .as_deref()
+                        .or(tool_msg.tool_call_id.as_deref())
+                        .unwrap_or("tool");
+                    let response_value = match serde_json::from_str::<Value>(&tool_msg.content) {
+                        Ok(Value::Object(map)) => Value::Object(map),
+                        Ok(val) => json!({ "result": val }),
+                        Err(_) => json!({ "content": tool_msg.content }),
+                    };
+                    parts.push(json!({
                         "functionResponse": {
                             "name": tool_name,
                             "response": response_value,
                         }
-                    }],
+                    }));
+                    i += 1;
+                }
+                contents.push(json!({
+                    "role": "user",
+                    "parts": parts,
                 }));
             }
         }
@@ -1473,7 +1749,18 @@ fn parse_gemini_response(body: &Value) -> Result<AiTurnResponse> {
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
-        .ok_or_else(|| invalid_data("Gemini response missing candidates[0]"))?;
+        .ok_or_else(|| {
+            match body
+                .get("promptFeedback")
+                .and_then(|feedback| feedback.get("blockReason"))
+                .and_then(Value::as_str)
+            {
+                Some(reason) => {
+                    invalid_data(format!("Gemini blocked the prompt (blockReason: {reason})"))
+                }
+                None => invalid_data("Gemini response missing candidates[0]"),
+            }
+        })?;
 
     let finish_reason = candidate
         .get("finishReason")
@@ -1502,7 +1789,7 @@ fn parse_gemini_response(body: &Value) -> Result<AiTurnResponse> {
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
                     .unwrap_or_else(|| format!("gemini-call-{idx}"));
-                let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                let arguments = tool_arguments(&name, fc.get("args"), finish_reason.as_deref())?;
                 tool_calls.push(AiToolCall {
                     id,
                     name,
@@ -1589,7 +1876,7 @@ fn build_anthropic_payload(
     }
 
     let mut payload = serde_json::Map::new();
-    payload.insert("model".to_string(), json!(settings.model));
+    payload.insert("model".to_string(), json!(settings.model.trim()));
     payload.insert("max_tokens".to_string(), json!(ANTHROPIC_MAX_TOKENS));
     if let Some(system_text) = collect_system_instruction(messages) {
         payload.insert("system".to_string(), json!(system_text));
@@ -1642,7 +1929,8 @@ fn parse_anthropic_response(body: &Value) -> Result<AiTurnResponse> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid_data("Anthropic tool_use missing name"))?
                     .to_string();
-                let arguments = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                let arguments =
+                    tool_arguments(&name, block.get("input"), finish_reason.as_deref())?;
                 tool_calls.push(AiToolCall {
                     id,
                     name,
@@ -2222,3 +2510,8 @@ mod tests {
         assert_eq!(AiProviderKind::parse_loose("unknown-provider"), None);
     }
 }
+
+#[cfg(test)]
+mod loopback;
+#[cfg(test)]
+mod provider_tests;

@@ -10,8 +10,8 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use cpal::Sample;
@@ -39,6 +39,8 @@ use crate::wasapi_excl::{
     self, ExclusiveStreamHandle, quantize_i16_tpdf, quantize_i24_tpdf, quantize_i32_tpdf,
     quantize_u16_tpdf, sanitize_unit_f32,
 };
+
+pub use crate::eq_advice::EqAdvice;
 
 const STATUS_STOPPED: u8 = 0;
 const STATUS_LOADING: u8 = 1;
@@ -550,6 +552,9 @@ struct Inner {
     waveform_capture_epoch: Arc<AtomicU64>,
     waveform_callback: Arc<RwLock<Option<WaveformCallback>>>,
     active_waveform_track_id: RwLock<Option<String>>,
+    /// Every tap given a decoder, so `eq_advice` finds the active one by its
+    /// capture epoch without taking the pipeline lock the audio callback uses.
+    advice_taps: Mutex<Vec<Weak<SourceTap>>>,
     // Live streams (dropped on switch or engine drop).
     stream: Mutex<Option<cpal::Stream>>,
     exclusive_stream: Mutex<Option<ExclusiveStreamHandle>>,
@@ -558,6 +563,12 @@ struct Inner {
 impl Inner {
     fn set_error(&self, msg: String) {
         *self.error.lock() = Some(msg);
+    }
+
+    fn register_advice_tap(&self, tap: &Arc<SourceTap>) {
+        let mut taps = self.advice_taps.lock();
+        taps.retain(|weak| weak.strong_count() > 0);
+        taps.push(Arc::downgrade(tap));
     }
 
     fn report_active_tap_error(&self, tap: &Arc<SourceTap>, message: String) {
@@ -1204,6 +1215,7 @@ fn decoder_thread(
         let seek = tap.seek_req.lock().take();
         if let Some(ms) = seek {
             tap.eof.store(false, Ordering::Release);
+            tap.restart_tonal_balance_window();
             if ms > 0 {
                 tap.freeze_waveform_prefix();
             }
@@ -1291,6 +1303,7 @@ fn decoder_thread(
         } else {
             drop(seek_req);
         }
+        tap.push_tonal_balance(&scratch[..aligned]);
         if let Some(snap) = maybe_snap {
             invoke_waveform_callback(&inner.waveform_callback, snap);
         }
@@ -1701,6 +1714,7 @@ impl AudioEngine {
             waveform_capture_epoch,
             waveform_callback: Arc::new(RwLock::new(None)),
             active_waveform_track_id: RwLock::new(None),
+            advice_taps: Mutex::new(Vec::new()),
             stream: Mutex::new(None),
             exclusive_stream: Mutex::new(None),
         });
@@ -1853,6 +1867,7 @@ impl AudioEngine {
         output_rate: u32,
         start_ms: u64,
     ) -> Result<(), AudioError> {
+        self.inner.register_advice_tap(&tap);
         let inner = Arc::clone(&self.inner);
         std::thread::Builder::new()
             .name("rytm-audio-decoder".into())
@@ -1869,6 +1884,7 @@ impl AudioEngine {
         output_rate: u32,
     ) -> Result<(), AudioError> {
         pipe.gapless.set_standby(Some(Arc::clone(&tap)));
+        self.inner.register_advice_tap(&tap);
         let inner = Arc::downgrade(&self.inner);
         let result = spawn_standby_predecoder_with_error_hook(
             tap,
@@ -2733,6 +2749,7 @@ impl AudioEngine {
             if let Some(snap) = prev_snapshot {
                 tap.set_frozen_waveform_override(snap.revision, snap.map);
             }
+            tap.inherit_tonal_balance(&previous);
             *inner.codec_info.write() = tap.input_label.clone();
             pipe.gapless.set_active(Some(Arc::clone(&tap)));
             if let Err(error) = self.spawn_active_decoder(tap, source, new_rate, position) {
@@ -2827,6 +2844,47 @@ impl AudioEngine {
             pipe.gapless.active().cloned()
         }?;
         Some(active_tap.live_waveform_snapshot())
+    }
+
+    /// Conservative 10-band EQ correction candidate for the source now
+    /// playing, measured on its decoder thread from its own pre-EQ /
+    /// pre-volume PCM, so the volume, the applied EQ and neighbouring
+    /// tracks never shape it.
+    ///
+    /// `None` before the first track and after [`AudioEngine::stop`], until
+    /// three seconds of audible audio have been decoded, and for silent
+    /// sources. Never takes the pipeline lock the audio callback uses.
+    pub fn eq_advice(&self) -> Option<EqAdvice> {
+        self.read_eq_advice(None)
+    }
+
+    /// Require the decoder and playback metadata to refer to the same source,
+    /// including the interval before a gapless promotion has been acknowledged.
+    pub fn eq_advice_for_media(&self, media_id: &str) -> Option<EqAdvice> {
+        self.read_eq_advice(Some(media_id))
+    }
+
+    fn read_eq_advice(&self, expected: Option<&str>) -> Option<EqAdvice> {
+        let epoch = self.inner.waveform_capture_epoch.load(Ordering::Acquire);
+        if epoch == 0 {
+            return None;
+        }
+        let active = self
+            .inner
+            .advice_taps
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|tap| tap.capture_epoch() == epoch && !tap.is_cancelled())?;
+        if expected
+            .is_some_and(|id| active.media_id.as_deref() != Some(id) || !self.is_carrying(id))
+        {
+            return None;
+        }
+        let advice = active.eq_advice()?;
+        (self.inner.waveform_capture_epoch.load(Ordering::Acquire) == epoch
+            && !active.is_cancelled())
+        .then_some(advice)
     }
 
     /// Register (or clear) a callback invoked from decoder threads at most once
@@ -4702,5 +4760,208 @@ mod tests {
         engine.stop();
         let _ = std::fs::remove_file(&first);
         let _ = std::fs::remove_file(&second);
+    }
+
+    /// A 16-bit stereo WAV of `seconds` of noise shaped like a balanced mix
+    /// plus `offset_db` per EQ band.
+    fn shaped_wav(name: &str, rate: u32, seconds: f64, offset_db: [f64; 10]) -> PathBuf {
+        use crate::eq_advice::tests::shaped_noise;
+        let pcm = shaped_noise(rate, seconds, offset_db, 0.1);
+        let mut data = Vec::with_capacity(pcm.len() * 2);
+        for sample in pcm {
+            let s = (sample * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        let path = temp_wav(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        let data_len = data.len() as u32;
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16_u32.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&2_u16.to_le_bytes()).unwrap();
+        file.write_all(&rate.to_le_bytes()).unwrap();
+        file.write_all(&(rate * 4).to_le_bytes()).unwrap();
+        file.write_all(&4_u16.to_le_bytes()).unwrap();
+        file.write_all(&16_u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&data_len.to_le_bytes()).unwrap();
+        file.write_all(&data).unwrap();
+        path
+    }
+
+    /// Advice from decoding `path` on its own, outside any engine.
+    fn standalone_advice(path: &Path, rate: u32) -> EqAdvice {
+        let mut source = DecodedSource::open_file(path, rate).unwrap();
+        let mut balance = crate::eq_advice::TonalBalance::new(rate);
+        let mut chunk = vec![0.0_f32; 4_096];
+        loop {
+            let read = source.read(&mut chunk);
+            if read == 0 {
+                break;
+            }
+            balance.push(&chunk[..read]);
+        }
+        balance.advice().expect("standalone advice")
+    }
+
+    fn active_fully_decoded(engine: &AudioEngine) -> bool {
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .active()
+            .is_some_and(|tap| tap.eof.load(Ordering::Acquire))
+    }
+
+    fn within_one_step(a: &EqAdvice, b: &EqAdvice) -> bool {
+        a.bands_db
+            .iter()
+            .zip(b.bands_db)
+            .all(|(x, y)| (x - y).abs() <= 0.25)
+    }
+
+    #[test]
+    fn eq_advice_follows_gapless_promotion_without_mixing_tracks() {
+        use crate::eq_advice::tests::{BASS_HEAVY, BRIGHT};
+        let engine = manually_clocked_engine();
+        let rate = engine.output_sample_rate();
+        let bass = shaped_wav("eq_advice_gapless_bass.wav", rate, 4.0, BASS_HEAVY);
+        let bright = shaped_wav("eq_advice_gapless_bright.wav", rate, 5.0, BRIGHT);
+        let bass_alone = standalone_advice(&bass, rate);
+        let bright_alone = standalone_advice(&bright, rate);
+        assert_ne!(bass_alone.bands_db, bright_alone.bands_db);
+        assert_eq!(engine.eq_advice(), None);
+
+        engine.set_active_media_id(Some("first".into()));
+        stage_gapless_tracks(&engine, &bass, AudioInput::File(bright.clone()));
+        render_until(&engine, || active_fully_decoded(&engine));
+        assert_eq!(engine.eq_advice_for_media("first"), Some(bass_alone));
+        assert_eq!(engine.eq_advice_for_media("second"), None);
+        assert_eq!(
+            engine.eq_advice(),
+            Some(bass_alone),
+            "the pre-decoding next track leaked into the current track's advice"
+        );
+
+        render_until(&engine, || {
+            engine
+                .inner
+                .pipeline
+                .lock()
+                .gapless
+                .active()
+                .is_some_and(|tap| tap.media_id.as_deref() == Some("second"))
+        });
+        render_until(&engine, || active_fully_decoded(&engine));
+        assert_eq!(engine.eq_advice_for_media("first"), None);
+        assert_eq!(engine.eq_advice_for_media("second"), None);
+        assert!(
+            engine
+                .drain_promotions()
+                .iter()
+                .any(|p| p.media_id.as_deref() == Some("second"))
+        );
+        assert_eq!(engine.eq_advice_for_media("second"), Some(bright_alone));
+        assert_eq!(
+            engine.eq_advice(),
+            Some(bright_alone),
+            "the previous track leaked into the promoted track's advice"
+        );
+
+        engine.stop();
+        assert_eq!(engine.eq_advice(), None);
+        let _ = std::fs::remove_file(&bass);
+        let _ = std::fs::remove_file(&bright);
+    }
+
+    #[test]
+    fn eq_advice_restarts_on_track_switch_and_ignores_volume_and_eq() {
+        use crate::eq_advice::tests::{BASS_HEAVY, BRIGHT};
+        let engine = manually_clocked_engine();
+        let rate = engine.output_sample_rate();
+        let bass = shaped_wav("eq_advice_switch_bass.wav", rate, 4.0, BASS_HEAVY);
+        let bright = shaped_wav("eq_advice_switch_bright.wav", rate, 5.0, BRIGHT);
+        engine.set_volume(0.15);
+        engine.set_eq(EqSettings {
+            bands_db: [6.0, -6.0, 6.0, -6.0, 6.0, -6.0, 6.0, -6.0, 6.0, -6.0],
+            bass_boost: 6.0,
+            ..EqSettings::default()
+        });
+
+        engine
+            .play_source(AudioInput::File(bass.clone()), 0, String::new())
+            .unwrap();
+        render_until(&engine, || active_fully_decoded(&engine));
+        assert_eq!(engine.eq_advice(), Some(standalone_advice(&bass, rate)));
+
+        engine
+            .play_source(AudioInput::File(bright.clone()), 0, String::new())
+            .unwrap();
+        assert_eq!(
+            engine.eq_advice(),
+            None,
+            "a new track must not report the previous track's advice"
+        );
+        render_until(&engine, || active_fully_decoded(&engine));
+        assert_eq!(engine.eq_advice(), Some(standalone_advice(&bright, rate)));
+
+        engine.stop();
+        let _ = std::fs::remove_file(&bass);
+        let _ = std::fs::remove_file(&bright);
+    }
+
+    #[test]
+    fn eq_advice_survives_seeks_and_a_cancelled_next_track() {
+        use crate::eq_advice::tests::{BASS_HEAVY, BRIGHT};
+        let engine = manually_clocked_engine();
+        let rate = engine.output_sample_rate();
+        let bass = shaped_wav("eq_advice_seek_bass.wav", rate, 10.0, BASS_HEAVY);
+        let bright = shaped_wav("eq_advice_seek_bright.wav", rate, 4.0, BRIGHT);
+        let bass_alone = standalone_advice(&bass, rate);
+
+        stage_gapless_tracks(&engine, &bass, AudioInput::File(bright.clone()));
+        engine.seek_ms(4_000);
+        render_until(&engine, || engine.eq_advice().is_some());
+        engine.seek_ms(500);
+        render_until(&engine, || active_fully_decoded(&engine));
+
+        let advice = engine.eq_advice().expect("advice after seeks");
+        assert!(
+            within_one_step(&advice, &bass_alone),
+            "{advice:?} drifted from {bass_alone:?}"
+        );
+
+        engine.stop();
+        let _ = std::fs::remove_file(&bass);
+        let _ = std::fs::remove_file(&bright);
+    }
+
+    #[test]
+    fn eq_advice_carries_over_an_output_rate_change() {
+        use crate::eq_advice::tests::BASS_HEAVY;
+        let engine = manually_clocked_engine();
+        let rate = engine.output_sample_rate();
+        let bass = shaped_wav("eq_advice_rate_bass.wav", rate, 8.0, BASS_HEAVY);
+        engine
+            .play_source(AudioInput::File(bass.clone()), 0, String::new())
+            .unwrap();
+        render_until(&engine, || engine.eq_advice().is_some());
+        let before = engine.eq_advice().unwrap();
+
+        engine.change_output_rate(if rate == 48_000 { 44_100 } else { 48_000 });
+        let after = engine
+            .eq_advice()
+            .expect("the reopened source keeps its analysis");
+        assert!(
+            after.analyzed_ms >= before.analyzed_ms,
+            "{after:?} vs {before:?}"
+        );
+        assert!(within_one_step(&after, &before), "{after:?} vs {before:?}");
+
+        engine.stop();
+        let _ = std::fs::remove_file(&bass);
     }
 }

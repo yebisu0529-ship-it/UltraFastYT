@@ -1382,8 +1382,16 @@ pub enum PlaylistProposalTarget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueueCopySummary {
+    pub track_count: usize,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlaylistProposal {
     pub proposal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_copy: Option<QueueCopySummary>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
