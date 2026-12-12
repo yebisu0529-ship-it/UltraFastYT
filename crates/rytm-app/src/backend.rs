@@ -437,6 +437,7 @@ fn hydrate_current_duration(snapshot: &mut PlaybackSnapshot, duration_ms: u64) -
 
 #[derive(Default)]
 struct ResumePersistence {
+    saved_level: (f32, bool),
     dismissed_video_session: Option<(String, u64)>,
     live_video_ids: HashSet<String>,
 }
@@ -479,6 +480,7 @@ struct LiveInner {
     palette_cache: RwLock<HashMap<String, AdaptivePalette>>,
     active_sponsors: RwLock<ActiveSponsors>,
     play_generation: AtomicU64,
+    link_request_seq: AtomicU64,
     active_video_seq: AtomicU64,
     sync_epoch: AtomicU64,
     audio_media_id: RwLock<Option<String>>,
@@ -675,6 +677,15 @@ impl LiveBackend {
 
         let mut player = PlayerEngineState::default();
         player.apply_eq(config.eq.clone());
+        if let Ok(Some((volume, muted))) = db.load_playback_level()
+            && (0.0..=1.0).contains(&volume)
+        {
+            player.set_volume(volume);
+            player.set_muted(muted);
+            audio.set_volume(volume);
+            audio.set_muted(muted);
+        }
+        let saved_level = (player.snapshot.volume, player.snapshot.muted);
         player.set_axis(initial_axis);
         player.snapshot.audio_engine = if native_enabled {
             "rust-cpal-symphonia".to_string()
@@ -724,7 +735,10 @@ impl LiveBackend {
                 innertube: RwLock::new(innertube),
                 audio,
                 db,
-                resume_persistence: Mutex::default(),
+                resume_persistence: Mutex::new(ResumePersistence {
+                    saved_level,
+                    ..Default::default()
+                }),
                 cache: RwLock::new(cache),
                 data_dir,
                 lyrics,
@@ -738,6 +752,7 @@ impl LiveBackend {
                 palette_cache: RwLock::new(HashMap::new()),
                 active_sponsors: RwLock::new(ActiveSponsors::default()),
                 play_generation: AtomicU64::new(0),
+                link_request_seq: AtomicU64::new(0),
                 active_video_seq: AtomicU64::new(0),
                 sync_epoch: AtomicU64::new(1),
                 audio_media_id: RwLock::new(None),
@@ -2569,16 +2584,33 @@ impl LiveBackend {
         self.inner.innertube.read().clone()
     }
 
+    fn begin_link_lookup(&self) -> impl Fn() -> bool + '_ {
+        let seq = self
+            .inner
+            .link_request_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let generation = self.inner.play_generation.load(Ordering::Acquire);
+        let session = self.inner.active_video_seq.load(Ordering::Acquire);
+        move || {
+            self.inner.link_request_seq.load(Ordering::Acquire) == seq
+                && self.inner.play_generation.load(Ordering::Acquire) == generation
+                && self.inner.active_video_seq.load(Ordering::Acquire) == session
+        }
+    }
+
     fn hydrate_track(&self, track: &mut Track) {
         track.is_liked = self.inner.db.is_liked(&track.id).unwrap_or(false);
         track.is_cached = self.inner.cache.read().get_cached_file(&track.id).is_some();
     }
 
     fn hydrate_tracks(&self, tracks: &mut [Track]) {
-        let cache = self.inner.cache.read();
-        for track in tracks.iter_mut() {
-            track.is_liked = self.inner.db.is_liked(&track.id).unwrap_or(false);
-            track.is_cached = cache.get_cached_file(&track.id).is_some();
+        if let Err(err) = self.inner.cache.read().annotate_tracks(tracks) {
+            tracing::warn!(error = %err, "failed to read track availability");
+            for track in tracks {
+                track.is_cached = false;
+                track.is_liked = false;
+            }
         }
     }
 
@@ -2645,7 +2677,17 @@ impl LiveBackend {
     }
 
     fn checkpoint_playback(&self, reason: Checkpoint) {
-        let state = self.inner.resume_persistence.lock();
+        let mut state = self.inner.resume_persistence.lock();
+        let level = {
+            let player = self.inner.player.read();
+            (player.snapshot.volume, player.snapshot.muted)
+        };
+        if level != state.saved_level {
+            match self.inner.db.save_playback_level(level.0, level.1) {
+                Ok(()) => state.saved_level = level,
+                Err(err) => tracing::warn!(error = %err, "failed to save volume and mute"),
+            }
+        }
         let player = self.inner.player.read();
         let snap = &player.snapshot;
         if reason == Checkpoint::Periodic && snap.status != PlaybackStatus::Playing {
@@ -5252,6 +5294,26 @@ fn extension_for_mime(mime: &str) -> &'static str {
     }
 }
 
+fn resolve_play_link(request: &mut PlayRequest) -> BackendResult<()> {
+    let Some(raw) = request.video_id.as_deref() else {
+        return Ok(());
+    };
+    if request.track.is_some() || request.video.is_some() || valid_video_id(raw) {
+        return Ok(());
+    }
+    let parsed = rytm_innertube::parse_url(raw);
+    let start = parsed.playback_start_ms();
+    if let Some(id) = parsed.video_id {
+        request.video_id = Some(id);
+        request.position_ms = request.position_ms.or(start);
+    } else if raw.contains("://") {
+        return Err(BackendError::bad_request(
+            "expected a YouTube track or video link",
+        ));
+    }
+    Ok(())
+}
+
 fn fallback_track(id: &str) -> Track {
     Track {
         id: id.to_string(),
@@ -6926,6 +6988,8 @@ impl RytmBackend for LiveBackend {
 
     fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
+            let mut request = request;
+            resolve_play_link(&mut request)?;
             let target_axis = request.axis.unwrap_or_else(|| {
                 if request.video.is_some() {
                     AppAxis::YouTube
@@ -6939,17 +7003,27 @@ impl RytmBackend for LiveBackend {
 
                 let video = if let Some(v) = request.video {
                     v
-                } else if let Some(raw_id) = request.video_id {
-                    let parsed = self.innertube().parse_url(&raw_id);
-                    let vid = parsed.video_id.unwrap_or(raw_id);
+                } else if let Some(vid) = request.video_id {
                     #[cfg(feature = "rustyoutube")]
                     {
-                        self.innertube()
-                            .youtube_video_details(&vid)
-                            .await
-                            .inspect(|details| self.note_video_details(details))
-                            .map(|d| d.video)
-                            .unwrap_or_else(|_| fallback_video(&vid))
+                        let current = self.begin_link_lookup();
+                        let header = tokio::time::timeout(
+                            Duration::from_millis(1500),
+                            self.innertube().youtube.video_header(&vid),
+                        )
+                        .await;
+                        if !current() {
+                            return Ok(self.current_snapshot());
+                        }
+                        match header {
+                            Ok(Ok(details))
+                                if details.video.id == vid && !details.video.title.is_empty() =>
+                            {
+                                self.note_video_details(&details);
+                                details.video
+                            }
+                            _ => fallback_video(&vid),
+                        }
                     }
                     #[cfg(not(feature = "rustyoutube"))]
                     {
@@ -6988,10 +7062,10 @@ impl RytmBackend for LiveBackend {
                         self.inner
                             .pending_pause_while_loading
                             .store(false, Ordering::Release);
-                        if let Some(pos) = request.position_ms {
-                            if (pos as i64 - metrics.position_ms as i64).abs() > 250 {
-                                self.inner.audio.seek_ms(pos);
-                            }
+                        if let Some(pos) = request.position_ms
+                            && pos.abs_diff(metrics.position_ms) > 250
+                        {
+                            self.inner.audio.seek_ms(pos);
                         }
                         if metrics.status == PlaybackStatus::Paused {
                             self.inner.audio.set_sleep_fade_gain(1.0);
@@ -7071,11 +7145,9 @@ impl RytmBackend for LiveBackend {
             }
 
             // Music axis playback.
-            let (mut track, parsed_pos) = if let Some(track) = request.track {
-                (track, None)
-            } else if let Some(raw_id) = request.video_id {
-                let parsed = self.innertube().parse_url(&raw_id);
-                let id = parsed.video_id.unwrap_or(raw_id);
+            let mut track = if let Some(track) = request.track {
+                track
+            } else if let Some(id) = request.video_id {
                 let existing = self
                     .inner
                     .player
@@ -7086,12 +7158,28 @@ impl RytmBackend for LiveBackend {
                     .iter()
                     .find(|t| t.id == id)
                     .cloned();
-                (
-                    existing.unwrap_or_else(|| fallback_track(&id)),
-                    parsed.position_ms,
-                )
+                if let Some(track) = existing {
+                    track
+                } else if rytm_innertube::url_parser::is_video_id(&id) {
+                    let current = self.begin_link_lookup();
+                    let metadata = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        self.innertube().music.track_details(&id),
+                    )
+                    .await;
+                    if !current() {
+                        return Ok(self.current_snapshot());
+                    }
+                    metadata
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                        .unwrap_or_else(|| fallback_track(&id))
+                } else {
+                    fallback_track(&id)
+                }
             } else if let Some(current) = self.inner.player.read().snapshot.current_track.clone() {
-                (current, None)
+                current
             } else {
                 return Err(BackendError::bad_request(
                     "play requires `track`, `video`, or `video_id`",
@@ -7104,7 +7192,7 @@ impl RytmBackend for LiveBackend {
                     "local track is missing its file path; re-like or re-add from disk",
                 ));
             }
-            let start_pos = request.position_ms.or(parsed_pos);
+            let start_pos = request.position_ms;
 
             let (has_current, prev_track, prev_pos) = {
                 let player = self.inner.player.read();
@@ -7455,6 +7543,9 @@ impl RytmBackend for LiveBackend {
             {
                 let mut player = self.inner.player.write();
                 if let Some(v) = volume {
+                    if !v.is_finite() {
+                        return Err(BackendError::bad_request("volume must be finite"));
+                    }
                     player.set_volume(v);
                     self.inner.audio.set_volume(v);
                 }
@@ -10810,6 +10901,59 @@ mod tests {
     use rytm_innertube::AuthCookie;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn stale_metadata_never_opens_an_older_link_over_newer_playback() {
+        let (dir, backend) = security_test_backend();
+        {
+            let first = backend.begin_link_lookup();
+            let second = backend.begin_link_lookup();
+            assert!(!first());
+            assert!(second());
+            backend.stop_playback();
+            assert!(!second());
+        }
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_links_keep_the_start_time_on_both_axes_and_explicit_zero_wins() {
+        for axis in [AppAxis::Music, AppAxis::YouTube] {
+            for (link, requested, expected) in [
+                ("https://youtu.be/AbCd0123-_Z?t=1m15s", None, Some(75_000)),
+                ("https://youtu.be/AbCd0123-_Z?t=0s", None, Some(0)),
+                ("https://youtu.be/AbCd0123-_Z?t=99999999999", None, None),
+                (
+                    "https://music.youtube.com/watch?v=AbCd0123-_Z#t=38",
+                    Some(0),
+                    Some(0),
+                ),
+                (
+                    "https://www.youtube.com/watch?v=AbCd0123-_Z&start=8",
+                    None,
+                    Some(8_000),
+                ),
+                ("AbCd0123-_Z", None, None),
+            ] {
+                let mut request = PlayRequest {
+                    axis: Some(axis),
+                    video_id: Some(link.into()),
+                    position_ms: requested,
+                    ..Default::default()
+                };
+                resolve_play_link(&mut request).unwrap();
+                assert_eq!(request.video_id.as_deref(), Some("AbCd0123-_Z"));
+                assert_eq!(request.position_ms, expected);
+                assert_eq!(request.axis, Some(axis));
+            }
+        }
+        let mut other = PlayRequest {
+            video_id: Some("https://example.org/watch?v=AbCd0123-_Z".into()),
+            ..Default::default()
+        };
+        assert!(resolve_play_link(&mut other).is_err());
+    }
+
     fn security_test_backend() -> (PathBuf, LiveBackend) {
         let dir = std::env::temp_dir().join(format!("rytm-boundary-test-{}", uuid::Uuid::new_v4()));
         let backend = LiveBackend::new(
@@ -12221,6 +12365,56 @@ mod tests {
             .build()
             .unwrap();
         (backend, runtime)
+    }
+
+    #[test]
+    #[cfg(feature = "rustyoutube")]
+    fn app_volume_and_mute_reopen_independently_of_the_queue_and_axis() {
+        let dir = std::env::temp_dir().join(format!("rytm-level-{}", uuid::Uuid::new_v4()));
+        let start = |axis| {
+            LiveBackend::new(ConfigManager::from_dir(&dir), dir.clone(), axis, false).unwrap()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let backend = start(AppAxis::Music);
+            let initial = backend.current_snapshot();
+            assert_eq!((initial.volume, initial.muted), (0.85, false));
+            rt.block_on(backend.set_volume(Some(0.16), None, None))
+                .unwrap();
+            rt.block_on(backend.set_volume(Some(0.23), Some(true), None))
+                .unwrap();
+            assert_eq!(backend.inner.db.load_playback_level().unwrap(), None);
+            backend.checkpoint_playback(Checkpoint::Periodic);
+            assert_eq!(
+                backend.inner.db.load_playback_level().unwrap(),
+                Some((0.23, true))
+            );
+        }
+        {
+            let backend = start(AppAxis::YouTube);
+            let snap = backend.current_snapshot();
+            assert_eq!((snap.volume, snap.muted), (0.23, true));
+            let actual = backend.inner.audio.snapshot_metrics();
+            assert_eq!((actual.volume, actual.muted), (0.23, true));
+            assert!(
+                rt.block_on(backend.set_volume(Some(f32::NAN), Some(false), None))
+                    .is_err()
+            );
+            assert!(backend.current_snapshot().muted);
+            rt.block_on(backend.set_volume(Some(0.0), Some(false), None))
+                .unwrap();
+            backend.stop_playback();
+        }
+        {
+            let backend = start(AppAxis::Music);
+            let actual = backend.inner.audio.snapshot_metrics();
+            assert_eq!((actual.volume, actual.muted), (0.0, false));
+            assert_eq!(backend.current_snapshot().status, PlaybackStatus::Stopped);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use crate::error::Result;
 
 /// Schema generation recorded in `PRAGMA user_version` after a successful migration.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Every table and index, created only when missing so re-opening is a no-op.
 const MIGRATION_SQL: &str = "
@@ -82,6 +82,12 @@ CREATE TABLE IF NOT EXISTS yt_watch_later (
     id         TEXT PRIMARY KEY,
     video_json TEXT NOT NULL,
     added_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playback_level (
+    id     INTEGER PRIMARY KEY CHECK (id = 1),
+    volume REAL NOT NULL CHECK (volume BETWEEN 0 AND 1),
+    muted  INTEGER NOT NULL CHECK (muted IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS queue_snapshot (
@@ -236,6 +242,7 @@ mod tests {
             "audio_cache_index",
             "yt_subscriptions",
             "yt_watch_later",
+            "playback_level",
             "queue_snapshot",
             "video_progress",
             "lyrics_offsets",
@@ -351,7 +358,12 @@ mod tests {
         let after_version: i64 =
             conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
         assert_eq!(after_version, SCHEMA_VERSION);
-        assert_eq!(after_version, 3);
+        assert_eq!(after_version, 4);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM playback_level", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
 
         let has_waveform_table: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'waveform_cache')",

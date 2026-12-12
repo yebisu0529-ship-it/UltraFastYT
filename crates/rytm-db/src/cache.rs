@@ -154,6 +154,16 @@ impl AudioCacheManager {
         Some((path, entry.mime_type))
     }
 
+    /// Browsing must not keep unplayed tracks in the LRU or hold a reader during file I/O.
+    pub fn annotate_tracks(&self, tracks: &mut [rytm_core::Track]) -> Result<()> {
+        let files = self.db.browse_track_flags(tracks)?;
+        for (index, name) in files {
+            tracks[index].is_cached =
+                is_safe_cache_filename(&name) && self.cache_dir.join(name).is_file();
+        }
+        Ok(())
+    }
+
     /// Reports the cache state for the settings and library screens.
     pub fn summary(&self) -> Result<CacheSummary> {
         let entries = self.db.cache_entries_lru()?;
@@ -651,6 +661,38 @@ mod tests {
     fn manager(dir: &std::path::Path, max_mb: u64) -> AudioCacheManager {
         let db = LibraryDb::open_in_memory().expect("in-memory library");
         AudioCacheManager::new(dir, max_mb, db).expect("audio cache")
+    }
+
+    #[test]
+    fn browsing_preserves_lru_and_checks_files_for_every_matching_row() -> Result<()> {
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 4);
+        let id = "星空\" ' ?";
+        let track = |id: &str| rytm_core::Track {
+            id: id.into(),
+            title: id.into(),
+            is_cached: true,
+            is_liked: true,
+            ..Default::default()
+        };
+        cache.write_cached_bytes(id, "m4a", "audio/mp4", b"123")?;
+        cache.db.toggle_like(&track(id))?;
+        cache.db.cache_record("gone", "gone.m4a", 2, "audio/mp4")?;
+        cache.db.cache_record("bad", "../other", 2, "audio/mp4")?;
+        fs::write(cache.dir().parent().unwrap().join("other"), b"12")?;
+        let before = cache.db.cache_entries_lru()?;
+        let mut items = vec![track("empty"); 2048];
+        items[0] = track(id);
+        items[999] = track("gone");
+        items[1000] = track("bad");
+        items[2047] = track(id);
+        cache.annotate_tracks(&mut items)?;
+        for (index, item) in items.iter().enumerate() {
+            let hit = index == 0 || index == 2047;
+            assert_eq!((item.is_cached, item.is_liked), (hit, hit));
+        }
+        assert_eq!(cache.db.cache_entries_lru()?, before);
+        Ok(())
     }
 
     #[test]

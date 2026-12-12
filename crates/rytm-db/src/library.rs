@@ -215,6 +215,14 @@ impl LibraryDb {
         })
     }
 
+    pub(crate) fn browse_track_flags(&self, tracks: &mut [Track]) -> Result<Vec<(usize, String)>> {
+        let mut files = Vec::new();
+        self.with_reader(|conn| {
+            visit_track_flags(conn, tracks, |index, file| files.push((index, file)))
+        })?;
+        Ok(files)
+    }
+
     /// Lists every liked track, most recently liked first.
     pub fn list_liked(&self) -> Result<Vec<Track>> {
         self.with_reader(|conn| {
@@ -862,6 +870,27 @@ impl LibraryDb {
         Ok(removed > 0)
     }
 
+    pub fn load_playback_level(&self) -> Result<Option<(f32, bool)>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT volume, muted FROM playback_level WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn save_playback_level(&self, volume: f32, muted: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO playback_level (id, volume, muted) VALUES (1, ?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET volume = excluded.volume, muted = excluded.muted",
+            params![volume, muted],
+        )?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------- queue
 
     /// Persists the current queue snapshot, overwriting the previous one.
@@ -1441,17 +1470,35 @@ fn playlist_tracks(conn: &Connection, playlist_id: &str) -> Result<Vec<Track>> {
 /// Recomputes `is_liked` / `is_cached` for tracks read back from the database,
 /// so every returned track carries truthful flags.
 fn hydrate_flags(conn: &Connection, tracks: &mut [Track]) -> Result<()> {
-    let mut liked_stmt = conn.prepare("SELECT id FROM liked_tracks")?;
-    let liked: HashSet<String> = liked_stmt
-        .query_map(params![], |row| row.get::<_, String>(0))?
-        .collect::<std::result::Result<HashSet<_>, _>>()?;
-    let mut cached_stmt = conn.prepare("SELECT id FROM audio_cache_index")?;
-    let cached: HashSet<String> = cached_stmt
-        .query_map(params![], |row| row.get::<_, String>(0))?
-        .collect::<std::result::Result<HashSet<_>, _>>()?;
-    for track in tracks.iter_mut() {
-        track.is_liked = liked.contains(&track.id);
-        track.is_cached = cached.contains(&track.id);
+    visit_track_flags(conn, tracks, |_, _| {})
+}
+
+fn visit_track_flags(
+    conn: &Connection,
+    tracks: &mut [Track],
+    mut on_cache_hit: impl FnMut(usize, String),
+) -> Result<()> {
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    // Array indices keep duplicate queue entries distinct and avoid SQLite's parameter limit.
+    let ids = serde_json::to_string(&tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>())?;
+    let mut query = conn.prepare_cached(
+        "SELECT q.key, l.id IS NOT NULL, c.file_name
+         FROM json_each(?1) AS q
+         LEFT JOIN liked_tracks AS l ON l.id = q.value
+         LEFT JOIN audio_cache_index AS c ON c.id = q.value",
+    )?;
+    let mut rows = query.query([ids])?;
+    while let Some(row) = rows.next()? {
+        let index = row.get::<_, u32>(0)? as usize;
+        let track = &mut tracks[index];
+        track.is_liked = row.get(1)?;
+        let file: Option<String> = row.get(2)?;
+        track.is_cached = file.is_some();
+        if let Some(file) = file {
+            on_cache_hit(index, file);
+        }
     }
     Ok(())
 }
@@ -2081,6 +2128,22 @@ mod tests {
             db.list_watch_later()?.first().map(|i| i.id.as_str()),
             Some("v1")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn playback_level_survives_queue_replacement_and_invalid_values() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        assert_eq!(db.load_playback_level()?, None);
+        db.save_playback_level(1.0, false)?;
+        db.save_playback_level(0.27, true)?;
+        db.save_queue(&QueueState::default())?;
+        for bad in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            assert!(db.save_playback_level(bad, false).is_err());
+        }
+        assert_eq!(db.load_playback_level()?, Some((0.27, true)));
+        db.save_playback_level(0.0, false)?;
+        assert_eq!(db.load_playback_level()?, Some((0.0, false)));
         Ok(())
     }
 

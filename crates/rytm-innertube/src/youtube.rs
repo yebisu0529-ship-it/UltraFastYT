@@ -278,23 +278,30 @@ impl YouTubeClient {
         Ok(parse_search_response(&root, hide_shorts))
     }
 
-    /// Video details via `/player` (title, description, chapters) and
-    /// `/next` (related videos).
+    async fn player_response(&self, video_id: &str) -> Result<Value> {
+        self.post(
+            "player",
+            json!({
+                "videoId": video_id.trim(),
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            }),
+        )
+        .await
+    }
+
+    /// Starting playback from a link does not require the recommendations feed.
+    pub async fn video_header(&self, video_id: &str) -> Result<VideoDetails> {
+        let player = self.player_response(video_id).await?;
+        Ok(parse_video_details(&player, &Value::Null))
+    }
+
     pub async fn video_details(&self, video_id: &str) -> Result<VideoDetails> {
-        let player = self
-            .post(
-                "player",
-                json!({
-                    "videoId": video_id.trim(),
-                    "contentCheckOk": true,
-                    "racyCheckOk": true,
-                }),
-            )
-            .await?;
-        let next = self
-            .post("next", json!({ "videoId": video_id.trim() }))
-            .await?;
-        Ok(parse_video_details(&player, &next))
+        let (player, next) = tokio::join!(
+            self.player_response(video_id),
+            self.post("next", json!({ "videoId": video_id.trim() })),
+        );
+        Ok(parse_video_details(&player?, &next.unwrap_or_default()))
     }
 
     /// Channel uploads via the public RSS feed — no InnerTube needed, which
@@ -2290,6 +2297,12 @@ mod tests {
                         ] } }
                     ] } } } } } }
         });
+        let header = parse_video_details(&player, &Value::Null);
+        assert_eq!(header.video.id, "v1111111111");
+        assert_eq!(header.video.title, "Deep Talk");
+        assert_eq!(header.video.duration_ms, 185_000);
+        assert!(!header.video.chapters.is_empty());
+        assert!(header.related.is_empty());
         let next = json!({
             "contents": { "twoColumnWatchNextResults": { "secondaryResults": { "secondaryResults": { "results": [
                 { "compactVideoRenderer": {

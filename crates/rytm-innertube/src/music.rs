@@ -560,6 +560,13 @@ impl MusicClient {
         Ok(out)
     }
 
+    pub async fn track_details(&self, video_id: &str) -> Result<Option<Track>> {
+        let response = self
+            .post("music/get_queue", json!({"videoIds": [video_id]}))
+            .await?;
+        Ok(linked_track(&response, video_id))
+    }
+
     /// Start radio for a video (`/next` with the `RD` playlist id).
     pub async fn radio(&self, video_id: &str) -> Result<Vec<Track>> {
         let video_id = video_id.trim();
@@ -1445,6 +1452,15 @@ pub fn parse_search_response(root: &Value) -> MusicSearchResults {
         }
     }
     out
+}
+
+fn linked_track(root: &Value, id: &str) -> Option<Track> {
+    let mut items = Vec::new();
+    collect_by_keys(root, &["playlistPanelVideoRenderer"], &mut items);
+    items
+        .into_iter()
+        .filter_map(track_from_panel_video)
+        .find(|t| t.id == id)
 }
 
 /// Parse a `/next` radio response into its queued tracks.
@@ -2537,6 +2553,23 @@ mod tests {
         assert_eq!(p.title, "Hits of the 80s");
         assert_eq!(p.subtitle.as_deref(), Some("Various Artists"));
         assert_eq!(p.thumbnail_url, "https://cover");
+    }
+
+    #[test]
+    fn linked_song_ignores_other_versions_in_queue_details() {
+        let root = json!({"queueDatas":[{"content":{
+            "playlistPanelVideoRenderer":{"videoId":"BbcDeF12345","title":{"simpleText":"Live"}}
+        }},{"content":{"playlistPanelVideoWrapperRenderer":{"primaryRenderer":{
+            "playlistPanelVideoRenderer":{
+                "videoId":"AbcDeF12345","title":{"simpleText":"夜の虹"},
+                "shortBylineText":{"runs":[{"text":"窓辺"}]},"lengthText":{"simpleText":"2:31"}
+            }
+        }}}}]});
+        let track = linked_track(&root, "AbcDeF12345").unwrap();
+        assert_eq!(track.title, "夜の虹");
+        assert_eq!(track.artist, "窓辺");
+        assert_eq!(track.duration_ms, 151_000);
+        assert!(linked_track(&root, "abcDeF12345").is_none());
     }
 
     #[test]

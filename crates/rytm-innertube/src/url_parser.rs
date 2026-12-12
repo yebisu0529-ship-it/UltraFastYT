@@ -33,6 +33,11 @@ pub struct ParsedUrl {
 }
 
 impl ParsedUrl {
+    /// Ignore implausible share-link offsets without losing an explicit seek to the start.
+    pub fn playback_start_ms(&self) -> Option<u64> {
+        self.position_ms.filter(|ms| *ms <= 24 * 60 * 60 * 1000)
+    }
+
     /// True when nothing recognizable was found.
     pub fn is_empty(&self) -> bool {
         self.video_id.is_none() && self.playlist_id.is_none() && self.channel_id.is_none()
