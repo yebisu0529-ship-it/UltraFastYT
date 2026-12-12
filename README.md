@@ -26,7 +26,7 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 | Audio | Native 48 kHz Opus, pitch-preserving speed, 10-band EQ, WASAPI Exclusive |
 | 4K Cinema | Synced native audio, captions, chapters, seamless Music / YouTube handoff |
 | Lyrics & Discovery | Three-column Lyrics Stage, Discovery Lab, global charts |
-| UI & Integration | 12 themes, custom wallpaper, offline cache, Mini-Player |
+| UI & Integration | 20 themes, custom wallpaper, offline cache, Mini-Player |
 | AI & MCP | Built-in AI Copilot, 19 MCP tools, headless DJ |
 
 ### Audio Engine
@@ -74,7 +74,8 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 
 - **Native GPU desktop UI** · Powered by `rytm-gpui` (`gpui-fast` + `gpui-component`) on DirectX 11, Metal, or Vulkan, with a native `libmpv` / `ffmpeg` 4K Cinema video engine. Use `--web` for browser mode or `--legacy-webview` for the WebView fallback.
 
-- **12 WCAG-verified themes** · `studio-noir` (default), `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, `catppuccin-mocha`.
+- **20 themes** · Choose a base palette such as `studio-noir` (default), `kyoto-washi` or `aurora-glass`.
+- **Glass mode** · Choose Clear Glass or Dark Glass from the theme menu or Settings. Off restores your base palette. The app draws the light effects locally and respects reduced motion.
 - **Appearance** · `ui_density` supports `compact`, `standard`, and `comfortable`. Legacy theme IDs migrate automatically. `album_art_adaptive_tint` is opt-in.
 - **Custom & Wallpaper** · `CustomThemeConfig` supports translucent wallpapers via URL/path or upload (up to 15 MiB at `/api/theme/wallpaper`).
 - **Wallpaper controls** · Blur, panel opacity, hex color overrides, custom CSS, and JSON import/export.
@@ -315,6 +316,7 @@ The first command builds both axes. The second builds Music only.
 | --- | --- |
 | `Space` | Play / Pause (Cinema-scoped when on YouTube axis) |
 | `Ctrl+K` or `/` | Command Palette |
+| `Ctrl+Shift+G` | Cycle glass mode (Off → Clear Glass → Dark Glass) |
 | `Ctrl+J` / `Cmd+J` | Toggle AI Copilot Drawer |
 | `M` | Mute |
 | `Shift+M` | Continue listening in Music |

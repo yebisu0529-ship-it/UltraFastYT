@@ -26,7 +26,7 @@ Lyrics Stage はウィンドウの幅に合わせて、歌詞の横に再生キ�
 | オーディオ | 48 kHz Opus、音程を保つ速度調整、10 バンド EQ、WASAPI Exclusive |
 | 4K シネマ | ネイティブ音声同期、字幕、チャプター、Music / YouTube のシームレス切替 |
 | 歌詞・楽曲発掘 | 3 列の Lyrics Stage、Discovery Lab、グローバルチャート |
-| UI・OS 連携 | 12 種のテーマ、カスタム壁紙、オフラインキャッシュ、ミニプレイヤー |
+| UI・OS 連携 | 20 種のテーマ、カスタム壁紙、オフラインキャッシュ、ミニプレイヤー |
 | AI・MCP | 内蔵 AI Copilot、19 種の MCP ツール、ヘッドレス DJ |
 
 ### オーディオエンジン
@@ -74,7 +74,8 @@ Lyrics Stage はウィンドウの幅に合わせて、歌詞の横に再生キ�
 
 - **ネイティブ GPU デスクトップ UI** · `rytm-gpui`（`gpui-fast` + `gpui-component`）により DirectX 11 / Metal / Vulkan でネイティブ描画し、`libmpv` / `ffmpeg` の 4K Cinema エンジンと連携。WebView フォールバックには `--legacy-webview`、ブラウザ配信には `--web` を使用可能。
 
-- **12 種の WCAG 準拠テーマ** · `studio-noir`（既定）、`kyoto-washi`、`oled-ink`、`braun-atelier`、`mcintosh-blue`、`nord-frost`、`tokyo-rain`、`sakura-dusk`、`matcha-zen`、`amber-tape`、`swiss-gallery`、`catppuccin-mocha`。
+- **20 種のテーマ** · 既定の `studio-noir` から `kyoto-washi`、`aurora-glass` まで、テーマを選んで色を調整できます。
+- **ガラスモード** · テーマメニューか設定で、クリアガラスとダークガラスを選べます。オフにすると元の配色に戻ります。背景の光はアプリ内で描画し、OS の「視覚効果」でアニメーションを無効にすると動きを止めます。
 - **外観設定** · `ui_density` は `compact`、`standard`、`comfortable` の 3 段階。旧テーマ ID は自動移行し、`album_art_adaptive_tint` は既定でオフ。
 - **カスタム & 壁紙（Custom & Wallpaper）** · `CustomThemeConfig` で透過壁紙を URL・パス指定、またはアップロード（`/api/theme/wallpaper`、最大 15 MiB）。
 - **壁紙の調整** · ぼかし、パネル不透明度、16 進カラーの上書き、カスタム CSS、JSON の入出力に対応。
@@ -315,6 +316,7 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | --- | --- |
 | `Space` | 再生 / 一時停止（YouTube 軸ではシネマ操作） |
 | `Ctrl+K` または `/` | コマンドパレット |
+| `Ctrl+Shift+G` | ガラスモードを切り替える（オフ → クリアガラス → ダークガラス） |
 | `Ctrl+J` / `Cmd+J` | AI Copilot のドロワーを開閉 |
 | `M` | ミュート |
 | `Shift+M` | 動画の続きを音楽で聴く |
