@@ -16,7 +16,7 @@ use rytm_server::EnqueueRequest;
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, loading, waveform},
+    components::{SHORTCUT_CONTEXT, loading, volume, waveform},
     glass::{self, Surface},
     http_client::sized_cover_url,
     i18n::{Locale, Text},
@@ -94,7 +94,7 @@ fn sponsor_color(category: &str) -> u32 {
     }
 }
 
-fn rounded_quad(
+pub(super) fn rounded_quad(
     bounds: Bounds<Pixels>,
     radius: Pixels,
     background: impl Into<gpui::Background>,
@@ -917,121 +917,7 @@ fn render_scrub_canvas(
     .cursor_pointer()
 }
 
-pub(crate) fn render_volume_canvas(
-    app: &UltraFastApp,
-    palette: &RytmThemePalette,
-    cx: &Context<UltraFastApp>,
-) -> impl IntoElement {
-    let volume = if app.store.playback.muted {
-        0.0
-    } else {
-        app.store.playback.volume.clamp(0.0, 1.0)
-    };
-    let accent = rgb(palette.accent);
-    let rail_bg = rgb(palette.border);
-    let fg = rgb(palette.foreground);
-    let entity = cx.entity().downgrade();
-
-    canvas(
-        move |bounds, window, _cx| {
-            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-            (bounds, hitbox)
-        },
-        move |bounds, (_, hitbox), window, _cx| {
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            if w <= 2.0 || h <= 2.0 {
-                return;
-            }
-            let hovered = hitbox.is_hovered(window);
-            let rail_h = 4.0;
-            let rail_y = bounds.origin.y + px((h - rail_h) * 0.5);
-            window.paint_quad(rounded_quad(
-                Bounds::new(point(bounds.origin.x, rail_y), size(px(w), px(rail_h))),
-                px(2.0),
-                rail_bg,
-            ));
-            if volume > 0.005 {
-                window.paint_quad(rounded_quad(
-                    Bounds::new(
-                        point(bounds.origin.x, rail_y),
-                        size(px((w * volume).max(4.0)), px(rail_h)),
-                    ),
-                    px(2.0),
-                    accent,
-                ));
-            }
-            let thumb_d = if hovered { 11.0 } else { 8.0 };
-            if let Some(tx_offset) = thumb_center_x(volume, w, thumb_d) {
-                let tx = bounds.origin.x + px(tx_offset);
-                let ty = bounds.origin.y + px(h * 0.5);
-                window.paint_quad(rounded_quad(
-                    Bounds::new(
-                        point(tx - px(thumb_d * 0.5), ty - px(thumb_d * 0.5)),
-                        size(px(thumb_d), px(thumb_d)),
-                    ),
-                    px(thumb_d * 0.5),
-                    if hovered { fg } else { accent },
-                ));
-            }
-
-            let e_down = entity.clone();
-            let hb_down = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                    return;
-                }
-                if !hb_down.is_hovered(window) || w <= 1.0 {
-                    return;
-                }
-                let x_px: f32 = (event.position.x - bounds.origin.x).into();
-                let next_vol = (x_px / w).clamp(0.0, 1.0);
-                let _ = e_down.update(cx, |app, cx| {
-                    app.store.playback.volume = next_vol;
-                    app.store.playback.muted = false;
-                    app.run_backend(
-                        move |backend| async move {
-                            backend.set_volume(Some(next_vol), Some(false), None).await
-                        },
-                        |app, snap, _| app.store.set_playback(snap),
-                        cx,
-                    );
-                    cx.notify();
-                });
-                cx.stop_propagation();
-            });
-
-            let e_move = entity;
-            let hb_move = hitbox;
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left)
-                {
-                    return;
-                }
-                if !hb_move.is_hovered(window) || w <= 1.0 {
-                    return;
-                }
-                let x_px: f32 = (event.position.x - bounds.origin.x).into();
-                let next_vol = (x_px / w).clamp(0.0, 1.0);
-                let _ = e_move.update(cx, |app, cx| {
-                    app.store.playback.volume = next_vol;
-                    app.store.playback.muted = false;
-                    app.run_backend(
-                        move |backend| async move {
-                            backend.set_volume(Some(next_vol), Some(false), None).await
-                        },
-                        |app, snap, _| app.store.set_playback(snap),
-                        cx,
-                    );
-                    cx.notify();
-                });
-            });
-        },
-    )
-    .w(px(76.0))
-    .h(px(22.0))
-    .cursor_pointer()
-}
+pub(crate) use volume::render_volume_canvas;
 
 pub fn render(
     app: &mut UltraFastApp,
@@ -1091,8 +977,8 @@ pub fn render(
     let shuffle = pb.queue.shuffle;
     let repeat = pb.queue.repeat;
     let rate = pb.playback_rate;
-    let muted = pb.muted || pb.volume <= 0.001;
-    let vol = pb.volume;
+    let shown_volume = volume::shown_for(cx, pb);
+    let muted = shown_volume.silent();
     let ab_active = pb.ab_loop.is_some() || app.store.ab_a_ms.is_some();
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = pb.duration_ms;
@@ -2034,13 +1920,7 @@ pub fn render(
             )
         });
 
-    let vol_icon = if muted {
-        IconName::VolumeX
-    } else if vol < 0.5 {
-        IconName::Volume1
-    } else {
-        IconName::Volume2
-    };
+    let vol_icon = volume::icon_for(shown_volume);
 
     let right_zone = div()
         .flex_none()

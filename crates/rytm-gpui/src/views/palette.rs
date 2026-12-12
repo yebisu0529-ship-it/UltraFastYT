@@ -19,9 +19,12 @@ use crate::{
     glass::{Surface, cast, glass_bevel, glass_mode, glass_plate},
     i18n::Text,
     icons::{IconName, icon},
-    state::{AppStore, LibraryTab, MusicView},
+    state::{AppStore, LibraryTab, MusicView, YtView},
     theme::THEME_REGISTRY,
 };
+
+mod links;
+use links::{LinkQuery, Unsupported, VideoLink};
 
 #[derive(Clone, PartialEq)]
 enum Action {
@@ -30,7 +33,7 @@ enum Action {
     CycleWaveformFx,
     Track(String),
     Video(String),
-    Url(String, AppAxis),
+    Link(VideoLink, AppAxis),
     Theme(&'static str),
     LocalPlaylist(String),
     CloudPlaylist(String),
@@ -39,6 +42,7 @@ enum Action {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Quick,
+    Link,
     Music,
     Videos,
     Themes,
@@ -49,6 +53,7 @@ impl Section {
     fn title(self, app: &UltraFastApp) -> &'static str {
         match self {
             Self::Quick => app.store.t("Quick Actions", "クイック操作"),
+            Self::Link => app.store.t("Link", "リンク"),
             Self::Music => app.store.t("Music Tracks", "楽曲"),
             Self::Videos => app.store.t("YouTube Videos", "YouTube 動画"),
             Self::Themes => app.store.t("Themes", "テーマ"),
@@ -111,24 +116,7 @@ fn is_match(query: &str, fields: &[&str]) -> bool {
     query.split_whitespace().all(|word| text.contains(word))
 }
 
-fn parse_play_url(query: &str, youtube_enabled: bool) -> Option<(String, AppAxis)> {
-    let url = url::Url::parse(query.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    let axis = if youtube_enabled && url.host_str() != Some("music.youtube.com") {
-        AppAxis::YouTube
-    } else {
-        AppAxis::Music
-    };
-    Some((url.into(), axis))
-}
-
-fn format_mmss(ms: u64) -> String {
+pub(crate) fn format_mmss(ms: u64) -> String {
     let total_secs = ms / 1000;
     let hours = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
@@ -221,20 +209,71 @@ fn video_results(store: &AppStore) -> impl Iterator<Item = &VideoItem> {
         .flatten()
 }
 
-fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
-    let query = store.palette_query.trim().to_lowercase();
-    if let Some((url, axis)) =
-        parse_play_url(&store.palette_query, store.config.youtube_axis_enabled)
-    {
-        return vec![ResultRow::new(
-            Section::Quick,
-            store.t("Play URL", "URL を再生"),
-            &url,
-            IconName::Play,
-            Action::Url(url.clone(), axis),
-        )];
+fn link_title(store: &AppStore, axis: AppAxis, position_ms: Option<u64>) -> String {
+    let label = match axis {
+        AppAxis::YouTube => store.t("Play as video", "動画で再生"),
+        AppAxis::Music => store.t("Play as music", "音楽で再生"),
+    };
+    match position_ms {
+        Some(ms) => format!("{label} · {}", format_mmss(ms)),
+        None => label.to_owned(),
     }
+}
 
+fn link_rows(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
+    match link {
+        LinkQuery::Keywords | LinkQuery::Unsupported(_) => Vec::new(),
+        LinkQuery::Playlist(id) => vec![ResultRow::new(
+            Section::Link,
+            store.t("Play playlist", "プレイリストを再生"),
+            &id,
+            IconName::ListMusic,
+            Action::CloudPlaylist(id.clone()),
+        )],
+        LinkQuery::Video(video) => video
+            .axes(store.config.youtube_axis_enabled)
+            .iter()
+            .map(|&axis| {
+                ResultRow::new(
+                    Section::Link,
+                    link_title(store, axis, video.position_ms),
+                    match axis {
+                        AppAxis::YouTube => "YouTube",
+                        AppAxis::Music => "YouTube Music",
+                    },
+                    match axis {
+                        AppAxis::YouTube => IconName::Play,
+                        AppAxis::Music => IconName::Music,
+                    },
+                    Action::Link(video.clone(), axis),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn unsupported_message(store: &AppStore, kind: Unsupported) -> &'static str {
+    match kind {
+        Unsupported::Unrelated => store.t(
+            "Only YouTube and YouTube Music links can be opened. Try keywords instead.",
+            "YouTube と YouTube Music のリンクだけ開けます。キーワードで検索してください。",
+        ),
+        Unsupported::NoMedia => store.t(
+            "No video or playlist found in this link. Check it or try keywords.",
+            "このリンクに動画やプレイリストが見つかりません。リンクを確認するか、キーワードで検索してください。",
+        ),
+    }
+}
+
+fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
+    rows_for_query(store, links::classify(&store.palette_query))
+}
+
+fn rows_for_query(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
+    if !link.is_keywords() {
+        return link_rows(store, link);
+    }
+    let query = store.palette_query.trim().to_lowercase();
     let mut results = Vec::new();
     let actions = [
         (
@@ -460,15 +499,7 @@ fn execute(
                 super::cinema::play_video(app, video, None, window, cx);
             }
         }
-        Action::Url(url, axis) => play_request(
-            app,
-            PlayRequest {
-                video_id: Some(url),
-                axis: Some(axis),
-                ..Default::default()
-            },
-            cx,
-        ),
+        Action::Link(video, axis) => play_link(app, video.request(axis), window, cx),
         Action::Theme(theme) => {
             super::settings::change_config(app, cx, move |config| config.theme = theme.into())
         }
@@ -482,27 +513,95 @@ fn execute(
             app.store.selected_playlist_id = Some(id);
             app.dispatch(ControlAction::LibraryTab(LibraryTab::Playlists), window, cx);
         }
-        Action::CloudPlaylist(id) => {
-            app.run_backend(
-                move |backend| async move {
-                    let playlist = backend.music_playlist(id).await?;
-                    if playlist.tracks.is_empty() {
-                        return Err(BackendError::not_found("No tracks in playlist"));
-                    }
-                    backend
-                        .enqueue(EnqueueRequest {
-                            tracks: playlist.tracks,
-                            play_now: Some(true),
-                            ..Default::default()
-                        })
-                        .await
-                },
-                |_, _, _| {},
-                cx,
-            );
-        }
+        Action::CloudPlaylist(id) => play_cloud_playlist(app, id, cx),
     }
     cx.notify();
+}
+
+fn prepare_link(store: &mut AppStore, mut request: PlayRequest) -> PlayRequest {
+    if request.axis == Some(AppAxis::YouTube)
+        && let Some(video) = store.playback.current_video.as_ref()
+        && request.video_id.as_ref() == Some(&video.id)
+    {
+        // The playback event only navigates on an ID change. A second timecode still opens Cinema.
+        store.yt_view = YtView::Cinema;
+        request.video = Some(video.clone());
+        request.video_id = None;
+    }
+    request
+}
+
+fn play_link(
+    app: &mut UltraFastApp,
+    request: PlayRequest,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    let request = prepare_link(&mut app.store, request);
+    app.window_focus.focus(window, cx);
+    play_request(app, request, cx);
+}
+
+fn play_cloud_playlist(app: &UltraFastApp, id: String, cx: &mut Context<UltraFastApp>) {
+    app.run_backend(
+        move |backend| async move {
+            let playlist = backend.music_playlist(id).await?;
+            if playlist.tracks.is_empty() {
+                return Err(BackendError::not_found("No tracks in playlist"));
+            }
+            backend
+                .enqueue(EnqueueRequest {
+                    tracks: playlist.tracks,
+                    play_now: Some(true),
+                    ..Default::default()
+                })
+                .await
+        },
+        |_, _, _| {},
+        cx,
+    );
+}
+
+/// What the YouTube-only search field does with its text.
+enum VideoFieldAction {
+    Search,
+    Play(links::VideoLink, AppAxis),
+    Playlist(String),
+    Notice(&'static str),
+}
+
+fn video_field_action(store: &AppStore, query: &str) -> VideoFieldAction {
+    match links::classify(query) {
+        LinkQuery::Keywords => VideoFieldAction::Search,
+        LinkQuery::Video(video) => {
+            let axis = if store.config.youtube_axis_enabled {
+                AppAxis::YouTube
+            } else {
+                AppAxis::Music
+            };
+            VideoFieldAction::Play(video, axis)
+        }
+        LinkQuery::Playlist(id) => VideoFieldAction::Playlist(id),
+        LinkQuery::Unsupported(kind) => VideoFieldAction::Notice(unsupported_message(store, kind)),
+    }
+}
+
+/// Answers a link submitted from the YouTube-only search field and returns `true`. Plain
+/// keywords return `false` so the caller runs its normal search. Links are never searched.
+pub(super) fn open_link_from_video_search(
+    app: &mut UltraFastApp,
+    query: &str,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> bool {
+    match video_field_action(&app.store, query) {
+        VideoFieldAction::Search => return false,
+        VideoFieldAction::Play(link, axis) => play_link(app, link.request(axis), window, cx),
+        VideoFieldAction::Playlist(id) => play_cloud_playlist(app, id, cx),
+        VideoFieldAction::Notice(message) => app.store.toast("info", message),
+    }
+    cx.notify();
+    true
 }
 
 fn queue_track(app: &UltraFastApp, id: &str, next: bool, cx: &mut Context<UltraFastApp>) {
@@ -673,8 +772,7 @@ fn start_search(
     cx: &mut Context<UltraFastApp>,
 ) {
     let query = store.palette_query.clone();
-    let search_remote =
-        !query.is_empty() && parse_play_url(&query, scope.hide_shorts.is_some()).is_none();
+    let search_remote = !query.is_empty() && links::classify(&query).is_keywords();
     let generation = store.palette_search.begin(scope, search_remote);
     let task = search_remote.then(|| {
         let runtime = store.runtime.clone();
@@ -814,7 +912,7 @@ fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
     );
 }
 
-fn search_status(store: &AppStore, empty: bool) -> Option<&'static str> {
+fn keyword_status(store: &AppStore, empty: bool) -> Option<&'static str> {
     use RemoteSearch::{Failed, Pending};
     let search = &store.palette_search;
     let music = if search.filter == Some(Section::Videos) {
@@ -850,14 +948,23 @@ fn scroll_to_row(scroll: &ScrollHandle, rows: &[ResultRow], index: usize) {
     scroll.scroll_to_item(index + sections);
 }
 
+fn status_for_query(store: &AppStore, query: &LinkQuery, empty: bool) -> Option<&'static str> {
+    match query {
+        LinkQuery::Unsupported(kind) => Some(unsupported_message(store, *kind)),
+        LinkQuery::Keywords => keyword_status(store, empty),
+        _ => None,
+    }
+}
+
 fn results(
     app: &mut UltraFastApp,
     scroll: &ScrollHandle,
     active: bool,
+    query: &LinkQuery,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let rows = rows_for_store(&app.store);
+    let rows = rows_for_query(&app.store, query.clone());
     let matched = selected_index(&rows, app.store.palette_search.selected_action());
     let selected = matched.or_else(|| (!rows.is_empty()).then_some(0));
     if active {
@@ -875,7 +982,7 @@ fn results(
         }
     }
     let generation = app.store.palette_search.generation;
-    let status = search_status(&app.store, rows.is_empty());
+    let status = status_for_query(&app.store, query, rows.is_empty());
     let mut body = div()
         .id("command-results")
         .track_scroll(scroll)
@@ -920,7 +1027,10 @@ fn results(
                     .px_3()
                     .py(super::settings::row_padding(app))
                     .cursor_pointer()
-                    .child(icon(row.icon).small())
+                    .child(icon(row.icon).small().when(
+                        row.section == Section::Link && Some(index) == selected,
+                        |icon| icon.text_color(gpui::rgb(app.active_palette().accent)),
+                    ))
                     .child(div().flex_1().min_w_0().truncate().child(row.title))
                     .child(
                         div()
@@ -928,7 +1038,11 @@ fn results(
                             .truncate()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(row.detail),
+                            .child(if row.section == Section::Link && Some(index) == selected {
+                                "Enter  ↵".to_owned()
+                            } else {
+                                row.detail
+                            }),
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if active && is_current_search(&app.store, generation) {
@@ -1038,6 +1152,7 @@ fn filters(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Div {
 fn search_view(
     app: &mut UltraFastApp,
     input: &Entity<InputState>,
+    query: &LinkQuery,
     inline: bool,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
@@ -1063,7 +1178,6 @@ fn search_view(
             start_search(&mut app.store, &jobs, scope, cx);
         }
     }
-    let paste_target = cx.entity().downgrade();
     let key_input = input.clone();
     let border = cx.theme().border;
     let palette = app.active_palette();
@@ -1130,23 +1244,7 @@ fn search_view(
                                 .large()
                                 .prefix(icon(IconName::Search))
                                 .cleanable(true)
-                                .aria_label(app.store.tr(Text::SearchOrPaste))
-                                .on_paste(move |item, window, cx| {
-                                    let Some(text) = item.text() else {
-                                        return false;
-                                    };
-                                    let mut handled = false;
-                                    let _ = paste_target.update(cx, |app, cx| {
-                                        if let Some((url, axis)) = parse_play_url(
-                                            &text,
-                                            app.store.config.youtube_axis_enabled,
-                                        ) {
-                                            handled = true;
-                                            execute(app, Action::Url(url, axis), window, cx);
-                                        }
-                                    });
-                                    handled
-                                }),
+                                .aria_label(app.store.tr(Text::SearchOrPaste)),
                         ),
                     )
                     .when(!inline, |header| {
@@ -1163,13 +1261,7 @@ fn search_view(
             )
         })
         .when(
-            show_input
-                && !app.store.palette_query.is_empty()
-                && parse_play_url(
-                    &app.store.palette_query,
-                    app.store.config.youtube_axis_enabled,
-                )
-                .is_none(),
+            show_input && !app.store.palette_query.is_empty() && query.is_keywords(),
             |view| view.child(filters(app, cx)),
         )
         .child(match glass {
@@ -1183,11 +1275,21 @@ fn search_view(
                     .border_1();
                 glass_plate(frame, mode, &palette, Surface::Overlay)
                     .overflow_hidden()
-                    .child(results(app, &scroll, show_input, cx))
+                    .child(results(app, &scroll, show_input, query, cx))
                     .into_any_element()
             }
-            None => results(app, &scroll, show_input, cx).into_any_element(),
+            None => results(app, &scroll, show_input, query, cx).into_any_element(),
         })
+}
+
+fn panel_height(query: &LinkQuery, youtube: bool, padding: f32) -> f32 {
+    let actions = match query {
+        LinkQuery::Keywords => return 480.,
+        LinkQuery::Unsupported(_) => return 160.,
+        LinkQuery::Playlist(_) => 1,
+        LinkQuery::Video(video) => video.axes(youtube).len(),
+    };
+    124. + (26. + padding * 2.) * actions as f32
 }
 
 pub fn render(
@@ -1209,6 +1311,12 @@ pub fn render(
     let border = cx.theme().border;
     let palette = app.active_palette();
     let glass = glass_mode(app);
+    let query = links::classify(&app.store.palette_query);
+    let height = panel_height(
+        &query,
+        app.store.config.youtube_axis_enabled,
+        super::settings::row_padding(app).into(),
+    );
     div()
         .absolute()
         .inset_0()
@@ -1223,7 +1331,7 @@ pub fn render(
                 .occlude()
                 .w(px(680.))
                 .max_w_full()
-                .h(px(480.))
+                .h(px(height))
                 .max_h_full()
                 .min_h_0()
                 .rounded_xl()
@@ -1237,7 +1345,7 @@ pub fn render(
                     None => panel.border_color(border).bg(surface),
                 })
                 .overflow_hidden()
-                .child(search_view(app, &input, false, window, cx)),
+                .child(search_view(app, &input, &query, false, window, cx)),
         )
 }
 
@@ -1252,34 +1360,253 @@ pub fn render_inline_search(
         local.update(cx, |opened, _| *opened = true);
         load_local(app, cx);
     }
+    let query = links::classify(&app.store.palette_query);
     div()
         .id(ElementId::Name("inline-search".into()))
         .size_full()
-        .child(search_view(app, &input, true, window, cx))
+        .child(search_view(app, &input, &query, true, window, cx))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn search_status(store: &AppStore, empty: bool) -> Option<&'static str> {
+        status_for_query(store, &links::classify(&store.palette_query), empty)
+    }
+
     #[test]
-    fn paste_play_uses_the_enabled_axis_and_rejects_unsafe_schemes() {
-        let video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-        let music = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+    fn link_panel_fits_only_the_available_actions_and_keeps_keyword_space() {
+        let link = links::classify("https://youtu.be/AbCd0123-_Z?t=23");
+        let playlist = links::classify("https://youtube.com/playlist?list=PL1234567890abcdef");
+        let one = panel_height(&link, false, 8.);
+        let two = panel_height(&link, true, 8.);
+        assert_eq!(one, panel_height(&playlist, true, 8.));
+        assert!(two > one && two < 240.);
+        assert!(two < panel_height(&link, true, 12.));
+        assert_eq!(panel_height(&LinkQuery::Keywords, true, 8.), 480.);
+    }
+
+    fn link_titles(store: &AppStore) -> Vec<String> {
+        rows_for_store(store)
+            .into_iter()
+            .map(|row| row.title)
+            .collect()
+    }
+
+    fn link_requests(store: &AppStore) -> Vec<PlayRequest> {
+        rows_for_store(store)
+            .into_iter()
+            .map(|row| match row.action {
+                Action::Link(video, axis) => video.request(axis),
+                _ => panic!("a link query must only produce link rows"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn video_links_offer_video_and_music_with_the_original_use_first() {
+        use crate::i18n::Locale;
+
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = true;
+
+        store.palette_query = "https://youtu.be/dQw4w9WgXcQ?si=TRACK&t=83".into();
+        store.locale = Locale::En;
         assert_eq!(
-            parse_play_url(video, true),
-            Some((video.into(), AppAxis::YouTube))
+            link_titles(&store),
+            ["Play as video · 1:23", "Play as music · 1:23"]
         );
+        store.locale = Locale::Ja;
         assert_eq!(
-            parse_play_url(video, false),
-            Some((video.into(), AppAxis::Music))
+            link_titles(&store),
+            ["動画で再生 · 1:23", "音楽で再生 · 1:23"]
         );
+
+        store.palette_query = "https://music.youtube.com/watch?v=dQw4w9WgXcQ&t=1h2m3s".into();
         assert_eq!(
-            parse_play_url(music, true),
-            Some((music.into(), AppAxis::Music))
+            link_titles(&store),
+            ["音楽で再生 · 1:02:03", "動画で再生 · 1:02:03"]
         );
-        assert!(parse_play_url("file:///etc/passwd", true).is_none());
-        assert!(parse_play_url("https://someone:secret@example.test/", true).is_none());
+
+        store.palette_query = "https://www.youtube.com/shorts/dQw4w9WgXcQ".into();
+        assert_eq!(link_titles(&store), ["動画で再生", "音楽で再生"]);
+    }
+
+    #[test]
+    fn music_is_the_only_choice_while_video_playback_is_off() {
+        use crate::i18n::Locale;
+
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.config.youtube_axis_enabled = false;
+        for query in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=83",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&t=83",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?start=83",
+        ] {
+            store.palette_query = query.into();
+            assert_eq!(link_titles(&store), ["Play as music · 1:23"], "{query}");
+            let requests = link_requests(&store);
+            assert_eq!(requests[0].axis, Some(AppAxis::Music), "{query}");
+            assert_eq!(requests[0].video_id.as_deref(), Some("dQw4w9WgXcQ"));
+            assert_eq!(requests[0].position_ms, Some(83_000));
+        }
+    }
+
+    #[test]
+    fn each_choice_requests_the_bare_id_and_start_time_without_tracking_parameters() {
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = true;
+        store.palette_query =
+            "  HTTPS://YOUTU.BE/AbC-dEf_123?si=SECRET&utm_source=share&t=1m23s  ".into();
+        let requests = link_requests(&store);
+        let axes: Vec<_> = requests.iter().map(|request| request.axis).collect();
+        assert_eq!(axes, [Some(AppAxis::YouTube), Some(AppAxis::Music)]);
+        for request in &requests {
+            assert_eq!(request.video_id.as_deref(), Some("AbC-dEf_123"));
+            assert_eq!(request.position_ms, Some(83_000));
+            assert!(request.track.is_none() && request.video.is_none());
+        }
+    }
+
+    #[test]
+    fn playlist_links_without_a_video_open_the_existing_playlist_flow() {
+        use crate::i18n::Locale;
+
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        for enabled in [true, false] {
+            store.config.youtube_axis_enabled = enabled;
+            store.palette_query =
+                "https://music.youtube.com/playlist?list=PL1234567890abcdef&si=abc".into();
+            let rows = rows_for_store(&store);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].title, "Play playlist");
+            assert!(matches!(
+                &rows[0].action,
+                Action::CloudPlaylist(id) if id == "PL1234567890abcdef"
+            ));
+        }
+    }
+
+    #[test]
+    fn unsupported_links_get_a_friendly_message_in_both_languages_and_no_rows() {
+        use crate::i18n::Locale;
+
+        let (_rt, mut store) = test_store();
+        let mut seen = HashSet::new();
+        for query in [
+            "https://example.com/watch?v=dQw4w9WgXcQ",
+            "file:///etc/passwd",
+            "https://www.youtube.com/@someone",
+            "https://www.youtube.com/watch?v=short",
+        ] {
+            store.palette_query = query.into();
+            assert!(rows_for_store(&store).is_empty(), "{query}");
+            store.locale = Locale::En;
+            let english = search_status(&store, true).unwrap();
+            store.locale = Locale::Ja;
+            let japanese = search_status(&store, true).unwrap();
+            assert_ne!(english, japanese, "{query}");
+            assert!(!japanese.is_ascii(), "{query}");
+            assert_ne!(english, "No matches", "{query}");
+            seen.insert(english);
+        }
+        assert_eq!(
+            seen.len(),
+            2,
+            "unrelated and empty links explain themselves"
+        );
+    }
+
+    #[test]
+    fn keywords_are_not_mistaken_for_links() {
+        use crate::i18n::Locale;
+
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.config.youtube_axis_enabled = true;
+        for query in ["dQw4w9WgXcQ", "youtube.com", "lofi hip hop", "theme"] {
+            store.palette_query = query.into();
+            assert!(links::classify(query).is_keywords(), "{query}");
+            assert!(
+                !rows_for_store(&store)
+                    .iter()
+                    .any(|row| matches!(row.action, Action::Link(..))),
+                "{query}"
+            );
+            assert_ne!(
+                search_status(&store, true),
+                Some(unsupported_message(&store, Unsupported::Unrelated)),
+                "{query}"
+            );
+        }
+        store.palette_query = "theme".into();
+        assert!(
+            rows_for_store(&store)
+                .iter()
+                .any(|row| matches!(row.action, Action::Theme(_)))
+        );
+    }
+
+    #[test]
+    fn the_youtube_search_field_plays_official_links_as_video_and_searches_keywords() {
+        use crate::i18n::Locale;
+
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.config.youtube_axis_enabled = true;
+
+        for link in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc&t=83",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ#t=1m23s",
+            "https://youtu.be/dQw4w9WgXcQ?t=83",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ?t=83",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?start=83",
+        ] {
+            let VideoFieldAction::Play(video, axis) = video_field_action(&store, link) else {
+                panic!("{link} should start playback");
+            };
+            let request = video.request(axis);
+            assert_eq!(request.axis, Some(AppAxis::YouTube), "{link}");
+            assert_eq!(request.video_id.as_deref(), Some("dQw4w9WgXcQ"), "{link}");
+            assert_eq!(request.position_ms, Some(83_000), "{link}");
+        }
+
+        store.config.youtube_axis_enabled = false;
+        let VideoFieldAction::Play(_, axis) =
+            video_field_action(&store, "https://youtu.be/dQw4w9WgXcQ?t=83")
+        else {
+            panic!("a link still plays while video is off");
+        };
+        assert_eq!(axis, AppAxis::Music);
+
+        assert!(matches!(
+            video_field_action(&store, "https://www.youtube.com/playlist?list=PL1234567890abcdef"),
+            VideoFieldAction::Playlist(id) if id == "PL1234567890abcdef"
+        ));
+        for link in [
+            "https://example.com/watch?v=dQw4w9WgXcQ",
+            "https://youtu.be/",
+        ] {
+            assert!(
+                matches!(
+                    video_field_action(&store, link),
+                    VideoFieldAction::Notice(_)
+                ),
+                "{link}"
+            );
+        }
+        for keywords in ["", "lofi hip hop", "dQw4w9WgXcQ"] {
+            assert!(
+                matches!(
+                    video_field_action(&store, keywords),
+                    VideoFieldAction::Search
+                ),
+                "{keywords:?}"
+            );
+        }
     }
 
     #[test]
@@ -1375,6 +1702,36 @@ mod tests {
             is_short: false,
             chapters: Vec::new(),
         }]))
+    }
+
+    #[test]
+    fn reopening_a_link_in_search_reuses_the_current_video_and_reveals_cinema() {
+        let (_rt, mut store) = test_store();
+        let SearchResponse::Videos(Ok(mut items)) = video_response() else {
+            unreachable!()
+        };
+        let mut video = items.pop().unwrap();
+        video.id = "aBcDef-1234".into();
+        store.playback.current_video = Some(video.clone());
+        for (axis, target) in [
+            (AppAxis::Music, YtView::Search),
+            (AppAxis::YouTube, YtView::Cinema),
+        ] {
+            store.yt_view = YtView::Search;
+            let LinkQuery::Video(link) = links::classify("https://youtu.be/aBcDef-1234?t=0") else {
+                panic!()
+            };
+            let request = prepare_link(&mut store, link.request(axis));
+            assert_eq!(store.yt_view, target);
+            assert_eq!(request.position_ms, Some(0));
+            if axis == AppAxis::YouTube {
+                assert_eq!(request.video.as_ref(), Some(&video));
+                assert!(request.video_id.is_none());
+            } else {
+                assert!(request.video.is_none());
+                assert_eq!(request.video_id.as_deref(), Some(video.id.as_str()));
+            }
+        }
     }
 
     #[test]

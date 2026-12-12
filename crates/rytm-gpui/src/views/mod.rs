@@ -87,9 +87,14 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
         };
         rows.push(row);
     }
+    rows.push((store.t("Find in queue", "キュー内を検索"), "Ctrl+F"));
     rows.push((
         store.t("Cycle glass mode", "ガラスモード切替"),
         "Ctrl+Shift+G",
+    ));
+    rows.push((
+        store.t("Copy link at current time", "現在の位置のリンクをコピー"),
+        "Ctrl+Shift+C",
     ));
     let muted = cx.theme().muted;
     div()

@@ -696,11 +696,7 @@ async fn handle_native_drop(
                 .save_wallpaper_bytes(bytes, "application/octet-stream".into())
                 .await
                 .map_err(|error| error.to_string())?;
-            let mut config = backend.config_snapshot();
-            config.custom_theme.enabled = true;
-            config.custom_theme.wallpaper_source = Some("local".into());
-            backend
-                .update_config(config)
+            rytm_gpui::views::settings::activate_local_wallpaper(&backend)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -1912,10 +1908,7 @@ fn dispatch_dropped_files(
             backend
                 .save_wallpaper_bytes(bytes, "application/octet-stream".to_string())
                 .await?;
-            let mut cfg = backend.get_config().await?;
-            cfg.custom_theme.enabled = true;
-            cfg.custom_theme.wallpaper_source = Some("local".to_string());
-            backend.update_config(cfg).await
+            rytm_gpui::views::settings::activate_local_wallpaper(backend).await
         });
         match res {
             Ok(updated) => {

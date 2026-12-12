@@ -55,16 +55,9 @@ fn update_talk_config(
     mutate: impl FnOnce(&mut AppConfig),
 ) {
     mutate(&mut app.store.config);
-    let next = app.store.config.clone();
+    let next = app.store.config.talk_translate.clone();
     cx.notify();
-    app.run_backend(
-        move |backend| async move { backend.update_config(next).await },
-        |app, config, cx| {
-            app.store.config = config;
-            cx.notify();
-        },
-        cx,
-    );
+    super::settings::change_config(app, cx, move |config| config.talk_translate = next);
 }
 
 fn trigger_status_refresh(

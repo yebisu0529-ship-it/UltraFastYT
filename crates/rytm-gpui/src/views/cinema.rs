@@ -28,7 +28,7 @@ use rytm_server::{BackendResult, PlayRequest, RytmBackend};
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
-    components::loading,
+    components::{loading, volume},
     glass::{self, Surface, cast, glass_hover, glass_mode, glass_plate, jacket_shadow, plate},
     http_client::{card_thumbnail_url, hero_cover_url, image_url},
     i18n::{Locale, Text},
@@ -331,6 +331,9 @@ fn submit_search(
     cx: &mut Context<UltraFastApp>,
 ) {
     let query = query.trim().to_owned();
+    if super::palette::open_link_from_video_search(app, &query, window, cx) {
+        return;
+    }
     let generation = app.store.begin_video_search(&query);
     app.dispatch(ControlAction::YouTube(YtView::Search), window, cx);
     if query.is_empty() {
@@ -2670,13 +2673,7 @@ fn controls(
     }));
     let muted = store.playback.muted;
     let mute_label = store.tr(if muted { Text::Unmute } else { Text::Mute });
-    let volume_icon = if muted {
-        IconName::VolumeX
-    } else if store.playback.volume < 0.5 {
-        IconName::Volume1
-    } else {
-        IconName::Volume2
-    };
+    let volume_icon = volume::icon_for(volume::shown_for(cx, &store.playback));
     let mute = control_button(
         "yt-mute",
         volume_icon,

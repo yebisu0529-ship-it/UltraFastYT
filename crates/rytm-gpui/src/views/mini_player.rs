@@ -13,7 +13,7 @@ use rytm_core::{AppAxis, GlassMode, PlaybackStatus, WaveformFxMode, WaveformSect
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, dock::next_queued_track, motion, waveform},
+    components::{SHORTCUT_CONTEXT, dock::next_queued_track, motion, volume, waveform},
     glass::{self, Surface},
     http_client::sized_cover_url,
     i18n::{Locale, Text},
@@ -766,7 +766,8 @@ pub fn render(
     let pb = &app.store.playback;
     let is_playing = matches!(pb.status, PlaybackStatus::Playing | PlaybackStatus::Loading);
     let playing_live = pb.status == PlaybackStatus::Playing;
-    let muted = pb.muted || pb.volume <= 0.001;
+    let shown_volume = volume::shown_for(cx, pb);
+    let muted = shown_volume.silent();
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = pb.duration_ms;
 
@@ -1290,14 +1291,7 @@ pub fn render(
                                         cx,
                                     );
                                 }))
-                                .child(
-                                    icon(if muted {
-                                        IconName::VolumeX
-                                    } else {
-                                        IconName::Volume2
-                                    })
-                                    .size(px(13.0)),
-                                ),
+                                .child(icon(volume::icon_for(shown_volume)).size(px(13.0))),
                         ),
                 ),
         );

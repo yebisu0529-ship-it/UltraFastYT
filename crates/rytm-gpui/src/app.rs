@@ -47,6 +47,39 @@ const WALLPAPER_MAX_HEIGHT: u32 = 2160;
 const HIBERNATE_IDLE_DURATION: Duration = Duration::from_secs(30);
 const PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 
+fn share_link(
+    playback: &rytm_core::PlaybackSnapshot,
+    position_ms: u64,
+    live_id: Option<&str>,
+) -> Option<(String, u64)> {
+    let video = playback
+        .current_video
+        .as_ref()
+        .filter(|_| playback.video_mode.is_some() || playback.current_track.is_none());
+    let (id, mut link, separator) = if let Some(video) = video {
+        (&video.id, format!("https://youtu.be/{}", video.id), '?')
+    } else {
+        let track = playback.current_track.as_ref()?;
+        if track.source == rytm_core::MediaSource::Local {
+            return None;
+        }
+        (
+            &track.id,
+            format!("https://music.youtube.com/watch?v={}", track.id),
+            '&',
+        )
+    };
+    if !rytm_innertube::url_parser::is_video_id(id) {
+        return None;
+    }
+    if video.is_some() && live_id == Some(id.as_str()) {
+        return Some((link, 0));
+    }
+    let seconds = position_ms / 1_000;
+    link.push_str(&format!("{separator}t={seconds}s"));
+    Some((link, seconds))
+}
+
 pub(crate) fn finite_clamped_alpha(value: f32, min: f32, max: f32, default: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
@@ -979,6 +1012,38 @@ impl UltraFastApp {
         )
     }
 
+    pub(crate) fn copy_playback_link(&mut self, cx: &mut Context<Self>) {
+        let store = &mut self.store;
+        let live_id = store
+            .yt_watch
+            .as_ref()
+            .filter(|d| d.is_live)
+            .map(|d| d.video.id.as_str());
+        let message = match share_link(&store.playback, store.playback_position_ms(), live_id) {
+            Some((link, seconds)) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                if seconds == 0 {
+                    store.t("Link copied", "リンクをコピーしました").to_owned()
+                } else {
+                    let at = views::palette::format_mmss(seconds * 1_000);
+                    if store.locale == crate::i18n::Locale::Ja {
+                        format!("{at} からのリンクをコピーしました")
+                    } else {
+                        format!("Copied link starting at {at}")
+                    }
+                }
+            }
+            None => store
+                .t(
+                    "Play a YouTube song or video to copy its link",
+                    "配信曲や動画の再生中にリンクをコピーできます",
+                )
+                .to_owned(),
+        };
+        store.toast("info", message);
+        cx.notify();
+    }
+
     pub(crate) fn open_current_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.store.config.youtube_axis_enabled {
             return;
@@ -1286,8 +1351,6 @@ impl UltraFastApp {
     }
 
     pub fn set_waveform_fx_mode(&mut self, mode: WaveformFxMode, cx: &mut Context<Self>) {
-        static WAVEFORM_FX_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
         if self.store.config.waveform_fx_mode == mode {
             return;
         }
@@ -1301,7 +1364,7 @@ impl UltraFastApp {
         let expected_seq = self.waveform_fx_seq;
         self.run_backend(
             move |backend| async move {
-                let _guard = WAVEFORM_FX_WRITE.lock().await;
+                let _guard = views::settings::CONFIG_WRITE.lock().await;
                 let mut config = backend.get_config().await?;
                 config.waveform_fx_mode = mode;
                 backend.update_config(config).await
@@ -1597,6 +1660,7 @@ impl UltraFastApp {
                 let _ = view.update(cx, |app, _| {
                     let placement = app.store.config.window_placement.clone();
                     app.store.spawn_backend(|backend| async move {
+                        let _guard = views::settings::CONFIG_WRITE.lock().await;
                         let mut config = backend.get_config().await?;
                         config.window_placement = placement;
                         backend.update_config(config).await
@@ -1624,6 +1688,13 @@ impl UltraFastApp {
 
         // Allow Ctrl+K, Ctrl+J, and non-IME Escape on overlays/popovers even when an input holds focus.
         if key.key == "escape" && !mods.control && !mods.alt && !mods.platform {
+            if matches!(self.overlay(), None | Some(Overlay::Queue))
+                && views::stage::queue_visible(&self.store, window)
+                && views::stage::queue_filter::close(self, window, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
             if self.overlay().is_some()
                 || self.store.theme_popover_open
                 || self.store.account_popover_open
@@ -1648,6 +1719,23 @@ impl UltraFastApp {
             return;
         }
         if mods.control && !mods.alt && !mods.shift && !mods.platform {
+            if key.key == "f"
+                && !self.store.mini_mode
+                && matches!(self.overlay(), None | Some(Overlay::Queue))
+                && (!input_focused || views::stage::queue_visible(&self.store, window))
+            {
+                if !event.is_held {
+                    self.store.close_popovers();
+                    if !views::stage::queue_visible(&self.store, window) {
+                        self.dispatch(ControlAction::Toggle(Overlay::Queue), window, cx);
+                    }
+                    if !self.store.playback.queue.items.is_empty() {
+                        views::stage::queue_filter::open(self, window, cx);
+                    }
+                }
+                cx.stop_propagation();
+                return;
+            }
             if key.key == "k" {
                 self.dispatch(ControlAction::Toggle(Overlay::Palette), window, cx);
                 cx.stop_propagation();
@@ -1686,6 +1774,13 @@ impl UltraFastApp {
             return;
         }
         if mods.control && mods.shift {
+            if key.key.eq_ignore_ascii_case("c") && self.overlay().is_none() {
+                if !event.is_held {
+                    self.copy_playback_link(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
             if key.key.eq_ignore_ascii_case("g") {
                 if !event.is_held {
                     use rytm_core::GlassMode;
@@ -2210,8 +2305,9 @@ impl Render for UltraFastApp {
         if self.store.axis != AppAxis::Music || self.store.music_view != MusicView::Stage {
             self.store.focus_mode = false;
         }
-        if !views::stage::queue_visible(&self.store, window) {
+        if self.store.mini_mode || !views::stage::queue_visible(&self.store, window) {
             self.queue_scroll_target = None;
+            views::stage::queue_filter::reset(window, cx);
         }
         let window_hidden = !self.visible || is_window_minimized(window);
         if window_hidden {
@@ -2730,6 +2826,49 @@ fn resolve_click_control(
 #[cfg(test)]
 mod tests {
     use super::{LruBudget, decode_wallpaper_render_image};
+
+    #[test]
+    fn timestamp_link_follows_the_playing_media_and_never_exposes_local_paths() {
+        use rytm_core::{CinemaVideoMode, MediaSource, PlaybackSnapshot, Track, VideoItem};
+        let mut playback = PlaybackSnapshot {
+            current_track: Some(Track {
+                id: "AbC-De_f123".into(),
+                ..Track::default()
+            }),
+            ..PlaybackSnapshot::default()
+        };
+        assert_eq!(
+            super::share_link(&playback, 83_999, None),
+            Some((
+                "https://music.youtube.com/watch?v=AbC-De_f123&t=83s".into(),
+                83
+            ))
+        );
+        playback.current_track.as_mut().unwrap().source = MediaSource::Local;
+        assert_eq!(super::share_link(&playback, 123, None), None);
+        playback.current_video = Some(
+            serde_json::from_value::<VideoItem>(serde_json::json!({
+                "id":"aBcD1234-__","title":"Tea","channel":"Room","duration_ms":60000,
+                "thumbnail_url":"","is_short":false,"chapters":[]
+            }))
+            .unwrap(),
+        );
+        playback.video_mode = Some(CinemaVideoMode::SyncedNative);
+        assert_eq!(
+            super::share_link(&playback, 550, None),
+            Some(("https://youtu.be/aBcD1234-__?t=0s".into(), 0))
+        );
+        assert_eq!(
+            super::share_link(&playback, 7_100, None),
+            Some(("https://youtu.be/aBcD1234-__?t=7s".into(), 7))
+        );
+        assert_eq!(
+            super::share_link(&playback, 7_100, Some("aBcD1234-__")),
+            Some(("https://youtu.be/aBcD1234-__".into(), 0))
+        );
+        playback.current_video.as_mut().unwrap().id = "bad&private".into();
+        assert_eq!(super::share_link(&playback, 7_100, None), None);
+    }
 
     #[test]
     fn lru_budget_evicts_by_count_and_bytes_while_protecting_active_key() {

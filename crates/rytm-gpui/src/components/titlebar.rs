@@ -1011,16 +1011,12 @@ pub fn render(
                                                 .on_click(cx.listener(move |app, _, _, cx| {
                                                     let mut next_cfg = app.store.config.clone();
                                                     next_cfg.theme = entry_id.to_string();
-                                                    app.apply_config(next_cfg.clone(), cx);
+                                                    app.apply_config(next_cfg, cx);
                                                     app.store.theme_popover_open = false;
-                                                    app.run_backend(
-                                                        move |backend| async move {
-                                                            backend.update_config(next_cfg).await
-                                                        },
-                                                        |app, saved, cx| {
-                                                            app.apply_config(saved, cx);
-                                                        },
+                                                    crate::views::settings::change_config(
+                                                        app,
                                                         cx,
+                                                        move |cfg| cfg.theme = entry_id.to_string(),
                                                     );
                                                     cx.notify();
                                                 }))
@@ -1551,14 +1547,10 @@ pub fn render(
                     };
                     let mut next_cfg = app.store.config.clone();
                     next_cfg.locale = next_locale.to_string();
-                    app.apply_config(next_cfg.clone(), cx);
-                    app.run_backend(
-                        move |backend| async move { backend.update_config(next_cfg).await },
-                        |app, saved, cx| {
-                            app.apply_config(saved, cx);
-                        },
-                        cx,
-                    );
+                    app.apply_config(next_cfg, cx);
+                    crate::views::settings::change_config(app, cx, move |cfg| {
+                        cfg.locale = next_locale.to_string();
+                    });
                     cx.notify();
                 }))
                 .child(icon(IconName::Globe).size(px(12.0)).text_color(fg_muted))

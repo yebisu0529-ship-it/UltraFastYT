@@ -64,7 +64,17 @@ type AppCx<'a> = Context<'a, UltraFastApp>;
 
 pub(crate) static CONFIG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(super) fn change_config(
+pub async fn activate_local_wallpaper(
+    backend: &dyn rytm_server::RytmBackend,
+) -> rytm_server::BackendResult<AppConfig> {
+    let _guard = CONFIG_WRITE.lock().await;
+    let mut config = backend.get_config().await?;
+    config.custom_theme.enabled = true;
+    config.custom_theme.wallpaper_source = Some("local".into());
+    backend.update_config(config).await
+}
+
+pub(crate) fn change_config(
     app: &UltraFastApp,
     cx: &mut AppCx<'_>,
     patch: impl FnOnce(&mut AppConfig) + Send + 'static,

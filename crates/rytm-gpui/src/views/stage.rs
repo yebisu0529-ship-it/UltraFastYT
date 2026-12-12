@@ -40,6 +40,8 @@ use crate::{
     theme::RytmThemePalette,
 };
 
+pub(crate) mod queue_filter;
+
 const TRASH2: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6m3 0V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m-6 4v7m4-7v7"/></svg>"#;
 const CROSSHAIR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>"#;
 const ROTATE_CCW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"#;
@@ -4138,46 +4140,56 @@ pub(crate) fn queue_heading(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> A
         .gap_2()
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_sm()
                 .font_semibold()
                 .child(app.store.t("Queue", "再生キュー")),
         )
-        .when_some(current, |el, index| {
-            el.child(
-                Button::new("queue-locate")
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .accessibility_label(locate)
-                    .tooltip(locate)
-                    .child(
-                        svg()
-                            .data(CROSSHAIR)
-                            .size(px(12.0))
-                            .text_color(rgb(active_palette(app).secondary_text)),
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .when(count > 0, |el| {
+                    el.child(queue_filter::search_button(app, cx))
+                })
+                .when_some(current, |el, index| {
+                    el.child(
+                        Button::new("queue-locate")
+                            .ghost()
+                            .xsmall()
+                            .compact()
+                            .accessibility_label(locate)
+                            .tooltip(locate)
+                            .child(
+                                svg()
+                                    .data(CROSSHAIR)
+                                    .size(px(12.0))
+                                    .text_color(rgb(active_palette(app).secondary_text)),
+                            )
+                            .child(format!("{} / {count}", index + 1))
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                queue_filter::locate(app, index, window, cx);
+                            })),
                     )
-                    .child(format!("{} / {count}", index + 1))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.queue_scroll
-                            .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
-                        cx.notify();
-                    })),
-            )
-        })
-        .when(current.is_none(), |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(active_palette(app).muted_text))
-                    .child(count.to_string()),
-            )
-        })
+                })
+                .when(current.is_none(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(active_palette(app).muted_text))
+                            .child(count.to_string()),
+                    )
+                }),
+        )
         .into_any_element()
 }
 
 pub fn render_queue_drawer(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> AnyElement {
     let p = active_palette(app);
@@ -4188,14 +4200,25 @@ pub fn render_queue_drawer(
         .queue
         .current_index
         .filter(|&i| i < item_count);
-    if app.queue_scroll_target != current {
-        if let Some(index) = current {
+    let queue_filter::Frame {
+        bar,
+        hits,
+        selected,
+    } = if item_count == 0 {
+        queue_filter::reset(window, cx);
+        queue_filter::Frame::default()
+    } else {
+        queue_filter::frame(app, window, cx)
+    };
+    if hits.is_none() && app.queue_scroll_target != current {
+        let position = current.and_then(|index| queue_filter::position_of(hits.as_deref(), index));
+        if let Some(position) = position {
             if app.queue_scroll_target.is_none() {
                 app.queue_scroll
-                    .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+                    .scroll_to_item_strict(position, gpui::ScrollStrategy::Center);
             } else {
                 app.queue_scroll
-                    .scroll_to_item(index, gpui::ScrollStrategy::Center);
+                    .scroll_to_item(position, gpui::ScrollStrategy::Center);
             }
         }
         app.queue_scroll_target = current;
@@ -4213,25 +4236,26 @@ pub fn render_queue_drawer(
             .into_any_element();
     }
     let scroll_handle = app.queue_scroll.clone();
-    div()
-        .id("stage-queue-list")
+    let shown = hits.as_ref().map_or(item_count, |hits| hits.len());
+    let index_width = (6.0 * (item_count.ilog10() + 1) as f32).max(17.0);
+    let list = div()
         .relative()
-        .flex()
-        .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
         .child(
             uniform_list(
                 "stage-queue-virtual",
-                item_count,
-                cx.processor(|app, range: std::ops::Range<usize>, window, cx| {
+                shown,
+                cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
                     let p = active_palette(app);
                     let scale_factor = window.scale_factor();
                     let queue = &app.store.playback.queue;
                     let next_index =
                         crate::components::dock::next_queued_index(&app.store.playback);
-                    range
+                    let filtered = hits.is_some();
+                    queue_filter::rows_in(hits.as_deref(), range)
+                        .into_iter()
                         .filter_map(|index| {
                             let track = queue.items.get(index)?;
                             let current = queue.current_index == Some(index);
@@ -4273,6 +4297,11 @@ pub fn render_queue_drawer(
                                         .gap_1()
                                         .p_1()
                                         .rounded(px(8.0))
+                                        .when(filtered, |row| {
+                                            row.border_1().border_color(rgb(p.accent).alpha(
+                                                if selected == Some(index) { 0.86 } else { 0.0 },
+                                            ))
+                                        })
                                         .when(current, |row| row.bg(rgb(p.accent).alpha(0.13)))
                                         .when(!current, |row| {
                                             row.hover(|s| s.bg(rgb(p.hover).alpha(0.56)))
@@ -4297,7 +4326,7 @@ pub fn render_queue_drawer(
                                                         .child(
                                                             div()
                                                                 .flex_none()
-                                                                .w(px(17.0))
+                                                                .w(px(index_width))
                                                                 .text_right()
                                                                 .text_size(px(10.0))
                                                                 .text_color(rgb(if current {
@@ -4348,12 +4377,22 @@ pub fn render_queue_drawer(
                                                                 ),
                                                         ),
                                                 )
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.playback(
-                                                        PlaybackCommand::JumpQueue(index),
-                                                        cx,
-                                                    );
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |app, _, window, cx| {
+                                                        app.playback(
+                                                            PlaybackCommand::JumpQueue(index),
+                                                            cx,
+                                                        );
+                                                        if filtered {
+                                                            queue_filter::finish(
+                                                                app,
+                                                                Some(index),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
                                         )
                                         .children(
                                             [
@@ -4369,6 +4408,7 @@ pub fn render_queue_drawer(
                                                 ),
                                             ]
                                             .into_iter()
+                                            .filter(|_| !filtered)
                                             .enumerate()
                                             .map(
                                                 |(direction, (target, glyph, label))| {
@@ -4437,7 +4477,20 @@ pub fn render_queue_drawer(
             .size_full()
             .track_scroll(&scroll_handle),
         )
-        .child(Scrollbar::vertical(&scroll_handle).viewport_from_layout())
+        .child(Scrollbar::vertical(&scroll_handle).viewport_from_layout());
+    div()
+        .id("stage-queue-list")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .children(bar)
+        .child(if shown == 0 {
+            queue_filter::no_match(app)
+        } else {
+            list.into_any_element()
+        })
         .into_any_element()
 }
 
