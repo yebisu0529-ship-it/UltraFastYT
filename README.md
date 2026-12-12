@@ -38,7 +38,10 @@ Built-in AI Copilot shows its actions in a compact trace, and MCP supports headl
 - **Metering and volume** · Momentary/Short-Term LUFS and True-Peak metering, a 60 dB perceptual logarithmic volume curve, and a live Signal Path inspector.
 - **Playback options** · Sleep Timer with smooth fade-out, drag-and-drop for local audio files, and repeat cycling (`off -> all -> one`).
 - **Track transitions** · Gapless playback and equal-power crossfade.
-- **Resume music** · The app saves the queue, track, and playback position on this device. After restart, press **Resume** on Home or `Space` to pick up where you left off. Playback stays stopped until you choose to resume.
+- **Resume music** · The app saves the queue, track, playback position, volume, and mute setting on this device. After restart, press **Resume** on Home or `Space` to pick up where you left off. Playback stays stopped until you choose to resume.
+- **Fine volume control** · Hover over the volume slider in the music dock or video player to see the percentage. Each mouse wheel notch changes the volume by 1%. Scrolling keeps a muted player silent.
+- **Find in queue** · Press `Ctrl+F` to filter by title, artist, or album. Track numbers and playback order stay the same. Use `↑` and `↓` to choose a match, `Enter` to play it, or `Esc` to clear the filter.
+- **Share a moment** · Paste a YouTube or YouTube Music link into `Ctrl+K`, choose music or video, and press `Enter`. A link ending in `?t=1m23s` starts at 1 minute 23 seconds. The YouTube search field also accepts timestamped links. Press `Ctrl+Shift+C` to copy a link to the current moment in a streamed track or video.
 - **Search** · Press `Ctrl+K` or `/`. Songs and videos appear as each service responds. Your selection stays on the same item when more results arrive. Filter by Songs, Videos, or Playlists, or use the buttons on a song to play it next or add it to the end of the queue.
 - **Windows output** · Opt-in, event-driven WASAPI Exclusive (`IAudioClient`) with automatic WASAPI Shared fallback when unavailable or busy.
 - **Device switcher** · Change the audio output live while the app is running.
@@ -316,7 +319,9 @@ The first command builds both axes. The second builds Music only.
 | --- | --- |
 | `Space` | Play / Pause (Cinema-scoped when on YouTube axis) |
 | `Ctrl+K` or `/` | Command Palette |
-| `Ctrl+Shift+G` | Cycle glass mode (Off → Clear Glass → Dark Glass) |
+| `Ctrl+F` | Find in queue |
+| `Ctrl+Shift+G` | Cycle glass mode (Standard → Clear Glass → Dark Glass) |
+| `Ctrl+Shift+C` | Copy link at current playback time |
 | `Ctrl+J` / `Cmd+J` | Toggle AI Copilot Drawer |
 | `M` | Mute |
 | `Shift+M` | Continue listening in Music |
