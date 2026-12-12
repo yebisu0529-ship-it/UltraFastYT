@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior,
+    Anchor, Background, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, PaintQuad, ParentElement, Pixels, StatefulInteractiveElement, Styled,
     StyledImage, Window, anchored, canvas, deferred, div, fill, img, linear_color_stop,
@@ -9,19 +9,20 @@ use gpui::{
 };
 use gpui_component::tooltip::Tooltip;
 use rytm_core::{
-    AppAxis, PlaybackSnapshot, PlaybackStatus, RepeatMode, SponsorSegment, Track, WaveformFxMode,
-    WaveformSectionKind,
+    AppAxis, GlassMode, PlaybackSnapshot, PlaybackStatus, RepeatMode, SponsorSegment, Track,
+    WaveformFxMode, WaveformSectionKind,
 };
 use rytm_server::EnqueueRequest;
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{SHORTCUT_CONTEXT, loading, waveform},
+    glass::{self, Surface},
     http_client::sized_cover_url,
     i18n::{Locale, Text},
     icons::{IconName, icon},
     state::{IndexedWaveform, MusicView, PlaybackCommand},
-    theme::{RytmThemePalette, mix_accent},
+    theme::{RytmThemePalette, control_fills, glow, mix_accent, selected_fill},
 };
 
 pub(crate) fn next_queued_track(pb: &PlaybackSnapshot) -> Option<&Track> {
@@ -1039,13 +1040,12 @@ pub fn render(
 ) -> impl IntoElement {
     let scale = window.scale_factor();
     let palette = current_palette(app);
+    let glass_mode = app.store.config.glass_mode;
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
     let bg_elevated = rgb(palette.elevated);
-    let bg_panel = rgb(palette.panel);
-    let bg_well = rgb(palette.well);
-    let bg_hover = rgb(palette.hover);
+    let (bg_panel, bg_well, bg_hover) = control_fills(&palette, glass_mode);
     let border = rgb(palette.border);
     let border_strong = rgb(palette.border_strong);
     let fg = rgb(palette.foreground);
@@ -1226,7 +1226,7 @@ pub fn render(
                 .cursor_pointer()
                 .text_color(if is_liked { accent } else { fg_muted })
                 .bg(if is_liked {
-                    accent.alpha(0.14)
+                    selected_fill(accent, glass_mode, 0.14)
                 } else {
                     gpui::transparent_black().into()
                 })
@@ -1266,7 +1266,7 @@ pub fn render(
                     .border_1()
                     .border_color(if in_video { accent } else { border })
                     .bg(if in_video {
-                        accent.alpha(0.16)
+                        selected_fill(accent, glass_mode, 0.16)
                     } else {
                         bg_panel
                     })
@@ -1326,7 +1326,7 @@ pub fn render(
                         .cursor_pointer()
                         .text_color(if shuffle { accent } else { fg_muted })
                         .bg(if shuffle {
-                            accent.alpha(0.14)
+                            selected_fill(accent, glass_mode, 0.14)
                         } else {
                             gpui::transparent_black().into()
                         })
@@ -1405,6 +1405,11 @@ pub fn render(
                                 ))
                                 .text_color(on_accent)
                                 .shadow_sm()
+                                .when(glass_mode != GlassMode::Off, |orb| {
+                                    orb.shadow(glow(accent, 0.6, 16.0))
+                                        .border_1()
+                                        .border_color(glass::edge(glass_mode))
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1480,7 +1485,7 @@ pub fn render(
                             fg_muted
                         })
                         .bg(if repeat != RepeatMode::Off {
-                            accent.alpha(0.14)
+                            selected_fill(accent, glass_mode, 0.14)
                         } else {
                             gpui::transparent_black().into()
                         })
@@ -1716,7 +1721,7 @@ pub fn render(
                     border
                 })
                 .bg(if speed_open || (rate - 1.0).abs() > 0.01 {
-                    accent.alpha(0.14)
+                    selected_fill(accent, glass_mode, 0.14)
                 } else {
                     bg_panel
                 })
@@ -1797,7 +1802,7 @@ pub fn render(
                                                             border
                                                         })
                                                         .bg(if active {
-                                                            accent.alpha(0.18)
+                                                            selected_fill(accent, glass_mode, 0.18)
                                                         } else {
                                                             bg_panel
                                                         })
@@ -1906,7 +1911,7 @@ pub fn render(
                     border
                 })
                 .bg(if sleep_open || sleep_timer.active {
-                    accent.alpha(0.14)
+                    selected_fill(accent, glass_mode, 0.14)
                 } else {
                     bg_panel
                 })
@@ -1997,7 +2002,7 @@ pub fn render(
                                                 .text_xs()
                                                 .text_color(if active { accent } else { fg_sec })
                                                 .bg(if active {
-                                                    accent.alpha(0.14)
+                                                    selected_fill(accent, glass_mode, 0.14)
                                                 } else {
                                                     gpui::transparent_black().into()
                                                 })
@@ -2057,7 +2062,7 @@ pub fn render(
                 .cursor_pointer()
                 .text_color(if stage_active { accent } else { fg_sec })
                 .bg(if stage_active {
-                    accent.alpha(0.16)
+                    selected_fill(accent, glass_mode, 0.16)
                 } else {
                     gpui::transparent_black().into()
                 })
@@ -2080,7 +2085,7 @@ pub fn render(
                 .cursor_pointer()
                 .text_color(if eq_active { accent } else { fg_sec })
                 .bg(if eq_active {
-                    accent.alpha(0.16)
+                    selected_fill(accent, glass_mode, 0.16)
                 } else {
                     gpui::transparent_black().into()
                 })
@@ -2103,7 +2108,7 @@ pub fn render(
                 .cursor_pointer()
                 .text_color(if queue_active { accent } else { fg_sec })
                 .bg(if queue_active {
-                    accent.alpha(0.16)
+                    selected_fill(accent, glass_mode, 0.16)
                 } else {
                     gpui::transparent_black().into()
                 })
@@ -2139,14 +2144,23 @@ pub fn render(
         )
         .child(render_volume_canvas(app, &palette, cx));
 
+    let (root_bg, root_edge) = if glass_mode == GlassMode::Off {
+        (Background::from(bg_elevated.alpha(0.94)), border)
+    } else {
+        (
+            glass::surface(&palette, glass_mode, Surface::Chrome),
+            glass::edge(glass_mode),
+        )
+    };
+
     div()
         .h(px(72.0))
         .w_full()
         .flex_none()
         .px_4()
-        .bg(bg_elevated.alpha(0.94))
+        .bg(root_bg)
         .border_t_1()
-        .border_color(border)
+        .border_color(root_edge)
         .flex()
         .items_center()
         .justify_between()

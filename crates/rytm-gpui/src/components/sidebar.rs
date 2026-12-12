@@ -1,16 +1,18 @@
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, Background, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
-use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode, WaveformSectionKind};
+use rytm_core::{AppAxis, GlassMode, PlaybackStatus, WaveformFxMode, WaveformSectionKind};
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{SHORTCUT_CONTEXT, waveform},
+    glass::{self, Surface},
     i18n::{Locale, Text},
     icons::{IconName, icon},
     state::{IndexedWaveform, LibraryTab, MusicView, WaveformFrameSample, YtView},
-    theme::RytmThemePalette,
+    theme::{RytmThemePalette, control_fills, glow, selected_fill},
 };
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
@@ -168,14 +170,26 @@ fn nav_item(
     action: ControlAction,
     trailing: Option<AnyElement>,
     palette: &RytmThemePalette,
+    glass_mode: GlassMode,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let accent = rgb(palette.accent);
+    let accent2 = rgb(palette.secondary_accent);
     let fg = rgb(palette.foreground);
     let fg_sec = rgb(palette.secondary_text);
     let fg_muted = rgb(palette.muted_text);
     let bg_hover = rgb(palette.hover);
     let radius = px(palette.radius.max(5) as f32);
+    let glass_on = glass_mode != GlassMode::Off;
+    let selected_bg = if glass_on {
+        linear_gradient(
+            100.0,
+            linear_color_stop(selected_fill(accent, glass_mode, 0.14), 0.0),
+            linear_color_stop(accent2.alpha(0.08), 1.0),
+        )
+    } else {
+        Background::from(accent.alpha(0.14))
+    };
 
     div()
         .id(id)
@@ -188,8 +202,13 @@ fn nav_item(
         .items_center()
         .gap_2p5()
         .cursor_pointer()
+        .when(glass_on, |el| {
+            el.border_1()
+                .border_color(accent.alpha(if active { 0.55 } else { 0.0 }))
+        })
+        .when(glass_on && active, |el| el.shadow(glow(accent, 0.32, 10.0)))
         .when(active, |el| {
-            el.bg(accent.alpha(0.14))
+            el.bg(selected_bg)
                 .text_color(fg)
                 .font_weight(FontWeight::SEMIBOLD)
         })
@@ -229,12 +248,11 @@ pub fn render(
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
     let palette = current_palette(app);
+    let glass_mode = app.store.config.glass_mode;
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let bg_elevated = rgb(palette.elevated);
-    let bg_panel = rgb(palette.panel);
-    let bg_well = rgb(palette.well);
-    let bg_hover = rgb(palette.hover);
+    let (bg_panel, bg_well, bg_hover) = control_fills(&palette, glass_mode);
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
     let fg_sec = rgb(palette.secondary_text);
@@ -294,6 +312,7 @@ pub fn render(
                             ControlAction::Music(MusicView::Home),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -304,6 +323,7 @@ pub fn render(
                             ControlAction::Music(MusicView::Explore),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -314,6 +334,7 @@ pub fn render(
                             ControlAction::Music(MusicView::Discover),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         )),
                 )
@@ -331,6 +352,7 @@ pub fn render(
                             ControlAction::Music(MusicView::Stage),
                             stage_trailing,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -341,6 +363,7 @@ pub fn render(
                             ControlAction::Music(MusicView::Eq),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         )),
                 )
@@ -358,6 +381,7 @@ pub fn render(
                             ControlAction::LibraryTab(LibraryTab::Liked),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -368,6 +392,7 @@ pub fn render(
                             ControlAction::LibraryTab(LibraryTab::Playlists),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -378,6 +403,7 @@ pub fn render(
                             ControlAction::LibraryTab(LibraryTab::History),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -388,6 +414,7 @@ pub fn render(
                             ControlAction::LibraryTab(LibraryTab::Stats),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         )),
                 )
@@ -413,6 +440,7 @@ pub fn render(
                             ControlAction::LibraryTab(LibraryTab::CloudLiked),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -424,6 +452,7 @@ pub fn render(
                             ControlAction::LibraryTab(LibraryTab::CloudPlaylists),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         ))
                         .child(nav_item(
@@ -434,6 +463,7 @@ pub fn render(
                             ControlAction::LibraryTab(LibraryTab::CloudHistory),
                             None,
                             &palette,
+                            glass_mode,
                             cx,
                         )),
                 ),
@@ -451,6 +481,7 @@ pub fn render(
                         ControlAction::YouTube(YtView::Home),
                         None,
                         &palette,
+                        glass_mode,
                         cx,
                     ))
                     .child(nav_item(
@@ -461,6 +492,7 @@ pub fn render(
                         ControlAction::YouTube(YtView::Subscriptions),
                         None,
                         &palette,
+                        glass_mode,
                         cx,
                     ))
                     .child(nav_item(
@@ -471,6 +503,7 @@ pub fn render(
                         ControlAction::YouTube(YtView::WatchLater),
                         None,
                         &palette,
+                        glass_mode,
                         cx,
                     ))
                     .child(nav_item(
@@ -481,6 +514,7 @@ pub fn render(
                         ControlAction::YouTube(YtView::Cinema),
                         None,
                         &palette,
+                        glass_mode,
                         cx,
                     ))
                     .child(nav_item(
@@ -491,6 +525,7 @@ pub fn render(
                         ControlAction::YouTube(YtView::Search),
                         None,
                         &palette,
+                        glass_mode,
                         cx,
                     )),
             ),
@@ -898,15 +933,24 @@ pub fn render(
         )
     });
 
+    let (root_bg, root_edge) = if glass_mode == GlassMode::Off {
+        (Background::from(bg_elevated), border)
+    } else {
+        (
+            glass::surface(&palette, glass_mode, Surface::Chrome),
+            glass::edge(glass_mode),
+        )
+    };
+
     div()
         .w(px(SIDEBAR_WIDTH))
         .h_full()
         .flex_none()
         .flex()
         .flex_col()
-        .bg(bg_elevated)
+        .bg(root_bg)
         .border_r_1()
-        .border_color(border)
+        .border_color(root_edge)
         .child(nav_scroll)
         .when_some(tempo_badge_row, |col, row| col.child(row))
         .child(telemetry_footer)

@@ -22,7 +22,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use rytm_core::{
-    AppAxis, LyricLine, LyricWord, LyricsBundle, PlaybackStatus, Track, WaveformFxMode,
+    AppAxis, GlassMode, LyricLine, LyricWord, LyricsBundle, PlaybackStatus, Track, WaveformFxMode,
     WaveformSectionKind,
 };
 
@@ -30,6 +30,7 @@ use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
     components::{loading, motion, waveform},
+    glass::{Surface, glass_bevel, glass_mode, glass_plate},
     i18n::Text,
     icons::{IconName, icon},
     state::{
@@ -75,6 +76,7 @@ pub fn render(
     let track = app.store.playback.current_track.clone();
     load_lyrics(app, track.as_ref(), cx);
     let p = active_palette(app);
+    let glass = glass_mode(app);
     let scale_factor = window.scale_factor();
     let art = track.as_ref().and_then(|track| {
         crate::http_client::sized_cover_url(&track.thumbnail_url, 120.0, scale_factor)
@@ -190,9 +192,15 @@ pub fn render(
             .min_h_0()
             .gap_3()
             .p_3()
-            .bg(rgb(p.panel).alpha(0.88))
             .border_1()
-            .border_color(rgb(p.border))
+            .map(|panel| match glass {
+                Some(mode) => {
+                    glass_plate(panel, mode, &p, Surface::Card).shadow(glass_bevel(mode).to_vec())
+                }
+                None => panel
+                    .bg(rgb(p.panel).alpha(0.88))
+                    .border_color(rgb(p.border)),
+            })
             .rounded(px(f32::from(p.radius_large)))
             .w(px(280.0))
             .flex_none()
@@ -229,11 +237,17 @@ pub fn render(
             .justify_center()
             .child(main_inner)
     };
+    let art_alpha = if p.dark { 0.12 } else { 0.06 };
+    let (art_alpha, ambient) = match glass {
+        Some(GlassMode::Clear) => (art_alpha * 0.5, 0.15),
+        Some(GlassMode::Dark) => (art_alpha * 0.5, 0.4),
+        _ => (art_alpha, 1.0),
+    };
     div()
         .relative()
         .size_full()
         .overflow_hidden()
-        .bg(rgb(p.canvas))
+        .when(glass.is_none(), |view| view.bg(rgb(p.canvas)))
         .text_color(rgb(p.foreground))
         .when_some(art.filter(|_| !full_kinetic_focus), |view, art| {
             view.child(
@@ -242,7 +256,7 @@ pub fn render(
                     .inset_0()
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .opacity(if p.dark { 0.12 } else { 0.06 }),
+                    .opacity(art_alpha),
             )
         })
         .when(!full_kinetic_focus, |view| {
@@ -250,7 +264,7 @@ pub fn render(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        paint_ambient(bounds, primary, secondary, luminous, window);
+                        paint_ambient(bounds, primary, secondary, luminous, ambient, window);
                     },
                 )
                 .absolute()
@@ -362,6 +376,7 @@ fn render_track(
         track_scroll,
     } = layout;
     let p = active_palette(app);
+    let glass = glass_mode(app);
     let cover_flow = crate::components::cover_flow::render(
         app, window, cx, luminous, hero_col_w, pane_h, stacked,
     );
@@ -595,7 +610,10 @@ fn render_track(
                             .max_w_full()
                             .truncate()
                             .rounded_full()
-                            .bg(rgb(p.panel))
+                            .map(|pill| match glass {
+                                Some(mode) => glass_plate(pill, mode, &p, Surface::Card).border_1(),
+                                None => pill.bg(rgb(p.panel)),
+                            })
                             .text_color(rgb(p.secondary_text))
                             .text_size(px(11.0))
                             .line_height(px(15.0))
@@ -2102,6 +2120,7 @@ fn render_song_arc(
     let store = &app.store;
     let track = store.playback.current_track.as_ref()?;
     let p = active_palette(app);
+    let glass = glass_mode(app);
     let ja = store.t("en", "ja") == "ja";
     let reduce_motion = cx.reduce_motion();
     let is_playing = store.playback.status == PlaybackStatus::Playing;
@@ -2465,8 +2484,10 @@ fn render_song_arc(
                 .py(px(6.0))
                 .rounded(px(9.0))
                 .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.well).alpha(0.76))
+                .map(|arc| match glass {
+                    Some(mode) => glass_plate(arc, mode, &p, Surface::Card),
+                    None => arc.border_color(rgb(p.border)).bg(rgb(p.well).alpha(0.76)),
+                })
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -2802,6 +2823,7 @@ fn lyrics_panel(
     p: &RytmThemePalette,
     layout: LyricsRenderLayout,
     is_kinetic: bool,
+    glass: Option<GlassMode>,
     toolbar: AnyElement,
     body: AnyElement,
     overlay: Option<AnyElement>,
@@ -2825,8 +2847,14 @@ fn lyrics_panel(
         })
         .rounded(px(f32::from(p.radius_large).max(10.0)))
         .border_1()
-        .border_color(rgb(p.border).alpha(if is_kinetic { 0.35 } else { 0.8 }))
-        .bg(rgb(p.panel).alpha(if is_kinetic { 0.42 } else { 0.78 }))
+        .map(|panel| match glass {
+            Some(mode) => {
+                glass_plate(panel, mode, p, Surface::Card).shadow(glass_bevel(mode).to_vec())
+            }
+            None => panel
+                .border_color(rgb(p.border).alpha(if is_kinetic { 0.35 } else { 0.8 }))
+                .bg(rgb(p.panel).alpha(if is_kinetic { 0.42 } else { 0.78 })),
+        })
         .child(toolbar)
         .child(
             div()
@@ -3530,7 +3558,7 @@ fn render_lyrics(
                 .child(toolbar)
                 .into_any_element();
         }
-        return lyrics_panel(&p, layout, true, toolbar, body, None);
+        return lyrics_panel(&p, layout, true, None, toolbar, body, None);
     }
 
     let list_h =
@@ -4014,6 +4042,7 @@ fn render_lyrics(
         &p,
         layout,
         false,
+        glass_mode(app),
         toolbar,
         lines.into_any_element(),
         resume_sync.map(IntoElement::into_any_element),
@@ -4460,11 +4489,16 @@ fn paint_ambient(
     primary: Hsla,
     secondary: Hsla,
     luminous: Hsla,
+    strength: f32,
     window: &mut Window,
 ) {
     window.paint_quad(fill(
         bounds,
-        gradient(125.0, primary.opacity(0.58), secondary.opacity(0.68)),
+        gradient(
+            125.0,
+            primary.opacity(0.58 * strength),
+            secondary.opacity(0.68 * strength),
+        ),
     ));
     let diameter = bounds.size.width.max(bounds.size.height) * 0.82;
     for (x, y, color) in [(0.18, 0.16, luminous), (0.84, 0.75, secondary)] {
@@ -4480,7 +4514,7 @@ fn paint_ambient(
                         center - point(radius, radius),
                         size(radius * 2.0, radius * 2.0),
                     ),
-                    color.opacity(0.023),
+                    color.opacity(0.023 * strength),
                 )
                 .corner_radii(radius),
             );

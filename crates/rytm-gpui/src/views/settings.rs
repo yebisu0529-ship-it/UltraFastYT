@@ -15,10 +15,16 @@ use rytm_core::{AppConfig, WaveformFxMode};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
+    components::titlebar::{GlassPicker, glass_section},
     i18n::Text,
     state::{MusicView, SettingsTab},
     theme::THEME_REGISTRY,
 };
+
+const APPEARANCE_TITLE: (&str, &str) = ("Appearance", "外観");
+const THEMES_CAPTION: (&str, &str) = ("Themes", "テーマ");
+const SETTINGS_GLASS_ID: &str = "settings-glass";
+const GLASS_PICKER_MAX_WIDTH: f32 = 460.0;
 
 pub(super) const WAVEFORM_FX_OPTIONS: [(WaveformFxMode, &str, &str, &str); 3] = [
     (
@@ -56,7 +62,7 @@ pub(super) const fn waveform_fx_mode_labels(mode: WaveformFxMode) -> (&'static s
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
 
-static CONFIG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static CONFIG_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) fn change_config(
     app: &UltraFastApp,
@@ -421,6 +427,33 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
                     change_config(app, cx, move |config| config.theme = id.into())
                 }))
         }));
+    let appearance = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().max_w(px(GLASS_PICKER_MAX_WIDTH)).child(glass_section(
+            &GlassPicker {
+                id_prefix: SETTINGS_GLASS_ID,
+                current: app.store.config.glass_mode,
+                palette: &app.active_palette(),
+                stock: current,
+                locale,
+            },
+            cx,
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(app.store.t(THEMES_CAPTION.0, THEMES_CAPTION.1)),
+                )
+                .child(themes),
+        );
     let custom = &app.store.config.custom_theme;
     let wallpaper_controls = div().flex().flex_col().gap_3()
         .child(toggle("custom-theme", app.store.t("Enable custom theme", "カスタムテーマを有効にする"), custom.enabled, app, cx, |c| c.custom_theme.enabled = !c.custom_theme.enabled))
@@ -462,7 +495,11 @@ fn general(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> D
         .flex()
         .flex_col()
         .gap_4()
-        .child(group(app.store.t("Themes", "テーマ"), themes, cx))
+        .child(group(
+            app.store.t(APPEARANCE_TITLE.0, APPEARANCE_TITLE.1),
+            appearance,
+            cx,
+        ))
         .child(group(
             app.store.t("Interface", "インターフェース"),
             div()
@@ -1318,5 +1355,20 @@ mod tests {
         }
         assert!(WAVEFORM_FX_REDUCE_MOTION_NOTE.0.contains("Reduce Motion"));
         assert!(WAVEFORM_FX_REDUCE_MOTION_NOTE.1.contains("静止波形"));
+    }
+
+    #[test]
+    fn appearance_section_is_bilingual_and_offers_every_glass_mode() {
+        use crate::components::titlebar::{TITLEBAR_GLASS_ID, glass_labels};
+
+        assert_eq!(APPEARANCE_TITLE, ("Appearance", "外観"));
+        for (en, ja) in [APPEARANCE_TITLE, THEMES_CAPTION] {
+            assert!(!en.is_empty() && !ja.is_empty() && en != ja);
+        }
+        for mode in rytm_core::GlassMode::ALL {
+            let (en, ja) = glass_labels(mode);
+            assert!(!en.is_empty() && !ja.is_empty() && en != ja);
+        }
+        assert_ne!(SETTINGS_GLASS_ID, TITLEBAR_GLASS_ID);
     }
 }

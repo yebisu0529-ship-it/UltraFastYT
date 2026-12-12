@@ -87,6 +87,10 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
         };
         rows.push(row);
     }
+    rows.push((
+        store.t("Cycle glass mode", "ガラスモード切替"),
+        "Ctrl+Shift+G",
+    ));
     let muted = cx.theme().muted;
     div()
         .flex()

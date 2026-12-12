@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
+    glass::{Surface, cast, glass_bevel, glass_mode, glass_plate},
     i18n::Text,
     icons::{IconName, icon},
     state::{AppStore, LibraryTab, MusicView},
@@ -1065,6 +1066,8 @@ fn search_view(
     let paste_target = cx.entity().downgrade();
     let key_input = input.clone();
     let border = cx.theme().border;
+    let palette = app.active_palette();
+    let glass = glass_mode(app).filter(|_| inline);
     let scroll_key = if inline {
         "inline-search-scroll"
     } else {
@@ -1080,6 +1083,7 @@ fn search_view(
         .min_h_0()
         .flex()
         .flex_col()
+        .when(glass.is_some(), |view| view.p_4().gap_3())
         .on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, _, cx| {
             let modifiers = event.keystroke.modifiers;
             if !show_input
@@ -1113,8 +1117,13 @@ fn search_view(
                     .items_center()
                     .gap_2()
                     .p_3()
-                    .border_b_1()
-                    .border_color(border)
+                    .map(|header| match glass {
+                        Some(mode) => glass_plate(header, mode, &palette, Surface::Chrome)
+                            .rounded_xl()
+                            .border_1()
+                            .shadow(glass_bevel(mode).to_vec()),
+                        None => header.border_b_1().border_color(border),
+                    })
                     .child(
                         div().flex_1().child(
                             Input::new(input)
@@ -1163,7 +1172,22 @@ fn search_view(
                 .is_none(),
             |view| view.child(filters(app, cx)),
         )
-        .child(results(app, &scroll, show_input, cx))
+        .child(match glass {
+            Some(mode) => {
+                let frame = div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .rounded_xl()
+                    .border_1();
+                glass_plate(frame, mode, &palette, Surface::Overlay)
+                    .overflow_hidden()
+                    .child(results(app, &scroll, show_input, cx))
+                    .into_any_element()
+            }
+            None => results(app, &scroll, show_input, cx).into_any_element(),
+        })
 }
 
 pub fn render(
@@ -1183,6 +1207,8 @@ pub fn render(
     }
     let surface = super::settings::panel_surface(app, cx);
     let border = cx.theme().border;
+    let palette = app.active_palette();
+    let glass = glass_mode(app);
     div()
         .absolute()
         .inset_0()
@@ -1202,8 +1228,14 @@ pub fn render(
                 .min_h_0()
                 .rounded_xl()
                 .border_1()
-                .border_color(border)
-                .bg(surface)
+                .map(|panel| match glass {
+                    Some(mode) => {
+                        let mut shadows = vec![cast(gpui::black(), 0.4, 24.0, 60.0, -16.0)];
+                        shadows.extend(glass_bevel(mode));
+                        glass_plate(panel, mode, &palette, Surface::Overlay).shadow(shadows)
+                    }
+                    None => panel.border_color(border).bg(surface),
+                })
                 .overflow_hidden()
                 .child(search_view(app, &input, false, window, cx)),
         )

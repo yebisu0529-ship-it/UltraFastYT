@@ -399,6 +399,7 @@ pub struct UltraFastApp {
     pub(crate) queue_scroll: gpui::UniformListScrollHandle,
     pub(crate) queue_scroll_target: Option<usize>,
     wallpaper: Option<Arc<RenderImage>>,
+    pub(crate) glass: crate::glass::Backdrop,
     wallpaper_task: Option<gpui::Task<()>>,
     placement_save_task: Option<gpui::Task<()>>,
     last_dwm_dark: Option<bool>,
@@ -651,6 +652,7 @@ impl UltraFastApp {
             queue_scroll: gpui::UniformListScrollHandle::new(),
             queue_scroll_target: None,
             wallpaper: None,
+            glass: crate::glass::Backdrop::default(),
             wallpaper_task: None,
             placement_save_task: None,
             last_dwm_dark: None,
@@ -700,6 +702,7 @@ impl UltraFastApp {
         })
         .detach();
         cx.on_release(|app, cx| {
+            app.glass.clear(cx);
             if let Some(old) = app.wallpaper.take() {
                 cx.drop_image(old, None);
             }
@@ -789,6 +792,9 @@ impl UltraFastApp {
                             let ticker = app.visual_ticker_state(cx.reduce_motion());
 
                             if ticker.visible && ticker.music_axis && ticker.playing {
+                                if crate::glass::glass_mode(app).is_some() {
+                                    app.glass.advance(dt, ticker.effective_fx);
+                                }
                                 app.store.step_spectrum_smoothing(dt);
                                 app.store.step_waveform_frame(dt, ticker.reduce_motion);
                             } else if !ticker.playing
@@ -1504,6 +1510,7 @@ impl UltraFastApp {
 
     pub(crate) fn hibernate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hibernated = true;
+        self.glass.clear(cx);
         self.video_engine.stop(Some(window));
         self.last_ui_controls = None;
         self.store.spectrum_peaks = [0.0; 64];
@@ -1675,7 +1682,22 @@ impl UltraFastApp {
         {
             return;
         }
-        if mods.alt || mods.platform || mods.function || (mods.control && mods.shift) {
+        if mods.alt || mods.platform || mods.function {
+            return;
+        }
+        if mods.control && mods.shift {
+            if key.key.eq_ignore_ascii_case("g") {
+                if !event.is_held {
+                    use rytm_core::GlassMode;
+                    let next = match self.store.config.glass_mode {
+                        GlassMode::Off => GlassMode::Clear,
+                        GlassMode::Clear => GlassMode::Dark,
+                        GlassMode::Dark => GlassMode::Off,
+                    };
+                    titlebar::set_glass_mode(self, next, cx);
+                }
+                cx.stop_propagation();
+            }
             return;
         }
         let (key_name, modifier) = if key.key_char.as_deref() == Some("?") && !mods.control {
@@ -1737,6 +1759,10 @@ impl UltraFastApp {
         match signal {
             GpuiSignal::Window(action) => self.window_action(action, window, cx),
             GpuiSignal::ConfigChanged(config) => {
+                // Dropping a replacement file can leave the source set to "local".
+                if self.store.config.custom_theme == config.custom_theme {
+                    self.refresh_wallpaper(cx);
+                }
                 self.apply_config(*config, cx);
             }
         }
@@ -1793,6 +1819,7 @@ impl UltraFastApp {
                 self.last_ui_controls = None;
                 set_topmost(window, self.store.mini_mode);
                 self.set_overlay(None);
+                self.window_focus.focus(window, cx);
                 self.window_action(WindowAction::Show, window, cx);
             }
             WindowAction::ToggleFullscreen => {
@@ -2089,6 +2116,7 @@ impl UltraFastApp {
 
     pub fn apply_config(&mut self, config: rytm_core::AppConfig, cx: &mut Context<Self>) {
         let locale = self.store.locale;
+        let wallpaper_changed = self.store.config.custom_theme != config.custom_theme;
         self.store.set_config(config);
         if self.store.locale != locale {
             self.refresh_search_labels = true;
@@ -2100,7 +2128,9 @@ impl UltraFastApp {
             self.store.clear_waveform_transients();
         }
         self.sync_theme(cx);
-        self.refresh_wallpaper(cx);
+        if wallpaper_changed {
+            self.refresh_wallpaper(cx);
+        }
     }
 
     fn refresh_wallpaper(&mut self, cx: &mut Context<Self>) {
@@ -2187,12 +2217,32 @@ impl Render for UltraFastApp {
         if window_hidden {
             self.video_engine.stop(Some(window));
         }
+        let mode = self.store.config.glass_mode;
+        let show_glass = !window_hidden && crate::glass::glass_mode(self).is_some();
+        if show_glass || mode == rytm_core::GlassMode::Off {
+            self.glass.set_mode(mode, cx);
+        }
+        let reading_surface = show_glass
+            && match self.store.axis {
+                AppAxis::YouTube => self.watching_video(),
+                AppAxis::Music => matches!(
+                    self.store.music_view,
+                    MusicView::Library | MusicView::Eq | MusicView::Explore | MusicView::Discover
+                ),
+            };
         let mut shell = div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .image_cache(self.artwork_cache.clone())
+            .when(show_glass, |shell| {
+                shell.child(self.glass.render(
+                    &self.store,
+                    &self.applied_palette,
+                    cx.reduce_motion(),
+                ))
+            })
             .track_focus(&self.window_focus)
             .text_color(cx.theme().foreground)
             .on_key_down(cx.listener(Self::key_down))
@@ -2230,12 +2280,16 @@ impl Render for UltraFastApp {
                                     .inset_0()
                                     .size_full()
                                     .object_fit(fit)
-                                    .opacity(finite_clamped_alpha(
-                                        self.store.config.custom_theme.wallpaper_alpha,
-                                        0.0,
-                                        1.0,
-                                        rytm_core::CustomThemeConfig::default().wallpaper_alpha,
-                                    )),
+                                    .opacity(
+                                        (if show_glass { 0.24 } else { 1.0 })
+                                            * finite_clamped_alpha(
+                                                self.store.config.custom_theme.wallpaper_alpha,
+                                                0.0,
+                                                1.0,
+                                                rytm_core::CustomThemeConfig::default()
+                                                    .wallpaper_alpha,
+                                            ),
+                                    ),
                             )
                         })
                         .when(self.show_sidebar(), |view| {
@@ -2250,6 +2304,9 @@ impl Render for UltraFastApp {
                                 .min_w_0()
                                 .min_h_0()
                                 .h_full()
+                                .when(reading_surface, |view| {
+                                    view.bg(gpui::rgb(self.applied_palette.canvas).alpha(0.56))
+                                })
                                 .child(main),
                         )
                         .when_some(copilot_drawer, |view, drawer| view.child(drawer)),
@@ -2260,6 +2317,20 @@ impl Render for UltraFastApp {
                 );
         }
         if let Some(overlay) = self.overlay() {
+            let panel_style = |cx: &gpui::App| -> (gpui::Hsla, gpui::Background) {
+                if mode.is_glass() {
+                    (
+                        crate::glass::edge(mode).into(),
+                        crate::glass::surface(
+                            &self.applied_palette,
+                            mode,
+                            crate::glass::Surface::Overlay,
+                        ),
+                    )
+                } else {
+                    (cx.theme().border, cx.theme().popover.into())
+                }
+            };
             match overlay {
                 Overlay::Copilot => {
                     if self.store.mini_mode {
@@ -2276,11 +2347,11 @@ impl Render for UltraFastApp {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
                     let body = views::shortcuts(self, cx).into_any_element();
                     let shortcut_title = self.store.tr(Text::Shortcuts);
-                    let border_c = cx.theme().border;
-                    let popover_c = cx.theme().popover;
+                    let (border_c, popover_c) = panel_style(cx);
                     shell = shell.child(
                         div()
                             .id("shortcuts-backdrop")
+                            .occlude()
                             .absolute()
                             .inset_0()
                             .flex()
@@ -2328,13 +2399,13 @@ impl Render for UltraFastApp {
                 Overlay::Queue => {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
                     let queue_title = views::stage::queue_heading(self, cx);
-                    let border_c = cx.theme().border;
-                    let popover_c = cx.theme().popover;
+                    let (border_c, popover_c) = panel_style(cx);
                     let queue_body =
                         views::stage::render_queue_drawer(self, window, cx).into_any_element();
                     shell = shell.child(
                         div()
                             .id("queue-backdrop")
+                            .occlude()
                             .absolute()
                             .inset_0()
                             .flex()

@@ -5,16 +5,22 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
-use rytm_core::{AppAxis, MusicHomeData, MusicShelfPlaylist, PlaybackStatus, Track, VideoItem};
+use rytm_core::{
+    AppAxis, GlassMode, MusicHomeData, MusicShelfPlaylist, PlaybackStatus, Track, VideoItem,
+};
 use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{SHORTCUT_CONTEXT, loading},
+    glass::{
+        self, Surface, cast, glass_bevel, glass_flare, glass_hover, glass_mode, glass_plate,
+        jacket_shadow, plate,
+    },
     http_client::{sized_cover_url, video_thumb_url},
     icons::{IconName, icon},
     state::{MusicView, PlaybackCommand, YtView},
-    theme::{RytmThemePalette, mix_accent},
+    theme::{RytmThemePalette, mix_accent, selected_fill},
 };
 
 use super::library::{ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill};
@@ -95,10 +101,21 @@ fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
 
 fn format_duration(ms: u64) -> String {
     if ms == 0 {
-        return "--:--".to_string();
+        return String::new();
     }
     let total = ms / 1000;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn quick_pick_subtitle(artist: &str, ms: u64) -> String {
+    let artist = artist.trim();
+    if ms == 0 {
+        artist.to_owned()
+    } else if artist.is_empty() {
+        format_duration(ms)
+    } else {
+        format!("{artist} · {}", format_duration(ms))
+    }
 }
 
 fn fetch_home(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
@@ -281,12 +298,14 @@ fn render_quick_pick_row(
     active_pill: Option<ActiveTrackPill>,
     scale: f32,
     palette: &RytmThemePalette,
+    glass: Option<GlassMode>,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let is_current = active_pill.is_some();
     let accent = rgb(palette.accent);
     let bg_panel = rgb(palette.panel);
     let bg_well = rgb(palette.well);
+    let chip_hover = glass.map_or(bg_well, |_| bg_well.alpha(0.6));
     let bg_hover = rgb(palette.hover);
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
@@ -296,8 +315,7 @@ fn render_quick_pick_row(
     let art = sized_cover_url(&track.thumbnail_url, 40.0, scale);
     let liked = track.is_liked;
     let title = track.title.clone();
-    let artist = track.artist.clone();
-    let dur = format_duration(track.duration_ms);
+    let subtitle = quick_pick_subtitle(&track.artist, track.duration_ms);
     let track = Rc::new(track);
     let t_play = track.clone();
     let t_next = track.clone();
@@ -312,21 +330,40 @@ fn render_quick_pick_row(
         .px_2()
         .rounded(px(r_thumb))
         .border_1()
-        .border_color(if is_current {
-            accent.alpha(0.55)
-        } else {
-            border.alpha(0.55)
-        })
-        .bg(if is_current {
-            accent.alpha(0.12)
-        } else {
-            bg_panel.alpha(0.75)
+        .map(|row| match glass {
+            Some(mode) => {
+                let hover_bg = glass::surface(palette, mode, Surface::Card);
+                row.border_color(if is_current {
+                    accent.alpha(0.6)
+                } else {
+                    glass::edge(mode).alpha(0.0)
+                })
+                .when(is_current, |row| row.bg(selected_fill(accent, mode, 0.12)))
+                .hover(move |s| {
+                    if is_current {
+                        s
+                    } else {
+                        s.bg(hover_bg).border_color(glass::edge(mode))
+                    }
+                })
+            }
+            None => row
+                .border_color(if is_current {
+                    accent.alpha(0.55)
+                } else {
+                    border.alpha(0.55)
+                })
+                .bg(if is_current {
+                    accent.alpha(0.12)
+                } else {
+                    bg_panel.alpha(0.75)
+                })
+                .hover(|s| s.bg(bg_hover)),
         })
         .flex()
         .items_center()
         .gap_2p5()
         .cursor_pointer()
-        .hover(|s| s.bg(bg_hover))
         .on_click(cx.listener(move |app, _, _, cx| {
             play_track(app, (*t_play).clone(), cx);
         }))
@@ -351,6 +388,11 @@ fn render_quick_pick_row(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when_some(glass, |el, mode| {
+                    el.border_1()
+                        .border_color(glass::edge(mode))
+                        .shadow(jacket_shadow(mode))
+                })
                 .map(|el| {
                     if let Some(url) = art {
                         let w = palette.well;
@@ -390,7 +432,7 @@ fn render_quick_pick_row(
                         .line_height(px(16.0))
                         .text_color(fg_muted)
                         .truncate()
-                        .child(format!("{artist} · {dur}")),
+                        .child(subtitle),
                 ),
         )
         .when_some(active_pill, |row, pill| {
@@ -420,7 +462,7 @@ fn render_quick_pick_row(
                         .items_center()
                         .justify_center()
                         .text_color(fg_muted)
-                        .hover(|s| s.bg(bg_well).text_color(fg))
+                        .hover(move |s| s.bg(chip_hover).text_color(fg))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |app, _, _, cx| {
                             cx.stop_propagation();
@@ -438,7 +480,7 @@ fn render_quick_pick_row(
                         .items_center()
                         .justify_center()
                         .text_color(fg_muted)
-                        .hover(|s| s.bg(bg_well).text_color(fg))
+                        .hover(move |s| s.bg(chip_hover).text_color(fg))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |app, _, _, cx| {
                             cx.stop_propagation();
@@ -456,7 +498,7 @@ fn render_quick_pick_row(
                         .items_center()
                         .justify_center()
                         .text_color(if liked { accent } else { fg_muted })
-                        .hover(|s| s.bg(bg_well).text_color(accent))
+                        .hover(move |s| s.bg(chip_hover).text_color(accent))
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |app, _, _, cx| {
                             cx.stop_propagation();
@@ -473,6 +515,7 @@ fn render_track_card(
     active_pill: Option<ActiveTrackPill>,
     scale: f32,
     palette: &RytmThemePalette,
+    glass: Option<GlassMode>,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let is_current = active_pill.is_some();
@@ -506,23 +549,40 @@ fn render_track_card(
         .w(px(184.0))
         .p(px(10.0))
         .rounded(px(r_card))
-        .bg(bg_elevated)
         .border_1()
-        .border_color(if is_current {
-            accent.alpha(0.55)
-        } else {
-            border
+        .map(|card| match glass {
+            Some(mode) => card
+                .bg(glass::surface(palette, mode, Surface::Card))
+                .border_color(if is_current {
+                    accent.alpha(0.7)
+                } else {
+                    glass::edge(mode)
+                })
+                .when(is_current, |el| {
+                    el.shadow(vec![cast(accent, 0.34, 10.0, 28.0, -8.0)])
+                })
+                .hover(move |s| {
+                    s.border_color(accent.alpha(0.6))
+                        .shadow(glass_hover(mode, accent))
+                }),
+            None => card
+                .bg(bg_elevated)
+                .border_color(if is_current {
+                    accent.alpha(0.55)
+                } else {
+                    border
+                })
+                .when(is_current, |el| el.shadow(vec![card_hover_shadow(dark)]))
+                .hover(move |s| {
+                    s.bg(card_hover_bg)
+                        .border_color(border_strong)
+                        .shadow(vec![card_hover_shadow(dark)])
+                }),
         })
-        .when(is_current, |el| el.shadow(vec![card_hover_shadow(dark)]))
         .flex()
         .flex_col()
         .gap_2()
         .cursor_pointer()
-        .hover(move |s| {
-            s.bg(card_hover_bg)
-                .border_color(border_strong)
-                .shadow(vec![card_hover_shadow(dark)])
-        })
         .on_click(cx.listener(move |app, _, _, cx| {
             play_track(app, (*t_play).clone(), cx);
         }))
@@ -537,6 +597,11 @@ fn render_track_card(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when_some(glass, |el, mode| {
+                    el.border_1()
+                        .border_color(glass::edge(mode))
+                        .shadow(jacket_shadow(mode))
+                })
                 .map(|el| {
                     if let Some(url) = art {
                         let w = palette.well;
@@ -712,8 +777,10 @@ fn render_playlist_card(
     pl: MusicShelfPlaylist,
     scale: f32,
     palette: &RytmThemePalette,
+    glass: Option<GlassMode>,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let accent = rgb(palette.accent);
     let bg_elevated = rgb(palette.elevated);
     let card_hover_bg = rgb(mix_accent(palette.elevated, palette.hover, 0.5));
     let bg_well = rgb(palette.well);
@@ -733,18 +800,22 @@ fn render_playlist_card(
         .w(px(176.0))
         .p(px(10.0))
         .rounded(px(r_card))
-        .bg(bg_elevated)
         .border_1()
-        .border_color(border)
+        .map(|card| match glass {
+            Some(mode) => glass_plate(card, mode, palette, Surface::Card).hover(move |s| {
+                s.border_color(accent.alpha(0.6))
+                    .shadow(glass_hover(mode, accent))
+            }),
+            None => card.bg(bg_elevated).border_color(border).hover(move |s| {
+                s.bg(card_hover_bg)
+                    .border_color(border_strong)
+                    .shadow(vec![card_hover_shadow(dark)])
+            }),
+        })
         .flex()
         .flex_col()
         .gap_2()
         .cursor_pointer()
-        .hover(move |s| {
-            s.bg(card_hover_bg)
-                .border_color(border_strong)
-                .shadow(vec![card_hover_shadow(dark)])
-        })
         .on_click(cx.listener(move |app, _, _, cx| {
             play_playlist(app, pid.clone(), cx);
         }))
@@ -758,6 +829,11 @@ fn render_playlist_card(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when_some(glass, |el, mode| {
+                    el.border_1()
+                        .border_color(glass::edge(mode))
+                        .shadow(jacket_shadow(mode))
+                })
                 .map(|el| {
                     if let Some(url) = art {
                         let w = palette.well;
@@ -812,6 +888,8 @@ pub fn render(
 
     let scale = window.scale_factor();
     let palette = current_palette(app);
+    let glass = glass_mode(app);
+    let overlay = glass.map(|mode| glass::surface(&palette, mode, Surface::Overlay));
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
@@ -856,7 +934,13 @@ pub fn render(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_xl()
+                        .map(|title| {
+                            if glass.is_some() {
+                                title.text_size(px(26.0)).line_height(px(32.0))
+                            } else {
+                                title.text_xl()
+                            }
+                        })
                         .font_weight(FontWeight::BOLD)
                         .text_color(fg)
                         .child(app.store.t("Home", "ホーム")),
@@ -882,9 +966,8 @@ pub fn render(
                 .h(px(30.0))
                 .px_3()
                 .rounded(radius_sm)
-                .bg(bg_panel)
                 .border_1()
-                .border_color(border)
+                .map(|button| plate(button, glass, &palette, Surface::Card, bg_panel, border))
                 .flex()
                 .items_center()
                 .gap_1p5()
@@ -892,7 +975,10 @@ pub fn render(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg_sec)
                 .cursor_pointer()
-                .hover(|s| s.bg(bg_hover).text_color(fg))
+                .hover(move |s| match overlay {
+                    Some(frosted) => s.bg(frosted).text_color(fg),
+                    None => s.bg(bg_hover).text_color(fg),
+                })
                 .on_click(cx.listener(|app, _, _, cx| {
                     if !app.store.home_loading {
                         fetch_home(app, cx);
@@ -951,9 +1037,8 @@ pub fn render(
                     .w_full()
                     .p_4()
                     .rounded(radius_lg)
-                    .bg(bg_elevated)
                     .border_1()
-                    .border_color(border)
+                    .map(|panel| plate(panel, glass, &palette, Surface::Card, bg_elevated, border))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -979,9 +1064,10 @@ pub fn render(
                             .w(px(184.0))
                             .p(px(10.0))
                             .rounded(radius_lg)
-                            .bg(bg_elevated)
                             .border_1()
-                            .border_color(border)
+                            .map(|card| {
+                                plate(card, glass, &palette, Surface::Card, bg_elevated, border)
+                            })
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -1019,9 +1105,8 @@ pub fn render(
             div()
                 .p_8()
                 .rounded(radius_lg)
-                .bg(bg_elevated)
                 .border_1()
-                .border_color(border)
+                .map(|panel| plate(panel, glass, &palette, Surface::Card, bg_elevated, border))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -1078,12 +1163,29 @@ pub fn render(
             .p_5()
             .rounded(radius_lg)
             .border_1()
-            .border_color(border_strong)
-            .bg(linear_gradient(
-                135.0,
-                linear_color_stop(ambient_primary.alpha(0.22), 0.0),
-                linear_color_stop(bg_elevated, 0.72),
-            ))
+            .map(|card| match glass {
+                Some(mode) => {
+                    let dark_glass = mode == GlassMode::Dark;
+                    let mut shadows = vec![
+                        cast(luminous, 0.28, 22.0, 60.0, -20.0),
+                        cast(
+                            gpui::black(),
+                            if dark_glass { 0.4 } else { 0.12 },
+                            14.0,
+                            34.0,
+                            -14.0,
+                        ),
+                    ];
+                    shadows.extend(glass_bevel(mode));
+                    shadows.extend(glass_flare(mode, 1.0));
+                    glass_plate(card, mode, &palette, Surface::Hero).shadow(shadows)
+                }
+                None => card.border_color(border_strong).bg(linear_gradient(
+                    135.0,
+                    linear_color_stop(ambient_primary.alpha(0.22), 0.0),
+                    linear_color_stop(bg_elevated, 0.72),
+                )),
+            })
             .flex()
             .items_center()
             .gap_5()
@@ -1141,24 +1243,65 @@ pub fn render(
                     )
                 };
                 let stage_label = app.store.t("Open Player", "プレイヤーへ");
-                let hero_shadows = vec![
-                    BoxShadow::new(
-                        px(0.0),
-                        px(18.0),
-                        gpui::black().alpha(if dark { 0.30 } else { 0.132 }),
-                    )
-                    .blur_radius(px(44.0))
-                    .spread_radius(px(-10.0)),
-                    BoxShadow::new(
-                        px(0.0),
-                        px(4.0),
-                        gpui::black().alpha(if dark { 0.21 } else { 0.084 }),
-                    )
-                    .blur_radius(px(12.0))
-                    .spread_radius(px(-2.0)),
-                ];
+                let (hero_shadows, art_border): (Vec<BoxShadow>, Hsla) = match glass {
+                    Some(mode) => {
+                        let dark_glass = mode == GlassMode::Dark;
+                        (
+                            vec![
+                                cast(
+                                    luminous,
+                                    if dark_glass { 0.5 } else { 0.42 },
+                                    16.0,
+                                    38.0,
+                                    -10.0,
+                                ),
+                                cast(
+                                    gpui::black(),
+                                    if dark_glass { 0.5 } else { 0.2 },
+                                    6.0,
+                                    16.0,
+                                    -4.0,
+                                ),
+                            ],
+                            glass::edge(mode).into(),
+                        )
+                    }
+                    None => (
+                        vec![
+                            BoxShadow::new(
+                                px(0.0),
+                                px(18.0),
+                                gpui::black().alpha(if dark { 0.30 } else { 0.132 }),
+                            )
+                            .blur_radius(px(44.0))
+                            .spread_radius(px(-10.0)),
+                            BoxShadow::new(
+                                px(0.0),
+                                px(4.0),
+                                gpui::black().alpha(if dark { 0.21 } else { 0.084 }),
+                            )
+                            .blur_radius(px(12.0))
+                            .spread_radius(px(-2.0)),
+                        ],
+                        luminous.opacity(0.28),
+                    ),
+                };
+                let title_size = if art_size > 100.0 { 26.0 } else { 20.0 };
 
-                card.child(
+                card.when(glass.is_some(), |card| {
+                    card.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(radius_lg)
+                            .bg(linear_gradient(
+                                120.0,
+                                linear_color_stop(ambient_primary.alpha(0.18), 0.0),
+                                linear_color_stop(ambient_primary.alpha(0.0), 0.75),
+                            )),
+                    )
+                })
+                .child(
                     div()
                         .size(px(art_size))
                         .flex_none()
@@ -1166,7 +1309,7 @@ pub fn render(
                         .overflow_hidden()
                         .bg(bg_well)
                         .border_1()
-                        .border_color(luminous.opacity(0.28))
+                        .border_color(art_border)
                         .shadow(hero_shadows)
                         .flex()
                         .items_center()
@@ -1200,10 +1343,36 @@ pub fn render(
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(accent)
+                                        .when(glass.is_some(), |badge| {
+                                            badge
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .px(px(10.0))
+                                                .border_1()
+                                                .border_color(accent.alpha(0.4))
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(accent)
+                                                        .shadow(vec![cast(
+                                                            accent, 0.9, 0.0, 8.0, 0.0,
+                                                        )]),
+                                                )
+                                        })
                                         .child(badge_text),
                                 )
                                 .when_some(elapsed, |row, time| {
-                                    row.child(div().text_xs().text_color(fg_sec).child(time))
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg_sec)
+                                            .when(glass.is_some(), |label| {
+                                                label.font_features(super::stage::tabular_nums())
+                                            })
+                                            .child(time),
+                                    )
                                 })
                                 .when_some(active_pill, |row, pill| {
                                     row.child(render_active_waveform_pill(
@@ -1217,19 +1386,36 @@ pub fn render(
                         )
                         .child(
                             div()
-                                .text_lg()
+                                .map(|text| {
+                                    if glass.is_some() {
+                                        text.text_size(px(title_size))
+                                            .line_height(px(title_size + 6.0))
+                                    } else {
+                                        text.text_lg()
+                                    }
+                                })
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(fg)
                                 .truncate()
                                 .child(title),
                         )
-                        .child(div().text_xs().text_color(fg_sec).truncate().child(
-                            if album.is_empty() {
-                                artist
-                            } else {
-                                format!("{artist} · {album}")
-                            },
-                        ))
+                        .child(
+                            div()
+                                .map(|text| {
+                                    if glass.is_some() {
+                                        text.text_size(px(13.0)).line_height(px(18.0))
+                                    } else {
+                                        text.text_xs()
+                                    }
+                                })
+                                .text_color(fg_sec)
+                                .truncate()
+                                .child(if album.is_empty() {
+                                    artist
+                                } else {
+                                    format!("{artist} · {album}")
+                                }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1244,6 +1430,17 @@ pub fn render(
                                         .px_3p5()
                                         .rounded_full()
                                         .bg(accent)
+                                        .when(glass.is_some(), |button| {
+                                            button.h(px(34.0)).px_4().shadow(vec![
+                                                cast(accent, 0.5, 6.0, 18.0, -4.0),
+                                                BoxShadow::new(
+                                                    px(0.0),
+                                                    px(1.0),
+                                                    gpui::white().alpha(0.5),
+                                                )
+                                                .inset(),
+                                            ])
+                                        })
                                         .text_color(on_accent)
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -1275,9 +1472,17 @@ pub fn render(
                                         .h(px(32.0))
                                         .px_3()
                                         .rounded_full()
-                                        .bg(bg_panel)
                                         .border_1()
-                                        .border_color(border)
+                                        .map(|button| {
+                                            plate(
+                                                button,
+                                                glass,
+                                                &palette,
+                                                Surface::Card,
+                                                bg_panel,
+                                                border,
+                                            )
+                                        })
                                         .text_color(fg)
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
@@ -1285,7 +1490,10 @@ pub fn render(
                                         .items_center()
                                         .gap_1p5()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(bg_hover))
+                                        .hover(move |s| match overlay {
+                                            Some(frosted) => s.bg(frosted),
+                                            None => s.bg(bg_hover),
+                                        })
                                         .on_click(cx.listener(move |app, _, window, cx| {
                                             if transport.is_some() {
                                                 app.dispatch(
@@ -1306,16 +1514,27 @@ pub fn render(
                                         .h(px(32.0))
                                         .px_3()
                                         .rounded_full()
-                                        .bg(bg_panel.alpha(0.65))
                                         .border_1()
-                                        .border_color(border)
+                                        .map(|button| {
+                                            plate(
+                                                button,
+                                                glass,
+                                                &palette,
+                                                Surface::Card,
+                                                bg_panel.alpha(0.65),
+                                                border,
+                                            )
+                                        })
                                         .text_color(fg_sec)
                                         .text_xs()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(bg_hover).text_color(fg))
+                                        .hover(move |s| match overlay {
+                                            Some(frosted) => s.bg(frosted).text_color(fg),
+                                            None => s.bg(bg_hover).text_color(fg),
+                                        })
                                         .on_click(cx.listener(|app, _, window, cx| {
                                             app.dispatch(
                                                 ControlAction::Music(MusicView::Stage),
@@ -1338,9 +1557,22 @@ pub fn render(
             .flex_none()
             .p_4()
             .rounded(radius_lg)
-            .bg(bg_elevated)
             .border_1()
-            .border_color(border)
+            .map(|panel| match glass {
+                Some(mode) => {
+                    let mut shadows = vec![cast(
+                        gpui::black(),
+                        if mode == GlassMode::Dark { 0.34 } else { 0.1 },
+                        12.0,
+                        32.0,
+                        -12.0,
+                    )];
+                    shadows.extend(glass_bevel(mode));
+                    shadows.extend(glass_flare(mode, 0.8));
+                    glass_plate(panel, mode, &palette, Surface::Card).shadow(shadows)
+                }
+                None => panel.bg(bg_elevated).border_color(border),
+            })
             .flex()
             .flex_col()
             .gap_2()
@@ -1357,8 +1589,18 @@ pub fn render(
                             .child(icon(IconName::Zap).size(px(14.0)).text_color(accent))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .map(|text| {
+                                        if glass.is_some() {
+                                            text.text_size(px(15.0)).line_height(px(20.0))
+                                        } else {
+                                            text.text_sm()
+                                        }
+                                    })
+                                    .font_weight(if glass.is_some() {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::SEMIBOLD
+                                    })
                                     .text_color(fg)
                                     .child(app.store.t("Quick Picks", "クイックピック")),
                             ),
@@ -1371,7 +1613,7 @@ pub fn render(
             )
             .children(data.quick_picks.iter().take(4).enumerate().map(|(i, t)| {
                 let row_pill = active_pill.filter(|_| current_id == Some(t.id.as_str()));
-                render_quick_pick_row(i, t.clone(), row_pill, scale, &palette, cx)
+                render_quick_pick_row(i, t.clone(), row_pill, scale, &palette, glass, cx)
             }));
 
         content = content.child(
@@ -1410,6 +1652,7 @@ pub fn render(
                                             card_pill,
                                             scale,
                                             &palette,
+                                            glass,
                                             cx,
                                         )
                                     },
@@ -1447,7 +1690,7 @@ pub fn render(
                                 .take(10)
                                 .enumerate()
                                 .map(|(i, pl)| {
-                                    render_playlist_card(i, pl.clone(), scale, &palette, cx)
+                                    render_playlist_card(i, pl.clone(), scale, &palette, glass, cx)
                                 }),
                         ),
                     ),
@@ -1493,6 +1736,7 @@ pub fn render(
                                 card_pill,
                                 scale,
                                 &palette,
+                                glass,
                                 cx,
                             )
                         }),
@@ -1540,18 +1784,25 @@ pub fn render(
                                 .w(px(220.0))
                                 .p(px(10.0))
                                 .rounded(radius_lg)
-                                .bg(bg_elevated)
                                 .border_1()
-                                .border_color(border)
+                                .map(|card| match glass {
+                                    Some(mode) => glass_plate(card, mode, &palette, Surface::Card)
+                                        .hover(move |s| {
+                                            s.border_color(accent.alpha(0.6))
+                                                .shadow(glass_hover(mode, accent))
+                                        }),
+                                    None => {
+                                        card.bg(bg_elevated).border_color(border).hover(move |s| {
+                                            s.bg(card_hover_bg)
+                                                .border_color(border_strong)
+                                                .shadow(vec![card_hover_shadow(dark)])
+                                        })
+                                    }
+                                })
                                 .flex()
                                 .flex_col()
                                 .gap_2()
                                 .cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(card_hover_bg)
-                                        .border_color(border_strong)
-                                        .shadow(vec![card_hover_shadow(dark)])
-                                })
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     play_video(app, v_play.clone(), cx);
                                 }))
@@ -1562,6 +1813,11 @@ pub fn render(
                                         .rounded(px(r_thumb))
                                         .overflow_hidden()
                                         .bg(bg_well)
+                                        .when_some(glass, |el, mode| {
+                                            el.border_1()
+                                                .border_color(glass::edge(mode))
+                                                .shadow(jacket_shadow(mode))
+                                        })
                                         .map(|el| {
                                             if let Some(url) = art {
                                                 el.child(
@@ -1609,6 +1865,15 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_picks_hide_missing_metadata_without_leaving_separators() {
+        assert_eq!(quick_pick_subtitle("夜明け", 0), "夜明け");
+        assert_eq!(quick_pick_subtitle(" ", 135_000), "2:15");
+        assert_eq!(quick_pick_subtitle("夜明け", 135_000), "夜明け · 2:15");
+        assert_eq!(quick_pick_subtitle("", 0), "");
+        assert_eq!(format_duration(0), "");
+    }
 
     #[test]
     fn resume_time_is_only_shown_for_an_unfinished_current_song() {

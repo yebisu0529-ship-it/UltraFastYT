@@ -1,23 +1,25 @@
 use std::{sync::Arc, time::Instant};
 
 use gpui::{
-    Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, PaintQuad, ParentElement, Pixels, Rgba,
-    StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, canvas, div, fill,
-    img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, rgb, size,
+    Background, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, PaintQuad,
+    ParentElement, Pixels, Rgba, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowControlArea, canvas, div, fill, img, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _, px, rgb, size,
 };
 use gpui_component::tooltip::Tooltip;
-use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode, WaveformSectionKind};
+use rytm_core::{AppAxis, GlassMode, PlaybackStatus, WaveformFxMode, WaveformSectionKind};
 
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
     components::{SHORTCUT_CONTEXT, dock::next_queued_track, motion, waveform},
+    glass::{self, Surface},
     http_client::sized_cover_url,
     i18n::{Locale, Text},
     icons::{IconName, icon},
     state::{IndexedWaveform, PlaybackCommand, WaveformFrameSample},
-    theme::{RytmThemePalette, mix_accent},
+    theme::{RytmThemePalette, control_fills, glow, mix_accent},
 };
 
 const MAX_MINI_BARS: usize = 48;
@@ -389,6 +391,28 @@ fn breath_border_color(palette: &RytmThemePalette, breath: f32, is_climax: bool)
     sanitize_hsla(hsla)
 }
 
+fn glass_edge_color(edge: Rgba, palette: &RytmThemePalette, breath: f32, is_climax: bool) -> Hsla {
+    let b = sanitize_unit(breath);
+    if b <= 0.001 {
+        return sanitize_hsla(Hsla::from(edge));
+    }
+    let tint = rgb(if is_climax {
+        mix_accent(palette.accent, palette.secondary_accent, 0.30)
+    } else {
+        palette.accent
+    });
+    let mix = safe_clamp(b * 0.5, 0.0, 0.55);
+    sanitize_hsla(
+        Rgba {
+            r: sanitize_unit(edge.r * (1.0 - mix) + tint.r * mix),
+            g: sanitize_unit(edge.g * (1.0 - mix) + tint.g * mix),
+            b: sanitize_unit(edge.b * (1.0 - mix) + tint.b * mix),
+            a: safe_clamp(edge.a + b * 0.30, 0.0, 1.0),
+        }
+        .into(),
+    )
+}
+
 fn breath_strip_edge_color(palette: &RytmThemePalette, breath: f32, is_climax: bool) -> Hsla {
     let b = sanitize_unit(breath);
     if b <= 0.001 {
@@ -727,13 +751,13 @@ pub fn render(
     };
 
     let palette = current_palette(app);
+    let glass_mode = app.store.config.glass_mode;
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let on_accent = rgb(palette.on_accent);
     let orb_end = rgb(mix_accent(palette.accent, palette.secondary_accent, 0.35));
     let bg_elevated = rgb(palette.elevated);
-    let bg_well = rgb(palette.well);
-    let bg_hover = rgb(palette.hover);
+    let (_, bg_well, bg_hover) = control_fills(&palette, glass_mode);
     let border = rgb(palette.border);
     let fg = rgb(palette.foreground);
     let fg_sec = rgb(palette.secondary_text);
@@ -798,7 +822,11 @@ pub fn render(
     let bpm = waveform.as_deref().and_then(|wf| wf.map.bpm);
     let header_badge = resolve_mini_badge(section_kind, bpm, viewport_w);
     let breath = beat_breath_amount(playing_live, fx_mode, &app.store.waveform_frame);
-    let outer_border_color = breath_border_color(&palette, breath, is_climax_now);
+    let outer_border_color = if glass_mode == GlassMode::Off {
+        breath_border_color(&palette, breath, is_climax_now)
+    } else {
+        glass_edge_color(glass::edge(glass_mode), &palette, breath, is_climax_now)
+    };
     let drag_divider_color = if breath > 0.001 {
         let mut c = outer_border_color;
         c.a = safe_clamp(0.60 + breath * 0.22, 0.0, 0.88);
@@ -1188,6 +1216,11 @@ pub fn render(
                                             linear_color_stop(orb_end, 1.0),
                                         ))
                                         .text_color(on_accent)
+                                        .when(glass_mode != GlassMode::Off, |orb| {
+                                            orb.shadow(glow(accent, 0.55, 12.0))
+                                                .border_1()
+                                                .border_color(glass::edge(glass_mode))
+                                        })
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1269,11 +1302,17 @@ pub fn render(
                 ),
         );
 
+    let root_bg = if glass_mode == GlassMode::Off {
+        Background::from(bg_elevated)
+    } else {
+        glass::surface(&palette, glass_mode, Surface::Chrome)
+    };
+
     div()
         .size_full()
         .flex()
         .flex_col()
-        .bg(bg_elevated)
+        .bg(root_bg)
         .border_1()
         .border_color(outer_border_color)
         .child(drag_bar)
@@ -1448,6 +1487,31 @@ mod tests {
             let live_border = breath_border_color(palette, dyn_breath, true);
             assert!(static_border.l.is_finite() && live_border.l.is_finite());
             assert_ne!(static_border, live_border);
+        }
+    }
+
+    #[test]
+    fn glass_edge_keeps_the_shared_rim_at_rest_and_warms_toward_the_accent_on_the_beat() {
+        for mode in [GlassMode::Clear, GlassMode::Dark] {
+            let edge = glass::edge(mode);
+            for palette in THEME_REGISTRY {
+                let rest = glass_edge_color(edge, palette, 0.0, false);
+                assert_eq!(rest, Hsla::from(edge));
+                assert_eq!(glass_edge_color(edge, palette, f32::NAN, true), rest);
+
+                let beat = glass_edge_color(edge, palette, 1.0, false);
+                let climax = glass_edge_color(edge, palette, 1.0, true);
+                assert!(beat.a > rest.a, "{}", palette.id);
+                assert_ne!(beat, rest, "{}", palette.id);
+                assert_ne!(beat, climax, "{}", palette.id);
+                for color in [beat, climax] {
+                    assert!(
+                        [color.h, color.s, color.l, color.a]
+                            .into_iter()
+                            .all(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+                    );
+                }
+            }
         }
     }
 

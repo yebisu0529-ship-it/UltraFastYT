@@ -1,13 +1,16 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 use gpui::{
-    Anchor, Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, StyledImage, Window, anchored,
-    canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
+    Anchor, Bounds, Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, Pixels, Rgba, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
+    anchored, canvas, deferred, div, fill, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _, px, rgb, size,
 };
 use gpui_component::{ActiveTheme as _, TitleBar, tooltip::Tooltip};
-use rytm_core::{AppAxis, PlaybackStatus, WaveformFxMode};
+use rytm_core::{AppAxis, AppConfig, GlassMode, PlaybackStatus, WaveformFxMode};
 
 static BRAND_APP_ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
     Arc::new(gpui::Image::from_bytes(
@@ -25,7 +28,7 @@ use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::SHORTCUT_CONTEXT,
     http_client::image_url,
-    i18n::{Locale, Text},
+    i18n::{Locale, Text, tr_pair},
     icons::{IconName, icon},
     state::{LibraryTab, SettingsTab, WaveformFrameSample},
     theme::{RytmThemePalette, THEME_REGISTRY, mix_accent},
@@ -266,12 +269,257 @@ fn swallow_titlebar_drag(_: &gpui::MouseDownEvent, window: &mut Window, cx: &mut
     cx.stop_propagation();
 }
 
+const TITLEBAR_HEIGHT: f32 = 44.0;
+const THEME_POPOVER_GAP: f32 = 6.0;
+const THEME_POPOVER_EDGE: f32 = 10.0;
+const THEME_POPOVER_MIN_HEIGHT: f32 = 120.0;
+const THEME_POPOVER_MAX_HEIGHT: f32 = 588.0;
+const GLASS_PREVIEW_HEIGHT: f32 = 18.0;
+
+pub(crate) const GLASS_CAPTION: (&str, &str) = ("Glass", "ガラス");
+pub(crate) const TITLEBAR_GLASS_ID: &str = "titlebar-glass";
+
+/// Tallest the theme popover may be to stay inside a window of
+/// `viewport_height` when anchored under the titlebar. Content past it scrolls.
+fn theme_popover_max_height(viewport_height: f32) -> f32 {
+    let room = viewport_height - TITLEBAR_HEIGHT - THEME_POPOVER_GAP - THEME_POPOVER_EDGE;
+    if room.is_finite() {
+        room.clamp(THEME_POPOVER_MIN_HEIGHT, THEME_POPOVER_MAX_HEIGHT)
+    } else {
+        THEME_POPOVER_MAX_HEIGHT
+    }
+}
+
+pub(crate) const fn glass_labels(mode: GlassMode) -> (&'static str, &'static str) {
+    match mode {
+        GlassMode::Off => ("Standard", "標準"),
+        GlassMode::Clear => ("Clear glass", "クリアガラス"),
+        GlassMode::Dark => ("Dark glass", "ダークガラス"),
+    }
+}
+
+fn config_with_glass_mode(config: &AppConfig, mode: GlassMode) -> Option<AppConfig> {
+    (config.glass_mode != mode).then(|| AppConfig {
+        glass_mode: mode,
+        ..config.clone()
+    })
+}
+
+static GLASS_MODE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Shows `mode` at once, then saves it with the same serialized read, patch,
+/// update route as the Settings controls. Only the newest request applies its
+/// saved config back, and only when the backend changed something beyond the
+/// mode, so rapid clicks cannot bring an older mode back on screen and the
+/// wallpaper is not reloaded for nothing. Closes the theme popover.
+pub(crate) fn set_glass_mode(
+    app: &mut UltraFastApp,
+    mode: GlassMode,
+    cx: &mut Context<UltraFastApp>,
+) {
+    app.store.theme_popover_open = false;
+    if let Some(next_cfg) = config_with_glass_mode(&app.store.config, mode) {
+        app.apply_config(next_cfg, cx);
+        let seq = GLASS_MODE_SEQ
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        app.run_backend(
+            move |backend| async move {
+                let _guard = crate::views::settings::CONFIG_WRITE.lock().await;
+                let mut config = backend.get_config().await?;
+                if GLASS_MODE_SEQ.load(Ordering::Acquire) != seq {
+                    return Ok(config);
+                }
+                config.glass_mode = mode;
+                backend.update_config(config).await
+            },
+            move |app, saved, cx| {
+                if GLASS_MODE_SEQ.load(Ordering::Acquire) == seq && app.store.config != saved {
+                    app.apply_config(saved, cx);
+                }
+            },
+            cx,
+        );
+    }
+    cx.notify();
+}
+
+/// What the glass picker needs to draw itself.
+pub(crate) struct GlassPicker<'a> {
+    pub id_prefix: &'static str,
+    pub current: GlassMode,
+    /// Applied palette, already adjusted for the active glass mode.
+    pub palette: &'a RytmThemePalette,
+    /// The chosen theme without glass, which the Standard preview shows.
+    pub stock: &'a RytmThemePalette,
+    pub locale: Locale,
+}
+
+/// Pane colors of one picker preview: an opaque card for `Off`, translucent
+/// panes for the glass modes, drawn over the same accent backdrop.
+#[derive(Clone, Copy)]
+struct GlassSwatch {
+    top: Rgba,
+    bottom: Rgba,
+    edge: Rgba,
+}
+
+fn glass_swatch(mode: GlassMode, stock: &RytmThemePalette) -> GlassSwatch {
+    match mode {
+        GlassMode::Off => GlassSwatch {
+            top: rgb(stock.panel),
+            bottom: rgb(stock.panel),
+            edge: rgb(stock.border_strong),
+        },
+        GlassMode::Clear => GlassSwatch {
+            top: rgb(0xffffff).alpha(0.55),
+            bottom: rgb(0xffffff).alpha(0.16),
+            edge: rgb(0xffffff).alpha(0.72),
+        },
+        GlassMode::Dark => GlassSwatch {
+            top: rgb(0x10131c).alpha(0.52),
+            bottom: rgb(0x05060a).alpha(0.80),
+            edge: rgb(0xffffff).alpha(0.22),
+        },
+    }
+}
+
+fn glass_preview(picker: &GlassPicker, mode: GlassMode) -> Div {
+    let swatch = glass_swatch(mode, picker.stock);
+    div()
+        .relative()
+        .w_full()
+        .h(px(GLASS_PREVIEW_HEIGHT))
+        .rounded(px(5.0))
+        .bg(linear_gradient(
+            120.0,
+            linear_color_stop(rgb(picker.palette.accent).alpha(0.9), 0.0),
+            linear_color_stop(rgb(picker.palette.secondary_accent).alpha(0.9), 1.0),
+        ))
+        .child(
+            div()
+                .absolute()
+                .left(px(7.0))
+                .right(px(7.0))
+                .top(px(3.0))
+                .bottom(px(3.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(swatch.edge)
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(swatch.top, 0.0),
+                    linear_color_stop(swatch.bottom, 1.0),
+                )),
+        )
+}
+
+fn glass_chip(
+    picker: &GlassPicker,
+    index: usize,
+    mode: GlassMode,
+    cx: &Context<UltraFastApp>,
+) -> Stateful<Div> {
+    let palette = picker.palette;
+    let selected = mode == picker.current;
+    let accent = rgb(palette.accent);
+    let bg_hover = rgb(palette.hover);
+    let border_strong = rgb(palette.border_strong);
+    let (en, ja) = glass_labels(mode);
+    div()
+        .id((picker.id_prefix, index))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1p5()
+        .rounded(px(palette.radius.max(4) as f32))
+        .border_1()
+        .border_color(if selected {
+            accent
+        } else {
+            rgb(palette.border)
+        })
+        .bg(if selected {
+            accent.alpha(0.14)
+        } else {
+            rgb(palette.panel).alpha(0.65)
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(bg_hover).border_color(border_strong))
+        .on_click(cx.listener(move |app, _, _, cx| set_glass_mode(app, mode, cx)))
+        .child(glass_preview(picker, mode))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(if selected {
+                            palette.foreground
+                        } else {
+                            palette.secondary_text
+                        }))
+                        .child(tr_pair(picker.locale, en, ja)),
+                )
+                .when(selected, |row| {
+                    row.child(icon(IconName::Check).size(px(12.0)).text_color(accent))
+                }),
+        )
+}
+
+/// Standard / Clear glass / Dark glass picker shared by the titlebar theme
+/// popover and Settings. One click switches the mode and saves it.
+pub(crate) fn glass_section(picker: &GlassPicker, cx: &Context<UltraFastApp>) -> Div {
+    let palette = picker.palette;
+    let (current_en, current_ja) = glass_labels(picker.current);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.foreground))
+                        .child(tr_pair(picker.locale, GLASS_CAPTION.0, GLASS_CAPTION.1)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted_text))
+                        .child(tr_pair(picker.locale, current_en, current_ja)),
+                ),
+        )
+        .child(
+            div().flex().gap_1p5().w_full().children(
+                GlassMode::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mode)| glass_chip(picker, index, mode, cx)),
+            ),
+        )
+}
+
 pub fn render(
     app: &mut UltraFastApp,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
     let width = f32::from(window.viewport_size().width);
+    let popover_max_height = theme_popover_max_height(f32::from(window.viewport_size().height));
     let compact = width < 1024.0;
     let icon_search = width < 884.0;
     let icon_tabs = width < 736.0;
@@ -306,6 +554,7 @@ pub fn render(
     let account_open = app.store.account_popover_open;
     let locale = app.store.locale;
     let current_theme_id = app.store.config.theme.clone();
+    let glass_mode = app.store.config.glass_mode;
     let tray_available = app.tray_available;
 
     let track_duration_ms = app
@@ -666,13 +915,14 @@ pub fn render(
                     deferred(
                         anchored()
                             .anchor(Anchor::TopRight)
-                            .offset(point(px(0.0), px(6.0)))
-                            .snap_to_window_with_margin(px(10.0))
+                            .offset(point(px(0.0), px(THEME_POPOVER_GAP)))
+                            .snap_to_window_with_margin(px(THEME_POPOVER_EDGE))
                             .child(
                                 div()
                                     .id("theme-swatch-popover")
+                                    .occlude()
                                     .w(px(408.0))
-                                    .max_h(px(440.0))
+                                    .max_h(px(popover_max_height))
                                     .overflow_y_scroll()
                                     .p_3()
                                     .rounded(radius_lg)
@@ -688,6 +938,22 @@ pub fn render(
                                         app.store.theme_popover_open = false;
                                         cx.notify();
                                     }))
+                                    .child(
+                                        glass_section(
+                                            &GlassPicker {
+                                                id_prefix: TITLEBAR_GLASS_ID,
+                                                current: glass_mode,
+                                                palette: &palette,
+                                                stock: crate::theme::theme(&current_theme_id),
+                                                locale,
+                                            },
+                                            cx,
+                                        )
+                                        .pb_2()
+                                        .mb_2()
+                                        .border_b_1()
+                                        .border_color(border),
+                                    )
                                     .child(
                                         div()
                                             .flex()
@@ -915,6 +1181,7 @@ pub fn render(
                             .child(
                                 div()
                                     .id("account-status-popover")
+                                    .occlude()
                                     .w(px(268.0))
                                     .p_3()
                                     .rounded(radius_lg)
@@ -1378,10 +1645,18 @@ pub fn render(
         .flex_shrink_0()
         .child(
             TitleBar::new()
-                .h(px(44.0))
+                .h(px(TITLEBAR_HEIGHT))
                 .bg(bg_elevated)
                 .border_b_1()
                 .border_color(cx.theme().border)
+                .when(glass_mode.is_glass(), |bar| {
+                    bar.bg(crate::glass::surface(
+                        &palette,
+                        glass_mode,
+                        crate::glass::Surface::Chrome,
+                    ))
+                    .border_color(crate::glass::edge(glass_mode))
+                })
                 .child(
                     div()
                         .flex()
@@ -1425,6 +1700,7 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rytm_core::CustomThemeConfig;
 
     fn assert_valid_hsla(c: Hsla, ctx: &str) {
         assert!(
@@ -1622,5 +1898,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glass_labels_use_the_requested_names_in_both_languages() {
+        assert_eq!(glass_labels(GlassMode::Off), ("Standard", "標準"));
+        assert_eq!(
+            glass_labels(GlassMode::Clear),
+            ("Clear glass", "クリアガラス")
+        );
+        assert_eq!(
+            glass_labels(GlassMode::Dark),
+            ("Dark glass", "ダークガラス")
+        );
+        assert_eq!(GLASS_CAPTION, ("Glass", "ガラス"));
+    }
+
+    #[test]
+    fn choosing_glass_keeps_theme_and_custom_theme_and_is_reversible() {
+        let base = AppConfig {
+            theme: "kyoto-washi".to_string(),
+            custom_theme: CustomThemeConfig {
+                enabled: true,
+                accent_hex: Some("#ff8800".to_string()),
+                ..CustomThemeConfig::default()
+            },
+            ..AppConfig::default()
+        };
+
+        assert!(config_with_glass_mode(&base, GlassMode::Off).is_none());
+        for mode in [GlassMode::Clear, GlassMode::Dark] {
+            let glass = config_with_glass_mode(&base, mode).expect("mode change");
+            assert_eq!(glass.glass_mode, mode);
+            assert_eq!(glass.theme, base.theme);
+            assert_eq!(glass.custom_theme, base.custom_theme);
+            assert!(config_with_glass_mode(&glass, mode).is_none());
+
+            let restored =
+                config_with_glass_mode(&glass, GlassMode::Off).expect("back to standard");
+            assert_eq!(restored, base);
+        }
+    }
+
+    #[test]
+    fn glass_swatches_separate_the_modes_in_every_theme() {
+        let luma = |c: Rgba| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        for palette in THEME_REGISTRY {
+            let standard = glass_swatch(GlassMode::Off, palette);
+            let clear = glass_swatch(GlassMode::Clear, palette);
+            let dark = glass_swatch(GlassMode::Dark, palette);
+
+            assert_eq!(standard.top.a, 1.0, "{}", palette.id);
+            assert_eq!(standard.bottom.a, 1.0, "{}", palette.id);
+            for pane in [clear.top, clear.bottom, dark.top, dark.bottom] {
+                assert!(pane.a > 0.0 && pane.a < 1.0, "{}", palette.id);
+            }
+            assert!(luma(dark.top) < luma(clear.top), "{}", palette.id);
+            assert!(luma(dark.bottom) < luma(clear.bottom), "{}", palette.id);
+        }
+    }
+
+    #[test]
+    fn theme_popover_height_follows_small_windows_and_keeps_every_palette_reachable() {
+        assert_eq!(theme_popover_max_height(820.0), THEME_POPOVER_MAX_HEIGHT);
+        assert_eq!(theme_popover_max_height(f32::NAN), THEME_POPOVER_MAX_HEIGHT);
+        assert_eq!(theme_popover_max_height(112.0), THEME_POPOVER_MIN_HEIGHT);
+
+        let chrome = TITLEBAR_HEIGHT + THEME_POPOVER_GAP + THEME_POPOVER_EDGE;
+        for viewport in [200.0, 300.0, 400.0, 480.0, 560.0, 640.0] {
+            let height = theme_popover_max_height(viewport);
+            assert!(height >= THEME_POPOVER_MIN_HEIGHT, "{viewport}");
+            assert!(chrome + height <= viewport, "popover overflows {viewport}");
+        }
+        assert!(theme_popover_max_height(400.0) < theme_popover_max_height(560.0));
     }
 }

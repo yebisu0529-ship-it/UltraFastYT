@@ -21,7 +21,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use rytm_core::{
-    AppAxis, CinemaVideoMode, PlaybackStatus, SponsorSegment, VideoDetails, VideoItem,
+    AppAxis, CinemaVideoMode, GlassMode, PlaybackStatus, SponsorSegment, VideoDetails, VideoItem,
 };
 use rytm_server::{BackendResult, PlayRequest, RytmBackend};
 
@@ -29,6 +29,7 @@ use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
     components::loading,
+    glass::{self, Surface, cast, glass_hover, glass_mode, glass_plate, jacket_shadow, plate},
     http_client::{card_thumbnail_url, hero_cover_url, image_url},
     i18n::{Locale, Text},
     icons::{IconName, icon},
@@ -278,6 +279,9 @@ fn navigation(
                 }))
             }))
     });
+    let border = cx.theme().border;
+    let palette = current_palette(app);
+    let glass = glass_mode(app);
     div()
         .flex()
         .flex_wrap()
@@ -286,7 +290,10 @@ fn navigation(
         .px_4()
         .py_3()
         .border_b_1()
-        .border_color(cx.theme().border)
+        .map(|bar| match glass {
+            Some(mode) => glass_plate(bar, mode, &palette, Surface::Chrome),
+            None => bar.border_color(border),
+        })
         .children(tabs)
         .child(
             div()
@@ -675,6 +682,7 @@ fn home(
         );
     }
     let palette = current_palette(app);
+    let glass = glass_mode(app);
     let is_ja = app.store.locale == Locale::Ja;
     if app.store.yt_home_loading && app.store.yt_home.is_none() {
         return content.child(loading::youtube_skeleton_grid(
@@ -694,9 +702,17 @@ fn home(
                     .px_3()
                     .py_2()
                     .rounded_full()
-                    .bg(rgb(palette.elevated))
                     .border_1()
-                    .border_color(rgb(palette.border))
+                    .map(|pill| {
+                        plate(
+                            pill,
+                            glass,
+                            &palette,
+                            Surface::Card,
+                            rgb(palette.elevated),
+                            rgb(palette.border),
+                        )
+                    })
                     .flex()
                     .items_center()
                     .gap_2p5()
@@ -802,6 +818,8 @@ fn continue_card(
     cx: &Context<UltraFastApp>,
 ) -> gpui::Stateful<Div> {
     let palette = current_palette(app);
+    let glass = glass_mode(app);
+    let accent = rgb(palette.accent);
     let video = entry.video;
     let live = entry.kind != resume::Kind::Saved;
     let (action, badge) = match entry.kind {
@@ -832,14 +850,31 @@ fn continue_card(
         .p(px(8.0))
         .rounded(px(r_card))
         .border_1()
-        .border_color(if live {
-            rgb(palette.accent).alpha(0.5)
-        } else {
-            rgb(palette.border)
+        .map(|card| match glass {
+            Some(mode) => card
+                .bg(glass::surface(&palette, mode, Surface::Card))
+                .border_color(if live {
+                    accent.alpha(0.7)
+                } else {
+                    glass::edge(mode)
+                })
+                .when(live, |card| {
+                    card.shadow(vec![cast(accent, 0.3, 8.0, 24.0, -8.0)])
+                })
+                .hover(move |card| {
+                    card.border_color(accent.alpha(0.6))
+                        .shadow(glass_hover(mode, accent))
+                }),
+            None => card
+                .border_color(if live {
+                    accent.alpha(0.5)
+                } else {
+                    rgb(palette.border)
+                })
+                .bg(rgb(palette.panel))
+                .hover(move |card| card.bg(rgb(hover_bg)).border_color(rgb(hover_border))),
         })
-        .bg(rgb(palette.panel))
         .cursor_pointer()
-        .hover(move |card| card.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
         .on_click(cx.listener(move |app, _, window, cx| {
             play_video(app, item.clone(), Some(position), window, cx)
         }))
@@ -852,6 +887,7 @@ fn continue_card(
                 .rounded(px(r_card - 4.0))
                 .overflow_hidden()
                 .bg(rgb(thumb_bg))
+                .when_some(glass, |thumb, mode| thumb.shadow(jacket_shadow(mode)))
                 .children(ui.read(cx).thumbs.get(&video.thumbnail_url).map(|source| {
                     img(source)
                         .size_full()
@@ -1020,6 +1056,8 @@ fn grid<'a>(
     cx: &Context<UltraFastApp>,
 ) -> Div {
     let palette = current_palette(app);
+    let glass = glass_mode(app);
+    let accent = rgb(palette.accent);
     let card_w = grid_card_width(app, window);
     let inner_w = (card_w - 12.0).max(120.0);
     let thumb_h = (inner_w * 9.0 / 16.0).round();
@@ -1062,8 +1100,19 @@ fn grid<'a>(
                     .p(px(6.0))
                     .rounded(px(r_card))
                     .border_1()
-                    .border_color(gpui::transparent_black())
-                    .hover(move |card| card.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
+                    .map(|card| match glass {
+                        Some(mode) => {
+                            glass_plate(card, mode, &palette, Surface::Card).hover(move |card| {
+                                card.border_color(accent.alpha(0.6))
+                                    .shadow(glass_hover(mode, accent))
+                            })
+                        }
+                        None => card
+                            .border_color(gpui::transparent_black())
+                            .hover(move |card| {
+                                card.bg(rgb(hover_bg)).border_color(rgb(hover_border))
+                            }),
+                    })
                     .on_click(cx.listener(move |app, _, window, cx| {
                         play_video(
                             app,
@@ -1081,6 +1130,7 @@ fn grid<'a>(
                             .rounded(px(r_thumb))
                             .overflow_hidden()
                             .bg(rgb(palette.well))
+                            .when_some(glass, |thumb, mode| thumb.shadow(jacket_shadow(mode)))
                             .children(thumbnail.map(|source| {
                                 img(source)
                                     .size_full()
@@ -1251,6 +1301,7 @@ fn subscriptions(
     let selected = ui.read(cx).channel.as_deref();
     let subs_loading = ui.read(cx).subs_loading;
     let palette = current_palette(app);
+    let glass = glass_mode(app);
     let is_ja = app.store.locale == Locale::Ja;
     scroll("youtube-subscriptions").child(
         div()
@@ -1286,7 +1337,10 @@ fn subscriptions(
                             .gap_1()
                             .items_center()
                             .border_1()
-                            .border_color(cx.theme().border)
+                            .map(|chip| match glass {
+                                Some(mode) => glass_plate(chip, mode, &palette, Surface::Card),
+                                None => chip.border_color(cx.theme().border),
+                            })
                             .rounded_md()
                             .p_1()
                             .children(
@@ -2568,6 +2622,7 @@ fn controls(
     let accent: gpui::Hsla = rgb(palette.accent).into();
     let muted_text = cx.theme().muted_foreground;
     let fullscreen = layout == WatchLayout::Fullscreen;
+    let glass = glass_mode(app).filter(|_| !fullscreen);
     let playing = matches!(
         store.playback.status,
         PlaybackStatus::Playing | PlaybackStatus::Loading
@@ -2818,8 +2873,12 @@ fn controls(
         .when(!store.cinema_hud_visible, |bar| bar.pt_1())
         .when(fullscreen, |bar| bar.pb_2())
         .border_b_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().background)
+        .map(|bar| match glass {
+            Some(mode) => glass_plate(bar, mode, &palette, Surface::Chrome),
+            None => bar
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background),
+        })
         .children(
             store
                 .cinema_hud_visible
@@ -2827,7 +2886,7 @@ fn controls(
                 .flatten(),
         )
         .child(row)
-        .children(menu.map(|menu| menu_sheet(app, ui, menu, cx)))
+        .children(menu.map(|menu| menu_sheet(app, ui, menu, glass, cx)))
 }
 
 /// A round icon button for the watch controls. `lit` tints the icon while its mode is on.
@@ -2926,9 +2985,11 @@ fn menu_sheet(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
     menu: Menu,
+    glass: Option<GlassMode>,
     cx: &Context<UltraFastApp>,
 ) -> Div {
     let store = &app.store;
+    let palette = current_palette(app);
     let sheet = div()
         .flex()
         .flex_col()
@@ -2936,7 +2997,10 @@ fn menu_sheet(
         .mb_1()
         .p_2()
         .rounded_lg()
-        .bg(cx.theme().secondary);
+        .map(|sheet| match glass {
+            Some(mode) => glass_plate(sheet, mode, &palette, Surface::Overlay).border_1(),
+            None => sheet.bg(cx.theme().secondary),
+        });
     let row = |label: &'static str, choices: Vec<Button>| {
         div()
             .flex()
@@ -3368,6 +3432,8 @@ fn metadata(
     cx: &Context<UltraFastApp>,
 ) -> gpui::Stateful<Div> {
     let locale = app.store.locale;
+    let palette = current_palette(app);
+    let glass = glass_mode(app);
     let facts = [
         video
             .view_count_text
@@ -3480,7 +3546,12 @@ fn metadata(
                 .map(|description| {
                     div()
                         .text_sm()
-                        .bg(cx.theme().secondary)
+                        .map(|text| match glass {
+                            Some(mode) => {
+                                glass_plate(text, mode, &palette, Surface::Card).border_1()
+                            }
+                            None => text.bg(cx.theme().secondary),
+                        })
                         .rounded_md()
                         .p_3()
                         .whitespace_normal()
