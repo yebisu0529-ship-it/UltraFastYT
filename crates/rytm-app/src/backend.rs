@@ -5837,6 +5837,7 @@ impl RytmBackend for LiveBackend {
             }
 
             let other_settings_changed = prev.theme != config.theme
+                || prev.glass_mode != config.glass_mode
                 || prev.custom_theme != config.custom_theme
                 || prev.locale != config.locale
                 || prev.ui_density != config.ui_density
@@ -5863,6 +5864,7 @@ impl RytmBackend for LiveBackend {
                     && config.eq == EqSettings::default()
                     && other_settings_changed);
 
+            let apply_eq = !preserve_live_eq && config.eq != live_eq;
             if preserve_live_eq {
                 config.eq = live_eq;
             } else {
@@ -5921,7 +5923,7 @@ impl RytmBackend for LiveBackend {
                 }
             }
 
-            if !preserve_live_eq {
+            if apply_eq {
                 self.inner.audio.set_eq(config.eq.clone());
                 self.inner.player.write().apply_eq(config.eq.clone());
             }
@@ -15465,6 +15467,31 @@ mod tests {
         assert!(saw_complete);
         assert!(!saw_incomplete);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn glass_mode_switches_preserve_live_eq_and_base_theme() {
+        use rytm_core::GlassMode;
+
+        let (dir, backend) = security_test_backend();
+        let manager = ConfigManager::from_dir(&dir);
+        let mut config = backend.get_config().await.unwrap();
+        config.theme = "kyoto-washi".into();
+        config.eq.bands_db[1] = 3.0;
+        let saved = backend.update_config(config).await.unwrap();
+        for mode in [GlassMode::Clear, GlassMode::Dark, GlassMode::Off] {
+            let mut stale = saved.clone();
+            stale.eq = EqSettings::default();
+            stale.glass_mode = mode;
+            let updated = backend.update_config(stale).await.unwrap();
+            assert_eq!(updated.glass_mode, mode);
+            assert_eq!(updated.theme, saved.theme);
+            assert_eq!(updated.eq, saved.eq);
+            assert_eq!(backend.snapshot().await.unwrap().eq, saved.eq);
+            assert_eq!(manager.load().unwrap().glass_mode, mode);
+        }
+        drop(backend);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

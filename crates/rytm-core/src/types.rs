@@ -1004,6 +1004,65 @@ impl WaveformUpdate {
     }
 }
 
+/// Glass surface treatment layered over the active theme and custom theme.
+///
+/// Independent of `AppConfig::theme` and `AppConfig::custom_theme`: every
+/// palette stays selectable in each mode, and `Off` restores the stock opaque
+/// rendering. Stored values this build does not know read as `Off`, so a
+/// config written by a newer build still loads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassMode {
+    #[default]
+    Off,
+    Clear,
+    Dark,
+}
+
+impl GlassMode {
+    /// Every mode in picker order.
+    pub const ALL: [Self; 3] = [Self::Off, Self::Clear, Self::Dark];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Clear => "clear",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "clear" => Self::Clear,
+            "dark" => Self::Dark,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn is_glass(self) -> bool {
+        self != Self::Off
+    }
+}
+
+impl<'de> Deserialize<'de> for GlassMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Name(String),
+            Other(serde::de::IgnoredAny),
+        }
+
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Name(name) => Self::from_str_lossy(&name),
+            Stored::Other(_) => Self::Off,
+        })
+    }
+}
+
 /// User-defined Custom Theme Extension: an original wallpaper plus optional
 /// accent / surface / canvas color overrides and raw CSS, layered on top of
 /// the active canonical theme. Every field degrades gracefully — unset values
@@ -1110,6 +1169,8 @@ pub struct AppConfig {
     pub ui_density: String,
     #[serde(default)]
     pub custom_theme: CustomThemeConfig,
+    #[serde(default)]
+    pub glass_mode: GlassMode,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
@@ -1153,6 +1214,7 @@ impl Default for AppConfig {
             video_sync_native_audio: true,
             ui_density: default_ui_density(),
             custom_theme: CustomThemeConfig::default(),
+            glass_mode: GlassMode::Off,
             auto_check_updates: true,
             update_include_prereleases: true,
             window_placement: WindowPlacementConfig::default(),
@@ -1883,6 +1945,125 @@ mod tests {
         assert_eq!(WaveformFxMode::Dynamic.cycle_next(), WaveformFxMode::Subtle);
         assert_eq!(WaveformFxMode::Subtle.cycle_next(), WaveformFxMode::Off);
         assert_eq!(WaveformFxMode::Off.cycle_next(), WaveformFxMode::Dynamic);
+    }
+
+    #[test]
+    fn glass_mode_defaults_to_off_for_new_and_legacy_configs() {
+        assert_eq!(GlassMode::default(), GlassMode::Off);
+        assert_eq!(AppConfig::default().glass_mode, GlassMode::Off);
+
+        let mut legacy_json = serde_json::to_value(AppConfig::default()).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("glass_mode");
+        let loaded: AppConfig = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(loaded.glass_mode, GlassMode::Off);
+
+        let mut legacy_toml = toml::Value::try_from(AppConfig::default()).unwrap();
+        legacy_toml.as_table_mut().unwrap().remove("glass_mode");
+        let loaded: AppConfig = toml::from_str(&toml::to_string(&legacy_toml).unwrap()).unwrap();
+        assert_eq!(loaded.glass_mode, GlassMode::Off);
+    }
+
+    #[test]
+    fn glass_mode_serializes_as_off_clear_dark_in_json_and_toml() {
+        for (mode, name) in [
+            (GlassMode::Off, "off"),
+            (GlassMode::Clear, "clear"),
+            (GlassMode::Dark, "dark"),
+        ] {
+            assert_eq!(mode.as_str(), name);
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{name}\""));
+
+            let config = AppConfig {
+                glass_mode: mode,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json["glass_mode"], name);
+            let from_json: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(from_json.glass_mode, mode);
+
+            let text = toml::to_string(&config).unwrap();
+            assert!(text.contains(&format!("glass_mode = \"{name}\"")), "{text}");
+            let from_toml: AppConfig = toml::from_str(&text).unwrap();
+            assert_eq!(from_toml.glass_mode, mode);
+        }
+    }
+
+    #[test]
+    fn glass_mode_unknown_or_malformed_values_degrade_to_off() {
+        for (raw, expected) in [
+            (r#""clear""#, GlassMode::Clear),
+            (r#"" Dark ""#, GlassMode::Dark),
+            (r#""frosted""#, GlassMode::Off),
+            (r#""""#, GlassMode::Off),
+            ("null", GlassMode::Off),
+            ("7", GlassMode::Off),
+            ("true", GlassMode::Off),
+            (r#"["clear"]"#, GlassMode::Off),
+            (r#"{"mode":"dark"}"#, GlassMode::Off),
+        ] {
+            let parsed: GlassMode = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected, "{raw}");
+        }
+
+        let config = AppConfig {
+            theme: "kyoto-washi".to_string(),
+            cache_max_mb: 4096,
+            ..AppConfig::default()
+        };
+        for unknown in [
+            toml::Value::String("frosted".to_string()),
+            toml::Value::Integer(5),
+            toml::Value::Boolean(true),
+        ] {
+            let mut document = toml::Value::try_from(&config).unwrap();
+            let table = document.as_table_mut().unwrap();
+            table.insert("glass_mode".to_string(), unknown);
+            let loaded: AppConfig = toml::from_str(&toml::to_string(&document).unwrap()).unwrap();
+            assert_eq!(loaded.glass_mode, GlassMode::Off);
+            assert_eq!(loaded.theme, "kyoto-washi");
+            assert_eq!(loaded.cache_max_mb, 4096);
+        }
+    }
+
+    #[test]
+    fn glass_mode_coexists_with_every_theme_and_the_custom_theme() {
+        for mode in GlassMode::ALL {
+            for theme in CANONICAL_THEMES {
+                for custom_enabled in [false, true] {
+                    let config = AppConfig {
+                        theme: (*theme).to_string(),
+                        glass_mode: mode,
+                        custom_theme: CustomThemeConfig {
+                            enabled: custom_enabled,
+                            accent_hex: Some("#ff8800".to_string()),
+                            ..CustomThemeConfig::default()
+                        },
+                        ..AppConfig::default()
+                    };
+                    let text = toml::to_string(&config).unwrap();
+                    let loaded: AppConfig = toml::from_str(&text).unwrap();
+                    assert_eq!(loaded.glass_mode, mode);
+                    assert_eq!(loaded.theme, *theme);
+                    assert_eq!(loaded.custom_theme.enabled, custom_enabled);
+                    assert_eq!(loaded.custom_theme.accent_hex.as_deref(), Some("#ff8800"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glass_mode_helpers() {
+        assert_eq!(
+            GlassMode::ALL,
+            [GlassMode::Off, GlassMode::Clear, GlassMode::Dark]
+        );
+        assert!(!GlassMode::Off.is_glass());
+        assert!(GlassMode::Clear.is_glass());
+        assert!(GlassMode::Dark.is_glass());
+        for mode in GlassMode::ALL {
+            assert_eq!(GlassMode::from_str_lossy(mode.as_str()), mode);
+        }
     }
 
     #[test]
