@@ -3158,8 +3158,6 @@ button.thumb-play-fab:focus-visible,
   min-width: 0;
   min-height: 0;
   height: 100%;
-  --viz-bass: 0;
-  --viz-peak: 0;
 }
 
 .stage-backdrop {
@@ -3169,8 +3167,7 @@ button.thumb-play-fab:focus-visible,
   background-size: cover;
   background-position: center;
   filter: blur(42px) saturate(1.35) brightness(0.45);
-  transform: scale(calc(1.06 + var(--viz-bass, 0) * 0.08));
-  transition: transform 0.12s linear;
+  transform: scale(1.06);
   pointer-events: none;
 }
 
@@ -3301,6 +3298,8 @@ button.thumb-play-fab:focus-visible,
   padding: 6px 0;
 }
 
+/* The cover never moves, resizes or changes brightness with the sound.
+   The sound shows as the particle halo that cover-halo.js draws around it. */
 .stage-cover-wrap {
   position: relative;
   width: min(252px, 56%);
@@ -3309,7 +3308,6 @@ button.thumb-play-fab:focus-visible,
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.22);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.52);
-  transform: scale(calc(1 + var(--viz-bass, 0) * 0.055));
   transition: transform 0.2s ease-out, opacity 0.25s ease, border-radius 0.28s ease;
 }
 
@@ -5403,6 +5401,22 @@ body.adaptive-tint-on.theme-allows-tint .dock-art-wrap::before,
   background: var(--bg-well);
   border: 1px solid var(--border-hairline);
   flex-shrink: 0;
+}
+
+/* A small thumbnail stays still. The sound only fades a faint ring of light in around it. */
+.dock-art-wrap::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-art);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--accent-luminous) 34%, transparent),
+    0 0 0 3.5px color-mix(in srgb, var(--accent-luminous) 16%, transparent),
+    0 0 0 6px color-mix(in srgb, var(--accent-luminous) 7%, transparent);
+  opacity: calc(clamp(0, var(--rytm-energy, 0), 1) * var(--rytm-fx-scale, 0));
+  pointer-events: none;
+  z-index: 0;
+  will-change: opacity;
 }
 
 .dock-track-btn {
@@ -8208,8 +8222,6 @@ body.axis-youtube .rytm-ai-drawer {
   .quick-row-skeleton { animation: none; }
   .update-spinner,
   .settings-update-progress-bar { animation: none; }
-  .stage-cover-wrap { transform: none; }
-  .stage-backdrop { transform: scale(1.06); }
 
   .play-orb {
     transform: none !important;

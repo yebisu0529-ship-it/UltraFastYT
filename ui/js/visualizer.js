@@ -194,6 +194,23 @@
       }));
       this.tick = this.tick.bind(this);
 
+      this.coverHalo = null;
+      this.haloFailed = false;
+      this.haloLastAt = 0;
+      this.haloBeatSeen = 0;
+      this.haloTrack = null;
+      this.haloIgnoreThrough = 0;
+      this.haloPulsing = false;
+      this.haloLastBurst = -Infinity;
+      this.haloFeel = { live: false, fx: "dynamic", bass: 0, mid: 0, treble: 0, peak: 0, onBeat: false };
+      this.haloColors = [this.accentColor, this.secondaryColor, this.inkColor];
+      this.reducedMotionQuery = null;
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        try {
+          this.reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+        } catch (_) {}
+      }
+
       if (typeof ResizeObserver !== "undefined") {
         this.resizeObserver = new ResizeObserver((entries) => {
           let becameVisible = false;
@@ -288,10 +305,6 @@
           const ctx = entry.canvas.getContext("2d");
           if (ctx) ctx.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
         });
-        if (stageLeft) {
-          stageLeft.style.setProperty("--viz-bass", "0");
-          stageLeft.style.setProperty("--viz-peak", "0");
-        }
         if (!this.hasActiveVisualMode()) {
           this.stopLoop();
           return;
@@ -401,6 +414,16 @@
         this.raf = null;
       }
       this.rafId = null;
+      this.resetCoverHalo();
+    }
+
+    resetCoverHalo() {
+      this.haloLastAt = 0;
+      this.haloBeatSeen = this.lastBeatAt;
+      this.haloIgnoreThrough = this.lastSpectrumAt;
+      this.haloPulsing = false;
+      this.haloLastBurst = -Infinity;
+      if (this.coverHalo) this.coverHalo.clear();
     }
 
     spawnShockwave(strength) {
@@ -496,12 +519,97 @@
           p.maxLife = 0.8 + Math.random() * 0.5;
         }
       }
+    }
 
-      const stageLeft = document.querySelector("#view-stage .stage-left");
-      if (stageLeft && stageLeft.isConnected) {
-        stageLeft.style.setProperty("--viz-bass", bass.toFixed(3));
-        stageLeft.style.setProperty("--viz-peak", this.peakLevel.toFixed(3));
+    readFxMode(wave) {
+      let raw = wave?.fxMode || "";
+      if (!raw && document.body) raw = document.body.getAttribute?.("data-waveform-fx") || "";
+      const norm = String(raw || "dynamic").trim().toLowerCase();
+      return norm === "off" || norm === "subtle" ? norm : "dynamic";
+    }
+
+    isReducedMotion() {
+      return Boolean(this.reducedMotionQuery && this.reducedMotionQuery.matches);
+    }
+
+    // The canvas that sits behind a Stage cover owns the halo. Other canvases have no cover.
+    findCover(entry) {
+      const known = entry.coverEl;
+      if (known && known.isConnected !== false) return known;
+      if (known === null) return null;
+      const panel = typeof entry.canvas.closest === "function" ? entry.canvas.closest(".stage-left") : null;
+      entry.coverEl = panel ? panel.querySelector(".stage-cover-wrap") : null;
+      return entry.coverEl;
+    }
+
+    stageCoverShape(item) {
+      if (item.shape) return item.shape;
+      if (item.rect.height < 150) return null;
+      const box = this.findCover(item.entry)?.getBoundingClientRect();
+      if (!box || box.width < 8 || box.height < 8) return null;
+      const shape = item.entry.coverShape ??= {};
+      shape.x = box.left - item.rect.left;
+      shape.y = box.top - item.rect.top;
+      shape.w = box.width;
+      shape.h = box.height;
+      shape.r = item.activeMode === "vinyl" ? Math.min(box.width, box.height) / 2 : RYTM.coverHalo.TUNING.cornerPx;
+      shape.room = Math.min(shape.x, item.rect.width - shape.x - shape.w);
+      item.shape = shape;
+      return shape;
+    }
+
+    // Moves the halo one frame and returns the visible canvas it should be drawn into, or null.
+    // Waveform FX "off", the OS Reduce Motion setting and the "off" viz mode all end up as null.
+    stepCoverHalo(now, items) {
+      const api = RYTM.coverHalo;
+      if (this.haloFailed || !api) return null;
+      const wave = window.__rytmWaveformState;
+      const track = wave?.trackId ?? null;
+      if (this.haloTrack !== track) {
+        if (this.haloTrack !== null) this.resetCoverHalo();
+        this.haloTrack = track;
       }
+      const fx = this.readFxMode(wave);
+      if (wave?.playing === false || fx === "off" || this.isReducedMotion()) {
+        this.resetCoverHalo();
+        return null;
+      }
+      const target = items.find(item => this.stageCoverShape(item));
+      if (!target) {
+        this.resetCoverHalo();
+        return null;
+      }
+
+      if (!this.coverHalo) this.coverHalo = new api.CoverHalo();
+      const halo = this.coverHalo;
+      const dt = this.haloLastAt ? (now - this.haloLastAt) / 1000 : 0;
+      this.haloLastAt = now;
+
+      const feel = this.haloFeel;
+      const fft = this.lastSpectrumAt > this.haloIgnoreThrough
+        && now - this.lastSpectrumAt < api.TUNING.idleAfterMs;
+      const mapped = wave?.playing && wave.map;
+      const scale = fx === "subtle" ? 0.45 : 1;
+      const energy = mapped ? clamp01((wave.energy || 0) / scale) : 0;
+      const pulse = mapped && energy > 0.02 ? clamp01((wave.beat || 0) / scale) : 0;
+      feel.fx = fx;
+      feel.bass = Math.max(fft ? this.bassLevel : 0, pulse * Math.min(1, energy * 3));
+      feel.mid = fft ? this.midLevel : 0;
+      feel.treble = fft ? this.trebleLevel : 0;
+      feel.peak = Math.max(fft ? this.peakLevel : 0, energy);
+      feel.live = Math.max(feel.peak, feel.bass, feel.mid, feel.treble) > 0.012;
+      const attack = Math.max(pulse, fft ? Math.min(this.peakLevel * 4, this.bassLevel * 15) : 0);
+      const rising = !this.haloPulsing && attack >= 0.24;
+      this.haloPulsing = rising || (this.haloPulsing && attack > 0.11);
+      feel.onBeat = (rising || (fft && this.lastBeatAt !== this.haloBeatSeen))
+        && now - this.haloLastBurst >= 180;
+      if (feel.onBeat) this.haloLastBurst = now;
+      this.haloBeatSeen = this.lastBeatAt;
+      this.haloColors[0] = this.accentColor;
+      this.haloColors[1] = this.secondaryColor;
+      this.haloColors[2] = this.inkColor;
+      halo.update(dt, feel, target.shape);
+      return target;
     }
 
     tick() {
@@ -520,7 +628,7 @@
         if (activeMode === "off") return;
         const rect = canvas.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
-          visibleEntries.push({ canvas, activeMode, rect });
+          visibleEntries.push({ canvas, activeMode, rect, entry });
         }
       });
 
@@ -528,14 +636,23 @@
         this.running = false;
         this.raf = null;
         this.rafId = null;
+        this.resetCoverHalo();
         return;
       }
 
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       this.updateAudioState(now);
 
+      let haloTarget = null;
+      try {
+        haloTarget = this.stepCoverHalo(now, visibleEntries);
+      } catch (_) {
+        this.haloFailed = true;
+      }
+
       let frameHadError = false;
-      for (const { canvas, activeMode, rect } of visibleEntries) {
+      for (const item of visibleEntries) {
+        const { canvas, activeMode, rect } = item;
         if (rect.width < 8 || rect.height < 8) continue;
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -556,8 +673,16 @@
 
           if (activeMode === "silk") this.drawAurora(ctx, rect.width, rect.height, compact);
           else if (activeMode === "bars") this.drawNeonBars(ctx, rect.width, rect.height, compact);
-          else if (activeMode === "vinyl") this.drawRadialCorona(ctx, rect.width, rect.height, compact);
+          else if (activeMode === "vinyl") this.drawRadialCorona(ctx, rect.width, rect.height, compact, this.stageCoverShape(item));
           else if (activeMode === "prism") this.drawPrism(ctx, rect.width, rect.height, compact);
+
+          if (item === haloTarget) {
+            try {
+              this.coverHalo.draw(ctx, this.haloColors);
+            } catch (_) {
+              this.haloFailed = true;
+            }
+          }
         } catch (err) {
           frameHadError = true;
           this.consecutiveErrors += 1;
@@ -787,12 +912,12 @@
       }
     }
 
-    drawRadialCorona(ctx, w, h, compact) {
-      const cx = w * 0.5;
-      const cy = compact ? h * 0.5 : h * 0.43;
+    drawRadialCorona(ctx, w, h, compact, cover) {
+      const cx = cover ? cover.x + cover.w / 2 : w * 0.5;
+      const cy = cover ? cover.y + cover.h / 2 : h * (compact ? 0.5 : 0.43);
       const bass = this.bassLevel;
-      const maxR = compact ? Math.min(w, h) * 0.46 : Math.min(w, h) * 0.47;
-      const baseR = compact ? maxR * 0.44 : Math.min(136, maxR * 0.46);
+      const maxR = cover ? Math.min(cx, cy, w - cx, h - cy) * 0.92 : Math.min(w, h) * (compact ? 0.46 : 0.47);
+      const baseR = cover ? cover.r + 2 : compact ? maxR * 0.44 : Math.min(136, maxR * 0.46);
 
       ctx.save();
       ctx.globalCompositeOperation = "lighter";
@@ -806,7 +931,7 @@
       // Subtle inner turntable rings
       ctx.strokeStyle = this.grooveColor;
       ctx.lineWidth = 1;
-      for (let r = baseR * 0.55; r <= baseR; r += compact ? 5 : 9) {
+      for (let r = baseR * 0.55; !cover && r <= baseR; r += compact ? 5 : 9) {
         ctx.beginPath();
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
         ctx.stroke();

@@ -12,7 +12,7 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, loading},
+    components::{SHORTCUT_CONTEXT, cover_sparks, loading},
     glass::{
         self, Surface, cast, glass_bevel, glass_flare, glass_hover, glass_mode, glass_plate,
         jacket_shadow, plate,
@@ -1320,7 +1320,23 @@ pub fn render(
                             } else {
                                 el.child(crate::components::cover_flow::missing_cover(&queue_t.id))
                             }
-                        }),
+                        })
+                        .when_some(
+                            cover_sparks::render(
+                                &app.store,
+                                cx.reduce_motion(),
+                                &palette,
+                                cover_sparks::Layout::Home,
+                            ),
+                            |art, particles| {
+                                div()
+                                    .relative()
+                                    .size(px(art_size))
+                                    .flex_none()
+                                    .child(art)
+                                    .child(particles)
+                            },
+                        ),
                 )
                 .child(
                     div()

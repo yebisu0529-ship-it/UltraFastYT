@@ -1,4 +1,5 @@
 pub mod cover_flow;
+pub(crate) mod cover_sparks;
 pub mod dock;
 pub mod loading;
 pub mod motion;

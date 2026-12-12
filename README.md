@@ -62,6 +62,7 @@ Pick a task in AI Copilot. Run 38 actions on-device, including EQ suggestions ba
 ### Lyrics Stage, Discovery & Account
 
 - **Lyrics Stage** · Press `L` to open the player. Switch between Calm and Kinetic for synced lyrics. Adjust timing per song in 0.1-second steps, or hold `Shift` for 0.5-second steps.
+- **Waveform & particles** · The cover stays still while particles around it follow the music. Choose Dynamic, Subtle, or Off in settings. On desktop, press `Ctrl+K` and search for “particles” to cycle through the modes.
 - **Queue** · Select a row to start at that position, even when the same song appears twice. Click the count in the header to scroll back to the current song.
 - **Music playback** · Native YouTube Music lyrics (`MPLYt`) via `rytm-innertube`, optional Official MV playback, and automatic SponsorBlock segment skipping.
 - **Discovery Lab** · `Unheard Radar`, `New Artists Only`, `Taste Bridge`, 8 mood pills, and one-click **Dive Into Unknown**.

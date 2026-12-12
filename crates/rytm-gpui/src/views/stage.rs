@@ -2187,10 +2187,11 @@ fn render_song_arc(
     } else {
         pill_label
     };
+    let pill_h = px(20.0);
     let climax_pill = div()
         .id(pill_id)
         .flex_none()
-        .h(px(20.0))
+        .h(pill_h)
         .px(px(7.0))
         .rounded_full()
         .bg(dot_color.opacity(if has_climax { 0.16 } else { 0.10 }))
@@ -2474,6 +2475,10 @@ fn render_song_arc(
         .flex()
         .flex_col()
         .gap(px(1.0))
+        .when(
+            variant == SongArcVariant::StagePane && pin_rail.is_none(),
+            |el| el.child(div().h(px(pin_rail_h))),
+        )
         .children(pin_rail)
         .child(wave_canvas);
 
@@ -2495,6 +2500,7 @@ fn render_song_arc(
                 .gap(px(4.0))
                 .child(
                     div()
+                        .min_h(pill_h)
                         .flex()
                         .items_center()
                         .justify_between()

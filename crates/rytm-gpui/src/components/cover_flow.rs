@@ -18,7 +18,12 @@ use crate::{
     theme::RytmThemePalette,
 };
 
-const MAX_BASS_BREATH_SCALE: f32 = 0.03;
+mod motes;
+
+use motes::{MoteField, MoteLayout, MoteLook};
+
+const HERO_FRAME_ALPHA: f32 = 0.28;
+const RIM_GLOW_GAIN: f32 = 0.9;
 
 #[derive(Clone, Debug)]
 struct CoverFlowState {
@@ -28,8 +33,7 @@ struct CoverFlowState {
     hover_phase: Spring,
     pressed_offset: Option<isize>,
     press_phase: Spring,
-    bass_breath: Spring,
-    last_beat_serial: u64,
+    motes: MoteField,
     mounted: bool,
     track_key: Option<(Option<usize>, String)>,
     prev_slots: Vec<(isize, String, String)>,
@@ -46,8 +50,7 @@ impl CoverFlowState {
             hover_phase: Spring::new(SpringConfig::HOVER, 0.0, reduce_motion),
             pressed_offset: None,
             press_phase: Spring::new(SpringConfig::PRESS, 0.0, reduce_motion),
-            bass_breath: Spring::new(SpringConfig::BEAT_BREATH, 0.0, reduce_motion),
-            last_beat_serial: 0,
+            motes: MoteField::new(),
             mounted: false,
             track_key: None,
             prev_slots: Vec::new(),
@@ -399,61 +402,6 @@ fn unit_f32(v: f32) -> f32 {
     }
 }
 
-pub(crate) fn beat_impulse_velocity(bass: f32, drop_impact: f32) -> f32 {
-    let b = unit_f32(bass);
-    let d = unit_f32(drop_impact);
-    ((0.4 + 0.6 * b) * (1.0 + 0.25 * d) * 1.35).clamp(0.0, 1.75)
-}
-
-pub(crate) fn cover_flow_breath_scale(raw_breath: f32) -> f32 {
-    if raw_breath.is_finite() {
-        raw_breath.clamp(0.0, MAX_BASS_BREATH_SCALE)
-    } else {
-        0.0
-    }
-}
-
-fn snap_bass_breath_zero(st: &mut CoverFlowState) {
-    st.bass_breath.value = 0.0;
-    st.bass_breath.target = 0.0;
-    st.bass_breath.velocity = 0.0;
-    st.bass_breath.settled = true;
-}
-
-fn step_beat_breath(
-    st: &mut CoverFlowState,
-    frame: &WaveformFrameSample,
-    playing: bool,
-    reduce_motion: bool,
-    track_switched: bool,
-    dt: f32,
-) {
-    st.bass_breath.reduce_motion = reduce_motion;
-    let fx_mode = if reduce_motion {
-        WaveformFxMode::Off
-    } else {
-        frame.fx_mode
-    };
-
-    if !playing || fx_mode != WaveformFxMode::Dynamic || reduce_motion {
-        snap_bass_breath_zero(st);
-        st.last_beat_serial = frame.beat_serial;
-        return;
-    }
-
-    if track_switched {
-        st.last_beat_serial = frame.beat_serial;
-        snap_bass_breath_zero(st);
-    } else if frame.beat_serial != st.last_beat_serial {
-        st.last_beat_serial = frame.beat_serial;
-        let impulse_v = beat_impulse_velocity(frame.bass, frame.drop_impact);
-        st.bass_breath.impulse(impulse_v);
-        st.bass_breath.velocity = st.bass_breath.velocity.min(2.0);
-    }
-
-    st.bass_breath.step(dt);
-}
-
 pub(crate) fn reflection_glow_multiplier(
     frame: &WaveformFrameSample,
     playing: bool,
@@ -467,11 +415,12 @@ pub(crate) fn reflection_glow_multiplier(
     if !playing || fx_mode == WaveformFxMode::Off || reduce_motion {
         return 1.0;
     }
-    let drive = 0.6 * unit_f32(frame.bass) + 0.4 * unit_f32(frame.energy);
+    let audio = super::cover_sparks::audio_presence(frame);
+    let drive = (0.6 * unit_f32(frame.bass) + 0.4 * unit_f32(frame.energy)) * audio;
     match fx_mode {
         WaveformFxMode::Off => 1.0,
         WaveformFxMode::Subtle => 1.0 + 0.10 * drive,
-        WaveformFxMode::Dynamic => 1.0 + 0.28 * drive + 0.10 * unit_f32(frame.drop_impact),
+        WaveformFxMode::Dynamic => 1.0 + 0.28 * drive + 0.10 * unit_f32(frame.drop_impact) * audio,
     }
 }
 
@@ -517,7 +466,64 @@ pub(crate) fn climax_rim_aura_intensity(
     } else {
         0.0
     };
-    (climax_base.max(drop_impact) * mode_scale).clamp(0.0, 1.0)
+    (climax_base.max(drop_impact) * mode_scale * super::cover_sparks::audio_presence(frame))
+        .clamp(0.0, 1.0)
+}
+
+/// Hero shadow stack. Offsets, blur and spread follow hover only; sound moves colour alpha alone.
+fn hero_shadow_layers(
+    dark: bool,
+    shadow_factor: f32,
+    hover_t: f32,
+    luminous: Hsla,
+    accent: u32,
+    climax_aura: f32,
+    rim_boost: f32,
+) -> Vec<BoxShadow> {
+    let tone = |dark_alpha: f32, light_alpha: f32| if dark { dark_alpha } else { light_alpha };
+    let mut layers = vec![
+        BoxShadow {
+            color: gpui::black().opacity(tone(0.50, 0.22) * shadow_factor),
+            offset: point(px(0.0), px(18.0)),
+            blur_radius: px(44.0 + 12.0 * hover_t),
+            spread_radius: px(-10.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: gpui::black().opacity(tone(0.35, 0.14) * shadow_factor),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: luminous
+                .opacity(tone(0.16, 0.10) * shadow_factor * (1.0 + RIM_GLOW_GAIN * rim_boost)),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(60.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ];
+    if climax_aura > 0.001 && shadow_factor > 0.01 {
+        layers.push(BoxShadow {
+            color: rgb(accent)
+                .alpha(tone(0.34, 0.24) * climax_aura * shadow_factor)
+                .into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(4.0),
+            inset: false,
+        });
+        layers.push(BoxShadow {
+            color: luminous.opacity(tone(0.22, 0.14) * climax_aura * shadow_factor),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(64.0),
+            spread_radius: px(3.0),
+            inset: false,
+        });
+    }
+    layers
 }
 
 fn thumb_is_empty(off: &isize, prev: &[(isize, String, String)]) -> bool {
@@ -745,7 +751,7 @@ pub fn render(
         hover_t,
         pressed_offset,
         press_t,
-        breath_scale,
+        motes,
         animating,
         departing_cover,
     ) = {
@@ -782,14 +788,8 @@ pub fn render(
             st.pos.step(dt);
             st.hover_phase.step(dt);
             st.press_phase.step(dt);
-            step_beat_breath(
-                st,
-                &waveform_frame,
-                playing,
-                reduce_motion,
-                track_switched,
-                dt,
-            );
+            st.motes
+                .step(&waveform_frame, playing, reduce_motion, track_switched, dt);
 
             if st.pos.is_settled() {
                 st.departing_cover = None;
@@ -805,7 +805,7 @@ pub fn render(
                 st.hover_phase.value,
                 st.pressed_offset,
                 st.press_phase.value,
-                cover_flow_breath_scale(st.bass_breath.value),
+                st.motes,
                 is_animating,
                 st.departing_cover.clone(),
             )
@@ -1057,59 +1057,24 @@ pub fn render(
         .fold(0.0f32, f32::max);
     let reflection_glow_mul = reflection_glow_multiplier(&waveform_frame, playing, reduce_motion);
     let climax_aura = climax_rim_aura_intensity(&waveform_frame, playing, reduce_motion);
-    let hero_breath_px = s * breath_scale * hero_frame_t;
 
-    // 1. Hero shadows & climax rim bloom behind canvases.
-    let mut hero_shadow_list = vec![
-        BoxShadow {
-            color: gpui::black().opacity((if p.dark { 0.50 } else { 0.22 }) * shadow_factor),
-            offset: point(px(0.0), px(18.0)),
-            blur_radius: px(44.0 + 12.0 * hero_hover_t),
-            spread_radius: px(-10.0),
-            inset: false,
-        },
-        BoxShadow {
-            color: gpui::black().opacity((if p.dark { 0.35 } else { 0.14 }) * shadow_factor),
-            offset: point(px(0.0), px(4.0)),
-            blur_radius: px(12.0),
-            spread_radius: px(-2.0),
-            inset: false,
-        },
-        BoxShadow {
-            color: luminous.opacity((if p.dark { 0.16 } else { 0.10 }) * shadow_factor),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(60.0),
-            spread_radius: px(0.0),
-            inset: false,
-        },
-    ];
-    if climax_aura > 0.001 && shadow_factor > 0.01 {
-        hero_shadow_list.push(BoxShadow {
-            color: rgb(p.accent)
-                .alpha((if p.dark { 0.34 } else { 0.24 }) * climax_aura * shadow_factor)
-                .into(),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(22.0 + 14.0 * climax_aura),
-            spread_radius: px(2.0 + 3.0 * climax_aura),
-            inset: false,
-        });
-        hero_shadow_list.push(BoxShadow {
-            color: luminous
-                .opacity((if p.dark { 0.22 } else { 0.14 }) * climax_aura * shadow_factor),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(52.0 + 18.0 * climax_aura),
-            spread_radius: px(4.0 * climax_aura),
-            inset: false,
-        });
-    }
+    // 1. Hero shadows & colour rim light behind canvases.
     let hero_shadows = div()
         .absolute()
-        .left(px(cx_mid - (s + hero_breath_px) * 0.5))
-        .top(px(14.0 + hero_lift_y - hero_breath_px * 0.5))
-        .w(px(s + hero_breath_px))
-        .h(px(s + hero_breath_px))
+        .left(px(cx_mid - s * 0.5))
+        .top(px(14.0 + hero_lift_y))
+        .w(px(s))
+        .h(px(s))
         .rounded(px(10.0))
-        .shadow(hero_shadow_list);
+        .shadow(hero_shadow_layers(
+            p.dark,
+            shadow_factor,
+            hero_hover_t,
+            luminous,
+            p.accent,
+            climax_aura,
+            motes.rim_boost(),
+        ));
 
     // 2. Floor hairline at y = 14 + S + 1.
     let hairline_y = 14.0 + s + 1.0;
@@ -1285,16 +1250,6 @@ pub fn render(
             .filter(|_| ps.url.is_none())
             .map(|track| sleeve_seed(&track.id));
         let side_t = u.abs().clamp(0.0, 1.0);
-        let slot_breath = if offset == 0 {
-            breath_scale * (1.0 - side_t)
-        } else {
-            0.0
-        };
-        let paint_scale = 1.0 + slot_breath;
-        let paint_w = g.width * paint_scale;
-        let paint_x0 = cover_cx - paint_w * 0.5;
-        let paint_h_outer = h_outer * paint_scale;
-        let paint_h_inner = h_inner * paint_scale;
 
         let cover_canvas = div()
             .absolute()
@@ -1305,15 +1260,15 @@ pub fn render(
                 canvas(
                     |bounds, _, _| bounds,
                     move |bounds, _, window, _| {
-                        let x0 = f32::from(bounds.origin.x) + paint_x0;
-                        let x1 = x0 + paint_w;
+                        let x0 = f32::from(bounds.origin.x) + cover_left;
+                        let x1 = x0 + g.width;
                         let yc = f32::from(bounds.origin.y) + y_c + lift_y;
                         let (hl, hr) = if u < 0.0 {
-                            (paint_h_outer, paint_h_inner)
+                            (h_outer, h_inner)
                         } else if u > 0.0 {
-                            (paint_h_inner, paint_h_outer)
+                            (h_inner, h_outer)
                         } else {
-                            (paint_h_outer, paint_h_outer)
+                            (h_outer, h_outer)
                         };
 
                         if let Some(img) = &slot_image {
@@ -1321,13 +1276,13 @@ pub fn render(
                             let fw = (fsize.width.0.max(1)) as f32;
                             let fh = (fsize.height.0.max(1)) as f32;
                             let aspect = (fw / fh).max(1.0);
-                            let img_w = paint_w * aspect;
-                            let img_x = x0 - (img_w - paint_w) * 0.5;
+                            let img_w = g.width * aspect;
+                            let img_x = x0 - (img_w - g.width) * 0.5;
 
-                            if (paint_h_outer - paint_h_inner).abs() < 0.5 {
+                            if (h_outer - h_inner).abs() < 0.5 {
                                 let cover_bounds = Bounds::new(
                                     point(px(x0), px(yc - hl * 0.5)),
-                                    size(px(paint_w), px(hl)),
+                                    size(px(g.width), px(hl)),
                                 );
                                 let img_bounds = Bounds::new(
                                     point(px(img_x), px(yc - hl * 0.5)),
@@ -1342,7 +1297,7 @@ pub fn render(
                                     false,
                                 );
                             } else {
-                                let steps = (paint_w / 2.0).ceil().max(1.0) as usize;
+                                let steps = (g.width / 2.0).ceil().max(1.0) as usize;
                                 for j in 0..steps {
                                     let sx = x0 + (j as f32) * 2.0;
                                     let sw = (x1 - sx).clamp(0.5, 2.0);
@@ -1367,7 +1322,7 @@ pub fn render(
                                 }
                             }
                         } else if let Some(seed) = sleeve {
-                            paint_sleeve(seed, x0, yc, paint_w, [hl, hr], window);
+                            paint_sleeve(seed, x0, yc, g.width, [hl, hr], window);
                         } else {
                             let pts = [
                                 point(px(x0), px(yc - hl * 0.5)),
@@ -1384,7 +1339,7 @@ pub fn render(
                         let br = point(px(x1), px(yc + hr * 0.5));
                         let bl = point(px(x0), px(yc + hl * 0.5));
 
-                        if side_t > 0.01 && (paint_h_outer - paint_h_inner).abs() >= 0.5 {
+                        if side_t > 0.01 && (h_outer - h_inner).abs() >= 0.5 {
                             let (fog_l, fog_r) = if u < 0.0 {
                                 (
                                     g.fog_outer * fog_mul * side_t,
@@ -1409,9 +1364,9 @@ pub fn render(
                             // 28px hero-cast shadow on +/-1 inner edge.
                             if u.abs() <= 1.5 {
                                 let cast_a = (if p.dark { 0.42 } else { 0.22 }) * side_t;
-                                let band = 28.0_f32.min(paint_w);
+                                let band = 28.0_f32.min(g.width);
                                 if u < 0.0 {
-                                    let t_band = ((paint_w - band) / paint_w).clamp(0.0, 1.0);
+                                    let t_band = ((g.width - band) / g.width).clamp(0.0, 1.0);
                                     let h_band = hl + (hr - hl) * t_band;
                                     let b_tl = point(px(x1 - band), px(yc - h_band * 0.5));
                                     let b_bl = point(px(x1 - band), px(yc + h_band * 0.5));
@@ -1425,7 +1380,7 @@ pub fn render(
                                         window,
                                     );
                                 } else {
-                                    let t_band = (band / paint_w).clamp(0.0, 1.0);
+                                    let t_band = (band / g.width).clamp(0.0, 1.0);
                                     let h_band = hl + (hr - hl) * t_band;
                                     let b_tr = point(px(x0 + band), px(yc - h_band * 0.5));
                                     let b_br = point(px(x0 + band), px(yc + h_band * 0.5));
@@ -1442,7 +1397,7 @@ pub fn render(
                             }
 
                             // 3px outer spine glint.
-                            let spine_w = 3.0_f32.min(paint_w);
+                            let spine_w = 3.0_f32.min(g.width);
                             let (s_top, s_bot) = if p.dark {
                                 (0.26 * side_t, 0.04 * side_t)
                             } else {
@@ -1454,7 +1409,7 @@ pub fn render(
                                 gpui::white().opacity(s_bot),
                             );
                             if u < 0.0 {
-                                let t_s = (spine_w / paint_w).clamp(0.0, 1.0);
+                                let t_s = (spine_w / g.width).clamp(0.0, 1.0);
                                 let h_s = hl + (hr - hl) * t_s;
                                 paint_quad_path(
                                     [
@@ -1467,7 +1422,7 @@ pub fn render(
                                     window,
                                 );
                             } else {
-                                let t_s = ((paint_w - spine_w) / paint_w).clamp(0.0, 1.0);
+                                let t_s = ((g.width - spine_w) / g.width).clamp(0.0, 1.0);
                                 let h_s = hl + (hr - hl) * t_s;
                                 paint_quad_path(
                                     [
@@ -1516,17 +1471,43 @@ pub fn render(
 
     // Rounded hero frame overlay (replaces square 4-line stroke).
     let hero_frame_overlay = (hero_frame_t > 0.01).then(|| {
-        let hero_vis_s = s + hero_breath_px;
         div()
             .absolute()
-            .left(px(cx_mid - hero_vis_s * 0.5))
-            .top(px(14.0 + hero_lift_y - hero_breath_px * 0.5))
-            .w(px(hero_vis_s))
-            .h(px(hero_vis_s))
+            .left(px(cx_mid - s * 0.5))
+            .top(px(14.0 + hero_lift_y))
+            .w(px(s))
+            .h(px(s))
             .rounded(px(10.0))
             .border_1()
-            .border_color(luminous.opacity((0.28 + 0.16 * climax_aura) * hero_frame_t))
+            .border_color(luminous.opacity(HERO_FRAME_ALPHA * hero_frame_t))
+            .children(super::cover_sparks::paint(
+                super::cover_sparks::Layout::Stage,
+                waveform_frame.position_ms,
+                if pos_frac < 0.001 {
+                    (motes.rim_boost() * 1.55).min(1.0)
+                } else {
+                    0.0
+                },
+                &p,
+            ))
     });
+
+    // Motes sit above every cover but never inside the hero's column, so neighbours cannot hide them.
+    let mote_presence = motes::presence(pos_frac);
+    let mote_layer = MoteLayout::new(hero_col_w, container_h, s, 14.0)
+        .filter(|_| mote_presence > 0.0 && !motes.is_idle())
+        .map(|layout| {
+            let look = MoteLook::new(luminous, rgb(p.accent), p.dark);
+            div().absolute().inset_0().size_full().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        motes::paint(window, bounds.origin, &motes, &layout, &look, mote_presence);
+                    },
+                )
+                .size_full(),
+            )
+        });
 
     // Compute pairwise-disjoint hit rects for -2..=2.
     let hit_rects = compute_slot_hit_rects(&raw_hit_slots, cx_mid, s * 0.5);
@@ -1814,6 +1795,7 @@ pub fn render(
         .child(floor_hairline)
         .when_some(reflection_container, |el, refl| el.child(refl))
         .children(slot_layers)
+        .when_some(mote_layer, |el, layer| el.child(layer))
         .when_some(hero_frame_overlay, |el, frame| el.child(frame))
         .children(hit_targets)
         .when_some(hovered_badge, |el, badge| el.child(badge))
@@ -2350,179 +2332,72 @@ mod tests {
         );
     }
 
-    fn dynamic_frame(beat_serial: u64, bass: f32, drop_impact: f32) -> WaveformFrameSample {
-        WaveformFrameSample {
-            beat_serial,
-            bass,
-            energy: bass,
-            drop_impact,
-            fx_mode: WaveformFxMode::Dynamic,
-            ..Default::default()
-        }
-    }
-
     #[test]
-    fn beat_serial_deduplication_prevents_mount_track_switch_and_double_impulses() {
-        let t0 = Instant::now();
-        let mut st = CoverFlowState::new(false);
+    fn hero_shadow_geometry_ignores_sound_and_only_the_colour_light_answers() {
+        let luminous: Hsla = rgb(0x4c8fe5).into();
+        let layers =
+            |aura: f32, rim: f32| hero_shadow_layers(true, 1.0, 0.0, luminous, 0xe5a94c, aura, rim);
+        let geometry = |l: &BoxShadow| (l.offset, l.blur_radius, l.spread_radius, l.inset);
 
-        // Mount with non-zero beat_serial must initialize last_beat_serial without firing a fake kick.
-        let mount_switched = reconcile_track_change(
-            &mut st,
-            Some((Some(0), "a".into())),
-            Some("a"),
-            Some(0),
-            true,
-            false,
-            t0,
-        );
-        assert!(mount_switched);
-        let mount_frame = dynamic_frame(7, 1.0, 1.0);
-        step_beat_breath(
-            &mut st,
-            &mount_frame,
-            true,
-            false,
-            mount_switched,
-            1.0 / 60.0,
-        );
-        assert_eq!(st.last_beat_serial, 7);
-        assert_eq!(st.bass_breath.value, 0.0);
-        assert_eq!(st.bass_breath.velocity, 0.0);
-        assert!(st.bass_breath.is_settled());
-
-        // New beat_serial triggers exactly one impulse; calling twice with same serial does not double-impulse.
-        let kick_frame = dynamic_frame(8, 0.8, 0.0);
-        step_beat_breath(&mut st, &kick_frame, true, false, false, 1.0 / 60.0);
-        let vel_after_first = st.bass_breath.velocity;
-        let val_after_first = st.bass_breath.value;
-        assert!(vel_after_first > 0.0 && val_after_first > 0.0);
-
-        let mut single_ref = st.clone();
-        step_beat_breath(&mut st, &kick_frame, true, false, false, 1.0 / 60.0);
-        single_ref.bass_breath.step(1.0 / 60.0);
-        assert_eq!(st.bass_breath.velocity, single_ref.bass_breath.velocity);
-        assert_eq!(st.bass_breath.value, single_ref.bass_breath.value);
-
-        // Track switch snaps breath to zero and adopts new beat_serial without firing a kick.
-        let switched = reconcile_track_change(
-            &mut st,
-            Some((Some(1), "b".into())),
-            Some("b"),
-            Some(1),
-            true,
-            false,
-            t0 + Duration::from_millis(50),
-        );
-        assert!(switched);
-        let next_track_frame = dynamic_frame(9, 1.0, 1.0);
-        step_beat_breath(
-            &mut st,
-            &next_track_frame,
-            true,
-            false,
-            switched,
-            1.0 / 60.0,
-        );
-        assert_eq!(st.last_beat_serial, 9);
-        assert_eq!(st.bass_breath.value, 0.0);
-        assert_eq!(st.bass_breath.velocity, 0.0);
-        assert!(st.bass_breath.is_settled());
-    }
-
-    #[test]
-    fn bass_breath_scale_is_strictly_clamped_and_snaps_when_inactive() {
-        let mut st = CoverFlowState::new(false);
-        st.mounted = true;
-        st.track_key = Some((Some(0), "a".into()));
-        st.last_beat_serial = 1;
-
-        // Even under max bass + max drop_impact + rapid consecutive beats, scale boost never exceeds 3%.
-        let mut max_scale = 0.0_f32;
-        for serial in 2..=12 {
-            let f = dynamic_frame(serial, 1.0, 1.0);
-            step_beat_breath(&mut st, &f, true, false, false, 1.0 / 60.0);
-            let scale = cover_flow_breath_scale(st.bass_breath.value);
-            max_scale = max_scale.max(scale);
-            assert!(scale <= 0.03, "scale boost exceeded 3%: {scale}");
-        }
-        assert!(
-            max_scale > 0.015,
-            "expected visible breath, got {max_scale}"
-        );
-        assert_eq!(cover_flow_breath_scale(f32::NAN), 0.0);
-        assert_eq!(cover_flow_breath_scale(0.15), 0.03);
-
-        // Pausing immediately snaps bass_breath to 0.0 and settles.
-        let active_frame = dynamic_frame(12, 1.0, 1.0);
-        step_beat_breath(&mut st, &active_frame, false, false, false, 1.0 / 60.0);
-        assert_eq!(st.bass_breath.value, 0.0);
-        assert!(st.bass_breath.is_settled());
-
-        // Re-excite, then switch to Off and reduce_motion: both snap to 0.0.
-        step_beat_breath(
-            &mut st,
-            &dynamic_frame(13, 1.0, 0.5),
-            true,
-            false,
-            false,
-            1.0 / 60.0,
-        );
-        assert!(st.bass_breath.value > 0.0);
-        let off_frame = WaveformFrameSample {
-            fx_mode: WaveformFxMode::Off,
-            ..dynamic_frame(14, 1.0, 1.0)
-        };
-        step_beat_breath(&mut st, &off_frame, true, false, false, 1.0 / 60.0);
-        assert_eq!(st.bass_breath.value, 0.0);
-        assert!(st.bass_breath.is_settled());
-
-        step_beat_breath(
-            &mut st,
-            &dynamic_frame(15, 1.0, 0.5),
-            true,
-            false,
-            false,
-            1.0 / 60.0,
-        );
-        assert!(st.bass_breath.value > 0.0);
-        step_beat_breath(
-            &mut st,
-            &dynamic_frame(16, 1.0, 1.0),
-            true,
-            true,
-            false,
-            1.0 / 60.0,
-        );
-        assert_eq!(st.bass_breath.value, 0.0);
-        assert!(st.bass_breath.is_settled());
-    }
-
-    #[test]
-    fn bass_breath_60hz_and_120hz_peak_parity() {
-        let run_at_hz = |hz: usize| -> f32 {
-            let dt = 1.0 / hz as f32;
-            let mut st = CoverFlowState::new(false);
-            st.mounted = true;
-            st.track_key = Some((Some(0), "a".into()));
-            st.last_beat_serial = 1;
-
-            let kick = dynamic_frame(2, 0.9, 0.25);
-            let mut peak = 0.0_f32;
-            for _ in 0..hz {
-                step_beat_breath(&mut st, &kick, true, false, false, dt);
-                peak = peak.max(cover_flow_breath_scale(st.bass_breath.value));
+        let quiet = layers(0.0, 0.0);
+        assert_eq!(quiet.len(), 3);
+        for (aura, rim) in [(0.0, 1.0), (0.2, 0.0), (0.6, 0.5), (1.0, 1.0)] {
+            let loud = layers(aura, rim);
+            for (a, b) in quiet.iter().zip(&loud) {
+                assert_eq!(geometry(a), geometry(b), "aura {aura} rim {rim}");
             }
-            peak
-        };
+        }
+        let full = layers(1.0, 1.0);
+        let weak = layers(0.2, 0.0);
+        assert_eq!((full.len(), weak.len()), (5, 5));
+        for (a, b) in full[3..].iter().zip(&weak[3..]) {
+            assert_eq!(geometry(a), geometry(b));
+            assert!(a.color.a > b.color.a);
+        }
 
-        let peak_60 = run_at_hz(60);
-        let peak_120 = run_at_hz(120);
-        assert!(peak_60 > 0.015 && peak_60 <= 0.03);
+        let rim_alpha = |rim| layers(0.0, rim)[2].color.a;
+        assert!(rim_alpha(1.0) > rim_alpha(0.5) && rim_alpha(0.5) > rim_alpha(0.0));
         assert!(
-            (peak_60 - peak_120).abs() <= 0.001,
-            "60Hz ({peak_60}) vs 120Hz ({peak_120}) peak drift exceeded tolerance"
+            (rim_alpha(0.0) - 0.16).abs() < 1e-5,
+            "idle glow keeps its old strength"
         );
+
+        let hovered = hero_shadow_layers(true, 1.0, 1.0, luminous, 0xe5a94c, 0.0, 0.0);
+        assert!(
+            hovered[0].blur_radius > quiet[0].blur_radius,
+            "hover still lifts the shadow"
+        );
+        let sliding = hero_shadow_layers(true, 0.0, 0.0, luminous, 0xe5a94c, 1.0, 1.0);
+        assert!(
+            sliding.iter().all(|l| l.color.a == 0.0),
+            "no glow while the hero slides"
+        );
+    }
+
+    #[test]
+    fn silent_tempo_grid_never_relights_the_hero_cover() {
+        let mut field = MoteField::new();
+        let mut frame = WaveformFrameSample {
+            fx_mode: WaveformFxMode::Dynamic,
+            is_climax: true,
+            energy: 1.0 / 255.0,
+            beat_pulse: 1.0,
+            drop_impact: 1.0,
+            ..Default::default()
+        };
+        for tick in 0..90 {
+            frame.position_ms = 10_000 + tick * 17;
+            frame.beat_serial = 20 + tick / 30;
+            field.step(&frame, true, false, tick == 0, 0.017);
+            assert!(field.is_idle());
+            assert_eq!(field.rim_boost(), 0.0);
+            assert_eq!(climax_rim_aura_intensity(&frame, true, false), 0.0);
+            assert_eq!(reflection_glow_multiplier(&frame, true, false), 1.0);
+        }
+        frame.beat_serial += 1;
+        frame.bass = 0.75;
+        field.step(&frame, true, false, false, 0.017);
+        assert!(field.rim_boost() > 0.0);
     }
 
     #[test]

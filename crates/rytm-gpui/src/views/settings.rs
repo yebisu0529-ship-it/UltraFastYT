@@ -48,8 +48,8 @@ pub(super) const WAVEFORM_FX_OPTIONS: [(WaveformFxMode, &str, &str, &str); 3] = 
 ];
 
 pub(super) const WAVEFORM_FX_REDUCE_MOTION_NOTE: (&str, &str) = (
-    "OS Reduce Motion automatically pauses dynamic motion while keeping the static waveform visible.",
-    "OS の視差効果を減らす設定時は動的な演出を自動停止し、静止波形のみを表示します。",
+    "Particles around the cover follow the music. Reduce Motion hides them and keeps the waveform still.",
+    "音に合わせてジャケットの周りに光の粒が広がります。OS で動きを減らす設定にすると、静止波形だけを表示します。",
 );
 
 pub(super) const fn waveform_fx_mode_labels(mode: WaveformFxMode) -> (&'static str, &'static str) {
@@ -246,7 +246,7 @@ fn waveform_fx_control(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
         .flex_col()
         .gap_1()
         .child(property(
-            app.store.t("Waveform FX", "波形演出"),
+            app.store.t("Waveform & particles", "波形と粒子"),
             div()
                 .flex()
                 .flex_wrap()

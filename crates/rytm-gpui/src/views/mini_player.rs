@@ -13,7 +13,10 @@ use rytm_core::{AppAxis, GlassMode, PlaybackStatus, WaveformFxMode, WaveformSect
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, dock::next_queued_track, motion, volume, waveform},
+    components::{
+        SHORTCUT_CONTEXT, cover_flow, cover_sparks, dock::next_queued_track, motion, volume,
+        waveform,
+    },
     glass::{self, Surface},
     http_client::sized_cover_url,
     i18n::{Locale, Text},
@@ -359,7 +362,8 @@ fn beat_breath_amount(playing: bool, fx_mode: WaveformFxMode, sample: &WaveformF
     } else {
         sanitize_unit(sample.drop_impact) * 0.14
     };
-    safe_clamp(pulse * 0.82 + bass * 0.18 + drop_lift, 0.0, mode_scale)
+    cover_sparks::audio_presence(sample)
+        * safe_clamp(pulse * 0.82 + bass * 0.18 + drop_lift, 0.0, mode_scale)
 }
 
 fn breath_border_color(palette: &RytmThemePalette, breath: f32, is_climax: bool) -> Hsla {
@@ -765,7 +769,9 @@ pub fn render(
 
     let pb = &app.store.playback;
     let is_playing = matches!(pb.status, PlaybackStatus::Playing | PlaybackStatus::Loading);
-    let playing_live = pb.status == PlaybackStatus::Playing;
+    let playing_live = pb.status == PlaybackStatus::Playing
+        && app.store.axis == AppAxis::Music
+        && pb.current_track.is_some();
     let shown_volume = volume::shown_for(cx, pb);
     let muted = shown_volume.silent();
     let pos_ms = app.store.playback_position_ms();
@@ -1018,6 +1024,12 @@ pub fn render(
                     .w(px(cover_block_w))
                     .h(px(58.0))
                     .flex_none()
+                    .children(cover_sparks::render(
+                        &app.store,
+                        reduce_motion,
+                        &palette,
+                        cover_sparks::Layout::Mini,
+                    ))
                     .on_hover(move |hovered, _, cx| {
                         peek_entity.update(cx, |state, cx| {
                             if state.hovered != *hovered {
@@ -1081,6 +1093,8 @@ pub fn render(
                             .map(|el| {
                                 if let Some(url) = art {
                                     el.child(img(url).size_full().object_fit(ObjectFit::Cover))
+                                } else if let Some(track) = &pb.current_track {
+                                    el.child(cover_flow::missing_cover(&track.id))
                                 } else {
                                     el.child(
                                         icon(IconName::Disc3).size(px(22.0)).text_color(fg_muted),
@@ -1445,6 +1459,23 @@ mod tests {
             None
         );
         assert_eq!(resolve_mini_badge(None, Some(f32::NAN), 360.0), None);
+    }
+
+    #[test]
+    fn silent_beats_in_a_tempo_grid_do_not_flash_the_mini_border() {
+        let frame = WaveformFrameSample {
+            beat_serial: 21,
+            beat_pulse: 1.0,
+            drop_impact: 0.8,
+            has_waveform: true,
+            energy: 1.0 / 255.0,
+            fx_mode: WaveformFxMode::Dynamic,
+            ..Default::default()
+        };
+        assert_eq!(
+            beat_breath_amount(true, WaveformFxMode::Dynamic, &frame),
+            0.0
+        );
     }
 
     #[test]

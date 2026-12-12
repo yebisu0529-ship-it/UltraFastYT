@@ -345,10 +345,10 @@ fn rows_for_query(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
         }
     }
     {
-        let en = "Cycle Waveform FX";
-        let ja = "波形演出モード切替";
-        let keywords =
-            "cycle waveform fx mode animation motion dynamic subtle off 波形 波形演出 モード 切替";
+        let en = "Cycle waveform & particles";
+        let ja = "波形と粒子の演出を切り替え";
+        let keywords = "cycle waveform fx mode animation motion dynamic subtle off cover particles \
+                        波形演出モード切替 ジャケット カバー 粒子 光の粒";
         let (mode_en, mode_ja) =
             super::settings::waveform_fx_mode_labels(store.config.waveform_fx_mode);
         if is_match(&query, &[en, ja, keywords, mode_en, mode_ja]) {
@@ -1926,21 +1926,21 @@ mod tests {
             (
                 Locale::En,
                 "Jump to Chorus / Drop",
-                "Cycle Waveform FX",
+                "Cycle waveform & particles",
                 WaveformFxMode::Dynamic,
                 "Dynamic",
             ),
             (
                 Locale::Ja,
                 "サビ・ドロップへジャンプ",
-                "波形演出モード切替",
+                "波形と粒子の演出を切り替え",
                 WaveformFxMode::Subtle,
                 "さりげなく",
             ),
             (
                 Locale::En,
                 "Jump to Chorus / Drop",
-                "Cycle Waveform FX",
+                "Cycle waveform & particles",
                 WaveformFxMode::Off,
                 "Off",
             ),
@@ -1959,7 +1959,14 @@ mod tests {
                 assert_eq!(jump.detail, "1:04");
             }
 
-            for query in ["waveform", "波形"] {
+            for query in [
+                "waveform",
+                "波形",
+                "波形演出",
+                "particles",
+                "粒子",
+                "光の粒",
+            ] {
                 store.palette_query = query.into();
                 let matched = rows_for_store(&store);
                 let fx = matched
