@@ -304,63 +304,19 @@ fn sample_sparkline_pill(
     waveform: Option<&IndexedWaveform>,
 ) -> Option<ActiveTrackPill> {
     let wf = waveform.filter(|wf| wf.track_id == track_id)?;
-    let peaks = wf.map.peaks.as_slice();
-    let n = peaks.len();
-    if n == 0 {
+    if wf.map.peaks.is_empty() || wf.map.covered_ms == 0 {
         return None;
     }
-
     let total_ms = wf
         .map
         .duration_ms
         .max(fallback_duration_ms)
         .max(wf.map.covered_ms);
-    let progress = if total_ms > 0 {
-        (pos_ms as f64 / total_ms as f64).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-
-    let covered_ratio = if wf.map.is_complete || total_ms == 0 {
-        1.0
-    } else if wf.map.covered_ms == 0 {
-        return None;
-    } else {
-        (wf.map.covered_ms as f64 / total_ms as f64).clamp(0.0, 1.0)
-    };
-    if covered_ratio <= 0.0 {
-        return None;
-    }
-
-    let mut bins = [0.0_f32; 16];
-    for (i, slot) in bins.iter_mut().enumerate() {
-        let r0 = i as f64 / 16.0;
-        if r0 >= covered_ratio {
-            *slot = 0.0;
-            continue;
-        }
-        let r1 = ((i + 1) as f64 / 16.0).min(covered_ratio);
-        let u0 = (r0 / covered_ratio).clamp(0.0, 1.0);
-        let u1 = (r1 / covered_ratio).clamp(u0, 1.0);
-
-        if n == 1 {
-            *slot = (f32::from(peaks[0]) / 255.0).clamp(0.0, 1.0);
-        } else if (u1 - u0) * (n as f64) >= 1.0 {
-            let b_start = ((u0 * n as f64).floor() as usize).min(n - 1);
-            let b_end = (((u1 * n as f64).floor() as usize).max(b_start + 1)).min(n);
-            let max_byte = peaks[b_start..b_end].iter().copied().max().unwrap_or(0);
-            *slot = (f32::from(max_byte) / 255.0).clamp(0.0, 1.0);
-        } else {
-            let center = ((u0 + u1) * 0.5 * (n - 1) as f64).clamp(0.0, (n - 1) as f64);
-            let i0 = (center.floor() as usize).min(n - 1);
-            let i1 = (i0 + 1).min(n - 1);
-            let frac = (center - i0 as f64) as f32;
-            let a = f32::from(peaks[i0]);
-            let b = f32::from(peaks[i1]);
-            *slot = ((a + (b - a) * frac) / 255.0).clamp(0.0, 1.0);
-        }
-    }
-
+    let progress = (pos_ms as f64 / total_ms as f64).clamp(0.0, 1.0) as f32;
+    let bins = std::array::from_fn(|i| {
+        wf.sample_bar_channels(i, 16, total_ms)
+            .map_or(0.0, |sample| sample.0)
+    });
     Some(ActiveTrackPill::Sparkline {
         peaks: bins,
         progress,
@@ -1999,7 +1955,9 @@ mod tests {
         };
         assert!((progress - 0.25).abs() < 1e-5);
         for (i, &val) in out.iter().enumerate() {
-            let expected = f32::from(peaks[i * 2 + 1]) / 255.0;
+            let a = f32::from(peaks[i * 2]);
+            let b = f32::from(peaks[i * 2 + 1]);
+            let expected = ((a * a + b * b) * 0.5).sqrt() / 255.0;
             assert!((val - expected).abs() < 1e-5, "bin {i}");
         }
     }

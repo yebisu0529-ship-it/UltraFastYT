@@ -2340,3 +2340,99 @@ async fn settings_roundtrip_waveform_fx_mode() {
         assert_eq!(json_body(&bytes)["waveform_fx_mode"], expected);
     }
 }
+
+#[tokio::test]
+async fn hidden_recommendations_filter_only_home_and_discovery_and_notify_once_per_change() {
+    let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+    let mut mock = MockBackend::new(test_cache_dir("recommendations"));
+    mock.events = Some(tx);
+    let app = app_with(Arc::new(mock));
+    let path = "/api/music/hidden";
+    let (_, before) = call(&app, get_auth("/api/music/home")).await;
+    let before = json_body(&before);
+    let item = &before["quick_picks"][1];
+    let track = json!({"id": item["id"], "title": item["title"], "artist": item["artist"]});
+    let hide = json!({"track":track,"hidden":true});
+    for _ in 0..2 {
+        let (status, body) = call(&app, put_json(path, &hide)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_body(&body), json!({"ok":true}));
+    }
+    let event = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+    assert_eq!(
+        event,
+        json!({"type":"recommendation_changed","payload":hide})
+    );
+    assert!(rx.try_recv().is_err());
+    let (_, list) = call(&app, get_auth(path)).await;
+    assert_eq!(json_body(&list), json!([track]));
+    let (_, home) = call(&app, get_auth("/api/music/home")).await;
+    let home = json_body(&home);
+    assert_eq!(home["quick_picks"].as_array().unwrap().len(), 2);
+    assert!(
+        home["sections"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["id"] != item["id"])
+    );
+    assert_eq!(home["featured_playlists"], before["featured_playlists"]);
+    let (_, discover) = call(&app, get_auth("/api/music/discover?mode=radar")).await;
+    assert!(
+        json_body(&discover)["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["track"]["id"] != item["id"])
+    );
+    let (_, search) = call(&app, get_auth("/api/music/search?q=glass&filter=all")).await;
+    assert_eq!(json_body(&search)["tracks"][0]["id"], item["id"]);
+    let show = json!({"track":{"id":item["id"]},"hidden":false});
+    let (status, _) = call(&app, put_json(path, &show)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WsEvent::RecommendationChanged { hidden: false, .. })
+    ));
+    let (_, home) = call(&app, get_auth("/api/music/home")).await;
+    assert_eq!(json_body(&home), before);
+    let (_, discover) = call(&app, get_auth("/api/music/discover?mode=radar")).await;
+    assert!(
+        json_body(&discover)["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["track"]["id"] == item["id"])
+    );
+}
+
+#[tokio::test]
+async fn hidden_recommendations_reject_unauthenticated_requests_and_bad_ids() {
+    let app = app();
+    let path = "/api/music/hidden";
+    let body = json!({"track":{"id":"t1"},"hidden":true});
+    let mut req = put_json(path, &body);
+    req.headers_mut().remove("x-rytm-token");
+    for req in [get(path), req] {
+        let (status, _) = call(&app, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    for id in [
+        "",
+        " ",
+        "a/b",
+        "C:\\track",
+        "a\nb",
+        "https://invalid.test/",
+        &"x".repeat(257),
+    ] {
+        let req = json!({"track":{"id":id},"hidden":true});
+        let (status, _) = call(&app, put_json(path, &req)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let extra = json!({"track":{"id":"abc","local_path":"private"},"hidden":true});
+    let (status, _) = call(&app, put_json(path, &extra)).await;
+    assert!(status.is_client_error());
+    let (_, list) = call(&app, get_auth(path)).await;
+    assert_eq!(json_body(&list), json!([]));
+}

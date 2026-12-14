@@ -276,41 +276,21 @@ fn sample_scrub_bar(
     };
 
     if let Some(wf) = wf
-        && effective_dur > 0
-        && !wf.map.peaks.is_empty()
-        && wf.map.covered_ms > 0
+        && let Some((amp, low, mid, high)) =
+            wf.sample_bar_channels(bar_idx, bar_count, effective_dur)
     {
         let bar_ms = ((frac as f64) * (effective_dur as f64)).round() as u64;
-        if bar_ms <= wf.map.covered_ms
-            && let Some((c_peak, c_low, c_mid, c_high, _)) = wf.sample_channels(bar_ms)
-        {
-            let t0 = (((bar_idx as f64) / (bar_count as f64)) * (effective_dur as f64))
-                .round()
-                .clamp(0.0, wf.map.covered_ms as f64) as u64;
-            let t1 = (((bar_idx as f64 + 1.0) / (bar_count as f64)) * (effective_dur as f64))
-                .round()
-                .clamp(0.0, wf.map.covered_ms as f64) as u64;
-
-            let mut best = (c_peak, c_low, c_mid, c_high);
-            for probe_ms in [t0, t1] {
-                if let Some((p, l, m, h, _)) = wf.sample_channels(probe_ms)
-                    && p > best.0
-                {
-                    best = (p, l, m, h);
-                }
-            }
-            let is_climax = wf
-                .section_at(bar_ms)
-                .is_some_and(|s| is_climax_section(s.kind));
-            return ScrubBarSample {
-                amp: best.0.clamp(0.0, 1.0),
-                low: best.1.clamp(0.0, 1.0),
-                mid: best.2.clamp(0.0, 1.0),
-                high: best.3.clamp(0.0, 1.0),
-                is_measured: true,
-                is_climax,
-            };
-        }
+        let is_climax = wf
+            .section_at(bar_ms)
+            .is_some_and(|s| is_climax_section(s.kind));
+        return ScrubBarSample {
+            amp,
+            low,
+            mid,
+            high,
+            is_measured: true,
+            is_climax,
+        };
     }
 
     ScrubBarSample {
@@ -328,6 +308,7 @@ fn snap_climax_seek_ms(
     raw_ratio: f32,
     canvas_w: f32,
     dur_ms: u64,
+    seek_end_ms: u64,
     alt_held: bool,
 ) -> (u64, Option<f32>) {
     let ratio = if raw_ratio.is_finite() {
@@ -347,10 +328,7 @@ fn snap_climax_seek_ms(
     };
 
     let mut best: Option<(f32, u64, f32)> = None;
-    for sec in &wf.sections {
-        if !is_climax_section(sec.kind) || sec.start_ms > dur_ms {
-            continue;
-        }
+    for sec in wf.climax_jump_sections(seek_end_ms.min(dur_ms)) {
         let sec_frac = (sec.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
         let dist_px = ((ratio - sec_frac) * canvas_w).abs();
         if dist_px <= CLIMAX_MAGNET_PX && best.is_none_or(|(best_d, _, _)| dist_px < best_d) {
@@ -382,6 +360,7 @@ fn resolve_scrub_hover_preview(
     hover_ratio: f32,
     canvas_w: f32,
     dur_ms: u64,
+    seek_end_ms: u64,
     ja: bool,
     alt_held: bool,
 ) -> Option<ScrubHoverPreview> {
@@ -390,7 +369,7 @@ fn resolve_scrub_hover_preview(
     }
     let clamped_ratio = hover_ratio.clamp(0.0, 1.0);
     let (target_ms, snapped_ratio) =
-        snap_climax_seek_ms(wf, clamped_ratio, canvas_w, dur_ms, alt_held);
+        snap_climax_seek_ms(wf, clamped_ratio, canvas_w, dur_ms, seek_end_ms, alt_held);
     let section = wf.and_then(|w| w.section_at(target_ms));
     let section_kind = section.map(|s| s.kind);
     let section_label = section_kind.map(|k| waveform::section_label(k, ja));
@@ -434,6 +413,7 @@ fn render_scrub_canvas(
 ) -> impl IntoElement {
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = app.store.playback.duration_ms;
+    let seek_end_ms = app.store.climax_seek_end_ms();
     let buf_ms = app.store.playback.buffered_ms;
     let hover_ratio = app.store.scrub_hover_ratio;
     let dragging = app.store.scrub_dragging;
@@ -508,7 +488,9 @@ fn render_scrub_canvas(
 
             let (snapped_ms, snapped_ratio) = if hovered && !dragging {
                 hover_ratio
-                    .map(|hr| snap_climax_seek_ms(wf.as_deref(), hr, w, dur_ms, alt_held))
+                    .map(|hr| {
+                        snap_climax_seek_ms(wf.as_deref(), hr, w, dur_ms, seek_end_ms, alt_held)
+                    })
                     .unwrap_or((0, None))
             } else {
                 (0, None)
@@ -732,6 +714,9 @@ fn render_scrub_canvas(
                 && h >= 8.0
                 && let Some(wf_ref) = wf.as_deref()
             {
+                let mut jump_sections = wf_ref
+                    .climax_jump_sections(seek_end_ms.min(effective_dur))
+                    .peekable();
                 for sec in &wf_ref.sections {
                     if sec.start_ms > effective_dur {
                         continue;
@@ -739,7 +724,10 @@ fn render_scrub_canvas(
                     let sec_frac = (sec.start_ms as f32 / effective_dur as f32).clamp(0.0, 1.0);
                     let sx = bounds.origin.x + px(sec_frac * w);
                     let sec_col = waveform::section_accent_color(&palette_copy, sec.kind);
-                    if is_climax_section(sec.kind) {
+                    if jump_sections
+                        .next_if(|jump| jump.start_ms == sec.start_ms)
+                        .is_some()
+                    {
                         let is_snapped = snapped_ratio.is_some() && snapped_ms == sec.start_ms;
                         let cap_w = if is_snapped { 5.0 } else { 3.5 };
                         let cap_h = if is_snapped { 4.0 } else { 3.0 };
@@ -866,6 +854,7 @@ fn render_scrub_canvas(
                         ratio,
                         w,
                         dur_ms,
+                        app.store.climax_seek_end_ms(),
                         alt,
                     );
                     app.store.scrub_dragging = true;
@@ -958,6 +947,7 @@ fn render_scrub_canvas(
                                 ratio,
                                 w,
                                 dur_ms,
+                                app.store.climax_seek_end_ms(),
                                 alt,
                             );
                             if is_over {
@@ -1087,26 +1077,25 @@ pub fn render(
         app.store.scrub_hover_ratio = None;
     }
     let active_wf = active_track_waveform(app).map(Arc::as_ref);
-    let hover_preview = active_scrub_hover_ratio(
-        app.store.scrub_hover_ratio,
-        window_hovered,
-        dragging,
-    )
-    .and_then(|hr| {
-        resolve_scrub_hover_preview(active_wf, hr, scrub_canvas_w, dur_ms, ja, scrub_alt_held)
-    });
+    let hover_preview =
+        active_scrub_hover_ratio(app.store.scrub_hover_ratio, window_hovered, dragging).and_then(
+            |hr| {
+                resolve_scrub_hover_preview(
+                    active_wf,
+                    hr,
+                    scrub_canvas_w,
+                    dur_ms,
+                    app.store.climax_seek_end_ms(),
+                    ja,
+                    scrub_alt_held,
+                )
+            },
+        );
     let hover_pos_ms = hover_preview.as_ref().map(|p| p.target_ms);
-    let has_climax = active_wf.is_some_and(|wf| {
-        !wf.climax_starts.is_empty()
-            || wf.sections.iter().any(|s| is_climax_section(s.kind))
-            || wf.map.peak_drop_ms.is_some()
-            || wf.map.climax_ms.is_some()
-    });
-    let next_drop_approaching = app
-        .store
-        .waveform_frame
-        .next_drop_ms
-        .is_some_and(|ms| ms > 0 && ms <= DROP_APPROACH_WINDOW_MS);
+    let jump = app.store.next_climax_jump();
+    let jump_label = jump.map(|s| waveform::climax_jump_label(s.kind, ja));
+    let next_drop_approaching =
+        jump.is_some_and(|s| s.start_ms > pos_ms && s.start_ms - pos_ms <= DROP_APPROACH_WINDOW_MS);
     let effective_fx = if cx.reduce_motion() {
         WaveformFxMode::Off
     } else {
@@ -1521,7 +1510,6 @@ pub fn render(
                 }),
         )
         .child({
-            let drop_label = app.store.t("Drop", "サビへ");
             div()
                 .w_full()
                 .flex()
@@ -1628,7 +1616,7 @@ pub fn render(
                         .text_color(fg_muted)
                         .child(format_mmss(dur_ms)),
                 )
-                .when(has_climax, |row| {
+                .when_some(jump_label, |row, jump_label| {
                     let pill_tint = if next_drop_approaching {
                         accent
                     } else {
@@ -1679,7 +1667,7 @@ pub fn render(
                                     accent.alpha(0.85)
                                 },
                             ))
-                            .child(drop_label),
+                            .child(jump_label),
                     )
                 })
         });
@@ -2266,7 +2254,7 @@ mod tests {
             track_id: "track-dock-test".to_string(),
             playback_epoch: Some("e1".to_string()),
             map: TrackWaveformMap {
-                version: 1,
+                version: rytm_core::WAVEFORM_VERSION,
                 revision: 1,
                 duration_ms: 100_000,
                 covered_ms,
@@ -2373,6 +2361,11 @@ mod tests {
         assert!(chorus_bar.amp > 0.7);
         assert!(chorus_bar.low > chorus_bar.high);
 
+        let narrow = sample_scrub_bar(Some(&partial), 0, scrub_bar_count(3.0), 100_000);
+        let expected = ((35.0_f32 * 40.0_f32.powi(2) + 15.0 * 220.0_f32.powi(2)) / 50.0).sqrt();
+        assert!(narrow.is_measured);
+        assert!((narrow.amp - expected / 255.0).abs() < 1e-6);
+
         // Tail past covered_ms (50s) falls back to deterministic ghost silhouette
         let tail_bar = sample_scrub_bar(Some(&partial), 70, bar_count, 100_000);
         assert!(!tail_bar.is_measured);
@@ -2396,47 +2389,65 @@ mod tests {
 
     #[test]
     fn hover_section_resolution_and_climax_magnet_behave_as_specified() {
-        let wf = mk_test_waveform(true, 100_000);
+        let mut wf = mk_test_waveform(true, 100_000);
         let canvas_w = 500.0_f32;
         let dur_ms = 100_000_u64;
 
         // Verse hover at 0.20 (20_000ms) -> not near climax start
-        let en = resolve_scrub_hover_preview(Some(&wf), 0.20, canvas_w, dur_ms, false, false)
-            .expect("valid hover preview");
+        let en =
+            resolve_scrub_hover_preview(Some(&wf), 0.20, canvas_w, dur_ms, dur_ms, false, false)
+                .expect("valid hover preview");
         assert_eq!(en.time_label, "0:20");
         assert_eq!(en.section_label, Some("Verse"));
         assert!(!en.snapped_to_climax);
 
-        let ja = resolve_scrub_hover_preview(Some(&wf), 0.20, canvas_w, dur_ms, true, false)
-            .expect("valid ja hover preview");
+        let ja =
+            resolve_scrub_hover_preview(Some(&wf), 0.20, canvas_w, dur_ms, dur_ms, true, false)
+                .expect("valid ja hover preview");
         assert_eq!(ja.section_label, Some("Aメロ"));
 
         // Near Chorus start (0.30 * 500 = 150px); 154px => ratio 0.308 (4px away <= 6px magnet)
-        let snapped = resolve_scrub_hover_preview(Some(&wf), 0.308, canvas_w, dur_ms, true, false)
-            .expect("snapped chorus preview");
+        let snapped =
+            resolve_scrub_hover_preview(Some(&wf), 0.308, canvas_w, dur_ms, dur_ms, true, false)
+                .expect("snapped chorus preview");
         assert!(snapped.snapped_to_climax);
         assert_eq!(snapped.target_ms, 30_000);
         assert_eq!(snapped.time_label, "0:30");
         assert_eq!(snapped.section_label, Some("サビ"));
 
         // Alt held disables magnet snap
-        let unsnapped = resolve_scrub_hover_preview(Some(&wf), 0.308, canvas_w, dur_ms, true, true)
-            .expect("alt-held unsnapped preview");
+        let unsnapped =
+            resolve_scrub_hover_preview(Some(&wf), 0.308, canvas_w, dur_ms, dur_ms, true, true)
+                .expect("alt-held unsnapped preview");
         assert!(!unsnapped.snapped_to_climax);
         assert_eq!(unsnapped.target_ms, 30_800);
 
-        // Near Drop start (0.60 * 500 = 300px); 295px => ratio 0.590 (5px away <= 6px magnet)
-        let (drop_ms, drop_ratio) = snap_climax_seek_ms(Some(&wf), 0.590, canvas_w, dur_ms, false);
+        assert_eq!(
+            snap_climax_seek_ms(Some(&wf), 0.590, canvas_w, dur_ms, dur_ms, false),
+            (59_000, None)
+        );
+        wf.sections
+            .retain(|s| s.kind != WaveformSectionKind::Chorus);
+        let (drop_ms, drop_ratio) =
+            snap_climax_seek_ms(Some(&wf), 0.590, canvas_w, dur_ms, dur_ms, false);
         assert_eq!(drop_ms, 60_000);
         assert_eq!(drop_ratio, Some(0.6));
 
         // Edge inputs never panic
         assert_eq!(
-            resolve_scrub_hover_preview(Some(&wf), f32::NAN, canvas_w, dur_ms, false, false),
+            resolve_scrub_hover_preview(
+                Some(&wf),
+                f32::NAN,
+                canvas_w,
+                dur_ms,
+                dur_ms,
+                false,
+                false
+            ),
             None
         );
         assert_eq!(
-            resolve_scrub_hover_preview(Some(&wf), 0.5, canvas_w, 0, false, false),
+            resolve_scrub_hover_preview(Some(&wf), 0.5, canvas_w, 0, 0, false, false),
             None
         );
     }
@@ -2448,17 +2459,17 @@ mod tests {
         let dur_ms = 100_000_u64;
 
         let suppressed = active_scrub_hover_ratio(Some(0.25), false, false).and_then(|hr| {
-            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, false, false)
+            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, dur_ms, false, false)
         });
         assert_eq!(suppressed, None);
 
         let while_dragging = active_scrub_hover_ratio(Some(0.25), false, true).and_then(|hr| {
-            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, false, false)
+            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, dur_ms, false, false)
         });
         assert!(while_dragging.is_some());
 
         let while_hovered = active_scrub_hover_ratio(Some(0.25), true, false).and_then(|hr| {
-            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, false, false)
+            resolve_scrub_hover_preview(Some(&wf), hr, canvas_w, dur_ms, dur_ms, false, false)
         });
         assert!(while_hovered.is_some());
     }

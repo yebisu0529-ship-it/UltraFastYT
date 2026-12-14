@@ -718,6 +718,29 @@ pub fn render(
     pane_height: f32,
     stacked: bool,
 ) -> AnyElement {
+    let visualizer =
+        super::visualizer::frame(&app.store, luminous, &active_palette(app), window, cx);
+    render_with_visualizer(
+        app,
+        window,
+        cx,
+        visualizer,
+        hero_col_w,
+        pane_height,
+        stacked,
+    )
+}
+
+pub(crate) fn render_with_visualizer(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+    visualizer: super::visualizer::Frame,
+    hero_col_w: f32,
+    pane_height: f32,
+    stacked: bool,
+) -> AnyElement {
+    let luminous = visualizer.accent;
     let p = active_palette(app);
     let reduce_motion = cx.reduce_motion();
     let state_entity = window.use_state(cx, |_, _| CoverFlowState::new(reduce_motion));
@@ -1795,6 +1818,10 @@ pub fn render(
         .child(floor_hairline)
         .when_some(reflection_container, |el, refl| el.child(refl))
         .children(slot_layers)
+        .when_some(
+            visualizer.surround(hero_col_w, s, 14.0 + hero_lift_y, mote_presence),
+            |el, layer| el.child(layer),
+        )
         .when_some(mote_layer, |el, layer| el.child(layer))
         .when_some(hero_frame_overlay, |el, frame| el.child(frame))
         .children(hit_targets)

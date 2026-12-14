@@ -1,6 +1,5 @@
 use std::{
     cell::Cell,
-    f32::consts::TAU,
     rc::Rc,
     sync::{Arc, LazyLock},
     time::Instant,
@@ -10,10 +9,9 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Background, Bounds, BoxShadow, ClickEvent, Context, DispatchPhase, FontFeatures,
     FontWeight, HighlightStyle, HitboxBehavior, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText, WeakEntity, Window,
-    canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, svg,
-    uniform_list,
+    MouseDownEvent, ObjectFit, ParentElement, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, StyledText, UnderlineStyle, Window, canvas,
+    div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, svg, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
@@ -380,8 +378,9 @@ fn render_track(
     } = layout;
     let p = active_palette(app);
     let glass = glass_mode(app);
-    let cover_flow = crate::components::cover_flow::render(
-        app, window, cx, luminous, hero_col_w, pane_h, stacked,
+    let visualizer = crate::components::visualizer::frame(&app.store, luminous, &p, window, cx);
+    let cover_flow = crate::components::cover_flow::render_with_visualizer(
+        app, window, cx, visualizer, hero_col_w, pane_h, stacked,
     );
     let store = &app.store;
     let title = track.as_ref().map_or_else(
@@ -509,15 +508,6 @@ fn render_track(
                 )),
             )
     });
-    let owner = cx.weak_entity();
-    let visualizer = window.use_state(cx, |_, _| Visualizer {
-        owner,
-        frame: Spectrum {
-            smooth: [0.0; 64],
-            peaks: [0.0; 64],
-        },
-        last: Instant::now(),
-    });
     let mode = store.visualizer_mode;
     let modes = VisualizerMode::ALL
         .into_iter()
@@ -530,11 +520,30 @@ fn render_track(
                 VisualizerMode::Prism => store.t("Prism", "プリズム"),
                 VisualizerMode::Off => store.t("Off", "オフ"),
             };
-            pill(("stage-mode", index), label, mode == item).on_click(cx.listener(
-                move |app, _, window, cx| {
+            let hint = match item {
+                VisualizerMode::Aurora => store.t(
+                    "Low, mid and high energy over the last 2 seconds",
+                    "直近2秒の低音・中音・高音を、上から順に表示",
+                ),
+                VisualizerMode::NeonBar => store.t(
+                    "64 frequency bands and their peaks",
+                    "低音から高音まで、64帯域の強さとピークを表示",
+                ),
+                VisualizerMode::Radial => store.t(
+                    "Bass, mids and treble from left to right",
+                    "左から低音・中音・高音。音が強いほど外に広がります",
+                ),
+                VisualizerMode::Prism => store.t(
+                    "Attack and decay across 16 frequency bands",
+                    "16帯域の立ち上がりと余韻を表示",
+                ),
+                VisualizerMode::Off => store.t("Hide the visualizer", "ビジュアライザーを隠す"),
+            };
+            pill(("stage-mode", index), label, mode == item)
+                .tooltip(hint)
+                .on_click(cx.listener(move |app, _, window, cx| {
                     app.dispatch(ControlAction::Visualizer(item), window, cx);
-                },
-            ))
+                }))
         });
     let meta_and_visualizer = div()
         .flex()
@@ -629,18 +638,18 @@ fn render_track(
         .children(inline_transport)
         .child(loop_controls(app, cx))
         .children(render_song_arc(app, cx, SongArcVariant::StagePane))
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .h(px(72.0))
-                .rounded(px(9.0))
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.well).alpha(0.8))
-                .child(visualizer),
-        )
+        .when(mode != VisualizerMode::Off && !cx.reduce_motion(), |el| {
+            el.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(72.0))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(rgb(p.well).alpha(if glass.is_some() { 0.55 } else { 0.75 }))
+                    .child(visualizer.analyzer()),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -852,17 +861,46 @@ fn word_progress(word: &LyricWord, line_end_ms: Option<u64>, clock_ms: u64) -> f
     ((clock_ms - word.start_ms) as f32 / (end_ms - word.start_ms) as f32).clamp(0.0, 1.0)
 }
 
-fn blend_lyric_glow(fg_hex: u32, glow: Hsla, glow_mix: f32, alpha: f32, dark: bool) -> Hsla {
+pub(super) const LYRIC_READABLE_ALPHA: f32 = 0.84;
+pub(super) const LYRIC_UNSUNG_ALPHA: f32 = 0.94;
+const LYRIC_PANEL_ALPHA: f32 = 0.975;
+const ACTIVE_LYRIC_ROW_ALPHA: f32 = 0.105;
+const SUNG_ACCENT: f32 = 0.88;
+
+pub(super) fn blend_lyric_glow(
+    fg_hex: u32,
+    glow: Hsla,
+    glow_mix: f32,
+    alpha: f32,
+    dark: bool,
+) -> Hsla {
     let base: gpui::Rgba = rgb(fg_hex);
-    let mut glow_rgb = gpui::Rgba::from(glow);
-    if dark {
-        // Lift deep or saturated cover hues toward pearl light so dark themes keep contrast.
-        glow_rgb = glow_rgb.blend(rgb(0xffffff).alpha(0.35));
-    }
-    glow_rgb.a = glow_mix.clamp(0.0, 1.0);
+    let neutral = rgb(if dark { 0xffffff } else { 0x000000 });
+    let tint = gpui::Rgba::from(glow);
+    let neutral_mix = if dark {
+        let luma = 0.2126 * tint.r + 0.7152 * tint.g + 0.0722 * tint.b;
+        ((0.76 - luma) / (1.0 - luma).max(0.01)).clamp(0.0, 1.0)
+    } else {
+        let energy = 0.2126 * tint.r * tint.r + 0.7152 * tint.g * tint.g + 0.0722 * tint.b * tint.b;
+        (1.0 - 0.26 / energy.sqrt().max(0.01)).clamp(0.0, 1.0)
+    };
+    let mut glow_rgb = tint.blend(neutral.alpha(neutral_mix));
+    glow_rgb.a = 0.86 * glow_mix.clamp(0.0, 1.0);
     let mut out = base.blend(glow_rgb);
     out.a = alpha.clamp(0.0, 1.0);
     Hsla::from(out)
+}
+
+fn lyric_highlight(color: Hsla, cursor: Option<Hsla>) -> HighlightStyle {
+    HighlightStyle {
+        color: Some(color),
+        underline: cursor.map(|color| UnderlineStyle {
+            thickness: px(2.0),
+            color: Some(color),
+            wavy: false,
+        }),
+        ..Default::default()
+    }
 }
 
 fn modulate_vocal_glow(glow: Hsla, luma_boost: f32, dark: bool) -> Hsla {
@@ -983,74 +1021,6 @@ fn snap_offset_to_grapheme_end(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_word_highlight_runs_inner(
-    words: &[LyricWord],
-    line_end_ms: Option<u64>,
-    clock_ms: u64,
-    fg_hex: u32,
-    glow: Hsla,
-    dark: bool,
-    glow_mix_scale: f32,
-    glow_luma_boost: f32,
-    unsung_alpha: f32,
-    sung_glow_mix: f32,
-    active_glow_weight: f32,
-) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
-    let mix_scale = if glow_mix_scale.is_finite() {
-        glow_mix_scale.clamp(0.5, 1.6)
-    } else {
-        1.0
-    };
-    let active_glow = modulate_vocal_glow(glow, glow_luma_boost, dark);
-    let mut full_text = String::new();
-    let mut raw_spans = Vec::with_capacity(words.len());
-    for word in words {
-        let start = full_text.len();
-        full_text.push_str(&word.text);
-        let end = full_text.len();
-        if start < end {
-            let prog = word_progress(word, line_end_ms, clock_ms).clamp(0.0, 1.0);
-            let (word_glow, glow_mix, alpha) = if prog > 0.0 && prog < 1.0 {
-                let ramp = if unsung_alpha < 0.36 {
-                    prog.sqrt()
-                } else {
-                    prog
-                };
-                (
-                    active_glow,
-                    (active_glow_weight * (1.0 - (prog - 0.5).abs()) * mix_scale).clamp(0.0, 0.94),
-                    unsung_alpha + (1.0 - unsung_alpha) * ramp,
-                )
-            } else if prog >= 1.0 {
-                (glow, sung_glow_mix, 1.0)
-            } else {
-                (glow, 0.0, unsung_alpha)
-            };
-            let color = blend_lyric_glow(fg_hex, word_glow, glow_mix, alpha, dark);
-            raw_spans.push((start, end, color));
-        }
-    }
-    let unit_ranges = grapheme_unit_ranges(&full_text);
-    let mut highlights = Vec::with_capacity(raw_spans.len());
-    let mut cursor = 0usize;
-    for (raw_start, raw_end, color) in raw_spans {
-        let start = raw_start.max(cursor);
-        let end = snap_offset_to_grapheme_end(&unit_ranges, raw_end).max(start);
-        if start < end {
-            highlights.push((
-                start..end,
-                HighlightStyle {
-                    color: Some(color),
-                    ..Default::default()
-                },
-            ));
-            cursor = end;
-        }
-    }
-    (full_text, highlights)
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_word_highlight_runs_with_vocal(
     words: &[LyricWord],
     line_end_ms: Option<u64>,
@@ -1061,46 +1031,46 @@ pub(super) fn build_word_highlight_runs_with_vocal(
     glow_mix_scale: f32,
     glow_luma_boost: f32,
 ) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
-    build_word_highlight_runs_inner(
-        words,
-        line_end_ms,
-        clock_ms,
-        fg_hex,
-        glow,
-        dark,
-        glow_mix_scale,
-        glow_luma_boost,
-        0.44,
-        0.14,
-        0.50,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_kinetic_word_highlight_runs_with_vocal(
-    words: &[LyricWord],
-    line_end_ms: Option<u64>,
-    clock_ms: u64,
-    fg_hex: u32,
-    glow: Hsla,
-    dark: bool,
-    glow_mix_scale: f32,
-    glow_luma_boost: f32,
-) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
-    let unsung_alpha = if dark { 0.28 } else { 0.34 };
-    build_word_highlight_runs_inner(
-        words,
-        line_end_ms,
-        clock_ms,
-        fg_hex,
-        glow,
-        dark,
-        glow_mix_scale,
-        glow_luma_boost,
-        unsung_alpha,
-        0.08,
-        0.58,
-    )
+    let mix_scale = if glow_mix_scale.is_finite() {
+        glow_mix_scale.clamp(0.5, 1.6)
+    } else {
+        1.0
+    };
+    let active_glow = modulate_vocal_glow(glow, glow_luma_boost, dark);
+    let cursor_color = blend_lyric_glow(fg_hex, active_glow, 0.9, 1.0, dark);
+    let active_word = words
+        .iter()
+        .rposition(|word| word.start_ms <= clock_ms && !word.text.trim().is_empty());
+    let mut full_text = String::new();
+    let mut raw_spans = Vec::with_capacity(words.len());
+    for (index, word) in words.iter().enumerate() {
+        let start = full_text.len();
+        full_text.push_str(&word.text);
+        let end = full_text.len();
+        if start < end {
+            let prog = word_progress(word, line_end_ms, clock_ms).clamp(0.0, 1.0);
+            let accent = SUNG_ACCENT * prog + 1.5 * mix_scale * prog * (1.0 - prog);
+            let alpha = LYRIC_UNSUNG_ALPHA + (1.0 - LYRIC_UNSUNG_ALPHA) * prog;
+            let color = blend_lyric_glow(fg_hex, active_glow, accent, alpha, dark);
+            let cursor = (active_word == Some(index)
+                && prog < 1.0
+                && word.end_ms.is_none_or(|end| clock_ms < end))
+            .then_some(cursor_color);
+            raw_spans.push((start, end, lyric_highlight(color, cursor)));
+        }
+    }
+    let unit_ranges = grapheme_unit_ranges(&full_text);
+    let mut highlights = Vec::with_capacity(raw_spans.len());
+    let mut cursor = 0usize;
+    for (raw_start, raw_end, style) in raw_spans {
+        let start = raw_start.max(cursor);
+        let end = snap_offset_to_grapheme_end(&unit_ranges, raw_end).max(start);
+        if start < end {
+            highlights.push((start..end, style));
+            cursor = end;
+        }
+    }
+    (full_text, highlights)
 }
 
 fn eval_vocal_curve(line: &LyricLine, clock_ms: u64) -> Option<f32> {
@@ -1145,8 +1115,11 @@ pub(super) fn line_sweep_progress(
         .count()
         .max(1) as u64;
     let natural_cap_ms = char_count.saturating_mul(280).clamp(2_400, 7_200);
-    let span = match next_line_time_ms
-        .or(line.end_ms)
+    let span = match line
+        .end_ms
+        .into_iter()
+        .chain(next_line_time_ms)
+        .min()
         .map(|end_ms| end_ms.saturating_sub(line.time_ms))
     {
         Some(gap) => (gap.saturating_mul(90) / 100)
@@ -1186,8 +1159,7 @@ fn build_line_sweep_highlight_runs(
     build_line_sweep_highlight_runs_with_vocal(text, progress, fg_hex, glow, dark, 1.0, 0.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_line_sweep_highlight_runs_inner(
+pub(super) fn build_line_sweep_highlight_runs_with_vocal(
     text: &str,
     progress: f32,
     fg_hex: u32,
@@ -1195,9 +1167,6 @@ fn build_line_sweep_highlight_runs_inner(
     dark: bool,
     glow_mix_scale: f32,
     glow_luma_boost: f32,
-    unsung_alpha: f32,
-    sung_glow_mix: f32,
-    kinetic_contrast: bool,
 ) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
     let unit_ranges = grapheme_unit_ranges(text);
     if unit_ranges.is_empty() {
@@ -1240,139 +1209,56 @@ fn build_line_sweep_highlight_runs_inner(
         (n + 1, 0.0)
     };
 
-    let mut runs = Vec::with_capacity(5);
+    let mut runs = Vec::with_capacity(4);
     let push_run = |runs: &mut Vec<(std::ops::Range<usize>, HighlightStyle)>,
                     start: usize,
                     end: usize,
-                    color: Hsla| {
+                    style: HighlightStyle| {
         if start < end {
-            runs.push((
-                start..end,
-                HighlightStyle {
-                    color: Some(color),
-                    ..Default::default()
-                },
-            ));
+            runs.push((start..end, style));
         }
     };
 
+    let sung_accent = SUNG_ACCENT;
+    let edge_accent = (0.95 * mix_scale).min(1.0);
+    let sung = |mix| blend_lyric_glow(fg_hex, active_glow, mix, 1.0, dark);
     let prefix_end = byte_at(lead.saturating_sub(1).min(n));
     push_run(
         &mut runs,
         0,
         prefix_end,
-        blend_lyric_glow(fg_hex, glow, sung_glow_mix, 1.0, dark),
+        lyric_highlight(sung(sung_accent), None),
     );
 
     if let Some(prev_idx) = lead.checked_sub(1).filter(|&i| i < n) {
-        let edge_base = if kinetic_contrast { 0.58 } else { 0.54 };
-        let mix = (edge_base * (1.0 - 0.55 * frac) * mix_scale).clamp(0.0, 0.94);
+        let accent = sung_accent + (edge_accent - sung_accent) * (1.0 - frac);
         push_run(
             &mut runs,
             byte_at(prev_idx),
             byte_at(prev_idx + 1),
-            blend_lyric_glow(fg_hex, active_glow, mix, 1.0, dark),
+            lyric_highlight(sung(accent), None),
         );
     }
 
     if lead < n {
-        let (mix, lead_alpha) = if kinetic_contrast {
-            (
-                ((0.30 + 0.52 * frac) * mix_scale).clamp(0.0, 0.96),
-                (unsung_alpha + (1.0 - unsung_alpha) * (0.45 + 0.55 * frac))
-                    .clamp(unsung_alpha, 1.0),
-            )
-        } else {
-            (
-                ((0.20 + 0.44 * frac) * mix_scale).clamp(0.0, 0.92),
-                0.72 + 0.28 * frac,
-            )
-        };
+        let alpha = LYRIC_UNSUNG_ALPHA + (1.0 - LYRIC_UNSUNG_ALPHA) * frac;
+        let color = blend_lyric_glow(fg_hex, active_glow, edge_accent * frac, alpha, dark);
         push_run(
             &mut runs,
             byte_at(lead),
             byte_at(lead + 1),
-            blend_lyric_glow(fg_hex, active_glow, mix, lead_alpha, dark),
+            lyric_highlight(color, Some(sung(0.9))),
         );
     }
 
-    if lead + 1 < n {
-        let (mix, next_alpha) = if kinetic_contrast {
-            (
-                (0.20 * frac * mix_scale).clamp(0.0, 0.92),
-                (unsung_alpha + 0.22 * frac).clamp(unsung_alpha, 1.0),
-            )
-        } else {
-            (
-                (0.18 * frac * mix_scale).clamp(0.0, 0.92),
-                unsung_alpha + 0.30 * frac,
-            )
-        };
-        push_run(
-            &mut runs,
-            byte_at(lead + 1),
-            byte_at(lead + 2),
-            blend_lyric_glow(fg_hex, active_glow, mix, next_alpha, dark),
-        );
-    }
-
-    let suffix_start = byte_at((lead + 2).min(n));
     push_run(
         &mut runs,
-        suffix_start,
+        byte_at(lead + 1),
         text.len(),
-        rgb(fg_hex).alpha(unsung_alpha).into(),
+        lyric_highlight(rgb(fg_hex).alpha(LYRIC_UNSUNG_ALPHA).into(), None),
     );
 
     runs
-}
-
-pub(super) fn build_line_sweep_highlight_runs_with_vocal(
-    text: &str,
-    progress: f32,
-    fg_hex: u32,
-    glow: Hsla,
-    dark: bool,
-    glow_mix_scale: f32,
-    glow_luma_boost: f32,
-) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
-    let unsung_alpha = if dark { 0.40 } else { 0.44 };
-    build_line_sweep_highlight_runs_inner(
-        text,
-        progress,
-        fg_hex,
-        glow,
-        dark,
-        glow_mix_scale,
-        glow_luma_boost,
-        unsung_alpha,
-        0.14,
-        false,
-    )
-}
-
-pub(super) fn build_kinetic_line_sweep_highlight_runs_with_vocal(
-    text: &str,
-    progress: f32,
-    fg_hex: u32,
-    glow: Hsla,
-    dark: bool,
-    glow_mix_scale: f32,
-    glow_luma_boost: f32,
-) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
-    let unsung_alpha = if dark { 0.28 } else { 0.34 };
-    build_line_sweep_highlight_runs_inner(
-        text,
-        progress,
-        fg_hex,
-        glow,
-        dark,
-        glow_mix_scale,
-        glow_luma_boost,
-        unsung_alpha,
-        0.08,
-        true,
-    )
 }
 
 fn lyric_follow_target_y(
@@ -1761,18 +1647,6 @@ impl StageChoreography {
     }
 }
 
-fn calm_energy_bar_metrics(progress: f32, calm_vocal: f32) -> (f32, f32) {
-    let prog = safe_unit(progress);
-    let vocal = safe_unit(calm_vocal).min(0.35);
-    if vocal <= 1e-4 {
-        return (prog, 0.0);
-    }
-    let norm = (vocal / 0.35).clamp(0.0, 1.0);
-    let height_frac = (prog + 0.14 * norm * (1.0 - prog * 0.65)).clamp(0.0, 1.0);
-    let luma_boost = 0.09 * norm;
-    (height_frac, luma_boost)
-}
-
 struct KineticLyricsParams {
     active: Option<usize>,
     clock_ms: u64,
@@ -1943,52 +1817,13 @@ fn is_climax_section(kind: WaveformSectionKind) -> bool {
     )
 }
 
-fn collect_song_arc_pins(wf: &IndexedWaveform, dur_ms: u64) -> Vec<SongArcPin> {
-    let mut raw: Vec<SongArcPin> = wf
-        .sections
-        .iter()
-        .filter(|sec| is_climax_section(sec.kind))
+fn collect_song_arc_pins(wf: &IndexedWaveform, seek_end_ms: u64) -> Vec<SongArcPin> {
+    wf.climax_jump_sections(seek_end_ms)
         .map(|sec| SongArcPin {
             start_ms: sec.start_ms,
             kind: sec.kind,
         })
-        .collect();
-    if raw.is_empty() {
-        if let Some(ms) = wf.map.peak_drop_ms {
-            raw.push(SongArcPin {
-                start_ms: ms,
-                kind: WaveformSectionKind::Drop,
-            });
-        }
-        if let Some(ms) = wf.map.climax_ms {
-            raw.push(SongArcPin {
-                start_ms: ms,
-                kind: WaveformSectionKind::Chorus,
-            });
-        }
-    }
-    if raw.is_empty() {
-        return raw;
-    }
-    raw.sort_by_key(|pin| pin.start_ms);
-
-    let min_gap_ms = ((dur_ms as f64 * 0.03) as u64).max(2_000);
-    let mut deduped: Vec<SongArcPin> = Vec::with_capacity(raw.len().min(8));
-    for pin in raw {
-        if let Some(prev) = deduped.last_mut()
-            && pin.start_ms.saturating_sub(prev.start_ms) < min_gap_ms
-        {
-            if pin.kind == WaveformSectionKind::Drop && prev.kind != WaveformSectionKind::Drop {
-                *prev = pin;
-            }
-            continue;
-        }
-        deduped.push(pin);
-        if deduped.len() >= 8 {
-            break;
-        }
-    }
-    deduped
+        .collect()
 }
 
 fn song_arc_bpm_section_label(
@@ -2019,8 +1854,7 @@ fn sample_arc_bar(
     bar_count: usize,
     span_ms: u64,
 ) -> SongArcBar {
-    let n = wf.map.peaks.len();
-    if n == 0 || bar_count == 0 || span_ms == 0 || wf.map.covered_ms == 0 {
+    if bar_idx >= bar_count || span_ms == 0 || wf.map.peaks.is_empty() || wf.map.covered_ms == 0 {
         return SongArcBar {
             peak: 0.0,
             low: 0.0,
@@ -2034,52 +1868,19 @@ fn sample_arc_bar(
     let t0_ms = ((bar_idx as f64 / bar_count_f) * span_ms as f64) as u64;
     let t1_ms = ((((bar_idx + 1) as f64) / bar_count_f) * span_ms as f64) as u64;
     let t_mid_ms = t0_ms.saturating_add(t1_ms.saturating_sub(t0_ms) / 2);
-    let covered = t_mid_ms <= wf.map.covered_ms;
     let is_climax = wf
         .section_at(t_mid_ms)
         .is_some_and(|sec| is_climax_section(sec.kind));
-    if !covered {
-        return SongArcBar {
-            peak: 0.0,
-            low: 0.0,
-            mid: 0.0,
-            high: 0.0,
-            is_climax,
-            covered: false,
-        };
-    }
-
-    let (i0, i1) = if wf.map.bin_width_ms > 0 {
-        let bw = wf.map.bin_width_ms as f64;
-        let s = ((t0_ms as f64 / bw).floor() as usize).min(n - 1);
-        let e = (((t1_ms as f64 / bw).ceil() as usize).max(s + 1)).min(n);
-        (s, e)
-    } else {
-        let map_span = wf.map.duration_ms.max(wf.map.covered_ms).max(1) as f64;
-        let s = (((t0_ms as f64 / map_span) * n as f64).floor() as usize).min(n - 1);
-        let e = ((((t1_ms as f64 / map_span) * n as f64).ceil() as usize).max(s + 1)).min(n);
-        (s, e)
-    };
-
-    let mut peak_u8 = 0_u8;
-    let mut low_sum = 0_u32;
-    let mut mid_sum = 0_u32;
-    let mut high_sum = 0_u32;
-    let count = (i1 - i0).max(1) as f32;
-    for i in i0..i1 {
-        peak_u8 = peak_u8.max(wf.map.peaks[i]);
-        low_sum += u32::from(wf.map.low.get(i).copied().unwrap_or(0));
-        mid_sum += u32::from(wf.map.mid.get(i).copied().unwrap_or(0));
-        high_sum += u32::from(wf.map.high.get(i).copied().unwrap_or(0));
-    }
+    let channels = wf.sample_bar_channels(bar_idx, bar_count, span_ms);
+    let (peak, low, mid, high) = channels.unwrap_or_default();
 
     SongArcBar {
-        peak: (f32::from(peak_u8) / 255.0).clamp(0.0, 1.0),
-        low: ((low_sum as f32 / count) / 255.0).clamp(0.0, 1.0),
-        mid: ((mid_sum as f32 / count) / 255.0).clamp(0.0, 1.0),
-        high: ((high_sum as f32 / count) / 255.0).clamp(0.0, 1.0),
+        peak,
+        low,
+        mid,
+        high,
         is_climax,
-        covered: true,
+        covered: channels.is_some(),
     }
 }
 
@@ -2152,12 +1953,14 @@ fn render_song_arc(
         || Hsla::from(rgb(p.accent)),
         |kind| waveform::section_accent_color(&p, kind),
     );
-    let has_climax = wf.as_deref().is_some_and(|w| {
-        !w.climax_starts.is_empty() || w.map.peak_drop_ms.is_some() || w.map.climax_ms.is_some()
-    });
+    let jump_label = store
+        .next_climax_jump()
+        .map(|s| waveform::climax_jump_label(s.kind, ja));
+    let has_climax = jump_label.is_some();
     let pins = wf
         .as_deref()
-        .map(|w| collect_song_arc_pins(w, dur_ms))
+        .filter(|_| has_climax)
+        .map(|w| collect_song_arc_pins(w, store.climax_seek_end_ms()))
         .unwrap_or_default();
 
     let bundle = store
@@ -2172,19 +1975,13 @@ fn render_song_arc(
         SongArcVariant::KineticHud => ("stage-hud-climax-pill", "stage-hud-pin", 18.0_f32, 9.0_f32),
     };
 
-    let jump_tip: SharedString = if has_climax {
-        store
-            .t("Jump to next Chorus / Drop", "次のサビ・ドロップへジャンプ")
-            .into()
-    } else {
-        store
-            .t("Current tempo & section", "現在のテンポとセクション")
-            .into()
-    };
+    let jump_tip: SharedString = jump_label
+        .unwrap_or_else(|| store.t("Current tempo & section", "現在のテンポとセクション"))
+        .into();
 
     let show_pill = has_climax || !pill_label.is_empty();
     let pill_label = if has_climax && pill_label.is_empty() {
-        store.t("Next highlight", "次の見せ場へ").to_owned()
+        jump_label.unwrap_or_default().to_owned()
     } else {
         pill_label
     };
@@ -2230,9 +2027,11 @@ fn render_song_arc(
             .w_full()
             .h(px(pin_rail_h))
             .children(pins.iter().enumerate().map(|(ix, pin)| {
-                let frac = (pin.start_ms as f32 / dur_ms as f32).clamp(0.02, 0.98);
+                let frac = (pin.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
                 let pin_color = waveform::section_accent_color(&p, pin.kind);
                 let target_ms = pin.start_ms;
+                let track_id = track.id.clone();
+                let target_kind = pin.kind;
                 let tip: SharedString = format!(
                     "{} · {}",
                     waveform::section_label(pin.kind, ja),
@@ -2259,7 +2058,16 @@ fn render_song_arc(
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
                         cx.stop_propagation();
-                        seek_stage_to(app, target_ms, cx);
+                        if app.store.next_climax_jump().is_some()
+                            && app.store.waveform.as_ref().is_some_and(|wf| {
+                                wf.track_id == track_id
+                                    && wf
+                                        .climax_jump_sections(app.store.climax_seek_end_ms())
+                                        .any(|s| s.start_ms == target_ms && s.kind == target_kind)
+                            })
+                        {
+                            seek_stage_to(app, target_ms, cx);
+                        }
                     }))
                     .child(
                         div()
@@ -2862,7 +2670,7 @@ fn lyrics_panel(
             }
             None => panel
                 .border_color(rgb(p.border).alpha(if is_kinetic { 0.35 } else { 0.8 }))
-                .bg(rgb(p.panel).alpha(if is_kinetic { 0.42 } else { 0.78 })),
+                .bg(rgb(p.panel).alpha(if is_kinetic { 0.42 } else { LYRIC_PANEL_ALPHA })),
         })
         .child(toolbar)
         .child(
@@ -2872,6 +2680,10 @@ fn lyrics_panel(
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .when(glass.is_some() && !is_kinetic, |body| {
+                    body.rounded(px(8.0))
+                        .bg(rgb(p.panel).alpha(LYRIC_PANEL_ALPHA))
+                })
                 .child(body)
                 .children(overlay),
         )
@@ -3591,17 +3403,11 @@ fn render_lyrics(
         let is_playing = store.playback.status == PlaybackStatus::Playing;
         let wf_sample = effective_waveform_frame(store, reduce_motion);
         let calm_choreo = StageChoreography::from_frame(&wf_sample, is_playing, reduce_motion);
-        let calm_glow_mix_scale = 1.0 + 0.42 * calm_choreo.calm_vocal;
-        let calm_glow_luma_boost = 0.16 * calm_choreo.calm_vocal;
-
-        let next_count_in_idx = if active.is_none() {
-            let idx = bundle
-                .lines
-                .partition_point(|line| line.time_ms <= clock_ms);
-            (idx < bundle.lines.len()).then_some(idx)
-        } else {
-            None
-        };
+        let luminous = Hsla::from(rgb(p.accent));
+        let next_index = bundle
+            .lines
+            .partition_point(|line| line.time_ms <= clock_ms);
+        let compact = lyrics_col_w < LYRICS_TOOLBAR_ROOMY_W;
         let flash_info = row_flash.get().and_then(|(idx, at)| {
             let elapsed = at.elapsed().as_secs_f32();
             (!reduce_motion && elapsed < 0.5).then(|| {
@@ -3618,53 +3424,28 @@ fn render_lyrics(
                 let time = line.time_ms;
                 let next_line_time = bundle.lines.get(index + 1).map(|l| l.time_ms);
 
-                let mut text_alpha: f32 = if let Some(active_idx) = active {
-                    if index == active_idx {
-                        1.0
-                    } else {
-                        let dist = index.abs_diff(active_idx);
-                        let base = match dist {
-                            1 => 0.64,
-                            2 => 0.48,
-                            3 => 0.36,
-                            4 => 0.28,
-                            _ => 0.22,
-                        };
-                        if index < active_idx {
-                            base * 0.85
-                        } else {
-                            base
-                        }
-                    }
+                let text_alpha = lyric_row_alpha(index, active, next_index, manual_paused);
+                let progress =
+                    current_non_empty.then(|| line_sweep_progress(line, next_line_time, clock_ms));
+                let count_in = active.is_none()
+                    && !reduce_motion
+                    && index == next_index
+                    && time.saturating_sub(clock_ms) <= 3_000;
+                let bar_fill_progress = if count_in {
+                    Some(1.0 - time.saturating_sub(clock_ms) as f32 / 3_000.0)
                 } else {
-                    0.48
-                };
-                if manual_paused {
-                    text_alpha = text_alpha.max(0.64);
-                }
-
-                let bar_fill_progress: Option<f32> = if current {
-                    Some(line_sweep_progress(line, next_line_time, clock_ms))
-                } else if next_count_in_idx == Some(index) {
-                    let gap = line.time_ms.saturating_sub(clock_ms);
-                    if gap <= 3_000 {
-                        Some(((3_000 - gap) as f32 / 3_000.0).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                    progress
                 };
 
-                let base_row_alpha: f32 = if current {
-                    if p.dark { 0.09 } else { 0.07 }
+                let base_row_alpha = if current_non_empty {
+                    ACTIVE_LYRIC_ROW_ALPHA
                 } else {
                     0.0
                 };
                 let row_bg_alpha = if let Some((flash_idx, elapsed)) = flash_info {
                     if flash_idx == index {
                         let t = (elapsed / 0.5).clamp(0.0, 1.0);
-                        0.28 + (base_row_alpha.max(0.09) - 0.28) * t
+                        0.28 + (base_row_alpha - 0.28) * t
                     } else {
                         base_row_alpha
                     }
@@ -3672,85 +3453,34 @@ fn render_lyrics(
                     base_row_alpha
                 };
 
-                let calm_border_alpha = if current_non_empty {
-                    let base = if p.dark { 0.16 } else { 0.14 };
-                    (base + 0.34 * calm_choreo.calm_energy + 0.14 * calm_choreo.calm_vocal)
-                        .clamp(0.0, 0.34)
-                } else {
-                    0.0
-                };
-                let calm_shadow_alpha = if current_non_empty {
-                    (0.22 + 0.24 * calm_choreo.calm_energy + 0.12 * calm_choreo.calm_vocal)
-                        .clamp(0.22, 0.34)
-                } else {
-                    0.22
-                };
-                let calm_shadow_blur = if current_non_empty {
-                    22.0 + 12.0 * calm_choreo.calm_energy
-                } else {
-                    22.0
-                };
-
-                let line_end = line.end_ms.or(next_line_time);
-                let main_text: AnyElement = if current && !line.words.is_empty() {
-                    let (full_text, highlights) = build_word_highlight_runs_with_vocal(
-                        &line.words,
-                        line_end,
-                        clock_ms,
-                        p.foreground,
-                        luminous,
-                        p.dark,
-                        if current_non_empty {
-                            calm_glow_mix_scale
-                        } else {
-                            1.0
-                        },
-                        if current_non_empty {
-                            calm_glow_luma_boost
-                        } else {
-                            0.0
-                        },
-                    );
-                    if full_text.is_empty() {
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_color(rgb(p.foreground).alpha(text_alpha))
-                            .child(line.text.clone())
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .child(StyledText::new(full_text).with_highlights(highlights))
-                            .into_any_element()
+                let highlights = progress.filter(|_| !reduce_motion).map(|progress| {
+                    if !line.words.is_empty() {
+                        let (text, highlights) = build_word_highlight_runs_with_vocal(
+                            &line.words,
+                            line.end_ms.or(next_line_time),
+                            clock_ms,
+                            p.foreground,
+                            luminous,
+                            p.dark,
+                            1.0,
+                            0.0,
+                        );
+                        if text == line.text {
+                            return highlights;
+                        }
                     }
-                } else if current_non_empty && !reduce_motion {
-                    let sweep = line_sweep_progress(line, next_line_time, clock_ms);
-                    let highlights = build_line_sweep_highlight_runs_with_vocal(
+                    build_line_sweep_highlight_runs_with_vocal(
                         &line.text,
-                        sweep,
+                        progress,
                         p.foreground,
                         luminous,
                         p.dark,
-                        calm_glow_mix_scale,
-                        calm_glow_luma_boost,
-                    );
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .child(StyledText::new(line.text.clone()).with_highlights(highlights))
-                        .into_any_element()
-                } else {
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_color(rgb(p.foreground).alpha(text_alpha))
-                        .child(line.text.clone())
-                        .into_any_element()
-                };
+                        1.0,
+                        0.0,
+                    )
+                });
+                let main_text = StyledText::new(line.text.clone())
+                    .when_some(highlights, StyledText::with_highlights);
 
                 let sync_line_tip: SharedString = store
                     .t("This line starts now", "この行を今に合わせる")
@@ -3764,28 +3494,19 @@ fn render_lyrics(
                     .flex_none()
                     .w_full()
                     .py(px(6.0))
-                    .px(px(10.0))
+                    .px(px(if compact { 7.0 } else { 10.0 }))
                     .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if calm_border_alpha > 0.0 {
-                        luminous.opacity(calm_border_alpha)
-                    } else {
-                        Hsla::from(rgb(p.accent)).opacity(0.0)
-                    })
                     .cursor_pointer()
                     .when(row_bg_alpha > 0.0, |row| {
-                        row.bg(rgb(p.accent).alpha(row_bg_alpha))
+                        row.bg(gradient(
+                            90.0,
+                            rgb(p.accent).alpha(row_bg_alpha).into(),
+                            rgb(p.accent).alpha(row_bg_alpha * 0.28).into(),
+                        ))
                     })
-                    .when(current && p.dark, |row| {
-                        row.shadow(vec![BoxShadow {
-                            color: rgb(p.accent).alpha(calm_shadow_alpha).into(),
-                            offset: point(px(0.0), px(0.0)),
-                            blur_radius: px(calm_shadow_blur),
-                            spread_radius: px(-6.0),
-                            inset: false,
-                        }])
+                    .when(!current_non_empty, |row| {
+                        row.hover(|s| s.bg(rgb(p.hover).alpha(0.32)))
                     })
-                    .hover(|s| s.bg(rgb(p.hover).alpha(0.5)))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let seek_ms = lyric_seek_ms(time, offset_ms);
                         seek_stage_to(app, seek_ms, cx);
@@ -3796,38 +3517,39 @@ fn render_lyrics(
                             .min_w_0()
                             .flex()
                             .items_start()
-                            .gap(px(10.0))
+                            .gap(px(if compact { 6.0 } else { 10.0 }))
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(3.0))
+                                    .w(px(4.0))
                                     .h(px(26.0 * scale))
                                     .rounded(px(2.0))
                                     .overflow_hidden()
                                     .when_some(bar_fill_progress, |bar, prog| {
-                                        let (bar_h_frac, bar_luma_boost) = if current_non_empty {
-                                            calm_energy_bar_metrics(prog, calm_choreo.calm_vocal)
+                                        let bar_luma_boost = if current_non_empty {
+                                            0.09 * calm_choreo.calm_vocal / 0.35
                                         } else {
-                                            (prog, 0.0)
+                                            0.0
                                         };
-                                        let bar_color = modulate_vocal_glow(
-                                            Hsla::from(rgb(p.accent)),
-                                            bar_luma_boost,
+                                        let bar_color = blend_lyric_glow(
+                                            p.foreground,
+                                            modulate_vocal_glow(luminous, bar_luma_boost, p.dark),
+                                            1.0,
+                                            1.0,
                                             p.dark,
                                         );
-                                        let bar_alpha =
-                                            if current_non_empty && calm_choreo.calm_vocal > 1e-4 {
-                                                (0.84 + 0.16 * (calm_choreo.calm_vocal / 0.35))
-                                                    .clamp(0.84, 1.0)
-                                            } else {
-                                                1.0
-                                            };
-                                        bar.bg(rgb(p.accent).alpha(0.22)).child(
+                                        let fill = if reduce_motion { 1.0 } else { prog };
+                                        let track_alpha = if current_non_empty {
+                                            0.58 + 0.14 * calm_choreo.calm_energy
+                                        } else {
+                                            0.22
+                                        };
+                                        bar.bg(bar_color.opacity(track_alpha)).child(
                                             div()
                                                 .w_full()
-                                                .h(gpui::relative(bar_h_frac))
+                                                .h(gpui::relative(fill))
                                                 .rounded(px(2.0))
-                                                .bg(bar_color.opacity(bar_alpha)),
+                                                .bg(bar_color),
                                         )
                                     }),
                             )
@@ -3845,6 +3567,8 @@ fn render_lyrics(
                                             .text_size(px(18.0 * scale))
                                             .line_height(px(26.0 * scale))
                                             .font_semibold()
+                                            .whitespace_normal()
+                                            .text_color(rgb(p.foreground).alpha(text_alpha))
                                             .child(main_text),
                                     )
                                     .when_some(
@@ -3856,8 +3580,8 @@ fn render_lyrics(
                                                     .text_size(px(13.0 * scale))
                                                     .line_height(px(18.0 * scale))
                                                     .text_color(
-                                                        rgb(p.muted_text)
-                                                            .alpha(text_alpha.max(0.55)),
+                                                        rgb(p.foreground)
+                                                            .alpha(LYRIC_READABLE_ALPHA),
                                                     )
                                                     .child(text.clone()),
                                             )
@@ -3932,7 +3656,7 @@ fn render_lyrics(
                 .whitespace_normal()
                 .text_size(px(17.0 * scale))
                 .line_height(px(27.0 * scale))
-                .text_color(rgb(p.foreground).alpha(0.88))
+                .text_color(rgb(p.foreground))
                 .child(plain),
         );
     } else if content == LyricsContent::Loading {
@@ -4056,6 +3780,23 @@ fn render_lyrics(
         lines.into_any_element(),
         resume_sync.map(IntoElement::into_any_element),
     )
+}
+
+fn lyric_row_alpha(
+    index: usize,
+    active: Option<usize>,
+    next_index: usize,
+    manual_paused: bool,
+) -> f32 {
+    if active == Some(index) {
+        1.0
+    } else if next_index == index || manual_paused {
+        0.90
+    } else if active.unwrap_or(next_index).abs_diff(index) <= 1 {
+        LYRIC_READABLE_ALPHA
+    } else {
+        0.76
+    }
 }
 
 fn follow_lyrics(scroll: &mut LyricScroll, active: Option<usize>, window: &Window, cx: &gpui::App) {
@@ -4582,316 +4323,12 @@ fn paint_ambient(
     }
 }
 
-struct Visualizer {
-    owner: WeakEntity<UltraFastApp>,
-    frame: Spectrum,
-    last: Instant,
-}
-
-impl Render for Visualizer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Ok((mode, playing, time, accent, secondary, target)) =
-            self.owner.read_with(cx, |app, _| {
-                let store = &app.store;
-                let p = active_palette(app);
-                let playing = store.playback.status == PlaybackStatus::Playing;
-                (
-                    store.visualizer_mode,
-                    playing,
-                    store.playback_position_ms() as f32 * 0.001,
-                    art_color(&store.playback.palette.accent_luminous, p.accent),
-                    rgb(p.secondary_accent).into(),
-                    Spectrum::new(store.spectrum_smooth, store.spectrum_peaks, playing),
-                )
-            })
-        else {
-            return div().into_any_element();
-        };
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32();
-        self.last = now;
-        let reduce_motion = cx.reduce_motion();
-        let animate = playing && !reduce_motion && mode != VisualizerMode::Off;
-        if animate {
-            self.frame.approach(target, 1.0 - (-dt * 32.0).exp());
-        } else if mode == VisualizerMode::Off {
-            self.frame = Spectrum::zero();
-        } else {
-            self.frame = Spectrum::static_calm();
-        }
-        let spectrum = self.frame;
-        let phase = if animate { time } else { 0.0 };
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                spectrum.paint(mode, bounds, phase, accent, secondary, window);
-            },
-        )
-        .size_full()
-        .into_any_element()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Spectrum {
-    smooth: [f32; 64],
-    peaks: [f32; 64],
-}
-
-fn level(sample: f32) -> f32 {
-    if sample.is_finite() {
-        sample.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
-impl Spectrum {
-    fn zero() -> Self {
-        Self {
-            smooth: [0.0; 64],
-            peaks: [0.0; 64],
-        }
-    }
-
-    fn static_calm() -> Self {
-        let smooth = std::array::from_fn(|i| {
-            let x = i as f32 / 63.0;
-            let arch = (x * std::f32::consts::PI).sin();
-            (0.06 + 0.10 * arch).clamp(0.0, 0.20)
-        });
-        Self {
-            smooth,
-            peaks: smooth,
-        }
-    }
-
-    fn new(smooth: [f32; 64], peaks: [f32; 64], playing: bool) -> Self {
-        let gain = if playing { 1.0 } else { 0.22 };
-        let smooth = smooth.map(|sample| level(sample) * gain);
-        let peaks = std::array::from_fn(|i| (level(peaks[i]) * gain).max(smooth[i]));
-        Self { smooth, peaks }
-    }
-
-    fn approach(&mut self, target: Self, blend: f32) {
-        let blend = level(blend);
-        for i in 0..self.smooth.len() {
-            self.smooth[i] += (target.smooth[i] - self.smooth[i]) * blend;
-            self.peaks[i] =
-                (self.peaks[i] + (target.peaks[i] - self.peaks[i]) * blend).max(self.smooth[i]);
-        }
-    }
-
-    fn energy(&self, start: usize, end: usize) -> f32 {
-        self.smooth[start..end].iter().sum::<f32>() / (end - start) as f32
-    }
-
-    fn paint(
-        &self,
-        mode: VisualizerMode,
-        bounds: Bounds<Pixels>,
-        time: f32,
-        accent: Hsla,
-        secondary: Hsla,
-        window: &mut Window,
-    ) {
-        let inset = px(8.0);
-        let width = bounds.size.width - inset * 2.0;
-        let height = bounds.size.height - inset * 2.0;
-        if width <= px(0.0) || height <= px(0.0) {
-            return;
-        }
-        let left = bounds.left() + inset;
-        let middle = bounds.center().y;
-        let bottom = bounds.bottom() - inset;
-        let bass = self.energy(0, 12);
-        match mode {
-            VisualizerMode::Aurora => {
-                let energies = [bass, self.energy(12, 33), self.energy(33, 64)];
-                for (layer, (energy, color)) in energies
-                    .into_iter()
-                    .zip([accent, secondary, accent])
-                    .enumerate()
-                {
-                    let phase = layer as f32;
-                    let trace = |sign: f32| -> [Point<Pixels>; 49] {
-                        std::array::from_fn(|i| {
-                            let x = i as f32 / 48.0;
-                            let taper = (x * std::f32::consts::PI).sin().powi(2);
-                            let center = (x * TAU * (1.0 + phase * 0.3)
-                                - time * (1.6 + phase * 0.3)
-                                + phase)
-                                .sin();
-                            let ripple = (x * TAU * 2.0 + time * 1.3 + phase).cos();
-                            let y = (phase - 1.0) * 0.12
-                                + (center * (0.07 + energy * 0.19) + ripple * 0.045) * taper;
-                            point(
-                                left + width * x,
-                                middle + height * (y + sign * taper * (0.055 + energy * 0.07)),
-                            )
-                        })
-                    };
-                    let top = trace(-1.0);
-                    let bottom = trace(1.0);
-                    paint_trace(
-                        PathBuilder::fill(),
-                        top.into_iter().chain(bottom.into_iter().rev()),
-                        true,
-                        gradient(110.0, color.opacity(0.08), color.opacity(0.50)),
-                        window,
-                    );
-                    paint_trace(
-                        PathBuilder::stroke(px(1.3)),
-                        top,
-                        false,
-                        color.opacity(0.68),
-                        window,
-                    );
-                }
-            }
-            VisualizerMode::NeonBar => {
-                let spacing = width / 48.0;
-                let bar_width = spacing * 0.68;
-                let bar_fill = gradient(180.0, accent.opacity(0.94), secondary.opacity(0.24));
-                for i in 0..48 {
-                    let bin = i * 63 / 47;
-                    let x = left + spacing * i as f32 + (spacing - bar_width) * 0.5;
-                    let bar_height = (height * self.smooth[bin] * 0.89).max(px(2.0));
-                    let peak = height * self.peaks[bin] * 0.89;
-                    window.paint_quad(
-                        fill(
-                            Bounds::new(point(x, bottom - bar_height), size(bar_width, bar_height)),
-                            bar_fill,
-                        )
-                        .corner_radii(bar_width * 0.5),
-                    );
-                    if peak > px(3.0) {
-                        window.paint_quad(
-                            fill(
-                                Bounds::new(
-                                    point(x, bottom - peak - px(4.0)),
-                                    size(bar_width, px(7.0)),
-                                ),
-                                accent.opacity(0.18),
-                            )
-                            .corner_radii(px(3.5)),
-                        );
-                        window.paint_quad(
-                            fill(
-                                Bounds::new(
-                                    point(x, bottom - peak - px(2.0)),
-                                    size(bar_width, px(2.0)),
-                                ),
-                                accent,
-                            )
-                            .corner_radii(px(1.0)),
-                        );
-                    }
-                }
-            }
-            VisualizerMode::Radial => {
-                let center = bounds.center();
-                let radius = width.min(height) * (0.21 + bass * 0.06);
-                let rays = width.min(height) * 0.20;
-                let mut spokes = PathBuilder::stroke(px(1.7));
-                for (i, smooth) in self.smooth.iter().enumerate() {
-                    let angle = TAU * i as f32 / 64.0 + time * 0.10;
-                    let (sin, cos) = angle.sin_cos();
-                    let tip = radius + rays * (0.12 + smooth);
-                    spokes.move_to(center + point(radius * cos, radius * sin));
-                    spokes.line_to(center + point(tip * cos, tip * sin));
-                }
-                let ring = std::array::from_fn::<_, 64, _>(|i| {
-                    let (sin, cos) = (TAU * i as f32 / 64.0).sin_cos();
-                    center + point(radius * cos, radius * sin)
-                });
-                paint_trace(
-                    PathBuilder::stroke(px(1.0)),
-                    ring,
-                    true,
-                    secondary.opacity(0.62),
-                    window,
-                );
-                if let Ok(path) = spokes.build() {
-                    window.paint_path(path, gradient(140.0, accent, secondary));
-                }
-            }
-            VisualizerMode::Prism => {
-                let points = |sign: f32| -> [Point<Pixels>; 17] {
-                    std::array::from_fn(|i| {
-                        let x = i as f32 / 16.0;
-                        let envelope = (x * std::f32::consts::PI).sin();
-                        let sample = self.smooth[i * 63 / 16];
-                        let facets = if i % 2 == 0 { 0.13 } else { 0.04 };
-                        point(
-                            left + width * x,
-                            middle + height * sign * envelope * (facets + sample * 0.32),
-                        )
-                    })
-                };
-                for (trace, color) in [(points(-1.0), accent), (points(1.0), secondary)] {
-                    let baseline = [point(left + width, middle), point(left, middle)];
-                    paint_trace(
-                        PathBuilder::fill(),
-                        trace.into_iter().chain(baseline),
-                        true,
-                        gradient(95.0, color.opacity(0.32), color.opacity(0.05)),
-                        window,
-                    );
-                    paint_trace(
-                        PathBuilder::stroke(px(1.6)),
-                        trace,
-                        false,
-                        color.opacity(0.88),
-                        window,
-                    );
-                }
-            }
-            VisualizerMode::Off => {
-                let points = std::array::from_fn::<_, 33, _>(|i| {
-                    let x = i as f32 / 32.0;
-                    let y = (x * TAU).sin() * (x * std::f32::consts::PI).sin() * 0.012;
-                    point(left + width * x, middle + height * y)
-                });
-                paint_trace(
-                    PathBuilder::stroke(px(1.0)),
-                    points,
-                    false,
-                    accent.opacity(0.44),
-                    window,
-                );
-            }
-        }
-    }
-}
-
 fn gradient(angle: f32, from: Hsla, to: Hsla) -> Background {
     linear_gradient(
         angle,
         linear_color_stop(from, 0.0),
         linear_color_stop(to, 1.0),
     )
-}
-
-fn paint_trace(
-    mut builder: PathBuilder,
-    points: impl IntoIterator<Item = Point<Pixels>>,
-    close: bool,
-    color: impl Into<Background>,
-    window: &mut Window,
-) {
-    let mut points = points.into_iter();
-    let Some(first) = points.next() else { return };
-    builder.move_to(first);
-    for point in points {
-        builder.line_to(point);
-    }
-    if close {
-        builder.close();
-    }
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
 }
 
 pub(super) fn active_palette(app: &UltraFastApp) -> RytmThemePalette {
@@ -4909,42 +4346,6 @@ mod tests {
         assert!(queue_fits_beside_player(threshold, false));
         assert!(queue_fits_beside_player(1370.0, false));
         assert!(!queue_fits_beside_player(2560.0, true));
-    }
-
-    #[test]
-    fn spectrum_bounds_smoothed_bins_and_keeps_peaks_at_or_above_them() {
-        let mut smooth = [0.4; 64];
-        let mut peaks = [0.8; 64];
-        smooth[..4].copy_from_slice(&[-1.0, 1.4, f32::NAN, f32::INFINITY]);
-        peaks[..4].copy_from_slice(&[-1.0, 0.5, f32::NAN, f32::INFINITY]);
-        let spectrum = Spectrum::new(smooth, peaks, true);
-        assert_eq!(spectrum.smooth[..4], [0.0, 1.0, 0.0, 0.0]);
-        assert_eq!(spectrum.peaks[..4], [0.0, 1.0, 0.0, 0.0]);
-        assert!(
-            spectrum
-                .peaks
-                .iter()
-                .zip(spectrum.smooth)
-                .all(|(&peak, band)| (band..=1.0).contains(&peak))
-        );
-        let idle = Spectrum::new(smooth, peaks, false);
-        assert!(idle.peaks.iter().all(|peak| (0.0..=0.22).contains(peak)));
-    }
-
-    #[test]
-    fn display_smoothing_is_bounded_at_60_and_120_hz() {
-        let target = Spectrum::new([0.7; 64], [0.9; 64], true);
-        for hz in [60.0, 120.0] {
-            let mut frame = Spectrum::new([0.0; 64], [0.0; 64], true);
-            let blend = 1.0 - (-32.0_f32 / hz).exp();
-            for _ in 0..hz as usize {
-                frame.approach(target, blend);
-                assert!(frame.peaks.iter().zip(frame.smooth).all(|(&peak, band)| {
-                    (0.0..=0.7).contains(&band) && (band..=0.9).contains(&peak)
-                }));
-            }
-            assert!((frame.smooth[0] - 0.7).abs() < 0.001);
-        }
     }
 
     #[test]
@@ -5278,6 +4679,15 @@ mod tests {
             ..line.clone()
         };
         assert!((line_sweep_progress(&with_long_end, Some(18_000), 11_200) - 0.5).abs() < 1e-4);
+
+        let with_early_end = LyricLine {
+            end_ms: Some(11_000),
+            ..line.clone()
+        };
+        assert_eq!(
+            line_sweep_progress(&with_early_end, Some(20_000), 10_900),
+            1.0
+        );
 
         // Vocal-frequency curve overrides linear timing, pausing mid-line and finishing early.
         let with_vocal = LyricLine {
@@ -5698,10 +5108,6 @@ mod tests {
             );
             assert_eq!(choreo.calm_energy, 0.0, "{label}: calm_energy");
             assert_eq!(choreo.calm_vocal, 0.0, "{label}: calm_vocal");
-            assert_eq!(
-                calm_energy_bar_metrics(0.42, choreo.calm_vocal),
-                (0.42, 0.0)
-            );
         }
 
         // Calm nuance never exceeds Subtle ceiling even when global fx_mode is Dynamic.
@@ -5723,10 +5129,6 @@ mod tests {
         assert!(dyn_choreo.calm_vocal <= 0.35 + 1e-6);
         assert!((dyn_choreo.calm_energy - subtle_choreo.calm_energy).abs() < 1e-6);
         assert!((dyn_choreo.calm_vocal - subtle_choreo.calm_vocal).abs() < 1e-6);
-
-        let (live_h, live_luma) = calm_energy_bar_metrics(0.42, dyn_choreo.calm_vocal);
-        assert!(live_h > 0.42 && live_h <= 1.0);
-        assert!(live_luma > 0.0);
     }
 
     #[test]
@@ -5737,7 +5139,7 @@ mod tests {
             track_id: "track-arc".to_owned(),
             playback_epoch: None,
             map: rytm_core::TrackWaveformMap {
-                version: 1,
+                version: rytm_core::WAVEFORM_VERSION,
                 revision: 1,
                 duration_ms: 180_000,
                 covered_ms: 90_000,
@@ -5784,9 +5186,13 @@ mod tests {
         };
         let wf = IndexedWaveform::from_update(update);
         let pins = collect_song_arc_pins(&wf, 180_000);
-        // Sections overlap at 45s/46s so IndexedWaveform clips non-overlapping starts; nearby pins dedup cleanly.
-        assert!(!pins.is_empty());
-        assert!(pins.len() <= 8);
+        assert_eq!(
+            pins,
+            [45_000, 120_000].map(|start_ms| SongArcPin {
+                start_ms,
+                kind: WaveformSectionKind::Chorus,
+            }),
+        );
 
         let sample = WaveformFrameSample {
             section_kind: Some(WaveformSectionKind::Chorus),
@@ -5807,58 +5213,199 @@ mod tests {
     }
 
     #[test]
-    fn kinetic_vocal_sweep_uses_high_sung_unsung_contrast() {
-        let glow: Hsla = rgb(0xe5a94c).into();
-        let text = "星が降る夜に君と歌う";
-        let dark_runs = build_kinetic_line_sweep_highlight_runs_with_vocal(
-            text, 0.35, 0xf0f2f5, glow, true, 1.0, 0.0,
-        );
-        let light_runs = build_kinetic_line_sweep_highlight_runs_with_vocal(
-            text, 0.35, 0x111318, glow, false, 1.0, 0.0,
-        );
-        let dark_sung_a = dark_runs.first().and_then(|(_, s)| s.color).unwrap().a;
-        let dark_unsung_a = dark_runs.last().and_then(|(_, s)| s.color).unwrap().a;
-        let light_unsung_a = light_runs.last().and_then(|(_, s)| s.color).unwrap().a;
-        assert!((dark_sung_a - 1.0).abs() < 1e-4);
-        assert!((dark_unsung_a - 0.28).abs() < 1e-4);
-        assert!((light_unsung_a - 0.34).abs() < 1e-4);
+    fn song_arc_bars_follow_weighted_height_and_stop_at_coverage() {
+        let wf = IndexedWaveform::from_update(rytm_core::WaveformUpdate {
+            track_id: "song-arc".into(),
+            playback_epoch: None,
+            map: rytm_core::TrackWaveformMap {
+                duration_ms: 404,
+                covered_ms: 200,
+                bin_width_ms: 100,
+                peaks: vec![0, 255],
+                ..Default::default()
+            },
+        });
+        let edge = sample_arc_bar(&wf, 0, 4, 404);
+        assert!(edge.covered);
+        assert!((edge.peak - (1.0_f32 / 101.0).sqrt()).abs() < 1e-6);
+        assert!(sample_arc_bar(&wf, 1, 4, 404).covered);
+        assert!(!sample_arc_bar(&wf, 2, 4, 404).covered);
+    }
 
-        let words = vec![
+    #[test]
+    fn lyric_word_cursor_tracks_exact_starts_and_leaves_gaps_clear() {
+        let words = [
             LyricWord {
                 start_ms: 1_000,
                 end_ms: Some(1_500),
-                text: "sung ".to_owned(),
+                text: "歌い".to_owned(),
             },
             LyricWord {
                 start_ms: 2_000,
                 end_ms: Some(2_500),
-                text: "future".to_owned(),
+                text: "出す".to_owned(),
             },
         ];
-        let (_, word_runs_dark) = build_kinetic_word_highlight_runs_with_vocal(
-            &words,
-            Some(2_500),
-            1_600,
-            0xffffff,
-            glow,
-            true,
-            1.0,
-            0.0,
-        );
-        assert!((word_runs_dark[0].1.color.unwrap().a - 1.0).abs() < 1e-4);
-        assert!((word_runs_dark[1].1.color.unwrap().a - 0.28).abs() < 1e-4);
+        for (clock, expected) in [
+            (999, None),
+            (1_000, Some("歌い")),
+            (1_499, Some("歌い")),
+            (1_500, None),
+            (1_999, None),
+            (2_000, Some("出す")),
+            (2_499, Some("出す")),
+            (2_500, None),
+        ] {
+            let (text, runs) = build_word_highlight_runs_with_vocal(
+                &words,
+                Some(2_500),
+                clock,
+                0xffffff,
+                rgb(0xe5a94c).into(),
+                true,
+                1.0,
+                0.0,
+            );
+            assert_eq!(text, "歌い出す");
+            let cursor: Vec<_> = runs
+                .iter()
+                .filter(|(_, style)| style.underline.is_some())
+                .map(|(range, _)| &text[range.clone()])
+                .collect();
+            assert_eq!(cursor, expected.into_iter().collect::<Vec<_>>(), "{clock}");
+        }
+    }
 
-        let (_, word_runs_light) = build_kinetic_word_highlight_runs_with_vocal(
-            &words,
-            Some(2_500),
-            1_600,
-            0x111318,
-            glow,
-            false,
-            1.0,
-            0.0,
-        );
-        assert!((word_runs_light[0].1.color.unwrap().a - 1.0).abs() < 1e-4);
-        assert!((word_runs_light[1].1.color.unwrap().a - 0.34).abs() < 1e-4);
+    #[test]
+    fn lyric_row_emphasis_follows_line_starts_and_releases_at_an_explicit_end() {
+        let mut bundle = lyric_bundle("t", true, &["最初", "次", "最後"], None);
+        bundle.lines[1].end_ms = Some(1_800);
+        for (clock, expected) in [
+            (999, Some(0)),
+            (1_000, Some(1)),
+            (1_799, Some(1)),
+            (1_800, None),
+            (1_999, None),
+            (2_000, Some(2)),
+        ] {
+            let active = active_line(&bundle, clock);
+            let next = bundle.lines.partition_point(|line| line.time_ms <= clock);
+            let strongest = (0..bundle.lines.len())
+                .find(|&index| lyric_row_alpha(index, active, next, false) == 1.0);
+            assert_eq!(strongest, expected, "{clock}");
+            if expected.is_none() {
+                assert!(
+                    lyric_row_alpha(next, active, next, false)
+                        > lyric_row_alpha(next - 1, active, next, false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lyric_sweep_cursor_moves_to_the_next_glyph_at_the_boundary() {
+        let text = "春夏秋";
+        let boundary = 1.0 / 4.5;
+        for (progress, expected) in [
+            (0.0, Some("春")),
+            (boundary - 0.001, Some("春")),
+            (boundary, Some("夏")),
+            (boundary + 0.001, Some("夏")),
+            (1.0, None),
+        ] {
+            let runs =
+                build_line_sweep_highlight_runs(text, progress, 0xffffff, gpui::white(), true);
+            let cursor = runs
+                .iter()
+                .find(|(_, style)| style.underline.is_some())
+                .map(|(range, _)| &text[range.clone()]);
+            assert_eq!(cursor, expected);
+        }
+    }
+
+    #[test]
+    fn lyric_colors_stay_readable_on_standard_and_glass_surfaces() {
+        let luminance = |color: gpui::Rgba| {
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        };
+        let contrast = |background: gpui::Rgba, foreground: gpui::Rgba| {
+            let a = luminance(background);
+            let b = luminance(background.blend(foreground));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for theme in crate::theme::THEME_REGISTRY {
+            for mode in [GlassMode::Off, GlassMode::Clear, GlassMode::Dark] {
+                let config = rytm_core::AppConfig {
+                    theme: theme.id.to_owned(),
+                    glass_mode: mode,
+                    ..Default::default()
+                };
+                let palette = RytmThemePalette::resolve(&config, None);
+                let adverse = rgb(if palette.dark { 0xffffff } else { 0x000000 });
+                let cover = rgb(if palette.dark { 0x000000 } else { 0xffffff });
+                let panel = adverse.blend(rgb(palette.panel).alpha(LYRIC_PANEL_ALPHA));
+                let surfaces = [
+                    panel,
+                    panel.blend(rgb(palette.accent).alpha(ACTIVE_LYRIC_ROW_ALPHA)),
+                    panel.blend(rgb(palette.hover).alpha(0.32)),
+                    rgb(palette.canvas),
+                    rgb(palette.well),
+                ];
+                for surface in surfaces {
+                    let plain = rgb(palette.foreground);
+                    let ratio = contrast(surface, plain);
+                    assert!(
+                        ratio >= 7.0,
+                        "{} {mode:?} {surface:?}: {ratio:.2}",
+                        theme.id
+                    );
+                    for index in [0, 3, 4, 5, 10] {
+                        let ink = plain.alpha(lyric_row_alpha(index, Some(4), 5, false));
+                        assert!(contrast(surface, ink) >= 4.5, "{} {mode:?}", theme.id);
+                    }
+                    for cover in [
+                        cover,
+                        rgb(palette.accent),
+                        rgb(0xff0000),
+                        rgb(0x00ff00),
+                        rgb(0x0000ff),
+                        rgb(0xff00ff),
+                        rgb(0xffff00),
+                        rgb(0x00ffff),
+                    ] {
+                        for progress in [0.0, 0.15, 0.37, 0.52, 0.76, 0.95, 1.0] {
+                            let runs = build_line_sweep_highlight_runs_with_vocal(
+                                "星が降る夜に君と歌う",
+                                progress,
+                                palette.foreground,
+                                cover.into(),
+                                palette.dark,
+                                1.6,
+                                0.0,
+                            );
+                            for (_, style) in runs {
+                                let ink = gpui::Rgba::from(style.color.unwrap());
+                                assert!(contrast(surface, ink) >= 4.5, "{} {mode:?}", theme.id);
+                                if let Some(cursor) = style.underline.and_then(|style| style.color)
+                                {
+                                    assert!(
+                                        contrast(surface, cursor.into()) >= 3.0,
+                                        "{} {mode:?}",
+                                        theme.id,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

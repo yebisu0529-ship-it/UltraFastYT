@@ -83,7 +83,7 @@ struct SidebarTempoBadge {
     tag_label: Option<&'static str>,
     accent_color: Hsla,
     in_climax: bool,
-    can_jump: bool,
+    jump_label: Option<&'static str>,
 }
 
 fn active_track_waveform<'a>(
@@ -99,15 +99,16 @@ fn resolve_tempo_badge(
     frame: &WaveformFrameSample,
     pos_ms: u64,
     locale: Locale,
-    jump_label: &'static str,
+    seek_end_ms: u64,
     palette: &RytmThemePalette,
 ) -> Option<SidebarTempoBadge> {
     let wf = waveform?;
     let bpm_label = wf.map.bpm.and_then(bpm_static_label);
-    let can_jump =
-        !wf.climax_starts.is_empty() || wf.map.peak_drop_ms.is_some() || wf.map.climax_ms.is_some();
+    let jump_kind = wf.next_climax_jump(pos_ms, seek_end_ms).map(|s| s.kind);
+    let is_ja = locale == Locale::Ja;
+    let jump_label = jump_kind.map(|kind| waveform::climax_jump_label(kind, is_ja));
 
-    if bpm_label.is_none() && !can_jump {
+    if bpm_label.is_none() && jump_label.is_none() {
         return None;
     }
 
@@ -120,18 +121,16 @@ fn resolve_tempo_badge(
             WaveformSectionKind::Chorus | WaveformSectionKind::Drop
         )
     });
-    let is_ja = locale == Locale::Ja;
-
     let (tag_label, accent_color, in_climax) = if let Some(kind) = climax_kind {
         (
             Some(waveform::section_label(kind, is_ja)),
             waveform::section_accent_color(palette, kind),
             true,
         )
-    } else if can_jump {
+    } else if let Some(kind) = jump_kind {
         (
-            Some(jump_label),
-            waveform::section_accent_color(palette, WaveformSectionKind::Chorus),
+            jump_label,
+            waveform::section_accent_color(palette, kind),
             false,
         )
     } else {
@@ -147,7 +146,7 @@ fn resolve_tempo_badge(
         tag_label,
         accent_color,
         in_climax,
-        can_jump,
+        jump_label,
     })
 }
 
@@ -854,17 +853,17 @@ pub fn render(
         pb.current_track.as_ref().map(|t| t.id.as_str()),
         app.store.waveform.as_deref(),
     );
-    let jump_label = app.store.t("To Chorus", "サビへ");
     let tempo_badge = resolve_tempo_badge(
         active_waveform,
         &app.store.waveform_frame,
         pos_ms,
         app.store.locale,
-        jump_label,
+        app.store.climax_seek_end_ms(),
         &palette,
     );
 
     let tempo_badge_row = tempo_badge.map(|badge| {
+        let can_jump = badge.jump_label.is_some();
         let pulse = if is_playing
             && app.store.waveform_frame.fx_mode != WaveformFxMode::Off
             && app.store.waveform_frame.beat_pulse.is_finite()
@@ -875,14 +874,14 @@ pub fn render(
         };
         let bg_alpha = if badge.in_climax {
             (0.16 + pulse * 0.08).clamp(0.0, 1.0)
-        } else if badge.can_jump {
+        } else if can_jump {
             (0.08 + pulse * 0.05).clamp(0.0, 1.0)
         } else {
             0.06
         };
         let border_alpha = if badge.in_climax {
             (0.55 + pulse * 0.20).clamp(0.0, 1.0)
-        } else if badge.can_jump {
+        } else if can_jump {
             (0.32 + pulse * 0.14).clamp(0.0, 1.0)
         } else {
             0.22
@@ -904,8 +903,9 @@ pub fn render(
                 .items_center()
                 .justify_between()
                 .gap_1p5()
-                .when(badge.can_jump, |el| {
+                .when_some(badge.jump_label, |el, label| {
                     el.cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
                         .hover(move |s| {
                             s.bg(badge.accent_color.alpha(if badge.in_climax {
                                 0.26
@@ -970,7 +970,7 @@ pub fn render(
                             )
                         }),
                 )
-                .when(badge.can_jump, |el| {
+                .when(can_jump, |el| {
                     el.child(
                         icon(IconName::ChevronRight)
                             .size(px(12.0))
@@ -1077,7 +1077,7 @@ mod tests {
                 &WaveformFrameSample::default(),
                 10_000,
                 Locale::En,
-                "To Chorus",
+                u64::MAX,
                 palette,
             )
             .is_none()
@@ -1094,14 +1094,14 @@ mod tests {
             },
             50_000,
             Locale::Ja,
-            "サビへ",
+            u64::MAX,
             palette,
         )
         .expect("chorus badge should appear");
         assert_eq!(in_chorus_ja.bpm_label, Some("128 BPM"));
         assert_eq!(in_chorus_ja.tag_label, Some("サビ"));
         assert!(in_chorus_ja.in_climax);
-        assert!(in_chorus_ja.can_jump);
+        assert_eq!(in_chorus_ja.jump_label, Some("サビへ"));
         assert_eq!(
             in_chorus_ja.accent_color,
             waveform::section_accent_color(palette, WaveformSectionKind::Chorus)
@@ -1116,7 +1116,7 @@ mod tests {
             },
             95_000,
             Locale::En,
-            "To Chorus",
+            u64::MAX,
             palette,
         )
         .expect("drop badge should appear");
@@ -1137,29 +1137,27 @@ mod tests {
             },
             10_000,
             Locale::Ja,
-            "サビへ",
+            u64::MAX,
             palette,
         )
         .expect("between climax badge should appear");
         assert_eq!(between_ja.bpm_label, Some("128 BPM"));
         assert_eq!(between_ja.tag_label, Some("サビへ"));
         assert!(!between_ja.in_climax);
-        assert!(between_ja.can_jump);
+        assert_eq!(between_ja.jump_label, Some("サビへ"));
 
         let climax_only_wf = mk_waveform("t2", None, Vec::new(), Some(60_000));
-        let climax_only = resolve_tempo_badge(
-            Some(&climax_only_wf),
-            &WaveformFrameSample::default(),
-            10_000,
-            Locale::En,
-            "To Chorus",
-            palette,
-        )
-        .expect("climax-only badge should appear");
-        assert_eq!(climax_only.bpm_label, None);
-        assert_eq!(climax_only.tag_label, Some("To Chorus"));
-        assert!(!climax_only.in_climax);
-        assert!(climax_only.can_jump);
+        assert!(
+            resolve_tempo_badge(
+                Some(&climax_only_wf),
+                &WaveformFrameSample::default(),
+                10_000,
+                Locale::En,
+                u64::MAX,
+                palette,
+            )
+            .is_none()
+        );
 
         let bpm_only_wf = mk_waveform("t3", Some(112.0), Vec::new(), None);
         let bpm_only = resolve_tempo_badge(
@@ -1167,13 +1165,13 @@ mod tests {
             &WaveformFrameSample::default(),
             10_000,
             Locale::En,
-            "To Chorus",
+            u64::MAX,
             palette,
         )
         .expect("bpm-only badge should appear");
         assert_eq!(bpm_only.bpm_label, Some("112 BPM"));
         assert_eq!(bpm_only.tag_label, None);
         assert!(!bpm_only.in_climax);
-        assert!(!bpm_only.can_jump);
+        assert_eq!(bpm_only.jump_label, None);
     }
 }

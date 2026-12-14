@@ -47,7 +47,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, Value as MetaValue};
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
 use crate::AudioError;
 
@@ -1739,6 +1739,7 @@ struct SymphoniaSource {
     format: Box<dyn FormatReader>,
     decoder: PacketDecoder,
     track_id: u32,
+    time_base: TimeBase,
     source_rate: u32,
     source_channels: u16,
     bit_note: String,
@@ -1747,6 +1748,7 @@ struct SymphoniaSource {
     track_peak: Option<f32>,
     track_lkfs: Option<f32>,
     eof: bool,
+    seek_skip_frames: usize,
 }
 
 impl SymphoniaSource {
@@ -1881,6 +1883,9 @@ impl SymphoniaSource {
             format,
             decoder,
             track_id: track.id,
+            time_base: cp
+                .time_base
+                .unwrap_or_else(|| TimeBase::new(1, source_rate)),
             source_rate,
             source_channels,
             bit_note,
@@ -1889,6 +1894,7 @@ impl SymphoniaSource {
             track_peak,
             track_lkfs,
             eof: false,
+            seek_skip_frames: 0,
         })
     }
 
@@ -1966,6 +1972,7 @@ impl SymphoniaSource {
                         Ok(d) => d,
                         Err(SymphoniaError::ResetRequired) => {
                             decoder.reset();
+                            self.advance_seek_skip(packet.dur());
                             continue;
                         }
                         Err(e) => return Err(map_symphonia("decode")(e)),
@@ -1975,6 +1982,7 @@ impl SymphoniaSource {
                     let channels = spec.channels.count();
                     let frames = decoded.frames() as usize;
                     if frames == 0 || channels == 0 {
+                        self.advance_seek_skip(packet.dur());
                         continue;
                     }
                     let need_samples = frames.saturating_mul(channels);
@@ -2006,11 +2014,33 @@ impl SymphoniaSource {
         }
     }
 
+    fn frames_for_timestamp(&self, timestamp: u64) -> u128 {
+        u128::from(timestamp) * u128::from(self.time_base.numer) * u128::from(self.source_rate)
+            / u128::from(self.time_base.denom)
+    }
+
+    fn advance_seek_skip(&mut self, duration: u64) {
+        if self.seek_skip_frames > 0 {
+            let frames = self.frames_for_timestamp(duration);
+            self.seek_skip_frames = self
+                .seek_skip_frames
+                .saturating_sub(usize::try_from(frames).unwrap_or(usize::MAX));
+        }
+    }
+
     fn seek_ms(&mut self, ms: u64) -> Result<(), AudioError> {
         let time = Time::from(ms as f64 / 1000.0);
-        self.format
-            .seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(self.track_id) })
+        let seeked = self
+            .format
+            .seek(
+                SeekMode::Coarse,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(self.track_id),
+                },
+            )
             .map_err(map_symphonia("seek"))?;
+        let mut landed_frame = self.frames_for_timestamp(seeked.actual_ts);
         match &mut self.decoder {
             PacketDecoder::Symphonia { decoder, .. } => decoder.reset(),
             PacketDecoder::Opus {
@@ -2022,9 +2052,18 @@ impl SymphoniaSource {
             } => {
                 *decoder = RustyOpusDecoder::new(48_000, *channels)
                     .map_err(|e| AudioError::Decode(format!("opus reinit on seek: {e}")))?;
-                *pre_skip_remaining = if ms == 0 { *pre_skip_initial } else { 0 };
+                *pre_skip_remaining = if ms == 0 || seeked.actual_ts == 0 {
+                    *pre_skip_initial
+                } else {
+                    0
+                };
+                // Container timestamps include the samples trimmed at the start of Opus playback.
+                landed_frame = landed_frame.saturating_sub(*pre_skip_initial as u128);
             }
         }
+        let requested_frame = u128::from(ms) * u128::from(self.source_rate) / 1_000;
+        self.seek_skip_frames =
+            usize::try_from(requested_frame.saturating_sub(landed_frame)).unwrap_or(usize::MAX);
         self.eof = false;
         Ok(())
     }
@@ -3170,9 +3209,9 @@ impl DecodedSource {
         written
     }
 
-    /// Seek to `ms` into the stream. Symphonia uses coarse container seeks;
-    /// ffmpeg respawns the child with `-ss`. Some coarse seeks may land
-    /// slightly past the requested position.
+    /// Seek to `ms` into the stream. Symphonia discards decoded frames before
+    /// the requested position when the container lands early. FFmpeg respawns
+    /// the child with `-ss`.
     pub fn seek_ms(&mut self, ms: u64) -> Result<(), AudioError> {
         self.resampler.reset();
         self.eof = false;
@@ -3195,9 +3234,9 @@ impl DecodedSource {
             SourceKind::Symphonia(s) => {
                 let mut scratch = Vec::with_capacity(8_192);
                 let eof = s.decode_next(&mut scratch)?;
-                if !scratch.is_empty() {
-                    self.resampler.push(&scratch);
-                }
+                let skip = s.seek_skip_frames.min(scratch.len() / 2);
+                s.seek_skip_frames -= skip;
+                self.resampler.push(&scratch[skip * 2..]);
                 Ok(eof)
             }
             SourceKind::Ffmpeg(f) => {
@@ -3301,6 +3340,9 @@ fn map_symphonia(
         SymphoniaError::IoError(err) => AudioError::Io(format!("{stage}: {err}")),
     }
 }
+
+#[cfg(test)]
+mod seek_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

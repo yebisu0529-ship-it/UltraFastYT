@@ -1200,6 +1200,7 @@ pub fn render(
 ) -> impl IntoElement + use<> {
     let ui = window.use_keyed_state("settings-studio-ui", cx, |_, _| SettingsUi::default());
     let tab = app.store.settings_tab;
+    let stacked = window.viewport_size().width < px(640.0);
     if ui.read(cx).last_tab != Some(tab) {
         ui.update(cx, |ui, _| ui.last_tab = Some(tab));
         match tab {
@@ -1225,7 +1226,16 @@ pub fn render(
     let surface = panel_surface(app, cx);
     let content = match tab {
         SettingsTab::General => general(app, window, cx),
-        SettingsTab::Account => account(app, cx),
+        SettingsTab::Account => div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(account(app, cx))
+            .child(group(
+                app.store.t("Hidden songs", "非表示にした曲"),
+                super::recommendations::hidden_songs(app, window, cx),
+                cx,
+            )),
         SettingsTab::Audio => audio(app, cx),
         SettingsTab::Video => video(app, cx),
         SettingsTab::Storage => storage(app, window, cx),
@@ -1234,7 +1244,11 @@ pub fn render(
     };
     let nav = [
         (SettingsTab::General, "General", "一般"),
-        (SettingsTab::Account, "Official account", "公式アカウント"),
+        (
+            SettingsTab::Account,
+            "Account & hidden songs",
+            "アカウントと非表示の曲",
+        ),
         (SettingsTab::Audio, "Audio & output", "音声と出力"),
         (
             SettingsTab::Video,
@@ -1302,16 +1316,24 @@ pub fn render(
                         .flex_1()
                         .min_h_0()
                         .flex()
+                        .when(stacked, |row| row.flex_col())
                         .child(
                             div()
                                 .id("settings-nav")
-                                .w(px(200.))
                                 .flex_shrink_0()
                                 .flex()
-                                .flex_col()
                                 .gap_1()
-                                .p_3()
-                                .border_r_1()
+                                .map(|nav| {
+                                    if stacked {
+                                        nav.w_full()
+                                            .flex_wrap()
+                                            .max_h(gpui::relative(0.38))
+                                            .p_2()
+                                            .border_b_1()
+                                    } else {
+                                        nav.w(px(200.)).flex_col().p_3().border_r_1()
+                                    }
+                                })
                                 .border_color(border)
                                 .overflow_y_scroll()
                                 .children(nav.into_iter().enumerate().map(
@@ -1336,8 +1358,9 @@ pub fn render(
                                 .id(("settings-body", tab as usize))
                                 .flex_1()
                                 .min_w_0()
+                                .min_h_0()
                                 .overflow_y_scroll()
-                                .p_4()
+                                .map(|body| if stacked { body.p_2() } else { body.p_4() })
                                 .child(content),
                         ),
                 ),

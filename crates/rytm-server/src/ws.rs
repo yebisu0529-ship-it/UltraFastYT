@@ -122,6 +122,7 @@ impl LaggedEvents {
         if let Some(timer) = timer.or(self.timer) {
             self.retained.push_back(WsEvent::SleepTimer(timer));
         }
+        self.retained.push_back(WsEvent::RecommendationsInvalidated);
         self.retained
     }
 }
@@ -298,6 +299,10 @@ mod tests {
                 assert!(matches!(events.pop_front(), Some(WsEvent::Handoff(h))
                     if h.position_ms == 51_000 && !h.was_playing && h.media_id == "current"));
             }
+            assert_eq!(
+                events.pop_front(),
+                Some(WsEvent::RecommendationsInvalidated)
+            );
             assert!(events.is_empty());
         }
     }
@@ -347,6 +352,7 @@ mod tests {
             WsEvent::State(paused),
             WsEvent::AiStep(result),
             WsEvent::SleepTimer(timer),
+            WsEvent::RecommendationsInvalidated,
         ] {
             let (opcode, frame) = read_frame(&mut socket).await;
             assert_eq!(opcode, 1);

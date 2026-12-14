@@ -11,12 +11,12 @@ use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
     ApprovePlaylistProposalResponse, ArtistCount, AudioDeviceInfo, CacheSummary, CaptionTrack,
     ChannelSubscription, ChannelVideosPage, CinemaVideoMode, DailyListenCount, DiscoveryFeed,
-    DiscoveryTrack, ListeningStats, LyricLine, LyricsBundle, MediaSource, MusicChartsData,
-    MusicGenreChip, MusicHomeData, MusicHomeSection, MusicSearchResults, MusicShelfPlaylist,
-    PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal, PlaylistProposalTarget,
-    PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus, SponsorSegment,
-    TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track, TrackCount,
-    TrackWaveformMap, VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem,
+    DiscoveryTrack, HiddenRecommendation, ListeningStats, LyricLine, LyricsBundle, MediaSource,
+    MusicChartsData, MusicGenreChip, MusicHomeData, MusicHomeSection, MusicSearchResults,
+    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal,
+    PlaylistProposalTarget, PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus,
+    SponsorSegment, TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track,
+    TrackCount, TrackWaveformMap, VideoDetails, VideoFormatInfo, VideoItem, VideoProgressItem,
     VideoStreamCatalog, WAVEFORM_VERSION, WaveformSection, WaveformSectionKind, WaveformUpdate,
     WsEvent, YouTubeComment, YouTubeHomeData, YouTubeSection,
 };
@@ -134,6 +134,7 @@ struct Inner {
     player: rytm_core::state::PlayerEngineState,
     snapshot: PlaybackSnapshot,
     liked: Vec<Track>,
+    hidden_recommendations: Vec<HiddenRecommendation>,
     playlists: Vec<Playlist>,
     cloud_playlists: Vec<MockCloudPlaylist>,
     history: Vec<Track>,
@@ -208,6 +209,7 @@ impl MockBackend {
                 player: rytm_core::state::PlayerEngineState::new(1),
                 snapshot: PlaybackSnapshot::default(),
                 liked: Vec::new(),
+                hidden_recommendations: Vec::new(),
                 playlists: Vec::new(),
                 cloud_playlists: default_mock_cloud_playlists(),
                 history: Vec::new(),
@@ -984,7 +986,7 @@ impl RytmBackend for MockBackend {
     fn music_home(&self) -> BoxedFut<'_, BackendResult<MusicHomeData>> {
         Box::pin(async move {
             let seeds = Self::seed_tracks();
-            Ok(MusicHomeData {
+            let mut home = MusicHomeData {
                 quick_picks: seeds.iter().take(3).cloned().collect(),
                 sections: vec![MusicHomeSection {
                     title: "Made for you".to_string(),
@@ -996,7 +998,42 @@ impl RytmBackend for MockBackend {
                     subtitle: Some("Instrumental beats".to_string()),
                     thumbnail_url: "https://i.ytimg.com/vi/pl-focus/hqdefault.jpg".to_string(),
                 }],
-            })
+            };
+            let inner = self.inner.lock();
+            home.retain_recommendations(|t| {
+                !inner
+                    .hidden_recommendations
+                    .iter()
+                    .any(|item| item.id == t.id)
+            });
+            Ok(home)
+        })
+    }
+
+    fn hidden_recommendations(&self) -> BoxedFut<'_, BackendResult<Vec<HiddenRecommendation>>> {
+        Box::pin(async move { Ok(self.inner.lock().hidden_recommendations.clone()) })
+    }
+
+    fn set_recommendation_hidden(
+        &self,
+        track: HiddenRecommendation,
+        hidden: bool,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            let track = track
+                .normalized()
+                .ok_or_else(|| BackendError::bad_request("invalid recommendation ID"))?;
+            let mut inner = self.inner.lock();
+            let items = &mut inner.hidden_recommendations;
+            match (hidden, items.iter().position(|t| t.id == track.id)) {
+                (true, None) => items.insert(0, track.clone()),
+                (false, Some(index)) => {
+                    items.remove(index);
+                }
+                _ => return Ok(()),
+            }
+            self.emit(WsEvent::RecommendationChanged { track, hidden });
+            Ok(())
         })
     }
 
@@ -1207,6 +1244,13 @@ impl RytmBackend for MockBackend {
             }
 
             let mixes = self.music_mixes(mood.clone(), "US".to_string()).await?;
+            let inner = self.inner.lock();
+            catalog.retain(|entry| {
+                !inner
+                    .hidden_recommendations
+                    .iter()
+                    .any(|t| t.id == entry.track.id)
+            });
             Ok(DiscoveryFeed {
                 mode,
                 mood,

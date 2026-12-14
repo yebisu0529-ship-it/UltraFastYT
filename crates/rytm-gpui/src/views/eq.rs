@@ -230,19 +230,59 @@ pub fn render(
                                         cx,
                                     )
                                 }),
+                        ),
+                )
+                .child(
+                    card(p)
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(icon(IconName::Sparkles).small().text_color(rgb(p.accent)))
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .child(store.t("Match this track", "この曲に合わせる")),
+                                )
+                                .child(div().text_xs().text_color(rgb(p.muted_text)).child(
+                                    store.t(
+                                        "Analyze on this device and preview before applying.",
+                                        "端末で原音を解析。試聴してから適用できます。",
+                                    ),
+                                )),
                         )
                         .child(
-                            Button::new("eq-copilot")
-                                .small()
-                                .rounded_full()
-                                .icon(icon(IconName::Sparkles).small())
-                                .label(store.t("Match this track", "この曲に合わせる"))
-                                .tooltip(store.t(
-                                    "Copilot will measure the audio and show a suggestion before making any change.",
-                                    "Copilot が原音を解析します。音を変える前に補正案を確認できます。",
-                                ))
-                                .disabled(editor.read(cx).saving || store.ai_local_busy || store.ai_eq_busy || store.ai_busy)
-                                .on_click(cx.listener(super::copilot::suggest_eq)),
+                            div().flex().items_center().flex_wrap().gap_2().children(
+                                super::copilot::TRACK_MATCHES.into_iter().filter_map(
+                                    |(id, en, ja)| {
+                                        let item =
+                                            rytm_core::copilot::sample(id)?.localized(store.locale);
+                                        Some(
+                                            Button::new(id)
+                                                .small()
+                                                .rounded_full()
+                                                .label(store.t(en, ja))
+                                                .tooltip(item.detail)
+                                                .disabled(
+                                                    editor.read(cx).saving
+                                                        || store.ai_local_busy
+                                                        || store.ai_eq_busy
+                                                        || store.ai_busy,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |app, _, window, cx| {
+                                                        super::copilot::suggest_eq(
+                                                            app, id, window, cx,
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                    },
+                                ),
+                            ),
                         ),
                 )
                 .child(
@@ -256,15 +296,11 @@ pub fn render(
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .font_semibold()
-                                        .child(if available_width < 600.0 {
-                                            store.t("Gain (dB)", "ゲイン (dB)")
-                                        } else {
-                                            store.t("Gain curve", "ゲインカーブ")
-                                        }),
-                                )
+                                .child(div().font_semibold().child(if available_width < 600.0 {
+                                    store.t("Gain (dB)", "ゲイン (dB)")
+                                } else {
+                                    store.t("Gain curve", "ゲインカーブ")
+                                }))
                                 .when_some(selected_band, |view, band| {
                                     view.child(
                                         badge(

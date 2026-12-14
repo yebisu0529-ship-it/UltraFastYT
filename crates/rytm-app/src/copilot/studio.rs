@@ -101,13 +101,32 @@ fn voicing(id: &str) -> Option<[f32; 10]> {
     })
 }
 
+fn blend_track_eq(correction: [f32; 10], dominant: usize, preference: [f32; 10]) -> [f32; 10] {
+    let boost_ceiling = [1.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 2.0, 1.0];
+    std::array::from_fn(|band| {
+        let correction = correction[band];
+        let preference = preference[band].clamp(-3.0, 3.0) * 0.75;
+        let adjustment = if preference > 0.0 && correction <= 0.0 {
+            if band == dominant || correction < 0.0 {
+                preference.min(-0.5 * correction)
+            } else {
+                preference * 0.5
+            }
+        } else {
+            preference
+        };
+        let gain = (correction + adjustment).clamp(-3.0, boost_ceiling[band]);
+        (gain * 4.0).round() / 4.0 + 0.0
+    })
+}
+
 fn proposed_eq(base: &EqSettings, offer: &EqOffer) -> EqSettings {
     EqSettings {
         enabled: true,
         pure_direct: false,
         auto_headroom: true,
         true_peak_limiter: true,
-        bass_boost: 0.0,
+        bass_boost: offer.bass_boost,
         preset: if offer.media_id.is_some() {
             "Copilot · Track EQ".to_owned()
         } else {
@@ -150,12 +169,14 @@ impl LiveBackend {
             title: entry.title.into(),
             media_id: None,
             bands_db: [0.; 10],
+            bass_boost: 0.0,
             analyzed_ms: 0,
             dominant_band: None,
             native,
         };
         let mut explanation = entry.detail.to_owned();
-        if entry.id == "eq_balance" {
+        let matched = entry.id.strip_prefix("eq_match_");
+        if entry.id == "eq_balance" || matched.is_some() {
             if !native {
                 return Err(BackendError::bad_request(tr(
                     ja,
@@ -197,7 +218,12 @@ impl LiveBackend {
                     .cloned()
             };
             if let Some(title) = title {
-                offer.title = title.chars().take(80).collect();
+                let title: String = title.chars().take(80).collect();
+                offer.title = if matched.is_some() {
+                    format!("{} · {title}", entry.title)
+                } else {
+                    title
+                };
             }
             let seconds = advice.analyzed_ms as f32 / 1000.;
             let hz = EQ_FREQUENCIES_HZ[advice.dominant_band];
@@ -214,6 +240,52 @@ impl LiveBackend {
             offer.analyzed_ms = advice.analyzed_ms;
             offer.dominant_band = Some(advice.dominant_band);
             offer.bands_db = advice.bands_db;
+            if let Some(style) = matched {
+                let preference = if style == "personal" {
+                    let (saved, boost) = {
+                        let config = self.inner.config.read();
+                        (config.eq.bands_db, config.eq.bass_boost)
+                    };
+                    offer.bass_boost = boost;
+                    if boost > 0.0 {
+                        explanation.push_str(&tr(
+                            ja,
+                            format!("\nKept your saved bass boost of +{boost} dB."),
+                            format!("\n保存済みの低音ブースト（+{boost} dB）を維持します。"),
+                        ));
+                    }
+                    let flat = saved.iter().all(|gain| *gain == saved[0]);
+                    if flat && boost == 0.0 {
+                        explanation.push_str(tr(
+                            ja,
+                            "\nYour saved EQ curve is flat, so this suggestion uses only the track analysis.",
+                            "\n保存済みのEQカーブがフラットなので、今回は原音の解析結果だけを使います。",
+                        ));
+                    }
+                    if flat {
+                        [0.0; 10]
+                    } else {
+                        let average = saved.iter().sum::<f32>() / saved.len() as f32;
+                        explanation.push_str(tr(
+                            ja,
+                            "\nUsed the shape of your saved EQ as your preference.",
+                            "\n保存済みEQの音色の傾向を好みとして反映しました。",
+                        ));
+                        saved.map(|gain| gain - average)
+                    }
+                } else {
+                    explanation.push('\n');
+                    explanation.push_str(entry.detail);
+                    voicing(&format!("eq_{style}"))
+                        .ok_or_else(|| BackendError::bad_request("Unknown EQ preset"))?
+                };
+                offer.bands_db = blend_track_eq(advice.bands_db, advice.dominant_band, preference);
+                explanation.push_str(tr(
+                    ja,
+                    "\nAudition for 20 seconds, apply for this track, or save for all tracks. Choose an option to apply the suggestion.",
+                    "\n20秒試聴、この曲だけに適用、全曲に保存から選べます。選んだときに提案が反映されます。",
+                ));
+            }
         } else {
             offer.bands_db =
                 voicing(entry.id).ok_or_else(|| BackendError::bad_request("Unknown EQ preset"))?;

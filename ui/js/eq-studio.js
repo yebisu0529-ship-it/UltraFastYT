@@ -1,7 +1,8 @@
 (() => {
   const RYTM = (window.RYTM = window.RYTM || {});
 
-  const FREQ_LABELS = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+  const BAND_HZ = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+  const FREQ_LABELS = BAND_HZ.map(hz => hz < 1000 ? String(hz) : `${hz / 1000}k`);
   const PRESETS = {
     "Flat": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     "Harman Target": [3.5, 2.5, 1.0, -0.5, -0.5, 0.0, 1.0, 2.2, 2.5, 1.0],
@@ -10,6 +11,21 @@
     "Club Sub": [5.8, 4.6, 2.4, 0.4, -1.2, -0.6, 0.8, 1.8, 2.6, 2.0],
     "Studio Monitor": [0.6, 0.4, 0.0, -0.2, 0.0, 0.2, 0.6, 0.8, 0.5, 0.3]
   };
+  const TRACK_MATCHES = [
+    "eq_balance", "eq_match_vocal", "eq_match_sub", "eq_match_warm",
+    "eq_match_air", "eq_match_soft", "eq_match_personal"
+  ];
+
+  const SOUND_PROFILES = {
+    eq_vocal: "sound_eq_match_vocal",
+    eq_sub: "sound_eq_match_sub",
+    eq_warm: "sound_eq_match_warm",
+    eq_air: "sound_eq_match_air",
+    eq_soft: "sound_eq_match_soft",
+    eq_speech: "sound_eq_speech",
+    eq_night: "sound_eq_night"
+  };
+
   const PRESET_LABEL_KEYS = {
     "Flat": "eq_preset_flat",
     "Harman Target": "eq_preset_harman",
@@ -50,13 +66,74 @@
     return tr(mode.labelKey, mode.fallback);
   }
 
+  class BrowserEqualizer {
+    constructor(ctx) {
+      this.ctx = ctx;
+      this.preamp = ctx.createGain();
+      this.output = this.preamp;
+      this.filters = [...BAND_HZ, 80].map((hz, index) => {
+        const filter = ctx.createBiquadFilter();
+        filter.type = index < BAND_HZ.length ? "peaking" : "lowshelf";
+        filter.frequency.value = Math.min(hz, ctx.sampleRate * 0.49);
+        filter.Q.value = 1.1;
+        this.output.connect(filter);
+        this.output = filter;
+        return filter;
+      });
+      this.probe = ctx.createBiquadFilter();
+      const grid = [0, ...this.filters.map(f => f.frequency.value)];
+      for (let i = 0; 16 * 2 ** (i / 64) < ctx.sampleRate / 2; i++) grid.push(16 * 2 ** (i / 64));
+      this.hz = new Float32Array(grid);
+      this.mag = new Float32Array(grid.length);
+      this.phase = new Float32Array(grid.length);
+      this.combined = new Float32Array(grid.length);
+    }
+
+    headroom(gains) {
+      if (!gains.some(db => db > 0)) return 1;
+      this.combined.fill(1);
+      for (let i = 0; i < gains.length; i++) {
+        if (!gains[i]) continue;
+        const f = this.filters[i];
+        this.probe.type = f.type;
+        this.probe.frequency.value = f.frequency.value;
+        this.probe.Q.value = f.Q.value;
+        this.probe.gain.value = gains[i];
+        this.probe.getFrequencyResponse(this.hz, this.mag, this.phase);
+        for (let j = 0; j < this.combined.length; j++) this.combined[j] *= this.mag[j];
+      }
+      let peak = 1;
+      for (const v of this.combined) if (Number.isFinite(v)) peak = Math.max(peak, v);
+      return 0.9999 / peak;
+    }
+
+    apply(eq) {
+      const enabled = eq.enabled && !eq.pure_direct;
+      const gains = enabled ? [...eq.bands_db, eq.bass_boost] : new Array(11).fill(0);
+      const previous = this.gains;
+      if (previous && this.auto === eq.auto_headroom && gains.every((db, i) => db === previous[i])) return;
+      const level = eq.auto_headroom ? this.headroom(gains) : 1;
+      const now = this.ctx.currentTime;
+      if (!previous) this.preamp.gain.value = level;
+      else if (level !== this.level) this.preamp.gain.setTargetAtTime(level, now, level < this.level ? 0.002 : 0.025);
+      this.filters.forEach((f, i) => {
+        if (!previous) f.gain.value = gains[i];
+        else if (previous[i] !== gains[i]) f.gain.setTargetAtTime(gains[i], now, 0.008);
+      });
+      this.gains = gains;
+      this.level = level;
+      this.auto = eq.auto_headroom;
+    }
+  }
+
   class EqStudio {
     constructor() {
       this.container = null;
       this.onChange = null;
       this.debounceTimer = null;
       this.isDraggingBand = false;
-      this.dragEchoLockUntil = 0;
+      this.pendingUpdate = null;
+      this.saving = false;
       this.telemetry = { signalPath: null, loudness: null, outputDevice: null, exclusiveActive: null };
       this.eq = {
         enabled: true,
@@ -72,48 +149,72 @@
       };
     }
 
-    mount(container, { eq, onChange } = {}) {
+    connectBrowserAudio(ctx, input) {
+      if (this.browserAudio) return this.browserAudio.ctx === ctx && this.browserAudio.input === input;
+      input.connect(ctx.destination);
+      this.browserAudio = { ctx, input, bank: null, release: null };
+      this.syncBrowserEq(true);
+      return true;
+    }
+
+    syncBrowserEq(initial = false) {
+      const audio = this.browserAudio;
+      if (!audio || audio.unsupported) return;
+      const { ctx, input } = audio;
+      const active = this.eq.enabled && !this.eq.pure_direct
+        && (this.eq.bass_boost > 0 || this.eq.bands_db.some(db => db !== 0));
+      if (!active && !audio.bank) return;
+      if (active && audio.release !== null) {
+        clearTimeout(audio.release);
+        audio.release = null;
+      }
+      if (!audio.bank) {
+        try {
+          const bank = new BrowserEqualizer(ctx);
+          if (!initial) bank.apply({ enabled: false, auto_headroom: true });
+          bank.apply(this.eq);
+          bank.output.connect(ctx.destination);
+          input.disconnect(ctx.destination);
+          input.connect(bank.preamp);
+          audio.bank = bank;
+        } catch (_) {
+          audio.unsupported = true;
+          input.disconnect();
+          input.connect(ctx.destination);
+        }
+        return;
+      }
+      audio.bank.apply(this.eq);
+      if (!active && audio.release === null) {
+        audio.release = setTimeout(() => {
+          input.disconnect(audio.bank.preamp);
+          input.connect(ctx.destination);
+          audio.bank.output.disconnect();
+          audio.bank = null;
+          audio.release = null;
+        }, 250);
+      }
+    }
+
+    mount(container, { eq, onChange, browserPlayback = false } = {}) {
       this.container = container;
+      this.browserPlayback = browserPlayback;
       if (onChange) this.onChange = onChange;
       if (eq) this.setEq(eq, false);
       this.render();
     }
 
     setEq(eq, rerender = true) {
-      if (!eq) return;
-      // EQ band drag echo fix: while a band node is being dragged, echoed state
-      // (backend/IPC round-trip) must never overwrite bands_db or re-render the
-      // DOM, otherwise the active pointer drag is interrupted and jumps back.
-      const dragging = this.isDraggingBand === true;
-      const incomingBands = Array.isArray(eq.bands_db) && eq.bands_db.length === 10
-        ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
-        : null;
-      const localBandsReady = Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
-      const dragEchoLockActive = !dragging && Date.now() < (this.dragEchoLockUntil || 0);
-      const incomingMatchesLocal = Boolean(
-        incomingBands && localBandsReady &&
-        incomingBands.every((v, i) => Math.abs(v - this.eq.bands_db[i]) < 0.05)
-      );
-      if (dragEchoLockActive && incomingMatchesLocal) {
-        this.dragEchoLockUntil = 0;
-      }
-      const keepLocalBands = (dragging || (dragEchoLockActive && !incomingMatchesLocal)) && localBandsReady;
+      if (!eq || this.pendingUpdate || this.saving) return;
       const active = this.container?.contains(document.activeElement) ? document.activeElement : null;
-      const activeBand = active?.closest?.("#eqSvg [data-band]") || null;
-      const activeBandIdx = activeBand ? Number(activeBand.dataset.band) : -1;
-      const bandLockActive = Date.now() < (this.bandKeyboardLockUntil || 0);
-      const keepFocusedBand = !keepLocalBands && bandLockActive && Number.isInteger(activeBandIdx) && activeBandIdx >= 0 && activeBandIdx < 10
-        && Array.isArray(this.eq && this.eq.bands_db) && this.eq.bands_db.length === 10;
-      const prev = this.eq;
+      const activeBand = active?.closest?.("#eqSvg [data-band]");
       const cf = String(eq.crossfeed || "off").toLowerCase();
-      const nextBands = keepLocalBands
-        ? prev.bands_db.slice()
-        : (incomingBands || [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-      if (keepFocusedBand) nextBands[activeBandIdx] = prev.bands_db[activeBandIdx];
       const next = {
         enabled: Boolean(eq.enabled),
-        preset: keepLocalBands ? "Custom" : (keepFocusedBand ? prev.preset : (eq.preset || "Custom")),
-        bands_db: nextBands,
+        preset: eq.preset || "Custom",
+        bands_db: Array.isArray(eq.bands_db) && eq.bands_db.length === BAND_HZ.length
+          ? eq.bands_db.map((v) => clampDb(Number(v) || 0))
+          : new Array(BAND_HZ.length).fill(0),
         loudness_norm: Boolean(eq.loudness_norm),
         crossfade_secs: Math.max(0, Math.min(12, Number(eq.crossfade_secs) || 0)),
         bass_boost: Math.max(0, Math.min(12, Number(eq.bass_boost) || 0)),
@@ -125,15 +226,12 @@
 
       const isSliderOrSelect = active instanceof HTMLElement && (active.tagName === "INPUT" || active.tagName === "SELECT");
       const focusIsControl = Boolean(activeBand || isSliderOrSelect);
-      if (isSliderOrSelect) {
-        if (active.id === "eqCrossfadeSlider") next.crossfade_secs = prev.crossfade_secs;
-        else if (active.id === "eqBassSlider") next.bass_boost = prev.bass_boost;
-      }
-      const unchanged = serializeEq(next) === serializeEq(prev);
+      const unchanged = serializeEq(next) === serializeEq(this.eq);
 
       this.eq = next;
+      if (!unchanged) this.syncBrowserEq();
       if (!rerender || unchanged) return;
-      if (focusIsControl || dragging) {
+      if (focusIsControl || this.isDraggingBand) {
         this.syncEqReadouts();
       } else if (this.container) {
         this.render();
@@ -169,13 +267,13 @@
       setSwitch("#eqHeadroomSwitch", eq.auto_headroom);
       setSwitch("#eqTruePeakSwitch", eq.true_peak_limiter);
       const cfSlider = root.querySelector("#eqCrossfadeSlider");
-      if (cfSlider && cfSlider !== document.activeElement) {
+      if (cfSlider) {
         cfSlider.value = String(eq.crossfade_secs);
         const val = root.querySelector("#eqCrossfadeVal");
         if (val) val.textContent = `${eq.crossfade_secs.toFixed(1)}s`;
       }
       const bassSlider = root.querySelector("#eqBassSlider");
-      if (bassSlider && bassSlider !== document.activeElement) {
+      if (bassSlider) {
         bassSlider.value = String(eq.bass_boost);
         const val = root.querySelector("#eqBassVal");
         if (val) val.textContent = `+${eq.bass_boost.toFixed(1)} dB`;
@@ -184,13 +282,31 @@
     }
 
     emitUpdate(immediate = false) {
+      this.syncBrowserEq();
       if (typeof this.onChange !== "function") return;
       clearTimeout(this.debounceTimer);
-      const snapshot = { ...this.eq, bands_db: this.eq.bands_db.slice() };
-      if (immediate) {
-        this.onChange(snapshot);
-      } else {
-        this.debounceTimer = setTimeout(() => this.onChange(snapshot), 65);
+      this.pendingUpdate = { ...this.eq, bands_db: this.eq.bands_db.slice() };
+      this.debounceTimer = null;
+      if (immediate) this.flushUpdate();
+      else this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
+        this.flushUpdate();
+      }, 65);
+    }
+
+    async flushUpdate() {
+      if (this.saving) return;
+      while (this.pendingUpdate && this.debounceTimer === null) {
+        const next = this.pendingUpdate;
+        this.pendingUpdate = null;
+        this.saving = true;
+        let confirmed;
+        try {
+          confirmed = await this.onChange(next);
+        } finally {
+          this.saving = false;
+        }
+        if (confirmed && !this.pendingUpdate) this.setEq(confirmed);
       }
     }
 
@@ -198,6 +314,8 @@
       if (!this.container) return;
       const t = RYTM.i18n.t;
       const eq = this.eq;
+      const actions = this.browserPlayback ? Object.keys(SOUND_PROFILES) : TRACK_MATCHES;
+      const heading = this.browserPlayback ? "eq_browser_profiles" : "eq_for_track";
 
       this.container.innerHTML = `
         <div class="eq-shell">
@@ -224,6 +342,20 @@
               <button class="chip ${eq.preset === name ? "active" : ""}" data-preset="${name}" type="button">${tr(PRESET_LABEL_KEYS[name] || name, name)}</button>
             `).join("")}
           </div>
+
+          ${RYTM.aiAgent?.runLocalAction ? `
+            <section class="eq-match" aria-labelledby="eqMatchTitle">
+              <div class="eq-match-heading">
+                <strong id="eqMatchTitle">${t(heading)}</strong>
+                <span class="section-sub">${t(heading + "_hint")}</span>
+              </div>
+              <div class="chip-row">
+                ${actions.map((action) => `
+                  <button class="chip" type="button" data-eq-match="${action}">${t(SOUND_PROFILES[action] || "sound_" + action)}</button>
+                `).join("")}
+              </div>
+            </section>
+          ` : ""}
 
           <div class="eq-canvas-card" style="opacity:${eq.enabled && !eq.pure_direct ? 1 : 0.45}">
             <div class="eq-svg-wrap" id="eqSvgWrap">
@@ -320,6 +452,20 @@
         this.emitUpdate(true);
       });
 
+      root.querySelectorAll("[data-eq-match]").forEach((btn) => {
+        const id = btn.dataset.eqMatch;
+        const profile = this.browserPlayback;
+        if (!(profile ? Object.hasOwn(SOUND_PROFILES, id) : TRACK_MATCHES.includes(id))) return;
+        btn.addEventListener("click", (event) => {
+          if (event.isTrusted === false || profile !== this.browserPlayback) return;
+          const agent = RYTM.aiAgent;
+          if (!agent?.runLocalAction) return;
+          if (agent.isBusy?.()) return agent.open();
+          const heading = profile ? "eq_browser_profiles" : "eq_for_track";
+          agent.runLocalAction({ id, title: tr(heading) + " · " + tr(SOUND_PROFILES[id] || "sound_" + id) });
+        });
+      });
+
       root.querySelectorAll("[data-preset]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const name = btn.dataset.preset;
@@ -378,10 +524,6 @@
     }
 
     // --- Signal Path HUD & EBU R128 Loudness Meter --------------------------
-    // setTelemetry is designed to be fed on every backend telemetry tick and
-    // NEVER triggers a full re-render: it only touches textContent / style on
-    // pre-built nodes, so active EQ drags and slider interactions are safe.
-
     setTelemetry(payload = {}) {
       const snap = payload.snapshot || null;
       const signalPath = payload.signalPath !== undefined ? payload.signalPath
@@ -396,6 +538,11 @@
         : (payload.exclusive_active !== undefined ? Boolean(payload.exclusive_active)
           : Boolean(snap && snap.wasapi_exclusive_active));
       this.telemetry = { signalPath, loudness, outputDevice, exclusiveActive };
+      if (typeof payload.browserPlayback === "boolean" && payload.browserPlayback !== this.browserPlayback
+          && !this.isDraggingBand) {
+        this.browserPlayback = payload.browserPlayback;
+        if (this.container) return this.render();
+      }
       this.updateTelemetryDom();
     }
 
@@ -631,11 +778,12 @@
             if (!Object.hasOwn(values, ev.key)) return;
             ev.preventDefault();
             ev.stopPropagation();
-            this.bandKeyboardLockUntil = Date.now() + 1200;
             setBand(values[ev.key], true);
           });
           g.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0 || this.isDraggingBand) return;
             ev.preventDefault();
+            g.focus({ preventScroll: true });
             this.isDraggingBand = true;
             const rect = svg.getBoundingClientRect();
             const startY = ev.clientY;
@@ -646,24 +794,28 @@
               setBand(12 - norm * 24, false);
             };
             const onMove = (e) => {
+              if (e.pointerId !== ev.pointerId) return;
+              if (e.pointerType === "mouse" && !(e.buttons & 1)) return onUp(e);
               if (!moved && Math.abs(e.clientY - startY) < 2) return;
               moved = true;
               updateFromEvent(e);
             };
             const onUp = (e) => {
+              if (e.type !== "blur" && e.pointerId !== ev.pointerId) return;
               this.isDraggingBand = false;
-              this.dragEchoLockUntil = Date.now() + 700;
               window.removeEventListener("pointermove", onMove);
               window.removeEventListener("pointerup", onUp);
               window.removeEventListener("pointercancel", onUp);
+              window.removeEventListener("blur", onUp);
               if (moved) {
-                updateFromEvent(e);
+                if (e.type === "pointerup") updateFromEvent(e);
                 this.emitUpdate(true);
               }
             };
             window.addEventListener("pointermove", onMove);
             window.addEventListener("pointerup", onUp);
             window.addEventListener("pointercancel", onUp);
+            window.addEventListener("blur", onUp);
           });
         });
       } else {

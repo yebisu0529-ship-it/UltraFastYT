@@ -19,11 +19,14 @@ use crate::{
     },
     http_client::{sized_cover_url, video_thumb_url},
     icons::{IconName, icon},
-    state::{MusicView, PlaybackCommand, YtView},
+    state::{AppStore, MusicView, PlaybackCommand, YtView},
     theme::{RytmThemePalette, mix_accent, selected_fill},
 };
 
-use super::library::{ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill};
+use super::{
+    library::{ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill},
+    recommendations,
+};
 
 fn card_radii(palette: &RytmThemePalette) -> (f32, f32) {
     let r_card = (u16::from(palette.radius_large) + 6).clamp(8, 14) as f32;
@@ -123,24 +126,45 @@ fn fetch_home(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
         return;
     }
     app.store.home_loading = true;
+    let requested_at = app.store.recommendation_generation;
     app.run_backend(
         |backend| async move { Ok(backend.music_home().await.map_err(|e| e.to_string())) },
-        |app, outcome, _| {
-            app.store.home_loading = false;
-            match outcome {
-                Ok(data) => app.store.home = Some(data),
-                Err(_) => {
-                    app.store.home.get_or_insert_with(MusicHomeData::default);
-                    let message = app.store.t(
-                        "Couldn't refresh Home. Try again later.",
-                        "ホームを更新できませんでした。時間をおいてもう一度お試しください。",
-                    );
-                    app.store.toast("error", message);
-                }
+        move |app, outcome, cx| {
+            if finish_home(&mut app.store, requested_at, outcome) {
+                fetch_home(app, cx);
             }
         },
         cx,
     );
+}
+
+/// Applies a finished Home request. Returns true when a song was hidden or shown again while it
+/// was in flight: the answer may predate that change, so Home has to be asked again.
+fn finish_home(
+    store: &mut AppStore,
+    requested_at: u64,
+    outcome: Result<MusicHomeData, String>,
+) -> bool {
+    store.home_loading = false;
+    if store.recommendation_generation != requested_at {
+        return true;
+    }
+    store.home_visibility.refresh = false;
+    match outcome {
+        Ok(data) => {
+            store.home_visibility = Default::default();
+            store.home = Some(data);
+        }
+        Err(_) => {
+            store.home.get_or_insert_with(MusicHomeData::default);
+            let message = store.t(
+                "Couldn't refresh Home. Try again later.",
+                "ホームを更新できませんでした。時間をおいてもう一度お試しください。",
+            );
+            store.toast("error", message);
+        }
+    }
+    false
 }
 
 fn hero_transport(current: Option<&PlaybackStatus>) -> Option<PlaybackCommand> {
@@ -292,13 +316,16 @@ fn play_video(app: &UltraFastApp, video: VideoItem, cx: &mut Context<UltraFastAp
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_quick_pick_row(
     idx: usize,
     track: Track,
+    portrait: bool,
     active_pill: Option<ActiveTrackPill>,
     scale: f32,
     palette: &RytmThemePalette,
     glass: Option<GlassMode>,
+    hide_label: &'static str,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let is_current = active_pill.is_some();
@@ -316,6 +343,7 @@ fn render_quick_pick_row(
     let liked = track.is_liked;
     let title = track.title.clone();
     let subtitle = quick_pick_subtitle(&track.artist, track.duration_ms);
+    let hide = recommendations::hide_button(("home-qp-hide", idx), &track, hide_label, 12.0, cx);
     let track = Rc::new(track);
     let t_play = track.clone();
     let t_next = track.clone();
@@ -326,7 +354,9 @@ fn render_quick_pick_row(
         .id(("home-qp-row", idx))
         .key_context(SHORTCUT_CONTEXT)
         .group("home-qp-row")
+        .relative()
         .h(px(52.0))
+        .when(portrait, |row| row.h(px(80.0)).pb(px(28.0)))
         .px_2()
         .rounded(px(r_thumb))
         .border_1()
@@ -436,13 +466,18 @@ fn render_quick_pick_row(
                 ),
         )
         .when_some(active_pill, |row, pill| {
-            row.child(render_active_waveform_pill(
+            let meter = render_active_waveform_pill(
                 ("home-qp-wf-pill", idx),
                 "home-qp-sparkline",
                 "home-qp-micro-bars",
                 pill,
                 palette,
-            ))
+            );
+            if portrait {
+                row.child(div().absolute().left(px(12.0)).bottom(px(8.0)).child(meter))
+            } else {
+                row.child(meter)
+            }
         })
         .child(
             div()
@@ -450,8 +485,14 @@ fn render_quick_pick_row(
                 .flex()
                 .items_center()
                 .gap_1()
-                .opacity(0.0)
-                .group_hover("home-qp-row", |s| s.opacity(1.0))
+                .when(portrait, |buttons| {
+                    buttons.absolute().right(px(8.0)).bottom(px(4.0)).gap_2()
+                })
+                .when(!portrait, |buttons| {
+                    buttons
+                        .opacity(0.0)
+                        .group_hover("home-qp-row", |s| s.opacity(1.0))
+                })
                 .child(
                     div()
                         .id(("home-qp-next", idx))
@@ -505,10 +546,20 @@ fn render_quick_pick_row(
                             toggle_like_track(app, (*t_like).clone(), cx);
                         }))
                         .child(icon(IconName::Heart).size(px(12.0))),
-                ),
+                )
+                .when_some(hide, |chips, hide| {
+                    chips.child(
+                        hide.w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .text_color(fg_muted)
+                            .hover(move |s| s.bg(chip_hover).text_color(fg)),
+                    )
+                }),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_track_card(
     key: String,
     track: Track,
@@ -516,6 +567,7 @@ fn render_track_card(
     scale: f32,
     palette: &RytmThemePalette,
     glass: Option<GlassMode>,
+    hide_label: &'static str,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
     let is_current = active_pill.is_some();
@@ -536,6 +588,13 @@ fn render_track_card(
     let title = track.title.clone();
     let artist = track.artist.clone();
     let dur = format_duration(track.duration_ms);
+    let hide = recommendations::hide_button(
+        gpui::ElementId::Name(format!("hc-hide-{key}").into()),
+        &track,
+        hide_label,
+        12.0,
+        cx,
+    );
     let track = Rc::new(track);
     let t_play = track.clone();
     let t_next = track.clone();
@@ -650,6 +709,22 @@ fn render_track_card(
                         .opacity(0.0)
                         .group_hover("home-track-card", |s| s.opacity(1.0))
                         .child(icon(IconName::Play).size(px(14.0)))
+                })
+                .when_some(hide, |cover, hide| {
+                    cover.child(
+                        hide.absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .size(px(26.0))
+                            .rounded_full()
+                            .bg(gpui::black().alpha(0.55))
+                            .border_1()
+                            .border_color(gpui::white().alpha(0.18))
+                            .text_color(gpui::white())
+                            .opacity(0.0)
+                            .group_hover("home-track-card", |s| s.opacity(1.0))
+                            .hover(|s| s.bg(gpui::black().alpha(0.78))),
+                    )
                 }),
         )
         .child(
@@ -877,12 +952,57 @@ fn render_playlist_card(
         })
 }
 
+fn hidden_songs_button(
+    id: &'static str,
+    label: &'static str,
+    radius: gpui::Pixels,
+    palette: &RytmThemePalette,
+    glass: Option<GlassMode>,
+    cx: &Context<UltraFastApp>,
+) -> impl IntoElement {
+    let fg = rgb(palette.foreground);
+    let bg_hover = rgb(palette.hover);
+    let overlay = glass.map(|mode| glass::surface(palette, mode, Surface::Overlay));
+    div()
+        .id(id)
+        .h(px(32.0))
+        .px_3()
+        .rounded(radius)
+        .border_1()
+        .map(|button| {
+            plate(
+                button,
+                glass,
+                palette,
+                Surface::Card,
+                rgb(palette.panel),
+                rgb(palette.border),
+            )
+        })
+        .text_color(fg)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .hover(move |s| match overlay {
+            Some(frosted) => s.bg(frosted),
+            None => s.bg(bg_hover),
+        })
+        .on_click(cx.listener(|app, _, window, cx| {
+            recommendations::open_hidden_songs(app, window, cx);
+        }))
+        .child(icon(IconName::EyeOff).size(px(13.0)))
+        .child(label)
+}
+
 pub fn render(
     app: &mut UltraFastApp,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
-    if app.store.home.is_none() && !app.store.home_loading {
+    if (app.store.home.is_none() || app.store.home_visibility.refresh) && !app.store.home_loading {
         fetch_home(app, cx);
     }
 
@@ -910,6 +1030,8 @@ pub fn render(
     let luminous = art_color(&app.store.playback.palette.accent_luminous, palette.accent);
     let ambient_primary = art_color(&app.store.playback.palette.ambient_primary, palette.accent);
 
+    let hide_label = recommendations::hide_label(&app.store);
+    let hidden_label = app.store.t("Hidden songs", "非表示にした曲");
     let loading = app.store.home_loading;
     let home = app.store.home.as_ref();
     let yt_home = app.store.yt_home.as_ref();
@@ -1096,9 +1218,15 @@ pub fn render(
 
     let empty = MusicHomeData::default();
     let data = home.unwrap_or(&empty);
-    let is_empty = data.quick_picks.is_empty()
-        && data.sections.is_empty()
-        && data.featured_playlists.is_empty();
+    let visibility = &app.store.home_visibility;
+    let picks = visibility.tracks(&data.quick_picks);
+    let pick_count = visibility.count(&data.quick_picks);
+    let is_empty = pick_count == 0
+        && data.featured_playlists.is_empty()
+        && data
+            .sections
+            .iter()
+            .all(|s| visibility.tracks(&s.items).next().is_none());
 
     if is_empty && current_track.is_none() {
         content = content.child(
@@ -1118,38 +1246,58 @@ pub fn render(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .child(app.store.t(
-                            "Couldn't load recommendations",
-                            "おすすめを読み込めませんでした",
+                            "No recommendations to show",
+                            "表示できるおすすめがありません",
                         )),
                 )
                 .child(
                     div()
-                        .id("home-retry-btn")
-                        .px_4()
-                        .py_2()
-                        .rounded(radius_sm)
-                        .bg(accent)
-                        .text_color(on_accent)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            fetch_home(app, cx);
-                            cx.notify();
-                        }))
-                        .child(icon(IconName::RefreshCw).size(px(13.0)))
-                        .child(app.store.t("Retry", "再試行")),
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("home-retry-btn")
+                                .h(px(32.0))
+                                .px_4()
+                                .rounded(radius_sm)
+                                .bg(accent)
+                                .text_color(on_accent)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    fetch_home(app, cx);
+                                    cx.notify();
+                                }))
+                                .child(icon(IconName::RefreshCw).size(px(13.0)))
+                                .child(app.store.t("Retry", "再試行")),
+                        )
+                        .child(hidden_songs_button(
+                            "home-empty-hidden",
+                            hidden_label,
+                            radius_sm,
+                            &palette,
+                            glass,
+                            cx,
+                        )),
                 ),
         );
     } else {
         let hero_track = current_track
             .cloned()
-            .or_else(|| data.quick_picks.first().cloned())
-            .or_else(|| data.sections.iter().find_map(|s| s.items.first().cloned()));
+            .or_else(|| picks.clone().next().cloned())
+            .or_else(|| {
+                data.sections
+                    .iter()
+                    .find_map(|s| visibility.tracks(&s.items).next().cloned())
+            });
         let transport = hero_transport(current_status);
         let available = app.content_width(window) - 48.0;
         let portrait = available < 374.0;
@@ -1191,7 +1339,43 @@ pub fn render(
             .gap_5()
             .map(|card| {
                 let Some(track) = hero_track else {
-                    return card;
+                    return card.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon(IconName::Music).size(px(16.0)).text_color(accent))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg)
+                                            .child(app.store.t(
+                                                "No recommended songs right now",
+                                                "今表示できるおすすめ曲はありません",
+                                            )),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(fg_sec).child(app.store.t(
+                                "Songs you've hidden stay out of Home. You can show them again from Settings.",
+                                "非表示にした曲はホームに表示されません。設定から再表示できます。",
+                            )))
+                            .child(div().flex().pt_1().child(hidden_songs_button(
+                                "home-hero-hidden",
+                                hidden_label,
+                                px(16.0),
+                                &palette,
+                                glass,
+                                cx,
+                            ))),
+                    );
                 };
                 let art = sized_cover_url(&track.thumbnail_url, art_size, scale);
                 let title = track.title.clone();
@@ -1624,13 +1808,23 @@ pub fn render(
                     )
                     .child(div().text_xs().text_color(fg_muted).child(format!(
                         "{} {}",
-                        data.quick_picks.len(),
+                        pick_count,
                         app.store.t("tracks", "曲")
                     ))),
             )
-            .children(data.quick_picks.iter().take(4).enumerate().map(|(i, t)| {
+            .children(picks.clone().take(4).enumerate().map(|(i, t)| {
                 let row_pill = active_pill.filter(|_| current_id == Some(t.id.as_str()));
-                render_quick_pick_row(i, t.clone(), row_pill, scale, &palette, glass, cx)
+                render_quick_pick_row(
+                    i,
+                    t.clone(),
+                    portrait,
+                    row_pill,
+                    scale,
+                    &palette,
+                    glass,
+                    hide_label,
+                    cx,
+                )
             }));
 
         content = content.child(
@@ -1639,44 +1833,40 @@ pub fn render(
                 .when(stack_picks, |el| el.flex_col())
                 .gap(px(16.0))
                 .child(hero_left)
-                .when(!data.quick_picks.is_empty(), |row| row.child(qp_panel)),
+                .when(pick_count > 0, |row| row.child(qp_panel)),
         );
 
         // Remaining Quick Picks grid if more than 4
-        if data.quick_picks.len() > 4 {
-            content =
-                content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child(app.store.t("More Quick Picks", "その他のクイックピック")),
-                        )
-                        .child(
-                            div().flex().flex_wrap().gap(px(16.0)).children(
-                                data.quick_picks.iter().skip(4).take(12).enumerate().map(
-                                    |(i, t)| {
-                                        let card_pill = active_pill
-                                            .filter(|_| current_id == Some(t.id.as_str()));
-                                        render_track_card(
-                                            format!("qp-{i}"),
-                                            t.clone(),
-                                            card_pill,
-                                            scale,
-                                            &palette,
-                                            glass,
-                                            cx,
-                                        )
-                                    },
-                                ),
-                            ),
-                        ),
-                );
+        if pick_count > 4 {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(app.store.t("More Quick Picks", "その他のクイックピック")),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(16.0)).children(
+                        picks.skip(4).take(12).enumerate().map(|(i, t)| {
+                            let card_pill =
+                                active_pill.filter(|_| current_id == Some(t.id.as_str()));
+                            render_track_card(
+                                format!("qp-{i}"),
+                                t.clone(),
+                                card_pill,
+                                scale,
+                                &palette,
+                                glass,
+                                hide_label,
+                                cx,
+                            )
+                        }),
+                    )),
+            );
         }
 
         // Featured Playlists shelf
@@ -1716,49 +1906,56 @@ pub fn render(
 
         // Scrollable Music Home Sections
         for (sec_idx, section) in data.sections.iter().enumerate() {
-            if section.items.is_empty() {
+            let count = visibility.count(&section.items);
+            if count == 0 {
                 continue;
             }
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(section.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(fg_muted)
-                                    .child(format!("{}", section.items.len())),
+            content =
+                content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .child(section.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg_muted)
+                                        .child(count.to_string()),
+                                ),
+                        )
+                        .child(
+                            div().flex().flex_wrap().gap(px(16.0)).children(
+                                visibility.tracks(&section.items).take(12).enumerate().map(
+                                    |(i, t)| {
+                                        let card_pill = active_pill
+                                            .filter(|_| current_id == Some(t.id.as_str()));
+                                        render_track_card(
+                                            format!("sec-{sec_idx}-{i}"),
+                                            t.clone(),
+                                            card_pill,
+                                            scale,
+                                            &palette,
+                                            glass,
+                                            hide_label,
+                                            cx,
+                                        )
+                                    },
+                                ),
                             ),
-                    )
-                    .child(div().flex().flex_wrap().gap(px(16.0)).children(
-                        section.items.iter().take(12).enumerate().map(|(i, t)| {
-                            let card_pill =
-                                active_pill.filter(|_| current_id == Some(t.id.as_str()));
-                            render_track_card(
-                                format!("sec-{sec_idx}-{i}"),
-                                t.clone(),
-                                card_pill,
-                                scale,
-                                &palette,
-                                glass,
-                                cx,
-                            )
-                        }),
-                    )),
-            );
+                        ),
+                );
         }
     }
 
@@ -1882,6 +2079,108 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rytm_core::WsEvent;
+
+    fn song(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artist: "Artist".into(),
+            ..Default::default()
+        }
+    }
+
+    fn picks(ids: &[&str]) -> MusicHomeData {
+        MusicHomeData {
+            quick_picks: ids.iter().map(|id| song(id)).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn quick_pick_ids(store: &AppStore) -> Option<Vec<&str>> {
+        let home = store.home.as_ref()?;
+        Some(
+            store
+                .home_visibility
+                .tracks(&home.quick_picks)
+                .map(|t| t.id.as_str())
+                .collect(),
+        )
+    }
+
+    fn visibility(id: &str, hidden: bool) -> WsEvent {
+        WsEvent::RecommendationChanged {
+            track: recommendations::hide_target(&song(id)).unwrap(),
+            hidden,
+        }
+    }
+
+    #[test]
+    fn a_home_answer_older_than_a_hide_is_fetched_again_instead_of_bringing_the_song_back() {
+        let (_runtime, mut store) = recommendations::test_store();
+        store.home = Some(picks(&["a", "b"]));
+        store.home_loading = true;
+        let requested_at = store.recommendation_generation;
+        store.apply_ws_event(visibility("a", true));
+
+        assert!(finish_home(
+            &mut store,
+            requested_at,
+            Ok(picks(&["a", "b"]))
+        ));
+        assert_eq!(quick_pick_ids(&store), Some(vec!["b"]));
+
+        let current = store.recommendation_generation;
+        assert!(!finish_home(&mut store, current, Ok(picks(&["b", "c"]))));
+        assert_eq!(quick_pick_ids(&store), Some(vec!["b", "c"]));
+        assert!(!store.home_loading);
+    }
+
+    #[test]
+    fn a_home_answer_older_than_a_restore_is_fetched_again_so_the_song_returns() {
+        let (_runtime, mut store) = recommendations::test_store();
+        store.home = Some(picks(&["b"]));
+        let requested_at = store.recommendation_generation;
+        store.apply_ws_event(visibility("a", false));
+
+        assert!(finish_home(&mut store, requested_at, Ok(picks(&["b"]))));
+        assert!(store.home_visibility.refresh);
+        assert_eq!(quick_pick_ids(&store), Some(vec!["b"]));
+        let generation = store.recommendation_generation;
+        assert!(!finish_home(&mut store, generation, Err("offline".into())));
+        assert_eq!(quick_pick_ids(&store), Some(vec!["b"]));
+        assert!(!store.home_visibility.refresh);
+    }
+
+    #[test]
+    fn undo_recovers_the_original_order_without_fetching_or_changing_other_likes() {
+        let (_runtime, mut store) = recommendations::test_store();
+        store.home = Some(picks(&["a", "b", "c", "d", "b"]));
+        store.apply_ws_event(visibility("b", true));
+        store.apply_ws_event(visibility("c", true));
+        store.home.as_mut().unwrap().quick_picks[3].is_liked = true;
+        assert_eq!(quick_pick_ids(&store), Some(vec!["a", "d"]));
+        store.apply_ws_event(visibility("b", false));
+        assert_eq!(quick_pick_ids(&store), Some(vec!["a", "b", "d", "b"]));
+        store.apply_ws_event(visibility("c", false));
+        assert_eq!(quick_pick_ids(&store), Some(vec!["a", "b", "c", "d", "b"]));
+        assert!(store.home.as_ref().unwrap().quick_picks[3].is_liked);
+        assert!(!store.home_visibility.refresh);
+    }
+
+    #[test]
+    fn a_failed_home_refresh_keeps_the_songs_on_screen_and_says_so() {
+        let (_runtime, mut store) = recommendations::test_store();
+        let generation = store.recommendation_generation;
+        assert!(!finish_home(&mut store, generation, Err("offline".into())));
+        assert_eq!(quick_pick_ids(&store), Some(vec![]));
+
+        store.home = Some(picks(&["a"]));
+        assert!(!finish_home(&mut store, generation, Err("offline".into())));
+        assert_eq!(quick_pick_ids(&store), Some(vec!["a"]));
+        assert!(store.toasts.iter().all(|toast| toast.level == "error"));
+        assert_eq!(store.toasts.len(), 2);
+    }
 
     #[test]
     fn quick_picks_hide_missing_metadata_without_leaving_separators() {

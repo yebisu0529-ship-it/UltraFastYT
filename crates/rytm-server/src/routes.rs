@@ -67,6 +67,10 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/music/cloud/history", get(music_cloud_history))
         // Music axis
         .route("/api/music/home", get(music_home))
+        .route(
+            "/api/music/hidden",
+            get(hidden_recommendations).put(set_recommendation_hidden),
+        )
         .route("/api/music/charts", get(music_charts))
         .route("/api/music/search", get(music_search))
         .route("/api/music/radio/{id}", get(music_radio))
@@ -469,6 +473,30 @@ async fn music_home(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<rytm_core::MusicHomeData>, BackendError> {
     Ok(Json(state.backend.music_home().await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecommendationVisibility {
+    track: rytm_core::HiddenRecommendation,
+    hidden: bool,
+}
+
+async fn hidden_recommendations(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Vec<rytm_core::HiddenRecommendation>>, BackendError> {
+    Ok(Json(state.backend.hidden_recommendations().await?))
+}
+
+async fn set_recommendation_hidden(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<RecommendationVisibility>,
+) -> Result<Json<Value>, BackendError> {
+    state
+        .backend
+        .set_recommendation_hidden(body.track, body.hidden)
+        .await?;
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 async fn music_charts(

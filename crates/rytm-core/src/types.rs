@@ -702,7 +702,7 @@ pub struct HandoffPayload {
     pub was_playing: bool,
 }
 
-pub const WAVEFORM_VERSION: u8 = 1;
+pub const WAVEFORM_VERSION: u8 = 2;
 pub const MAX_WAVEFORM_BINS: usize = 240;
 pub const MAX_WAVEFORM_BEATS: usize = 512;
 pub const MAX_WAVEFORM_SECTIONS: usize = 24;
@@ -1267,6 +1267,11 @@ pub enum WsEvent {
         saved_ms: u64,
     },
     Auth(AccountStatus),
+    RecommendationChanged {
+        track: HiddenRecommendation,
+        hidden: bool,
+    },
+    RecommendationsInvalidated,
     Loudness(LoudnessMeterSnapshot),
     SignalPath(SignalPath),
     VideoSync(VideoSyncFrame),
@@ -1319,11 +1324,62 @@ pub struct MusicShelfPlaylist {
     pub thumbnail_url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenRecommendation {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+}
+
+impl HiddenRecommendation {
+    pub fn normalized(self) -> Option<Self> {
+        if self.id.is_empty()
+            || self.id.len() > 256
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+        {
+            return None;
+        }
+        let label = |s: &str| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect::<String>()
+        };
+        let title = label(&self.title);
+        Some(Self {
+            title: if title.is_empty() {
+                self.id.clone()
+            } else {
+                title
+            },
+            artist: label(&self.artist),
+            id: self.id,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct MusicHomeData {
     pub quick_picks: Vec<Track>,
     pub sections: Vec<MusicHomeSection>,
     pub featured_playlists: Vec<MusicShelfPlaylist>,
+}
+
+impl MusicHomeData {
+    pub fn retain_recommendations(&mut self, keep: impl Fn(&Track) -> bool) {
+        self.quick_picks.retain(&keep);
+        for shelf in &mut self.sections {
+            shelf.items.retain(&keep);
+        }
+        self.sections.retain(|shelf| !shelf.items.is_empty());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

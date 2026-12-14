@@ -375,14 +375,21 @@ function recordingContext(sink) {
 
 const KICK_EVERY = 30;
 
+function bandLevels(low, mid, high) {
+  return Array.from({ length: 64 }, (_, i) => {
+    const hz = 20 * 1000 ** ((i + 0.5) / 64);
+    return hz < 175 ? low : hz < 2850 ? mid : high;
+  });
+}
+
 function loudSpectrum(frame) {
   const kick = frame % KICK_EVERY < 8;
   const bass = kick ? 0.9 : 0.25;
-  return { bands: Array.from({ length: 64 }, (_, i) => (i < 8 ? bass : i < 28 ? 0.45 : 0.2)), peak: kick ? 0.95 : 0.6 };
+  return { bands: bandLevels(bass, 0.45, 0.2), peak: kick ? 0.95 : 0.6 };
 }
 
 function softSpectrum() {
-  return { bands: Array.from({ length: 64 }, (_, i) => (i < 8 ? 0.2 : i < 28 ? 0.5 : 0.3)), peak: 0.6 };
+  return { bands: bandLevels(0.2, 0.5, 0.3), peak: 0.6 };
 }
 
 // Plays the visualizer on a fake Stage for a number of frames and returns the canvas calls of each frame.

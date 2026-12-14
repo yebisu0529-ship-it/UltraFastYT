@@ -22,7 +22,7 @@
 
 use rytm_core::{EqSettings, SignalStage, EQ_FREQUENCIES_HZ};
 
-use crate::meter::TruePeak4xFir;
+use crate::meter::{ITU_BS1770_4X_FIR, TruePeak4xFir};
 
 /// Quality factor for the peaking EQ bands (Audio EQ Cookbook recommends 1.0-1.2
 /// for graphic EQ stages).
@@ -55,6 +55,10 @@ const LIMITER_KNEE: f64 = 0.95;
 
 /// True-peak ceiling (−1.0 dBTP = `10^(-1/20)`).
 const TRUE_PEAK_CEILING: f64 = 0.891_250_938_133_745_6;
+const TRUE_PEAK_OUTPUT_LIMIT: f64 = TRUE_PEAK_CEILING - f32::EPSILON as f64;
+const TRUE_PEAK_FIR_TAPS: usize = ITU_BS1770_4X_FIR[0].len();
+const TRUE_PEAK_FIR_TAIL: usize = TRUE_PEAK_FIR_TAPS - 1;
+const TRUE_PEAK_EDGE_PROBE_FRAMES: usize = 2;
 
 /// Intra-block lookahead frames for the True-Peak limiter (~1 ms at 48 kHz).
 const TRUE_PEAK_LOOKAHEAD: usize = 48;
@@ -204,17 +208,12 @@ impl BiquadCoeffs {
         }
     }
 
-    /// Squared digital transfer-function magnitude `|H(e^{j w})|^2` at `freq_hz`.
-    fn mag_sq_at(&self, freq_hz: f64, sample_rate: f64) -> f64 {
-        let w = std::f64::consts::TAU * freq_hz / sample_rate;
-        let cw = w.cos();
-        let sw = w.sin();
-        let c2w = (2.0 * w).cos();
-        let s2w = (2.0 * w).sin();
-        let num_re = self.b0 + self.b1 * cw + self.b2 * c2w;
-        let num_im = -self.b1 * sw - self.b2 * s2w;
-        let den_re = 1.0 + self.a1 * cw + self.a2 * c2w;
-        let den_im = -self.a1 * sw - self.a2 * s2w;
+    /// Squared digital transfer-function magnitude `|H(e^{j w})|^2`.
+    fn mag_sq_at(&self, sin_w: f64, cos_w: f64) -> f64 {
+        let num_re = (self.b0 + self.b2) * cos_w + self.b1;
+        let num_im = (self.b0 - self.b2) * sin_w;
+        let den_re = (1.0 + self.a2) * cos_w + self.a1;
+        let den_im = (1.0 - self.a2) * sin_w;
         let num_sq = num_re * num_re + num_im * num_im;
         let den_sq = (den_re * den_re + den_im * den_im).max(1e-30);
         num_sq / den_sq
@@ -605,88 +604,193 @@ impl DcBlocker {
 #[derive(Debug, Clone)]
 struct TruePeakLimiter {
     fir: [TruePeak4xFir; 2],
+    input_tail: StereoFirTail,
+    output_tail: StereoFirTail,
     gain_env: f64,
     release_coef: f64,
-    peak_scratch: Vec<f64>,
+    safe_sample_peak: f64,
+    peak_scratch: Box<[f64]>,
+}
+
+type StereoFirTail = [[f64; 2]; TRUE_PEAK_FIR_TAIL];
+
+fn remember_stereo_tail(tail: &mut StereoFirTail, work: &[[f64; 2]]) {
+    let count = tail.len().min(work.len());
+    tail.rotate_left(count);
+    tail[TRUE_PEAK_FIR_TAIL - count..].copy_from_slice(&work[work.len() - count..]);
 }
 
 impl TruePeakLimiter {
     fn new(sample_rate: f64) -> Self {
+        let fir_abs_sum = ITU_BS1770_4X_FIR
+            .iter()
+            .map(|phase| phase.iter().map(|tap| tap.abs()).sum::<f64>())
+            .fold(1.0, f64::max);
         TruePeakLimiter {
             fir: [TruePeak4xFir::new(), TruePeak4xFir::new()],
+            input_tail: [[0.0; 2]; TRUE_PEAK_FIR_TAIL],
+            output_tail: [[0.0; 2]; TRUE_PEAK_FIR_TAIL],
             gain_env: 1.0,
             release_coef: smoothing_coef(TRUE_PEAK_RELEASE_TAU_SECS, sample_rate),
-            peak_scratch: Vec::with_capacity(MAX_DSP_BLOCK_FRAMES),
+            safe_sample_peak: TRUE_PEAK_OUTPUT_LIMIT / fir_abs_sum,
+            peak_scratch: vec![0.0; MAX_DSP_BLOCK_FRAMES + TRUE_PEAK_FIR_TAIL].into_boxed_slice(),
         }
     }
 
     fn reset(&mut self) {
         self.fir[0].reset();
         self.fir[1].reset();
+        self.input_tail.fill([0.0; 2]);
+        self.output_tail.fill([0.0; 2]);
         self.gain_env = 1.0;
     }
 
-    /// Apply −1.0 dBTP true-peak limiting across an interleaved stereo buffer.
-    fn process_stereo_f64(&mut self, work: &mut [f64]) {
-        let frames = (work.len() / 2).min(self.peak_scratch.capacity());
-        if frames == 0 {
+    /// Apply −1.0 dBTP true-peak limiting across a stereo buffer.
+    fn process_stereo_f64(&mut self, work: &mut [[f64; 2]]) {
+        if work.is_empty() {
             return;
         }
-        self.peak_scratch.clear();
-        for f in 0..frames {
-            let l_in = if work[f * 2].is_finite() { work[f * 2] } else { 0.0 };
-            let r_in = if work[f * 2 + 1].is_finite() { work[f * 2 + 1] } else { 0.0 };
-            work[f * 2] = l_in;
-            work[f * 2 + 1] = r_in;
-            let lp = self.fir[0].process(l_in);
-            let rp = self.fir[1].process(r_in);
-            let peak = match (lp.is_finite(), rp.is_finite()) {
-                (true, true) => lp.max(rp),
-                (true, false) => lp,
-                (false, true) => rp,
-                (false, false) => 0.0,
-            };
-            self.peak_scratch.push(peak);
-        }
-
-        for f in 0..frames {
-            let end = (f + TRUE_PEAK_LOOKAHEAD).min(frames);
-            let mut max_tp = 0.0_f64;
-            for &p in &self.peak_scratch[f..end] {
-                if p.is_finite() && p > max_tp {
-                    max_tp = p;
+        for (frame, peak) in work.iter_mut().zip(self.peak_scratch.iter_mut()) {
+            for sample in frame.iter_mut() {
+                if !sample.is_finite() {
+                    *sample = 0.0;
                 }
             }
-            let target_gain = if max_tp.is_finite() && max_tp > TRUE_PEAK_CEILING {
-                TRUE_PEAK_CEILING / max_tp
-            } else {
-                1.0
-            };
-            if !self.gain_env.is_finite() {
-                self.gain_env = 1.0;
-            }
+            *peak = self.fir[0]
+                .process(frame[0])
+                .max(self.fir[1].process(frame[1]));
+        }
+        remember_stereo_tail(&mut self.input_tail, work);
+        self.append_tail_peaks(work.len());
+        let peaks = &self.peak_scratch[..work.len() + TRUE_PEAK_FIR_TAIL];
+
+        for (f, frame) in work.iter_mut().enumerate() {
+            let support_end = f + TRUE_PEAK_FIR_TAIL + 1;
+            let lookahead_end = (f + TRUE_PEAK_LOOKAHEAD).min(peaks.len());
+            let peak_in_support = peaks[f..support_end].iter().copied().fold(0.0, f64::max);
+            let peak_ahead = peaks[support_end..lookahead_end]
+                .iter()
+                .copied()
+                .fold(peak_in_support, f64::max);
+            let target_gain = (TRUE_PEAK_OUTPUT_LIMIT / peak_ahead).min(1.0);
             if target_gain < self.gain_env {
-                // Smooth linear ramp down over the lookahead distance to catch the peak cleanly.
-                let ramp = ((target_gain - self.gain_env) * 0.25).min(-1e-6);
-                self.gain_env = (self.gain_env + ramp).max(target_gain);
+                self.gain_env += (target_gain - self.gain_env) * 0.25;
             } else {
-                self.gain_env += self.release_coef * (1.0 - self.gain_env);
+                self.gain_env =
+                    (self.gain_env + self.release_coef * (1.0 - self.gain_env)).min(target_gain);
             }
-            // Guarantee the immediate frame never exceeds the true-peak ceiling.
-            let cur_tp = self.peak_scratch[f];
-            let frame_gain = if !cur_tp.is_finite() {
-                0.0
-            } else if cur_tp > 0.0 && cur_tp * self.gain_env > TRUE_PEAK_CEILING {
-                let capped = TRUE_PEAK_CEILING / cur_tp;
-                self.gain_env = self.gain_env.min(capped);
-                capped
+            self.gain_env = self.gain_env.min(TRUE_PEAK_OUTPUT_LIMIT / peak_in_support);
+            frame[0] *= self.gain_env;
+            frame[1] *= self.gain_env;
+        }
+
+        let peak = self.output_peak_bound(work, 1.0, work.len() + TRUE_PEAK_FIR_TAIL);
+        if peak > TRUE_PEAK_OUTPUT_LIMIT {
+            let gain = TRUE_PEAK_OUTPUT_LIMIT / peak;
+            // Only the first FIR tail overlaps samples already sent to the device.
+            if self.output_peak_bound(work, gain, TRUE_PEAK_FIR_TAIL) <= TRUE_PEAK_OUTPUT_LIMIT {
+                for sample in work.iter_mut().flatten() {
+                    *sample *= gain;
+                }
             } else {
-                self.gain_env
-            };
-            let out_l = work[f * 2] * frame_gain;
-            let out_r = work[f * 2 + 1] * frame_gain;
-            work[f * 2] = if out_l.is_finite() { out_l.clamp(-1.0, 1.0) } else { 0.0 };
-            work[f * 2 + 1] = if out_r.is_finite() { out_r.clamp(-1.0, 1.0) } else { 0.0 };
+                self.enforce_output_ceiling(work);
+            }
+        }
+        remember_stereo_tail(&mut self.output_tail, work);
+    }
+
+    fn append_tail_peaks(&mut self, frames: usize) {
+        let latest = self.input_tail[TRUE_PEAK_FIR_TAIL - 1];
+        let previous = self.input_tail[TRUE_PEAK_FIR_TAIL - 2];
+        // After a large edge step, reserve room for two unseen samples of either sign.
+        let probe: [f64; 2] = std::array::from_fn(|ch| {
+            let step = (latest[ch] - previous[ch]).abs().min(latest[ch].abs());
+            let mix = ((step - self.safe_sample_peak)
+                / (TRUE_PEAK_CEILING - self.safe_sample_peak))
+                .clamp(0.0, 1.0);
+            step * mix
+        });
+        for missing in 1..=TRUE_PEAK_FIR_TAIL {
+            let first_unknown = missing.saturating_sub(TRUE_PEAK_EDGE_PROBE_FRAMES);
+            let mut peak = 0.0_f64;
+            for phase in &ITU_BS1770_4X_FIR {
+                let mut l = 0.0;
+                let mut r = 0.0;
+                for (&tap, frame) in phase[missing..].iter().zip(self.input_tail.iter().rev()) {
+                    l += tap * frame[0];
+                    r += tap * frame[1];
+                }
+                let unknown = phase[first_unknown..missing]
+                    .iter()
+                    .map(|tap| tap.abs())
+                    .sum::<f64>();
+                peak = peak
+                    .max(l.abs() + unknown * probe[0])
+                    .max(r.abs() + unknown * probe[1]);
+            }
+            self.peak_scratch[frames + missing - 1] = peak;
+        }
+    }
+
+    fn output_peak_bound(&self, work: &[[f64; 2]], gain: f64, frames: usize) -> f64 {
+        if work
+            .iter()
+            .take(frames)
+            .flatten()
+            .chain(self.output_tail.iter().flatten())
+            .all(|sample| sample.abs() <= self.safe_sample_peak)
+        {
+            return self.safe_sample_peak;
+        }
+        let mut fir = [TruePeak4xFir::new(); 2];
+        for frame in &self.output_tail {
+            fir[0].process(frame[0]);
+            fir[1].process(frame[1]);
+        }
+        work.iter()
+            .chain(std::iter::repeat_n(&[0.0; 2], TRUE_PEAK_FIR_TAIL))
+            .take(frames)
+            .map(|frame| {
+                let left = fir[0].process(frame[0] * gain);
+                let right = fir[1].process(frame[1] * gain);
+                left.max(right)
+            })
+            .fold(0.0, f64::max)
+    }
+
+    fn enforce_output_ceiling(&self, work: &mut [[f64; 2]]) {
+        let mut pending = [[[0.0; TRUE_PEAK_FIR_TAPS]; ITU_BS1770_4X_FIR.len()]; 2];
+        let advance = |pending: &mut [[f64; TRUE_PEAK_FIR_TAPS]; ITU_BS1770_4X_FIR.len()],
+                       sample| {
+            for (remaining, phase) in pending.iter_mut().zip(&ITU_BS1770_4X_FIR) {
+                for (i, &tap) in phase.iter().enumerate().skip(1) {
+                    remaining[i - 1] = remaining[i] + tap * sample;
+                }
+            }
+        };
+        for frame in self.output_tail {
+            advance(&mut pending[0], frame[0]);
+            advance(&mut pending[1], frame[1]);
+        }
+        for frame in work.iter_mut() {
+            let mut gain = 1.0_f64;
+            // Keep every unfinished FIR phase safe if the following samples are silent.
+            for (channel, &sample) in pending.iter().zip(frame.iter()) {
+                for (remaining, phase) in channel.iter().zip(&ITU_BS1770_4X_FIR) {
+                    for (&previous, &tap) in remaining.iter().zip(phase) {
+                        let next = tap * sample;
+                        let projected = previous + gain * next;
+                        if projected.abs() > TRUE_PEAK_OUTPUT_LIMIT && projected * next > 0.0 {
+                            let allowed = (TRUE_PEAK_OUTPUT_LIMIT.copysign(next) - previous) / next;
+                            gain = gain.min(allowed.max(0.0));
+                        }
+                    }
+                }
+            }
+            frame[0] *= gain;
+            frame[1] *= gain;
+            advance(&mut pending[0], frame[0]);
+            advance(&mut pending[1], frame[1]);
         }
     }
 }
@@ -717,35 +821,47 @@ fn smoothing_coef(tau_secs: f64, sample_rate: f64) -> f64 {
     1.0 - (-1.0 / (tau_secs * sample_rate)).exp()
 }
 
-/// Reference sample rate for Auto-Headroom transfer-function evaluation.
-const AUTO_HEADROOM_REF_SR: f64 = 48_000.0;
-
 /// Compute linear Auto-Headroom attenuation compensating for positive EQ/shelf boosts.
-fn compute_auto_headroom_gain(bands_db: &[f32; 10], bass_boost: f32) -> f64 {
+fn compute_auto_headroom_gain(
+    bands: &[BiquadFilter],
+    shelf: &BiquadFilter,
+    sample_rate: f64,
+) -> f64 {
     let mut filters = [BiquadCoeffs::IDENTITY; 11];
-    for (i, (&freq, &gain)) in EQ_FREQUENCIES_HZ.iter().zip(bands_db.iter()).enumerate() {
-        let g = if gain.is_finite() { f64::from(gain) } else { 0.0 };
-        filters[i] = BiquadCoeffs::peaking(f64::from(freq), g, PEAKING_Q, AUTO_HEADROOM_REF_SR);
+    let mut active = 0;
+    for filter in bands.iter().chain(std::iter::once(shelf)) {
+        if filter.target_coeffs != BiquadCoeffs::IDENTITY {
+            filters[active] = filter.target_coeffs;
+            active += 1;
+        }
     }
-    let bass = if bass_boost.is_finite() { f64::from(bass_boost) } else { 0.0 };
-    filters[10] = BiquadCoeffs::low_shelf(BASS_SHELF_HZ, bass, AUTO_HEADROOM_REF_SR);
+    if active == 0 {
+        return 1.0;
+    }
 
-    let mut max_peak_db = 0.0_f64;
-    for &freq in &EQ_FREQUENCIES_HZ {
-        let db: f64 = filters
+    let response_at = |freq: f64| {
+        let (sin_w, cos_w) = (std::f64::consts::TAU * freq / sample_rate).sin_cos();
+        filters[..active]
             .iter()
-            .map(|c| {
-                10.0 * c
-                    .mag_sq_at(f64::from(freq), AUTO_HEADROOM_REF_SR)
-                    .max(1e-30)
-                    .log10()
-            })
-            .sum();
-        if db.is_finite() && db > max_peak_db {
-            max_peak_db = db;
+            .map(|c| c.mag_sq_at(sin_w, cos_w))
+            .product::<f64>()
+    };
+    let nyquist = sample_rate * 0.5;
+    let mut max_power = 1.0_f64.max(response_at(0.0));
+    for freq in EQ_FREQUENCIES_HZ.map(f64::from) {
+        if freq < nyquist {
+            max_power = max_power.max(response_at(freq));
         }
     }
 
+    let octave_step = 2.0_f64.powf(1.0 / 64.0);
+    let mut freq = f64::from(EQ_FREQUENCIES_HZ[0]) * 0.5;
+    while freq < nyquist {
+        max_power = max_power.max(response_at(freq));
+        freq *= octave_step;
+    }
+
+    let max_peak_db = 10.0 * max_power.log10();
     if max_peak_db <= 0.1 {
         1.0
     } else {
@@ -794,7 +910,7 @@ pub struct EqProcessor {
     rms_env: f64,
     gain_env: f64,
     // Pre-allocated scratch buffer (MAX_DSP_BLOCK_FRAMES stereo frames) for zero RT allocation.
-    work_f64: Vec<f64>,
+    work_f64: Box<[[f64; 2]]>,
 }
 
 impl EqProcessor {
@@ -831,7 +947,7 @@ impl EqProcessor {
             gain_release: smoothing_coef(GAIN_RELEASE_TAU_SECS, sr),
             rms_env: 0.0,
             gain_env: 1.0,
-            work_f64: Vec::with_capacity(MAX_DSP_BLOCK_FRAMES * 2),
+            work_f64: vec![[0.0; 2]; MAX_DSP_BLOCK_FRAMES].into_boxed_slice(),
         };
         proc.apply_settings(&EqSettings::default());
         proc
@@ -980,6 +1096,9 @@ impl EqProcessor {
         self.pure_direct = eq.pure_direct;
         self.loudness_norm = eq.loudness_norm;
         self.auto_headroom = eq.auto_headroom;
+        if self.true_peak_limiter != eq.true_peak_limiter {
+            self.limiter.reset();
+        }
         self.true_peak_limiter = eq.true_peak_limiter;
 
         if was_bypassed && !self.is_bypassed() {
@@ -1006,7 +1125,8 @@ impl EqProcessor {
             }
         }
         if bands_changed || bass_changed {
-            self.auto_headroom_gain = compute_auto_headroom_gain(&self.bands_db, self.bass_boost);
+            self.auto_headroom_gain =
+                compute_auto_headroom_gain(&self.bands[0], &self.shelf[0], self.sample_rate);
         }
 
         let target_headroom = if self.auto_headroom {
@@ -1076,22 +1196,20 @@ impl EqProcessor {
 
         self.has_processed_audio = true;
         for chunk in interleaved[..even_samples].chunks_mut(MAX_DSP_BLOCK_FRAMES * 2) {
-            let frames = chunk.len() / 2;
-            self.process_block(chunk, frames);
+            self.process_block(chunk.as_chunks_mut::<2>().0);
         }
     }
 
-    fn process_block(&mut self, interleaved: &mut [f32], frames: usize) {
+    fn process_block(&mut self, interleaved: &mut [[f32; 2]]) {
         let has_static = self.track_loudness_lkfs.is_some();
+        let work = &mut self.work_f64[..interleaved.len()];
 
-        self.work_f64.clear();
-
-        for f in 0..frames {
+        for (&[in_l, in_r], filtered) in interleaved.iter().zip(work.iter_mut()) {
             // 0. 5 Hz single-pole DC blocker (bypassed in Pure Direct).
-            let in_l = interleaved[f * 2];
-            let in_r = interleaved[f * 2 + 1];
-            let mut l = self.dc_blocker[0].process(if in_l.is_finite() { in_l as f64 } else { 0.0 });
-            let mut r = self.dc_blocker[1].process(if in_r.is_finite() { in_r as f64 } else { 0.0 });
+            let mut l =
+                self.dc_blocker[0].process(if in_l.is_finite() { in_l as f64 } else { 0.0 });
+            let mut r =
+                self.dc_blocker[1].process(if in_r.is_finite() { in_r as f64 } else { 0.0 });
 
             // 1. Loudness normalization toward −14 LUFS (smoothly ramped on toggle/seam).
             if self.loudness_norm || self.loudness_mix.is_active() {
@@ -1131,19 +1249,18 @@ impl EqProcessor {
 
             // 3. Bauer headphone crossfeed.
             let (cl, cr) = self.crossfeed.process_stereo(l, r);
-            self.work_f64.push(cl);
-            self.work_f64.push(cr);
+            *filtered = [cl, cr];
         }
 
         // 4. Stereo-linked 4x True-Peak limiter (-1.0 dBTP) or soft safety clip.
         if self.true_peak_limiter {
-            self.limiter.process_stereo_f64(&mut self.work_f64);
-            for i in 0..frames * 2 {
-                interleaved[i] = self.work_f64[i] as f32;
+            self.limiter.process_stereo_f64(work);
+            for (out, frame) in interleaved.iter_mut().zip(work.iter()) {
+                *out = frame.map(|sample| sample as f32);
             }
         } else {
-            for i in 0..frames * 2 {
-                interleaved[i] = soft_clip(self.work_f64[i]) as f32;
+            for (out, frame) in interleaved.iter_mut().zip(work.iter()) {
+                *out = frame.map(|sample| soft_clip(sample) as f32);
             }
         }
     }
@@ -1396,14 +1513,16 @@ mod tests {
         eq.pure_direct = true;
         eq.true_peak_limiter = true;
         eq.crossfeed = "default".into();
-        let mut proc = EqProcessor::new(SR);
-        proc.set_track_loudness_lkfs(Some(-6.0));
-        proc.apply_settings(&eq);
-        assert!(proc.is_bypassed());
-        let input = vec![0.42_f32, -0.17, 1.25, -1.25, 0.0, 0.99];
-        let mut out = input.clone();
-        proc.process(&mut out);
-        assert_eq!(out, input);
+        let input = [0.42_f32, -0.17, 1.25, -1.25, 0.0, 0.99];
+        for rate in [44_100, 48_000, 96_000] {
+            let mut proc = EqProcessor::new(rate);
+            proc.set_track_loudness_lkfs(Some(-6.0));
+            proc.apply_settings(&eq);
+            assert!(proc.is_bypassed());
+            let mut out = input;
+            proc.process(&mut out);
+            assert_eq!(out, input);
+        }
     }
 
     #[test]
@@ -1420,6 +1539,67 @@ mod tests {
             (rms - input_rms).abs() / input_rms < 0.05,
             "auto-headroom failed to match boosted gain at band center: {rms} vs {input_rms}"
         );
+    }
+
+    #[test]
+    fn auto_headroom_tracks_interband_peak_at_device_rate() {
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.bands_db[8..].fill(12.0);
+        eq.auto_headroom = true;
+
+        let results = [44_100, 48_000, 96_000].map(|rate| {
+            let max_ratio = (8_000..=16_000)
+                .step_by(125)
+                .map(|freq| {
+                    let input = sine(freq as f32, 0.2, 0.08, rate);
+                    let mut boosted = EqProcessor::new(rate);
+                    boosted.apply_settings(&eq);
+                    let mut flat = EqProcessor::new(rate);
+                    flat.apply_settings(&settings([0.0; 10], 0.0, false));
+                    processed_rms(&mut boosted, &input) / processed_rms(&mut flat, &input)
+                })
+                .fold(0.0_f64, f64::max);
+            (rate, max_ratio)
+        });
+        assert!(
+            results
+                .iter()
+                .all(|(_, peak)| (0.998..=1.002).contains(peak)),
+            "interband peak gain by rate: {results:?}"
+        );
+    }
+
+    #[test]
+    fn auto_headroom_uses_shelf_endpoint_and_ignores_inactive_bands() {
+        for rate in [8_000, 44_100, 48_000, 96_000] {
+            let eq = settings([0.0; 10], 12.0, false);
+            let mut with_headroom = EqProcessor::new(rate);
+            with_headroom.apply_settings(&EqSettings {
+                auto_headroom: true,
+                ..eq.clone()
+            });
+            let mut without_headroom = EqProcessor::new(rate);
+            without_headroom.apply_settings(&eq);
+            let low_tone = sine(8.0, 0.05, 0.5, rate);
+            let gain = processed_rms(&mut with_headroom, &low_tone)
+                / processed_rms(&mut without_headroom, &low_tone);
+            assert!(
+                (gain - 10.0_f64.powf(-12.0 / 20.0)).abs() < 1e-5,
+                "{rate} Hz: {gain}"
+            );
+        }
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.bands_db[7..].fill(12.0);
+        eq.auto_headroom = true;
+        let mut boosted = EqProcessor::new(8_000);
+        boosted.apply_settings(&eq);
+        let mut flat = EqProcessor::new(8_000);
+        flat.apply_settings(&settings([0.0; 10], 0.0, false));
+        let mut input = sine(1_000.0, 0.4, 0.04, 8_000);
+        let mut expected = input.clone();
+        boosted.process(&mut input);
+        flat.process(&mut expected);
+        assert_eq!(input, expected);
     }
 
     #[test]
@@ -1556,6 +1736,187 @@ mod tests {
         );
     }
 
+    fn measured_true_peak(stereo: &[f32]) -> f64 {
+        let mut fir = [TruePeak4xFir::new(), TruePeak4xFir::new()];
+        stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .chain(std::iter::repeat_n(&[0.0; 2], TRUE_PEAK_FIR_TAIL))
+            .map(|frame| {
+                fir[0]
+                    .process(f64::from(frame[0]))
+                    .max(fir[1].process(f64::from(frame[1])))
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn limiter_keeps_tone_crests_after_replaygain_releases_a_track_cap() {
+        let mut eq = settings([0.0; 10], 0.0, true);
+        eq.true_peak_limiter = true;
+        let mut processor = EqProcessor::new(SR);
+        processor.apply_settings(&eq);
+        processor.set_track_loudness_with_peak(Some(-24.0), Some(0.8));
+        let mut samples = sine(440.0, 0.5, 0.03, SR);
+        let block = 2 * 512;
+        samples.truncate(2 * block);
+        processor.process(&mut samples[..block]);
+        processor.set_track_loudness_with_peak(Some(-24.0), None);
+        processor.process(&mut samples[block..]);
+        let crest = samples[block..]
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0, f32::max);
+        assert!(crest > 0.85, "released peak was {crest}");
+        assert!(measured_true_peak(&samples) <= TRUE_PEAK_CEILING + 1e-7);
+    }
+
+    #[test]
+    fn limiter_bounds_stereo_transients_even_at_callback_edges() {
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.true_peak_limiter = true;
+        let edge = MAX_DSP_BLOCK_FRAMES;
+        let mut input = vec![0.0_f32; (edge + 256) * 2];
+        for (i, value) in [1.0, 0.93, -0.88, -0.92, 0.9, 0.87].into_iter().enumerate() {
+            let f = (edge - 1 + i) * 2;
+            input[f] = value;
+            input[f + 1] = -0.25 * value;
+        }
+        for rate in [44_100, 48_000, 96_000] {
+            let render = |block_frames: usize| {
+                let mut proc = EqProcessor::new(rate);
+                proc.apply_settings(&eq);
+                let mut out = input.clone();
+                for block in out.chunks_mut(block_frames * 2) {
+                    proc.process(block);
+                }
+                out
+            };
+            let peaks = [edge + 256, 1, 3, 47].map(|block_frames| {
+                let out = render(block_frames);
+                let attack = &out[(edge - 1) * 2..(edge + 5) * 2];
+                assert!(attack[0] > 0.5, "transient was delayed or muted");
+                let gains: Vec<_> = attack
+                    .iter()
+                    .step_by(2)
+                    .zip(input[(edge - 1) * 2..].iter().step_by(2))
+                    .map(|(out, dry)| out / dry)
+                    .collect();
+                let gain_spread = gains.iter().copied().fold(f32::MIN, f32::max)
+                    - gains.iter().copied().fold(f32::MAX, f32::min);
+                assert!(
+                    gain_spread < 0.08,
+                    "{rate} Hz block {block_frames}: transient gains {gains:?}"
+                );
+                for frame in out.as_chunks::<2>().0 {
+                    assert_eq!(frame[1], -0.25 * frame[0], "stereo gain diverged");
+                }
+                (block_frames, measured_true_peak(&out))
+            });
+            assert!(
+                peaks
+                    .iter()
+                    .all(|(_, peak)| *peak <= TRUE_PEAK_CEILING + 1e-7),
+                "{rate} Hz peak by callback length: {peaks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn flat_quiet_audio_stays_identical_across_rates_and_short_blocks() {
+        let eq = settings([0.0; 10], 0.0, false);
+        for rate in [44_100, 48_000, 96_000] {
+            let mut reference = EqProcessor::new(rate);
+            reference.apply_settings(&eq);
+            let mut input = sine(rate as f32 / 4.0, 0.4, 0.01, rate);
+            for frame in input.as_chunks_mut::<2>().0 {
+                frame[1] *= -0.25;
+            }
+            let mut expected = input.clone();
+            reference.process(&mut expected);
+            for block_frames in [1, 3, 47] {
+                let mut protected = EqProcessor::new(rate);
+                protected.apply_settings(&EqSettings {
+                    auto_headroom: true,
+                    true_peak_limiter: true,
+                    ..eq.clone()
+                });
+                let mut actual = input.clone();
+                for block in actual.chunks_mut(block_frames * 2) {
+                    protected.process(block);
+                }
+                assert!(expected == actual, "{rate} Hz, block {block_frames}");
+            }
+        }
+    }
+
+    #[test]
+    fn limiter_contains_asymmetric_transients_across_changing_block_sizes() {
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.true_peak_limiter = true;
+        let mut seed = 0x3870_2638_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed as i32) as f32 / 2_147_483_648.0
+        };
+        let input: Vec<f32> = (0..12_000)
+            .flat_map(|i| {
+                let gain = if i % 143 < 12 { 3.0 } else { 0.68 };
+                [noise() * gain, noise() * gain]
+            })
+            .collect();
+        assert!(measured_true_peak(&input) > 2.0);
+        for rate in [44_100, 48_000, 96_000] {
+            for sizes in [&[1, 2, 11, 3, 12, 1][..], &[96, 257, 1, 511, 17, 2048]] {
+                let mut output = input.clone();
+                let mut processor = EqProcessor::new(rate);
+                processor.apply_settings(&eq);
+                let mut rest = output.as_mut_slice();
+                for &frames in sizes.iter().cycle() {
+                    if rest.is_empty() {
+                        break;
+                    }
+                    let (block, tail) = rest.split_at_mut((frames * 2).min(rest.len()));
+                    processor.process(block);
+                    rest = tail;
+                }
+                assert!(output.iter().all(|sample| sample.is_finite()));
+                let peak = measured_true_peak(&output);
+                assert!(
+                    (0.5..=TRUE_PEAK_CEILING + 1e-7).contains(&peak),
+                    "{rate} Hz with {sizes:?}: {peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_eq_output_remains_finite_and_true_peak_limited() {
+        let mut eq = settings([12.0; 10], 12.0, false);
+        eq.auto_headroom = true;
+        eq.true_peak_limiter = true;
+        for rate in [44_100, 48_000, 96_000] {
+            let mut input = sine(47.0, 0.8, 0.08, rate);
+            for (i, frame) in input.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                frame[0] += [0.2, 0.2, -0.2, -0.2][i % 4];
+                frame[1] *= -0.5;
+            }
+            let mut proc = EqProcessor::new(rate);
+            proc.apply_settings(&eq);
+            for block in input.chunks_mut(14) {
+                proc.process(block);
+            }
+            assert!(input.iter().all(|sample| sample.is_finite()));
+            let peak = measured_true_peak(&input);
+            assert!(
+                (0.5..=TRUE_PEAK_CEILING + 1e-7).contains(&peak),
+                "{rate} Hz: {peak}"
+            );
+        }
+    }
+
     #[test]
     fn describe_reports_pure_direct_or_active_stages() {
         let mut proc = EqProcessor::new(SR);
@@ -1657,9 +2018,13 @@ mod tests {
         );
 
         let mut lim = TruePeakLimiter::new(SR as f64);
-        let mut bad_work = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5, 0.2, 0.2];
+        let mut bad_work = [
+            [f64::NAN, f64::INFINITY],
+            [f64::NEG_INFINITY, 0.5],
+            [0.2, 0.2],
+        ];
         lim.process_stereo_f64(&mut bad_work);
-        assert!(bad_work.iter().all(|s| s.is_finite()));
+        assert!(bad_work.iter().flatten().all(|s| s.is_finite()));
         assert!(!soft_clip(f64::NAN).is_nan());
         assert!(!soft_clip(f64::INFINITY).is_nan());
         assert!(!soft_clip(f64::NEG_INFINITY).is_nan());
@@ -1669,12 +2034,15 @@ mod tests {
     fn auto_headroom_accounts_for_overlapping_adjacent_bands() {
         let mut single = [0.0_f32; 10];
         single[4] = 12.0;
-        let single_gain = compute_auto_headroom_gain(&single, 0.0);
+        let mut eq = settings(single, 0.0, false);
+        eq.auto_headroom = true;
+        let mut proc = EqProcessor::new(SR);
+        proc.apply_settings(&eq);
+        let single_gain = proc.auto_headroom_gain;
 
-        let mut adjacent = [0.0_f32; 10];
-        adjacent[4] = 12.0;
-        adjacent[5] = 12.0;
-        let adjacent_gain = compute_auto_headroom_gain(&adjacent, 0.0);
+        eq.bands_db[5] = 12.0;
+        proc.apply_settings(&eq);
+        let adjacent_gain = proc.auto_headroom_gain;
 
         assert!(
             adjacent_gain < single_gain,

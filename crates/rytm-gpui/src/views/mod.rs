@@ -8,6 +8,7 @@ pub(super) mod kinetic_pv;
 pub mod library;
 pub mod mini_player;
 pub mod palette;
+mod recommendations;
 pub mod settings;
 pub mod stage;
 pub mod talk_translate;

@@ -12,6 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use rytm_audio::decoder::{RefreshedUrl, UrlRefreshWithHeadersFn};
 use rytm_audio::engine::{LiveWaveformSnapshot, MediaSeekResult};
 use rytm_audio::vocal_map::VocalEnvelope;
+use rytm_audio::waveform::LyricHooks;
 use rytm_audio::{AudioEngine, AudioInput, AudioMetrics};
 use rytm_core::config::ConfigManager;
 use rytm_core::i18n::Locale;
@@ -21,13 +22,13 @@ use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
     ApprovePlaylistProposalResponse, CANONICAL_THEMES, CacheSummary, ChannelSubscription,
     ChannelVideosPage, CinemaVideoMode, DiscoveryFeed, DiscoveryTrack, EqSettings, HandoffPayload,
-    ListeningStats, LyricsBundle, MediaSource, MusicChartsData, MusicHomeData, MusicSearchResults,
-    MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistProposal,
-    PlaylistProposalTarget, PopularMix, ProposePlaylistRequest, QueueState, SignalPath,
-    SignalStage, SleepTimerStatus, SponsorSegment, TalkTranslateRequest, TalkTranslateResponse,
-    TalkTranslateStatus, Track, TrackWaveformMap, UpdateStatus, VideoDetails, VideoItem,
-    VideoProgressItem, VideoStreamCatalog, WAVEFORM_VERSION, WaveformUpdate, WsEvent,
-    YouTubeComment, YouTubeHomeData,
+    HiddenRecommendation, ListeningStats, LyricsBundle, MediaSource, MusicChartsData,
+    MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, PlaybackStatus,
+    Playlist, PlaylistProposal, PlaylistProposalTarget, PopularMix, ProposePlaylistRequest,
+    QueueState, SignalPath, SignalStage, SleepTimerStatus, SponsorSegment, TalkTranslateRequest,
+    TalkTranslateResponse, TalkTranslateStatus, Track, TrackWaveformMap, UpdateStatus,
+    VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WAVEFORM_VERSION,
+    WaveformUpdate, WsEvent, YouTubeComment, YouTubeHomeData,
 };
 use serde::{Deserialize, Serialize};
 use rytm_db::{AudioCacheManager, LibraryDb};
@@ -387,6 +388,8 @@ enum WaveformCaptureMode {
 #[derive(Default)]
 struct WaveformCoordinator {
     latest: Option<WaveformUpdate>,
+    lyric_hooks: LyricHooks,
+    lyric_generation: u64,
     cached_vocal: Option<(String, VocalEnvelope)>,
     active_cancel: Option<Arc<AtomicBool>>,
     active_track_id: Option<String>,
@@ -399,6 +402,12 @@ struct WaveformCoordinator {
 }
 
 impl WaveformCoordinator {
+    fn presented(&self) -> Option<WaveformUpdate> {
+        let mut update = self.latest.clone()?;
+        self.lyric_hooks.apply(&mut update.map);
+        Some(update)
+    }
+
     fn next_revision(&mut self) -> u32 {
         let next = self.last_emitted_revision.saturating_add(1);
         self.last_emitted_revision = next;
@@ -530,6 +539,7 @@ struct LiveInner {
     ai_runs: Mutex<Vec<ActiveAiRun>>,
     pending_ui_commands: Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
     oauth_in_flight: Mutex<Option<JoinHandle<()>>>,
+    recommendation_write: Mutex<()>,
     home_cache: RwLock<Option<(Instant, u64, MusicHomeData)>>,
     charts_cache: RwLock<HashMap<(String, Option<String>), (Instant, u64, MusicChartsData)>>,
     feed_cache_gen: AtomicU64,
@@ -808,6 +818,7 @@ impl LiveBackend {
                 ai_runs: Mutex::new(Vec::new()),
                 pending_ui_commands: Mutex::new(HashMap::new()),
                 oauth_in_flight: Mutex::new(None),
+                recommendation_write: Mutex::new(()),
                 home_cache: RwLock::new(None),
                 charts_cache: RwLock::new(HashMap::new()),
                 feed_cache_gen: AtomicU64::new(1),
@@ -1053,7 +1064,15 @@ impl LiveBackend {
         self.inner.charts_cache.write().clear();
     }
 
-    fn prepare_home_data(&self, data: &mut MusicHomeData) {
+    fn prepare_home_data(&self, mut data: MusicHomeData) -> BackendResult<MusicHomeData> {
+        let hidden = self
+            .inner
+            .db
+            .hidden_recommendation_ids()
+            .map_err(map_db_err)?;
+        if !hidden.is_empty() {
+            data.retain_recommendations(|track| !hidden.contains(&track.id));
+        }
         self.filter_unplayable_tracks(&mut data.quick_picks);
         self.hydrate_tracks(&mut data.quick_picks);
         for section in &mut data.sections {
@@ -1061,6 +1080,7 @@ impl LiveBackend {
             self.hydrate_tracks(&mut section.items);
         }
         data.sections.retain(|s| !s.items.is_empty());
+        Ok(data)
     }
 
     fn prepare_charts_data(&self, data: &mut MusicChartsData) {
@@ -1074,9 +1094,7 @@ impl LiveBackend {
         let cache_gen = self.inner.feed_cache_gen.load(Ordering::Acquire);
         if let Some((fetched_at, cached_gen, cached)) = self.inner.home_cache.read().as_ref() {
             if *cached_gen == cache_gen && fetched_at.elapsed() < HOME_CACHE_TTL {
-                let mut out = cached.clone();
-                self.prepare_home_data(&mut out);
-                return Ok(out);
+                return self.prepare_home_data(cached.clone());
             }
         }
 
@@ -1084,13 +1102,11 @@ impl LiveBackend {
         let cache_gen = self.inner.feed_cache_gen.load(Ordering::Acquire);
         if let Some((fetched_at, cached_gen, cached)) = self.inner.home_cache.read().as_ref() {
             if *cached_gen == cache_gen && fetched_at.elapsed() < HOME_CACHE_TTL {
-                let mut out = cached.clone();
-                self.prepare_home_data(&mut out);
-                return Ok(out);
+                return self.prepare_home_data(cached.clone());
             }
         }
 
-        let mut data = self
+        let data = self
             .innertube()
             .music_home()
             .await
@@ -1099,8 +1115,7 @@ impl LiveBackend {
         if current_gen == cache_gen && (!data.quick_picks.is_empty() || !data.sections.is_empty()) {
             *self.inner.home_cache.write() = Some((Instant::now(), current_gen, data.clone()));
         }
-        self.prepare_home_data(&mut data);
-        Ok(data)
+        self.prepare_home_data(data)
     }
 
     async fn fetch_charts_cached(
@@ -3462,6 +3477,7 @@ impl LiveBackend {
             };
             update.sanitize_for_wire();
             wf.latest = Some(update.clone());
+            wf.lyric_hooks.apply(&mut update.map);
             update
         };
 
@@ -3482,6 +3498,7 @@ impl LiveBackend {
         wf.complete_for_track = None;
         wf.in_flight_track_id = None;
         wf.latest = None;
+        wf.lyric_hooks = LyricHooks::default();
         wf.last_emitted_revision = 0;
     }
 
@@ -3514,6 +3531,7 @@ impl LiveBackend {
                 };
                 update.sanitize_for_wire();
                 wf.latest = Some(update.clone());
+                wf.lyric_hooks.apply(&mut update.map);
                 wf.complete_for_track = Some(track_id.to_string());
                 if let Some(ref env) = vocal_env {
                     wf.cached_vocal = Some((track_id.to_string(), env.clone()));
@@ -3570,11 +3588,11 @@ impl LiveBackend {
                     wf.complete_for_track = Some(track_id.to_string());
                 }
                 wf.cached_vocal = Some((track_id.to_string(), analysis.vocal_envelope.clone()));
-                Some(update)
+                Some((update, wf.lyric_hooks.clone()))
             }
         };
 
-        let Some(update) = committed_update else {
+        let Some((mut update, hooks)) = committed_update else {
             return;
         };
 
@@ -3592,6 +3610,7 @@ impl LiveBackend {
             }
         }
 
+        hooks.apply(&mut update.map);
         self.emit_ws(WsEvent::WaveformUpdated(update));
         self.enrich_cached_lyrics_with_envelope(track_id, &analysis.vocal_envelope);
     }
@@ -3716,6 +3735,8 @@ impl LiveBackend {
             wf.complete_for_track = None;
             wf.in_flight_track_id = None;
             wf.latest = None;
+            wf.lyric_generation = wf.lyric_generation.wrapping_add(1);
+            wf.lyric_hooks = LyricHooks::default();
             if wf
                 .cached_vocal
                 .as_ref()
@@ -3725,6 +3746,7 @@ impl LiveBackend {
             }
         }
 
+        self.refresh_lyric_hooks(track_id);
         if self.try_serve_cached_waveform(track_id, &playback_epoch) {
             return;
         }
@@ -3786,6 +3808,56 @@ impl LiveBackend {
             .filter(|t| t.id == track_id)
             .map_or(0, |t| t.duration_ms);
         self.spawn_single_pass_analysis(track_id, playback_epoch, duration_hint_ms, path);
+    }
+
+    fn lyric_hooks(&self, id: &str) -> LyricHooks {
+        let Some(bundle) = self.cached_lyrics(id) else {
+            return LyricHooks::default();
+        };
+        let offset = self
+            .inner
+            .db
+            .get_lyrics_offset(id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        LyricHooks::from_lyrics(&bundle, offset)
+    }
+
+    fn refresh_lyric_hooks(&self, id: &str) {
+        let generation = {
+            let mut wf = self.inner.waveform.lock();
+            if wf.active_track_id.as_deref() != Some(id) {
+                return;
+            }
+            wf.lyric_generation = wf.lyric_generation.wrapping_add(1);
+            wf.lyric_generation
+        };
+        let hooks = self.lyric_hooks(id);
+        let update = {
+            let mut wf = self.inner.waveform.lock();
+            if wf.active_track_id.as_deref() != Some(id)
+                || wf.lyric_generation != generation
+                || wf.lyric_hooks == hooks
+            {
+                return;
+            }
+            let before = wf.presented();
+            wf.lyric_hooks = hooks;
+            let Some(mut next) = wf.presented() else {
+                return;
+            };
+            if before.as_ref() == Some(&next) {
+                return;
+            }
+            let revision = wf.next_revision();
+            if let Some(raw) = &mut wf.latest {
+                raw.map.revision = revision;
+            }
+            next.map.revision = revision;
+            next
+        };
+        self.emit_ws(WsEvent::WaveformUpdated(update));
     }
 
     fn cached_lyrics(&self, track_id: &str) -> Option<LyricsBundle> {
@@ -6310,6 +6382,32 @@ impl RytmBackend for LiveBackend {
         Box::pin(async move { self.fetch_music_home_cached().await })
     }
 
+    fn hidden_recommendations(&self) -> BoxedFut<'_, BackendResult<Vec<HiddenRecommendation>>> {
+        Box::pin(async move { self.inner.db.hidden_recommendations().map_err(map_db_err) })
+    }
+
+    fn set_recommendation_hidden(
+        &self,
+        track: HiddenRecommendation,
+        hidden: bool,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            let track = track
+                .normalized()
+                .ok_or_else(|| BackendError::bad_request("invalid recommendation ID"))?;
+            let _write = self.inner.recommendation_write.lock();
+            if self
+                .inner
+                .db
+                .set_recommendation_hidden(&track, hidden)
+                .map_err(map_db_err)?
+            {
+                self.emit_ws(WsEvent::RecommendationChanged { track, hidden });
+            }
+            Ok(())
+        })
+    }
+
     fn music_charts(&self, country: String) -> BoxedFut<'_, BackendResult<MusicChartsData>> {
         Box::pin(async move { self.fetch_charts_cached(country, None, None).await })
     }
@@ -6520,6 +6618,16 @@ impl RytmBackend for LiveBackend {
                 }
             );
 
+            let raw_mixes = raw_mixes_res.unwrap_or_default();
+            let mixes = self
+                .build_popular_mixes(raw_mixes, &known_ids, canon_mood)
+                .await;
+
+            let hidden = self
+                .inner
+                .db
+                .hidden_recommendation_ids()
+                .map_err(map_db_err)?;
             let mut seen_candidates: HashSet<String> = HashSet::new();
             let mut excluded_known_count = 0usize;
             let mut discovered: Vec<DiscoveryTrack> = Vec::new();
@@ -6528,7 +6636,10 @@ impl RytmBackend for LiveBackend {
                 radio_batches.into_iter().chain(search_batches.into_iter())
             {
                 for mut track in tracks {
-                    if track.id.trim().is_empty() || !seen_candidates.insert(track.id.clone()) {
+                    if track.id.trim().is_empty()
+                        || hidden.contains(&track.id)
+                        || !seen_candidates.insert(track.id.clone())
+                    {
                         continue;
                     }
                     if known_ids.contains(&track.id) {
@@ -6556,11 +6667,6 @@ impl RytmBackend for LiveBackend {
                 .wrapping_add(discovered.len() as u64);
             deterministic_shuffle(&mut discovered, shuffle_seed);
             discovered.truncate(24);
-
-            let raw_mixes = raw_mixes_res.unwrap_or_default();
-            let mixes = self
-                .build_popular_mixes(raw_mixes, &known_ids, canon_mood)
-                .await;
 
             Ok(DiscoveryFeed {
                 mode: norm_mode.to_string(),
@@ -8509,6 +8615,7 @@ impl RytmBackend for LiveBackend {
                 } else {
                     self.spawn_vocal_lyric_map_if_ready(id, cached.clone());
                 }
+                self.refresh_lyric_hooks(&cached.track_id);
                 return Ok(cached);
             }
 
@@ -8552,6 +8659,7 @@ impl RytmBackend for LiveBackend {
                 let mut cached_bundle = bundle.clone();
                 cached_bundle.track_id = lyrics_cache_key(&id);
                 let _ = self.inner.db.put_cached_lyrics(&cached_bundle);
+                self.refresh_lyric_hooks(&id);
                 self.spawn_vocal_lyric_map_if_ready(id, bundle.clone());
             }
             Ok(bundle)
@@ -8587,7 +8695,9 @@ impl RytmBackend for LiveBackend {
             self.inner
                 .db
                 .set_lyrics_offset(&track_id, clamped)
-                .map_err(map_db_err)
+                .map_err(map_db_err)?;
+            self.refresh_lyric_hooks(&track_id);
+            Ok(())
         })
     }
 
@@ -8600,10 +8710,8 @@ impl RytmBackend for LiveBackend {
                 .inner
                 .waveform
                 .lock()
-                .latest
-                .as_ref()
+                .presented()
                 .filter(|u| u.track_id == track_id)
-                .cloned()
             {
                 latest.sanitize_for_wire();
                 return Ok(Some(latest));
@@ -8618,6 +8726,7 @@ impl RytmBackend for LiveBackend {
                     map,
                 };
                 update.sanitize_for_wire();
+                self.lyric_hooks(&update.track_id).apply(&mut update.map);
                 return Ok(Some(update));
             }
             Ok(None)
@@ -11033,6 +11142,74 @@ mod tests {
     use super::*;
     use rytm_innertube::AuthCookie;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn hidden_recommendations_preserve_cached_home_library_and_playback() {
+        let (dir, backend) = security_test_backend();
+        let a = fallback_track("abc01234567");
+        let b = fallback_track("aBc01234567");
+        let home = MusicHomeData {
+            quick_picks: vec![a.clone(), b.clone(), a.clone()],
+            sections: vec![
+                rytm_core::MusicHomeSection {
+                    title: "solo".into(),
+                    items: vec![a.clone()],
+                },
+                rytm_core::MusicHomeSection {
+                    title: "duo".into(),
+                    items: vec![a.clone(), b.clone()],
+                },
+            ],
+            ..Default::default()
+        };
+        let db = &backend.inner.db;
+        db.toggle_like(&a).unwrap();
+        db.record_play(&a, 10_000).unwrap();
+        let playlist = db.create_playlist("saved", None, vec![a.clone()]).unwrap();
+        let liked = db.list_liked().unwrap();
+        let history = db.list_history(2).unwrap();
+        let playlist = db.get_playlist(&playlist.id).unwrap().unwrap();
+        let queue = backend.get_queue().await.unwrap();
+        let generation = backend.inner.feed_cache_gen.load(Ordering::Acquire);
+        *backend.inner.home_cache.write() = Some((Instant::now(), generation, home.clone()));
+        let original = backend.music_home().await.unwrap();
+
+        let track = HiddenRecommendation {
+            id: a.id.clone(),
+            title: "  同じ\n曲名  ".into(),
+            artist: "家".repeat(550),
+        };
+        backend
+            .set_recommendation_hidden(track.clone(), true)
+            .await
+            .unwrap();
+        let hidden = backend.hidden_recommendations().await.unwrap();
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].title, "同じ曲名");
+        assert_eq!(hidden[0].artist.chars().count(), 512);
+        let filtered = backend.music_home().await.unwrap();
+        assert_eq!(filtered.quick_picks.len(), 1);
+        assert_eq!(filtered.quick_picks[0].id, b.id);
+        assert_eq!(filtered.sections.len(), 1);
+        assert_eq!(filtered.sections[0].items, filtered.quick_picks);
+        assert_eq!(db.list_liked().unwrap(), liked);
+        assert_eq!(db.list_history(2).unwrap(), history);
+        assert_eq!(
+            db.get_playlist(&playlist.id).unwrap().as_ref(),
+            Some(&playlist)
+        );
+        assert_eq!(backend.get_queue().await.unwrap(), queue);
+
+        assert_eq!(backend.inner.home_cache.read().as_ref().unwrap().2, home);
+        backend
+            .set_recommendation_hidden(track, false)
+            .await
+            .unwrap();
+        assert!(backend.hidden_recommendations().await.unwrap().is_empty());
+        assert_eq!(backend.music_home().await.unwrap(), original);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn stale_metadata_never_opens_an_older_link_over_newer_playback() {
@@ -15924,6 +16101,137 @@ mod tests {
             wav.extend_from_slice(&r.to_le_bytes());
         }
         std::fs::write(path, wav).expect("write vocal wav");
+    }
+
+    #[tokio::test]
+    async fn waveform_lyrics_update_live_and_cached_maps_without_baking_offsets_into_audio() {
+        let (dir, backend) = security_test_backend();
+        let state = Arc::new(ServerState::new(Arc::new(backend.clone()), "tok"));
+        backend.attach_server_state(&state);
+        let mut rx = state.ws.subscribe();
+        let id = "two-hooks";
+        let mut raw = TrackWaveformMap {
+            duration_ms: 110_000,
+            covered_ms: 110_000,
+            is_complete: true,
+            peaks: vec![32; 110],
+            bin_width_ms: 1000,
+            ..Default::default()
+        };
+        raw.sanitize();
+        let starts = |m: &TrackWaveformMap| {
+            m.sections
+                .iter()
+                .filter(|s| s.kind == rytm_core::WaveformSectionKind::Chorus)
+                .map(|s| s.start_ms)
+                .collect::<Vec<_>>()
+        };
+        let json = serde_json::to_string(&raw).unwrap();
+        let db = &backend.inner.db;
+        db.upsert_waveform(id, WAVEFORM_VERSION, &json, None)
+            .unwrap();
+        backend.start_waveform_pipeline(id, raw.duration_ms, None, WaveformCaptureMode::Fresh);
+        let before = backend.track_waveform(id.into()).await.unwrap().unwrap();
+        assert!(starts(&before.map).is_empty());
+        let mut lines = Vec::new();
+        for at in [23_500, 71_300] {
+            for (i, phrase) in [
+                "Find the sun",
+                "Walk with me",
+                "Brightly now",
+                "All the way",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                lines.push(rytm_core::LyricLine {
+                    time_ms: at + i as u64 * 3200,
+                    end_ms: None,
+                    text: phrase.into(),
+                    translation: None,
+                    words: vec![],
+                    vocal_curve_ms: vec![],
+                });
+            }
+        }
+        let mut lyrics = LyricsBundle {
+            track_id: lyrics_cache_key(id),
+            synced: true,
+            source: "ytmusic:synced".into(),
+            lines,
+            plain: None,
+        };
+        db.put_cached_lyrics(&lyrics).unwrap();
+        backend.lyrics(id.into(), None, None, None).await.unwrap();
+        let aligned = backend.track_waveform(id.into()).await.unwrap().unwrap();
+        assert_eq!(starts(&aligned.map), [23_500, 71_300]);
+        assert!(aligned.map.revision > before.map.revision);
+        backend.set_lyrics_offset(id.into(), 750).await.unwrap();
+        let shifted = backend.track_waveform(id.into()).await.unwrap().unwrap();
+        assert_eq!(starts(&shifted.map), [22_750, 70_550]);
+        assert!(shifted.map.revision > aligned.map.revision);
+        assert_eq!(shifted.playback_epoch, aligned.playback_epoch);
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|ev| matches!(ev, WsEvent::WaveformUpdated(u) if u == shifted))
+        );
+        assert_eq!(db.get_waveform(id).unwrap().unwrap().map_json, json);
+        backend.stop_waveform_pipeline();
+        assert_eq!(
+            starts(
+                &backend
+                    .track_waveform(id.into())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .map
+            ),
+            [22_750, 70_550]
+        );
+        backend.start_waveform_pipeline(id, raw.duration_ms, None, WaveformCaptureMode::Fresh);
+        assert_eq!(
+            starts(
+                &backend
+                    .track_waveform(id.into())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .map
+            ),
+            [22_750, 70_550]
+        );
+        backend.set_lyrics_offset(id.into(), -250).await.unwrap();
+        assert_eq!(
+            starts(
+                &backend
+                    .track_waveform(id.into())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .map
+            ),
+            [23_750, 71_550]
+        );
+        lyrics.synced = false;
+        lyrics.plain = Some("No timestamps".into());
+        lyrics.lines.clear();
+        db.put_cached_lyrics(&lyrics).unwrap();
+        backend.lyrics(id.into(), None, None, None).await.unwrap();
+        assert!(
+            starts(
+                &backend
+                    .track_waveform(id.into())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .map
+            )
+            .is_empty()
+        );
+        backend.stop_waveform_pipeline();
+        drop(state);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

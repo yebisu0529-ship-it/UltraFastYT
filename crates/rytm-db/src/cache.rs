@@ -14,6 +14,8 @@ use rytm_core::CacheSummary;
 use crate::error::{DbError, Result};
 use crate::library::LibraryDb;
 
+mod webm;
+
 /// Monotonic sequence mixed into `.part` filenames so concurrent writers in
 /// the same process never collide on a shared staging path.
 static PART_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -150,6 +152,9 @@ impl AudioCacheManager {
             let _ = self.db.cache_remove(id);
             return None;
         }
+        if webm::check_segment_length(&path).is_err() {
+            return None;
+        }
         // Best-effort refresh: a failed touch must not hide the hit.
         let _ = self.db.cache_touch(id);
         Some((path, entry.mime_type))
@@ -159,8 +164,10 @@ impl AudioCacheManager {
     pub fn annotate_tracks(&self, tracks: &mut [rytm_core::Track]) -> Result<()> {
         let files = self.db.browse_track_flags(tracks)?;
         for (index, name) in files {
-            tracks[index].is_cached =
-                is_safe_cache_filename(&name) && self.cache_dir.join(name).is_file();
+            tracks[index].is_cached = is_safe_cache_filename(&name) && {
+                let path = self.cache_dir.join(name);
+                path.is_file() && webm::check_segment_length(&path).is_ok()
+            };
         }
         Ok(())
     }
@@ -356,6 +363,10 @@ fn commit_part_and_index(
     part_path: &Path,
     final_path: &Path,
 ) -> Result<PathBuf> {
+    if let Err(err) = webm::check_segment_length(part_path) {
+        let _ = fs::remove_file(part_path);
+        return Err(err.into());
+    }
     let mut committed_name = file_name.to_string();
     let mut committed_path = final_path.to_path_buf();
 
@@ -699,6 +710,7 @@ fn sanitize_ext(ext: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod webm_tests;
     use tempfile::tempdir;
 
     use super::*;

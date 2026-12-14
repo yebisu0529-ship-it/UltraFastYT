@@ -134,6 +134,15 @@ pub fn section_label(kind: WaveformSectionKind, ja: bool) -> &'static str {
     }
 }
 
+pub(crate) fn climax_jump_label(kind: WaveformSectionKind, ja: bool) -> &'static str {
+    match (kind, ja) {
+        (WaveformSectionKind::Drop, true) => "ドロップへ",
+        (WaveformSectionKind::Drop, false) => "To Drop",
+        (_, true) => "サビへ",
+        (_, false) => "To Chorus",
+    }
+}
+
 pub fn section_accent_color(palette: &RytmThemePalette, kind: WaveformSectionKind) -> Hsla {
     let hex = match kind {
         WaveformSectionKind::Intro => palette.muted_text,

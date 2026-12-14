@@ -131,6 +131,7 @@ fn default_reply(action: &str) -> Value {
             bands_db: [1.5, 1.0, 0.5, 0.0, -0.5, -1.0, 0.0, 1.0, 1.5, 2.0],
             analyzed_ms: 20_000,
             dominant_band: Some(0),
+            bass_boost: 0.0,
             native: true,
         }),
         proposal: (group == Some(Group::Mix)).then(proposal),

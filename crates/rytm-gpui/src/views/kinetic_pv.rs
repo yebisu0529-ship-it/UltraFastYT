@@ -12,9 +12,9 @@ use rytm_core::{LyricLine, WaveformFxMode, WaveformSectionKind};
 use crate::{app::UltraFastApp, theme::RytmThemePalette};
 
 use super::stage::{
-    StageChoreography, build_kinetic_line_sweep_highlight_runs_with_vocal,
-    build_kinetic_word_highlight_runs_with_vocal, grapheme_unit_ranges, line_sweep_progress,
-    lyric_seek_ms, seek_stage_to, tabular_nums,
+    LYRIC_READABLE_ALPHA, LYRIC_UNSUNG_ALPHA, StageChoreography, blend_lyric_glow,
+    build_line_sweep_highlight_runs_with_vocal, build_word_highlight_runs_with_vocal,
+    grapheme_unit_ranges, line_sweep_progress, lyric_seek_ms, seek_stage_to, tabular_nums,
 };
 
 /// Every font size the Kinetic stage may request. GPUI keeps each rasterized glyph size in its
@@ -1556,14 +1556,6 @@ pub(super) fn render_jizura_kinetic_stage(
             let time = line.time_ms;
             let offset_ms = input.offset_ms;
             let imminent = gap_ms.is_some_and(|g| g <= 5_000);
-            let approaching = gap_ms.is_some_and(|g| g <= 10_000);
-            let preview_alpha = if imminent {
-                0.86
-            } else if approaching {
-                0.56
-            } else {
-                0.34
-            };
             let preview_px = quantize_font_px(18.0 * stage_k * input.user_scale.clamp(0.85, 1.35));
             div()
                 .id("stage-kinetic-next")
@@ -1602,7 +1594,7 @@ pub(super) fn render_jizura_kinetic_stage(
                         .text_size(px(preview_px))
                         .line_height(px(preview_px * 1.28))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.foreground).alpha(preview_alpha))
+                        .text_color(rgb(p.foreground).alpha(0.92))
                         .child(line.text.clone()),
                 )
         });
@@ -1655,7 +1647,7 @@ pub(super) fn render_jizura_kinetic_stage(
         let sweep = line_sweep_progress(line, input.next_raw_time_ms, input.clock_ms);
         let line_end = line.end_ms.or(input.next_raw_time_ms);
         let (display_text, base_runs) = if line.words.iter().any(|w| !w.text.trim().is_empty()) {
-            build_kinetic_word_highlight_runs_with_vocal(
+            build_word_highlight_runs_with_vocal(
                 &line.words,
                 line_end,
                 input.clock_ms,
@@ -1666,7 +1658,7 @@ pub(super) fn render_jizura_kinetic_stage(
                 input.choreo.vocal_glow_luma_boost,
             )
         } else {
-            let runs = build_kinetic_line_sweep_highlight_runs_with_vocal(
+            let runs = build_line_sweep_highlight_runs_with_vocal(
                 &line.text,
                 sweep,
                 p.foreground,
@@ -1683,7 +1675,7 @@ pub(super) fn render_jizura_kinetic_stage(
         } else {
             Vec::new()
         };
-        let runs = apply_particle_attenuation(base_runs, &particle_ranges, 0.78);
+        let runs = apply_particle_attenuation(base_runs, &particle_ranges, 0.96);
 
         let entry_t = if anim_active {
             out_expo((input.elapsed_s / CUT_ANIM_DURATION_S).clamp(0.0, 1.0))
@@ -1720,7 +1712,7 @@ pub(super) fn render_jizura_kinetic_stage(
                     .text_size(px(plan.secondary_font_px))
                     .line_height(px(plan.secondary_font_px * 1.28))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(p.secondary_text).alpha(0.84))
+                    .text_color(rgb(p.foreground).alpha(LYRIC_READABLE_ALPHA))
                     .child(tr.clone())
             });
 
@@ -1791,7 +1783,6 @@ pub(super) fn render_jizura_kinetic_stage(
                 let units = split_editorial_units(vertical_src);
                 let total_u = units.len().max(1);
                 let active_u = ((sweep * all_units as f32).floor() as usize).min(total_u + 1);
-                let unsung_a = if p.dark { 0.28 } else { 0.34 };
                 let cell_px = plan.hero_font_px;
                 let rule_h = (total_u as f32 * plan.hero_line_h_px * entry_t).max(16.0);
 
@@ -1808,20 +1799,11 @@ pub(super) fn render_jizura_kinetic_stage(
                             && u_ix > 0
                             && u_ix + 1 < total_u;
                         let cell_color: Hsla = if u_ix < active_u {
-                            let mut c: Hsla = rgb(p.foreground).into();
-                            if is_particle {
-                                c.a = 0.78;
-                            }
-                            c
+                            rgb(p.foreground).into()
                         } else if u_ix == active_u {
-                            input.luminous
+                            blend_lyric_glow(p.foreground, input.luminous, 1.0, 1.0, p.dark)
                         } else {
-                            let a = if is_particle {
-                                unsung_a * 0.82
-                            } else {
-                                unsung_a
-                            };
-                            rgb(p.foreground).alpha(a).into()
+                            rgb(p.foreground).alpha(LYRIC_UNSUNG_ALPHA).into()
                         };
                         let weight = if is_particle {
                             FontWeight::MEDIUM
@@ -1935,11 +1917,7 @@ pub(super) fn render_jizura_kinetic_stage(
             PvLayoutKind::BracketStage => div()
                 .relative()
                 .top(px(offset_y))
-                .opacity(if anim_active {
-                    0.2 + 0.8 * entry_t
-                } else {
-                    1.0
-                })
+                .opacity(0.94 + 0.06 * entry_t)
                 .max_w(px(plan.measure_px))
                 .px(px(spaced(24.0, em)))
                 .py(px(spaced(10.0, em)))
@@ -2029,15 +2007,13 @@ pub(super) fn render_jizura_kinetic_stage(
                         div()
                             .relative()
                             .overflow_hidden()
-                            .child(
-                                div()
-                                    .opacity(if wipe_frac < 0.05 { 0.0 } else { 1.0 })
-                                    .child(render_editorial_text_with_echo(
-                                        display_text.clone(),
-                                        runs,
-                                        hero_text_spec,
-                                    )),
-                            )
+                            .child(div().opacity(0.94 + 0.06 * wipe_frac).child(
+                                render_editorial_text_with_echo(
+                                    display_text.clone(),
+                                    runs,
+                                    hero_text_spec,
+                                ),
+                            ))
                             .when(cursor_visible, |wrap| {
                                 wrap.child(
                                     div()
@@ -2091,9 +2067,9 @@ pub(super) fn render_jizura_kinetic_stage(
                 .text_size(px(context_px))
                 .line_height(px(context_line_h))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(p.foreground).alpha(0.18))
+                .text_color(rgb(p.foreground).alpha(LYRIC_READABLE_ALPHA))
                 .cursor_pointer()
-                .hover(|s| s.text_color(rgb(p.foreground).alpha(0.55)))
+                .hover(|s| s.text_color(rgb(p.foreground)))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let seek_ms = lyric_seek_ms(time, offset_ms);
                     seek_stage_to(app, seek_ms, cx);
@@ -2107,8 +2083,6 @@ pub(super) fn render_jizura_kinetic_stage(
         .map(|line| {
             let time = line.time_ms;
             let offset_ms = input.offset_ms;
-            let imminent = input.is_playing && line.time_ms.saturating_sub(input.clock_ms) <= 600;
-            let next_alpha = if imminent { 0.56 } else { 0.30 };
             div()
                 .id("stage-kinetic-next")
                 .max_w(px(680.0 * stage_k))
@@ -2117,9 +2091,9 @@ pub(super) fn render_jizura_kinetic_stage(
                 .text_size(px(context_px))
                 .line_height(px(context_line_h))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(p.foreground).alpha(next_alpha))
+                .text_color(rgb(p.foreground).alpha(0.92))
                 .cursor_pointer()
-                .hover(|s| s.text_color(rgb(p.foreground).alpha(0.68)))
+                .hover(|s| s.text_color(rgb(p.foreground)))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let seek_ms = lyric_seek_ms(time, offset_ms);
                     seek_stage_to(app, seek_ms, cx);

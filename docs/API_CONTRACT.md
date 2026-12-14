@@ -22,6 +22,9 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `{ "type": "handoff", "payload": <HandoffPayload> }`
 - `{ "type": "sponsor_skipped", "payload": { "category": "...", "saved_ms": 12000 } }`
 - `{ "type": "auth", "payload": <AccountStatus> }`
+- `{ "type": "recommendation_changed", "payload": { "track": { "id": String, "title": String, "artist": String }, "hidden": bool } }` is sent after a visibility change is saved.
+- `{ "type": "recommendations_invalidated" }` ends a replay after a subscriber falls behind. Refresh the hidden-track list to recover missed changes.
+- `{ "type": "waveform_updated", "payload": <WaveformUpdate> }` carries the latest revision, including timing refinements from synced lyrics.
 - `{ "type": "loudness", "payload": <LoudnessMeterSnapshot> }`
   - `LoudnessMeterSnapshot`: `{ "momentary_lufs": f32, "short_term_lufs": f32, "true_peak_dbtp": f32, "headroom_db": f32, "track_lkfs": Option<f32> }`
 - `{ "type": "signal_path", "payload": <SignalPath> }`
@@ -98,6 +101,8 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 
 ## Music Axis
 - `GET /api/music/home` -> `<MusicHomeData>`
+- `GET /api/music/hidden` returns an array of `{id, title, artist}`, most recently hidden first.
+- `PUT /api/music/hidden` accepts `{"track":{"id":"AbCd0123-_Z","title":"Song","artist":"Artist"},"hidden":true}` and returns `{"ok":true}`. Use `hidden:false` with the same ID to restore it. Titles and artists are optional display labels, each limited to 512 characters. The case-sensitive track ID accepts 1–256 ASCII letters, digits, hyphens, underscores, dots or colons. Requests are idempotent. The local library filters Quick Picks, song shelves and individual discovery suggestions on this device. Search, charts, saved tracks, playlists, history, the queue and the YouTube account are unaffected.
 - `GET /api/music/charts?country=JP` -> `<MusicChartsData>`
 - `GET /api/music/search?q=<query>&filter=<all|songs|videos|playlists>` -> `<MusicSearchResults>`
 - `GET /api/music/radio/:id` -> `{ "tracks": Vec<Track> }`
@@ -183,6 +188,7 @@ Endpoints:
 - `GET /api/library/stats` -> `<ListeningStats>`
 - `GET /api/library/cache` -> `<CacheSummary>`
 - `DELETE /api/library/cache` -> `<CacheSummary>`
+- `GET /api/tracks/:id/waveform` returns a `WaveformUpdate` or `null` with `Cache-Control: no-store`. Version 2 `peaks` represent contrast-scaled energy in each time bin. Aggregate visible intervals by time-weighted RMS. `covered_ms` limits the analyzed region. For jumps, take sections whose `start_ms` is strictly before the known playback duration and the active A–B loop end. Use chorus starts when available, otherwise use drop starts. `peak_drop_ms` and `climax_ms` are optional effect cues.
 - `GET /api/lyrics/:id?title=...&artist=...&duration_ms=...` -> `<LyricsBundle>`
 - `GET /api/lyrics/:id/offset` returns `{ "offset_ms": i64 }` for the track.
 - `PUT /api/lyrics/:id/offset` takes `{ "offset_ms": i64 }` and returns `{ "ok": true }`. Both players adjust timing by 100 ms per click or 500 ms with Shift, within ±30 seconds.
@@ -222,8 +228,8 @@ Endpoints:
 - `GET /api/ai/samples?locale=ja` returns the ordered array of `{id, group, title, detail, prompt?}`. Use `ja` or `en`. A nonempty `prompt` goes to `/api/ai/run`. Otherwise pass the ID to `/api/ai/action`. See the [catalog](COPILOT.md).
 - `POST /api/ai/action` accepts `{"action":"focus_25","locale":"en","publish":false}` and returns `{action, reply, eq?, proposal?}`. Only the action is required. Unknown fields, unknown IDs and AI-only prompts are rejected. Local actions do not use an AI provider. A user-selected playback action takes effect immediately. EQ and playlist actions create drafts.
 - Set `publish` to true to send cards to connected players. An optional `run_id` associates a card with its originating chat. An independent command omits it. For a suggested timer, playback rate or loop, set `suggest_only` and `publish` to true. This emits a `playback_offer` with its own ID and leaves the player untouched. After the user selects Apply, the UI submits that local action directly, using the playback position at that moment.
-- `POST /api/ai/eq` accepts only `{"id":"<eq.id>","operation":"preview"}`. The operations are `preview` (20 seconds), `track` (until a track change or stop), `restore`, `save` (all tracks), and `undo` (latest unchanged save). A successful call returns `{id, status}`. A stale card cannot overwrite another audition. The server keeps up to 16 outstanding offers in memory. `eq_balance` requires native decoding and at least three seconds of usable audio. `bands_db` is ordered from 32 Hz to 16 kHz. `dominant_band` is a zero-based index or null.
-- When the source changes or playback stops, outstanding EQ offers tied to that source emit `eq_status` with status `expired`. Request `eq_balance` again to measure the current source. Generic presets remain available.
+- `POST /api/ai/eq` accepts only `{"id":"<eq.id>","operation":"preview"}`. The operations are `preview` (20 seconds), `track` (until a track change or stop), `restore`, `save` (all tracks), and `undo` (latest unchanged save). A successful call returns `{id, status}`. A stale card cannot overwrite another audition. The server keeps up to 16 outstanding offers in memory. `eq_balance`, `eq_match_vocal`, `eq_match_sub`, `eq_match_warm`, `eq_match_air`, `eq_match_soft` and `eq_match_personal` require native decoding and at least three seconds of usable audio. `bands_db` is ordered from 32 Hz to 16 kHz. `bass_boost` gives the separate low-shelf boost in dB. Only `eq_match_personal` keeps the saved boost. Other profiles use zero. `dominant_band` is a zero-based index or null.
+- When the source changes or playback stops, outstanding EQ offers tied to that source emit `eq_status` with status `expired`. Request the same track-matching action again to measure the current source. Generic presets remain available.
 - `GET /api/player/state?view=copilot` returns the audible EQ, `temporary_eq`, playback measurements and at most 12 queue items. Indices remain absolute. `queue.first_visible_index` and `queue.total_items` describe the window. Omit the query for the full player snapshot with saved EQ settings.
 - `POST /api/ai/run` accepts `{prompt, run_id?, provider?}` and returns `{reply, steps, tool_calls_executed, provider, model}` on success. Empty prompts and duplicate active IDs are rejected. Built-in prompts in either language use a restricted set of reads and search or draft tools. Edited questions use the regular assistant.
 - The `final` step can include `detail.media`, an array of up to six distinct search or chart results. Each entry has `{axis: "music" | "youtube", id, title, byline, duration_ms}`. An unknown duration is zero. Only the returned ID and axis should be used to start playback on a user click. Do not derive playback targets from the reply text. Playlist drafts have their own cards.

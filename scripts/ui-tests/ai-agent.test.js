@@ -1972,3 +1972,75 @@ test("ordinary timed links retain the original video position and music seek", a
     }
   }
 });
+
+function mountEqStudio(ui, browserPlayback = false) {
+  const vm = require("node:vm");
+  vm.runInNewContext(readUi("js/eq-studio.js"), { window: { RYTM: ui.rytm } });
+  const studio = ui.rytm.eqStudio;
+  const root = ui.document.createElement("div");
+  studio.drawCurve = () => {};
+  studio.updateTelemetryDom = () => {};
+  studio.mount(root, { browserPlayback, onChange: () => assert.fail("a suggestion may not save EQ settings") });
+  return root;
+}
+
+for (const locale of ["ja", "en"]) {
+  test(`EQ Studio offers seven local sound choices without changing playback (${locale})`, async () => {
+    const ui = createUi({
+      locale,
+      route: makeRoute({
+        config: { connected: false },
+        action: ({ action }) => ({ action, reply: "Measured.", eq: eqOffer({ id: action, analyzed_ms: 6200 }) })
+      })
+    });
+    const root = mountEqStudio(ui);
+    const choices = root.querySelectorAll("[data-eq-match]");
+    const expected = ["eq_balance", "eq_match_vocal", "eq_match_sub", "eq_match_warm",
+      "eq_match_air", "eq_match_soft", "eq_match_personal"];
+    assert.deepEqual(choices.map((button) => button.dataset.eqMatch), expected);
+    assert.doesNotMatch(root.innerHTML, /sound_eq_|eq_for_track/);
+    assert.match(root.innerHTML, locale === "ja" ? /自分の好み/ : /My EQ/);
+    for (const button of choices) {
+      button.dispatch("click", { isTrusted: false });
+      button.dispatch("click", { isTrusted: true });
+      await settle();
+    }
+    const actions = ui.callsTo("POST", "/api/ai/action");
+    assert.deepEqual(actions.map((call) => call.body), expected.map((action) => ({ action, locale, publish: false })));
+    assert.match(ui.feedHtml(), /rytm-ai-eq-card/);
+    assert.equal(ui.callsTo("POST", "/api/ai/run").length, 0);
+    assert.equal(ui.callsTo("POST", "/api/ai/eq").length, 0);
+  });
+}
+
+test("browser-only playback offers usable preset proposals and explains the native requirement", async () => {
+  const ui = createUi({
+    locale: "ja",
+    route: makeRoute({
+      config: { connected: false },
+      action: ({ action }) => ({ action, reply: "Curve", eq: eqOffer({ id: action, native: false }) })
+    })
+  });
+  const root = mountEqStudio(ui, true);
+  const choices = root.querySelectorAll("[data-eq-match]");
+  const presets = ["eq_vocal", "eq_sub", "eq_warm", "eq_air", "eq_soft", "eq_speech", "eq_night"];
+  assert.deepEqual(choices.map((button) => button.dataset.eqMatch), presets);
+  assert.match(root.innerHTML, /ネイティブ再生/);
+  assert.doesNotMatch(root.innerHTML, /sound_eq_|eq_for_track|eq_browser_/);
+  choices[0].dispatch("click", { isTrusted: true });
+  await settle();
+  assert.deepEqual(ui.callsTo("POST", "/api/ai/action").map((call) => call.body.action), ["eq_vocal"]);
+  assert.equal(ui.callsTo("POST", "/api/ai/eq").length, 0);
+  ui.rytm.eqStudio.setTelemetry({ browserPlayback: false });
+  assert.equal(root.querySelectorAll("[data-eq-match]")[0].dataset.eqMatch, "eq_balance");
+});
+
+test("EQ Studio does not dispatch arbitrary actions from the DOM", async () => {
+  const ui = createUi({ route: makeRoute() });
+  const root = mountEqStudio(ui);
+  const button = root.querySelectorAll("[data-eq-match]")[2];
+  button.dataset.eqMatch = "sleep_25";
+  button.dispatch("click", { isTrusted: true });
+  await settle();
+  assert.deepEqual(ui.callsTo("POST", "/api/ai/action").map((c) => c.body.action), ["eq_match_sub"]);
+});

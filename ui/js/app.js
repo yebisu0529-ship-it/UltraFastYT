@@ -7,7 +7,8 @@
     more: rowIcon('<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>'),
     grip: rowIcon('<circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/>'),
     add: rowIcon('<path d="M12 5v14M5 12h14"/>'),
-    remove: rowIcon('<path d="M6 6l12 12M18 6 6 18"/>')
+    remove: rowIcon('<path d="M6 6l12 12M18 6 6 18"/>'),
+    hide: rowIcon('<path d="M10.7 5.1A10.7 10.7 0 0 1 12 5c7 0 10 7 10 7a18.5 18.5 0 0 1-2.2 3.2M6.6 6.6A13.5 13.5 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M2 2l20 20"/>')
   });
 
   const SB_VIDEO_CATS = ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
@@ -537,11 +538,11 @@
     return dur > 0 ? Math.min(dur, base + elapsed) : base + elapsed;
   }
 
-  function showToast(level, message) {
+  function showToast(level, message, action = null) {
     const stack = document.getElementById("toastStack");
-    if (!stack || !message) return;
+    if (!stack || !message) return null;
     const el = document.createElement("div");
-    el.className = `toast ${level || "info"}`;
+    el.className = `toast ${level || "info"}${action ? " has-action" : ""}`;
     el.textContent = message;
     let dismissed = false;
     const dismiss = () => {
@@ -552,9 +553,32 @@
       el.style.transition = "all 0.25s ease";
       setTimeout(() => el.remove(), 260);
     };
-    el.addEventListener("click", dismiss, { once: true });
+    let timer = null;
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(dismiss, action ? 8000 : 3600);
+    };
+    let button = null;
+    if (action) {
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn-sm toast-action";
+      button.textContent = action.label;
+      button.addEventListener("click", (event) => {
+        if (dismissed || event.isTrusted === false) return;
+        dismiss();
+        action.run();
+      });
+      el.appendChild(button);
+      // The offer stays open while someone is reaching for it.
+      for (const type of ["pointerenter", "focusin"]) el.addEventListener(type, () => clearTimeout(timer));
+      for (const type of ["pointerleave", "focusout"]) el.addEventListener(type, arm);
+    } else {
+      el.addEventListener("click", dismiss, { once: true });
+    }
     stack.appendChild(el);
-    setTimeout(dismiss, 3600);
+    arm();
+    return { dismiss, button };
   }
 
   function applyTheme(themeId) {
@@ -1254,6 +1278,7 @@
     const sp = state.signalPath || state.snapshot?.signal_path || null;
     const lm = state.loudness || state.snapshot?.loudness || null;
     RYTM.eqStudio?.setTelemetry?.({
+      browserPlayback: isBrowserAudioMode(state.snapshot),
       signal_path: sp,
       loudness: lm,
       snapshot: state.snapshot
@@ -1282,6 +1307,7 @@
     state.snapshot = snap;
     state.lastSyncedPosMs = snap.position_ms ?? 0;
     state.lastPosSyncAt = Date.now();
+    if (snap.eq) RYTM.eqStudio.setEq(snap.eq, state.view === "eq");
     syncAudioElement(snap);
     if (snap.signal_path) state.signalPath = snap.signal_path;
     if (snap.loudness) state.loudness = snap.loudness;
@@ -1323,16 +1349,7 @@
     if (codecEl) codecEl.textContent = snap.codec_info || RYTM.i18n.t("status_idle");
 
     applyPalette(snap.palette);
-    if (snap.eq) {
-      RYTM.eqStudio.setEq(snap.eq, state.view === "eq");
-      if (state.config) {
-        const eqSrc = RYTM.eqStudio?.eq || snap.eq;
-        state.config.eq = {
-          ...eqSrc,
-          bands_db: Array.isArray(eqSrc.bands_db) ? eqSrc.bands_db.slice() : eqSrc.bands_db
-        };
-      }
-    }
+    if (snap.eq && state.config) state.config.eq = { ...snap.eq, bands_db: snap.eq.bands_db?.slice() };
 
     const track = snap.current_track;
     if (track && track.id !== state.lastTrackId) {
@@ -1409,9 +1426,8 @@
 
   const fallbackAnalyser = {
     ctx: null,
-    analyser: null,
+    readSpectrum: null,
     source: null,
-    bins: null,
     rafId: null,
     failed: false
   };
@@ -1424,22 +1440,20 @@
   }
 
   function ensureFallbackAnalyser(audioEl) {
-    if (!audioEl || fallbackAnalyser.failed || document.hidden) return;
+    if (!audioEl || fallbackAnalyser.failed || !isBrowserAudioMode(state.snapshot) || state.axis !== "music") return;
     if (typeof window === "undefined" || !(window.AudioContext || window.webkitAudioContext)) return;
     if (!fallbackAnalyser.ctx) {
       try {
         const Ctx = window.AudioContext || window.webkitAudioContext;
         const ctx = new Ctx();
-        const source = ctx.createMediaElementSource(audioEl);
         const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        analyser.smoothingTimeConstant = 0.72;
+        const readSpectrum = RYTM.visualizer?.browserSpectrum?.(analyser, ctx.sampleRate);
+        if (!RYTM.eqStudio?.connectBrowserAudio?.(ctx, analyser)) analyser.connect(ctx.destination);
+        const source = ctx.createMediaElementSource(audioEl);
         source.connect(analyser);
-        analyser.connect(ctx.destination);
         fallbackAnalyser.ctx = ctx;
         fallbackAnalyser.source = source;
-        fallbackAnalyser.analyser = analyser;
-        fallbackAnalyser.bins = new Uint8Array(analyser.frequencyBinCount);
+        fallbackAnalyser.readSpectrum = readSpectrum;
       } catch (_) {
         fallbackAnalyser.failed = true;
         return;
@@ -1448,25 +1462,14 @@
     if (fallbackAnalyser.ctx?.state === "suspended") {
       fallbackAnalyser.ctx.resume().catch(() => {});
     }
-    if (fallbackAnalyser.rafId) return;
+    if (fallbackAnalyser.rafId || document.hidden || !fallbackAnalyser.readSpectrum) return;
     const pump = () => {
       if (audioEl.paused || state.axis !== "music" || document.hidden || !isBrowserAudioMode(state.snapshot)) {
         fallbackAnalyser.rafId = null;
         return;
       }
       fallbackAnalyser.rafId = requestAnimationFrame(pump);
-      if (!fallbackAnalyser.analyser || !fallbackAnalyser.bins) return;
-      fallbackAnalyser.analyser.getByteFrequencyData(fallbackAnalyser.bins);
-      const len = fallbackAnalyser.bins.length;
-      const bands = new Array(64);
-      let peak = 0;
-      for (let i = 0; i < 64; i++) {
-        const srcIdx = Math.min(len - 1, Math.floor((i / 64) * len));
-        const val = fallbackAnalyser.bins[srcIdx] / 255;
-        bands[i] = val;
-        if (val > peak) peak = val;
-      }
-      const payload = { bands, peak, position_ms: getInterpolatedPosMs() };
+      const payload = fallbackAnalyser.readSpectrum(getInterpolatedPosMs(), audioEl.muted ? 0 : audioEl.volume);
       RYTM.visualizer?.pushSpectrum(payload);
       RYTM.miniPlayer?.pushSpectrum(payload);
     };
@@ -1573,6 +1576,7 @@
     }
     const loadSeq = browserAudio.loadSeq;
     session.playPending = true;
+    ensureFallbackAnalyser(session.audio);
     session.audio.play().then(() => {
       if (browserAudio.loadSeq === loadSeq && session.intended) ensureFallbackAnalyser(session.audio);
     }).catch((err) => {
@@ -1752,6 +1756,8 @@
   let waveformResizeObserver = null;
   let waveformReactiveReset = true;
   let waveformLastRatio = 0;
+  let waveformMarkerDurationMs = 0;
+  let waveformMarkerEndMs = 0;
   let waveformScrubOverrideRatio = null;
   let waveformConsumerHostsCache = null;
   let waveformSmoothedBeat = 0;
@@ -1991,6 +1997,12 @@
     }
   }
 
+  function readWaveformTimestamp(raw) {
+    if (raw == null) return null;
+    const ms = Number(raw);
+    return Number.isFinite(ms) && ms >= 0 ? ms : null;
+  }
+
   function normalizeWaveformMap(raw) {
     if (!raw || typeof raw !== "object") return null;
     const toByteArray = (arr) => Array.isArray(arr)
@@ -2017,10 +2029,10 @@
       ? raw.sections
         .map((sec) => {
           if (!sec || typeof sec !== "object") return null;
-          const startMs = Number(sec.start_ms);
-          const endMs = Number(sec.end_ms);
+          const startMs = readWaveformTimestamp(sec.start_ms);
+          const endMs = readWaveformTimestamp(sec.end_ms);
           const kind = String(sec.kind || "").toLowerCase();
-          if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs) return null;
+          if (startMs === null || endMs === null || endMs <= startMs) return null;
           if (!["intro", "verse", "chorus", "drop", "bridge", "outro"].includes(kind)) return null;
           const intensity = Number.isFinite(Number(sec.intensity)) ? Math.max(0, Math.min(255, Math.round(Number(sec.intensity)))) : 180;
           return { start_ms: startMs, end_ms: endMs, kind, intensity };
@@ -2044,8 +2056,8 @@
       beat_offset_ms: Number.isFinite(Number(raw.beat_offset_ms)) ? Math.max(0, Number(raw.beat_offset_ms)) : 0,
       beat_times_ms: beatTimes,
       sections,
-      peak_drop_ms: Number.isFinite(Number(raw.peak_drop_ms)) && Number(raw.peak_drop_ms) >= 0 ? Number(raw.peak_drop_ms) : null,
-      climax_ms: Number.isFinite(Number(raw.climax_ms)) && Number(raw.climax_ms) >= 0 ? Number(raw.climax_ms) : null,
+      peak_drop_ms: readWaveformTimestamp(raw.peak_drop_ms),
+      climax_ms: readWaveformTimestamp(raw.climax_ms),
       dynamic_range_db: Number.isFinite(Number(raw.dynamic_range_db)) ? Number(raw.dynamic_range_db) : null
     };
   }
@@ -2053,7 +2065,7 @@
   function findWaveformSectionAt(map, posMs) {
     if (!map || !Array.isArray(map.sections) || !Number.isFinite(posMs)) return null;
     for (const sec of map.sections) {
-      if (posMs >= sec.start_ms && posMs <= sec.end_ms) return sec;
+      if (posMs >= sec.start_ms && posMs < sec.end_ms) return sec;
     }
     return null;
   }
@@ -2305,10 +2317,12 @@
 
     const curEpoch = normalizePlaybackEpoch(currentEpoch);
     const nextEpoch = normalizePlaybackEpoch(incomingEpoch);
-    if (nextEpoch && nextEpoch !== curEpoch) {
-      if (curEpoch && isPlaybackEpochOlder(nextEpoch, curEpoch)) return false;
-      return true;
-    }
+    if (nextEpoch && curEpoch && isPlaybackEpochOlder(nextEpoch, curEpoch)) return false;
+
+    const curVersion = Number(currentMap.version) || 1;
+    const nextVersion = Number(incomingMap.version) || 1;
+    if (nextVersion !== curVersion) return nextVersion > curVersion;
+    if (nextEpoch && nextEpoch !== curEpoch) return true;
 
     if (!curComplete && nextComplete) return true;
 
@@ -2443,31 +2457,39 @@
     return { track, fill, canvas, markers, hoverTip };
   }
 
+  function waveformSeekEndMs(duration) {
+    const loop = state.snapshot?.ab_loop;
+    return Array.isArray(loop) && loop[1] > loop[0] ? Math.min(duration, loop[1]) : duration;
+  }
+
   function renderDockWaveformMarkers(wf = document.getElementById("dockWaveform")) {
     if (!wf) return;
-    const { markers } = ensureDockWaveformStructure(wf);
+    const { markers, hoverTip } = ensureDockWaveformStructure(wf);
     if (!markers) return;
     markers.replaceChildren();
     const map = state.currentWaveformTrackId === state.lastTrackId ? state.currentWaveform : null;
     const dur = getMusicDurationMs() || map?.duration_ms || 0;
+    waveformMarkerDurationMs = dur;
+    waveformMarkerEndMs = waveformSeekEndMs(dur);
     if (!map || !Array.isArray(map.sections) || dur <= 0) {
+      if (hoverTip) hoverTip.hidden = true;
       markers.hidden = true;
       return;
     }
     const jumpPrefix = tx("waveform_jump_drop", "Jump to Drop / Chorus", "サビ・ドロップへ");
+    const markerKind = map.sections.some((sec) => sec.kind === "chorus" && sec.start_ms < waveformMarkerEndMs)
+      ? "chorus" : "drop";
     for (const sec of map.sections) {
-      if (sec.kind !== "chorus" && sec.kind !== "drop") continue;
-      const startMs = Number(sec.start_ms);
-      if (!Number.isFinite(startMs) || startMs < 0 || startMs > dur) continue;
-      const clampedMs = Math.round(startMs);
-      const pct = Math.max(0, Math.min(100, (clampedMs / dur) * 100));
+      if (sec.kind !== markerKind || sec.start_ms >= waveformMarkerEndMs) continue;
+      const startMs = sec.start_ms;
+      const pct = (startMs * 100) / dur;
       const secLabel = getWaveformSectionLabel(sec.kind);
-      const timeLabel = fmtTime(clampedMs);
+      const timeLabel = fmtTime(startMs);
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = sec.kind === "drop" ? "wf-marker wf-marker--drop" : "wf-marker wf-marker--chorus";
-      btn.style.left = `${pct.toFixed(3)}%`;
-      btn.dataset.startMs = String(clampedMs);
+      btn.style.left = `${pct}%`;
+      btn.dataset.startMs = String(startMs);
       btn.dataset.kind = sec.kind;
       btn.setAttribute("aria-label", `${jumpPrefix}: ${secLabel} (${timeLabel})`);
       btn.title = `${secLabel} · ${timeLabel}`;
@@ -2481,8 +2503,9 @@
       btn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (state.axis === "music" && getMusicDurationMs() > 0) {
-          seekTo(clampedMs);
+        if (state.axis === "music" && state.currentWaveform === map && state.currentWaveformTrackId === state.lastTrackId
+            && startMs < waveformSeekEndMs(getMusicDurationMs() || map.duration_ms)) {
+          seekTo(startMs);
         }
       });
       btn.addEventListener("keydown", (e) => {
@@ -2500,6 +2523,10 @@
     if (!wf) return;
     const { canvas } = ensureDockWaveformStructure(wf);
     const map = state.currentWaveformTrackId === state.lastTrackId ? state.currentWaveform : null;
+    const dur = getMusicDurationMs() || map?.duration_ms || 0;
+    if (map && (dur !== waveformMarkerDurationMs || waveformSeekEndMs(dur) !== waveformMarkerEndMs)) {
+      renderDockWaveformMarkers(wf);
+    }
     const hasWaveform = Boolean(map && Array.isArray(map.peaks) && map.peaks.length > 0);
     wf.classList.toggle("has-waveform", hasWaveform);
     if (!canvas) return;
@@ -2530,7 +2557,6 @@
     const cssH = rect.height;
     ctx.clearRect(0, 0, cssW, cssH);
 
-    const dur = getMusicDurationMs() || map.duration_ms || 0;
     if (typeof ratioOverride === "number" && Number.isFinite(ratioOverride)) {
       waveformLastRatio = Math.max(0, Math.min(1, ratioOverride));
     } else if (dur > 0) {
@@ -2546,6 +2572,7 @@
     ];
 
     const binCount = map.peaks.length;
+    const energyBins = map.version >= 2;
     const barCount = Math.max(24, Math.min(220, Math.floor(cssW / 3)));
     const step = cssW / barCount;
     const barW = Math.max(1.5, Math.min(3, step - 1));
@@ -2558,18 +2585,20 @@
       const b0 = Math.floor((i * binCount) / barCount);
       const b1 = Math.max(b0 + 1, Math.floor(((i + 1) * binCount) / barCount));
       let peakMax = 0;
+      let peakPower = 0;
       let lowSum = 0;
       let midSum = 0;
       let highSum = 0;
       for (let b = b0; b < b1; b++) {
         const pk = map.peaks[b] || 0;
-        if (pk > peakMax) peakMax = pk;
+        if (energyBins) peakPower += pk * pk;
+        else peakMax = Math.max(peakMax, pk);
         lowSum += map.low[b] ?? pk;
         midSum += map.mid[b] ?? pk;
         highSum += map.high[b] ?? pk;
       }
       const span = b1 - b0;
-      const peakNorm = peakMax / 255;
+      const peakNorm = (energyBins ? Math.sqrt(peakPower / span) : peakMax) / 255;
       const lowNorm = lowSum / (span * 255);
       const midNorm = midSum / (span * 255);
       const highNorm = highSum / (span * 255);
@@ -2721,17 +2750,18 @@
       }
     };
 
-    const updateHoverTip = (clientX) => {
+    const updateHoverTip = (clientX, marker = null) => {
       if (!hoverTip) return;
-      const duration = getMusicDurationMs() || state.currentWaveform?.duration_ms || 0;
+      const map = state.currentWaveformTrackId === state.lastTrackId ? state.currentWaveform : null;
+      const duration = getMusicDurationMs() || map?.duration_ms || 0;
       const { left, width } = waveform.getBoundingClientRect();
       if (state.axis !== "music" || !duration || !width) {
         hoverTip.hidden = true;
         return;
       }
-      const ratio = Math.max(0, Math.min(1, (clientX - left) / width));
-      const hoverMs = Math.round(duration * ratio);
-      const map = state.currentWaveformTrackId === state.lastTrackId ? state.currentWaveform : null;
+      const start = readWaveformTimestamp(marker?.dataset?.startMs);
+      const ratio = start !== null ? start / duration : Math.max(0, Math.min(1, (clientX - left) / width));
+      const hoverMs = start ?? Math.round(duration * ratio);
       const sec = findWaveformSectionAt(map, hoverMs);
       const secLabel = sec ? getWaveformSectionLabel(sec.kind) : "";
       hoverTip.textContent = secLabel ? `${fmtTime(hoverMs)} · ${secLabel}` : fmtTime(hoverMs);
@@ -2766,7 +2796,7 @@
         }
         updateHoverTip(e.clientX);
       } else if (e.pointerType !== "touch") {
-        updateHoverTip(e.clientX);
+        updateHoverTip(e.clientX, e.target?.closest?.(".wf-marker"));
       }
     });
     waveform.addEventListener("pointerup", (e) => {
@@ -3614,6 +3644,269 @@
   }
 
   // =========================================================================
+  // Hidden Recommendations
+  // The server leaves hidden tracks out of Home and Discover. This page keeps the same list and filters
+  // again when it draws, so late responses, offline caches and other clients cannot bring a track back.
+  // =========================================================================
+  const HIDDEN_CACHE_KEY = "rytm_hidden_tracks_v1";
+  const hiddenRecs = {
+    tracks: new Map(), // id -> { id, title, artist }, newest first like GET /api/music/hidden
+    changedDuringLoad: new Set(),
+    writes: new Map(), // id -> saves still unanswered; one track's saves go out one at a time
+    pendingNotices: new Map(),
+    loadSeq: 0,
+    loading: false,
+    loadError: false,
+    lastClickAt: -Infinity,
+    undoToast: null
+  };
+
+  function toHiddenTrack(track) {
+    return { id: String(track.id), title: String(track.title ?? ""), artist: String(track.artist ?? "") };
+  }
+
+  function isRecommendationHidden(id) {
+    return hiddenRecs.tracks.has(id);
+  }
+
+  function visibleRecommendations(tracks) {
+    return (tracks || []).filter((tr) => tr && !isRecommendationHidden(tr.id));
+  }
+
+  function restoreHiddenCache() {
+    try {
+      const list = JSON.parse(localStorage.getItem(HIDDEN_CACHE_KEY) || "[]");
+      hiddenRecs.tracks = new Map(list.filter((tr) => tr?.id).map((tr) => [String(tr.id), toHiddenTrack(tr)]));
+    } catch (_) {}
+  }
+
+  function saveHiddenCache() {
+    try {
+      localStorage.setItem(HIDDEN_CACHE_KEY, JSON.stringify([...hiddenRecs.tracks.values()]));
+    } catch (_) {}
+  }
+
+  function noteHiddenChange(id) {
+    if (hiddenRecs.loading) hiddenRecs.changedDuringLoad.add(id);
+  }
+
+  function applyHidden(track, hidden) {
+    const entry = toHiddenTrack(track);
+    noteHiddenChange(entry.id);
+    if (hidden === isRecommendationHidden(entry.id)) return false;
+    if (hidden) hiddenRecs.tracks = new Map([[entry.id, entry], ...hiddenRecs.tracks]);
+    else hiddenRecs.tracks.delete(entry.id);
+    saveHiddenCache();
+    return true;
+  }
+
+  function refreshRecommendationViews() {
+    if (state.view === "home" && state.homeData) renderHomeView();
+    RYTM.discoverView?.refreshHidden?.();
+    renderHiddenSettings();
+  }
+
+  // A track coming back may be missing from data the server had already filtered, or from a request in flight.
+  function reloadRecommendationsFor(ids) {
+    const home = state.homeData;
+    const shown = new Set([...(home?.quick_picks || []), ...(home?.sections || []).flatMap((s) => s.items || [])].map((tr) => tr.id));
+    if (state.homeLoading || (home && ids.some((id) => !shown.has(id)))) loadHomeData();
+    RYTM.discoverView?.restoreTracks?.(ids);
+  }
+
+  function setRecommendationHidden(track, hidden) {
+    const entry = toHiddenTrack(track);
+    const previous = isRecommendationHidden(entry.id);
+    applyHidden(entry, hidden);
+    refreshRecommendationViews();
+    return saveHidden(entry, hidden, previous);
+  }
+
+  function consumeHiddenNotice(id) {
+    const count = hiddenRecs.pendingNotices.get(id);
+    if (!count) return false;
+    if (count === 1) hiddenRecs.pendingNotices.delete(id);
+    else hiddenRecs.pendingNotices.set(id, count - 1);
+    return true;
+  }
+
+  function saveHidden(track, hidden, previous) {
+    let write = hiddenRecs.writes.get(track.id);
+    if (!write) {
+      write = { tail: Promise.resolve(), latest: 0, confirmed: previous, remote: null };
+      hiddenRecs.writes.set(track.id, write);
+    }
+    const op = ++write.latest;
+    write.tail = write.tail.then(async () => {
+      const expectNotice = !RYTM.api.previewMode && hidden !== write.confirmed;
+      if (expectNotice) {
+        const pending = hiddenRecs.pendingNotices.get(track.id) || 0;
+        hiddenRecs.pendingNotices.set(track.id, pending + 1);
+      }
+      let saved = false;
+      try {
+        const res = await RYTM.api.request("PUT", "/api/music/hidden", { track, hidden });
+        saved = RYTM.api.previewMode || res?.ok === true;
+      } catch (err) {
+        console.warn("Hidden track could not be saved", err);
+      }
+      if (saved) write.confirmed = hidden;
+      else if (expectNotice) consumeHiddenNotice(track.id);
+      if (op !== write.latest) return;
+      hiddenRecs.writes.delete(track.id);
+      noteHiddenChange(track.id);
+      if (!saved && hidden !== write.confirmed) revertHidden(track, hidden, write.confirmed);
+      if (saved && !hidden) reloadRecommendationsFor([track.id]);
+      if ((!saved && hidden === write.confirmed)
+          || (write.remote !== null && write.remote !== isRecommendationHidden(track.id))) loadHiddenTracks();
+    });
+    return write.tail;
+  }
+
+  function revertHidden(track, attempted, confirmed) {
+    if (hiddenRecs.undoToast?.id === track.id) hiddenRecs.undoToast.dismiss();
+    if (applyHidden(track, confirmed)) refreshRecommendationViews();
+    showToast("error", RYTM.i18n.t("rec_save_failed", { title: track.title }), {
+      label: RYTM.i18n.t("common_retry"),
+      run: () => setRecommendationHidden(track, attempted)
+    });
+  }
+
+  function handleRecommendationChanged(payload) {
+    const track = payload?.track;
+    if (!track?.id || typeof payload.hidden !== "boolean") return;
+    const id = String(track.id);
+    const pending = consumeHiddenNotice(id);
+    const write = hiddenRecs.writes.get(id);
+    if (write) {
+      // Our own save is still out; compare once the server has answered it.
+      write.remote = payload.hidden;
+      return;
+    }
+    if (pending && payload.hidden !== isRecommendationHidden(id)) {
+      // A delayed echo and a new change from another client look identical here.
+      loadHiddenTracks();
+      return;
+    }
+    if (!applyHidden(track, payload.hidden)) return;
+    refreshRecommendationViews();
+    if (!payload.hidden) reloadRecommendationsFor([String(track.id)]);
+  }
+
+  async function loadHiddenTracks() {
+    if (RYTM.api.previewMode) return;
+    const seq = ++hiddenRecs.loadSeq;
+    hiddenRecs.changedDuringLoad.clear();
+    hiddenRecs.loading = true;
+    const clearError = hiddenRecs.loadError;
+    hiddenRecs.loadError = false;
+    if (clearError || !hiddenRecs.tracks.size) renderHiddenSettings();
+    let list = null;
+    try {
+      list = await RYTM.api.request("GET", "/api/music/hidden");
+    } catch (err) {
+      console.warn("Hidden tracks could not load", err);
+    }
+    if (seq !== hiddenRecs.loadSeq) return;
+    hiddenRecs.loading = false;
+    hiddenRecs.loadError = !Array.isArray(list);
+    if (Array.isArray(list)) mergeHiddenList(list);
+    hiddenRecs.changedDuringLoad.clear();
+    if (hiddenRecs.loadError || !hiddenRecs.tracks.size) renderHiddenSettings();
+  }
+
+  // The server's list wins, except for tracks changed here after the request left: its answer is older.
+  function mergeHiddenList(list) {
+    const isNewer = (id) => hiddenRecs.writes.has(id) || hiddenRecs.changedDuringLoad.has(id);
+    const previous = hiddenRecs.tracks;
+    const next = new Map([...previous].filter(([id]) => isNewer(id)));
+    for (const item of list) {
+      if (item?.id && !isNewer(String(item.id))) next.set(String(item.id), toHiddenTrack(item));
+    }
+    const entries = [...previous.values()];
+    const updated = [...next.values()];
+    if (entries.length === updated.length && entries.every((track, i) =>
+      track.id === updated[i].id && track.title === updated[i].title && track.artist === updated[i].artist
+    )) return;
+    hiddenRecs.tracks = next;
+    saveHiddenCache();
+    const returned = [...previous.keys()].filter((id) => !next.has(id));
+    if (returned.length || updated.some((track) => !previous.has(track.id))) refreshRecommendationViews();
+    else renderHiddenSettings();
+    if (returned.length) reloadRecommendationsFor(returned);
+  }
+
+  // A double click would act again on whichever row slides under the pointer.
+  function isRepeatedRecommendationClick() {
+    const now = performance.now();
+    if (now - hiddenRecs.lastClickAt < 400) return true;
+    hiddenRecs.lastClickAt = now;
+    return false;
+  }
+
+  function hideRecommendationButton(track) {
+    const label = escapeAttr(RYTM.i18n.t("rec_hide"));
+    return `<button class="tb-icon-btn rec-hide-btn" data-rec-hide="${escapeAttr(track.id)}" type="button" title="${label}" aria-label="${label}">${RYTM.rowIcons.hide}</button>`;
+  }
+
+  function onHideRecommendationClick(event, track) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.isTrusted === false || !track?.id || isRepeatedRecommendationClick()) return;
+    const byKeyboard = event.detail === 0;
+    hiddenRecs.undoToast?.dismiss();
+    setRecommendationHidden(track, true);
+    const toast = showToast("info", RYTM.i18n.t("rec_hidden_toast", { title: track.title }), {
+      label: RYTM.i18n.t("rec_undo"),
+      run: () => {
+        setRecommendationHidden(track, false);
+        if (!byKeyboard) return;
+        [...document.querySelectorAll("[data-rec-hide]")]
+          .find((el) => el.dataset.recHide === String(track.id) && el.offsetParent !== null)?.focus();
+      }
+    });
+    hiddenRecs.undoToast = toast && { id: String(track.id), dismiss: toast.dismiss };
+    // The pressed button left with its row, so a keyboard user lands on Undo.
+    if (byKeyboard) toast?.button.focus();
+  }
+
+  function renderHiddenSettings() {
+    const mount = document.getElementById("settingsHiddenMount");
+    if (!mount) return;
+    const t = RYTM.i18n.t;
+    const tracks = [...hiddenRecs.tracks.values()];
+    const emptyText = hiddenRecs.loading ? t("cloud.loading") : t("rec_settings_empty");
+    mount.innerHTML = `
+      <div class="control-card-head">
+        <span>${escapeHtml(t("rec_settings_title"))}</span>
+        <span class="mono section-sub">${tracks.length}</span>
+      </div>
+      <div class="section-sub">${escapeHtml(t("rec_settings_hint"))}</div>
+      ${hiddenRecs.loadError ? retryBanner(t("rec_settings_load_error"), "cfgHiddenRetryBtn") : ""}
+      ${tracks.length ? `<ul class="rec-hidden-list">${tracks.map((tr) => `
+        <li class="rec-hidden-item">
+          <div class="rec-hidden-meta">
+            <div class="truncate">${escapeHtml(tr.title || tr.id)}</div>
+            <div class="truncate section-sub">${escapeHtml(tr.artist)}</div>
+          </div>
+          <button class="btn btn-sm" data-rec-show="${escapeAttr(tr.id)}" type="button" aria-label="${escapeAttr(t("rec_show_again_track", { title: tr.title || tr.id }))}">${escapeHtml(t("rec_show_again"))}</button>
+        </li>`).join("")}</ul>` : (hiddenRecs.loadError ? "" : `<div class="section-sub">${escapeHtml(emptyText)}</div>`)}
+    `;
+    mount.querySelector("#cfgHiddenRetryBtn")?.addEventListener("click", () => loadHiddenTracks());
+    mount.querySelectorAll("[data-rec-show]").forEach((btn, index) => {
+      btn.addEventListener("click", (event) => {
+        if (event.isTrusted === false) return;
+        const track = hiddenRecs.tracks.get(btn.dataset.recShow);
+        if (!track || isRepeatedRecommendationClick()) return;
+        setRecommendationHidden(track, false);
+        showToast("info", t("rec_restored_toast", { title: track.title }));
+        const rest = mount.querySelectorAll("[data-rec-show]");
+        (rest[index] || rest[index - 1])?.focus();
+      });
+    });
+  }
+
+  // =========================================================================
   // Music Views Rendering
   // =========================================================================
   const HOME_SWR_KEY = "rytm_home_swr_v1";
@@ -3700,7 +3993,7 @@
   }
 
   function homeLeadTrack() {
-    return state.snapshot?.current_track || state.homeData?.quick_picks?.[0] || null;
+    return state.snapshot?.current_track || visibleRecommendations(state.homeData?.quick_picks)[0] || null;
   }
 
   function activateHomeLead() {
@@ -3736,6 +4029,7 @@
         </div>
         <div class="quick-row-right">
           <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}" style="position:relative;z-index:2;color:${liked ? "var(--danger)" : ""}">${RYTM.rowIcons.like}</button>
+          ${hideRecommendationButton(tr)}
           ${trackMoreButton()}
           ${withKnownDuration(tr).duration_ms >= 1000 ? `<span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>` : ""}
         </div>
@@ -3854,6 +4148,12 @@
     if (!el) return;
     const t = RYTM.i18n.t;
     const home = state.homeData || { quick_picks: [], sections: [], featured_playlists: [] };
+    const quickPicks = visibleRecommendations(home.quick_picks);
+    const sections = (home.sections || [])
+      .map((sec) => ({ ...sec, items: visibleRecommendations(sec.items) }))
+      .filter((sec) => sec.items.length);
+    const quickAllHidden = Boolean(state.homeData) && !quickPicks.length && !state.homeLoading
+      && hiddenRecs.tracks.size > 0 && (home.quick_picks.length > 0 || !state.homeError);
     const lead = homeLeadTrack();
     const mode = RYTM.visualizer.getMode();
     const ramMb = typeof state.snapshot?.ram_mb === "number" && state.snapshot.ram_mb > 0
@@ -3891,13 +4191,22 @@
       <div>
         <div class="section-bar" style="margin-bottom:12px">
           <h2 class="section-title">${t("quick_picks")}</h2>
-          <span class="section-sub">${escapeHtml(state.homeLoading && !home.quick_picks.length ? t("home_loading_picks") : (state.homeError && !home.quick_picks.length ? "" : trackCount(home.quick_picks.length)))}</span>
+          <span class="section-sub">${escapeHtml(state.homeLoading && !home.quick_picks.length ? t("home_loading_picks") : (state.homeError && !home.quick_picks.length ? "" : trackCount(quickPicks.length)))}</span>
         </div>
         <div class="quick-list" id="homeQuickGrid">
-          ${home.quick_picks.length
-            ? home.quick_picks.map((tr) => quickRowHtml(tr)).join("")
-            : (state.homeLoading ? Array.from({ length: 6 }, () => `<div class="quick-row-skeleton" aria-hidden="true"></div>`).join("") : "")}
+          ${quickPicks.length
+            ? quickPicks.map((tr) => quickRowHtml(tr)).join("")
+            : (state.homeLoading && !home.quick_picks.length ? Array.from({ length: 6 }, () => `<div class="quick-row-skeleton" aria-hidden="true"></div>`).join("") : "")}
         </div>
+        ${quickAllHidden ? `
+          <div class="control-card" id="homeRecEmpty">
+            <span class="section-sub">${escapeHtml(t("rec_all_hidden"))}</span>
+            <div class="chip-row">
+              <button class="btn btn-sm" data-rec-manage type="button">${escapeHtml(t("rec_manage"))}</button>
+              <button class="btn btn-sm" id="homeRecReloadBtn" type="button">${escapeHtml(t("rec_reload"))}</button>
+            </div>
+          </div>
+        ` : ""}
       </div>
 
       ${renderHomeMyPlaylistsSection()}
@@ -3913,12 +4222,12 @@
         </div>
       ` : ""}
 
-      ${(home.sections || []).map((sec) => `
+      ${sections.map((sec) => `
         <div>
           <div class="section-bar" style="margin-bottom:12px">
             <h2 class="section-title">${escapeHtml(sec.title)}</h2>
           </div>
-          <div class="card-grid">${sec.items.map((tr) => trackCardHtml(tr)).join("")}</div>
+          <div class="card-grid">${sec.items.map((tr) => trackCardHtml(tr, { hideable: true })).join("")}</div>
         </div>
       `).join("")}
 
@@ -4078,11 +4387,17 @@
     });
 
     el.querySelector("#homeRetryBtn")?.addEventListener("click", () => loadHomeData());
+    el.querySelector("#homeRecReloadBtn")?.addEventListener("click", () => loadHomeData());
+    el.querySelectorAll("[data-rec-manage]").forEach((btn) => {
+      btn.addEventListener("click", () => openSettingsModal({ focusHidden: true }));
+    });
 
-    bindTrackCards(el, [
-      ...home.quick_picks,
-      ...(home.sections || []).flatMap((s) => s.items)
-    ]);
+    const recommended = [...quickPicks, ...sections.flatMap((s) => s.items)];
+    bindTrackCards(el, recommended);
+    const recommendedById = new Map(recommended.map((tr) => [tr.id, tr]));
+    el.querySelectorAll("[data-rec-hide]").forEach((btn) => {
+      btn.addEventListener("click", (e) => onHideRecommendationClick(e, recommendedById.get(btn.dataset.recHide)));
+    });
 
     el.querySelectorAll("[data-pl-open]").forEach((card) => {
       const openPl = async () => {
@@ -5033,13 +5348,17 @@
     const el = document.getElementById("view-eq");
     if (!el) return;
     RYTM.eqStudio.mount(el, {
+      browserPlayback: isBrowserAudioMode(state.snapshot),
       eq: state.snapshot?.eq || state.config?.eq,
       onChange: async (nextEq) => {
         try {
-          const snap = await RYTM.api.setEq(nextEq);
-          if (snap) applySnapshot(snap);
+          const saved = (await RYTM.api.setEq(nextEq))?.eq;
+          if (saved && state.snapshot) state.snapshot.eq = saved;
+          if (saved && state.config) state.config.eq = { ...saved, bands_db: saved.bands_db.slice() };
+          return saved;
         } catch (err) {
           showToast("error", err?.message || String(err));
+          return state.snapshot?.eq || state.config?.eq;
         }
       }
     });
@@ -6290,6 +6609,8 @@
         <input class="text-input mono" id="cfgCacheMax" type="number" min="128" max="32768" value="${c.cache_max_mb || 2048}" style="max-width:120px">
       </div>
 
+      <div class="control-card" id="settingsHiddenMount"></div>
+
       <div class="control-card settings-cache-card" id="settingsCacheMount">
         <div class="control-card-head">
           <span>${escapeHtml(t("settings_cache_section"))}</span>
@@ -6505,11 +6826,18 @@
 
     renderSettingsAccountSection();
     renderSettingsUpdateSection();
+    renderHiddenSettings();
+    loadHiddenTracks();
     openModal(modal);
 
     if (modalOpts.focusUpdates) {
       requestAnimationFrame(() => {
         document.getElementById("settingsUpdateMount")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+    if (modalOpts.focusHidden) {
+      requestAnimationFrame(() => {
+        document.getElementById("settingsHiddenMount")?.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     }
 
@@ -6676,7 +7004,7 @@
 
   async function togglePlayPause() {
     if (!state.snapshot || !state.snapshot.current_track) {
-      const lead = state.homeData?.quick_picks?.[0];
+      const lead = visibleRecommendations(state.homeData?.quick_picks)[0];
       if (lead) {
         await playTrack(lead);
         return;
@@ -7105,7 +7433,7 @@
     items[0].focus();
   }
 
-  function trackCardHtml(tr) {
+  function trackCardHtml(tr, { hideable = false } = {}) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
     const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
     return `
@@ -7119,7 +7447,7 @@
         <button class="media-card-trigger media-title truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}">${escapeHtml(tr.title)}</button>
         <div style="display:flex;align-items:center;justify-content:space-between">
           <div class="media-sub truncate">${escapeHtml(tr.artist)}</div>
-          ${trackMoreButton()}
+          ${hideable ? `<div class="media-card-actions">${hideRecommendationButton(tr)}${trackMoreButton()}</div>` : trackMoreButton()}
         </div>
       </div>
     `;
@@ -7364,6 +7692,9 @@
     openThemeStudio,
     openTrackMenu,
     openSettingsModal,
+    isRecommendationHidden,
+    hideRecommendationButton,
+    onHideRecommendationClick,
     openUpdateSettings: (opts = {}) => openSettingsModal({ focusUpdates: true, ...opts }),
     checkForUpdates: (opts = {}) => runUpdateCheck({ interactive: true, ...opts })
   };
@@ -8080,6 +8411,7 @@
   }
 
   async function boot() {
+    restoreHiddenCache();
     wireBrowserSeek();
     wireGlobalEvents();
     setQueueDrawer(state.queueOpen);
@@ -8107,7 +8439,14 @@
 
     RYTM.api.on("state", (snap) => applySnapshot(snap));
     RYTM.api.on("waveform_updated", (payload) => handleWaveformUpdated(payload));
+    RYTM.api.on("recommendation_changed", handleRecommendationChanged);
+    const resyncRecommendations = () => {
+      hiddenRecs.pendingNotices.clear();
+      loadHiddenTracks();
+    };
+    RYTM.api.on("recommendations_invalidated", resyncRecommendations);
     RYTM.api.on("ws_reconnected", async () => {
+      resyncRecommendations();
       const receivedSeq = snapshotSeq;
       try {
         const snap = await RYTM.api.getPlayerState();
@@ -8354,6 +8693,7 @@
 
     state.health = initInfo.health || state.health;
     updateRamTelemetryUi(state.health?.ram_mb ?? null);
+    loadHiddenTracks();
 
     const startAxis = RYTM.api.bootstrap.axis || RYTM.api.normalizeAxis(state.health.axis);
     if (startAxis !== "youtube") {

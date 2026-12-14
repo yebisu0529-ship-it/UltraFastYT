@@ -1327,11 +1327,11 @@ impl UltraFastApp {
             return;
         }
         if !force
-            && self
-                .store
-                .waveform
-                .as_ref()
-                .is_some_and(|wf| wf.track_id == track_id && wf.map.is_complete)
+            && self.store.waveform.as_ref().is_some_and(|wf| {
+                wf.track_id == track_id
+                    && wf.map.is_complete
+                    && wf.map.version == rytm_core::WAVEFORM_VERSION
+            })
         {
             self.waveform_fetch_track_id = Some(track_id);
             return;
@@ -1366,21 +1366,10 @@ impl UltraFastApp {
     }
 
     pub fn jump_to_next_climax(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(wf) = self.store.waveform.as_ref() else {
+        let Some(target) = self.store.next_climax_jump() else {
             return false;
         };
-        let pos_ms = self.store.playback_position_ms();
-        let target_ms = wf
-            .next_climax_after(pos_ms)
-            .or_else(|| wf.climax_starts.first().copied())
-            .or(wf.map.peak_drop_ms)
-            .or(wf.map.climax_ms);
-        let Some(mut target_ms) = target_ms else {
-            return false;
-        };
-        if self.store.playback.duration_ms > 0 {
-            target_ms = target_ms.min(self.store.playback.duration_ms);
-        }
+        let target_ms = target.start_ms;
         self.store.reset_clock(target_ms);
         self.store.seed_waveform_seek(target_ms);
         self.playback(PlaybackCommand::Seek(target_ms), cx);
@@ -2312,6 +2301,15 @@ impl UltraFastApp {
 
 impl Render for UltraFastApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let notification = &cx.theme().notification;
+        let available =
+            window.viewport_size().width - notification.margins.left - notification.margins.right;
+        let width = available
+            .max(px(1.))
+            .min(gpui_component::notification::NotificationSettings::default().width);
+        if width != notification.width {
+            gpui_component::Theme::global_mut(cx).notification.width = width;
+        }
         if std::mem::take(&mut self.refresh_search_labels) {
             for (input, label) in [
                 (&self.store.palette_input, Text::SearchOrPaste),

@@ -17,7 +17,7 @@
 
 UltraFastYT (`YT & YTM UltraFast`) is a desktop client for Windows, macOS, and Linux with a native Rust audio engine (`rytm`) and synced 4K YouTube Cinema (`ryt`).
 Lyrics Stage shows the queue beside the lyrics when there is room. In Focus mode, press `Q` to bring up the queue without leaving the song.
-Pick a task in AI Copilot. Run 38 actions on-device, including EQ suggestions based on the playing audio.
+Pick a task in AI Copilot. Run 44 actions on-device, including EQ suggestions based on the playing audio.
 
 ### At a Glance
 
@@ -27,7 +27,7 @@ Pick a task in AI Copilot. Run 38 actions on-device, including EQ suggestions ba
 | 4K Cinema | Synced native audio, captions, chapters, seamless Music / YouTube handoff |
 | Lyrics & Discovery | Three-column Lyrics Stage, Discovery Lab, global charts |
 | UI & Integration | 20 themes, custom wallpaper, offline cache, Mini-Player |
-| AI & MCP | [62 Copilot samples](docs/COPILOT.md), 21 MCP tools, headless DJ |
+| AI & MCP | [68 Copilot samples](docs/COPILOT.md), 21 MCP tools, headless DJ |
 
 ### Audio Engine
 
@@ -61,7 +61,9 @@ Pick a task in AI Copilot. Run 38 actions on-device, including EQ suggestions ba
 
 ### Lyrics Stage, Discovery & Account
 
+- **Quick Picks** · Hover over a track and select the crossed-out eye to hide it from Music Home and Discover on this device. Select **Undo** immediately or restore tracks later under **Settings → Account & hidden songs**. Your likes, history, queue and playlists stay intact.
 - **Lyrics Stage** · Press `L` to open the player. Switch between Calm and Kinetic for synced lyrics. Adjust timing per song in 0.1-second steps, or hold `Shift` for 0.5-second steps.
+- **Chorus jumps** · Markers lead to the estimated start of a repeated section. If there’s no reachable chorus before the song or A–B loop ends, the player marks reachable drops. The waveform combines each visible interval’s energy so that sustained and brief sounds look different.
 - **Waveform & particles** · The cover stays still while particles around it follow the music. Choose Dynamic, Subtle, or Off in settings. On desktop, press `Ctrl+K` and search for “particles” to cycle through the modes.
 - **Queue** · Select a row to start at that position, even when the same song appears twice. Click the count in the header to scroll back to the current song.
 - **Music playback** · Native YouTube Music lyrics (`MPLYt`) via `rytm-innertube`, optional Official MV playback, and automatic SponsorBlock segment skipping.

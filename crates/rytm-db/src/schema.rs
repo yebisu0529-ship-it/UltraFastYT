@@ -7,10 +7,17 @@ use rusqlite::{Connection, ErrorCode};
 use crate::error::Result;
 
 /// Schema generation recorded in `PRAGMA user_version` after a successful migration.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Every table and index, created only when missing so re-opening is a no-op.
 const MIGRATION_SQL: &str = "
+CREATE TABLE IF NOT EXISTS hidden_recommendations (
+    seq INTEGER PRIMARY KEY,
+    track_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS liked_tracks (
     id            TEXT PRIMARY KEY,
     title         TEXT NOT NULL,
@@ -303,6 +310,7 @@ mod tests {
 
         for table in [
             "liked_tracks",
+            "hidden_recommendations",
             "playlists",
             "playlist_tracks",
             "play_history",
@@ -427,7 +435,12 @@ mod tests {
         let after_version: i64 =
             conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;
         assert_eq!(after_version, SCHEMA_VERSION);
-        assert_eq!(after_version, 4);
+        assert_eq!(after_version, 5);
+        let count: i64 =
+            conn.query_row("SELECT count(*) FROM hidden_recommendations", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(count, 0);
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM playback_level", [], |row| row
                 .get::<_, i64>(0))?,

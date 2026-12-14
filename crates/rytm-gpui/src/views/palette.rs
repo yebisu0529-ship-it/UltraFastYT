@@ -140,32 +140,6 @@ fn media_detail(name: &str, duration_ms: u64) -> String {
     }
 }
 
-fn next_climax_target_ms(store: &AppStore) -> Option<u64> {
-    let wf = store.waveform.as_ref()?;
-    let pos_ms = store.playback_position_ms();
-    let target_ms = wf
-        .next_climax_after(pos_ms)
-        .or_else(|| wf.climax_starts.first().copied())
-        .or(wf.map.peak_drop_ms)
-        .or(wf.map.climax_ms)
-        .or_else(|| {
-            wf.sections
-                .iter()
-                .find(|s| {
-                    matches!(
-                        s.kind,
-                        WaveformSectionKind::Chorus | WaveformSectionKind::Drop
-                    )
-                })
-                .map(|s| s.start_ms)
-        })?;
-    Some(if store.playback.duration_ms > 0 {
-        target_ms.min(store.playback.duration_ms)
-    } else {
-        target_ms
-    })
-}
-
 fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Track> {
     store
         .liked
@@ -344,15 +318,18 @@ fn rows_for_query(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
             ));
         }
     }
-    if let Some(target_ms) = next_climax_target_ms(store) {
-        let en = "Jump to Chorus / Drop";
-        let ja = "サビ・ドロップへジャンプ";
+    if let Some(target) = store.next_climax_jump() {
+        let (en, ja) = if target.kind == WaveformSectionKind::Drop {
+            ("Jump to Drop", "ドロップへジャンプ")
+        } else {
+            ("Jump to Chorus", "サビへジャンプ")
+        };
         let keywords = "jump chorus drop climax hook peak seek サビ ドロップ クライマックス 盛り上がり ジャンプ";
         if is_match(&query, &[en, ja, keywords]) {
             results.push(ResultRow::new(
                 Section::Quick,
                 store.t(en, ja),
-                format_mmss(target_ms),
+                format_mmss(target.start_ms),
                 IconName::Zap,
                 Action::JumpToClimax,
             ));
@@ -1918,6 +1895,10 @@ mod tests {
             );
         }
 
+        store.playback.current_track = Some(Track {
+            id: "track-plain".into(),
+            ..Default::default()
+        });
         store.waveform = Some(std::sync::Arc::new(IndexedWaveform::from_update(
             WaveformUpdate {
                 track_id: "track-plain".into(),
@@ -1931,6 +1912,8 @@ mod tests {
                         kind: WaveformSectionKind::Verse,
                         intensity: 120,
                     }],
+                    peak_drop_ms: Some(59_000),
+                    climax_ms: Some(60_000),
                     ..Default::default()
                 },
             },
@@ -1943,6 +1926,8 @@ mod tests {
             "drop jump must stay hidden when waveform only contains non-climax sections"
         );
 
+        store.playback.current_track.as_mut().unwrap().id = "track-climax".into();
+        store.reset_clock(65_000);
         store.waveform = Some(std::sync::Arc::new(IndexedWaveform::from_update(
             WaveformUpdate {
                 track_id: "track-climax".into(),
@@ -1966,21 +1951,21 @@ mod tests {
         for (locale, expected_jump_title, expected_fx_title, mode, expected_fx_detail) in [
             (
                 Locale::En,
-                "Jump to Chorus / Drop",
+                "Jump to Chorus",
                 "Cycle waveform & particles",
                 WaveformFxMode::Dynamic,
                 "Dynamic",
             ),
             (
                 Locale::Ja,
-                "サビ・ドロップへジャンプ",
+                "サビへジャンプ",
                 "波形と粒子の演出を切り替え",
                 WaveformFxMode::Subtle,
                 "さりげなく",
             ),
             (
                 Locale::En,
-                "Jump to Chorus / Drop",
+                "Jump to Chorus",
                 "Cycle waveform & particles",
                 WaveformFxMode::Off,
                 "Off",

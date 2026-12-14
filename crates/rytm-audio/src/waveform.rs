@@ -1,6 +1,11 @@
 //! Unified single-pass DSP waveform, 3-band spectral energy, BPM/beat grid,
 //! section/drop segmentation, and lock-free live streaming capture.
 
+mod lyric_hooks;
+mod refrain;
+
+pub use lyric_hooks::LyricHooks;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -68,7 +73,7 @@ impl ThreeBandFilter {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct AccumBin {
-    peak: f32,
+    stereo_sq: f64,
     low_sq: f64,
     mid_sq: f64,
     high_sq: f64,
@@ -80,7 +85,7 @@ struct AccumBin {
 impl AccumBin {
     #[inline]
     fn merge_from(&mut self, other: &Self) {
-        self.peak = self.peak.max(other.peak);
+        self.stereo_sq += other.stereo_sq;
         self.low_sq += other.low_sq;
         self.mid_sq += other.mid_sq;
         self.high_sq += other.high_sq;
@@ -187,7 +192,15 @@ impl BinBuffer {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn push_sample(&mut self, peak: f32, low: f32, mid: f32, high: f32, vmid: f32, vside: f32) {
+    fn push_sample(
+        &mut self,
+        stereo_sq: f32,
+        low: f32,
+        mid: f32,
+        high: f32,
+        vmid: f32,
+        vside: f32,
+    ) {
         let t_ms = (self.total_frames * 1_000) / u64::from(self.sample_rate);
         let mut bin_idx = (t_ms / self.bin_width_ms) as usize;
         while bin_idx >= MAX_WAVEFORM_BINS {
@@ -196,7 +209,7 @@ impl BinBuffer {
         }
         self.bin_count = self.bin_count.max(bin_idx + 1);
         let bin = &mut self.bins[bin_idx];
-        bin.peak = bin.peak.max(peak);
+        bin.stereo_sq += f64::from(stereo_sq);
         bin.low_sq += f64::from(low * low);
         bin.mid_sq += f64::from(mid * mid);
         bin.high_sq += f64::from(high * high);
@@ -218,7 +231,7 @@ impl BinBuffer {
             };
         }
 
-        let mut peaks_raw = Vec::with_capacity(n);
+        let mut levels = Vec::with_capacity(n);
         let mut low_raw = Vec::with_capacity(n);
         let mut mid_raw = Vec::with_capacity(n);
         let mut high_raw = Vec::with_capacity(n);
@@ -230,7 +243,7 @@ impl BinBuffer {
             let l = AccumBin::rms(bin.low_sq, bin.frames);
             let m = AccumBin::rms(bin.mid_sq, bin.frames);
             let h = AccumBin::rms(bin.high_sq, bin.frames);
-            peaks_raw.push(bin.peak);
+            levels.push(AccumBin::rms(bin.stereo_sq, bin.frames));
             low_raw.push(l);
             mid_raw.push(m);
             high_raw.push(h);
@@ -255,19 +268,34 @@ impl BinBuffer {
                 .collect()
         };
 
-        let peak_scale = p98_scale(&peaks_raw, 0.0);
         // Share one scale across low/mid/high so narrow-band signals preserve spectral dominance.
         let band_scale = p98_scale(&max_band_raw, 0.0);
         let vocal_scale = p98_scale(&vocal_raw, band_scale * 0.25);
 
         NormalizedBins {
-            peaks: quantize_u8(&peaks_raw, peak_scale),
+            peaks: waveform_heights(&levels),
             low: quantize_u8(&low_raw, band_scale),
             mid: quantize_u8(&mid_raw, band_scale),
             high: quantize_u8(&high_raw, band_scale),
             vocal: quantize_u8(&vocal_raw, vocal_scale),
         }
     }
+}
+
+fn waveform_heights(levels: &[f32]) -> Vec<u8> {
+    let scale = p98_scale(levels, 0.0);
+    if scale == 0.0 {
+        return vec![0; levels.len()];
+    }
+    let mean = levels.iter().sum::<f32>() / (levels.len() as f32 * scale);
+    let contrast = ((mean - 0.56) / 0.32).clamp(0.0, 1.0);
+    levels
+        .iter()
+        .map(|&rms| {
+            let x = (rms / scale).clamp(0.0, 1.0);
+            (255.0 * x * (1.0 - contrast * (1.0 - x))).round() as u8
+        })
+        .collect()
 }
 
 fn p98_scale(values: &[f32], floor: f32) -> f32 {
@@ -503,11 +531,12 @@ impl LiveWaveformAccumulator {
             let r = sanitize_pcm_sample(raw_r);
             let mono = (l + r) * 0.5;
             let side = (l - r) * 0.5;
-            let peak = l.abs().max(r.abs());
+            let stereo_sq = (l * l + r * r) * 0.5;
             let (low, mid, high) = self.filters.process_mono(mono);
             let vmid = self.vmid_lp.process(self.vmid_hp.process(mono));
             let vside = self.vside_lp.process(self.vside_hp.process(side));
-            self.bins.push_sample(peak, low, mid, high, vmid, vside);
+            self.bins
+                .push_sample(stereo_sq, low, mid, high, vmid, vside);
             if let Some((flux, _, _)) = self.onset.push_sample(l, r, low) {
                 self.onset_ring[self.onset_write] = flux;
                 self.onset_write = (self.onset_write + 1) % LIVE_ONSET_FRAMES;
@@ -577,6 +606,7 @@ struct StreamingAnalyzer {
     vocal_filter: VocalStreamFilter,
     onset: OnsetTracker,
     onset_flux: Vec<f32>,
+    melody: refrain::Trace,
     section_full: Vec<f32>,
     section_low: Vec<f32>,
     hop_count: usize,
@@ -610,6 +640,7 @@ impl StreamingAnalyzer {
             vocal_filter: VocalStreamFilter::with_hint(sr, duration_hint_ms),
             onset: OnsetTracker::new(sr),
             onset_flux: Vec::with_capacity(onset_cap),
+            melody: refrain::Trace::new(sr, sec_cap),
             section_full: Vec::with_capacity(sec_cap),
             section_low: Vec::with_capacity(sec_cap),
             hop_count: 0,
@@ -646,9 +677,10 @@ impl StreamingAnalyzer {
             let l = sanitize_pcm_sample(raw_l);
             let r = sanitize_pcm_sample(raw_r);
             let mono = (l + r) * 0.5;
-            let peak = l.abs().max(r.abs());
+            let stereo_sq = (l * l + r * r) * 0.5;
             let (low, mid, high) = self.filters.process_mono(mono);
-            self.bins.push_sample(peak, low, mid, high, 0.0, 0.0);
+            self.bins.push_sample(stereo_sq, low, mid, high, 0.0, 0.0);
+            self.melody.push(mono);
             self.vocal_filter.push_sample_pair(l, r);
             if let Some((flux, low_rms, full_rms)) = self.onset.push_sample(l, r, low) {
                 self.push_hop(flux, low_rms, full_rms);
@@ -656,7 +688,11 @@ impl StreamingAnalyzer {
         }
     }
 
-    fn finish(mut self, is_complete: bool) -> TrackAnalysis {
+    fn finish(
+        mut self,
+        is_complete: bool,
+        cancel: &AtomicBool,
+    ) -> Result<TrackAnalysis, AudioError> {
         if !self.at_frame_cap()
             && let Some((flux, low_rms, full_rms)) = self.onset.flush_partial()
         {
@@ -678,6 +714,11 @@ impl StreamingAnalyzer {
 
         let bpm_est = estimate_bpm_and_beats(&self.onset_flux, 0, duration_ms, true);
         let seg = segment_sections(&self.section_full, &self.section_low, duration_ms);
+        let hooks = if is_complete {
+            self.melody.detect(&self.section_full, cancel)?
+        } else {
+            Vec::new()
+        };
         let dynamic_range_db = compute_dynamic_range_db(&self.section_full);
 
         let mut waveform = TrackWaveformMap {
@@ -704,12 +745,13 @@ impl StreamingAnalyzer {
             climax_ms: seg.climax_ms,
             dynamic_range_db,
         };
+        refrain::mark(&mut waveform, &hooks);
         waveform.sanitize();
 
-        TrackAnalysis {
+        Ok(TrackAnalysis {
             waveform,
             vocal_envelope,
-        }
+        })
     }
 }
 
@@ -1012,7 +1054,7 @@ fn segment_sections(
                 intensity,
             }],
             peak_drop_ms: None,
-            climax_ms: Some(duration_ms / 2),
+            climax_ms: None,
         };
     }
 
@@ -1064,6 +1106,9 @@ fn segment_sections(
             .all(|&(kept, _)| idx.abs_diff(kept) >= 40)
         {
             drop_frames.push((idx, score));
+            if drop_frames.len() >= MAX_WAVEFORM_SECTIONS / 3 {
+                break;
+            }
         }
     }
     let peak_drop_ms = drop_frames
@@ -1171,15 +1216,13 @@ fn segment_sections(
             .round()
             .clamp(0.0, 255.0) as u8;
 
-        let starts_at_drop = drop_frames.iter().any(|&(d, _)| d.abs_diff(sf) <= 5);
+        let starts_at_drop = drop_frames.iter().any(|&(d, _)| d == sf);
         let kind = if starts_at_drop && seg_full >= p60 {
             WaveformSectionKind::Drop
         } else if idx == 0 && seg_full < p65 && seg_count > 1 {
             WaveformSectionKind::Intro
         } else if idx + 1 == seg_count && seg_full < p65 && seg_count > 1 {
             WaveformSectionKind::Outro
-        } else if seg_full >= p75 {
-            WaveformSectionKind::Chorus
         } else if idx > 0 && idx + 1 < seg_count && prev_high_energy && seg_full < p45 {
             WaveformSectionKind::Bridge
         } else {
@@ -1206,12 +1249,7 @@ fn segment_sections(
         });
     }
 
-    let climax_ms = best_climax.map(|(_, ms)| ms).or_else(|| {
-        sections
-            .iter()
-            .max_by_key(|s| s.intensity)
-            .map(|s| s.start_ms + (s.end_ms - s.start_ms) / 2)
-    });
+    let climax_ms = best_climax.map(|(_, ms)| ms);
 
     SegmentationResult {
         sections,
@@ -1300,11 +1338,11 @@ fn analyze_stereo_pcm_with_cap(
         }
     }
     check_cancelled(cancel)?;
-    Ok(analyzer.finish(!hit_frame_cap))
+    analyzer.finish(!hit_frame_cap, cancel)
 }
 
 /// Open and sequentially decode a local/cached audio file once, producing both
-/// [`TrackWaveformMap`] and [`VocalEnvelope`] with < 200 KiB working memory.
+/// [`TrackWaveformMap`] and [`VocalEnvelope`] without retaining PCM.
 pub fn analyze_file(
     path: &Path,
     duration_hint_ms: u64,
@@ -1333,8 +1371,11 @@ pub fn analyze_file(
         analyzer.push_interleaved_stereo(&buf[..read]);
     }
     check_cancelled(cancel)?;
-    Ok(analyzer.finish(reached_clean_eof))
+    analyzer.finish(reached_clean_eof, cancel)
 }
+
+#[cfg(test)]
+mod quality_tests;
 
 #[cfg(test)]
 mod tests {

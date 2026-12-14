@@ -14,8 +14,11 @@ use crate::{
     http_client::sized_cover_url,
     i18n::Text,
     icons::{IconName, icon},
+    state::AppStore,
     theme::RytmThemePalette,
 };
+
+use super::recommendations;
 
 const MODES: &[(&str, &str, &str)] = &[
     ("quick_picks", "Quick Picks", "クイックピック"),
@@ -72,6 +75,7 @@ fn fetch_discover(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
         new_artists,
         reroll,
     };
+    let requested_at = app.store.recommendation_generation;
 
     app.run_backend(
         move |backend| async move {
@@ -80,32 +84,63 @@ fn fetch_discover(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
                 .await
                 .map_err(|e| e.to_string()))
         },
-        move |app, outcome, _| {
-            let active = DiscoverFilterSnapshot {
-                mode: app.store.discover_mode.clone(),
-                mood: app.store.discover_mood.clone(),
-                new_artists: app.store.discover_new_artists,
-                reroll: app.store.discover_reroll,
-            };
-            if !is_discover_response_current(
+        move |app, outcome, cx| {
+            let latest_gen = DISCOVER_REQUEST_GEN.load(Ordering::Acquire);
+            if finish_discover(
+                &mut app.store,
                 request_gen,
-                DISCOVER_REQUEST_GEN.load(Ordering::Acquire),
+                latest_gen,
                 &snapshot,
-                &active,
+                requested_at,
+                outcome,
             ) {
-                return;
-            }
-            app.store.discover_loading = false;
-            match outcome {
-                Ok(feed) => app.store.discover = Some(feed),
-                Err(error) => {
-                    app.store.discover = Some(DiscoveryFeed::default());
-                    app.store.toast("error", error);
-                }
+                fetch_discover(app, cx);
             }
         },
         cx,
     );
+}
+
+/// Applies a finished Discover request; answers for superseded filters are dropped. Returns true
+/// when a song was hidden or shown again while it was in flight: the answer may predate that
+/// change, so Discover has to be asked again.
+fn finish_discover(
+    store: &mut AppStore,
+    request_gen: u64,
+    latest_gen: u64,
+    snapshot: &DiscoverFilterSnapshot,
+    requested_at: u64,
+    outcome: Result<DiscoveryFeed, String>,
+) -> bool {
+    let active = DiscoverFilterSnapshot {
+        mode: store.discover_mode.clone(),
+        mood: store.discover_mood.clone(),
+        new_artists: store.discover_new_artists,
+        reroll: store.discover_reroll,
+    };
+    if !is_discover_response_current(request_gen, latest_gen, snapshot, &active) {
+        return false;
+    }
+    if store.recommendation_generation != requested_at {
+        return true;
+    }
+    store.discover_loading = false;
+    let visibility_refresh = store.discover_visibility.refresh;
+    store.discover_visibility.refresh = false;
+    match outcome {
+        Ok(feed) => {
+            store.discover_visibility = Default::default();
+            store.discover = Some(feed);
+        }
+        Err(error) => {
+            if !visibility_refresh || store.discover.is_none() {
+                store.discover = Some(DiscoveryFeed::default());
+                store.discover_visibility = Default::default();
+            }
+            store.toast("error", error);
+        }
+    }
+    false
 }
 
 fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
@@ -193,7 +228,9 @@ pub fn render(
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
     let scale = window.scale_factor();
-    if app.store.discover.is_none() && !app.store.discover_loading {
+    if (app.store.discover.is_none() || app.store.discover_visibility.refresh)
+        && !app.store.discover_loading
+    {
         fetch_discover(app, cx);
     }
 
@@ -212,11 +249,16 @@ pub fn render(
     let radius_sm = px(palette.radius.max(6) as f32);
     let radius_lg = px(palette.radius_large.max(10) as f32);
 
+    let hide_label = recommendations::hide_label(&app.store);
     let loading = app.store.discover_loading;
     let mode = app.store.discover_mode.clone();
     let active_mood = app.store.discover_mood.clone();
     let new_artists = app.store.discover_new_artists;
-    let feed = app.store.discover.clone();
+    let mut feed = app.store.discover.clone();
+    if let Some(feed) = &mut feed {
+        feed.tracks
+            .retain(|item| app.store.discover_visibility.visible(&item.track));
+    }
     let current_id = app
         .store
         .playback
@@ -516,21 +558,53 @@ pub fn render(
                 )
                 .child(
                     div()
-                        .id("discover-retry")
-                        .px_4()
-                        .py_2()
-                        .rounded(radius_sm)
-                        .bg(accent)
-                        .text_color(on_accent)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.store.discover_reroll = app.store.discover_reroll.wrapping_add(1);
-                            fetch_discover(app, cx);
-                            cx.notify();
-                        }))
-                        .child(app.store.t("Reroll Feed", "再生成")),
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("discover-retry")
+                                .px_4()
+                                .py_2()
+                                .rounded(radius_sm)
+                                .bg(accent)
+                                .text_color(on_accent)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.store.discover_reroll =
+                                        app.store.discover_reroll.wrapping_add(1);
+                                    fetch_discover(app, cx);
+                                    cx.notify();
+                                }))
+                                .child(app.store.t("Reroll Feed", "再生成")),
+                        )
+                        .child(
+                            div()
+                                .id("discover-hidden-songs")
+                                .px_4()
+                                .py_2()
+                                .rounded(radius_sm)
+                                .bg(bg_panel)
+                                .border_1()
+                                .border_color(border)
+                                .text_color(fg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(bg_hover))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    recommendations::open_hidden_songs(app, window, cx);
+                                }))
+                                .child(icon(IconName::EyeOff).size(px(13.0)))
+                                .child(app.store.t("Hidden songs", "非表示にした曲")),
+                        ),
                 ),
         );
     }
@@ -631,6 +705,13 @@ pub fn render(
                                 let t_play = item.track.clone();
                                 let t_next = item.track.clone();
                                 let t_queue = item.track.clone();
+                                let hide = recommendations::hide_button(
+                                    ("disc-hide", i),
+                                    &item.track,
+                                    hide_label,
+                                    12.0,
+                                    cx,
+                                );
                                 let reason = item.reason;
                                 let seed_label = item.seed_label;
                                 let is_new = item.is_new_artist;
@@ -779,7 +860,17 @@ pub fn render(
                                                                 icon(IconName::ListPlus)
                                                                     .size(px(12.0)),
                                                             ),
-                                                    ),
+                                                    )
+                                                    .when_some(hide, |chips, hide| {
+                                                        chips.child(
+                                                            hide.w(px(24.0))
+                                                                .h(px(24.0))
+                                                                .rounded(px(5.0))
+                                                                .bg(bg_panel)
+                                                                .text_color(fg_muted)
+                                                                .hover(|s| s.text_color(fg)),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -968,6 +1059,93 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rytm_core::{DiscoveryTrack, WsEvent};
+
+    fn feed(ids: &[&str]) -> DiscoveryFeed {
+        DiscoveryFeed {
+            tracks: ids
+                .iter()
+                .map(|id| DiscoveryTrack {
+                    track: Track {
+                        id: (*id).into(),
+                        title: format!("Song {id}"),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn pick_ids(store: &AppStore) -> Option<Vec<&str>> {
+        let feed = store.discover.as_ref()?;
+        Some(
+            feed.tracks
+                .iter()
+                .filter(|item| store.discover_visibility.visible(&item.track))
+                .map(|item| item.track.id.as_str())
+                .collect(),
+        )
+    }
+
+    fn filters(store: &AppStore) -> DiscoverFilterSnapshot {
+        DiscoverFilterSnapshot {
+            mode: store.discover_mode.clone(),
+            mood: store.discover_mood.clone(),
+            new_artists: store.discover_new_artists,
+            reroll: store.discover_reroll,
+        }
+    }
+
+    #[test]
+    fn a_discover_answer_older_than_a_hide_is_fetched_again_and_superseded_answers_stay_dropped() {
+        let (_runtime, mut store) = recommendations::test_store();
+        let snapshot = filters(&store);
+        store.discover = Some(feed(&["a", "b"]));
+        store.discover_loading = true;
+        let requested_at = store.recommendation_generation;
+        store.apply_ws_event(WsEvent::RecommendationChanged {
+            track: recommendations::hide_target(&feed(&["a"]).tracks[0].track).unwrap(),
+            hidden: true,
+        });
+        assert_eq!(pick_ids(&store), Some(vec!["b"]));
+
+        let stale = || Ok(feed(&["a", "b"]));
+        assert!(!finish_discover(
+            &mut store,
+            1,
+            2,
+            &snapshot,
+            requested_at,
+            stale()
+        ));
+        assert_eq!(pick_ids(&store), Some(vec!["b"]));
+        assert!(store.discover_loading);
+
+        assert!(finish_discover(
+            &mut store,
+            2,
+            2,
+            &snapshot,
+            requested_at,
+            stale()
+        ));
+        assert_eq!(pick_ids(&store), Some(vec!["b"]));
+        assert!(store.discover_loading);
+
+        let current = store.recommendation_generation;
+        assert!(!finish_discover(
+            &mut store,
+            3,
+            3,
+            &snapshot,
+            current,
+            Ok(feed(&["b", "c"]))
+        ));
+        assert_eq!(pick_ids(&store), Some(vec!["b", "c"]));
+        assert!(!store.discover_loading);
+    }
 
     #[test]
     fn rejects_stale_discover_generation_or_mismatched_filter() {

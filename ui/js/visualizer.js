@@ -4,6 +4,8 @@
   const MODES = ["silk", "bars", "vinyl", "prism", "off"];
   const MAX_PARTICLES = 72;
   const MAX_SHOCKWAVES = 8;
+  const SPECTRUM_BANDS = 64;
+  const SILENCE = 0.008;
 
   function clamp01(v) {
     const n = Number(v);
@@ -121,29 +123,6 @@
     ];
   }
 
-  function drawRoundedRect(ctx, x, y, w, h, radii) {
-    if (typeof ctx.roundRect === "function") {
-      ctx.roundRect(x, y, w, h, radii);
-      return;
-    }
-    const rArr = Array.isArray(radii) ? radii : [radii || 0, radii || 0, radii || 0, radii || 0];
-    const maxR = Math.max(0, Math.min(w, h) / 2);
-    const tl = Math.min(maxR, Math.max(0, Number(rArr[0]) || 0));
-    const tr = Math.min(maxR, Math.max(0, Number(rArr[1] ?? tl) || 0));
-    const br = Math.min(maxR, Math.max(0, Number(rArr[2] ?? tl) || 0));
-    const bl = Math.min(maxR, Math.max(0, Number(rArr[3] ?? tr) || 0));
-    ctx.moveTo(x + tl, y);
-    ctx.lineTo(x + w - tr, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + tr);
-    ctx.lineTo(x + w, y + h - br);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
-    ctx.lineTo(x + bl, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - bl);
-    ctx.lineTo(x, y + tl);
-    ctx.quadraticCurveTo(x, y, x + tl, y);
-    ctx.closePath();
-  }
-
   function rgbaFromRgb(rgb, alpha) {
     const a = Math.max(0, Math.min(1, Number(alpha) || 0));
     return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a.toFixed(3)})`;
@@ -153,24 +132,30 @@
     constructor() {
       this.mode = "silk";
       this.canvases = new Map();
-      this.target = new Float32Array(64);
-      this.smooth = new Float32Array(64);
-      this.peaks = new Float32Array(64);
+      this.target = new Float32Array(SPECTRUM_BANDS);
+      this.shortPower = new Float32Array(SPECTRUM_BANDS);
+      this.longPower = new Float32Array(SPECTRUM_BANDS);
+      this.envelope = new Float32Array(SPECTRUM_BANDS);
+      this.onsets = new Float32Array(SPECTRUM_BANDS);
+      this.sustain = new Float32Array(SPECTRUM_BANDS);
+      this.peaks = new Float32Array(SPECTRUM_BANDS);
+      this.lastAudioAt = null;
+      this.spectrumPeak = 0;
+      this.spectrumLevel = 0;
       this.peakLevel = 0;
       this.bassLevel = 0;
       this.midLevel = 0;
       this.trebleLevel = 0;
-      this.prevBass = 0;
-      this.lastBeatAt = 0;
-      this.phase = 0;
+      this.lastBeatAt = -Infinity;
+      this.beatReady = true;
       this.running = false;
       this.raf = null;
       this.rafId = null;
-      this.lastSpectrumAt = 0;
+      this.lastSpectrumAt = -Infinity;
+      this.lastAudibleAt = -Infinity;
       this.accentColor = "#e8b66c";
       this.secondaryColor = "#5fe6b4";
       this.inkColor = "#f3f5f9";
-      this.grooveColor = "rgba(255,255,255,0.16)";
       this.accentRgb = parseRgbComponents(this.accentColor);
       this.secondaryRgb = parseRgbComponents(this.secondaryColor);
       this.inkRgb = parseRgbComponents(this.inkColor);
@@ -199,7 +184,7 @@
       this.haloLastAt = 0;
       this.haloBeatSeen = 0;
       this.haloTrack = null;
-      this.haloIgnoreThrough = 0;
+      this.haloIgnoreThrough = -Infinity;
       this.haloPulsing = false;
       this.haloLastBurst = -Infinity;
       this.haloFeel = { live: false, fx: "dynamic", bass: 0, mid: 0, treble: 0, peak: 0, onBeat: false };
@@ -274,7 +259,6 @@
           this.accentColor = c.accentLuminous || c.accent || this.accentColor;
           this.secondaryColor = c.accentSecondary || c.secondary || this.secondaryColor;
           this.inkColor = c.textPrimary || c.text || this.inkColor;
-          this.grooveColor = c.borderStrong || c.border || this.grooveColor;
           this.applyResolvedPalette();
           return;
         } catch (_) {}
@@ -289,8 +273,6 @@
       this.secondaryColor = getComputedStyle(probe).color || "#5fe6b4";
       probe.style.color = "var(--text-primary)";
       this.inkColor = getComputedStyle(probe).color || "#f3f5f9";
-      probe.style.color = "var(--border-strong)";
-      this.grooveColor = getComputedStyle(probe).color || "rgba(255,255,255,0.16)";
       probe.remove();
       this.applyResolvedPalette();
     }
@@ -354,7 +336,7 @@
       if (prev && prev.canvas && prev.canvas !== canvas && this.resizeObserver) {
         try { this.resizeObserver.unobserve(prev.canvas); } catch (_) {}
       }
-      this.canvases.set(id, { canvas, modeOverride: options.modeOverride || null });
+      this.canvases.set(id, { canvas, modeOverride: options.modeOverride || null, painted: true });
       if (this.resizeObserver) {
         try { this.resizeObserver.observe(canvas); } catch (_) {}
       }
@@ -382,16 +364,67 @@
       }
     }
 
+    browserSpectrum(analyser, sampleRate) {
+      analyser.fftSize = sampleRate > 64000 ? 4096 : 2048;
+      analyser.minDecibels = -90;
+      analyser.maxDecibels = -12;
+      analyser.smoothingTimeConstant = 0;
+      const bins = new Uint8Array(analyser.frequencyBinCount);
+      const binHz = sampleRate / analyser.fftSize;
+      const last = bins.length - 1;
+      const edges = Array.from({ length: SPECTRUM_BANDS + 1 }, (_, i) =>
+        20 * Math.pow(1000, i / SPECTRUM_BANDS) / binHz);
+      const ranges = edges.slice(0, -1).map((lo, i) => {
+        const hi = Math.min(last, edges[i + 1]);
+        const center = Math.max(1, Math.min(last, Math.sqrt(lo * hi)));
+        return { lo: Math.max(1, Math.ceil(lo)), hi: Math.floor(hi), center };
+      });
+      const bands = new Array(SPECTRUM_BANDS).fill(0);
+      const frame = { bands, peak: 0, position_ms: 0 };
+      let lastVolume = 1;
+      return (positionMs, volume = 1) => {
+        frame.position_ms = positionMs;
+        frame.peak = 0;
+        if (!(volume > 0)) {
+          bands.fill(0);
+          return frame;
+        }
+        if (lastVolume !== volume) {
+          const offset = 20 * Math.log10(Math.max(0.001, Math.min(1, volume)));
+          analyser.minDecibels = -90 + offset;
+          analyser.maxDecibels = -12 + offset;
+          lastVolume = volume;
+        }
+        analyser.getByteFrequencyData(bins);
+        for (let i = 0; i < SPECTRUM_BANDS; i++) {
+          const { lo, hi, center } = ranges[i];
+          let strongest = 0;
+          if (lo > hi && lo <= last) {
+            const j = Math.floor(center);
+            strongest = bins[j] + (bins[Math.min(last, j + 1)] - bins[j]) * (center - j);
+          } else {
+            for (let j = lo; j <= hi; j++) strongest = Math.max(strongest, bins[j]);
+          }
+          bands[i] = (strongest / 255) ** 2;
+          frame.peak = Math.max(frame.peak, bands[i]);
+        }
+        return frame;
+      };
+    }
+
     pushSpectrum(payload) {
       if (!payload || !Array.isArray(payload.bands)) return;
-      const len = Math.min(64, payload.bands.length);
-      for (let i = 0; i < len; i++) {
-        this.target[i] = clamp01(payload.bands[i]);
+      this.spectrumPeak = clamp01(payload.peak);
+      let max = this.spectrumPeak;
+      for (let i = 0; i < SPECTRUM_BANDS; i++) {
+        const value = clamp01(payload.bands[i]);
+        this.target[i] = value;
+        max = Math.max(max, value);
       }
-      this.peakLevel = clamp01(payload.peak);
       this.lastSpectrumAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-      if (this.hasVisibleCanvas()) {
-        this.ensureRunning();
+      if (max > SILENCE) {
+        this.lastAudibleAt = this.lastSpectrumAt;
+        if (!this.running && this.hasVisibleCanvas()) this.ensureRunning();
       }
     }
 
@@ -438,7 +471,7 @@
     spawnParticleBurst(count, strength) {
       let spawned = 0;
       for (let i = 0; i < this.particles.length && spawned < count; i++) {
-        const p = this.particles[(i + Math.floor(this.phase * 17)) % this.particles.length];
+        const p = this.particles[i];
         if (p.life < 0.72) continue;
         p.x = 0.25 + Math.random() * 0.5;
         p.y = 0.35 + Math.random() * 0.35;
@@ -455,70 +488,96 @@
     }
 
     updateAudioState(now) {
-      if (now - this.lastSpectrumAt > 400) {
-        for (let i = 0; i < 64; i++) {
-          const decayed = this.target[i] * 0.86;
-          this.target[i] = decayed < 0.002 ? 0 : decayed;
+      const frameMs = now - (this.lastAudioAt ?? now - 1000 / 60);
+      this.lastAudioAt = now;
+      const fresh = now - this.lastSpectrumAt < 250;
+      if (frameMs > 1000) {
+        this.shortPower.fill(0);
+        this.longPower.fill(0);
+        this.peaks.fill(0);
+        this.peakLevel = 0;
+        this.beatReady = true;
+        for (const wave of this.shockwaves) wave.active = false;
+      }
+      const dt = Math.min(100, frameMs);
+      const attack = 1 - Math.exp(-dt / 28);
+      const release = 1 - Math.exp(-dt / 135);
+      const integrate = 1 - Math.exp(-dt / 550);
+      const fall = Math.exp(-dt / 210);
+      let bassPower = 0;
+      let midPower = 0;
+      let treblePower = 0;
+      let bassOnset = 0;
+      let strongest = 0;
+
+      for (let i = 0; i < SPECTRUM_BANDS; i++) {
+        const sample = fresh ? this.target[i] : 0;
+        const power = sample * sample;
+        const short = this.shortPower[i];
+        const next = short + (power - short) * (power > short ? attack : release);
+        const long = this.longPower[i] + (power - this.longPower[i]) * integrate;
+        const level = Math.sqrt(next);
+        const sustain = Math.sqrt(long);
+        const onset = Math.max(0, level - sustain);
+        this.shortPower[i] = next;
+        this.longPower[i] = long;
+        this.envelope[i] = level;
+        this.sustain[i] = sustain;
+        this.onsets[i] = onset;
+        this.peaks[i] = Math.max(level, this.peaks[i] * fall);
+        strongest = Math.max(strongest, level);
+
+        if (i < 20) {
+          bassPower += next;
+          bassOnset += onset * onset;
+        } else if (i < 46) {
+          midPower += next;
+        } else {
+          treblePower += next;
         }
-        const decayedPeak = this.peakLevel * 0.86;
-        this.peakLevel = decayedPeak < 0.002 ? 0 : decayedPeak;
       }
 
-      for (let i = 0; i < 64; i++) {
-        const t = this.target[i];
-        const cur = this.smooth[i];
-        const coeff = t > cur ? 0.38 : 0.14;
-        const next = cur + (t - cur) * coeff;
-        this.smooth[i] = next;
-        this.peaks[i] = Math.max(next, this.peaks[i] - 0.007);
-      }
+      const bass = this.bassLevel = Math.sqrt(bassPower / 20);
+      this.midLevel = Math.sqrt(midPower / 26);
+      this.trebleLevel = Math.sqrt(treblePower / 18);
+      const peakTarget = fresh ? this.spectrumPeak : 0;
+      this.peakLevel += (peakTarget - this.peakLevel) * (peakTarget > this.peakLevel ? attack : release);
 
-      let bassSum = 0;
-      for (let i = 0; i < 8; i++) bassSum += this.smooth[i];
-      let midSum = 0;
-      for (let i = 8; i < 28; i++) midSum += this.smooth[i];
-      let trebleSum = 0;
-      for (let i = 28; i < 64; i++) trebleSum += this.smooth[i];
-
-      const bass = bassSum / 8;
-      const mid = midSum / 20;
-      const treble = trebleSum / 36;
-      const beatDelta = bass - this.prevBass;
-      this.prevBass = bass;
-      this.bassLevel = bass;
-      this.midLevel = mid;
-      this.trebleLevel = treble;
-      this.phase += 0.024 + bass * 0.048 + mid * 0.022;
-
-      if (beatDelta > 0.068 && bass > 0.22 && now - this.lastBeatAt > 125) {
+      const onset = Math.sqrt(bassOnset / 20);
+      if (onset < 0.035) this.beatReady = true;
+      if (this.beatReady && onset > 0.07 && now - this.lastBeatAt > 160) {
+        this.beatReady = false;
         this.lastBeatAt = now;
-        this.spawnShockwave(0.45 + bass * 0.55);
+        this.spawnShockwave(clamp01(onset * 3));
         this.spawnParticleBurst(6, bass);
       }
 
-      for (let i = 0; i < this.shockwaves.length; i++) {
-        const sw = this.shockwaves[i];
-        if (!sw.active) continue;
-        sw.progress += 0.024 + bass * 0.015;
-        if (sw.progress >= 1) sw.active = false;
+      for (const wave of this.shockwaves) {
+        if (!wave.active) continue;
+        wave.progress += dt / 680;
+        if (wave.progress >= 1) wave.active = false;
       }
 
-      const driftBoost = 1 + bass * 2.2;
-      for (let i = 0; i < this.particles.length; i++) {
-        const p = this.particles[i];
-        p.x += p.vx * driftBoost;
-        p.y += p.vy * driftBoost;
-        p.life += 0.011;
-        if (p.life >= p.maxLife || p.y < -0.05 || p.x < -0.05 || p.x > 1.05) {
-          p.x = Math.random();
-          p.y = 0.68 + Math.random() * 0.34;
-          p.vx = (Math.random() - 0.5) * 0.0014;
-          p.vy = -(0.001 + Math.random() * 0.0022);
-          p.size = 1.4 + Math.random() * 2.5;
-          p.life = 0;
-          p.maxLife = 0.8 + Math.random() * 0.5;
+      if (strongest > SILENCE) {
+        const step = dt / (1000 / 60);
+        const drift = (1 + bass * 2.2) * step;
+        for (const p of this.particles) {
+          p.x += p.vx * drift;
+          p.y += p.vy * drift;
+          p.life += 0.011 * step;
+          if (p.life >= p.maxLife || p.y < -0.05 || p.x < -0.05 || p.x > 1.05) {
+            p.x = Math.random();
+            p.y = 0.68 + Math.random() * 0.34;
+            p.vx = (Math.random() - 0.5) * 0.0014;
+            p.vy = -(0.001 + Math.random() * 0.0022);
+            p.size = 1.4 + Math.random() * 2.5;
+            p.life = 0;
+            p.maxLife = 0.8 + Math.random() * 0.5;
+          }
         }
       }
+      this.spectrumLevel = strongest;
+      return strongest > SILENCE || this.shockwaves.some((wave) => wave.active);
     }
 
     readFxMode(wave) {
@@ -552,7 +611,7 @@
       shape.y = box.top - item.rect.top;
       shape.w = box.width;
       shape.h = box.height;
-      shape.r = item.activeMode === "vinyl" ? Math.min(box.width, box.height) / 2 : RYTM.coverHalo.TUNING.cornerPx;
+      shape.r = item.activeMode === "vinyl" ? Math.min(box.width, box.height) / 2 : (RYTM.coverHalo?.TUNING?.cornerPx ?? 0);
       shape.room = Math.min(shape.x, item.rect.width - shape.x - shape.w);
       item.shape = shape;
       return shape;
@@ -595,15 +654,16 @@
       const energy = mapped ? clamp01((wave.energy || 0) / scale) : 0;
       const pulse = mapped && energy > 0.02 ? clamp01((wave.beat || 0) / scale) : 0;
       feel.fx = fx;
-      feel.bass = Math.max(fft ? this.bassLevel : 0, pulse * Math.min(1, energy * 3));
+      const bass = fft ? this.bassLevel : 0;
+      feel.bass = Math.max(bass, pulse * Math.min(1, energy * 3));
       feel.mid = fft ? this.midLevel : 0;
       feel.treble = fft ? this.trebleLevel : 0;
       feel.peak = Math.max(fft ? this.peakLevel : 0, energy);
       feel.live = Math.max(feel.peak, feel.bass, feel.mid, feel.treble) > 0.012;
-      const attack = Math.max(pulse, fft ? Math.min(this.peakLevel * 4, this.bassLevel * 15) : 0);
+      const attack = Math.max(pulse, fft ? Math.min(this.peakLevel * 4, bass * 15) : 0);
       const rising = !this.haloPulsing && attack >= 0.24;
       this.haloPulsing = rising || (this.haloPulsing && attack > 0.11);
-      feel.onBeat = (rising || (fft && this.lastBeatAt !== this.haloBeatSeen))
+      feel.onBeat = (rising || (bass > 0.22 && this.lastBeatAt !== this.haloBeatSeen))
         && now - this.haloLastBurst >= 180;
       if (feel.onBeat) this.haloLastBurst = now;
       this.haloBeatSeen = this.lastBeatAt;
@@ -643,7 +703,7 @@
       }
 
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      this.updateAudioState(now);
+      const spectrumVisible = this.updateAudioState(now);
 
       let haloTarget = null;
       try {
@@ -654,9 +714,15 @@
       }
 
       let frameHadError = false;
+      const wave = window.__rytmWaveformState;
+      const mappedPlayback = wave?.playing && wave.map;
+      const shouldPaint = spectrumVisible || this.peakLevel > SILENCE
+        || now - this.lastAudibleAt < 2500 || mappedPlayback || this.coverHalo?.alive > 0;
       for (const item of visibleEntries) {
-        const { canvas, activeMode, rect } = item;
+        const { canvas, activeMode, rect, entry } = item;
         if (rect.width < 8 || rect.height < 8) continue;
+        if (!shouldPaint && !entry.painted) continue;
+        entry.painted = Boolean(shouldPaint);
 
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const w = Math.round(rect.width * dpr);
@@ -674,10 +740,15 @@
           ctx.scale(dpr, dpr);
           ctx.clearRect(0, 0, rect.width, rect.height);
 
-          if (activeMode === "silk") this.drawAurora(ctx, rect.width, rect.height, compact);
-          else if (activeMode === "bars") this.drawNeonBars(ctx, rect.width, rect.height, compact);
-          else if (activeMode === "vinyl") this.drawRadialCorona(ctx, rect.width, rect.height, compact, this.stageCoverShape(item));
-          else if (activeMode === "prism") this.drawPrism(ctx, rect.width, rect.height, compact);
+          if (spectrumVisible) {
+            const cover = this.stageCoverShape(item);
+            if (cover?.room >= 28 && activeMode !== "vinyl") {
+              this.drawCoverSpectrum(ctx, rect.width, rect.height, activeMode, cover);
+            } else if (activeMode === "silk") this.drawAurora(ctx, rect.width, rect.height, compact);
+            else if (activeMode === "bars") this.drawNeonBars(ctx, rect.width, rect.height, compact);
+            else if (activeMode === "vinyl") this.drawRadialCorona(ctx, rect.width, rect.height, compact, cover);
+            else if (activeMode === "prism") this.drawPrism(ctx, rect.width, rect.height, compact);
+          }
 
           if (item === haloTarget) {
             try {
@@ -703,22 +774,15 @@
         this.consecutiveErrors = 0;
       }
 
+      const watchesCover = visibleEntries.some((item) => this.findCover(item.entry));
+      if (!shouldPaint && !watchesCover) {
+        this.stopLoop();
+        return;
+      }
       if (this.running) {
         this.raf = requestAnimationFrame(this.tick);
         this.rafId = this.raf;
       }
-    }
-
-    drawAmbientGlowOrb(ctx, cx, cy, r, rgb, alpha) {
-      if (r <= 1 || alpha <= 0.004) return;
-      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-      g.addColorStop(0, rgbaFromRgb(rgb, alpha));
-      g.addColorStop(0.55, rgbaFromRgb(rgb, alpha * 0.36));
-      g.addColorStop(1, rgbaFromRgb(rgb, 0));
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.fill();
     }
 
     drawShockwaves(ctx, cx, cy, maxR, compact) {
@@ -741,13 +805,13 @@
     }
 
     drawBokehParticles(ctx, w, h, compact, intensity) {
-      if (compact) return;
+      if (compact || intensity <= SILENCE) return;
       ctx.save();
       ctx.globalCompositeOperation = "lighter";
       for (let i = 0; i < this.particles.length; i++) {
         const p = this.particles[i];
         const fade = Math.sin(Math.min(1, p.life / p.maxLife) * Math.PI);
-        const alpha = fade * (0.18 + intensity * 0.55);
+        const alpha = fade * Math.min(0.75, intensity * 1.6);
         if (alpha <= 0.02) continue;
         const rgb = p.kind === 0 ? this.accentRgb : (p.kind === 1 ? this.secondaryRgb : this.inkRgb);
         const px = p.x * w;
@@ -761,321 +825,241 @@
       ctx.restore();
     }
 
-    drawAurora(ctx, w, h, compact) {
-      const bass = this.bassLevel;
-      const mid = this.midLevel;
-      const baseDim = Math.max(w, h);
-      const midY = compact ? h * 0.52 : h * 0.45;
-
-      ctx.save();
+    drawCoverSpectrum(ctx, w, h, mode, cover) {
+      const reach = Math.min(cover.room - 17, cover.w * 0.55);
+      const span = cover.h - 8;
+      const bottom = cover.y + cover.h - 4;
+      const gradient = ctx.createLinearGradient(0, bottom, 0, bottom - span);
+      gradient.addColorStop(0, this.accentColor);
+      gradient.addColorStop(0.52, this.secondaryColor);
+      gradient.addColorStop(1, this.inkColor);
       ctx.globalCompositeOperation = "lighter";
+      ctx.lineJoin = "round";
+      const strength = clamp01(this.spectrumLevel * 2.6);
 
-      if (!compact) {
-        const orb1X = w * (0.34 + Math.sin(this.phase * 0.35) * 0.14);
-        const orb1Y = h * (0.38 + Math.cos(this.phase * 0.28) * 0.1);
-        const orb2X = w * (0.68 + Math.cos(this.phase * 0.31) * 0.14);
-        const orb2Y = h * (0.56 + Math.sin(this.phase * 0.26) * 0.1);
-        const orb3X = w * 0.5;
-        const orb3Y = h * 0.44;
-        this.drawAmbientGlowOrb(ctx, orb1X, orb1Y, baseDim * (0.36 + bass * 0.22), this.accentRgb, 0.28 + bass * 0.3);
-        this.drawAmbientGlowOrb(ctx, orb2X, orb2Y, baseDim * (0.34 + mid * 0.2), this.secondaryRgb, 0.24 + mid * 0.26);
-        this.drawAmbientGlowOrb(ctx, orb3X, orb3Y, baseDim * (0.28 + this.peakLevel * 0.18), this.accentRgb, 0.14 + this.peakLevel * 0.22);
+      for (let side = -1; side <= 1; side += 2) {
+        const base = side < 0 ? cover.x - 9 : cover.x + cover.w + 9;
+        if (mode === "silk") {
+          for (let pass = 0; pass < 2; pass++) {
+            const levels = pass === 0 ? this.shortPower : this.longPower;
+            let lastX = base;
+            let lastY = bottom;
+            ctx.beginPath();
+            for (let i = 0; i < SPECTRUM_BANDS; i++) {
+              let power = 0;
+              for (let j = Math.max(0, i - 4); j <= Math.min(SPECTRUM_BANDS - 1, i + 4); j++) {
+                power += (5 - Math.abs(j - i)) * levels[j];
+              }
+              const level = Math.sqrt(power / 25);
+              const swell = pass === 0 ? 1.44 * level + this.onsets[i] * 0.18 : 0.84 * level;
+              const x = base + side * reach * clamp01(swell);
+              const y = bottom - span * i / (SPECTRUM_BANDS - 1);
+              if (i === 0) ctx.moveTo(x, y);
+              else ctx.quadraticCurveTo(lastX, lastY, (lastX + x) / 2, (lastY + y) / 2);
+              lastX = x;
+              lastY = y;
+            }
+            ctx.lineTo(lastX, lastY);
+            ctx.strokeStyle = gradient;
+            ctx.globalAlpha = (pass === 0 ? 0.88 : 0.54) * strength;
+            ctx.lineWidth = pass === 0 ? 2 : 1;
+            ctx.stroke();
+            ctx.lineTo(base, bottom - span);
+            ctx.lineTo(base, bottom);
+            ctx.closePath();
+            ctx.fillStyle = gradient;
+            ctx.globalAlpha = (pass === 0 ? 0.22 : 0.13) * strength;
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+          continue;
+        }
+
+        const group = mode === "bars" ? 2 : 4;
+        const step = span * group / SPECTRUM_BANDS;
+        for (let from = 0; from < SPECTRUM_BANDS; from += group) {
+          let power = 0;
+          let sustain = 0;
+          let peak = 0;
+          let onset = 0;
+          for (let j = from; j < from + group; j++) {
+            power += this.shortPower[j];
+            sustain += this.longPower[j];
+            peak = Math.max(peak, this.peaks[j]);
+            onset = Math.max(onset, this.onsets[j]);
+          }
+          const level = Math.sqrt(power / group);
+          const y = bottom - step * (from / group + 0.5);
+          if (mode === "bars") {
+            if (peak <= SILENCE) continue;
+            const width = reach * clamp01(level + 0.35 * onset);
+            const cap = reach * Math.min(1, Math.max(peak, width / reach));
+            ctx.fillStyle = gradient;
+            ctx.fillRect(base + Math.min(0, side * width), y - step * 0.33, width, step * 0.66);
+            ctx.fillStyle = rgbaFromRgb(this.inkRgb, 0.45 + 0.55 * clamp01(onset * 2));
+            ctx.fillRect(base + side * cap - 1, y - step * 0.33, 2, step * 0.66);
+          } else if (level > SILENCE) {
+            const rgb = from < 20 ? this.accentRgb : from < 46 ? this.secondaryRgb : this.inkRgb;
+            const tip = base + side * reach * clamp01(1.42 * level + 0.85 * onset);
+            const ridge = base + side * reach * 0.45 * Math.min(level, Math.sqrt(sustain / group));
+            ctx.beginPath();
+            ctx.moveTo(base, y + step * 0.52);
+            ctx.lineTo(tip, y);
+            ctx.lineTo(base, y - step * 0.52);
+            ctx.lineTo(ridge, y);
+            ctx.closePath();
+            ctx.fillStyle = rgbaFromRgb(rgb, Math.min(0.88, level + 0.15 + onset));
+            ctx.fill();
+            ctx.strokeStyle = rgbaFromRgb(rgb, Math.min(1, 0.42 + level + onset));
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+          }
+        }
       }
+      this.drawShockwaves(ctx, cover.x + cover.w / 2, cover.y + cover.h / 2, Math.min(w, h) * 0.48, false);
+      this.drawBokehParticles(ctx, w, h, false, Math.max(this.bassLevel, this.midLevel, this.trebleLevel));
+    }
 
-      const layers = [
-        { rgb: this.accentRgb, yBias: 0, amp: compact ? 0.38 : 0.28, speed: 1.0, offset: 0, width: compact ? 2.4 : 4.2, alpha: 0.72 },
-        { rgb: this.secondaryRgb, yBias: compact ? 2 : 16, amp: compact ? 0.32 : 0.24, speed: 1.32, offset: 1.7, width: compact ? 1.8 : 3.2, alpha: 0.6 },
-        { rgb: this.accentRgb, yBias: compact ? -2 : -18, amp: compact ? 0.24 : 0.2, speed: 0.78, offset: 3.2, width: compact ? 1.4 : 2.4, alpha: 0.44 },
-        { rgb: this.inkRgb, yBias: 0, amp: compact ? 0.18 : 0.16, speed: 1.65, offset: 4.4, width: compact ? 1.0 : 1.6, alpha: 0.28 + this.trebleLevel * 0.25 }
-      ];
+    drawAurora(ctx, w, h, compact) {
+      const center = h * (compact ? 0.52 : 0.46);
+      const amp = h * (compact ? 0.44 : 0.38);
+      const strength = clamp01(this.spectrumLevel * 2.6);
+      ctx.globalCompositeOperation = "lighter";
+      const body = ctx.createLinearGradient(0, center - amp, 0, center + amp);
+      body.addColorStop(0, rgbaFromRgb(this.accentRgb, 0.45 * strength));
+      body.addColorStop(0.55, rgbaFromRgb(this.secondaryRgb, 0.2 * strength));
+      body.addColorStop(1, rgbaFromRgb(this.secondaryRgb, 0));
 
-      const pts = 56;
-      layers.forEach((layer, li) => {
-        const yCoords = new Array(pts + 1);
-        for (let i = 0; i <= pts; i++) {
-          const norm = i / pts;
-          const bIdx = Math.min(63, Math.floor(norm * 48));
-          const energy = this.smooth[bIdx] || 0.03;
-          const env = 0.28 + 0.72 * Math.sin(norm * Math.PI);
-          const wave = Math.sin(norm * 7.5 + this.phase * layer.speed + layer.offset) * (0.12 + energy * 1.15);
-          const harm = Math.cos(norm * 15 - this.phase * 1.35 + li * 1.2) * (0.04 + energy * 0.45);
-          yCoords[i] = midY + layer.yBias + (wave + harm) * h * layer.amp * env;
-        }
+      ctx.beginPath();
+      for (let i = 0; i < SPECTRUM_BANDS; i++) {
+        const x = w * i / (SPECTRUM_BANDS - 1);
+        const y = center - amp * (this.envelope[i] + this.onsets[i] * 0.4);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = rgbaFromRgb(this.accentRgb, 0.88 * strength);
+      ctx.lineWidth = compact ? 1.5 : 2.5;
+      ctx.stroke();
+      ctx.lineTo(w, center);
+      ctx.lineTo(0, center);
+      ctx.closePath();
+      ctx.fillStyle = body;
+      ctx.fill();
 
-        ctx.beginPath();
-        ctx.moveTo(0, yCoords[0]);
-        for (let i = 1; i < pts; i++) {
-          const xc = ((i + 0.5) / pts) * w;
-          const yc = (yCoords[i] + yCoords[i + 1]) * 0.5;
-          ctx.quadraticCurveTo((i / pts) * w, yCoords[i], xc, yc);
-        }
-        ctx.lineTo(w, yCoords[pts]);
-
-        // Soft outer bloom + sharp core trace
-        ctx.strokeStyle = rgbaFromRgb(layer.rgb, layer.alpha * 0.34);
-        ctx.lineWidth = layer.width * 3.1;
-        ctx.lineCap = "round";
-        ctx.stroke();
-
-        ctx.strokeStyle = rgbaFromRgb(layer.rgb, layer.alpha);
-        ctx.lineWidth = layer.width;
-        ctx.stroke();
-
-        if (!compact && li < 2) {
-          ctx.lineTo(w, h);
-          ctx.lineTo(0, h);
-          ctx.closePath();
-          const grad = ctx.createLinearGradient(0, midY - h * 0.25, 0, h);
-          grad.addColorStop(0, rgbaFromRgb(layer.rgb, 0.14 + bass * 0.14));
-          grad.addColorStop(1, rgbaFromRgb(layer.rgb, 0));
-          ctx.fillStyle = grad;
-          ctx.fill();
-        }
-      });
-
-      this.drawShockwaves(ctx, w * 0.5, midY, baseDim * 0.48, compact);
-      ctx.restore();
-      this.drawBokehParticles(ctx, w, h, compact, 0.3 + bass * 0.7);
+      ctx.beginPath();
+      for (let i = 0; i < SPECTRUM_BANDS; i++) {
+        const x = w * i / (SPECTRUM_BANDS - 1);
+        const y = center + amp * Math.min(this.sustain[i], this.envelope[i] * 1.5);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = rgbaFromRgb(this.secondaryRgb, 0.66 * strength);
+      ctx.lineWidth = compact ? 1 : 2;
+      ctx.stroke();
+      this.drawShockwaves(ctx, w * 0.5, center, Math.max(w, h) * 0.48, compact);
+      this.drawBokehParticles(ctx, w, h, compact, Math.max(this.bassLevel, this.midLevel, this.trebleLevel));
     }
 
     drawNeonBars(ctx, w, h, compact) {
-      const bass = this.bassLevel;
-      const count = compact ? (w < 240 ? 28 : 44) : 48;
-      const gap = compact ? 2.5 : Math.max(3, Math.round(w * 0.008));
-      const padX = compact ? 0 : 12;
-      const usableW = Math.max(40, w - padX * 2);
-      const barW = Math.max(3, (usableW - gap * (count - 1)) / count);
-      const horizonY = compact ? h - 4 : h * 0.67;
-      const maxBarH = compact ? h - 10 : h * 0.56;
-
-      if (!compact) {
-        ctx.save();
-        ctx.globalCompositeOperation = "lighter";
-        this.drawAmbientGlowOrb(ctx, w * 0.5, h * 0.42, Math.max(w, h) * (0.34 + bass * 0.22), this.accentRgb, 0.22 + bass * 0.26);
-        this.drawShockwaves(ctx, w * 0.5, h * 0.42, Math.min(w, h) * 0.48, false);
-        ctx.restore();
-      }
-
-      const barGrad = ctx.createLinearGradient(0, horizonY - maxBarH, 0, horizonY);
-      barGrad.addColorStop(0, "rgba(255,255,255,0.96)");
-      barGrad.addColorStop(0.28, this.accentColor);
-      barGrad.addColorStop(1, this.secondaryColor);
-
-      ctx.save();
-      if (!compact) {
-        ctx.shadowColor = this.accentColor; // unslop-anything-ignore glow-shadow
-        ctx.shadowBlur = 12 + bass * 10;
-      }
+      const count = Math.max(4, Math.min(SPECTRUM_BANDS, Math.floor(w / (compact ? 4 : 6))));
+      const step = w / count;
+      const barW = step * 0.66;
+      const baseline = h * (compact ? 0.91 : 0.72);
+      const amp = baseline * 0.85;
+      const gradient = ctx.createLinearGradient(0, baseline - amp, 0, baseline);
+      gradient.addColorStop(0, this.inkColor);
+      gradient.addColorStop(0.3, this.accentColor);
+      gradient.addColorStop(1, this.secondaryColor);
 
       for (let i = 0; i < count; i++) {
-        const distNorm = compact ? i / Math.max(1, count - 1) : Math.abs((i / Math.max(1, count - 1)) * 2 - 1);
-        const idx = Math.min(63, Math.floor(distNorm * 54));
-        const val = this.smooth[idx];
-        const peak = this.peaks[idx];
-        const barH = Math.max(compact ? 3 : 6, val * maxBarH);
-        const x = padX + i * (barW + gap);
-        const y = horizonY - barH;
-
-        ctx.fillStyle = barGrad;
-        ctx.globalAlpha = 0.86;
-        ctx.beginPath();
-        drawRoundedRect(ctx, x, y, barW, barH, [4, 4, 2, 2]);
-        ctx.fill();
-
-        const capY = Math.max(4, horizonY - peak * maxBarH - 4);
-        ctx.fillStyle = rgbaFromRgb(this.inkRgb, 0.82);
-        ctx.fillRect(x, capY, barW, compact ? 2 : 2.5);
-      }
-      ctx.restore();
-
-      if (!compact) {
-        ctx.save();
-        const reflHMax = h - horizonY - 8;
-        const reflGrad = ctx.createLinearGradient(0, horizonY, 0, h);
-        reflGrad.addColorStop(0, rgbaFromRgb(this.secondaryRgb, 0.34));
-        reflGrad.addColorStop(1, rgbaFromRgb(this.secondaryRgb, 0));
-        ctx.fillStyle = reflGrad;
-        for (let i = 0; i < count; i++) {
-          const distNorm = Math.abs((i / Math.max(1, count - 1)) * 2 - 1);
-          const idx = Math.min(63, Math.floor(distNorm * 54));
-          const val = this.smooth[idx];
-          const rH = Math.min(reflHMax, val * maxBarH * 0.42);
-          const x = padX + i * (barW + gap);
-          ctx.beginPath();
-          drawRoundedRect(ctx, x, horizonY + 3, barW, Math.max(2, rH), [1, 1, 3, 3]);
-          ctx.fill();
+        const start = Math.floor(i * SPECTRUM_BANDS / count);
+        const end = Math.floor((i + 1) * SPECTRUM_BANDS / count);
+        let power = 0;
+        let peak = 0;
+        let onset = 0;
+        for (let j = start; j < end; j++) {
+          power += this.shortPower[j];
+          peak = Math.max(peak, this.peaks[j]);
+          onset = Math.max(onset, this.onsets[j]);
         }
-        ctx.strokeStyle = rgbaFromRgb(this.inkRgb, 0.18 + bass * 0.24);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(padX, horizonY + 1);
-        ctx.lineTo(w - padX, horizonY + 1);
-        ctx.stroke();
-        ctx.restore();
-        this.drawBokehParticles(ctx, w, h, false, 0.28 + bass * 0.72);
+        if (peak <= SILENCE) continue;
+        const height = Math.sqrt(power / (end - start)) * amp;
+        const x = i * step + (step - barW) / 2;
+        ctx.fillStyle = gradient;
+        ctx.fillRect(x, baseline - height, barW, height);
+        ctx.fillStyle = rgbaFromRgb(this.inkRgb, 0.48 + 0.52 * clamp01(onset * 2));
+        ctx.fillRect(x, baseline - peak * amp - 2, barW, 2);
       }
+      this.drawShockwaves(ctx, w * 0.5, baseline * 0.7, Math.min(w, h) * 0.48, compact);
+      this.drawBokehParticles(ctx, w, h, compact, Math.max(this.bassLevel, this.midLevel, this.trebleLevel));
     }
 
     drawRadialCorona(ctx, w, h, compact, cover) {
-      const cx = cover ? cover.x + cover.w / 2 : w * 0.5;
-      const cy = cover ? cover.y + cover.h / 2 : h * (compact ? 0.5 : 0.43);
-      const bass = this.bassLevel;
-      const maxR = cover ? Math.min(cx, cy, w - cx, h - cy) * 0.92 : Math.min(w, h) * (compact ? 0.46 : 0.47);
-      const baseR = cover ? cover.r + 2 : compact ? maxR * 0.44 : Math.min(136, maxR * 0.46);
-
-      ctx.save();
+      const cx = cover ? cover.x + cover.w / 2 : w / 2;
+      const cy = cover ? cover.y + cover.h / 2 : h / 2;
+      const outerRadius = Math.min(cx, cy, w - cx, h - cy) * 0.93;
+      const baseRadius = cover ? cover.r + 7 : outerRadius * 0.4;
+      const span = Math.max(0, outerRadius - baseRadius);
       ctx.globalCompositeOperation = "lighter";
-
-      if (!compact) {
-        this.drawAmbientGlowOrb(ctx, cx, cy, maxR * (0.95 + bass * 0.35), this.accentRgb, 0.3 + bass * 0.32);
-        this.drawAmbientGlowOrb(ctx, cx, cy, maxR * (0.65 + this.midLevel * 0.25), this.secondaryRgb, 0.2 + this.midLevel * 0.25);
-        this.drawShockwaves(ctx, cx, cy, maxR * 1.1, false);
-      }
-
-      // Subtle inner turntable rings
-      ctx.strokeStyle = this.grooveColor;
-      ctx.lineWidth = 1;
-      for (let r = baseR * 0.55; !cover && r <= baseR; r += compact ? 5 : 9) {
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      if (!compact) {
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(this.phase * 0.16);
-        ctx.setLineDash([16, 12]);
-        ctx.strokeStyle = rgbaFromRgb(this.secondaryRgb, 0.35 + this.midLevel * 0.4);
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(0, 0, baseR + 12 + bass * 8, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      const rays = compact ? 64 : 96;
-      const span = Math.max(12, maxR - baseR);
       ctx.lineCap = "round";
+      const rays = compact ? SPECTRUM_BANDS : 96;
       for (let i = 0; i < rays; i++) {
-        const symIdx = Math.floor(((i % (rays / 2)) / (rays / 2)) * 56);
-        const val = this.smooth[Math.min(63, symIdx)];
-        const angle = (i / rays) * Math.PI * 2 + this.phase * 0.18;
+        const bin = Math.floor(i * SPECTRUM_BANDS / rays);
+        const level = this.envelope[bin];
+        if (level <= SILENCE || span <= 0) continue;
+        const angle = (i / rays - 0.25) * 2 * Math.PI;
         const cos = Math.cos(angle);
         const sin = Math.sin(angle);
-        const r1 = baseR + 4;
-        const r2 = r1 + (0.08 + val * 0.92) * span;
-        const rgb = i % 3 === 0 ? this.secondaryRgb : this.accentRgb;
-
-        ctx.strokeStyle = rgbaFromRgb(rgb, 0.42 + val * 0.58);
-        ctx.lineWidth = compact ? 2 : 3.2;
+        const tip = baseRadius + span * Math.min(1, level + 0.65 * this.onsets[bin]);
+        const rgb = bin < 20 ? this.accentRgb : bin < 46 ? this.secondaryRgb : this.inkRgb;
+        ctx.strokeStyle = rgbaFromRgb(rgb, Math.min(0.96, 0.22 + level));
+        ctx.lineWidth = (compact ? 1.2 : 2.2) + this.onsets[bin] * 2;
         ctx.beginPath();
-        ctx.moveTo(cx + cos * r1, cy + sin * r1);
-        ctx.lineTo(cx + cos * r2, cy + sin * r2);
+        ctx.moveTo(cx + cos * baseRadius, cy + sin * baseRadius);
+        ctx.lineTo(cx + cos * tip, cy + sin * tip);
         ctx.stroke();
-
-        if (!compact && val > 0.25) {
-          ctx.fillStyle = rgbaFromRgb(this.inkRgb, 0.55 + val * 0.45);
-          ctx.beginPath();
-          ctx.arc(cx + cos * (r2 + 5), cy + sin * (r2 + 5), 1.8, 0, Math.PI * 2);
-          ctx.fill();
-        }
       }
-
-      if (compact) {
-        ctx.globalAlpha = 0.88;
-        ctx.beginPath();
-        ctx.arc(cx, cy, baseR * 0.28 + this.peakLevel * 5, 0, Math.PI * 2);
-        ctx.fillStyle = this.accentColor;
-        ctx.fill();
-      }
-
-      ctx.restore();
-      this.drawBokehParticles(ctx, w, h, compact, 0.35 + bass * 0.65);
+      this.drawShockwaves(ctx, cx, cy, outerRadius, compact);
+      this.drawBokehParticles(ctx, w, h, compact, Math.max(this.bassLevel, this.midLevel, this.trebleLevel));
     }
 
     drawPrism(ctx, w, h, compact) {
-      const cx = w * 0.5;
-      const cy = compact ? h * 0.5 : h * 0.43;
-      const bass = this.bassLevel;
-      const mid = this.midLevel;
-      const maxDim = Math.max(w, h);
-
-      ctx.save();
+      const cx = w / 2;
+      const cy = h * 0.5;
+      const facets = 16;
+      const base = Math.min(w, h) * (compact ? 0.17 : 0.22);
+      const span = base * 1.15;
       ctx.globalCompositeOperation = "lighter";
-
-      if (!compact) {
-        this.drawAmbientGlowOrb(ctx, cx, cy, maxDim * (0.34 + bass * 0.2), this.secondaryRgb, 0.24 + bass * 0.26);
-        const beams = 7;
-        for (let b = 0; b < beams; b++) {
-          const rot = this.phase * 0.22 + (b / beams) * Math.PI * 2;
-          const bVal = this.smooth[(b * 7) % 48] || 0.1;
-          const spread = 0.09 + bVal * 0.14;
-          const len = maxDim * 0.72;
-          const rgb = b % 2 === 0 ? this.accentRgb : this.secondaryRgb;
-          const grad = ctx.createRadialGradient(cx, cy, 10, cx, cy, len);
-          grad.addColorStop(0, rgbaFromRgb(rgb, 0.2 + bVal * 0.24));
-          grad.addColorStop(1, rgbaFromRgb(rgb, 0));
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.moveTo(cx, cy);
-          ctx.lineTo(cx + Math.cos(rot - spread) * len, cy + Math.sin(rot - spread) * len);
-          ctx.lineTo(cx + Math.cos(rot + spread) * len, cy + Math.sin(rot + spread) * len);
-          ctx.closePath();
-          ctx.fill();
+      for (let i = 0; i < facets; i++) {
+        const from = i * 4;
+        let shortPower = 0;
+        let longPower = 0;
+        let onset = 0;
+        for (let j = from; j < from + 4; j++) {
+          shortPower += this.shortPower[j];
+          longPower += this.longPower[j];
+          onset = Math.max(onset, this.onsets[j]);
         }
-
-        // Rotating crystalline polygon frames reactive to bass
-        const frameR = Math.min(w, h) * (0.28 + bass * 0.14);
-        for (let sides of [6, 4]) {
-          ctx.save();
-          ctx.translate(cx, cy);
-          ctx.rotate(this.phase * (sides === 6 ? 0.18 : -0.26));
-          ctx.strokeStyle = rgbaFromRgb(sides === 6 ? this.accentRgb : this.secondaryRgb, 0.34 + mid * 0.45);
-          ctx.lineWidth = sides === 6 ? 2 : 1.5;
-          ctx.beginPath();
-          for (let s = 0; s <= sides; s++) {
-            const a = (s / sides) * Math.PI * 2;
-            const px = Math.cos(a) * frameR;
-            const py = Math.sin(a) * frameR;
-            if (s === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.stroke();
-          ctx.restore();
-        }
-        this.drawShockwaves(ctx, cx, cy, maxDim * 0.46, false);
-      }
-
-      // Mirrored high-voltage oscilloscope ribbons
-      const oscPts = 64;
-      const oscAmp = compact ? h * 0.38 : h * 0.2;
-      for (const [sign, rgb, alpha] of [
-        [1, this.accentRgb, 0.85],
-        [-1, this.secondaryRgb, 0.72]
-      ]) {
+        const level = Math.sqrt(shortPower / 4);
+        if (level <= SILENCE) continue;
+        const angle = (i / facets - 0.25) * Math.PI * 2;
+        const spread = Math.PI / facets;
+        const root = base * (0.65 + Math.min(Math.sqrt(longPower / 4), level) * 0.35);
+        const tip = root + span * clamp01(level + onset * 1.2);
+        const rgb = from < 20 ? this.accentRgb : from < 46 ? this.secondaryRgb : this.inkRgb;
         ctx.beginPath();
-        for (let i = 0; i < oscPts; i++) {
-          const norm = i / (oscPts - 1);
-          const x = norm * w;
-          const env = Math.sin(norm * Math.PI);
-          const v = this.smooth[i] || 0.04;
-          const jig = Math.sin(norm * 24 + this.phase * 2.4 * sign) * (0.14 + v * 0.86);
-          const y = cy + sign * jig * oscAmp * env;
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.strokeStyle = rgbaFromRgb(rgb, alpha * 0.32);
-        ctx.lineWidth = compact ? 4 : 6;
-        ctx.stroke();
-
-        ctx.strokeStyle = rgbaFromRgb(rgb, alpha);
-        ctx.lineWidth = compact ? 1.5 : 2.2;
+        ctx.moveTo(cx + Math.cos(angle - spread) * root, cy + Math.sin(angle - spread) * root);
+        ctx.lineTo(cx + Math.cos(angle) * tip, cy + Math.sin(angle) * tip);
+        ctx.lineTo(cx + Math.cos(angle + spread) * root, cy + Math.sin(angle + spread) * root);
+        ctx.closePath();
+        ctx.fillStyle = rgbaFromRgb(rgb, Math.min(0.9, 0.14 + level * 0.5 + onset));
+        ctx.fill();
+        ctx.strokeStyle = rgbaFromRgb(rgb, Math.min(1, 0.38 + onset + level * 0.4));
+        ctx.lineWidth = compact ? 1 : 1.8;
         ctx.stroke();
       }
-
-      ctx.restore();
-      this.drawBokehParticles(ctx, w, h, compact, 0.35 + bass * 0.65);
+      this.drawShockwaves(ctx, cx, cy, Math.min(w, h) * 0.46, compact);
+      this.drawBokehParticles(ctx, w, h, compact, Math.max(this.bassLevel, this.midLevel, this.trebleLevel));
     }
   }
 

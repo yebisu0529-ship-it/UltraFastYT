@@ -2,7 +2,7 @@ use super::*;
 use rytm_core::{
     AppAxis, ApprovePlaylistProposalRequest, DailyListenCount, EqSettings, ListeningStats, Track,
     config::ConfigManager,
-    copilot::{EqOperation, EqRequest, EqStatus, PREVIEW_SECS, SAMPLES},
+    copilot::{EqOffer, EqOperation, EqRequest, EqStatus, PREVIEW_SECS, SAMPLES},
 };
 use rytm_server::ServerState;
 use std::{
@@ -122,7 +122,10 @@ async fn every_local_sample_has_a_working_route_and_ai_prompts_are_never_local_a
                     ..ask(sample.id)
                 })
                 .await;
-            if sample.prompt.is_some() || sample.id == "eq_balance" {
+            if sample.prompt.is_some()
+                || sample.id == "eq_balance"
+                || sample.id.starts_with("eq_match_")
+            {
                 assert!(
                     matches!(result, Err(BackendError::BadRequest(_))),
                     "{} {result:?}",
@@ -643,6 +646,38 @@ fn write_ensemble(path: &std::path::Path) {
     std::fs::write(path, wav).unwrap();
 }
 
+fn write_tonal_mix(path: &std::path::Path, band_levels_db: [f64; 10]) {
+    crate::backend::tests::write_vocal_sine_wav(path, 18.0);
+    let mut wav = std::fs::read(path).unwrap();
+    let amplitudes = band_levels_db.map(|db| 1600.0 * 10.0_f64.powf(db / 20.0));
+    let angular_steps =
+        rytm_core::EQ_FREQUENCIES_HZ.map(|hz| std::f64::consts::TAU * f64::from(hz) / 48_000.0);
+    for (i, frame) in wav[44..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let sample = (0..10)
+            .map(|band| amplitudes[band] * (i as f64 * angular_steps[band]).sin())
+            .sum::<f64>() as i16;
+        frame[..2].copy_from_slice(&sample.to_le_bytes());
+        frame[2..].copy_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, wav).unwrap();
+}
+
+async fn wait_for_eq_analysis(backend: &LiveBackend) -> EqOffer {
+    let start = Instant::now();
+    for tick in 0.. {
+        backend.ticker_step(tick).await;
+        match backend.ai_action(ask("eq_balance")).await {
+            Ok(result) => return result.eq.unwrap(),
+            Err(e) => assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "No usable measurement ({e})"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    unreachable!()
+}
+
 #[tokio::test]
 async fn natural_music_eof_respects_loop_start_until_the_sleep_timer_takes_priority() {
     let (dir, backend) = player(true);
@@ -704,20 +739,7 @@ async fn decoded_track_advice_is_transient_undoable_and_bound_to_the_measured_so
         .await
         .unwrap();
     let before = backend.current_snapshot().eq;
-    let start = Instant::now();
-    let mut tick = 0;
-    let offer = loop {
-        backend.ticker_step(tick).await;
-        tick += 1;
-        match backend.ai_action(ask("eq_balance")).await {
-            Ok(result) => break result.eq.unwrap(),
-            Err(e) => assert!(
-                start.elapsed() < Duration::from_secs(12),
-                "No usable measurement ({e})"
-            ),
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    };
+    let offer = wait_for_eq_analysis(&backend).await;
     let id = &offer.id;
     assert!(offer.analyzed_ms >= 3000);
     assert!(offer.native && offer.dominant_band.is_some() && offer.media_id.is_some());
@@ -850,6 +872,230 @@ async fn decoded_track_advice_is_transient_undoable_and_bound_to_the_measured_so
             .await
             .is_err()
     );
+    backend.stop_playback();
+}
+
+#[tokio::test]
+async fn personal_eq_keeps_a_saved_bass_shelf_even_with_flat_bands() {
+    let (dir, backend) = player(true);
+    let input = dir.0.join("Saved bass.wav");
+    write_tonal_mix(
+        &input,
+        [-16.0, -4.5, -4.0, 0.0, 0.0, -0.5, -3.5, 1.5, 0.0, -10.0],
+    );
+    backend
+        .set_volume(Some(0.2), Some(true), None)
+        .await
+        .unwrap();
+    let original = EqSettings {
+        enabled: true,
+        bass_boost: 6.0,
+        ..EqSettings::default()
+    };
+    let saved = backend.set_eq(original).await.unwrap().eq;
+    backend
+        .play_local_file(input.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let balanced = wait_for_eq_analysis(&backend).await;
+    let action = backend.ai_action(ask("eq_match_personal")).await.unwrap();
+    let personal = action.eq.unwrap();
+    assert_eq!(personal.bass_boost, 6.0);
+    let id = &personal.id;
+    for op in [EqOperation::Preview, EqOperation::Track, EqOperation::Save] {
+        backend.ai_eq(operate(id, op)).await.unwrap();
+        let output = backend.inner.audio.eq();
+        assert_eq!(output.bass_boost, 6.0);
+        assert!(output.auto_headroom && output.true_peak_limiter);
+        let saved_now = ConfigManager::from_dir(&dir.0).load().unwrap().eq;
+        if op == EqOperation::Save {
+            assert_eq!(saved_now, output);
+            backend.ai_eq(operate(id, EqOperation::Undo)).await.unwrap();
+        } else {
+            assert_eq!(saved_now, saved);
+            backend
+                .ai_eq(operate(id, EqOperation::Restore))
+                .await
+                .unwrap();
+        }
+        assert_eq!(backend.inner.audio.eq(), saved);
+    }
+    assert!(!action.reply.contains("flat"));
+    assert!(action.reply.contains("6") && action.reply.contains("dB"));
+    backend
+        .ai_eq(operate(&balanced.id, EqOperation::Preview))
+        .await
+        .unwrap();
+    assert_eq!(backend.inner.audio.eq().bass_boost, 0.0);
+}
+
+#[tokio::test]
+async fn track_eq_matches_real_source_audio_and_saved_preferences() {
+    let (dir, backend) = player(true);
+    let bass = dir.0.join("Bass-heavy mix.wav");
+    let bright = dir.0.join("Bright mix.wav");
+    write_tonal_mix(
+        &bass,
+        [-3.0, 10.0, 8.0, 0.0, 0.0, -0.5, -3.5, -8.0, -15.0, -23.0],
+    );
+    write_tonal_mix(
+        &bright,
+        [-16.0, -4.5, -4.0, 0.0, 0.0, -0.5, -3.5, 1.5, 0.0, -10.0],
+    );
+    backend
+        .set_volume(Some(0.4), Some(true), None)
+        .await
+        .unwrap();
+    backend
+        .play_local_file(bass.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let balanced = wait_for_eq_analysis(&backend).await;
+    let flat = backend.current_snapshot().eq;
+    let personal_ja = ActionRequest {
+        locale: Some("ja".into()),
+        ..ask("eq_match_personal")
+    };
+    let personal_flat = backend.ai_action(personal_ja.clone()).await.unwrap();
+    assert!(personal_flat.reply.contains("フラット"));
+    assert_eq!(personal_flat.eq.unwrap().bands_db, balanced.bands_db);
+
+    let preferences = EqSettings {
+        bands_db: [0.0, 9.0, 6.0, 0.0, 0.0, 0.0, 0.0, -6.0, -9.0, 0.0],
+        bass_boost: 1.5,
+        crossfade_secs: 2.0,
+        loudness_norm: false,
+        true_peak_limiter: false,
+        auto_headroom: false,
+        ..flat
+    };
+    let saved = backend.set_eq(preferences).await.unwrap().eq;
+    let modes = [
+        "eq_match_vocal",
+        "eq_match_sub",
+        "eq_match_warm",
+        "eq_match_air",
+        "eq_match_soft",
+        "eq_match_personal",
+    ];
+    let mut bass_offers = Vec::new();
+    for mode in modes {
+        let action = backend.ai_action(ask(mode)).await.unwrap();
+        assert!(action.reply.contains("20 seconds"));
+        let offer = action.eq.unwrap();
+        assert!(offer.native && offer.analyzed_ms >= 3000);
+        assert_eq!(offer.media_id, balanced.media_id);
+        assert!(
+            offer
+                .bands_db
+                .iter()
+                .all(|db| db.is_finite() && db.abs() <= 3.0)
+        );
+        assert!(
+            !bass_offers
+                .iter()
+                .any(|prior: &EqOffer| prior.bands_db == offer.bands_db)
+        );
+        bass_offers.push(offer);
+    }
+    let sub = &bass_offers[1];
+    assert!(balanced.bands_db[1] < sub.bands_db[1] && sub.bands_db[1] <= 0.0);
+    let personal = &bass_offers[5];
+    assert!(personal.bands_db[8] < balanced.bands_db[8]);
+    assert_eq!(backend.inner.audio.eq(), saved);
+
+    assert_eq!(
+        backend
+            .ai_eq(operate(&personal.id, EqOperation::Preview))
+            .await
+            .unwrap()
+            .status,
+        EqStatus::Preview
+    );
+    let audition = backend.inner.audio.eq();
+    assert_eq!(audition.bands_db, personal.bands_db);
+    assert_eq!(audition.bass_boost, 1.5);
+    assert!(bass_offers[..5].iter().all(|offer| offer.bass_boost == 0.0));
+    assert!(audition.auto_headroom && audition.true_peak_limiter);
+    assert_eq!(audition.loudness_norm, saved.loudness_norm);
+    assert_eq!(audition.crossfade_secs, saved.crossfade_secs);
+    let again = backend.ai_action(personal_ja).await.unwrap();
+    assert!(again.reply.contains("保存済みEQ"));
+    assert_eq!(again.eq.unwrap().bands_db, personal.bands_db);
+    assert_eq!(ConfigManager::from_dir(&dir.0).load().unwrap().eq, saved);
+    backend.expire_eq_preview(Instant::now() + Duration::from_secs(PREVIEW_SECS + 1));
+    assert_eq!(backend.inner.audio.eq(), saved);
+
+    backend
+        .ai_eq(operate(&personal.id, EqOperation::Save))
+        .await
+        .unwrap();
+    assert_eq!(ConfigManager::from_dir(&dir.0).load().unwrap().eq, audition);
+    backend
+        .ai_eq(operate(&personal.id, EqOperation::Undo))
+        .await
+        .unwrap();
+    assert_eq!(backend.inner.audio.eq(), saved);
+    backend
+        .ai_eq(operate(&sub.id, EqOperation::Track))
+        .await
+        .unwrap();
+    backend.expire_eq_preview(Instant::now() + Duration::from_secs(60));
+    assert_eq!(backend.inner.audio.eq().bands_db, sub.bands_db);
+    let changed = EqSettings {
+        bands_db: [0.0, -9.0, -6.0, 0.0, 0.0, 0.0, 0.0, 6.0, 9.0, 0.0],
+        ..saved
+    };
+    let changed = backend.set_eq(changed).await.unwrap().eq;
+    assert_eq!(backend.inner.audio.eq(), changed);
+    assert!(
+        backend
+            .ai_eq(operate(&sub.id, EqOperation::Restore))
+            .await
+            .is_err()
+    );
+    assert!(backend.current_snapshot().muted);
+    assert_eq!(backend.current_snapshot().volume, 0.4);
+    let new_personal = backend
+        .ai_action(ask("eq_match_personal"))
+        .await
+        .unwrap()
+        .eq
+        .unwrap();
+    assert!(new_personal.bands_db[1] < personal.bands_db[1]);
+    assert!(new_personal.bands_db[8] > personal.bands_db[8]);
+
+    backend
+        .ai_eq(operate(&sub.id, EqOperation::Track))
+        .await
+        .unwrap();
+    backend
+        .play_local_file(bright.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    backend.expire_eq_preview(Instant::now());
+    assert_eq!(backend.inner.audio.eq(), changed);
+    for offer in &bass_offers {
+        assert!(
+            backend
+                .ai_eq(operate(&offer.id, EqOperation::Save))
+                .await
+                .is_err()
+        );
+    }
+    let bright_balance = wait_for_eq_analysis(&backend).await;
+    for (mode, bass_offer) in modes.into_iter().zip(&bass_offers) {
+        let offer = backend.ai_action(ask(mode)).await.unwrap().eq.unwrap();
+        assert_ne!(offer.media_id, bass_offer.media_id);
+        assert_ne!(offer.bands_db, bass_offer.bands_db);
+        match mode {
+            "eq_match_sub" => {
+                assert!(offer.bands_db[1] > sub.bands_db[1] && offer.bands_db[1] > 0.0)
+            }
+            "eq_match_air" => assert!(offer.bands_db[8] <= 0.0 && bright_balance.bands_db[8] < 0.0),
+            _ => {}
+        }
+    }
     backend.stop_playback();
 }
 

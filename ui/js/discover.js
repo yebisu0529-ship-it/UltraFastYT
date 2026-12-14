@@ -100,6 +100,38 @@
       });
     }
 
+    isActive() {
+      return Boolean(this.container?.classList.contains("active"));
+    }
+
+    visibleEntries() {
+      return (this.feed.tracks || []).filter((entry) => !RYTM.app?.isRecommendationHidden?.((entry?.track || entry)?.id));
+    }
+
+    refreshHidden() {
+      if (this.isActive()) this.render();
+    }
+
+    // Tracks shown again: cached feeds may have been filtered by the server while they were hidden.
+    restoreTracks(ids) {
+      const includesAll = (feed) => {
+        const shown = new Set(feed.tracks.map((entry) => (entry?.track || entry)?.id));
+        return ids.every((id) => shown.has(id));
+      };
+      for (const hit of this.feedCache.values()) {
+        if (!includesAll(hit.feed)) hit.at = -Infinity;
+      }
+      if (!this.loading && includesAll(this.feed)) return;
+      if (this.isActive()) {
+        this.load({ force: true });
+      } else if (this.loading) {
+        this.loadSeq++;
+        this.abortController?.abort();
+        this.abortController = null;
+        this.loading = false;
+      }
+    }
+
     async refresh() {
       this.reroll += 1;
       // Manual refresh always bypasses the cache (that is its whole purpose).
@@ -294,7 +326,7 @@
     }
 
     async diveIntoUnknown() {
-      const tracks = (this.feed.tracks || []).map((d) => d.track).filter(Boolean);
+      const tracks = this.visibleEntries().map((d) => d.track).filter(Boolean);
       if (!tracks.length) return;
       try {
         if (typeof this.hooks.playTracks === "function") {
@@ -352,7 +384,7 @@
       }
     }
 
-    renderTrackRow(entry) {
+    renderTrackRow(entry, { hideable = false } = {}) {
       const tr = entry && entry.track ? entry.track : entry;
       if (!tr) return "";
       const isNow = this.playingTrackId === tr.id;
@@ -375,6 +407,7 @@
             <button class="icon-btn-sm row-like-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-label="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">${RYTM.rowIcons.like}</button>
             <button class="btn btn-sm" data-disc-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("add_to_queue", null, "Queue"))}">${RYTM.rowIcons.add}</button>
             <button class="btn btn-sm" data-disc-radio="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("start_radio", null, "Smart Radio"))}">${escapeHtml(t("start_radio", null, "Radio"))}</button>
+            ${hideable ? RYTM.app?.hideRecommendationButton?.(tr) || "" : ""}
             <button class="tb-icon-btn" data-track-more type="button" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeAttr(t("common_more_actions", null, "More actions", "その他の操作"))}">${RYTM.rowIcons.more}</button>
             <span class="mono" style="font-size:11px;color:var(--text-muted);min-width:36px;text-align:right">${durText}</span>
           </div>
@@ -401,7 +434,8 @@
       if (!this.container) return;
 
       const mixes = this.getMergedMixes();
-      const tracks = this.feed.tracks || [];
+      const tracks = this.visibleEntries();
+      const allHidden = !tracks.length && (this.feed.tracks || []).length > 0;
       const excludedCount = this.feed.excluded_known_count || 0;
 
       if (this.activeMix) {
@@ -477,13 +511,20 @@
             </div>
             ${tracks.length ? `
               <div class="discover-track-list">
-                ${tracks.map((entry) => this.renderTrackRow(entry)).join("")}
+                ${tracks.map((entry) => this.renderTrackRow(entry, { hideable: true })).join("")}
+              </div>
+            ` : (allHidden ? `
+              <div class="control-card">
+                <span class="section-sub">${escapeHtml(t("rec_all_hidden"))}</span>
+                <div class="chip-row">
+                  <button class="btn btn-sm" data-rec-manage type="button">${escapeHtml(t("rec_manage"))}</button>
+                </div>
               </div>
             ` : (this.lastError ? "" : `
               <div class="control-card">
                 <span class="section-sub">${escapeHtml(this.loading ? t("cloud.loading", null, "Loading…", "読み込み中…") : t("discover_empty", null, "No unheard tracks matched this mood.", "このムードに一致する未聴の曲がありません。"))}</span>
               </div>
-            `)}
+            `))}
           </div>
 
           ${mixes.length ? `
@@ -522,6 +563,9 @@
           if (tr) this.toggleLikeTrack(tr);
         });
       });
+      this.container.querySelectorAll("[data-rec-hide]").forEach((btn) => {
+        btn.addEventListener("click", (e) => RYTM.app?.onHideRecommendationClick?.(e, map.get(btn.dataset.recHide)));
+      });
       this.container.querySelectorAll("[data-disc-queue]").forEach((btn) => {
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -556,6 +600,9 @@
       });
       this.container.querySelector("#discoverDiveBtn")?.addEventListener("click", () => {
         this.diveIntoUnknown();
+      });
+      this.container.querySelectorAll("[data-rec-manage]").forEach((btn) => {
+        btn.addEventListener("click", () => RYTM.app?.openSettingsModal?.({ focusHidden: true }));
       });
 
       this.container.querySelectorAll("[data-disc-mode]").forEach((btn) => {

@@ -79,10 +79,12 @@
 
     const curEpoch = normalizePlaybackEpoch(currentEpoch);
     const nextEpoch = normalizePlaybackEpoch(incomingEpoch);
-    if (nextEpoch && nextEpoch !== curEpoch) {
-      if (curEpoch && isPlaybackEpochOlder(nextEpoch, curEpoch)) return false;
-      return true;
-    }
+    if (nextEpoch && curEpoch && isPlaybackEpochOlder(nextEpoch, curEpoch)) return false;
+
+    const curVersion = Number(currentMap.version) || 1;
+    const nextVersion = Number(incomingMap.version) || 1;
+    if (nextVersion !== curVersion) return nextVersion > curVersion;
+    if (nextEpoch && nextEpoch !== curEpoch) return true;
 
     if (!curComplete && nextComplete) return true;
 
@@ -182,10 +184,10 @@
     if (!Array.isArray(sections) || !Number.isFinite(posMs) || posMs < 0) return null;
     for (let i = 0; i < sections.length; i++) {
       const sec = sections[i];
-      if (!sec || typeof sec !== "object") continue;
+      if (!sec || typeof sec !== "object" || sec.start_ms == null || sec.end_ms == null) continue;
       const start = Number(sec.start_ms);
       const end = Number(sec.end_ms);
-      if (Number.isFinite(start) && Number.isFinite(end) && posMs >= start && posMs <= end) {
+      if (Number.isFinite(start) && Number.isFinite(end) && posMs >= start && posMs < end) {
         return sec;
       }
     }
@@ -275,6 +277,45 @@
       .replaceAll('"', "&quot;");
   }
 
+  function lyricSegments(line, nextStart) {
+    const text = line.text || "♪";
+    const end = line.end_ms > line.time_ms ? line.end_ms : nextStart;
+    const timed = [];
+    let cursor = 0;
+    for (const [i, word] of (line.words || []).entries()) {
+      const token = word.text.trim();
+      const at = text.indexOf(token, cursor);
+      if (!token || at < 0 || /[^\s\p{P}]/u.test(text.slice(cursor, at))) break;
+      const start = word.start_ms;
+      const until = word.end_ms ?? line.words[i + 1]?.start_ms ?? Math.min(end ?? Infinity, start + 1500);
+      cursor = at + token.length;
+      timed.push({ endIndex: cursor, start, end: Math.max(start + 1, until) });
+    }
+    if (timed.length && !/[^\s\p{P}]/u.test(text.slice(cursor))) {
+      timed.at(-1).endIndex = text.length;
+      return timed;
+    }
+    const estimatedMs = clamp(Array.from(text.replace(/\s/g, "")).length * 280, 2400, 7200);
+    const lineEnd = line.end_ms > line.time_ms ? line.end_ms
+      : Math.min(end ?? Infinity, line.time_ms + estimatedMs);
+    return [{ endIndex: text.length, start: line.time_ms, end: Math.max(line.time_ms + 1, lineEnd),
+      curve: line.vocal_curve_ms }];
+  }
+
+  function segmentProgress(segment, clock) {
+    const elapsed = clock - segment.start;
+    const curve = segment.curve;
+    if (!curve || curve.length < 2) return clamp(elapsed / (segment.end - segment.start), 0, 1);
+    if (elapsed <= curve[0]) return 0;
+    for (let i = 1; i < curve.length; i++) {
+      if (elapsed <= curve[i]) {
+        const fraction = (elapsed - curve[i - 1]) / Math.max(1, curve[i] - curve[i - 1]);
+        return (i - 1 + fraction) / (curve.length - 1);
+      }
+    }
+    return 1;
+  }
+
   let stageStyleEl = null;
   function ensureStageStyle() {
     if (stageStyleEl && stageStyleEl.isConnected) return;
@@ -285,7 +326,6 @@
       .lyrics-scroller .lyric-item.active { font-size: calc(23px * var(--lyric-scale, 1)); }
       .lyrics-scroller .lyric-translation { font-size: calc(13px * var(--lyric-scale, 1)); }
       .lyrics-scroller .lyrics-plain { font-size: calc(15px * var(--lyric-scale, 1)); }
-      .lyrics-scroller.lyrics-focus-on .lyric-item:not(.active) { opacity: 0.35; }
       .lyrics-header-title { font-size: 14px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
       .lyrics-header-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; min-width: 0; margin-left: auto; }
       .lyrics-header .chip.lyric-ctl { font-size: 11px; padding: 2px 7px; line-height: 1.5; }
@@ -326,6 +366,7 @@
       this.lastEnergyTier = "none";
       this.lastClimaxFlag = false;
       this.energizedLineEl = null;
+      this.lineSegments = [];
     }
 
     applyWaveformMap(trackId, rawMap, playbackEpoch = null) {
@@ -706,6 +747,7 @@
       `;
 
       const scroller = this.container.querySelector("#lyricsScrollerEl");
+      this.lineSegments = [];
       scroller.style.setProperty("--lyric-scale", String(this.fontScale));
       if (this.focusMode) scroller.classList.add("lyrics-focus-on");
       scroller.addEventListener("wheel", () => {
@@ -724,7 +766,26 @@
           item.type = "button";
           item.className = "lyric-item";
           item.dataset.index = String(idx);
-          item.innerHTML = `${escapeHtml(line.text || "♪")}${line.translation ? `<span class="lyric-translation">${escapeHtml(line.translation)}</span>` : ""}`;
+          const text = line.text || "♪";
+          const main = document.createElement("span");
+          main.className = "lyric-text";
+          main.dir = "auto";
+          let cursor = 0;
+          this.lineSegments[idx] = lyricSegments(line, b.lines[idx + 1]?.time_ms).map((segment) => {
+            const el = document.createElement("span");
+            el.className = "lyric-segment";
+            el.textContent = text.slice(cursor, segment.endIndex);
+            cursor = segment.endIndex;
+            main.appendChild(el);
+            return { ...segment, el, progress: 0 };
+          });
+          item.appendChild(main);
+          if (line.translation) {
+            const translation = document.createElement("span");
+            translation.className = "lyric-translation";
+            translation.textContent = line.translation;
+            item.appendChild(translation);
+          }
           item.addEventListener("click", () => {
             if (typeof this.onSeek === "function") {
               const target = Math.max(0, (line.time_ms || 0) - this.offsetMs);
@@ -817,7 +878,7 @@
         } else if (rawSec && typeof rawSec === "object") {
           const inBounds = (
             (!Number.isFinite(Number(rawSec.start_ms)) || pos >= Number(rawSec.start_ms))
-            && (!Number.isFinite(Number(rawSec.end_ms)) || pos <= Number(rawSec.end_ms))
+            && (!Number.isFinite(Number(rawSec.end_ms)) || pos < Number(rawSec.end_ms))
           );
           if (inBounds) {
             activeSecObj = rawSec;
@@ -825,7 +886,8 @@
             if (typeof rawSec.label === "string") customLabel = rawSec.label;
           }
         }
-        if (!customLabel && typeof (source.sectionLabel ?? source.activeSectionLabel) === "string") {
+        if (!customLabel && (activeSecObj || !rawSec || typeof rawSec !== "object")
+          && typeof (source.sectionLabel ?? source.activeSectionLabel) === "string") {
           customLabel = (source.sectionLabel ?? source.activeSectionLabel).trim();
         }
       }
@@ -867,9 +929,9 @@
           isClimax = true;
         } else if (sectionKind === "chorus" && Number(activeSecObj?.intensity ?? 200) >= 200) {
           isClimax = true;
-        } else if (Number.isFinite(Number(map.climax_ms)) && Math.abs(pos - Number(map.climax_ms)) < 4500) {
+        } else if (map.climax_ms != null && Number.isFinite(Number(map.climax_ms)) && Math.abs(pos - Number(map.climax_ms)) < 4500) {
           isClimax = true;
-        } else if (Number.isFinite(Number(map.peak_drop_ms))) {
+        } else if (map.peak_drop_ms != null && Number.isFinite(Number(map.peak_drop_ms))) {
           const dt = pos - Number(map.peak_drop_ms);
           if (dt >= 0 && dt < 3000) isClimax = true;
         }
@@ -958,6 +1020,8 @@
         const isActive = i === this.activeIndex;
         el.classList.toggle("active", isActive);
         el.classList.toggle("past", this.activeIndex >= 0 && i < this.activeIndex);
+        if (isActive) el.setAttribute("aria-current", "true");
+        else el.removeAttribute("aria-current");
         if (!isActive) {
           el.classList.remove("lyric-energy-warm", "lyric-energy-peak");
         } else if (this.lastEnergyTier !== "none") {
@@ -966,6 +1030,7 @@
           this.energizedLineEl = el;
         }
       });
+      this.syncLineProgress();
 
       const scrollBehavior = (instant || isReducedMotionActive())
         ? "instant"
@@ -994,6 +1059,19 @@
       }
     }
 
+    syncLineProgress() {
+      const segments = this.lineSegments[this.activeIndex];
+      if (!segments) return;
+      const clock = this.lastPositionMs + this.offsetMs;
+      for (const segment of segments) {
+        const percent = Math.floor(segmentProgress(segment, clock) * 100);
+        if (percent === segment.progress) continue;
+        segment.progress = percent;
+        segment.el.style.setProperty("--lyric-sung", `${percent}%`);
+        segment.el.classList.toggle("sung", percent === 100);
+      }
+    }
+
     updateTime(positionMs, wfContext = null) {
       const pos = Number(positionMs);
       if (Number.isFinite(pos)) this.lastPositionMs = pos;
@@ -1002,10 +1080,12 @@
       }
       if (!this.container) return;
       if (this.bundle && this.bundle.synced && Array.isArray(this.bundle.lines) && this.bundle.lines.length) {
-        const idx = this.recomputeActiveIndex(pos);
+        const idx = this.recomputeActiveIndex(this.lastPositionMs);
         if (idx !== this.activeIndex) {
           this.activeIndex = idx;
           this.syncActive(false);
+        } else {
+          this.syncLineProgress();
         }
       }
       this.syncWaveformUi(this.lastPositionMs, wfContext);

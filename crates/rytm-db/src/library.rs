@@ -20,6 +20,8 @@ use rytm_core::{
 use crate::error::{DbError, Result};
 use crate::schema;
 
+mod recommendations;
+
 /// How many entries `listening_stats` keeps in its ranked lists.
 const TOP_LIST_LIMIT: usize = 10;
 

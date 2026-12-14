@@ -112,6 +112,60 @@ pub const SAMPLES: &[Sample] = &[
         ),
     ),
     local(
+        "eq_match_vocal",
+        Group::Sound,
+        ("Clearer vocals for this track", "この曲の歌声を聴きやすく"),
+        (
+            "Measure this track and adjust the bands that bring out the words.",
+            "原音を測り、言葉の輪郭が聴き取りやすくなるよう調整",
+        ),
+    ),
+    local(
+        "eq_match_sub",
+        Group::Sound,
+        ("Deeper bass for this track", "この曲の低音に深みを"),
+        (
+            "Give kick and bass more weight where the recording has room.",
+            "原音の低域に余裕があるところでキックやベースに深みを足す",
+        ),
+    ),
+    local(
+        "eq_match_warm",
+        Group::Sound,
+        ("More warmth for this track", "この曲の響きを温かく"),
+        (
+            "Use the measured balance to give instruments some low-mid body.",
+            "原音のバランスに合わせて楽器の中低域の響きに厚みを足す",
+        ),
+    ),
+    local(
+        "eq_match_air",
+        Group::Sound,
+        ("More air for this track", "この曲の高音に抜けを"),
+        (
+            "Open up high-frequency detail according to the measured balance.",
+            "原音のバランスを見ながら高域の抜けを整える",
+        ),
+    ),
+    local(
+        "eq_match_soft",
+        Group::Sound,
+        ("Softer highs for this track", "この曲の高音をやわらかく"),
+        (
+            "Use the measured balance to soften sharp cymbals and sibilance.",
+            "原音のバランスを見ながらシンバルやサ行の鋭さを和らげる",
+        ),
+    ),
+    local(
+        "eq_match_personal",
+        Group::Sound,
+        ("My EQ for this track", "この曲を自分の好みに"),
+        (
+            "Adapt the tonal shape of your saved EQ to this track.",
+            "保存済みEQの音色の傾向を、この曲の原音に合わせて調整",
+        ),
+    ),
+    local(
         "eq_vocal",
         Group::Sound,
         ("Bring vocals forward", "歌声を近くに"),
@@ -735,6 +789,8 @@ pub struct EqOffer {
     pub title: String,
     pub media_id: Option<String>,
     pub bands_db: [f32; 10],
+    #[serde(default)]
+    pub bass_boost: f32,
     pub analyzed_ms: u64,
     pub dominant_band: Option<usize>,
     pub native: bool,

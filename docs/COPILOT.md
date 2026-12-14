@@ -6,7 +6,7 @@
 
 `Ctrl+J` で Copilot を開き、**サンプル**を選びます。日英の名前やキーワードで検索できます。チャット中でもこのタブに戻れます。
 
-- **端末内**の38項目はAI接続なしで使えます。再生を変える項目は選んだ時点で実行します。音質やプレイリストの候補は内容を確認してから適用できます。
+- **端末内**の44項目はAI接続なしで使えます。再生を変える項目は選んだ時点で実行します。音質やプレイリストの候補は内容を確認してから適用できます。
 - **AIに依頼**する24項目は設定した接続先に質問を送ります。「編集」で文面を変えてから送ることもできます。動画関連の項目はYouTube機能を有効にして使います。
 
 ### まず試すなら
@@ -23,13 +23,15 @@
 
 ### EQの聴き比べ
 
+EQ画面の**この曲に合わせる**で「バランス」「歌声」「低音」「温かみ」「抜け」「やわらかい高音」「自分の好み」から選びます。どれも曲ごとの原音を測ります。「自分の好み」は保存済みのEQカーブの傾向を足し、低音ブーストも維持します。カーブがフラットでブーストが0なら、測定結果だけを使います。選んだ時点では音は変わりません。
+
 デスクトップのネイティブ再生で、無音以外の音が3秒以上たまると原音から10帯域の補正案を作れます。冒頭に無音があるときは少し進めて再試行してください。解析対象はデコードした音の最長約10分です。マイクは使いません。調整幅は各帯域で最大±3 dBです。曲の一部分からの推定なので、気に入った音を選んでください。
 
 - **試聴**は20秒で元に戻ります。途中で戻して比較できます。
 - **この曲だけ**は曲や動画の切り替え、停止で終了します。
 - 曲が変わると、前の曲を解析して作った提案は使えなくなります。元のカードで**今の曲を解析**を選ぶと、新しい曲で測り直せます。
 - **全曲に適用して保存**は今後の再生にも反映します。保存後にほかのEQ変更をするまでは、直前の保存を取り消せます。
-- 試聴・適用時はEQ、リミッター、自動ヘッドルームが有効になり、Pure Directと低音ブーストが外れます。ブラウザ再生では原音解析と一時的な試聴は使えません。
+- 試聴・適用時はEQ、リミッター、自動ヘッドルームが有効になり、Pure Directが外れます。低音ブーストを残すのは「自分の好み」だけです。ブラウザ再生では「音の好みから選ぶ」に7つの音色が並びます。保存前にカーブを確認できます。Web Audio対応ブラウザでは音楽の再生に10バンドEQ、80 Hzの低音ブースト、自動ヘッドルームが効きます。フラットで低音ブーストが0のとき、EQをオフにしたとき、Pure Directのときは補正を通しません。原音解析、20秒試聴、リミッターなどの音響処理はネイティブ再生で使えます。
 
 ### AIを使うとき
 
@@ -43,12 +45,12 @@
 
 Open **AI Copilot** with `Ctrl+J` and select **Samples**. Search by name or browse the six categories. The gallery stays available after you start chatting.
 
-- **38 on-device actions** work without an AI connection. Selecting a timer, speed or loop applies it immediately. Selecting an EQ or mix opens a draft.
+- **44 on-device actions** work without an AI connection. Selecting a timer, speed or loop applies it immediately. Selecting an EQ or mix opens a draft.
 - **24 AI prompts** use the provider you configure. Select one to send it or use *Edit* to change the wording first. Enable the YouTube option for video features.
 
 ### Four ways to try it
 
-1. **Compare EQs.** During native playback, select *Tailor EQ to this track* or *Match this track* after at least three seconds of audible material. Try a 20-second preview, apply it to this track only, or save it for all tracks. Undo is available for the last unchanged save. The analyzer uses decoded audio before your volume and EQ, up to about ten minutes. It suggests changes of at most 3 dB per band. No microphone is involved. Auditioning and applying use the limiter and automatic headroom and bypass Pure Direct and bass boost. Browser audio does not support analysis or temporary auditioning.
+1. **Compare EQs.** During native playback, open EQ and select *Balance*, *Vocals*, *Bass*, *Warmth*, *Air*, *Softer highs* or *My EQ* under *Match this track* after at least three seconds of audible material. *My EQ* adapts your saved curve to the recording and retains your saved bass boost. If the saved curve is flat with no bass boost, it uses the measured balance alone. Selecting a suggestion leaves playback unchanged. Try a 20-second preview, apply it to this track only, or save it for all tracks. Undo is available for the last unchanged save. The analyzer uses decoded audio before your volume and EQ, up to about ten minutes. It suggests changes of at most 3 dB per band. No microphone is involved. Auditioning and applying use the limiter and automatic headroom and bypass Pure Direct. Only *My EQ* retains the bass boost. During browser playback, *Explore EQ profiles* lets you review seven preset curves before saving. Web Audio applies the 10-band EQ, 80 Hz bass shelf and automatic headroom to browser music playback. A flat curve with zero bass boost, EQ off and Pure Direct each bypass the filters. Track analysis, timed previews and effects such as the true-peak limiter require native playback.
 2. **Make a mix.** Try `focus_25` to stay within 25 minutes of known track lengths. Remove individual tracks from the draft. *Save & play* replaces your music queue. *Save only* leaves playback alone. *Add to queue* appends the tracks without saving. *Queue without repeats* previews up to 50 tracks and saves a full local copy in order, keeping the first occurrence of each track. If the queue changes, request a new copy.
 3. **Practice a phrase.** Choose `loop_last_10` and `rate_slow`, then `loop_off` and `rate_normal` when you finish. A timer, speed or loop suggested through the Copilot action tool waits for you to select *Apply*.
 4. **Watch a video.** Choose *Trending music videos* and select a result below the answer to start playback. Copilot shows up to six choices from the player's search or chart results. The model can rank those choices, but it cannot add a play button for a made-up ID.
@@ -118,6 +120,12 @@ cargo test --offline -p rytm-app --no-default-features --features rustyoutube --
 | ID | 日本語 | English | 実行 / Mode |
 | --- | --- | --- | --- |
 | `eq_balance` | この曲に合わせる | Match this track | 端末内 / Device |
+| `eq_match_vocal` | この曲の歌声を聴きやすく | Clearer vocals for this track | 端末内 / Device |
+| `eq_match_sub` | この曲の低音に深みを | Deeper bass for this track | 端末内 / Device |
+| `eq_match_warm` | この曲の響きを温かく | More warmth for this track | 端末内 / Device |
+| `eq_match_air` | この曲の高音に抜けを | More air for this track | 端末内 / Device |
+| `eq_match_soft` | この曲の高音をやわらかく | Softer highs for this track | 端末内 / Device |
+| `eq_match_personal` | この曲を自分の好みに | My EQ for this track | 端末内 / Device |
 | `eq_vocal` | 歌声を近くに | Bring vocals forward | 端末内 / Device |
 | `eq_warm` | 温かい音に | Warm up the mix | 端末内 / Device |
 | `eq_sub` | 低音に弾みを | Feel the bass | 端末内 / Device |

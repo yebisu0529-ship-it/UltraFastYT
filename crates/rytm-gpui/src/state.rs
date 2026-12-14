@@ -345,7 +345,7 @@ pub struct IndexedWaveform {
     pub playback_epoch: Option<String>,
     pub beats: Vec<u32>,
     pub sections: Vec<WaveformSection>,
-    pub climax_starts: Vec<u64>,
+    fx_peak_starts: Vec<u64>,
     beat_bucket_offsets: Vec<u32>,
     section_bucket_ranges: Vec<(u16, u16)>,
 }
@@ -370,19 +370,19 @@ impl IndexedWaveform {
         }
         update.map.sections = sections.clone();
 
-        let mut climax_starts: Vec<u64> = sections
+        let mut fx_peak_starts: Vec<u64> = sections
             .iter()
             .filter(|s| is_climax_kind(s.kind))
             .map(|s| s.start_ms)
             .collect();
         if let Some(ms) = update.map.peak_drop_ms {
-            climax_starts.push(ms);
+            fx_peak_starts.push(ms);
         }
         if let Some(ms) = update.map.climax_ms {
-            climax_starts.push(ms);
+            fx_peak_starts.push(ms);
         }
-        climax_starts.sort_unstable();
-        climax_starts.dedup();
+        fx_peak_starts.sort_unstable();
+        fx_peak_starts.dedup();
 
         let max_ms = [
             update.map.duration_ms,
@@ -434,7 +434,7 @@ impl IndexedWaveform {
             playback_epoch: update.playback_epoch,
             beats,
             sections,
-            climax_starts,
+            fx_peak_starts,
             beat_bucket_offsets,
             section_bucket_ranges,
         }
@@ -504,9 +504,37 @@ impl IndexedWaveform {
         None
     }
 
-    pub fn next_climax_after(&self, pos_ms: u64) -> Option<u64> {
-        let idx = self.climax_starts.partition_point(|&ms| ms <= pos_ms);
-        self.climax_starts.get(idx).copied()
+    fn next_fx_peak_after(&self, pos_ms: u64) -> Option<u64> {
+        let idx = self.fx_peak_starts.partition_point(|&ms| ms <= pos_ms);
+        self.fx_peak_starts.get(idx).copied()
+    }
+
+    pub(crate) fn climax_jump_sections(
+        &self,
+        end_ms: u64,
+    ) -> impl Iterator<Item = &WaveformSection> {
+        let kind = if self
+            .sections
+            .iter()
+            .any(|s| s.kind == WaveformSectionKind::Chorus && s.start_ms < end_ms)
+        {
+            WaveformSectionKind::Chorus
+        } else {
+            WaveformSectionKind::Drop
+        };
+        self.sections.iter().filter(move |s| {
+            self.map.version == WAVEFORM_VERSION && s.kind == kind && s.start_ms < end_ms
+        })
+    }
+
+    pub(crate) fn next_climax_jump(&self, pos_ms: u64, end_ms: u64) -> Option<&WaveformSection> {
+        let mut sections = self.climax_jump_sections(end_ms);
+        let first = sections.next()?;
+        if first.start_ms > pos_ms {
+            Some(first)
+        } else {
+            sections.find(|s| s.start_ms > pos_ms).or(Some(first))
+        }
     }
 
     pub fn latest_beat_in_window(&self, prev_ms: u64, cur_ms: u64) -> Option<u32> {
@@ -539,38 +567,61 @@ impl IndexedWaveform {
         None
     }
 
-    pub fn sparkline_peaks(&self, count: usize) -> Vec<f32> {
-        if count == 0 {
-            return Vec::new();
+    pub fn sample_bar_channels(
+        &self,
+        bar_idx: usize,
+        bar_count: usize,
+        span_ms: u64,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let map = &self.map;
+        let bin_count = map.peaks.len();
+        if bar_idx >= bar_count || span_ms == 0 || bin_count == 0 || map.covered_ms == 0 {
+            return None;
         }
-        let src = &self.map.peaks;
-        if src.is_empty() {
-            return vec![0.0; count];
-        }
-        let n = src.len();
-        let mut out = Vec::with_capacity(count);
-        if n >= count {
-            for i in 0..count {
-                let start = (i * n) / count;
-                let end = (((i + 1) * n) / count).max(start + 1).min(n);
-                let peak = src[start..end].iter().copied().max().unwrap_or(0);
-                out.push((f32::from(peak) / 255.0).clamp(0.0, 1.0));
-            }
-        } else if count == 1 {
-            let peak = src.iter().copied().max().unwrap_or(0);
-            out.push((f32::from(peak) / 255.0).clamp(0.0, 1.0));
+
+        let bin_width_ms = if map.bin_width_ms > 0 {
+            map.bin_width_ms as f64
         } else {
-            for i in 0..count {
-                let f_idx = (i as f32 / (count - 1) as f32) * (n - 1) as f32;
-                let i0 = (f_idx.floor() as usize).min(n - 1);
-                let i1 = (i0 + 1).min(n - 1);
-                let frac = f_idx - i0 as f32;
-                let a = f32::from(src[i0]);
-                let b = f32::from(src[i1]);
-                out.push(((a + (b - a) * frac) / 255.0).clamp(0.0, 1.0));
-            }
+            map.duration_ms.max(map.covered_ms) as f64 / bin_count as f64
+        };
+        let edge_ms = |index| index as f64 * span_ms as f64 / bar_count as f64;
+        let start = edge_ms(bar_idx) / bin_width_ms;
+        let end =
+            (edge_ms(bar_idx + 1).min(map.covered_ms as f64) / bin_width_ms).min(bin_count as f64);
+        if end <= start {
+            return None;
         }
-        out
+
+        let mut peak_power = 0.0;
+        let mut low = 0.0;
+        let mut mid = 0.0;
+        let mut high = 0.0;
+        for bin in (start.floor() as usize)..(end.ceil() as usize) {
+            let overlap = end.min((bin + 1) as f64) - start.max(bin as f64);
+            let peak = f64::from(map.peaks[bin]);
+            peak_power += overlap * peak * peak;
+            low += overlap * f64::from(map.low[bin]);
+            mid += overlap * f64::from(map.mid[bin]);
+            high += overlap * f64::from(map.high[bin]);
+        }
+        let covered = end - start;
+        let normalized = |value: f64| (value / 255.0).clamp(0.0, 1.0) as f32;
+        Some((
+            normalized((peak_power / covered).sqrt()),
+            normalized(low / covered),
+            normalized(mid / covered),
+            normalized(high / covered),
+        ))
+    }
+
+    pub fn sparkline_peaks(&self, count: usize) -> Vec<f32> {
+        let span_ms = self.map.duration_ms.max(self.map.covered_ms);
+        (0..count)
+            .map(|i| {
+                self.sample_bar_channels(i, count, span_ms)
+                    .map_or(0.0, |sample| sample.0)
+            })
+            .collect()
     }
 }
 
@@ -609,6 +660,44 @@ impl WaveformRuntime {
         self.live_bass_baseline = 0.0;
         self.prev_live_bass = 0.0;
         self.last_spectrum_at = None;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecommendationVisibility {
+    hidden: HashSet<String>,
+    pub(crate) refresh: bool,
+}
+
+impl RecommendationVisibility {
+    fn change(&mut self, id: &str, hidden: bool, in_feed: bool) {
+        if hidden {
+            if in_feed {
+                self.hidden.insert(id.to_owned());
+            }
+        } else {
+            self.hidden.remove(id);
+            self.refresh |= !in_feed;
+        }
+    }
+
+    pub(crate) fn visible(&self, track: &Track) -> bool {
+        self.hidden.is_empty() || !self.hidden.contains(&track.id)
+    }
+
+    pub(crate) fn tracks<'a>(
+        &'a self,
+        tracks: &'a [Track],
+    ) -> impl Iterator<Item = &'a Track> + Clone {
+        tracks.iter().filter(|track| self.visible(track))
+    }
+
+    pub(crate) fn count(&self, tracks: &[Track]) -> usize {
+        if self.hidden.is_empty() {
+            tracks.len()
+        } else {
+            self.tracks(tracks).count()
+        }
     }
 }
 
@@ -670,6 +759,9 @@ pub struct AppStore {
     pub eq_live_gains: [f32; 10],
     pub eq_preset_name: String,
     pub home: Option<MusicHomeData>,
+    pub(crate) recommendation_generation: u64,
+    pub(crate) home_visibility: RecommendationVisibility,
+    pub(crate) discover_visibility: RecommendationVisibility,
     pub charts: Option<MusicChartsData>,
     pub discover: Option<DiscoveryFeed>,
     pub mixes: Vec<PopularMix>,
@@ -829,6 +921,9 @@ impl AppStore {
             eq_live_gains: config.eq.bands_db,
             eq_preset_name: config.eq.preset.clone(),
             home: None,
+            recommendation_generation: 0,
+            home_visibility: Default::default(),
+            discover_visibility: Default::default(),
             charts: None,
             discover: None,
             mixes: Vec::new(),
@@ -1013,6 +1108,15 @@ impl AppStore {
         }
     }
 
+    pub(crate) fn recent_spectrum(&self) -> Option<&[f32]> {
+        (!self.spectrum.bands.is_empty()
+            && self
+                .waveform_runtime
+                .last_spectrum_at
+                .is_some_and(|ts| ts.elapsed() <= Duration::from_millis(LIVE_SPECTRUM_STALE_MS)))
+        .then_some(&self.spectrum.bands)
+    }
+
     pub fn step_spectrum_smoothing(&mut self, dt_secs: f32) {
         let rise = (dt_secs * 24.0).clamp(0.15, 0.9);
         let fall = (dt_secs * 9.0).clamp(0.05, 0.5);
@@ -1074,8 +1178,31 @@ impl AppStore {
         self.waveform_frame.next_drop_ms = self
             .waveform
             .as_ref()
-            .and_then(|wf| wf.next_climax_after(pos_ms))
+            .and_then(|wf| wf.next_fx_peak_after(pos_ms))
             .map(|target| target.saturating_sub(pos_ms));
+    }
+
+    pub(crate) fn climax_seek_end_ms(&self) -> u64 {
+        let duration = match self.playback.duration_ms {
+            0 => u64::MAX,
+            duration => duration,
+        };
+        self.playback.ab_loop.map_or(duration, |(start, end)| {
+            if end > start {
+                duration.min(end)
+            } else {
+                duration
+            }
+        })
+    }
+
+    pub(crate) fn next_climax_jump(&self) -> Option<&WaveformSection> {
+        let track = self.playback.current_track.as_ref()?;
+        let wf = self.waveform.as_ref()?;
+        if self.playback.axis != AppAxis::Music || wf.track_id != track.id {
+            return None;
+        }
+        wf.next_climax_jump(self.playback_position_ms(), self.climax_seek_end_ms())
     }
 
     pub fn apply_waveform_update(&mut self, mut update: WaveformUpdate) -> bool {
@@ -1084,14 +1211,27 @@ impl AppStore {
         }
         update.map.sanitize();
 
-        if let Some(active_id) = self.playback.current_track.as_ref().map(|t| t.id.as_str())
-            && active_id != update.track_id
+        if self.playback.axis != AppAxis::Music
+            || self
+                .playback
+                .current_track
+                .as_ref()
+                .is_none_or(|t| t.id != update.track_id)
         {
             return false;
         }
 
         if let Some(existing) = self.waveform.as_ref()
             && existing.track_id == update.track_id
+            && existing.map.version == WAVEFORM_VERSION
+            && update.map.version != WAVEFORM_VERSION
+        {
+            return false;
+        }
+
+        if let Some(existing) = self.waveform.as_ref()
+            && existing.track_id == update.track_id
+            && (existing.map.version == WAVEFORM_VERSION || update.map.version != WAVEFORM_VERSION)
         {
             match (
                 existing.playback_epoch.as_deref(),
@@ -1173,7 +1313,7 @@ impl AppStore {
         self.waveform_frame.section_kind = section.map(|s| s.kind);
         self.waveform_frame.is_climax = section.is_some_and(|s| is_climax_kind(s.kind));
         self.waveform_frame.next_drop_ms = indexed
-            .next_climax_after(pos_ms)
+            .next_fx_peak_after(pos_ms)
             .map(|target| target.saturating_sub(pos_ms));
         self.waveform = Some(indexed);
         true
@@ -1203,7 +1343,7 @@ impl AppStore {
         let is_climax = section.is_some_and(|s| is_climax_kind(s.kind));
         let next_drop_ms = waveform
             .as_deref()
-            .and_then(|wf| wf.next_climax_after(pos_ms))
+            .and_then(|wf| wf.next_fx_peak_after(pos_ms))
             .map(|target| target.saturating_sub(pos_ms));
 
         let cur_track_key = active_track_id
@@ -1215,13 +1355,7 @@ impl AppStore {
             prev_pos_ms.is_none_or(|prev| pos_ms < prev || pos_ms.saturating_sub(prev) > 500);
         let discontinuity = track_changed || large_seek;
 
-        let live_fft = if playing
-            && !self.spectrum.bands.is_empty()
-            && self
-                .waveform_runtime
-                .last_spectrum_at
-                .is_some_and(|ts| ts.elapsed() <= Duration::from_millis(LIVE_SPECTRUM_STALE_MS))
-        {
+        let live_fft = if playing && self.recent_spectrum().is_some() {
             let bass = mean_spectrum_band(&self.spectrum.bands, 0, 20);
             let mid = mean_spectrum_band(&self.spectrum.bands, 20, 46);
             let high = mean_spectrum_band(&self.spectrum.bands, 46, 64);
@@ -1431,6 +1565,11 @@ impl AppStore {
 
     pub(crate) fn apply_auth_change(&mut self, account: AccountStatus) {
         self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.recommendation_generation = self.recommendation_generation.wrapping_add(1);
+        self.home = None;
+        self.discover = None;
+        self.home_visibility = Default::default();
+        self.discover_visibility = Default::default();
         self.account = account;
         self.cloud_liked.clear();
         self.cloud_playlists.clear();
@@ -1669,6 +1808,27 @@ impl AppStore {
                 );
             }
             WsEvent::Auth(account) => self.apply_auth_change(account),
+            WsEvent::RecommendationsInvalidated => {
+                self.recommendation_generation = self.recommendation_generation.wrapping_add(1);
+                self.home_visibility.refresh = true;
+                self.discover_visibility.refresh = true;
+            }
+            WsEvent::RecommendationChanged { track, hidden } => {
+                self.recommendation_generation = self.recommendation_generation.wrapping_add(1);
+                if let Some(home) = &self.home {
+                    let available = home
+                        .quick_picks
+                        .iter()
+                        .chain(home.sections.iter().flat_map(|section| &section.items))
+                        .any(|t| t.id == track.id);
+                    self.home_visibility.change(&track.id, hidden, available);
+                }
+                if let Some(feed) = &self.discover {
+                    let available = feed.tracks.iter().any(|item| item.track.id == track.id);
+                    self.discover_visibility
+                        .change(&track.id, hidden, available);
+                }
+            }
             WsEvent::Loudness(frame) => self.playback.loudness = Some(frame),
             WsEvent::SignalPath(path) => self.playback.signal_path = Some(path),
             WsEvent::VideoSync(frame) => {
@@ -1924,6 +2084,82 @@ mod tests {
         assert!(store.loading_indicator_visible());
         store.mini_mode = true;
         assert!(!store.loading_indicator_visible());
+    }
+
+    #[test]
+    fn hidden_recommendations_leave_playback_alone_and_invalidate_outstanding_requests() {
+        use rytm_core::{DiscoveryFeed, MusicHomeData, Track};
+
+        let (_rt, mut store) = test_store();
+        let t = Track {
+            id: "a".into(),
+            ..Default::default()
+        };
+        let other = Track {
+            id: "b".into(),
+            ..Default::default()
+        };
+        store.playback.current_track = Some(t.clone());
+        store.home = Some(MusicHomeData {
+            quick_picks: vec![t.clone(), other.clone(), t.clone()],
+            sections: vec![rytm_core::MusicHomeSection {
+                title: "shelf".into(),
+                items: vec![t.clone()],
+            }],
+            ..Default::default()
+        });
+        store.discover = Some(DiscoveryFeed {
+            tracks: vec![rytm_core::DiscoveryTrack {
+                track: t.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let track = rytm_core::HiddenRecommendation {
+            id: t.id.clone(),
+            title: "Title".into(),
+            artist: "Artist".into(),
+        };
+        let before = store.recommendation_generation;
+        store.apply_ws_event(WsEvent::RecommendationChanged {
+            track: track.clone(),
+            hidden: true,
+        });
+        assert_ne!(store.recommendation_generation, before);
+        let home = store.home.as_ref().unwrap();
+        assert!(store.home_visibility.tracks(&home.quick_picks).eq([&other]));
+        assert_eq!(store.home_visibility.count(&home.sections[0].items), 0);
+        assert!(
+            !store
+                .discover_visibility
+                .visible(&store.discover.as_ref().unwrap().tracks[0].track)
+        );
+        let after = store.recommendation_generation;
+        store.apply_ws_event(WsEvent::RecommendationChanged {
+            track,
+            hidden: false,
+        });
+        assert_ne!(store.recommendation_generation, after);
+        let home = store.home.as_ref().unwrap();
+        assert!(
+            store
+                .home_visibility
+                .tracks(&home.quick_picks)
+                .eq([&t, &other, &t])
+        );
+        assert_eq!(store.home_visibility.count(&home.sections[0].items), 1);
+        assert!(
+            store
+                .discover_visibility
+                .visible(&store.discover.as_ref().unwrap().tracks[0].track)
+        );
+        assert!(!store.home_visibility.refresh && !store.discover_visibility.refresh);
+        let generation = store.recommendation_generation;
+        store.apply_ws_event(WsEvent::RecommendationsInvalidated);
+        assert_ne!(generation, store.recommendation_generation);
+        assert!(store.home_visibility.refresh && store.discover_visibility.refresh);
+        assert!(store.home.is_some() && store.discover.is_some());
+        assert_eq!(store.playback.current_track.as_ref(), Some(&t));
     }
 
     fn test_store() -> (tokio::runtime::Runtime, AppStore) {
@@ -2548,12 +2784,10 @@ mod tests {
         assert_eq!(wf.latest_beat_in_window(0, 500), Some(500));
         assert_eq!(wf.latest_beat_in_window(500, 999), None);
 
-        // Climax starts strictly future lookup includes Chorus, Drop, and climax_ms.
-        assert_eq!(wf.climax_starts, vec![2_000, 4_000, 4_500]);
-        assert_eq!(wf.next_climax_after(0), Some(2_000));
-        assert_eq!(wf.next_climax_after(2_000), Some(4_000));
-        assert_eq!(wf.next_climax_after(4_000), Some(4_500));
-        assert_eq!(wf.next_climax_after(4_500), None);
+        assert_eq!(wf.next_fx_peak_after(0), Some(2_000));
+        assert_eq!(wf.next_fx_peak_after(2_000), Some(4_000));
+        assert_eq!(wf.next_fx_peak_after(4_000), Some(4_500));
+        assert_eq!(wf.next_fx_peak_after(4_500), None);
 
         // Channel interpolation and sparkline resampling.
         let (peak, _, _, _, _) = wf.sample_channels(500).expect("covered midpoint");
@@ -2565,6 +2799,79 @@ mod tests {
             spark
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+    }
+
+    fn waveform_for_bar_sampling(
+        peaks: Vec<u8>,
+        bin_width_ms: u64,
+        covered_ms: u64,
+        duration_ms: u64,
+    ) -> super::IndexedWaveform {
+        super::IndexedWaveform::from_update(rytm_core::WaveformUpdate {
+            track_id: "bar-sampling".into(),
+            playback_epoch: None,
+            map: rytm_core::TrackWaveformMap {
+                low: peaks.clone(),
+                peaks,
+                bin_width_ms,
+                covered_ms,
+                duration_ms,
+                ..Default::default()
+            },
+        })
+    }
+
+    #[test]
+    fn waveform_bars_and_sparkline_keep_energy_differences_with_equal_maxima() {
+        let wf = waveform_for_bar_sampling(vec![240, 0, 240, 240], 100, 400, 400);
+        let quiet = wf.sample_bar_channels(0, 2, 400).unwrap();
+        let loud = wf.sample_bar_channels(1, 2, 400).unwrap();
+        assert!((quiet.0 - loud.0 / 2.0_f32.sqrt()).abs() < 1e-6);
+        assert!((loud.0 - 240.0 / 255.0).abs() < 1e-6);
+        assert!((quiet.1 - loud.1 / 2.0).abs() < 1e-6);
+        assert_eq!(wf.sparkline_peaks(2), vec![quiet.0, loud.0]);
+        let single_bar = wf.sparkline_peaks(1)[0];
+        assert!(quiet.0 < single_bar && single_bar < loud.0);
+        assert!(wf.sparkline_peaks(0).is_empty());
+    }
+
+    #[test]
+    fn waveform_bars_weight_fractional_overlap_and_keep_exact_boundaries() {
+        let wf = waveform_for_bar_sampling(vec![0, 255], 100, 200, 200);
+        assert_eq!(
+            wf.sample_bar_channels(0, 2, 200),
+            Some((0.0, 0.0, 0.0, 0.0))
+        );
+        assert_eq!(
+            wf.sample_bar_channels(1, 2, 200),
+            Some((1.0, 1.0, 0.0, 0.0))
+        );
+
+        let mostly_silent = wf.sample_bar_channels(0, 1, 101).unwrap();
+        assert!((mostly_silent.0 - (1.0_f32 / 101.0).sqrt()).abs() < 1e-6);
+        assert!((mostly_silent.1 - 1.0 / 101.0).abs() < 1e-6);
+
+        assert_eq!(wf.sample_bar_channels(999, 2000, 200).unwrap().0, 0.0);
+        assert_eq!(wf.sample_bar_channels(1000, 2000, 200).unwrap().0, 1.0);
+        assert!(wf.sample_bar_channels(2000, 2000, 200).is_none());
+    }
+
+    #[test]
+    fn waveform_bars_leave_unmeasured_tail_empty() {
+        let partial = waveform_for_bar_sampling(vec![0, 200], 100, 110, 400);
+        let edge = partial.sample_bar_channels(0, 3, 400).unwrap();
+        assert!((edge.0 - (200.0 / 255.0) * (10.0_f32 / 110.0).sqrt()).abs() < 1e-6);
+        assert!(partial.sample_bar_channels(1, 3, 400).is_none());
+        assert_eq!(
+            partial.sparkline_peaks(4),
+            vec![0.0, 200.0 / 255.0, 0.0, 0.0]
+        );
+
+        let inferred_width = waveform_for_bar_sampling(vec![100, 200], 0, 100, 400);
+        assert_eq!(
+            inferred_width.sparkline_peaks(4),
+            vec![100.0 / 255.0, 0.0, 0.0, 0.0]
         );
     }
 
@@ -2708,6 +3015,89 @@ mod tests {
         assert!(store.waveform_frame.is_climax);
         assert_eq!(store.waveform_frame.next_drop_ms, Some(484));
         assert!(store.waveform_frame.has_waveform);
+    }
+
+    #[test]
+    fn chorus_beyond_the_seek_limit_does_not_hide_an_earlier_drop() {
+        use rytm_core::WaveformSectionKind::{Chorus, Drop};
+
+        let mut update = mk_test_waveform_update("track-1");
+        for section in &mut update.map.sections {
+            section.kind = match section.kind {
+                Chorus => Drop,
+                Drop => Chorus,
+                other => other,
+            };
+        }
+        let wf = super::IndexedWaveform::from_update(update);
+        for (end, expected) in [
+            (2_000, None),
+            (3_999, Some((2_000, Drop))),
+            (4_000, Some((2_000, Drop))),
+            (4_001, Some((4_000, Chorus))),
+        ] {
+            assert_eq!(
+                wf.next_climax_jump(0, end).map(|s| (s.start_ms, s.kind)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn climax_jump_prefers_chorus_then_wraps_and_ignores_unseekable_starts() {
+        use rytm_core::WaveformSectionKind::{Chorus, Drop};
+
+        let (_rt, mut store) = test_store();
+        let mut update = mk_test_waveform_update("track-1");
+        update.map.sections.push(rytm_core::WaveformSection {
+            start_ms: 8_000,
+            end_ms: 9_000,
+            kind: Chorus,
+            intensity: 220,
+        });
+        assert!(!store.apply_waveform_update(update.clone()));
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::Music,
+            current_track: Some(mk_test_track("track-1", 10_000)),
+            duration_ms: 10_000,
+            ..Default::default()
+        });
+
+        let mut outdated = update.clone();
+        outdated.map.version = if rytm_core::WAVEFORM_VERSION > 1 {
+            rytm_core::WAVEFORM_VERSION - 1
+        } else {
+            rytm_core::WAVEFORM_VERSION + 1
+        };
+        outdated.map.revision += 1;
+        assert!(store.apply_waveform_update(outdated.clone()));
+        assert!(store.next_climax_jump().is_none());
+        assert!(store.apply_waveform_update(update));
+        assert!(!store.apply_waveform_update(outdated));
+
+        let target = |store: &AppStore| store.next_climax_jump().map(|s| (s.start_ms, s.kind));
+        store.reset_clock(2_100);
+        assert_eq!(target(&store), Some((8_000, Chorus)));
+        store.reset_clock(8_100);
+        assert_eq!(target(&store), Some((2_000, Chorus)));
+        store.playback.ab_loop = Some((0, 2_000));
+        assert_eq!(target(&store), None);
+        store.playback.ab_loop = None;
+        store.playback.duration_ms = 8_000;
+        assert_eq!(target(&store), Some((2_000, Chorus)));
+
+        let mut drop_only = mk_test_waveform_update("track-1");
+        drop_only.map.sections.retain(|s| s.kind != Chorus);
+        drop_only.map.peak_drop_ms = Some(5_000);
+        assert!(store.apply_waveform_update(drop_only));
+        assert_eq!(target(&store), Some((4_000, Drop)));
+
+        store.set_playback(PlaybackSnapshot {
+            axis: AppAxis::YouTube,
+            ..Default::default()
+        });
+        assert!(!store.apply_waveform_update(mk_test_waveform_update("track-1")));
+        assert_eq!(target(&store), None);
     }
 
     #[test]

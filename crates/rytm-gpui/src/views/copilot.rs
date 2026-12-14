@@ -175,13 +175,30 @@ fn run_backend_result<F, Fut, T>(
     .detach();
 }
 
+pub(super) const TRACK_MATCHES: [(&str, &str, &str); 7] = [
+    ("eq_balance", "Balance", "バランス"),
+    ("eq_match_vocal", "Vocals", "歌声"),
+    ("eq_match_sub", "Bass", "低音"),
+    ("eq_match_warm", "Warmth", "温かみ"),
+    ("eq_match_air", "Air", "抜け"),
+    ("eq_match_soft", "Softer highs", "やわらかい高音"),
+    ("eq_match_personal", "My EQ", "自分の好み"),
+];
+
+fn track_match_action(action: Option<&str>) -> &'static str {
+    TRACK_MATCHES
+        .iter()
+        .find(|(id, _, _)| Some(*id) == action)
+        .map_or("eq_balance", |item| item.0)
+}
+
 pub(super) fn suggest_eq(
     app: &mut UltraFastApp,
-    _: &gpui::ClickEvent,
+    action: &'static str,
     window: &mut Window,
     cx: &mut AppCx<'_>,
 ) {
-    if let Some(item) = rytm_core::copilot::sample("eq_balance") {
+    if let Some(item) = rytm_core::copilot::sample(track_match_action(Some(action))) {
         if !app.store.copilot_open {
             app.dispatch(
                 ControlAction::Toggle(crate::app::Overlay::Copilot),
@@ -2148,5 +2165,30 @@ mod tests {
             oauth_outcome(&json!({"kind":"oauth_error","provider":"openai_oauth","error":"denied"}), "openai_oauth"),
             Some(Err(BackendError::BadRequest(reason))) if reason == "denied"
         ));
+    }
+}
+
+#[cfg(test)]
+mod track_match_tests {
+    use super::*;
+
+    #[test]
+    fn remeasuring_keeps_the_selected_sound_and_never_runs_an_unrelated_action() {
+        let mut ids = std::collections::HashSet::new();
+        for (id, en, ja) in TRACK_MATCHES {
+            assert!(ids.insert(id) && !en.is_empty() && !ja.is_empty());
+            assert_eq!(track_match_action(Some(id)), id);
+            let sample = rytm_core::copilot::sample(id).unwrap();
+            assert!(sample.prompt.is_none());
+            assert_eq!(sample.group, rytm_core::copilot::Group::Sound);
+        }
+        for value in [
+            None,
+            Some("sleep_25"),
+            Some("ask_lyrics"),
+            Some("eq_match_arbitrary"),
+        ] {
+            assert_eq!(track_match_action(value), "eq_balance");
+        }
     }
 }

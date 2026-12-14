@@ -16,12 +16,12 @@ use std::pin::Pin;
 use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
     ApprovePlaylistProposalResponse, AudioDeviceInfo, CacheSummary, ChannelSubscription,
-    ChannelVideosPage, DiscoveryFeed, EqSettings, ListeningStats, LyricsBundle, MusicChartsData,
-    MusicHomeData, MusicSearchResults, MusicShelfPlaylist, PlaybackSnapshot, Playlist,
-    PlaylistProposal, PopularMix, ProposePlaylistRequest, QueueState, SleepTimerStatus,
-    SponsorSegment, TalkTranslateRequest, TalkTranslateResponse, TalkTranslateStatus, Track,
-    UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WaveformUpdate,
-    YouTubeComment, YouTubeHomeData,
+    ChannelVideosPage, DiscoveryFeed, EqSettings, HiddenRecommendation, ListeningStats,
+    LyricsBundle, MusicChartsData, MusicHomeData, MusicSearchResults, MusicShelfPlaylist,
+    PlaybackSnapshot, Playlist, PlaylistProposal, PopularMix, ProposePlaylistRequest, QueueState,
+    SleepTimerStatus, SponsorSegment, TalkTranslateRequest, TalkTranslateResponse,
+    TalkTranslateStatus, Track, UpdateStatus, VideoDetails, VideoItem, VideoProgressItem,
+    VideoStreamCatalog, WaveformUpdate, YouTubeComment, YouTubeHomeData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -322,6 +322,18 @@ pub trait RytmBackend: Send + Sync + 'static {
     // ---------------------------------------------------------------- music axis
     /// `GET /api/music/home` payload.
     fn music_home(&self) -> BoxedFut<'_, BackendResult<MusicHomeData>>;
+
+    fn hidden_recommendations(&self) -> BoxedFut<'_, BackendResult<Vec<HiddenRecommendation>>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+
+    fn set_recommendation_hidden(
+        &self,
+        _track: HiddenRecommendation,
+        _hidden: bool,
+    ) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `GET /api/music/charts?country=..` payload.
     fn music_charts(&self, country: String) -> BoxedFut<'_, BackendResult<MusicChartsData>>;
     /// `GET /api/music/charts?country=..&genre=..&genre_params=..` payload.

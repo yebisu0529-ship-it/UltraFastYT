@@ -215,6 +215,7 @@ pub(super) fn render(
     );
     if ended || (stale && !preview) {
         if offer.media_id.is_some() && status != "undone" {
+            let action = super::track_match_action(step["action"].as_str());
             card = card.child(
                 Button::new(("eq-remeasure", index))
                     .small()
@@ -226,10 +227,8 @@ pub(super) fn render(
                             || !has_track
                             || app.store.playback.audio_media_id.is_none(),
                     )
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        if let Some(item) = rytm_core::copilot::sample("eq_balance") {
-                            super::gallery::choose(app, item.localized(app.store.locale), cx);
-                        }
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        super::suggest_eq(app, action, window, cx);
                     })),
             );
         }
