@@ -70,6 +70,62 @@ async fn ws_session(mut socket: WebSocket, state: Arc<ServerState>) {
     let _ = tokio::time::timeout(SPECTRUM_INTERVAL, socket.send(Message::Close(None))).await;
 }
 
+#[derive(Default)]
+pub struct LaggedEvents {
+    retained: std::collections::VecDeque<WsEvent>,
+    timer: Option<rytm_core::SleepTimerStatus>,
+    handoff: Option<rytm_core::HandoffPayload>,
+}
+
+impl LaggedEvents {
+    pub fn drain(events: &mut broadcast::Receiver<WsEvent>) -> Self {
+        let mut pending = Self::default();
+        for _ in 0..events.len() {
+            match events.try_recv() {
+                Ok(
+                    WsEvent::State(_)
+                    | WsEvent::VideoSync(_)
+                    | WsEvent::Spectrum { .. }
+                    | WsEvent::SignalPath(_)
+                    | WsEvent::Loudness(_),
+                ) => {}
+                Ok(WsEvent::SleepTimer(timer)) => pending.timer = Some(timer),
+                Ok(WsEvent::Handoff(handoff)) => pending.handoff = Some(handoff),
+                Ok(other) => pending.retained.push_back(other),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        pending
+    }
+
+    pub fn replay(
+        mut self,
+        snapshot: Option<rytm_core::PlaybackSnapshot>,
+        timer: Option<rytm_core::SleepTimerStatus>,
+    ) -> std::collections::VecDeque<WsEvent> {
+        if let Some(snapshot) = snapshot {
+            let id = match snapshot.axis {
+                rytm_core::AppAxis::Music => snapshot.current_track.as_ref().map(|t| &t.id),
+                rytm_core::AppAxis::YouTube => snapshot.current_video.as_ref().map(|v| &v.id),
+            };
+            if let Some(mut handoff) = self.handoff
+                && handoff.to_axis == snapshot.axis
+                && Some(&handoff.media_id) == id
+            {
+                handoff.position_ms = snapshot.position_ms;
+                handoff.was_playing = snapshot.status == PlaybackStatus::Playing;
+                self.retained.push_front(WsEvent::Handoff(handoff));
+            }
+            self.retained.push_front(WsEvent::State(snapshot));
+        }
+        if let Some(timer) = timer.or(self.timer) {
+            self.retained.push_back(WsEvent::SleepTimer(timer));
+        }
+        self.retained
+    }
+}
+
 async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
     let mut events = state.ws.subscribe();
 
@@ -92,31 +148,16 @@ async fn pump_session(socket: &mut WebSocket, state: &ServerState) {
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::debug!(skipped, "ws session lagged behind broadcasts");
-                    let mut retained = Vec::new();
-                    let mut closed = false;
-                    loop {
-                        match events.try_recv() {
-                            Ok(WsEvent::State(_)) => {}
-                            Ok(other) => retained.push(other),
-                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::TryRecvError::Empty) => break,
-                            Err(broadcast::error::TryRecvError::Closed) => {
-                                closed = true;
-                                break;
-                            }
+                    let pending = LaggedEvents::drain(&mut events);
+                    let (snapshot, timer) = tokio::join!(
+                        state.backend.snapshot(),
+                        state.backend.sleep_timer_status()
+                    );
+                    let mut replay = pending.replay(snapshot.ok(), timer.ok());
+                    while let Some(event) = replay.pop_front() {
+                        if send_event(socket, event).await.is_err() {
+                            return;
                         }
-                    }
-                    if send_snapshot(socket, state).await.is_err() {
-                        break;
-                    }
-                    for other in retained {
-                        if send_event(socket, other).await.is_err() {
-                            closed = true;
-                            break;
-                        }
-                    }
-                    if closed {
-                        break;
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -214,6 +255,111 @@ mod tests {
         })
         .await
         .expect("WebSocket frame timed out")
+    }
+
+    #[test]
+    fn lagged_handoff_follows_the_current_media_and_clock() {
+        use rytm_core::{AppAxis, HandoffPayload, PlaybackSnapshot, Track};
+
+        let snapshot = PlaybackSnapshot {
+            axis: AppAxis::Music,
+            current_track: Some(Track {
+                id: "current".into(),
+                ..Default::default()
+            }),
+            status: PlaybackStatus::Paused,
+            position_ms: 51_000,
+            ..Default::default()
+        };
+        for (target, media, keep) in [
+            (AppAxis::Music, "previous", false),
+            (AppAxis::YouTube, "current", false),
+            (AppAxis::Music, "current", true),
+        ] {
+            let ws = WsBroadcaster::new();
+            let mut rx = ws.subscribe();
+            for _ in 0..300 {
+                ws.send(WsEvent::State(snapshot.clone()));
+            }
+            ws.send(WsEvent::Handoff(HandoffPayload {
+                from_axis: if target == AppAxis::Music {
+                    AppAxis::YouTube
+                } else {
+                    AppAxis::Music
+                },
+                to_axis: target,
+                media_id: media.into(),
+                position_ms: 10,
+                was_playing: true,
+            }));
+            let mut events = LaggedEvents::drain(&mut rx).replay(Some(snapshot.clone()), None);
+            assert!(matches!(events.pop_front(), Some(WsEvent::State(s)) if s == snapshot));
+            if keep {
+                assert!(matches!(events.pop_front(), Some(WsEvent::Handoff(h))
+                    if h.position_ms == 51_000 && !h.was_playing && h.media_id == "current"));
+            }
+            assert!(events.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_video_resync_never_replays_stale_clocks() {
+        let state = test_state();
+        let playing = state
+            .backend
+            .play(crate::backend::PlayRequest {
+                video_id: Some("AbCd0123-_Z".into()),
+                position_ms: Some(20_000),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let paused = state.backend.pause().await.unwrap();
+        assert_eq!(playing.sync_epoch, paused.sync_epoch);
+        let timer = state
+            .backend
+            .set_sleep_timer("minutes".into(), Some(30))
+            .await
+            .unwrap();
+        let (port, server) = start_server(state.clone(), 0).await.unwrap();
+        let mut socket = connect(port).await;
+        let _ = read_frame(&mut socket).await;
+        for _ in 0..512 {
+            state.ws.send(WsEvent::State(playing.clone()));
+        }
+        state.ws.send(WsEvent::VideoSync(rytm_core::VideoSyncFrame {
+            media_id: "AbCd0123-_Z".into(),
+            sync_epoch: playing.sync_epoch,
+            seq: 9,
+            media_pts_ms: 13_500,
+            rate: 1.0,
+            running: true,
+        }));
+        state.ws.send(WsEvent::Spectrum {
+            bands: vec![],
+            peak: 0.0,
+            position_ms: 13_500,
+        });
+        state.ws.send(WsEvent::SleepTimer(Default::default()));
+        let result = serde_json::json!({"kind":"final","run_id":"kept"});
+        state.ws.send(WsEvent::AiStep(result.clone()));
+        for expected in [
+            WsEvent::State(paused),
+            WsEvent::AiStep(result),
+            WsEvent::SleepTimer(timer),
+        ] {
+            let (opcode, frame) = read_frame(&mut socket).await;
+            assert_eq!(opcode, 1);
+            assert_eq!(serde_json::from_slice::<WsEvent>(&frame).unwrap(), expected);
+        }
+        let after = serde_json::json!({"kind":"final","run_id":"post"});
+        state.ws.send(WsEvent::AiStep(after.clone()));
+        let (_, frame) = read_frame(&mut socket).await;
+        assert_eq!(
+            serde_json::from_slice::<WsEvent>(&frame).unwrap(),
+            WsEvent::AiStep(after)
+        );
+        server.abort();
     }
 
     #[tokio::test]

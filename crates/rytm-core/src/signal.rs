@@ -198,6 +198,8 @@ pub struct VideoProgressItem {
 pub struct SleepTimerStatus {
     pub active: bool,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
     pub remaining_ms: u64,
     pub fading: bool,
 }

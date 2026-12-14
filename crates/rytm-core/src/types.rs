@@ -598,20 +598,22 @@ impl LyricsBundle {
 
             line.words.truncate(MAX_LYRIC_LINE_WORDS);
             let mut prev_word_ms = line.time_ms;
-            let mut kept_words = Vec::with_capacity(line.words.len());
-            for mut word in std::mem::take(&mut line.words) {
+            let mut word_bytes = 0;
+            line.words.retain_mut(|word| {
                 word.start_ms = word.start_ms.max(prev_word_ms);
                 prev_word_ms = word.start_ms;
                 if let Some(end) = word.end_ms {
                     word.end_ms = Some(end.max(word.start_ms));
                 }
                 word.text = clean_lyric_text(&word.text, false, MAX_LYRIC_LINE_CHARS);
-                if !word.text.is_empty() && word.text.len() <= remaining_bytes {
-                    remaining_bytes -= word.text.len();
-                    kept_words.push(word);
-                }
+                word_bytes += word.text.len();
+                !word.text.is_empty()
+            });
+            if word_bytes > remaining_bytes || line.words.iter().all(|w| w.text.trim().is_empty()) {
+                line.words.clear();
+            } else {
+                remaining_bytes -= word_bytes;
             }
-            line.words = kept_words;
             if !line.vocal_curve_ms.is_empty() {
                 line.vocal_curve_ms.truncate(33);
                 let mut prev = 0u32;
@@ -1760,6 +1762,7 @@ mod tests {
         let sleep = SleepTimerStatus {
             active: true,
             mode: "countdown".to_string(),
+            minutes: Some(1),
             remaining_ms: 60_000,
             fading: false,
         };
@@ -1769,6 +1772,11 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&sleep).unwrap()).unwrap();
         assert_eq!(prog_dec, prog);
         assert_eq!(sleep_dec, sleep);
+        let mut legacy = serde_json::to_value(&sleep).unwrap();
+        legacy.as_object_mut().unwrap().remove("minutes");
+        let old_status: SleepTimerStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old_status.minutes, None);
+        assert_eq!(old_status.remaining_ms, 60_000);
     }
 
     #[test]
@@ -1789,6 +1797,49 @@ mod tests {
             let decoded: WsEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, event);
         }
+    }
+
+    #[test]
+    fn lyrics_sanitize_drops_whitespace_only_timing_and_partial_byte_budget_rows() {
+        let make_line = |text: String, words: &[&str]| LyricLine {
+            time_ms: 0,
+            end_ms: None,
+            text,
+            translation: None,
+            words: words
+                .iter()
+                .map(|word| LyricWord {
+                    start_ms: 0,
+                    end_ms: None,
+                    text: (*word).to_string(),
+                })
+                .collect(),
+            vocal_curve_ms: Vec::new(),
+        };
+        let mut lines = vec![
+            make_line("星空".into(), &[" ", "　"]),
+            make_line("a b".into(), &["a", " ", "b"]),
+        ];
+        let available = MAX_LYRIC_TOTAL_TEXT_BYTES - "星空a ba b夜".len() - 1;
+        lines.extend(
+            (0..available)
+                .step_by(MAX_LYRIC_LINE_CHARS)
+                .map(|i| make_line("x".repeat((available - i).min(MAX_LYRIC_LINE_CHARS)), &[])),
+        );
+        lines.push(make_line("夜".into(), &[" ", "夜"]));
+        let mut bundle = LyricsBundle {
+            track_id: "truncated".into(),
+            synced: true,
+            source: "test".into(),
+            lines,
+            plain: None,
+        };
+        bundle.sanitize();
+        assert!(bundle.lines[0].words.is_empty());
+        assert_eq!(bundle.lines[1].words[1].text, " ");
+        let last = bundle.lines.last().unwrap();
+        assert_eq!(last.text, "夜");
+        assert!(last.words.is_empty());
     }
 
     #[test]

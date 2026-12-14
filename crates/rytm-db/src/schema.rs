@@ -1,8 +1,8 @@
 //! Idempotent SQLite schema migration and connection tuning.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
 use crate::error::Result;
 
@@ -149,13 +149,37 @@ CREATE INDEX IF NOT EXISTS idx_waveform_cache_updated ON waveform_cache (updated
 /// Prepares a fresh or existing connection: WAL journaling, normal sync,
 /// foreign keys and a small busy timeout for the rare cross-process case.
 pub fn configure(conn: &Connection) -> Result<()> {
+    let timeout = Duration::from_secs(5);
+    let wal = enable_wal(conn, timeout);
+    conn.busy_timeout(timeout)?;
+    wal?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;",
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
     Ok(())
+}
+
+fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + timeout;
+    conn.busy_timeout(timeout)?;
+    loop {
+        let err = match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            Err(err) if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => err,
+            result => return result,
+        };
+        // SQLite can bypass its busy handler during a rollback-journal lock upgrade.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(10).min(remaining));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(err);
+        }
+        conn.busy_timeout(remaining)?;
+    }
 }
 
 struct TxRollbackGuard<'a> {
@@ -216,6 +240,51 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn configure_waits_for_a_reserved_lock_during_wal_upgrade() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("library.db");
+        let writer = Connection::open(&path)?;
+        writer.execute_batch("CREATE TABLE probe (id INTEGER); BEGIN IMMEDIATE;")?;
+        let connection = Connection::open(&path)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(160));
+            writer.execute_batch("ROLLBACK")
+        });
+        let result = configure(&connection);
+        release.join().unwrap()?;
+        result?;
+
+        let journal_mode: String =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        assert_eq!(journal_mode, "wal");
+        let busy_timeout: i64 =
+            connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        assert_eq!(busy_timeout, 5000);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_upgrade_respects_one_timeout_for_reserved_and_exclusive_locks() -> Result<()> {
+        let budget = Duration::from_millis(80);
+        for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+            let dir = tempdir()?;
+            let path = dir.path().join("library.db");
+            let writer = Connection::open(&path)?;
+            writer.execute_batch("CREATE TABLE probe (id INTEGER)")?;
+            writer.execute_batch(begin)?;
+            let connection = Connection::open(&path)?;
+
+            let start = Instant::now();
+            let err = enable_wal(&connection, budget).unwrap_err();
+            let elapsed = start.elapsed();
+            assert_eq!(err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+            assert!(elapsed >= budget, "{begin}: {elapsed:?}");
+            assert!(elapsed < Duration::from_millis(500), "{begin}: {elapsed:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn migrate_is_idempotent_and_creates_every_table() -> Result<()> {

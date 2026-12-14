@@ -1054,13 +1054,6 @@ impl LibraryDb {
         Ok(removed > 0)
     }
 
-    /// Drops every index row.
-    pub(crate) fn cache_clear(&self) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM audio_cache_index", params![])?;
-        Ok(())
-    }
-
     /// Lists all entries, least-recently-accessed first.
     pub(crate) fn cache_entries_lru(&self) -> Result<Vec<AudioCacheEntry>> {
         self.with_reader(|conn| {

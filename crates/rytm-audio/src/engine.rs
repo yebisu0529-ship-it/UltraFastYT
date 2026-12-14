@@ -30,8 +30,7 @@ use crate::dsp::EqProcessor;
 use crate::fft::SpectrumAnalyzer;
 use crate::gapless::{
     GaplessController, GaplessPromotion, PullResult, RingBuffer, SourceTap,
-    invoke_waveform_callback, ring_samples_for_crossfade,
-    spawn_standby_predecoder_with_error_hook,
+    invoke_waveform_callback, ring_samples_for_crossfade, spawn_standby_predecoder_with_hooks,
 };
 use crate::meter::{LoudnessMeter, METER_TAP_LABEL, MeterTelemetry};
 use crate::time_stretch::WsolaTimeStretcher;
@@ -213,6 +212,8 @@ pub type WaveformCallback = Arc<dyn Fn(LiveWaveformSnapshot) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioMetrics {
     pub status: PlaybackStatus,
+    /// Last confirmed position if this error interrupted a seek.
+    pub seek_rollback_ms: Option<u64>,
     pub position_ms: u64,
     pub raw_position_ms: u64,
     pub duration_ms: u64,
@@ -480,9 +481,17 @@ impl RateAdapter {
     }
 }
 
+struct PlaybackFault {
+    message: String,
+    seek_rollback_ms: Option<u64>,
+}
+
 struct PlaybackPipeline {
     adapter: RateAdapter,
     gapless: GaplessController,
+    /// The confirmed position to restore while a requested seek has not landed
+    /// yet. `None` once the active decoder confirms it or its audio plays.
+    seek_fallback_ms: Option<u64>,
 }
 
 /// Everything shared between the API, decoder threads, audio callbacks, and
@@ -522,7 +531,7 @@ struct Inner {
     active_decoder_desc: RwLock<Option<DecoderDescription>>,
     sync_epoch: AtomicU64,
     sync_seq: AtomicU64,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<PlaybackFault>>,
     stream_error: Mutex<Option<String>>,
     output_rate: AtomicU32,
     output_latency_ms: AtomicU32,
@@ -561,10 +570,6 @@ struct Inner {
 }
 
 impl Inner {
-    fn set_error(&self, msg: String) {
-        *self.error.lock() = Some(msg);
-    }
-
     fn register_advice_tap(&self, tap: &Arc<SourceTap>) {
         let mut taps = self.advice_taps.lock();
         taps.retain(|weak| weak.strong_count() > 0);
@@ -572,14 +577,61 @@ impl Inner {
     }
 
     fn report_active_tap_error(&self, tap: &Arc<SourceTap>, message: String) {
-        let pipe = self.pipeline.lock();
+        let mut pipe = self.pipeline.lock();
         if pipe
             .gapless
             .active()
             .is_some_and(|active| Arc::ptr_eq(active, tap))
         {
-            self.set_error(message);
-            self.status.store(STATUS_STOPPED, Ordering::Release);
+            self.stop_on_error(&mut pipe, message);
+        }
+    }
+
+    fn stop_on_error(&self, pipe: &mut PlaybackPipeline, message: String) {
+        // Opening a resumed source can fail before the decoder ever attempts the seek.
+        pipe.seek_fallback_ms = None;
+        self.stop_with_fault(message, None);
+    }
+
+    fn stop_with_fault(&self, message: String, seek_rollback_ms: Option<u64>) {
+        if let Some(fallback_ms) = seek_rollback_ms {
+            self.seek_base_ms.store(fallback_ms, Ordering::Relaxed);
+            self.src_frames_bits
+                .store(0.0_f64.to_bits(), Ordering::Relaxed);
+            self.sync_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        *self.error.lock() = Some(PlaybackFault {
+            message,
+            seek_rollback_ms,
+        });
+        self.status.store(STATUS_STOPPED, Ordering::Release);
+    }
+
+    /// Settles the seek that `tap`'s decoder just ran and returns whether that
+    /// decoder should keep decoding. A newer request supersedes the outcome.
+    /// Success confirms the target. Failure stops playback, because the decoder
+    /// would otherwise resume from wherever the failed seek left it.
+    fn settle_seek(&self, tap: &Arc<SourceTap>, result: Result<(), AudioError>) -> bool {
+        let mut pipe = self.pipeline.lock();
+        if !pipe
+            .gapless
+            .active()
+            .is_some_and(|active| Arc::ptr_eq(active, tap))
+        {
+            return false;
+        }
+        if tap.seek_req.lock().is_some() {
+            return true;
+        }
+        match result {
+            Ok(()) => {
+                pipe.seek_fallback_ms = None;
+                true
+            }
+            Err(error) => {
+                self.stop_with_fault(format!("seek: {error}"), pipe.seek_fallback_ms.take());
+                false
+            }
         }
     }
 
@@ -641,7 +693,10 @@ impl Inner {
                 let Some(mut error) = self.error.try_lock() else {
                     return;
                 };
-                error.get_or_insert_with(|| message.clone());
+                error.get_or_insert_with(|| PlaybackFault {
+                    message: message.clone(),
+                    seek_rollback_ms: None,
+                });
             }
         }
         if self.decoded_duration_ms.load(Ordering::Relaxed) == 0 && position_ms > 0 {
@@ -762,8 +817,17 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
                 return 0;
             }
             let output_rate = inner.output_rate.load(Ordering::Relaxed).max(1);
-            let PlaybackPipeline { adapter, gapless } = &mut *pipe;
+            let PlaybackPipeline {
+                adapter,
+                gapless,
+                seek_fallback_ms,
+            } = &mut *pipe;
             pull_res = adapter.pull_from_gapless(gapless, stereo, output_rate, crossfade_secs);
+            if pull_res.frames_written > 0 || pull_res.promoted {
+                // A seek empties the ring, so audio played since then comes from its
+                // target. A promotion also starts a fresh source clock.
+                *seek_fallback_ms = None;
+            }
             inner
                 .src_frames_bits
                 .store(adapter.src_frames_total.to_bits(), Ordering::Relaxed);
@@ -1121,13 +1185,7 @@ fn decoder_thread(
     start_ms: u64,
 ) {
     let my_generation = tap.generation;
-    let opened = source.open(output_rate).and_then(|mut decoded| {
-        if start_ms > 0 {
-            decoded.seek_ms(start_ms)?;
-        }
-        Ok(decoded)
-    });
-    let mut decoded = match opened {
+    let mut decoded = match source.open(output_rate) {
         Ok(src) => src,
         Err(e) => {
             tracing::warn!(error = %e, "failed to open audio source");
@@ -1140,14 +1198,25 @@ fn decoder_thread(
         }
     };
 
+    if start_ms > 0 && !inner.settle_seek(&tap, decoded.seek_ms(start_ms)) {
+        tap.eof.store(true, Ordering::Release);
+        tap.notify_pump();
+        return;
+    }
+
     let decoded_duration = {
-        let pipe = inner.pipeline.lock();
+        let mut pipe = inner.pipeline.lock();
         if !pipe
             .gapless
             .active()
             .is_some_and(|active| Arc::ptr_eq(active, &tap))
         {
             return;
+        }
+        if tap.seek_req.lock().is_none() {
+            // A reopen starts at the target of a seek still in flight, so landing
+            // on `start_ms` confirms that seek.
+            pipe.seek_fallback_ms = None;
         }
         let peak = decoded.track_peak();
         tap.set_track_peak(peak);
@@ -1219,24 +1288,19 @@ fn decoder_thread(
             if ms > 0 {
                 tap.freeze_waveform_prefix();
             }
-            match decoded.seek_ms(ms) {
-                Ok(()) => {
-                    if ms == 0 {
-                        let hint = tap.effective_duration_hint_ms();
-                        tap.reset_waveform(output_rate, hint);
-                    }
+            let result = decoded.seek_ms(ms);
+            match &result {
+                Ok(()) if ms == 0 => {
+                    let hint = tap.effective_duration_hint_ms();
+                    tap.reset_waveform(output_rate, hint);
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "seek failed");
-                    let pipe = inner.pipeline.lock();
-                    if pipe
-                        .gapless
-                        .active()
-                        .is_some_and(|active| Arc::ptr_eq(active, &tap))
-                    {
-                        inner.set_error(format!("seek: {e}"));
-                    }
-                }
+                Ok(()) => {}
+                Err(e) => tracing::warn!(error = %e, "seek failed"),
+            }
+            if !inner.settle_seek(&tap, result) {
+                tap.eof.store(true, Ordering::Release);
+                tap.notify_pump();
+                break;
             }
         }
         if tap.eof.load(Ordering::Acquire) {
@@ -1275,10 +1339,12 @@ fn decoder_thread(
             if status == STATUS_LOADING {
                 drop(seek_req);
                 if tap.ring.is_empty() {
-                    let message =
-                        inner.error.lock().clone().unwrap_or_else(|| {
-                            "audio stream ended with no decodable frames".into()
-                        });
+                    let message = inner
+                        .error
+                        .lock()
+                        .as_ref()
+                        .map(|fault| fault.message.clone())
+                        .unwrap_or_else(|| "audio stream ended with no decodable frames".into());
                     inner.report_active_tap_error(&tap, message);
                     break;
                 }
@@ -1704,6 +1770,7 @@ impl AudioEngine {
                 gapless: GaplessController::with_capture_epoch_counter(Arc::clone(
                     &waveform_capture_epoch,
                 )),
+                seek_fallback_ms: None,
             }),
             eq_proc: Mutex::new(initial_proc),
             meter: Mutex::new(LoudnessMeter::new(DEFAULT_RATE)),
@@ -1788,6 +1855,7 @@ impl AudioEngine {
             pipe.adapter.reset();
             pipe.gapless.cancel_next();
             pipe.gapless.set_active(Some(Arc::clone(&tap)));
+            pipe.seek_fallback_ms = None;
         }
         self.inner.eq_proc.lock().reset_state();
         self.inner.telemetry.request_reset();
@@ -1886,7 +1954,8 @@ impl AudioEngine {
         pipe.gapless.set_standby(Some(Arc::clone(&tap)));
         self.inner.register_advice_tap(&tap);
         let inner = Arc::downgrade(&self.inner);
-        let result = spawn_standby_predecoder_with_error_hook(
+        let for_seek = inner.clone();
+        let result = spawn_standby_predecoder_with_hooks(
             tap,
             output_rate,
             Arc::clone(&self.inner.standby_generation),
@@ -1895,6 +1964,11 @@ impl AudioEngine {
                 if let Some(inner) = inner.upgrade() {
                     inner.report_active_tap_error(tap, message);
                 }
+            })),
+            Some(Arc::new(move |tap, result| {
+                for_seek
+                    .upgrade()
+                    .is_some_and(|inner| inner.settle_seek(tap, result))
             })),
             Some(Arc::clone(&self.inner.waveform_callback)),
         );
@@ -2021,6 +2095,7 @@ impl AudioEngine {
             pipe.adapter.reset();
             pipe.gapless.cancel_next();
             pipe.gapless.set_active(None);
+            pipe.seek_fallback_ms = None;
         }
         {
             let mut eq = self.inner.eq_proc.lock();
@@ -2067,11 +2142,12 @@ impl AudioEngine {
 
     fn seek_ms_impl(&self, expected_media_id: Option<&str>, pos_ms: u64) -> MediaSeekResult {
         let _output = self.inner.stream.lock();
-        if self.inner.status.load(Ordering::Acquire) == STATUS_STOPPED {
-            return MediaSeekResult::Stopped;
-        }
         {
             let mut pipe = self.inner.pipeline.lock();
+            // Under the pipeline lock, where a failing decoder stops playback.
+            if self.inner.status.load(Ordering::Acquire) == STATUS_STOPPED {
+                return MediaSeekResult::Stopped;
+            }
             if let Some(expected) = expected_media_id {
                 let tap_media_id = pipe
                     .gapless
@@ -2085,6 +2161,9 @@ impl AudioEngine {
                 }
             }
             let _ = self.inner.standby_generation.fetch_add(1, Ordering::AcqRel);
+            if pipe.seek_fallback_ms.is_none() {
+                pipe.seek_fallback_ms = Some(self.inner.current_position_ms());
+            }
             pipe.adapter.reset();
             let tap = pipe.gapless.active().cloned();
             let mut seek_req = tap.as_ref().map(|act| act.seek_req.lock());
@@ -2753,8 +2832,7 @@ impl AudioEngine {
             *inner.codec_info.write() = tap.input_label.clone();
             pipe.gapless.set_active(Some(Arc::clone(&tap)));
             if let Err(error) = self.spawn_active_decoder(tap, source, new_rate, position) {
-                inner.set_error(error.to_string());
-                inner.status.store(STATUS_STOPPED, Ordering::Release);
+                inner.stop_on_error(&mut pipe, error.to_string());
                 pipe.gapless.set_active(None);
             }
         }
@@ -2789,17 +2867,20 @@ impl AudioEngine {
     pub fn snapshot_metrics(&self) -> AudioMetrics {
         let inner = &self.inner;
         let status_byte = inner.status.load(Ordering::Acquire);
-        let error = inner.error.lock().clone();
-        let status = match (&error, status_byte) {
-            (Some(msg), _) => PlaybackStatus::Error(msg.clone()),
-            (None, STATUS_LOADING) => PlaybackStatus::Loading,
-            (None, STATUS_PLAYING) => PlaybackStatus::Playing,
-            (None, STATUS_PAUSED) => PlaybackStatus::Paused,
-            _ => PlaybackStatus::Stopped,
+        let (status, seek_rollback_ms) = match (inner.error.lock().as_ref(), status_byte) {
+            (Some(fault), _) => (
+                PlaybackStatus::Error(fault.message.clone()),
+                fault.seek_rollback_ms,
+            ),
+            (None, STATUS_LOADING) => (PlaybackStatus::Loading, None),
+            (None, STATUS_PLAYING) => (PlaybackStatus::Playing, None),
+            (None, STATUS_PAUSED) => (PlaybackStatus::Paused, None),
+            _ => (PlaybackStatus::Stopped, None),
         };
         let decoded = inner.decoded_duration_ms.load(Ordering::Relaxed);
         AudioMetrics {
             status,
+            seek_rollback_ms,
             position_ms: inner.compensated_position_ms(),
             raw_position_ms: inner.current_position_ms(),
             duration_ms: if decoded > 0 {
@@ -3504,6 +3585,273 @@ mod tests {
         );
         engine.stop();
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn wait_for_error(engine: &AudioEngine) -> AudioMetrics {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let metrics = engine.snapshot_metrics();
+            if matches!(metrics.status, PlaybackStatus::Error(_)) {
+                return metrics;
+            }
+            assert!(Instant::now() < deadline, "no error surfaced: {metrics:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Renders `callbacks` output callbacks with a pause after each, so a live
+    /// decoder could refill, and returns (frames played, samples above -40 dBFS).
+    fn render_callbacks(engine: &AudioEngine, callbacks: usize) -> (usize, usize) {
+        let mut output = [0.0_f32; 2_048];
+        let (mut frames, mut audible) = (0, 0);
+        for _ in 0..callbacks {
+            output.fill(0.0);
+            frames += render_stereo(&engine.inner, &mut output);
+            audible += output.iter().filter(|sample| sample.abs() > 0.01).count();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (frames, audible)
+    }
+
+    #[test]
+    fn failed_seek_goes_silent_at_the_position_last_played() {
+        let engine = manually_clocked_engine();
+        let wav = test_wav(&engine, "failed_seek_silent.wav", 2.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 4_000, String::new())
+            .unwrap();
+        render_until(&engine, || position_of(&engine) >= 100);
+        let played = engine.snapshot_metrics().raw_position_ms;
+
+        // The duration hint promises 4 s, but the file ends at 2 s.
+        engine.seek_ms(3_000);
+        let failed = wait_for_error(&engine);
+        assert!(
+            matches!(&failed.status, PlaybackStatus::Error(message) if message.starts_with("seek:")),
+            "{failed:?}"
+        );
+        assert_eq!(failed.raw_position_ms, played);
+        assert_eq!(failed.seek_rollback_ms, Some(played));
+        assert_eq!(failed.position_ms, played);
+        assert_eq!(
+            render_callbacks(&engine, 10),
+            (0, 0),
+            "audio kept playing after the seek error"
+        );
+        assert_eq!(engine.snapshot_metrics().raw_position_ms, played);
+
+        engine
+            .play_source(AudioInput::File(wav.clone()), 4_000, String::new())
+            .unwrap();
+        engine.seek_ms(failed.position_ms);
+        render_until(&engine, || position_of(&engine) >= played + 100);
+        assert_eq!(engine.snapshot_metrics().status, PlaybackStatus::Playing);
+
+        engine.stop();
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn failed_seek_while_paused_stays_silent_after_resume() {
+        let engine = manually_clocked_engine();
+        let wav = test_wav(&engine, "failed_seek_paused.wav", 2.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 4_000, String::new())
+            .unwrap();
+        render_until(&engine, || position_of(&engine) >= 100);
+        engine.pause();
+        let paused_at = engine.snapshot_metrics().raw_position_ms;
+
+        engine.seek_ms(3_000);
+        assert_eq!(wait_for_error(&engine).raw_position_ms, paused_at);
+        engine.resume();
+        assert_eq!(
+            render_callbacks(&engine, 10),
+            (0, 0),
+            "resume played audio after the seek error"
+        );
+        assert!(matches!(
+            engine.snapshot_metrics().status,
+            PlaybackStatus::Error(_)
+        ));
+
+        engine.stop();
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn failed_seek_falls_back_to_the_seek_the_decoder_completed() {
+        let engine = manually_clocked_engine();
+        let wav = test_wav(&engine, "failed_seek_after_landed.wav", 2.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 4_000, String::new())
+            .unwrap();
+        engine.seek_ms(1_000);
+        // The seek emptied the ring, so buffered audio means the decoder landed it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.has_buffered_frames() {
+            assert!(Instant::now() < deadline, "the 1 s seek never landed");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        engine.seek_ms(3_000);
+        assert_eq!(wait_for_error(&engine).raw_position_ms, 1_000);
+
+        engine.stop();
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn next_track_right_after_a_failing_seek_plays_from_its_start() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "failing_seek_then_next_a.wav", 2.0);
+        let second = test_wav(&engine, "failing_seek_then_next_b.wav", 2.0);
+        engine
+            .play_source(AudioInput::File(first.clone()), 4_000, String::new())
+            .unwrap();
+        render_until(&engine, || position_of(&engine) >= 100);
+
+        engine.seek_ms(3_000);
+        engine
+            .play_source(AudioInput::File(second.clone()), 2_000, String::new())
+            .unwrap();
+        let rendered = render_until(&engine, || position_of(&engine) >= 200);
+        let metrics = engine.snapshot_metrics();
+        assert_eq!(metrics.status, PlaybackStatus::Playing);
+        assert_eq!(
+            metrics.raw_position_ms,
+            rendered as u64 * 1_000 / u64::from(engine.output_sample_rate())
+        );
+
+        engine.stop();
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+
+    #[test]
+    fn output_rate_change_during_a_failing_seek_keeps_the_played_position() {
+        let engine = manually_clocked_engine();
+        let old_rate = engine.output_sample_rate();
+        let wav = test_wav(&engine, "failing_seek_rate_switch.wav", 2.0);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 4_000, String::new())
+            .unwrap();
+        render_until(&engine, || position_of(&engine) >= 100);
+        let played = engine.snapshot_metrics().raw_position_ms;
+
+        engine.seek_ms(3_000);
+        engine.change_output_rate(if old_rate == 44_100 { 48_000 } else { 44_100 });
+        assert_eq!(wait_for_error(&engine).raw_position_ms, played);
+        assert_eq!(render_callbacks(&engine, 10), (0, 0));
+
+        engine.stop();
+        let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn failed_seek_on_a_gapless_promoted_track_keeps_its_played_position() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "promoted_failing_seek_first.wav", 0.25);
+        let second = test_wav(&engine, "promoted_failing_seek_second.wav", 2.0);
+        stage_gapless_tracks(&engine, &first, AudioInput::File(second.clone()));
+        render_until(&engine, || !engine.drain_promotions().is_empty());
+        render_until(&engine, || position_of(&engine) >= 100);
+        let played = engine.snapshot_metrics().raw_position_ms;
+
+        engine.seek_ms(3_000);
+        assert_eq!(wait_for_error(&engine).raw_position_ms, played);
+        assert_eq!(render_callbacks(&engine, 10), (0, 0));
+
+        engine.stop();
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+
+    #[test]
+    fn promoted_decoder_confirms_a_seek_even_before_the_next_render() {
+        let engine = manually_clocked_engine();
+        let first = test_wav(&engine, "promoted_confirm_first.wav", 0.25);
+        let second = test_wav(&engine, "promoted_confirm_second.wav", 2.0);
+        stage_gapless_tracks(&engine, &first, AudioInput::File(second.clone()));
+        render_until(&engine, || !engine.drain_promotions().is_empty());
+        engine.seek_ms(1_000);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !engine.has_buffered_frames() {
+            assert!(Instant::now() < deadline, "promoted decoder never landed");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        engine.seek_ms(3_000);
+        assert_eq!(wait_for_error(&engine).raw_position_ms, 1_000);
+        engine.stop();
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
+    }
+
+    #[test]
+    fn open_failure_during_resume_preserves_the_requested_position_for_recovery() {
+        let engine = manually_clocked_engine();
+        let path = temp_wav("removed-before-resume").join("gone.wav");
+        assert!(!path.exists());
+        let generation = engine.inner.generation.load(Ordering::Acquire);
+        let tap = SourceTap::new(4_096, 3_000, "wav".into(), None, None, generation, true);
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .set_active(Some(tap.clone()));
+        engine.inner.status.store(STATUS_LOADING, Ordering::Release);
+        engine.seek_ms(1_500);
+        decoder_thread(
+            engine.inner.clone(),
+            tap,
+            AudioInput::File(path),
+            engine.output_sample_rate(),
+            0,
+        );
+        let metrics = engine.snapshot_metrics();
+        assert!(matches!(metrics.status, PlaybackStatus::Error(_)));
+        assert_eq!(metrics.seek_rollback_ms, None);
+        assert_eq!(metrics.raw_position_ms, 1_500);
+    }
+
+    #[test]
+    fn a_failed_seek_yields_to_a_newer_request() {
+        let engine = manually_clocked_engine();
+        // No decoder thread: the test acts as the decoder, so the two seeks
+        // overlap the same way on every run.
+        let tap = SourceTap::new(4_096, 0, "pcm".into(), None, None, 1, true);
+        engine
+            .inner
+            .pipeline
+            .lock()
+            .gapless
+            .set_active(Some(Arc::clone(&tap)));
+        engine.inner.status.store(STATUS_PLAYING, Ordering::Release);
+        let ten_ms = engine.output_sample_rate() as usize / 100;
+        tap.ring.push(&vec![0.25; ten_ms * STEREO]);
+        render_until(&engine, || position_of(&engine) >= 10);
+        let played = engine.snapshot_metrics().raw_position_ms;
+        let out_of_range = || Err(AudioError::Decode("seek: OutOfRange".into()));
+
+        engine.seek_ms(3_000);
+        assert_eq!(tap.seek_req.lock().take(), Some(3_000));
+        engine.seek_ms(1_000);
+        assert!(engine.inner.settle_seek(&tap, out_of_range()));
+        let superseded = engine.snapshot_metrics();
+        assert_eq!(superseded.status, PlaybackStatus::Playing);
+        assert_eq!(superseded.raw_position_ms, 1_000);
+
+        assert_eq!(tap.seek_req.lock().take(), Some(1_000));
+        assert!(!engine.inner.settle_seek(&tap, out_of_range()));
+        let failed = engine.snapshot_metrics();
+        assert!(
+            matches!(failed.status, PlaybackStatus::Error(_)),
+            "{failed:?}"
+        );
+        assert_eq!(failed.raw_position_ms, played);
+
+        engine.stop();
     }
 
     #[test]
@@ -4310,7 +4658,7 @@ mod tests {
     #[test]
     fn seek_ms_for_media_rejects_mismatch_and_preserves_standby() {
         let engine = manually_clocked_engine();
-        let wav = test_wav(&engine, "seek_media_mismatch.wav", 1.0);
+        let wav = test_wav(&engine, "seek_media_mismatch.wav", 3.0);
         engine
             .play_source(AudioInput::File(wav.clone()), 1_000, String::new())
             .unwrap();

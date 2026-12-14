@@ -109,11 +109,8 @@ impl ArtworkCache {
         }
 
         if fs::rename(&part_path, &final_path).is_err() {
-            let _ = fs::remove_file(&final_path);
-            if fs::rename(&part_path, &final_path).is_err() {
-                let _ = fs::remove_file(&part_path);
-                return;
-            }
+            let _ = fs::remove_file(&part_path);
+            return;
         }
         self.enforce_budget();
     }
@@ -219,6 +216,54 @@ fn sweep_stale_parts(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn replaces_the_same_key_with_read_and_touch_handles_open() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = ArtworkCache::new(dir.path(), 16 * 1024)?;
+        let key = "fixture";
+        cache.put(key, "image/png", &[0; 97]);
+        let path = cache.entry_path(key);
+
+        for value in 1..=100 {
+            let reader = fs::File::open(&path)?;
+            let touch = fs::File::options().write(true).open(&path)?;
+            cache.put(key, "image/png", &[value; 97]);
+            let _ = touch.set_modified(SystemTime::now());
+            assert_eq!(cache.get(key).unwrap().1, vec![value; 97]);
+            drop((reader, touch));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_blocked_replacement_leaves_original_artwork_and_no_part_file() -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let cache = ArtworkCache::new(dir.path(), 16 * 1024)?;
+        let key = "fixture";
+        cache.put(key, "image/png", b"original");
+        let path = cache.entry_path(key);
+        let handle = fs::File::options().read(true).share_mode(1).open(&path)?;
+
+        cache.put(key, "image/webp", b"replacement");
+        drop(handle);
+        assert_eq!(
+            cache.get(key).unwrap(),
+            ("image/png".into(), b"original".to_vec())
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+        cache.put(key, "image/webp", b"replacement");
+        assert_eq!(
+            cache.get(key).unwrap(),
+            ("image/webp".into(), b"replacement".to_vec())
+        );
+        Ok(())
+    }
 
     #[test]
     fn put_get_and_lru_evict_preserve_recent_artwork() {

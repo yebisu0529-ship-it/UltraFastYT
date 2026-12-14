@@ -1,5 +1,6 @@
 //! LRU-bounded on-disk audio cache backed by the `audio_cache_index` table.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -176,18 +177,51 @@ impl AudioCacheManager {
     }
 
     /// Deletes every file in the cache directory (including stale `.part`
-    /// leftovers) and clears the index.
+    /// leftovers). Entries that could not be deleted keep their index rows.
     pub fn clear_all(&self) -> Result<()> {
         let _guard = self.lock.lock();
         fs::create_dir_all(&self.cache_dir)?;
-        for entry in fs::read_dir(&self.cache_dir)? {
-            let path = entry?.path();
-            if path.is_file() {
-                fs::remove_file(&path)?;
+        let entries = self.db.cache_entries_lru()?;
+        let mut indexed_names = HashSet::new();
+        let mut failure = None;
+        for entry in &entries {
+            let removed = if is_safe_cache_filename(&entry.file_name) {
+                indexed_names.insert(entry.file_name.as_str());
+                remove_cache_file(&self.cache_dir.join(&entry.file_name))
+            } else {
+                Ok(())
+            };
+            let result = removed
+                .map_err(DbError::from)
+                .and_then(|()| self.db.cache_remove(&entry.id));
+            if let Err(err) = result {
+                tracing::warn!(id = %entry.id, error = %err, "failed to clear indexed audio cache file");
+                failure.get_or_insert(err);
             }
         }
-        self.db.cache_clear()?;
-        Ok(())
+        for entry in fs::read_dir(&self.cache_dir)? {
+            let result = entry.and_then(|entry| {
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|name| indexed_names.contains(name))
+                {
+                    return Ok(());
+                }
+                let path = entry.path();
+                match path.metadata() {
+                    Ok(meta) if meta.is_file() => remove_cache_file(&path),
+                    Ok(_) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
+                }
+            });
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "failed to clear unindexed audio cache file");
+                failure.get_or_insert(err.into());
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -413,9 +447,10 @@ fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()
     }
     let entries = db.cache_entries_lru()?;
     let mut total: u64 = entries.iter().map(|entry| entry.size_bytes).sum();
+    let mut deletion_failure = None;
     for entry in &entries {
         if total <= max_bytes {
-            break;
+            return Ok(());
         }
         if !is_safe_cache_filename(&entry.file_name) {
             tracing::warn!(
@@ -428,10 +463,10 @@ fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()
             continue;
         }
         let path = cache_dir.join(&entry.file_name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
+        if let Err(err) = remove_cache_file(&path) {
+            tracing::warn!(id = %entry.id, error = %err, "failed to evict audio cache file");
+            deletion_failure.get_or_insert(err);
+            continue;
         }
         total = total.saturating_sub(entry.size_bytes);
         tracing::debug!(
@@ -441,7 +476,19 @@ fn enforce_lru_db(db: &LibraryDb, cache_dir: &Path, max_bytes: u64) -> Result<()
         );
         db.cache_remove(&entry.id)?;
     }
+    if total > max_bytes
+        && let Some(err) = deletion_failure
+    {
+        return Err(err.into());
+    }
     Ok(())
+}
+
+fn remove_cache_file(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Best-effort removal of leftover `.part` files older than `max_age`, so a
@@ -844,6 +891,76 @@ mod tests {
         // the cache stays usable afterwards
         cache.write_cached_bytes("c", "m4a", "audio/mp4", b"fresh")?;
         assert!(cache.get_cached_file("c").is_some());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_oldest_is_skipped_until_the_budget_is_met() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 1);
+        let bytes = vec![0; 400 * KIB];
+        let oldest = cache.write_cached_bytes("a", "m4a", "audio/mp4", &bytes)?;
+        let next = cache.write_cached_bytes("b", "m4a", "audio/mp4", &bytes)?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&oldest)?;
+        let newest = cache.write_cached_bytes("c", "m4a", "audio/mp4", &bytes)?;
+
+        assert!(oldest.is_file());
+        assert!(!next.exists());
+        assert!(newest.is_file());
+        assert!(cache.db.cache_entry("b")?.is_none());
+        assert_eq!(cache.summary()?.total_bytes, (800 * KIB) as u64);
+
+        let result = enforce_lru_db(&cache.db, cache.dir(), (300 * KIB) as u64);
+        assert!(matches!(result, Err(DbError::Io(_))));
+        assert!(!newest.exists());
+        assert!(cache.db.cache_entry("c")?.is_none());
+        assert_eq!(cache.summary()?.total_bytes, (400 * KIB) as u64);
+
+        drop(handle);
+        let normal = fs::File::open(&oldest)?;
+        enforce_lru_db(&cache.db, cache.dir(), (300 * KIB) as u64)?;
+        drop(normal);
+        assert!(!oldest.exists());
+        assert_eq!(cache.summary()?.entry_count, 0);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_removes_other_files_and_only_keeps_the_locked_row() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempdir()?;
+        let cache = manager(dir.path(), 1);
+        let before = cache.write_cached_bytes("a", "m4a", "audio/mp4", b"a")?;
+        let locked = cache.write_cached_bytes("b", "m4a", "audio/mp4", b"bb")?;
+        let after = cache.write_cached_bytes("c", "m4a", "audio/mp4", b"ccc")?;
+        let missing = cache.write_cached_bytes("d", "m4a", "audio/mp4", b"dddd")?;
+        fs::remove_file(&missing)?;
+        let orphan = cache.dir().join("stale.part");
+        fs::write(&orphan, b"orphan")?;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked)?;
+
+        assert!(matches!(cache.clear_all(), Err(DbError::Io(_))));
+        assert!(!before.exists() && !after.exists() && !orphan.exists());
+        assert_eq!(fs::read(&locked)?, b"bb");
+        let entries = cache.db.cache_entries_lru()?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "b");
+
+        drop(handle);
+        cache.clear_all()?;
+        assert!(!locked.exists());
+        assert_eq!(cache.summary()?.entry_count, 0);
         Ok(())
     }
 

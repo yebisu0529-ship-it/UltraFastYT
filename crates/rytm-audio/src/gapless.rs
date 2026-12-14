@@ -407,16 +407,53 @@ impl RingBuffer {
         let Ok(chunk) = cons.read_chunk(avail) else {
             return 0;
         };
-        let (first, second) = chunk.as_slices();
-        let f_len = first.len();
-        out[..f_len].copy_from_slice(first);
-        if !second.is_empty() {
-            out[f_len..avail].copy_from_slice(second);
-        }
-        chunk.commit_all();
-        self.read.fetch_add(avail as u64, Ordering::Release);
-        self.space_cv.notify_all();
+        self.commit_read(chunk, &mut out[..avail]);
         avail
+    }
+
+    /// Samples the producer has committed: what [`Self::pop`] can return now.
+    /// [`Self::len`] also counts a push between its `written` update and its
+    /// commit. Reads `0` while the consumer is held elsewhere.
+    fn readable(&self) -> usize {
+        self.consumer.try_lock().map_or(0, |cons| cons.slots())
+    }
+
+    /// Pop the same whole frames from `self` into `out` and from `other` into
+    /// `other_out`, bounded by what both producers have committed, so a
+    /// crossfade never consumes one ring without the other.
+    fn pop_paired(&self, out: &mut [f32], other: &RingBuffer, other_out: &mut [f32]) -> usize {
+        let (Some(mut cons), Some(mut other_cons)) =
+            (self.consumer.try_lock(), other.consumer.try_lock())
+        else {
+            return 0;
+        };
+        let n = out
+            .len()
+            .min(other_out.len())
+            .min(cons.slots())
+            .min(other_cons.slots())
+            / STEREO
+            * STEREO;
+        if n == 0 {
+            return 0;
+        }
+        let (Ok(chunk), Ok(other_chunk)) = (cons.read_chunk(n), other_cons.read_chunk(n)) else {
+            return 0;
+        };
+        self.commit_read(chunk, &mut out[..n]);
+        other.commit_read(other_chunk, &mut other_out[..n]);
+        n
+    }
+
+    /// Copy `chunk` into `out` (same length) and hand its slots back to the
+    /// producer.
+    fn commit_read(&self, chunk: rtrb::chunks::ReadChunk<'_, f32>, out: &mut [f32]) {
+        let (first, second) = chunk.as_slices();
+        out[..first.len()].copy_from_slice(first);
+        out[first.len()..].copy_from_slice(second);
+        chunk.commit_all();
+        self.read.fetch_add(out.len() as u64, Ordering::Release);
+        self.space_cv.notify_all();
     }
 
     /// Block on producer thread until at least `min_free` samples of space exist
@@ -881,11 +918,12 @@ impl GaplessController {
         Some((next.track_lkfs(), next.track_peak()))
     }
 
-    /// Length of the equal-power crossfade window that can open right now
-    /// between `active` and the queued standby tap, or `None` when no window
-    /// can open (crossfade disabled, active not at EOF, no standby audio
-    /// staged, or a zero-frame window).
-    fn crossfade_window_len(
+    /// Longest equal-power crossfade both taps can supply right now, counted
+    /// back from the end of `active`: the requested window capped by the
+    /// standby audio its producer has committed. `None` while no window can
+    /// open (crossfade disabled, active not at EOF, nothing committed on
+    /// standby).
+    fn crossfade_reach(
         &self,
         active: &SourceTap,
         crossfade_secs: f32,
@@ -898,45 +936,35 @@ impl GaplessController {
         if !active.eof.load(Ordering::Acquire) || active.failed.load(Ordering::Acquire) {
             return None;
         }
-        let sb = self.standby.as_ref()?;
-        if !(sb.ready.load(Ordering::Acquire) || sb.has_buffered_frames()) {
-            return None;
-        }
-        if active.ring.len() < STEREO || sb.ring.len() < STEREO {
-            return None;
-        }
-        Some(
-            desired
-                .min(active.ring.len() / STEREO)
-                .min(sb.ring.len() / STEREO),
-        )
+        let staged = self.standby.as_ref()?.ring.readable() / STEREO;
+        (staged > 0).then_some(desired.min(staged))
     }
 
-    /// Open the equal-power crossfade window once the active tap reaches its
-    /// edge: EOF reached and the active ring holds at most the requested
-    /// window, so the crossfade starts with its full requested length.
+    /// Open the crossfade once everything left of the active tap fits the
+    /// reach, so the window ends on its last frame and promotion never leaves
+    /// any of it unplayed.
     fn try_open_crossfade(
         &mut self,
         active: &Arc<SourceTap>,
         crossfade_secs: f32,
         output_rate: u32,
     ) {
-        if self.xfade_active {
-            return;
-        }
-        let Some(xlen) = self.crossfade_window_len(active, crossfade_secs, output_rate) else {
+        let Some(reach) = self.crossfade_reach(active, crossfade_secs, output_rate) else {
             return;
         };
-        if active.ring.len() / STEREO <= crossfade_window_frames(crossfade_secs, output_rate) {
+        let remaining = active.ring.readable() / STEREO;
+        if remaining > 0 && remaining <= reach {
             self.xfade_active = true;
             self.xfade_pos = 0;
-            self.xfade_len = xlen;
+            self.xfade_len = remaining;
         }
     }
 
-    /// Advance an open equal-power crossfade frame by frame until the window
-    /// completes (standby promoted), a ring runs dry, or the output buffer is
-    /// full. Returns the updated write position and promotion record.
+    /// Advance an open equal-power crossfade until the window completes
+    /// (standby promoted), the output buffer is full, or the rings cannot
+    /// supply the next frames, which ends the window. Both rings give up the
+    /// same frames and every one of them is mixed into `out`. Returns the
+    /// updated write position and promotion record.
     fn step_crossfade(
         &mut self,
         active: &Arc<SourceTap>,
@@ -958,88 +986,26 @@ impl GaplessController {
                 break;
             };
 
-            let avail_a = active.ring.len() / STEREO;
-            let avail_b = sb.ring.len() / STEREO;
-            let rem_xfade = self.xfade_len.saturating_sub(self.xfade_pos);
-            let batch_frames = (req_frames - written_frames)
+            let want = (req_frames - written_frames)
                 .min(XFADE_BLOCK_FRAMES)
-                .min(rem_xfade)
-                .min(avail_a)
-                .min(avail_b);
-
-            if batch_frames > 0 {
-                let sample_count = batch_frames * STEREO;
-                let got_a = active.ring.pop(&mut a_buf[..sample_count]) / STEREO;
-                let got_b = sb.ring.pop(&mut b_buf[..sample_count]) / STEREO;
-                let mix_frames = got_a.min(got_b);
-                for i in 0..mix_frames {
-                    let t = (self.xfade_pos as f64 + 0.5) / self.xfade_len as f64;
-                    let g_a = (FRAC_PI_2 * t).cos() as f32;
-                    let g_b = (FRAC_PI_2 * t).sin() as f32;
-                    let idx = i * STEREO;
-                    let dst = (written_frames + i) * STEREO;
-                    out[dst] = a_buf[idx] * g_a + b_buf[idx] * g_b;
-                    out[dst + 1] = a_buf[idx + 1] * g_a + b_buf[idx + 1] * g_b;
-                    self.xfade_pos += 1;
-                }
-                written_frames += mix_frames;
-                self.active_frames_pulled += mix_frames as u64;
-
-                if self.xfade_pos >= self.xfade_len {
-                    self.xfade_active = false;
-                    let played_b = self.xfade_len as u64;
-                    if let Some((lkfs, peak)) = self.promote_standby(played_b) {
-                        promoted = true;
-                        promotion_frame_offset = written_frames;
-                        new_track_lkfs = Some(lkfs);
-                        new_track_peak = peak;
-                    }
-                }
-                if mix_frames < batch_frames {
-                    self.xfade_active = false;
-                    break;
-                }
-                continue;
+                .min(self.xfade_len.saturating_sub(self.xfade_pos));
+            let got = active.ring.pop_paired(
+                &mut a_buf[..want * STEREO],
+                &sb.ring,
+                &mut b_buf[..want * STEREO],
+            ) / STEREO;
+            for i in 0..got {
+                let t = (self.xfade_pos as f64 + 0.5) / self.xfade_len as f64;
+                let g_a = (FRAC_PI_2 * t).cos() as f32;
+                let g_b = (FRAC_PI_2 * t).sin() as f32;
+                let idx = i * STEREO;
+                let dst = (written_frames + i) * STEREO;
+                out[dst] = a_buf[idx] * g_a + b_buf[idx] * g_b;
+                out[dst + 1] = a_buf[idx + 1] * g_a + b_buf[idx + 1] * g_b;
+                self.xfade_pos += 1;
             }
-
-            let mut a_frame = [0.0_f32; STEREO];
-            let mut b_frame = [0.0_f32; STEREO];
-            let got_a = active.ring.pop(&mut a_frame);
-            let got_b = sb.ring.pop(&mut b_frame);
-            if got_a < STEREO || got_b < STEREO {
-                self.xfade_active = false;
-                if got_a == STEREO {
-                    out[written_frames * STEREO] = a_frame[0];
-                    out[written_frames * STEREO + 1] = a_frame[1];
-                    written_frames += 1;
-                    self.active_frames_pulled += 1;
-                }
-                if got_b == STEREO
-                    && active.eof.load(Ordering::Acquire)
-                    && active.ring.len() < STEREO
-                {
-                    if let Some((lkfs, peak)) = self.promote_standby(self.xfade_pos as u64) {
-                        promoted = true;
-                        promotion_frame_offset = written_frames;
-                        new_track_lkfs = Some(lkfs);
-                        new_track_peak = peak;
-                    }
-                    out[written_frames * STEREO] = b_frame[0];
-                    out[written_frames * STEREO + 1] = b_frame[1];
-                    written_frames += 1;
-                    self.active_frames_pulled += 1;
-                }
-                break;
-            }
-
-            let t = (self.xfade_pos as f64 + 0.5) / self.xfade_len as f64;
-            let g_a = (FRAC_PI_2 * t).cos() as f32;
-            let g_b = (FRAC_PI_2 * t).sin() as f32;
-            out[written_frames * STEREO] = a_frame[0] * g_a + b_frame[0] * g_b;
-            out[written_frames * STEREO + 1] = a_frame[1] * g_a + b_frame[1] * g_b;
-            written_frames += 1;
-            self.xfade_pos += 1;
-            self.active_frames_pulled += 1;
+            written_frames += got;
+            self.active_frames_pulled += got as u64;
 
             if self.xfade_pos >= self.xfade_len {
                 self.xfade_active = false;
@@ -1050,6 +1016,8 @@ impl GaplessController {
                     new_track_lkfs = Some(lkfs);
                     new_track_peak = peak;
                 }
+            } else if got < want {
+                self.xfade_active = false;
             }
         }
 
@@ -1067,10 +1035,13 @@ impl GaplessController {
     /// `cos(pi*t/2)` / `sin(pi*t/2)` crossfading when `crossfade_secs > 0.0`.
     ///
     /// The crossfade window opens once the active tap is at EOF and its
-    /// remaining audio fits the requested window (bounded to
-    /// [`MAX_CROSSFADE_SECS`]); plain playback stops exactly at the window
-    /// edge so the requested length — up to 12 s when the taps were staged
-    /// with [`ring_samples_for_crossfade`] — plays without truncation.
+    /// remaining audio fits both the requested window (bounded to
+    /// [`MAX_CROSSFADE_SECS`]) and the standby audio already committed; plain
+    /// playback stops exactly at that edge, so the window always ends on the
+    /// active tap's last frame. The requested length (up to 12 s when the taps
+    /// were staged with [`ring_samples_for_crossfade`]) plays in full once the
+    /// standby has staged it; a shorter prefetch shortens the fade instead of
+    /// dropping the end of the active tap.
     ///
     /// Zero heap allocations on the audio callback thread.
     pub fn pull_interleaved(
@@ -1108,8 +1079,8 @@ impl GaplessController {
         let mut new_track_peak = None;
 
         // Open the equal-power crossfade as soon as the active tap's remaining
-        // audio already fits inside the requested window (EOF reached, standby
-        // staged), or once plain playback drains it to the window edge below.
+        // audio already fits inside the crossfade reach (EOF reached, standby
+        // audio committed), or once plain playback drains it to that edge below.
         self.try_open_crossfade(&active, crossfade_secs, output_rate);
 
         if self.xfade_active {
@@ -1123,19 +1094,12 @@ impl GaplessController {
         }
 
         if !self.xfade_active && written_frames < req_frames && !promoted {
-            // Plain playback of the active tap. When a crossfade window is
-            // staged, hold the window back so it opens at its full requested
-            // length instead of being clipped by the plain-pop granularity.
+            // Plain playback of the active tap. While a crossfade can open,
+            // stop at the edge where what is left fits the reach, so the
+            // window opening below still covers the whole tail.
             let mut plain = req_frames - written_frames;
-            if self
-                .crossfade_window_len(&active, crossfade_secs, output_rate)
-                .is_some()
-            {
-                let rem_a = active.ring.len() / STEREO;
-                let desired = crossfade_window_frames(crossfade_secs, output_rate);
-                // A staged but unopened window implies rem_a > desired here:
-                // stop the plain pop exactly at the window edge.
-                plain = plain.min(rem_a.saturating_sub(desired));
+            if let Some(reach) = self.crossfade_reach(&active, crossfade_secs, output_rate) {
+                plain = plain.min((active.ring.readable() / STEREO).saturating_sub(reach));
             }
             if plain > 0 {
                 let got = active
@@ -1146,8 +1110,8 @@ impl GaplessController {
                 self.active_frames_pulled += gf as u64;
             }
 
-            // The plain pop just reached the window edge: open now, mid-buffer,
-            // so the rest of this buffer crossfades at the full window length.
+            // The plain pop just reached the edge of the reach: open now,
+            // mid-buffer, so the rest of this buffer crossfades over the tail.
             self.try_open_crossfade(&active, crossfade_secs, output_rate);
             if self.xfade_active {
                 let (w, p, off, lkfs, peak) =
@@ -1241,10 +1205,12 @@ pub fn spawn_standby_predecoder(
             DecodedSource::open_url_with_refresh(&url, output_rate, refresh)
         }
     };
-    spawn_standby_predecoder_with_error_hook(tap, output_rate, current_gen, open, None, None)
+    spawn_standby_predecoder_with_hooks(tap, output_rate, current_gen, open, None, None, None)
 }
 
 pub(crate) type ActiveErrorHook = Arc<dyn Fn(&Arc<SourceTap>, String) + Send + Sync>;
+pub(crate) type ActiveSeekHook =
+    Arc<dyn Fn(&Arc<SourceTap>, Result<(), AudioError>) -> bool + Send + Sync>;
 
 fn fail_predecoder(
     tap: &Arc<SourceTap>,
@@ -1263,12 +1229,13 @@ fn fail_predecoder(
     tap.notify_pump();
 }
 
-pub(crate) fn spawn_standby_predecoder_with_error_hook(
+pub(crate) fn spawn_standby_predecoder_with_hooks(
     tap: Arc<SourceTap>,
     output_rate: u32,
     current_gen: Arc<AtomicU64>,
     open: impl FnOnce() -> Result<DecodedSource, AudioError> + Send + 'static,
     on_active_error: Option<ActiveErrorHook>,
+    on_active_seek: Option<ActiveSeekHook>,
     waveform_callback: Option<Arc<RwLock<Option<WaveformCallback>>>>,
 ) -> Result<(), AudioError> {
     std::thread::Builder::new()
@@ -1318,17 +1285,22 @@ pub(crate) fn spawn_standby_predecoder_with_error_hook(
                     if ms > 0 {
                         tap.freeze_waveform_prefix();
                     }
-                    match src.seek_ms(ms) {
-                        Ok(()) => {
-                            if ms == 0 {
-                                let hint = tap.effective_duration_hint_ms();
-                                tap.reset_waveform(output_rate, hint);
-                            }
-                        }
-                        Err(e) => {
-                            fail_predecoder(&tap, format!("seek: {e}"), on_active_error.as_ref());
+                    let result = src.seek_ms(ms);
+                    if result.is_ok() && ms == 0 {
+                        tap.reset_waveform(output_rate, tap.effective_duration_hint_ms());
+                    }
+                    if let Some(settle) = &on_active_seek {
+                        if !settle(&tap, result) {
+                            tap.eof.store(true, Ordering::Release);
+                            tap.notify_pump();
                             break;
                         }
+                    } else if let Err(e) = result {
+                        if tap.seek_req.lock().is_some() {
+                            continue;
+                        }
+                        fail_predecoder(&tap, format!("seek: {e}"), on_active_error.as_ref());
+                        break;
                     }
                 }
 
@@ -1792,11 +1764,12 @@ mod tests {
             0,
         );
         let open_path = wav_path.clone();
-        spawn_standby_predecoder_with_error_hook(
+        spawn_standby_predecoder_with_hooks(
             Arc::clone(&tap_b),
             SR,
             Arc::clone(&current_gen),
             move || DecodedSource::open_file(&open_path, SR),
+            None,
             None,
             Some(Arc::clone(&cb_slot)),
         )
@@ -1841,5 +1814,236 @@ mod tests {
 
         ctrl.set_active(None);
         let _ = std::fs::remove_file(&wav_path);
+    }
+}
+
+#[cfg(test)]
+mod crossfade_tail_tests {
+    use super::*;
+
+    const SR: u32 = 48_000;
+    /// Frames the current track has left when its decoder reaches EOF (800 ms).
+    const TAIL_FRAMES: usize = 38_400;
+    const CURRENT: f32 = 0.125;
+    const NEXT: f32 = 0.25;
+
+    /// The current track at EOF with [`TAIL_FRAMES`] left, and a next track
+    /// that has prefetched `prefetch_frames`.
+    fn handover(prefetch_frames: usize) -> (GaplessController, Arc<SourceTap>, Arc<SourceTap>) {
+        let current = SourceTap::new(96_000, 800, "pcm".into(), None, Some("A".into()), 1, true);
+        let next = SourceTap::new(
+            96_000,
+            9_000,
+            "pcm".into(),
+            None,
+            Some("B".into()),
+            2,
+            false,
+        );
+        current.ring.push(&vec![CURRENT; TAIL_FRAMES * STEREO]);
+        current.eof.store(true, Ordering::Release);
+        current.ready.store(true, Ordering::Release);
+        next.ring.push(&vec![NEXT; prefetch_frames * STEREO]);
+        next.ready.store(true, Ordering::Release);
+        let mut ctrl = GaplessController::new();
+        ctrl.set_active(Some(Arc::clone(&current)));
+        ctrl.set_standby(Some(Arc::clone(&next)));
+        (ctrl, current, next)
+    }
+
+    #[test]
+    fn short_prefetch_fades_over_the_tail_instead_of_dropping_it() {
+        for prefetch in [960, TAIL_FRAMES] {
+            let (mut ctrl, current, _next) = handover(prefetch);
+            let mut out = vec![0.0_f32; TAIL_FRAMES * STEREO];
+
+            let res = ctrl.pull_interleaved(&mut out, SR, 1.0);
+
+            assert!(res.promoted, "prefetch {prefetch}");
+            assert_eq!(
+                res.promotion_frame_offset, TAIL_FRAMES,
+                "prefetch {prefetch}"
+            );
+            assert!(
+                current.ring.is_empty(),
+                "prefetch {prefetch}: tail left behind"
+            );
+            let fade_start = TAIL_FRAMES - prefetch;
+            assert!(
+                out[..fade_start * STEREO].iter().all(|&s| s == CURRENT),
+                "prefetch {prefetch}: the current track must play unchanged up to the fade"
+            );
+            let promos = ctrl.drain_promotions();
+            assert_eq!(
+                promos[0].frames_already_played, prefetch as u64,
+                "prefetch {prefetch}"
+            );
+        }
+    }
+
+    #[test]
+    fn callback_sized_pulls_promote_after_the_tail_for_any_prefetch() {
+        const CALLBACK: usize = 256;
+        // (crossfade secs, prefetched frames, refill before the second callback, fade frames)
+        for (secs, prefetch, refill, fade) in [
+            (0.0, 960, false, 0),
+            (1.0, 960, false, 960),
+            (1.0, 960, true, TAIL_FRAMES - CALLBACK),
+            (1.0, TAIL_FRAMES, false, TAIL_FRAMES),
+        ] {
+            let case = format!("fade {secs} s, prefetch {prefetch}, refill {refill}");
+            let (mut ctrl, current, next) = handover(prefetch);
+            let mut out = [0.0_f32; CALLBACK * STEREO];
+            let mut played = 0;
+            let promoted_at = loop {
+                assert!(played <= TAIL_FRAMES, "{case}: never promoted");
+                if refill && played == CALLBACK {
+                    next.ring
+                        .push(&vec![NEXT; (TAIL_FRAMES - prefetch) * STEREO]);
+                }
+                let res = ctrl.pull_interleaved(&mut out, SR, secs);
+                if res.promoted {
+                    break played + res.promotion_frame_offset;
+                }
+                assert_eq!(res.frames_written, CALLBACK, "{case}: gap before promotion");
+                played += CALLBACK;
+            };
+
+            assert_eq!(promoted_at, TAIL_FRAMES, "{case}");
+            assert!(current.ring.is_empty(), "{case}: tail left behind");
+            let promos = ctrl.drain_promotions();
+            assert_eq!(promos[0].frames_already_played, fade as u64, "{case}");
+        }
+    }
+
+    #[test]
+    fn tail_survives_any_prefetch_refill_and_pull_size() {
+        for secs in [0.25, 1.0, MAX_CROSSFADE_SECS] {
+            for prefetch in [1, 960, 12_000, TAIL_FRAMES] {
+                for refill_per_pull in [0, 480] {
+                    for pull in [256, 441, 2_048, TAIL_FRAMES] {
+                        let case = format!(
+                            "fade {secs} s, prefetch {prefetch}, refill {refill_per_pull}/pull, pull {pull}"
+                        );
+                        let (mut ctrl, current, next) = handover(prefetch);
+                        let mut out = vec![0.0_f32; pull * STEREO];
+                        let mut heard = Vec::new();
+                        let promoted_at = loop {
+                            assert!(
+                                heard.len() <= TAIL_FRAMES * STEREO,
+                                "{case}: never promoted"
+                            );
+                            let res = ctrl.pull_interleaved(&mut out, SR, secs);
+                            if res.promoted {
+                                heard
+                                    .extend_from_slice(&out[..res.promotion_frame_offset * STEREO]);
+                                break heard.len() / STEREO;
+                            }
+                            assert_eq!(res.frames_written, pull, "{case}: gap before promotion");
+                            heard.extend_from_slice(&out);
+                            next.ring.push(&vec![NEXT; refill_per_pull * STEREO]);
+                        };
+
+                        assert_eq!(promoted_at, TAIL_FRAMES, "{case}");
+                        assert!(current.ring.is_empty(), "{case}: tail left behind");
+                        let fade = ctrl.drain_promotions()[0].frames_already_played as usize;
+                        assert!(
+                            fade <= crossfade_window_frames(secs, SR).min(TAIL_FRAMES),
+                            "{case}: fade {fade}"
+                        );
+                        assert!(
+                            heard[..(TAIL_FRAMES - fade) * STEREO]
+                                .iter()
+                                .all(|&s| s == CURRENT),
+                            "{case}: the current track must play unchanged up to the fade"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn push_counted_but_not_committed_is_neither_mixed_nor_lost() {
+        let current = SourceTap::new(4_096, 100, "pcm".into(), None, Some("A".into()), 1, true);
+        let next = SourceTap::new(4_096, 100, "pcm".into(), None, Some("B".into()), 2, false);
+        current.ring.push(&[CURRENT; 512]);
+        current.eof.store(true, Ordering::Release);
+        current.ready.store(true, Ordering::Release);
+        let mut ctrl = GaplessController::new();
+        ctrl.set_active(Some(Arc::clone(&current)));
+        ctrl.set_standby(Some(Arc::clone(&next)));
+
+        // Hold the next track's producer where `push_locked` has counted the
+        // samples in `written` but not committed them.
+        let mut producer = next.ring.producer.lock();
+        let mut chunk = producer.write_chunk(512).expect("free slots");
+        let (first, second) = chunk.as_mut_slices();
+        first.fill(NEXT);
+        second.fill(NEXT);
+        next.ring.written.fetch_add(512, Ordering::Release);
+
+        let mut during = [0.0_f32; 512];
+        let held = ctrl.pull_interleaved(&mut during, SR, 1.0);
+        chunk.commit_all();
+        drop(producer);
+        let mut after = [0.0_f32; 512];
+        let resumed = ctrl.pull_interleaved(&mut after, SR, 1.0);
+
+        assert_eq!(held.frames_written, 256);
+        assert!(
+            during.iter().all(|&s| s == CURRENT),
+            "the current track must play whole while the next one has nothing committed"
+        );
+        assert!(!held.promoted && resumed.promoted);
+        assert_eq!(resumed.promotion_frame_offset, 0);
+        assert_eq!(resumed.frames_written, 256);
+        assert!(
+            after.iter().all(|&s| s == NEXT),
+            "the committed push must play whole"
+        );
+        assert!(current.ring.is_empty() && next.ring.is_empty());
+    }
+
+    #[test]
+    fn next_track_swapped_mid_fade_gives_up_frames_only_with_the_current_one() {
+        let current = SourceTap::new(4_096, 100, "pcm".into(), None, Some("A".into()), 1, true);
+        let next = SourceTap::new(4_096, 100, "pcm".into(), None, Some("B".into()), 2, false);
+        current.ring.push(&[CURRENT; 2_000]);
+        current.eof.store(true, Ordering::Release);
+        current.ready.store(true, Ordering::Release);
+        next.ring.push(&[NEXT; 2_000]);
+        let mut ctrl = GaplessController::new();
+        ctrl.set_active(Some(Arc::clone(&current)));
+        ctrl.set_standby(Some(next));
+        let mut out = [0.0_f32; 512];
+        let first = ctrl.pull_interleaved(&mut out, SR, 1.0);
+        assert!(
+            out.iter().any(|&s| s != CURRENT),
+            "the fade over the 1000-frame tail must already be open"
+        );
+
+        // The replacement has 100 frames committed and 100 more counted in
+        // `written` but not committed yet.
+        let replacement =
+            SourceTap::new(4_096, 100, "pcm".into(), None, Some("C".into()), 3, false);
+        replacement.ring.push(&[0.5; 200]);
+        ctrl.set_standby(Some(Arc::clone(&replacement)));
+        let mut producer = replacement.ring.producer.lock();
+        let mut chunk = producer.write_chunk(200).expect("free slots");
+        let (head, tail) = chunk.as_mut_slices();
+        head.fill(0.5);
+        tail.fill(0.5);
+        replacement.ring.written.fetch_add(200, Ordering::Release);
+
+        let second = ctrl.pull_interleaved(&mut out, SR, 1.0);
+        chunk.commit_all();
+        drop(producer);
+
+        assert_eq!(
+            current.ring.len() / STEREO,
+            1_000 - first.frames_written - second.frames_written,
+            "every frame heard must take exactly one frame of the current track"
+        );
     }
 }

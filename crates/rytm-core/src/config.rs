@@ -82,7 +82,7 @@ impl ConfigManager {
         }
         let text = std::fs::read_to_string(path)?;
         let mut config: AppConfig = toml::from_str(&text)?;
-        sanitize_config_floats(&mut config);
+        sanitize_config(&mut config);
         Ok(config)
     }
 
@@ -105,11 +105,22 @@ impl ConfigManager {
     pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
         std::fs::create_dir_all(&self.config_dir)?;
         let mut normalized = config.clone();
-        sanitize_config_floats(&mut normalized);
+        sanitize_config(&mut normalized);
         let text = toml::to_string_pretty(&normalized)?;
         write_atomic(&self.config_path(), text.as_bytes(), rename_with_av_retry)?;
         Ok(())
     }
+}
+
+pub fn normalize_output_device(id: Option<&str>) -> Option<&str> {
+    id.map(str::trim)
+        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("default"))
+}
+
+pub fn sanitize_config(config: &mut AppConfig) {
+    sanitize_config_floats(config);
+    config.audio_output_device =
+        normalize_output_device(config.audio_output_device.as_deref()).map(str::to_owned);
 }
 
 /// Replaces non-finite (`NaN`/`Infinity`) floats with field defaults and clamps
@@ -237,6 +248,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn legacy_default_output_follows_system_after_reload() {
+        let dir = temp_dir("output");
+        let manager = ConfigManager::from_dir(&dir);
+        for (raw, want) in [
+            (" default ", None),
+            ("DeFaULT", None),
+            ("  ", None),
+            (" device-42 ", Some("device-42")),
+        ] {
+            let old = AppConfig {
+                audio_output_device: Some(raw.to_owned()),
+                ..AppConfig::default()
+            };
+            std::fs::write(manager.config_path(), toml::to_string(&old).unwrap()).unwrap();
+            let loaded = manager.load().unwrap();
+            assert_eq!(loaded.audio_output_device.as_deref(), want);
+            manager.save(&loaded).unwrap();
+            assert_eq!(manager.load().unwrap().audio_output_device.as_deref(), want);
+        }
+        std::fs::remove_file(manager.config_path()).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn sample_config() -> AppConfig {

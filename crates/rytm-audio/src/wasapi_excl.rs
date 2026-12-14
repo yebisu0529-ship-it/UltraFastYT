@@ -171,6 +171,7 @@ pub fn open_exclusive_stream(
 
 #[cfg(windows)]
 mod win_impl {
+    use std::convert::Infallible;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
@@ -262,10 +263,14 @@ mod win_impl {
         stop: Arc<AtomicBool>,
         wake_event: Arc<OwnedEvent>,
         thread: Option<JoinHandle<()>>,
-        finished: mpsc::Receiver<()>,
+        /// Disconnects once the render thread has released every WASAPI and COM
+        /// object it owned.
+        finished: mpsc::Receiver<Infallible>,
     }
 
     impl ExclusiveHandleInner {
+        /// Returns once the render thread has exited. A driver that keeps the
+        /// device past `DRIVER_TIMEOUT` leaves the thread detached instead.
         pub(super) fn stop(&mut self) {
             self.stop.store(true, Ordering::Release);
             unsafe {
@@ -273,13 +278,14 @@ mod win_impl {
             }
             if let Some(thread) = self.thread.take() {
                 match self.finished.recv_timeout(DRIVER_TIMEOUT) {
+                    Ok(never) => match never {},
+                    // Only thread teardown is left once the device is released.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = thread.join();
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         tracing::warn!("WASAPI Exclusive render thread did not stop in time");
                     }
-                    _ if thread.is_finished() => {
-                        let _ = thread.join();
-                    }
-                    _ => {}
                 }
             }
         }
@@ -577,6 +583,7 @@ mod win_impl {
         let join = std::thread::Builder::new()
             .name("rytm-wasapi-exclusive".into())
             .spawn(move || {
+                // Declared first so it drops after every COM and WASAPI object below.
                 let _worker_lifetime = worker_lifetime;
                 let _com = match ComGuard::init_mta() {
                     Ok(c) => c,
@@ -830,6 +837,78 @@ mod win_impl {
                     .send(Err(AudioError::OutputStream("late result".into())))
                     .is_err()
             );
+        }
+
+        struct OnDrop<F: FnOnce()>(Option<F>);
+
+        impl<F: FnOnce()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                if let Some(run) = self.0.take() {
+                    run();
+                }
+            }
+        }
+
+        #[test]
+        fn stop_returns_only_after_the_render_thread_has_exited() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let wake_event = Arc::new(OwnedEvent::create().unwrap());
+            let (worker_lifetime, finished) = mpsc::channel();
+            let exited = Arc::new(AtomicBool::new(false));
+            let thread = std::thread::spawn({
+                let stop = Arc::clone(&stop);
+                let wake_event = Arc::clone(&wake_event);
+                let exited = Arc::clone(&exited);
+                move || {
+                    // Outlives the lifetime sender, as the real worker's render callbacks do.
+                    let _teardown = OnDrop(Some(move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        exited.store(true, Ordering::Release);
+                    }));
+                    let _worker_lifetime = worker_lifetime;
+                    while !stop.load(Ordering::Acquire) {
+                        let _ = unsafe { WaitForSingleObject(wake_event.raw(), 100) };
+                    }
+                }
+            });
+            let mut handle = ExclusiveHandleInner {
+                stop,
+                wake_event,
+                thread: Some(thread),
+                finished,
+            };
+
+            handle.stop();
+            assert!(
+                exited.load(Ordering::Acquire),
+                "stop returned while the render thread was still tearing down"
+            );
+        }
+
+        #[test]
+        fn stop_gives_up_on_a_render_thread_stuck_in_the_driver() {
+            let (worker_lifetime, finished) = mpsc::channel();
+            let (unstick, stuck) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let _worker_lifetime = worker_lifetime;
+                let _ = stuck.recv();
+            });
+            let mut handle = ExclusiveHandleInner {
+                stop: Arc::new(AtomicBool::new(false)),
+                wake_event: Arc::new(OwnedEvent::create().unwrap()),
+                thread: Some(thread),
+                finished,
+            };
+
+            let (stopped, stop_returned) = mpsc::channel();
+            let stopper = std::thread::spawn(move || {
+                handle.stop();
+                let _ = stopped.send(());
+            });
+            let waited = stop_returned.recv_timeout(DRIVER_TIMEOUT * 3);
+            let _ = unstick.send(());
+            assert!(waited.is_ok(), "stop blocked on a hung driver");
+            stopper.join().unwrap();
         }
 
         #[test]

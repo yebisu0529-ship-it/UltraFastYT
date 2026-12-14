@@ -259,6 +259,7 @@ enum SleepTimerMode {
     Off,
     Minutes {
         deadline: Instant,
+        minutes: u32,
         mode_label: String,
     },
     EndOfTrack,
@@ -468,6 +469,7 @@ struct LiveInner {
     player: RwLock<PlayerEngineState>,
     innertube: RwLock<Arc<InnerTubeClient>>,
     audio: AudioEngine,
+    output_change: Mutex<()>,
     db: LibraryDb,
     resume_persistence: Mutex<ResumePersistence>,
     cache: RwLock<AudioCacheManager>,
@@ -738,6 +740,7 @@ impl LiveBackend {
                 player: RwLock::new(player),
                 innertube: RwLock::new(innertube),
                 audio,
+                output_change: Mutex::new(()),
                 db,
                 resume_persistence: Mutex::new(ResumePersistence {
                     saved_level,
@@ -1391,7 +1394,29 @@ impl LiveBackend {
         })
     }
 
+    fn follow_system_output(&self) {
+        let _change = self.inner.output_change.lock();
+        let exclusive = {
+            let cfg = self.inner.config.read();
+            cfg.audio_output_device
+                .is_none()
+                .then_some(cfg.wasapi_exclusive)
+        };
+        if let Some(exclusive) = exclusive
+            && self.should_use_native_audio()
+        {
+            if let Err(err) = self.inner.audio.set_output_device(None, exclusive) {
+                tracing::warn!(%err, "failed to follow default audio output change");
+            }
+            self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
+        }
+        self.emit_ws(WsEvent::State(self.current_snapshot()));
+    }
+
     fn recover_errored_output(&self) {
+        let Some(_change) = self.inner.output_change.try_lock() else {
+            return;
+        };
         let mut last = self.inner.last_output_recovery.lock();
         let now = Instant::now();
         if last.is_some_and(|at| now - at < OUTPUT_RECOVERY_COOLDOWN) {
@@ -1486,6 +1511,9 @@ impl LiveBackend {
                 && bg.inner.audio.has_buffered_frames()
                 && !bg.inner.audio.active_output_info().2
             {
+                let Some(_change) = bg.inner.output_change.try_lock() else {
+                    return;
+                };
                 let mut last = bg.inner.last_output_recovery.lock();
                 if last
                     .is_none_or(|at| now.saturating_duration_since(at) >= OUTPUT_RECOVERY_COOLDOWN)
@@ -1526,19 +1554,12 @@ impl LiveBackend {
             let default_changed = audio_events
                 .iter()
                 .any(|ev| matches!(ev, rytm_win::AudioOutputEvent::DefaultChanged(_)));
-            let (configured_device, wasapi_exclusive) = {
-                let cfg = self.inner.config.read();
-                (cfg.audio_output_device.clone(), cfg.wasapi_exclusive)
-            };
-            if default_changed && use_native && configured_device.is_none() {
+            if default_changed && use_native {
                 let bg = self.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(err) = bg.inner.audio.set_output_device(None, wasapi_exclusive) {
-                        tracing::debug!(%err, "failed to follow default audio output change");
-                    }
-                });
+                tokio::task::spawn_blocking(move || bg.follow_system_output());
+            } else {
+                self.emit_ws(WsEvent::State(self.current_snapshot()));
             }
-            self.emit_ws(WsEvent::State(self.current_snapshot()));
         }
 
         let (axis, video_mode, mut audio_media_id) = {
@@ -1670,12 +1691,17 @@ impl LiveBackend {
                             player.snapshot.position_ms = a;
                         }
                     }
-                } else if matches!(metrics.status, PlaybackStatus::Error(_)) {
-                    if is_synced_cinema {
-                        cinema_fallback_id = current_media_id.clone();
-                        if let PlaybackStatus::Error(ref msg) = metrics.status {
-                            tracing::warn!(error = %msg, "synced native cinema audio failed; falling back to muxed browser");
+                } else if let PlaybackStatus::Error(ref message) = metrics.status {
+                    if let Some(confirmed) = metrics.seek_rollback_ms {
+                        if player.snapshot.status != metrics.status {
+                            player.snapshot.position_ms = confirmed;
+                            player.snapshot.status = metrics.status.clone();
+                            error_toast = Some(message.clone());
+                            state_changed = true;
                         }
+                    } else if is_synced_cinema {
+                        cinema_fallback_id = current_media_id.clone();
+                        tracing::warn!(error = %message, "synced native cinema audio failed; falling back to muxed browser");
                     } else {
                         let play_gen = self.inner.play_generation.load(Ordering::Acquire);
                         let should_handle = self
@@ -1684,20 +1710,15 @@ impl LiveBackend {
                             .swap(play_gen, Ordering::AcqRel)
                             != play_gen;
                         if player.snapshot.status != metrics.status {
-                            if let PlaybackStatus::Error(ref msg) = metrics.status {
-                                error_toast = Some(msg.clone());
-                            }
+                            error_toast = Some(message.clone());
                             player.snapshot.status = metrics.status.clone();
                             state_changed = true;
                         }
-                        if should_handle {
-                            if let (PlaybackStatus::Error(msg), Some(track)) =
-                                (&metrics.status, player.snapshot.current_track.clone())
-                            {
-                                let resume_pos_ms =
-                                    player.snapshot.position_ms.max(metrics.position_ms);
-                                music_failure = Some((track, msg.clone(), play_gen, resume_pos_ms));
-                            }
+                        if should_handle && let Some(track) = player.snapshot.current_track.clone()
+                        {
+                            let resume_pos_ms =
+                                player.snapshot.position_ms.max(metrics.position_ms);
+                            music_failure = Some((track, message.clone(), play_gen, resume_pos_ms));
                         }
                     }
                 } else if metrics.status == PlaybackStatus::Stopped
@@ -1730,6 +1751,14 @@ impl LiveBackend {
                 }
             }
 
+            if let Some(confirmed) = metrics.seek_rollback_ms
+                && error_toast.is_some()
+            {
+                self.checkpoint_playback(Checkpoint::Seek {
+                    position_ms: confirmed,
+                    generation: play_generation,
+                });
+            }
             if queue_hydrated {
                 self.persist_queue_best_effort();
                 state_changed = true;
@@ -1964,11 +1993,13 @@ impl LiveBackend {
             SleepTimerMode::Off => SleepTimerStatus {
                 active: false,
                 mode: "off".to_string(),
+                minutes: None,
                 remaining_ms: 0,
                 fading: false,
             },
             SleepTimerMode::Minutes {
                 deadline,
+                minutes,
                 mode_label,
             } => {
                 let remaining_ms = deadline
@@ -1977,6 +2008,7 @@ impl LiveBackend {
                 SleepTimerStatus {
                     active: true,
                     mode: mode_label,
+                    minutes: Some(minutes),
                     remaining_ms,
                     fading: remaining_ms > 0 && remaining_ms <= 15_000,
                 }
@@ -1999,6 +2031,7 @@ impl LiveBackend {
                 SleepTimerStatus {
                     active: true,
                     mode: "end_of_track".to_string(),
+                    minutes: None,
                     remaining_ms,
                     fading: false,
                 }
@@ -2687,8 +2720,38 @@ impl LiveBackend {
         }
     }
 
-    fn checkpoint_playback(&self, reason: Checkpoint) {
+    fn apply_seek_rollback(&self, generation: u64, confirmed: u64) -> bool {
+        let mut player = self.inner.player.write();
+        if self.inner.play_generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let snap = &mut player.snapshot;
+        let id = match *self.inner.video_mode.read() {
+            Some(CinemaVideoMode::SyncedNative) => snap.current_video.as_ref().map(|v| &v.id),
+            Some(_) => None,
+            None => snap.current_track.as_ref().map(|t| &t.id),
+        };
+        if id.is_none() || id != self.inner.audio_media_id.read().as_ref() {
+            return false;
+        }
+        snap.position_ms = confirmed;
+        true
+    }
+
+    fn checkpoint_playback(&self, mut reason: Checkpoint) {
         let mut state = self.inner.resume_persistence.lock();
+        // A user can pause, switch or quit before the next player tick.
+        if reason == Checkpoint::Boundary {
+            let generation = self.inner.play_generation.load(Ordering::Acquire);
+            if let Some(confirmed) = self.inner.audio.snapshot_metrics().seek_rollback_ms
+                && self.apply_seek_rollback(generation, confirmed)
+            {
+                reason = Checkpoint::Seek {
+                    position_ms: confirmed,
+                    generation,
+                };
+            }
+        }
         let level = {
             let player = self.inner.player.read();
             (player.snapshot.volume, player.snapshot.muted)
@@ -5905,9 +5968,10 @@ impl RytmBackend for LiveBackend {
                 config.youtube_axis_enabled = false;
             }
             config.theme = normalize_config_theme(&config.theme);
-            rytm_core::config::sanitize_config_floats(&mut config);
+            rytm_core::config::sanitize_config(&mut config);
 
             let mut studio = self.inner.eq_studio.lock();
+            let output_change = self.inner.output_change.lock();
             let (prev, live_eq, eq_was_set, is_stale_baseline) = {
                 let prev = self.inner.config.read().clone();
                 let live_eq = self.inner.player.read().snapshot.eq.clone();
@@ -6018,6 +6082,7 @@ impl RytmBackend for LiveBackend {
                 self.inner.player.write().apply_eq(config.eq.clone());
             }
             *self.inner.config.write() = config.clone();
+            drop(output_change);
             drop(studio);
             if prev.locale != config.locale {
                 self.invalidate_feed_caches();
@@ -6965,9 +7030,9 @@ impl RytmBackend for LiveBackend {
         exclusive: bool,
     ) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
         Box::pin(async move {
-            let normalized_id = device_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let normalized_id =
+                rytm_core::config::normalize_output_device(device_id.as_deref()).map(str::to_owned);
+            let _change = self.inner.output_change.lock();
 
             if self.should_use_native_audio() {
                 let (cur_id, _cur_name, cur_excl) = self.inner.audio.active_output_info();
@@ -7312,7 +7377,7 @@ impl RytmBackend for LiveBackend {
                 .consecutive_skip_failures
                 .store(0, Ordering::Release);
 
-            let (axis, current_track, current_video, position_ms, session) = {
+            let (axis, current_track, current_video, position_ms, session, generation) = {
                 let player = self.inner.player.read();
                 (
                     player.snapshot.axis,
@@ -7320,6 +7385,7 @@ impl RytmBackend for LiveBackend {
                     player.snapshot.current_video.clone(),
                     player.snapshot.position_ms,
                     self.inner.active_video_seq.load(Ordering::Acquire),
+                    self.inner.play_generation.load(Ordering::Acquire),
                 )
             };
 
@@ -7346,6 +7412,18 @@ impl RytmBackend for LiveBackend {
                             .set_status(PlaybackStatus::Playing);
                     }
                     PlaybackStatus::Stopped | PlaybackStatus::Error(_) => {
+                        let position_ms = if let Some(confirmed) = metrics.seek_rollback_ms {
+                            if !self.apply_seek_rollback(generation, confirmed) {
+                                return Ok(self.current_snapshot());
+                            }
+                            self.checkpoint_playback(Checkpoint::Seek {
+                                position_ms: confirmed,
+                                generation,
+                            });
+                            confirmed
+                        } else {
+                            position_ms
+                        };
                         let mode = *self.inner.video_mode.read();
                         if let Some(video) =
                             current_video.filter(|_| mode == Some(CinemaVideoMode::SyncedNative))
@@ -8613,6 +8691,7 @@ impl RytmBackend for LiveBackend {
                         let clamped = mins.clamp(1, 480);
                         SleepTimerMode::Minutes {
                             deadline: Instant::now() + Duration::from_secs(u64::from(clamped) * 60),
+                            minutes: clamped,
                             mode_label: norm,
                         }
                     }
@@ -11988,6 +12067,7 @@ mod tests {
         let start = Instant::now();
         let mut metrics = AudioMetrics {
             status: PlaybackStatus::Playing,
+            seek_rollback_ms: None,
             position_ms: 5_000,
             raw_position_ms: 5_000,
             duration_ms: 20_000,
@@ -12326,6 +12406,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_output_follows_system_for_device_row_and_config_update() {
+        let dir = std::env::temp_dir().join(format!("rytm-output-{}", uuid::Uuid::new_v4()));
+        let manager = ConfigManager::from_dir(&dir);
+        let backend = LiveBackend::new(manager, dir.clone(), AppAxis::Music, true).unwrap();
+        let devices = backend.audio_devices().await.unwrap();
+        let system = devices.devices.iter().find(|d| d.id == "default").unwrap();
+        backend
+            .set_audio_output(Some(system.id.clone()), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.get_config().await.unwrap().audio_output_device,
+            None
+        );
+        let mut config = backend.get_config().await.unwrap();
+        config.audio_output_device = Some(" Default ".into());
+        let updated = backend.update_config(config).await.unwrap();
+        assert_eq!(updated.audio_output_device, None);
+        assert_eq!(
+            ConfigManager::from_dir(&dir)
+                .load()
+                .unwrap()
+                .audio_output_device,
+            None
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn sleep_timer_modes_clamp_and_reject_invalid() {
         let dir = std::env::temp_dir().join(format!(
             "rytm-app-sleep-test-{}-{}",
@@ -12352,6 +12462,7 @@ mod tests {
             .expect("minutes clamped");
         assert!(clamped.active);
         assert_eq!(clamped.mode, "minutes");
+        assert_eq!(clamped.minutes, Some(480));
         assert!(clamped.remaining_ms <= 480 * 60_000);
         assert!(clamped.remaining_ms >= 479 * 60_000);
         assert!(!clamped.fading);
@@ -12362,6 +12473,7 @@ mod tests {
             .expect("countdown 15m");
         assert!(countdown.active);
         assert_eq!(countdown.mode, "countdown");
+        assert_eq!(countdown.minutes, Some(15));
         assert!(countdown.remaining_ms <= 15 * 60_000);
         assert!(countdown.remaining_ms >= 14 * 60_000);
 
@@ -12380,6 +12492,7 @@ mod tests {
             .expect("countdown 0 disarms");
         assert!(!zero_disarms.active);
         assert_eq!(zero_disarms.mode, "off");
+        assert_eq!(zero_disarms.minutes, None);
 
         let eot = backend
             .set_sleep_timer("end_of_track".to_string(), None)
@@ -12467,6 +12580,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "rustyoutube")]
+    async fn wait_for_native_metrics(
+        backend: &LiveBackend,
+        ready: impl Fn(&AudioMetrics) -> bool,
+    ) -> AudioMetrics {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let metrics = backend.inner.audio.snapshot_metrics();
+                if ready(&metrics) {
+                    return metrics;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("native decoder did not reach the expected state")
+    }
+
+    #[test]
+    #[cfg(feature = "rustyoutube")]
+    fn open_failure_during_resume_skips_corrupt_local_track() {
+        let dir = std::env::temp_dir().join(format!("rytm-open-{}", uuid::Uuid::new_v4()));
+        let (backend, rt) = resume_test_backend(&dir, AppAxis::Music);
+        let broken = dir.join("broken.wav");
+        let good = dir.join("good.wav");
+        std::fs::write(&broken, b"invalid audio").unwrap();
+        write_test_wav_seconds(&good, 4);
+        let track = |id: &str, path: &Path| Track {
+            id: id.into(),
+            source: MediaSource::Local,
+            thumbnail_url: "about:blank".into(),
+            local_path: Some(path.to_string_lossy().into_owned()),
+            duration_ms: 4_000,
+            ..Default::default()
+        };
+        rt.block_on(async {
+            let first = track("broken", &broken);
+            backend
+                .inner
+                .player
+                .write()
+                .replace_queue(vec![first.clone(), track("good", &good)], 0);
+            backend.start_music_track(first, Some(1_500)).await;
+            let fault =
+                wait_for_native_metrics(&backend, |m| matches!(m.status, PlaybackStatus::Error(_)))
+                    .await;
+            assert_eq!(fault.seek_rollback_ms, None);
+            backend.ticker_step(1).await;
+            wait_for_native_metrics(&backend, |m| m.status == PlaybackStatus::Playing).await;
+            let snap = backend.current_snapshot();
+            assert_eq!(snap.queue.current_index, Some(1));
+            assert_eq!(snap.current_track.unwrap().id, "good");
+            backend.stop_playback();
+        });
+        drop(backend);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(feature = "rustyoutube")]
+    fn rejected_native_seek_restores_the_queue_checkpoint_and_retry_position() {
+        check_rejected_native_seek(AfterFailure::Tick);
+    }
+
+    #[test]
+    #[cfg(feature = "rustyoutube")]
+    fn rejected_native_seek_can_resume_before_the_next_tick() {
+        check_rejected_native_seek(AfterFailure::Resume);
+    }
+
+    #[test]
+    #[cfg(feature = "rustyoutube")]
+    fn rejected_native_seek_can_stop_before_the_next_tick() {
+        check_rejected_native_seek(AfterFailure::Stop);
+    }
+
+    #[cfg(feature = "rustyoutube")]
+    enum AfterFailure {
+        Tick,
+        Resume,
+        Stop,
+    }
+
+    #[cfg(feature = "rustyoutube")]
+    fn check_rejected_native_seek(action: AfterFailure) {
+        let dir = std::env::temp_dir().join(format!("rytm-seek-{}", uuid::Uuid::new_v4()));
+        let (backend, rt) = resume_test_backend(&dir, AppAxis::Music);
+        let path = dir.join("short.wav");
+        write_test_wav_seconds(&path, 2);
+        let track = Track {
+            id: "short".into(),
+            source: MediaSource::Local,
+            thumbnail_url: "about:blank".into(),
+            local_path: Some(path.to_string_lossy().into_owned()),
+            duration_ms: 4_000,
+            ..Default::default()
+        };
+        rt.block_on(async {
+            backend
+                .enqueue(EnqueueRequest {
+                    tracks: vec![
+                        track.clone(),
+                        Track {
+                            id: "next".into(),
+                            ..track
+                        },
+                    ],
+                    play_now: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_native_metrics(&backend, |m| m.raw_position_ms >= 100).await;
+            backend.pause().await.unwrap();
+            backend.seek(3_000).await.unwrap();
+            let confirmed =
+                wait_for_native_metrics(&backend, |m| matches!(m.status, PlaybackStatus::Error(_)))
+                    .await
+                    .raw_position_ms;
+            assert!((100..2_000).contains(&confirmed));
+            if matches!(action, AfterFailure::Stop) {
+                backend.stop_playback();
+                let (_, position) = backend
+                    .inner
+                    .db
+                    .load_queue_with_position()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(position, confirmed);
+                assert_eq!(backend.current_snapshot().position_ms, confirmed);
+            }
+            if matches!(action, AfterFailure::Tick) {
+                backend.ticker_step(1).await;
+                tokio::task::yield_now().await;
+                let snapshot = backend.current_snapshot();
+                assert_eq!(snapshot.position_ms, confirmed);
+                assert_eq!(snapshot.current_track.unwrap().id, "short");
+                assert!(matches!(snapshot.status, PlaybackStatus::Error(_)));
+            }
+            let retried = backend.resume().await.unwrap();
+            assert_eq!(retried.position_ms, confirmed);
+            assert_eq!(retried.current_track.unwrap().id, "short");
+            let (queue, persisted) = backend
+                .inner
+                .db
+                .load_queue_with_position()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                persisted, confirmed,
+                "the failed seek must not be restored at startup"
+            );
+            assert_eq!(queue.current_index, Some(0));
+            wait_for_native_metrics(&backend, |m| {
+                assert!(!matches!(m.status, PlaybackStatus::Error(_)));
+                m.raw_position_ms > confirmed
+            })
+            .await;
+            backend.stop_playback();
+        });
+        drop(backend);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(feature = "rustyoutube")]
     fn resume_music_reopens_stopped_at_the_focused_duplicate() {
@@ -12552,6 +12831,59 @@ mod tests {
                     .1,
                 0
             );
+        });
+        drop(backend);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(feature = "rustyoutube")]
+    fn rejected_native_seek_restores_cinema_before_the_next_tick() {
+        let dir = std::env::temp_dir().join(format!("rytm-resume-video-{}", uuid::Uuid::new_v4()));
+        let (backend, rt) = resume_test_backend(&dir, AppAxis::YouTube);
+        let path = dir.join("video.wav");
+        write_test_wav_seconds(&path, 10);
+        let video = VideoItem {
+            duration_ms: 30_000,
+            thumbnail_url: "about:blank".into(),
+            ..fallback_video("video-retry")
+        };
+        backend
+            .inner
+            .cache
+            .read()
+            .write_cached_bytes(&video.id, "wav", "audio/wav", &std::fs::read(path).unwrap())
+            .unwrap();
+        rt.block_on(async {
+            backend.start_youtube_synced_audio(
+                video.clone(),
+                Some(6_000),
+                false,
+                CinemaStart::Select,
+            );
+            wait_for_native_metrics(&backend, |m| m.raw_position_ms >= 6_100).await;
+            backend.pause().await.unwrap();
+            backend.seek(15_000).await.unwrap();
+            let fault =
+                wait_for_native_metrics(&backend, |m| matches!(m.status, PlaybackStatus::Error(_)))
+                    .await;
+            let confirmed = fault.seek_rollback_ms.unwrap();
+            assert!((6_100..10_000).contains(&confirmed));
+            let retried = backend.toggle_play_pause().await.unwrap();
+            assert_eq!(retried.position_ms, confirmed);
+            assert_eq!(retried.video_mode, Some(CinemaVideoMode::SyncedNative));
+            assert_eq!(retried.current_video.unwrap().id, video.id);
+            assert_eq!(
+                backend.youtube_continue_watching().await.unwrap()[0].1,
+                confirmed
+            );
+            wait_for_native_metrics(&backend, |m| {
+                assert!(!matches!(m.status, PlaybackStatus::Error(_)));
+                m.raw_position_ms > confirmed
+            })
+            .await;
+            backend.stop_playback();
         });
         drop(backend);
         drop(rt);

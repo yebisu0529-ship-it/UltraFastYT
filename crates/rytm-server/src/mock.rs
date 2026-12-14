@@ -222,6 +222,7 @@ impl MockBackend {
                 sleep_timer: SleepTimerStatus {
                     active: false,
                     mode: "off".to_string(),
+                    minutes: None,
                     remaining_ms: 0,
                     fading: false,
                 },
@@ -820,6 +821,7 @@ impl RytmBackend for MockBackend {
     fn update_config(&self, mut config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>> {
         Box::pin(async move {
             config.theme = migrate_legacy_theme(&config.theme);
+            rytm_core::config::sanitize_config(&mut config);
             Ok(self.with_inner(|inner| {
                 inner.config = config.clone();
                 config.clone()
@@ -1745,11 +1747,8 @@ impl RytmBackend for MockBackend {
     ) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
         Box::pin(async move {
             let (output_state, snapshot) = self.with_inner(|inner| {
-                let target_id = device_id
-                    .as_deref()
-                    .filter(|id| !id.trim().is_empty())
-                    .unwrap_or("default")
-                    .to_string();
+                let device_id = rytm_core::config::normalize_output_device(device_id.as_deref());
+                let target_id = device_id.unwrap_or("default");
                 let chosen = inner
                     .devices
                     .iter()
@@ -1759,7 +1758,7 @@ impl RytmBackend for MockBackend {
                 let exclusive_active = exclusive && chosen.supports_exclusive;
                 inner.active_device = chosen.id.clone();
                 inner.exclusive_active = exclusive_active;
-                inner.config.audio_output_device = device_id;
+                inner.config.audio_output_device = device_id.map(str::to_owned);
                 inner.config.wasapi_exclusive = exclusive;
                 inner.player.snapshot.output_device = Some(chosen.id.clone());
                 inner.player.snapshot.wasapi_exclusive_active = exclusive_active;
@@ -2119,6 +2118,7 @@ impl RytmBackend for MockBackend {
                     inner.sleep_timer = SleepTimerStatus {
                         active: false,
                         mode: "off".to_string(),
+                        minutes: None,
                         remaining_ms: 0,
                         fading: false,
                     };
@@ -2132,6 +2132,7 @@ impl RytmBackend for MockBackend {
                     inner.sleep_timer = SleepTimerStatus {
                         active: true,
                         mode: "end_of_track".to_string(),
+                        minutes: None,
                         remaining_ms,
                         fading: false,
                     };
@@ -2143,6 +2144,7 @@ impl RytmBackend for MockBackend {
                         inner.sleep_timer = SleepTimerStatus {
                             active: false,
                             mode: "off".to_string(),
+                            minutes: None,
                             remaining_ms: 0,
                             fading: false,
                         };
@@ -2150,7 +2152,8 @@ impl RytmBackend for MockBackend {
                         inner.sleep_timer = SleepTimerStatus {
                             active: true,
                             mode: normalized,
-                            remaining_ms: (mins.min(480) as u64) * 60_000,
+                            minutes: Some(mins.min(480)),
+                            remaining_ms: u64::from(mins.min(480)) * 60_000,
                             fading: false,
                         };
                     }
