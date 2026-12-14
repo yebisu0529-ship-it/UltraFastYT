@@ -24,7 +24,7 @@
           <button class="brand-update-badge hidden" id="updateAvailableBtn" type="button" data-i18n="update_badge_ready" data-i18n-title="update_check_btn" title="Update Available">Update</button>
           <span class="status-dot" id="connDot" role="img" title="Connected"></span>
         </div>
-        <button class="cmd-trigger" id="cmdOpenBtn" type="button">
+        <button class="cmd-trigger" id="cmdOpenBtn" type="button" aria-label="Search or paste URL" data-i18n-aria-label="search_prompt">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <span data-i18n="search_prompt">Search or paste URL...</span>
           <span class="kbd-chip">Ctrl+K</span>
@@ -44,7 +44,7 @@
       </nav>
 
       <div class="titlebar-right">
-        <button class="btn btn-sm ai-copilot-btn" id="aiCopilotBtn" type="button" title="AI Copilot (Ctrl+J)" data-i18n-title="titlebar_ai_copilot" aria-haspopup="dialog" aria-controls="rytmAiDrawer" aria-expanded="false">
+        <button class="btn btn-sm ai-copilot-btn" id="aiCopilotBtn" type="button" aria-label="AI Copilot" data-i18n-aria-label="ai_copilot" title="AI Copilot (Ctrl+J)" data-i18n-title="titlebar_ai_copilot" aria-haspopup="dialog" aria-controls="rytmAiDrawer" aria-expanded="false">
           <svg class="copilot-sparkle-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2Z"/></svg>
           <span data-i18n="ai_copilot">AI Copilot</span>
         </button>
@@ -64,7 +64,7 @@
           </button>
           <div class="account-popover" id="accountPopover" role="menu" aria-label="Account Menu" data-i18n-aria-label="titlebar_account_menu_aria"></div>
         </div>
-        <button class="tb-icon-btn" id="miniToggleBtn" type="button" title="Mini-Player (360×112)" aria-label="Mini-Player (360×112)" data-i18n-title="titlebar_mini_player" data-i18n-aria-label="titlebar_mini_player">
+        <button class="tb-icon-btn" id="miniToggleBtn" type="button" title="Mini-Player (Shift+F)" aria-label="Mini-Player (360×112)" aria-keyshortcuts="Shift+F" data-i18n-title="titlebar_mini_player_shortcut" data-i18n-aria-label="titlebar_mini_player">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="11" y="12" width="8" height="6" rx="1" fill="currentColor"/></svg>
         </button>
         <button class="tb-icon-btn" id="hibernateBtn" type="button" title="Hibernate WebView to Tray (~12MB)" aria-label="Hibernate WebView to Tray (~12MB)" data-i18n-title="titlebar_hibernate" data-i18n-aria-label="titlebar_hibernate">
@@ -240,6 +240,8 @@
       </div>
       <button class="switch on" id="smartRadioToggle" type="button" role="switch" aria-checked="true" aria-label="Infinite Smart Radio" data-i18n-aria-label="smart_radio" aria-describedby="smartRadioDesc"></button>
     </div>
+    <input class="text-input queue-search-input" id="queueSearchInput" type="search" aria-label="Search queue" placeholder="Search queue" data-i18n-aria-label="queue_search" data-i18n-placeholder="queue_search" aria-keyshortcuts="Control+F Meta+F" aria-controls="queueList">
+    <div class="section-sub" id="queueSearchEmpty" role="status" hidden data-i18n="queue_search_empty">No matching tracks</div>
     <div class="queue-list" id="queueList"></div>
   </aside>
 

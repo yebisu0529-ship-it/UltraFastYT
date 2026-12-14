@@ -562,13 +562,15 @@
     // Waveform FX "off", the OS Reduce Motion setting and the "off" viz mode all end up as null.
     stepCoverHalo(now, items) {
       const api = RYTM.coverHalo;
-      if (this.haloFailed || !api) return null;
+      if (!api) return null;
       const wave = window.__rytmWaveformState;
       const track = wave?.trackId ?? null;
       if (this.haloTrack !== track) {
         if (this.haloTrack !== null) this.resetCoverHalo();
         this.haloTrack = track;
+        this.haloFailed = false;
       }
+      if (this.haloFailed) return null;
       const fx = this.readFxMode(wave);
       if (wave?.playing === false || fx === "off" || this.isReducedMotion()) {
         this.resetCoverHalo();
@@ -648,6 +650,7 @@
         haloTarget = this.stepCoverHalo(now, visibleEntries);
       } catch (_) {
         this.haloFailed = true;
+        this.coverHalo = null;
       }
 
       let frameHadError = false;
@@ -681,6 +684,7 @@
               this.coverHalo.draw(ctx, this.haloColors);
             } catch (_) {
               this.haloFailed = true;
+              this.coverHalo = null;
             }
           }
         } catch (err) {

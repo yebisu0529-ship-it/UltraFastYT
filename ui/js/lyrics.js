@@ -6,9 +6,10 @@
   const SCALE_MIN = 0.85;
   const SCALE_MAX = 1.55;
   const SCALE_STEP = 0.1;
-  const OFFSET_MIN_MS = -5000;
-  const OFFSET_MAX_MS = 5000;
-  const OFFSET_STEP_MS = 250;
+  const OFFSET_LIMIT_MS = 30000;
+  const OFFSET_STEP_MS = 100;
+  const OFFSET_SHIFT_STEP_MS = 500;
+  const OFFSET_PREVIEW_PREFIX = "rytm_preview_lyrics_offset:";
   const VALID_SECTION_KINDS = new Set(["intro", "verse", "chorus", "drop", "bridge", "outro"]);
   const SECTION_FALLBACK_EN = {
     intro: "Intro",
@@ -231,8 +232,7 @@
 
   function clampOffsetMs(value) {
     const n = Number(value);
-    const stepped = Number.isFinite(n) ? Math.round(n / OFFSET_STEP_MS) * OFFSET_STEP_MS : 0;
-    return Math.min(OFFSET_MAX_MS, Math.max(OFFSET_MIN_MS, stepped));
+    return Math.min(OFFSET_LIMIT_MS, Math.max(-OFFSET_LIMIT_MS, Number.isFinite(n) ? Math.round(n) : 0));
   }
 
   function loadStoredScale() {
@@ -307,9 +307,11 @@
       this.userScrollUntil = 0;
       this.onSeek = null;
       this.onToggleFocus = null;
+      this.toast = null;
       this.fontScale = loadStoredScale();
       this.offsetMs = 0;
-      this.offsetsByTrack = new Map();
+      this.offsetLoad = null;
+      this.offsetWrites = new Map();
       this.focusMode = loadStoredFocus();
       this.loading = false;
       this.lastPositionMs = 0;
@@ -427,11 +429,12 @@
       this.syncWaveformUi(this.lastPositionMs, this.waveformContextOverride);
     }
 
-    mount(container, { onSeek, onToggleFocus, focusMode } = {}) {
+    mount(container, { onSeek, onToggleFocus, focusMode, toast } = {}) {
       this.container = container;
       this.ensureWaveformListeners();
       if (typeof onSeek === "function") this.onSeek = onSeek;
       if (typeof onToggleFocus === "function") this.onToggleFocus = onToggleFocus;
+      if (typeof toast === "function") this.toast = toast;
       if (focusMode !== undefined) {
         this.focusMode = Boolean(focusMode);
         storeFocus(this.focusMode);
@@ -447,6 +450,7 @@
         this.activeIndex = -1;
         this.lastPositionMs = 0;
         this.offsetMs = 0;
+        this.offsetLoad = null;
         this.waveformContextOverride = null;
         this.loadWaveformForTrack(null);
         this.render();
@@ -475,14 +479,16 @@
       this.bundle = null;
       this.activeIndex = -1;
       this.lastPositionMs = 0;
-      this.offsetMs = id ? (this.offsetsByTrack.get(id) ?? 0) : 0;
       if (trackChanged) {
+        this.offsetMs = 0;
         this.waveformContextOverride = null;
         this.lastSectionRenderKey = "";
         this.lastEnergyTier = "none";
         this.lastClimaxFlag = false;
       }
       this.loadWaveformForTrack(id);
+      if (id) this.loadOffset(id);
+      else this.offsetLoad = null;
       this.render();
     }
 
@@ -493,14 +499,61 @@
       if (scroller) scroller.style.setProperty("--lyric-scale", String(this.fontScale));
     }
 
-    setOffset(ms) {
-      this.offsetMs = clampOffsetMs(ms);
-      if (this.currentTrackId) {
-        if (this.offsetMs === 0) this.offsetsByTrack.delete(this.currentTrackId);
-        else this.offsetsByTrack.set(this.currentTrackId, this.offsetMs);
+    async loadOffset(id) {
+      const load = {};
+      this.offsetLoad = load;
+      const path = `/api/lyrics/${encodeURIComponent(id)}/offset`;
+      try {
+        await this.offsetWrites.get(id);
+        if (this.offsetLoad !== load) return;
+        const saved = RYTM.api.previewMode
+          ? localStorage.getItem(OFFSET_PREVIEW_PREFIX + id)
+          : (await RYTM.api.request("GET", path)).offset_ms;
+        if (this.offsetLoad === load && this.currentTrackId === id) {
+          this.offsetLoad = null;
+          this.applyOffset(clampOffsetMs(saved));
+        }
+      } catch (_) {
+        if (this.offsetLoad === load && this.currentTrackId === id) {
+          this.offsetLoad = null;
+          this.refreshHeader();
+          this.toast?.("error", RYTM.i18n.t("lyrics_offset_load_failed"));
+        }
       }
+    }
+
+    setOffset(ms) {
+      const id = this.currentTrackId;
+      if (!id) return;
+      this.offsetLoad = null;
+      const offset = clampOffsetMs(ms);
+      this.applyOffset(offset);
+      const write = Promise.resolve(this.offsetWrites.get(id))
+        .then(() => {
+          if (RYTM.api.previewMode) {
+            if (offset) localStorage.setItem(OFFSET_PREVIEW_PREFIX + id, String(offset));
+            else localStorage.removeItem(OFFSET_PREVIEW_PREFIX + id);
+            return;
+          }
+          return RYTM.api.request("PUT", `/api/lyrics/${encodeURIComponent(id)}/offset`, { offset_ms: offset });
+        })
+        .catch(() => {
+          if (this.offsetWrites.get(id) === write) {
+            this.toast?.("error", RYTM.i18n.t("lyrics_offset_save_failed"));
+          }
+        })
+        .finally(() => {
+          if (this.offsetWrites.get(id) === write) this.offsetWrites.delete(id);
+        });
+      this.offsetWrites.set(id, write);
+      return write;
+    }
+
+    applyOffset(offset) {
+      const changed = this.offsetMs !== offset;
+      this.offsetMs = offset;
       this.refreshHeader();
-      if (!this.container || !this.bundle || !this.bundle.synced || !this.bundle.lines.length) return;
+      if (!changed || !this.container || !this.bundle || !this.bundle.synced || !this.bundle.lines.length) return;
       const idx = this.recomputeActiveIndex(this.lastPositionMs);
       if (idx !== this.activeIndex) this.activeIndex = idx;
       this.syncActive(true);
@@ -533,7 +586,7 @@
 
     formatOffset(ms) {
       const sign = ms > 0 ? "+" : "-";
-      return `${sign}${(Math.abs(ms) / 1000).toFixed(2)}s`;
+      return `${sign}${(Math.abs(ms) / 1000).toFixed(ms % OFFSET_STEP_MS === 0 ? 1 : 3)}s`;
     }
 
     renderHeaderHtml({ headerLabel, isSynced, sourceLabel, isLoading }) {
@@ -541,18 +594,20 @@
         const translated = RYTM.i18n?.t?.(key);
         return translated && translated !== key ? translated : (fallback ?? key);
       };
-      const offsetLabel = t("lyrics_offset");
       const ja = RYTM.i18n?.getLocale?.() === "ja";
       const offsetStep = OFFSET_STEP_MS / 1000;
       const smallerLabel = t("lyrics_font_decrease", ja ? "歌詞の文字を小さく" : "Decrease lyrics font size");
       const largerLabel = t("lyrics_font_increase", ja ? "歌詞の文字を大きく" : "Increase lyrics font size");
-      const delayLabel = t("lyrics_delay", ja ? `歌詞を${offsetStep}秒遅らせる` : `Delay lyrics by ${offsetStep} seconds`);
-      const advanceLabel = t("lyrics_advance", ja ? `歌詞を${offsetStep}秒早める` : `Advance lyrics by ${offsetStep} seconds`);
+      const delayLabel = t("lyrics_delay");
+      const advanceLabel = t("lyrics_advance");
       const focusLabel = t("stage_lyrics_focus");
       const syncedLabel = t("lyrics_badge_synced", "SYNCED");
       const textLabel = t("lyrics_badge_text", "TEXT");
-      const offsetBadge = this.offsetMs !== 0
-        ? `<button class="chip lyric-ctl mono active" data-lyric-ctl="offset-reset" type="button" title="${escapeHtml(offsetLabel)}" aria-label="${escapeHtml(offsetLabel)}">${escapeHtml(this.formatOffset(this.offsetMs))}</button>`
+      const offset = this.formatOffset(this.offsetMs);
+      const resetLabel = RYTM.i18n.t("lyrics_reset_offset", { offset });
+      const offsetEnabled = isSynced && !this.offsetLoad;
+      const offsetBadge = offsetEnabled && this.offsetMs !== 0
+        ? `<button class="chip lyric-ctl mono active" data-lyric-ctl="offset-reset" type="button" title="${escapeHtml(resetLabel)}" aria-label="${escapeHtml(resetLabel)}">${escapeHtml(offset)}</button>`
         : "";
       const pills = isLoading
         ? ""
@@ -564,8 +619,8 @@
           <div class="lyrics-header-actions">
             <button class="chip lyric-ctl" data-lyric-ctl="scale-down" type="button" aria-label="${escapeHtml(smallerLabel)}">A-</button>
             <button class="chip lyric-ctl" data-lyric-ctl="scale-up" type="button" aria-label="${escapeHtml(largerLabel)}">A+</button>
-            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-down" type="button" aria-label="${escapeHtml(delayLabel)}">-${offsetStep}s</button>
-            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-up" type="button" aria-label="${escapeHtml(advanceLabel)}">+${offsetStep}s</button>
+            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-down" type="button" title="${escapeHtml(delayLabel)}" aria-label="${escapeHtml(delayLabel)}" ${offsetEnabled ? "" : "disabled"}>-${offsetStep}s</button>
+            <button class="chip lyric-ctl mono" data-lyric-ctl="offset-up" type="button" title="${escapeHtml(advanceLabel)}" aria-label="${escapeHtml(advanceLabel)}" ${offsetEnabled ? "" : "disabled"}>+${offsetStep}s</button>
             ${offsetBadge}
             <button class="chip lyric-ctl ${this.focusMode ? "active" : ""}" data-lyric-ctl="focus" type="button" aria-pressed="${this.focusMode ? "true" : "false"}">${escapeHtml(focusLabel)}</button>
             ${pills}
@@ -589,8 +644,12 @@
       holder.innerHTML = this.renderHeaderHtml({ headerLabel, isSynced, sourceLabel, isLoading }).trim();
       const fresh = holder.firstElementChild;
       if (fresh) {
+        const active = header.contains(document.activeElement) ? document.activeElement.dataset.lyricCtl : null;
         header.replaceWith(fresh);
         this.bindHeaderEvents();
+        if (active) {
+          (fresh.querySelector(`[data-lyric-ctl="${active}"]`) || fresh.querySelector('[data-lyric-ctl="offset-up"]'))?.focus();
+        }
         this.lastSectionRenderKey = "";
         this.syncWaveformUi(this.lastPositionMs);
       }
@@ -600,12 +659,13 @@
       const header = this.container.querySelector(".lyrics-header");
       if (!header) return;
       header.querySelectorAll("[data-lyric-ctl]").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", (e) => {
           const action = btn.dataset.lyricCtl;
+          const step = e.shiftKey ? OFFSET_SHIFT_STEP_MS : OFFSET_STEP_MS;
           if (action === "scale-down") this.setFontScale(this.fontScale - SCALE_STEP);
           else if (action === "scale-up") this.setFontScale(this.fontScale + SCALE_STEP);
-          else if (action === "offset-down") this.setOffset(this.offsetMs - OFFSET_STEP_MS);
-          else if (action === "offset-up") this.setOffset(this.offsetMs + OFFSET_STEP_MS);
+          else if (action === "offset-down") this.setOffset(this.offsetMs - step);
+          else if (action === "offset-up") this.setOffset(this.offsetMs + step);
           else if (action === "offset-reset") this.setOffset(0);
           else if (action === "focus") {
             this.setFocusMode(!this.focusMode);

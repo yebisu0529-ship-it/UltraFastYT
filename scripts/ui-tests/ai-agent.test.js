@@ -72,6 +72,21 @@ function makeRoute({ samples = CATALOG, config = CONNECTED, action, eq, run, app
   };
 }
 
+test("holding Ctrl+J or Command+J never closes Copilot again", () => {
+  const ui = createUi({ route: makeRoute() });
+  ui.agent.initGlobalBindings();
+  let toggles = 0;
+  ui.agent.toggle = () => { toggles++; };
+  for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+    const key = { ...modifier, key: "j", preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
+    ui.windowKey(key);
+    ui.windowKey({ ...key, repeat: true });
+    ui.windowKey({ ...key, shiftKey: true });
+    ui.windowKey({ ...key, isComposing: true });
+  }
+  assert.equal(toggles, 2);
+});
+
 async function openSamples(options = {}) {
   const ui = createUi({ route: makeRoute(), ...options });
   ui.agent.open();
@@ -517,10 +532,71 @@ test("only a user-approved playback suggestion reaches the device, exactly once"
   await settle();
   feedClick(ui, dismiss);
   feedClick(ui, apply);
-  assert.match(ui.feedHtml(), /承認済み/);
+  assert.match(ui.feedHtml(), /適用済み/);
+  assert.match(ui.feedHtml(), /実行しました。/);
   assert.deepEqual(ui.callsTo("POST", "/api/ai/action").map((c) => c.body),
     [{ action: "sleep_15", publish: false, locale: "ja" }]);
   assert.equal(ui.callsTo("POST", "/api/ai/run").length, 0);
+});
+
+test("a rejected playback operation stays on its card and only its retry can reapply it", async () => {
+  let release;
+  let count = 0;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ui = await openSamples({ route: makeRoute({ action: async (body) => {
+    if (++count === 1) {
+      await gate;
+      throw httpError(400, "not playing <item>");
+    }
+    return { action: body.action, reply: "15分後に停止します。" };
+  } }) });
+  ui.agent.onAiStep({ kind: "playback_offer", id: "timer", action: "sleep_15" });
+  const buttons = () => feedButtons(ui, "data-ai-playback");
+  const [apply] = buttons();
+  feedClick(ui, apply);
+  assert.match(ui.feedHtml(), /適用中/);
+  assert.doesNotMatch(ui.feedHtml(), /適用済み|承認済み/);
+  assert.equal(buttons().length, 0);
+  feedClick(ui, apply);
+  release();
+  await settle();
+  assert.match(ui.feedHtml(), /適用できませんでした/);
+  assert.match(ui.feedHtml(), /not playing &lt;item&gt;/);
+  const [retry] = buttons();
+  assert.equal(retry.dataset.decision, "retry");
+  assert.equal(feedButtons(ui, "data-ai-retry").length, 0);
+  feedClick(ui, apply);
+  feedClick(ui, retry, false);
+  assert.equal(count, 1);
+  feedClick(ui, retry);
+  feedClick(ui, retry);
+  await settle();
+  assert.equal(count, 2);
+  assert.match(ui.feedHtml(), /15分後に停止します。/);
+  assert.match(ui.feedHtml(), /適用済み/);
+  assert.doesNotMatch(ui.feedHtml(), /not playing/);
+  assert.equal(buttons().length, 0);
+  assert.equal(bubbles(ui), 1);
+});
+
+test("unknown outcomes never invite a blind replay of a playback command", async () => {
+  for (const action of [
+    () => { throw httpError(500, "failed"); },
+    () => { throw new Error("Failed to fetch"); },
+    () => ({}),
+    () => ({ action: "loop_off", reply: "wrong" })
+  ]) {
+    const ui = await openSamples({ route: makeRoute({ action }) });
+    ui.agent.onAiStep({ kind: "playback_offer", id: "timer", action: "sleep_15" });
+    const [apply] = feedButtons(ui, "data-ai-playback");
+    feedClick(ui, apply);
+    await settle();
+    assert.match(ui.feedHtml(), /実行結果を確認できませんでした/);
+    assert.doesNotMatch(ui.feedHtml(), /承認済み|適用済み|wrong/);
+    assert.equal(feedButtons(ui,"data-ai-playback").length, 0);
+    feedClick(ui, apply);
+    assert.equal(ui.callsTo("POST", "/api/ai/action").length, 1);
+  }
 });
 
 test("a playback suggestion before the gallery is opened supports dismissal", async () => {

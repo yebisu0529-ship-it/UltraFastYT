@@ -1,0 +1,377 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const vm = require("node:vm");
+const { readUi, settle } = require("./harness.js");
+
+function createPage() {
+  const handlers = new Map();
+  const elements = new Map();
+  const records = { copies: [], fullscreen: [], mini: 0, translate: 0 };
+  let modal = false;
+  const document = {
+    activeElement: { tagName: "BODY" },
+    body: { classList: { toggle() {} } },
+    documentElement: { requestFullscreen() { records.fullscreen.push("enter"); } },
+    exitFullscreen() { records.fullscreen.push("exit"); },
+    addEventListener() {},
+    createElement: () => ({ getContext: () => null }),
+    getElementById: (id) => elements.get(id) ?? null,
+    querySelector: (selector) => (modal && selector === "dialog[open]" ? {} : null),
+    querySelectorAll: () => []
+  };
+  const sandbox = vm.createContext({
+    document,
+    navigator: {
+      language: "en",
+      clipboard: { async writeText(link) { records.copies.push(link); } }
+    },
+    performance,
+    console
+  });
+  sandbox.window = sandbox;
+  sandbox.addEventListener = (event, listener) => handlers.set(event, listener);
+  sandbox.matchMedia = () => ({ matches: false, addEventListener() {} });
+  const run = (file, transform = (source) => source) =>
+    vm.runInContext(transform(readUi(file)), sandbox, { filename: file });
+  run("js/i18n.js", (source) => source.replace("const LOCALE_STORAGE_KEY", "window.localeTables = DICT; const LOCALE_STORAGE_KEY"));
+  const rytm = sandbox.RYTM;
+  Object.assign(rytm, {
+    api: {},
+    commandPalette: { isOpen: () => false, close() {}, toggle() { records.palette = (records.palette || 0) + 1; } },
+    miniPlayer: { toggle() { records.mini++; } }
+  });
+  run("js/youtube-axis.js");
+  Object.assign(rytm.youtubeAxis, {
+    activeTab: "cinema",
+    currentVideo: { id: "aBcD1234-__" },
+    getCurrentPositionMs: () => 7999,
+    toggleTalkTranslate() { records.translate++; }
+  });
+  run("js/app.js", (source) => source.replace(
+    'document.addEventListener("DOMContentLoaded", boot);',
+    "window.testApp = { wireGlobalEvents, state, normalizeGlassMode, syncQueueUI, trackRowHtml, trackCardHtml, activateHomeLead, updateHomeHero };"
+  ));
+  const { wireGlobalEvents, state, normalizeGlassMode } = sandbox.testApp;
+  const makeElement = (id, tagName = "DIV") => {
+    const listeners = new Map();
+    const classes = new Set();
+    const el = {
+      id, tagName, value: "",
+      focus: () => { document.activeElement = el; },
+      select() {},
+      contains: (target) => target === el || (id === "queueDrawer" && target?.id === "queueSearchInput"),
+      setAttribute() {},
+      classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); }, contains: (name) => classes.has(name) },
+      addEventListener: (event, listener) => listeners.set(event, listener),
+      dispatch: (event) => listeners.get(event)()
+    };
+    elements.set(id, el);
+    return el;
+  };
+  const key = (key, params) => {
+    const event = {
+      key, ...params, target: document.activeElement,
+      preventDefault() { this.defaultPrevented = true; }
+    };
+    handlers.get("keydown")(event);
+    return Boolean(event.defaultPrevented);
+  };
+  return {
+    sandbox, run, document, rytm, records, state, normalizeGlassMode, wireGlobalEvents, makeElement, key,
+    setModal: (open) => { modal = open; }
+  };
+}
+
+test("late sync frames cannot undo a paused snapshot or a seek, even with the same video ID", () => {
+  const { rytm } = createPage();
+  rytm.api.normalizeAxis = (axis) => axis;
+  const player = rytm.youtubeAxis;
+  const video = { paused: true, readyState: 3, play() { this.paused = false; return Promise.resolve(); }, pause() { this.paused = true; } };
+  Object.assign(player, {
+    activeTab: "home", getVideoEl: () => video, isCurrentMedia: () => true,
+    isSyncedNative: () => true, applyAudioOwnershipToElement() {},
+    syncPlayPauseUi() {}, updateTimelineHud() {}
+  });
+  player.stream.videoMode = "synced_native";
+  const frame = (epoch, seq, position) => ({
+    media_id: player.currentVideo.id, sync_epoch: epoch, seq, media_pts_ms: position, rate: 1, running: true
+  });
+  const paused = (epoch) => ({
+    axis: "youtube", current_video: player.currentVideo, sync_epoch: epoch,
+    position_ms: 20000, status: "paused", video_mode: "synced_native"
+  });
+  player.onVideoSyncFrame(frame(5, 30, 16000));
+  assert.equal(video.paused, false);
+  player.onBackendState(paused(5));
+  assert.equal(video.paused, true);
+  for (const stale of [frame(5, 30, 16000), frame(5, 25, 14000), frame(4, 91, 8000)]) {
+    player.onVideoSyncFrame(stale);
+    assert.equal(video.paused, true);
+    assert.equal(player.sync.anchor.media_pts_ms, 20000);
+  }
+  player.onBackendState(paused(6));
+  player.onVideoSyncFrame(frame(6, 1, 1000));
+  assert.equal(video.paused, false);
+  assert.equal(player.sync.anchor.media_pts_ms, 1000);
+  player.onBackendState(paused(5));
+  assert.equal(player.sync.anchor.media_pts_ms, 1000);
+  assert.equal(player.sync.syncEpoch, 6);
+});
+
+test("the palette shortcut accepts Ctrl or Command without consuming other shortcuts or toggling on repeat", () => {
+  const page = createPage();
+  page.wireGlobalEvents();
+  for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+    assert.equal(page.key("k", modifier), true);
+    assert.equal(page.key("k", { ...modifier, repeat: true }), true);
+    assert.equal(page.key("K", { ...modifier, shiftKey: true }), false);
+    assert.equal(page.key("k", { ...modifier, altKey: true }), false);
+  }
+  assert.equal(page.records.palette, 2);
+});
+
+test("queue, track and playlist controls use named buttons with decorative vector icons", () => {
+  const page = createPage();
+  const list = page.makeElement("queueList");
+  list.querySelectorAll = () => [];
+  const sample = { id: "QQabcdefgh0", title: "Coast", artist: "Sea", duration_ms: 123_000 };
+  page.state.snapshot = { queue: { items: [sample], current_index: 0 } };
+  const { syncQueueUI, trackRowHtml, trackCardHtml } = page.sandbox.testApp;
+  syncQueueUI();
+  const row = trackRowHtml(sample, 0, { removeFromPlaylistId: "list" });
+  const card = trackCardHtml({ ...sample, is_liked: true });
+  for (const [html, marker] of [
+    [list.innerHTML, "queue-drag-handle"], [row, "data-track-more"], [row, "data-row-pl-remove"],
+    [row, "data-row-like"], [card, "data-row-like"]
+  ]) {
+    const match = html.match(new RegExp('<button[^>]*' + marker + '[^>]*>.*?</button>', "s"));
+    assert.ok(match, marker);
+    assert.match(match[0], /aria-label="[^"]+"/);
+    assert.match(match[0], /<svg [^>]*aria-hidden="true"/);
+    assert.doesNotMatch(match[0], /[⠿×⋮♥♡]/);
+  }
+  assert.match(card, /aria-pressed="true"/);
+  assert.match(row, /aria-pressed="false"/);
+});
+
+test("Cinema Ctrl+Shift+L reaches Talk once outside text fields, IME and dialogs", () => {
+  const page = createPage();
+  page.state.axis = "youtube";
+  page.wireGlobalEvents();
+  const shortcut = { ctrlKey: true, shiftKey: true };
+  assert.equal(page.key("L", shortcut), true);
+  assert.equal(page.key("L", { metaKey: true, shiftKey: true }), true);
+  page.key("L", { ...shortcut, repeat: true });
+  page.key("L", { ...shortcut, isComposing: true });
+  page.key("L", { ...shortcut, keyCode: 229 });
+  page.key("L", { ...shortcut, altKey: true });
+  page.setModal(true);
+  page.key("L", shortcut);
+  page.setModal(false);
+  page.makeElement("entry", "INPUT").focus();
+  page.key("L", shortcut);
+  assert.equal(page.records.translate, 2);
+});
+
+test("Music F enters and exits fullscreen, while Shift+F opens Mini", () => {
+  const page = createPage();
+  page.wireGlobalEvents();
+  assert.equal(page.key("f"), true);
+  page.document.fullscreenElement = page.document.documentElement;
+  page.key("f");
+  page.key("F", { shiftKey: true });
+  page.key("f", { repeat: true });
+  assert.deepEqual(page.records.fullscreen, ["enter", "exit"]);
+  assert.equal(page.records.mini, 1);
+});
+
+test("Ctrl+F opens and focuses queue search, which filters titles and artists without changing indices", () => {
+  const page = createPage();
+  const search = page.makeElement("queueSearchInput", "INPUT");
+  const drawer = page.makeElement("queueDrawer");
+  const empty = page.makeElement("queueSearchEmpty");
+  page.makeElement("queueBackdrop");
+  page.makeElement("queueCloseBtn");
+  const tracks = ["Summer Blue Artist A", "Quiet Rain Artist B"];
+  const rows = tracks.map((queueSearch, qidx) => {
+    const row = page.makeElement(`row${qidx}`);
+    row.dataset = { queueSearch, qidx: String(qidx) };
+    return row;
+  });
+  page.makeElement("queueList").querySelectorAll = () => rows;
+  const trigger = page.makeElement("dockQueueBtn", "BUTTON");
+  trigger.focus();
+  page.wireGlobalEvents();
+  assert.equal(page.key("f", { ctrlKey: true }), true);
+  assert.equal(drawer.inert, false);
+  assert.equal(page.document.activeElement, search);
+  search.value = "  ARTIST B ";
+  search.dispatch("input");
+  assert.deepEqual(rows.map((el) => el.classList.contains("hidden")), [true, false]);
+  assert.equal(rows[1].dataset.qidx, "1");
+  assert.equal(empty.hidden, true);
+  search.value = "summer";
+  search.dispatch("input");
+  assert.deepEqual(rows.map((el) => el.classList.contains("hidden")), [false, true]);
+  search.value = "missing";
+  search.dispatch("input");
+  assert.equal(empty.hidden, false);
+  page.key("Escape");
+  assert.equal(search.value, "");
+  assert.equal(drawer.inert, true);
+  assert.equal(empty.hidden, true);
+  assert.equal(page.document.activeElement, trigger);
+});
+
+test("Ctrl+Shift+C copies only canonical URLs, omits live timestamps and skips local tracks", async () => {
+  const page = createPage();
+  const shortcut = { ctrlKey: true, shiftKey: true };
+  page.state.snapshot = { current_track: { id: "1234567890_", source: "local" } };
+  page.state.lastSyncedPosMs = 83_999;
+  page.wireGlobalEvents();
+  page.key("C", shortcut);
+  page.state.snapshot.current_track.source = "youtube_music";
+  page.key("C", shortcut);
+  page.state.axis = "youtube";
+  page.key("C", shortcut);
+  page.rytm.youtubeAxis.videoMeta = { is_live: true };
+  page.key("C", shortcut);
+  await settle();
+  assert.deepEqual(page.records.copies, [
+    "https://music.youtube.com/watch?v=1234567890_&t=83s",
+    "https://youtu.be/aBcD1234-__?t=7s",
+    "https://youtu.be/aBcD1234-__"
+  ]);
+});
+
+test("lyrics controls serialize per-track writes and restore the saved offset on a new page", async () => {
+  const stored = new Map([["/api/lyrics/other/offset", -125]]);
+  const writes = [];
+  let release;
+  const initialize = () => {
+    const page = createPage();
+    page.rytm.api.request = async (method, path, body) => {
+      if (method === "PUT") {
+        writes.push([path, body.offset_ms]);
+        if (writes.length === 1) await new Promise((resolve) => { release = resolve; });
+        stored.set(path, body.offset_ms);
+      }
+      return { offset_ms: stored.get(path) ?? 0 };
+    };
+    page.run("js/lyrics.js");
+    return page.rytm.lyrics;
+  };
+  const lyrics = initialize();
+  lyrics.setLoading({ id: "track" });
+  await settle();
+  const buttons = ["offset-up", "offset-down", "offset-reset"].map((lyricCtl) => ({
+    dataset: { lyricCtl },
+    addEventListener(event, listener) { this.click = listener; }
+  }));
+  const header = { querySelectorAll: () => buttons };
+  lyrics.container = { querySelector: () => header };
+  lyrics.bindHeaderEvents();
+  lyrics.container = null;
+  buttons[0].click({ shiftKey: false });
+  buttons[0].click({ shiftKey: true });
+  buttons[1].click({ shiftKey: false });
+  assert.equal(lyrics.offsetMs, 500);
+  await settle();
+  assert.deepEqual(writes, [["/api/lyrics/track/offset", 100]]);
+  release();
+  await settle();
+  assert.deepEqual(writes.map(([, ms]) => ms), [100, 600, 500]);
+  const reopened = initialize();
+  reopened.setLoading({ id: "other" });
+  await settle();
+  assert.equal(reopened.offsetMs, -125);
+  reopened.setLoading({ id: "track" });
+  await settle();
+  assert.equal(reopened.offsetMs, 500);
+  await reopened.setOffset(0);
+  assert.equal(stored.get("/api/lyrics/track/offset"), 0);
+});
+
+test("a lyrics offset response from a previous track leaves the current track alone", async () => {
+  const page = createPage();
+  let resolvePrevious;
+  page.rytm.api.request = async (method, path) => {
+    if (path === "/api/lyrics/previous/offset") {
+      return new Promise((resolve) => { resolvePrevious = resolve; });
+    }
+    return { offset_ms: 700 };
+  };
+  page.run("js/lyrics.js");
+  const lyrics = page.rytm.lyrics;
+  lyrics.setLoading({ id: "previous" });
+  await settle();
+  lyrics.setLoading({ id: "current" });
+  await settle();
+  resolvePrevious({ offset_ms: -1200 });
+  await settle();
+  assert.equal(lyrics.offsetMs, 700);
+});
+
+test("an empty home opens search and never leaves controls attached to a vanished track", () => {
+  const page = createPage();
+  const { rytm, state, makeElement } = page;
+  const { activateHomeLead, updateHomeHero } = page.sandbox.testApp;
+  const title = makeElement("homeHeroTitle");
+  const artist = makeElement("homeHeroArtist");
+  const action = makeElement("homePlayLeadBtn", "BUTTON");
+  const menu = makeElement("homeHeroActions");
+  const next = makeElement("homePlayNextBtn", "BUTTON");
+  const cover = makeElement("homeHeroArt", "IMG");
+  cover.getAttribute = (key) => cover[key];
+  let searches = 0;
+  let placeholders = 0;
+  rytm.svgArt = () => { placeholders++; return "placeholder"; };
+  rytm.commandPalette.open = () => searches++;
+  state.homeData = { quick_picks: [] };
+  updateHomeHero();
+  assert.equal(action.textContent, "検索");
+  activateHomeLead();
+  assert.equal(searches, 1);
+  assert.equal(menu.classList.contains("hidden"), true);
+  assert.equal(next.disabled, true);
+  state.snapshot = { current_track: { id: "song", title: "Music", artist: "Artist", thumbnail_url: "art" } };
+  updateHomeHero();
+  assert.equal(title.textContent, "Music");
+  assert.equal(artist.textContent, "Artist");
+  assert.equal(cover.src, "art");
+  assert.equal(menu.classList.contains("hidden"), false);
+  assert.equal(next.disabled, false);
+  state.snapshot = {};
+  updateHomeHero();
+  assert.equal(title.textContent, "曲を選択");
+  assert.equal(artist.textContent, "再生待機中");
+  assert.equal(cover.src, "placeholder");
+  assert.equal(placeholders, 1);
+});
+
+test("both dictionaries cover translated Web template attributes and literal player labels", () => {
+  const page = createPage();
+  const keys = new Set(Array.from(readUi("index.html").matchAll(/\bdata-i18n(?:-aria-label|-title|-placeholder)?="([^"]+)"/g), ([, key]) => key));
+  for (const file of ["js/app.js", "js/lyrics.js"]) {
+    for (const [, key] of readUi(file).matchAll(/\bt\("([a-z][\w.]*)"\)/g)) keys.add(key);
+  }
+  for (const locale of ["en", "ja"]) {
+    const missing = [...keys].filter((key) => !Object.hasOwn(page.sandbox.localeTables[locale], key));
+    assert.deepEqual(missing, [], locale);
+  }
+  assert.deepEqual(["clear", " Dark ", "off", "legacy", null].map(page.normalizeGlassMode), ["clear", "dark", "off", "off", "off"]);
+});
+
+test("the narrow-screen Talk grid overrides expanded, collapsed and theater variants", () => {
+  const css = readUi("styles/kodama.css");
+  const narrow = css.split("@media (max-width: 980px)")[1]?.split("@media")[0] ?? "";
+  const rule = /([^{}]+)\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);\s*\}/g;
+  const selectors = Array.from(narrow.matchAll(rule), ([, group]) => group.trim().split(/,\s*/)).flat();
+  assert.deepEqual(selectors, [
+    ".yt-cinema-grid.talk-open",
+    ".yt-cinema-grid.drawer-collapsed.talk-open",
+    ".yt-cinema-grid.theater.talk-open"
+  ]);
+});

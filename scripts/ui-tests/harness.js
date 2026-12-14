@@ -189,7 +189,8 @@ function createUi({ locale = "ja", route = () => ({}), previewMode = false, now 
     console
   };
   sandbox.window = sandbox;
-  sandbox.addEventListener = () => {};
+  const windowListeners = new Map();
+  sandbox.addEventListener = (type, fn) => windowListeners.set(type, fn);
   vm.createContext(sandbox);
   if (now !== undefined) vm.runInContext(`Date.now = () => ${Number(now)};`, sandbox);
 
@@ -212,6 +213,7 @@ function createUi({ locale = "ja", route = () => ({}), previewMode = false, now 
     calls,
     document,
     rytm: sandbox.RYTM,
+    windowKey: (event) => windowListeners.get("keydown")(event),
     i18n: sandbox.RYTM.i18n,
     el,
     feedHtml: () => el("#rytmAiFeed").innerHTML,

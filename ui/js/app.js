@@ -1,6 +1,15 @@
 (() => {
   const RYTM = (window.RYTM = window.RYTM || {});
 
+  const rowIcon = (shapes) => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${shapes}</svg>`;
+  RYTM.rowIcons = Object.freeze({
+    like: rowIcon('<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>'),
+    more: rowIcon('<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>'),
+    grip: rowIcon('<circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/>'),
+    add: rowIcon('<path d="M12 5v14M5 12h14"/>'),
+    remove: rowIcon('<path d="M6 6l12 12M18 6 6 18"/>')
+  });
+
   const SB_VIDEO_CATS = ["sponsor", "selfpromo", "interaction", "intro", "outro", "music_offtopic"];
   const FALLBACK_THEMES = [
     { id: "studio-noir", label: "Studio Noir", allowsAdaptiveTint: true },
@@ -195,6 +204,11 @@
     }
     const raw = String(density || "").trim().toLowerCase();
     return ["compact", "standard", "comfortable"].includes(raw) ? raw : "standard";
+  }
+
+  function normalizeGlassMode(mode) {
+    const value = String(mode ?? "").trim().toLowerCase();
+    return value === "clear" || value === "dark" ? value : "off";
   }
 
   function applyDensitySetting(density, { persist = false } = {}) {
@@ -2835,7 +2849,7 @@
     const title = document.getElementById("dockTitle");
     const artist = document.getElementById("dockArtist");
     if (title) title.textContent = tr ? tr.title : RYTM.i18n.t("select_track");
-    if (artist) artist.textContent = tr ? `${tr.artist}${tr.is_cached ? " · CACHE" : ""}` : RYTM.i18n.t("status_ready");
+    if (artist) artist.textContent = tr ? `${tr.artist}${tr.is_cached ? ` · ${RYTM.i18n.t("track_cached")}` : ""}` : RYTM.i18n.t("status_ready");
 
     const playIcon = document.getElementById("dockPlayIcon");
     if (playIcon) {
@@ -3426,6 +3440,21 @@
     return `${ids}|${q?.current_index ?? ""}|${q?.repeat || "off"}|${Boolean(q?.shuffle)}|${Boolean(q?.autoplay_radio)}|${items.length}`;
   }
 
+  function filterQueueRows() {
+    const list = document.getElementById("queueList");
+    const empty = document.getElementById("queueSearchEmpty");
+    if (!list || !empty) return;
+    const query = (document.getElementById("queueSearchInput")?.value ?? "").trim().toLowerCase();
+    const rows = list.querySelectorAll("[data-qidx]");
+    let matched = false;
+    for (const row of rows) {
+      const visible = !query || row.dataset.queueSearch.toLowerCase().includes(query);
+      row.classList.toggle("hidden", !visible);
+      matched ||= visible;
+    }
+    empty.hidden = !query || matched || !rows.length;
+  }
+
   function syncQueueUI({ force = false } = {}) {
     const q = state.snapshot?.queue || { items: [], current_index: null, autoplay_radio: true };
     renderStageQueuePanel();
@@ -3460,6 +3489,7 @@
 
     if (!q.items.length) {
       list.innerHTML = `<div class="section-sub" style="padding:18px 8px">${RYTM.i18n.t("empty_queue")}</div>`;
+      filterQueueRows();
       return;
     }
 
@@ -3494,8 +3524,8 @@
     const moveUpLabel = tx("queue_move_up", "Move up", "上へ移動");
     const moveDownLabel = tx("queue_move_down", "Move down", "下へ移動");
     list.innerHTML = q.items.map((tr, i) => `
-      <div class="queue-item ${i === q.current_index ? "current" : ""}" draggable="true" data-qidx="${i}">
-        <button class="tb-icon-btn queue-drag-handle" type="button" draggable="true" title="${escapeAttr(RYTM.i18n.t("queue_drag_hint"))}" aria-label="${escapeAttr(tx("queue_move_track", "Reorder {title}", "{title}を並べ替え", { title: tr.title }))}" style="width:auto" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown">⠿</button>
+      <div class="queue-item ${i === q.current_index ? "current" : ""}" draggable="true" data-qidx="${i}" data-queue-search="${escapeAttr(`${tr.title ?? ""} ${tr.artist ?? ""}`)}">
+        <button class="tb-icon-btn queue-drag-handle" type="button" draggable="true" title="${escapeAttr(RYTM.i18n.t("queue_drag_hint"))}" aria-label="${escapeAttr(tx("queue_move_track", "Reorder {title}", "{title}を並べ替え", { title: tr.title }))}" style="width:auto" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown">${RYTM.rowIcons.grip}</button>
         <img class="queue-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="" draggable="false">
         <div style="min-width:0;position:relative">
           <button class="track-row-trigger truncate" data-qplay="${i}" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-size:12.5px;font-weight:600">${escapeHtml(tr.title)}</button>
@@ -3509,6 +3539,7 @@
       </div>
     `).join("");
 
+    filterQueueRows();
     list.querySelectorAll(".queue-item").forEach((row) => {
       const idx = Number(row.dataset.qidx);
       row.addEventListener("dragstart", (e) => {
@@ -3663,8 +3694,25 @@
     if (btn) btn.setAttribute("aria-expanded", String(state.homeHeroMenuOpen));
   }
 
+  let homeCoverPlaceholder;
+  function homeCover(lead) {
+    return lead?.thumbnail_url || (homeCoverPlaceholder ??= RYTM.svgArt("#4b32b8", "#e59a50", "UF"));
+  }
+
+  function homeLeadTrack() {
+    return state.snapshot?.current_track || state.homeData?.quick_picks?.[0] || null;
+  }
+
+  function activateHomeLead() {
+    const lead = homeLeadTrack();
+    if (!lead) return RYTM.commandPalette.open();
+    if (state.snapshot?.current_track) return togglePlayPause();
+    return playTrack(lead);
+  }
+
   function heroPlayCtaLabel(lead) {
     const t = RYTM.i18n.t;
+    if (!lead) return t("yt_search_btn");
     const isPlayingCur = Boolean(
       lead
       && state.snapshot?.current_track?.id === lead.id
@@ -3684,10 +3732,10 @@
         <img class="quick-row-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
         <div style="min-width:0">
           <button class="track-row-trigger truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-size:13px;font-weight:600">${escapeHtml(tr.title)}</button>
-          <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.is_cached ? " · CACHE" : ""}</div>
+          <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.is_cached ? ` · ${escapeHtml(RYTM.i18n.t("track_cached"))}` : ""}</div>
         </div>
         <div class="quick-row-right">
-          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}" style="position:relative;z-index:2;color:${liked ? "var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
+          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}" style="position:relative;z-index:2;color:${liked ? "var(--danger)" : ""}">${RYTM.rowIcons.like}</button>
           ${trackMoreButton()}
           ${withKnownDuration(tr).duration_ms >= 1000 ? `<span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>` : ""}
         </div>
@@ -3767,7 +3815,7 @@
             <label class="sr-only" for="homeNewPlaylistInput">${escapeHtml(t("playlist_name_placeholder"))}</label>
             <input class="text-input" id="homeNewPlaylistInput" type="text" aria-label="${escapeAttr(t("playlist_name_placeholder"))}" placeholder="${escapeAttr(t("playlist_name_placeholder"))}" style="flex:1;min-width:160px">
             <button class="btn btn-accent btn-sm" type="submit">${escapeHtml(t("create_playlist"))}</button>
-            <button class="btn btn-sm" id="homeNewPlaylistCancelBtn" type="button">×</button>
+            <button class="btn btn-sm" id="homeNewPlaylistCancelBtn" type="button">${escapeHtml(t("cancel_playlist_creation"))}</button>
           </form>
         ` : ""}
         ${totalCount > 0 ? `
@@ -3806,7 +3854,7 @@
     if (!el) return;
     const t = RYTM.i18n.t;
     const home = state.homeData || { quick_picks: [], sections: [], featured_playlists: [] };
-    const lead = state.snapshot?.current_track || home.quick_picks[0];
+    const lead = homeLeadTrack();
     const mode = RYTM.visualizer.getMode();
     const ramMb = typeof state.snapshot?.ram_mb === "number" && state.snapshot.ram_mb > 0
       ? state.snapshot.ram_mb
@@ -3820,16 +3868,16 @@
     el.innerHTML = `
       ${state.homeError ? retryBanner(tx("home_load_error", "Home could not be refreshed.", "ホームを更新できませんでした。"), "homeRetryBtn") : ""}
       <div class="hero-card" id="homeHeroCard">
-        <img class="hero-art" id="homeHeroArt" src="${escapeAttr((lead && lead.thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "UF"))}" alt="" style="width:112px;height:112px">
+        <img class="hero-art" id="homeHeroArt" src="${escapeAttr(homeCover(lead))}" alt="">
         <div class="hero-info">
-          <span class="hero-kicker">UltraFast Acoustic Engine</span>
-          <h1 class="hero-title" id="homeHeroTitle" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(lead ? lead.title : "UltraFastYT")}</h1>
-          <div class="hero-artist truncate" id="homeHeroArtist">${escapeHtml(lead ? `${lead.artist}${lead.album ? ` · ${lead.album}` : ""}` : "UltraFastYT Audiophile Engine")}</div>
+          <span class="hero-kicker">${escapeHtml(t("nav_home"))}</span>
+          <h1 class="hero-title" id="homeHeroTitle" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(lead ? lead.title : t("select_track"))}</h1>
+          <div class="hero-artist truncate" id="homeHeroArtist">${escapeHtml(lead ? `${lead.artist}${lead.album ? ` · ${lead.album}` : ""}` : t("status_ready"))}</div>
           <div class="hero-actions">
             <button class="btn btn-accent" id="homePlayLeadBtn" type="button">${escapeHtml(heroPlayCtaLabel(lead))}</button>
-            <div style="position:relative;display:inline-flex">
-              <button class="btn" id="homeHeroMoreBtn" type="button" aria-haspopup="menu" aria-expanded="${state.homeHeroMenuOpen ? "true" : "false"}" aria-label="${escapeAttr(tx("common_more_actions", "More actions", "その他の操作"))}">…</button>
-              <div class="account-popover ${state.homeHeroMenuOpen ? "open" : ""}" id="homeHeroMenu" role="menu" style="left:0;right:auto;min-width:190px">
+            <div class="hero-menu-anchor${lead ? "" : " hidden"}" id="homeHeroActions">
+              <button class="btn" id="homeHeroMoreBtn" type="button" aria-haspopup="menu" aria-expanded="${state.homeHeroMenuOpen ? "true" : "false"}" aria-label="${escapeAttr(tx("common_more_actions", "More actions", "その他の操作"))}">${RYTM.rowIcons.more}</button>
+              <div class="account-popover ${state.homeHeroMenuOpen ? "open" : ""}" id="homeHeroMenu" role="menu">
                 <button class="account-menu-item" id="homePlayNextBtn" type="button" role="menuitem" ${lead ? "" : "disabled"}>${escapeHtml(tx("queue_play_next", "Play Next", "次に再生"))}</button>
                 <button class="account-menu-item" id="homeAddToPlaylistBtn" type="button" role="menuitem" ${lead ? "" : "disabled"}>${escapeHtml(tx("queue_add_to_playlist", "Add to Playlist…", "プレイリストに追加…"))}</button>
                 <button class="account-menu-item" id="homeRadioBtn" type="button" role="menuitem">${escapeHtml(t("start_radio"))} ∞</button>
@@ -3919,10 +3967,7 @@
       syncHomeVizRegistration();
     }
 
-    el.querySelector("#homePlayLeadBtn")?.addEventListener("click", () => {
-      if (state.snapshot?.current_track) togglePlayPause();
-      else if (lead) playTrack(lead);
-    });
+    el.querySelector("#homePlayLeadBtn")?.addEventListener("click", activateHomeLead);
     el.querySelector("#homeHeroMoreBtn")?.addEventListener("click", (e) => {
       e.stopPropagation();
       setHomeHeroMenuOpen(!state.homeHeroMenuOpen);
@@ -3930,19 +3975,20 @@
     el.querySelector("#homePlayNextBtn")?.addEventListener("click", () => {
       setHomeHeroMenuOpen(false);
       el.querySelector("#homeHeroMoreBtn")?.focus();
-      const track = state.snapshot?.current_track || state.homeData?.quick_picks?.[0];
+      const track = homeLeadTrack();
       if (track) playNextTrack(track);
     });
     el.querySelector("#homeAddToPlaylistBtn")?.addEventListener("click", () => {
       setHomeHeroMenuOpen(false);
       const trigger = el.querySelector("#homeHeroMoreBtn");
       trigger?.focus();
-      const track = state.snapshot?.current_track || state.homeData?.quick_picks?.[0];
+      const track = homeLeadTrack();
       if (track) openPlaylistPicker(track, trigger);
     });
     el.querySelector("#homeRadioBtn")?.addEventListener("click", () => {
       setHomeHeroMenuOpen(false);
-      if (lead) startSmartRadio(lead);
+      const track = homeLeadTrack();
+      if (track) startSmartRadio(track);
     });
     el.querySelector("#homeWatchVidBtn")?.addEventListener("click", () => {
       setHomeHeroMenuOpen(false);
@@ -4057,7 +4103,7 @@
 
   function updateHomeHero() {
     const tr = state.snapshot?.current_track;
-    const lead = tr || state.homeData?.quick_picks?.[0] || null;
+    const lead = homeLeadTrack();
     updatePlaybackInfoPanel();
 
     const playBtn = document.getElementById("homePlayLeadBtn");
@@ -4067,13 +4113,21 @@
       el.classList.toggle("playing", Boolean(tr && el.dataset.trackId === tr.id));
     });
 
-    if (!tr) return;
+    document.getElementById("homeHeroActions")?.classList.toggle("hidden", !lead);
+    if (!lead && state.homeHeroMenuOpen) setHomeHeroMenuOpen(false);
+    for (const id of ["homePlayNextBtn", "homeAddToPlaylistBtn"]) {
+      const button = document.getElementById(id);
+      if (button) button.disabled = !lead;
+    }
     const art = document.getElementById("homeHeroArt");
     const title = document.getElementById("homeHeroTitle");
     const artist = document.getElementById("homeHeroArtist");
-    if (art && tr.thumbnail_url) art.src = tr.thumbnail_url;
-    if (title) title.textContent = tr.title;
-    if (artist) artist.textContent = `${tr.artist}${tr.album ? ` · ${tr.album}` : ""}`;
+    if (art) {
+      const cover = homeCover(lead);
+      if (art.getAttribute("src") !== cover) art.src = cover;
+    }
+    if (title) title.textContent = lead ? lead.title : RYTM.i18n.t("select_track");
+    if (artist) artist.textContent = lead ? `${lead.artist}${lead.album ? ` · ${lead.album}` : ""}` : RYTM.i18n.t("status_ready");
   }
 
   function fisherYatesShuffle(arr) {
@@ -4438,6 +4492,7 @@
     RYTM.lyrics.mount(document.getElementById("lyricsStageMount"), {
       onSeek: (ms) => seekTo(ms),
       focusMode: focusOn,
+      toast: showToast,
       onToggleFocus: (flag) => {
         state.stageLyricsFocus = Boolean(flag);
         el.querySelector(".stage-grid")?.classList.toggle("lyrics-focus", state.stageLyricsFocus);
@@ -5148,7 +5203,7 @@
           a.remove();
           setTimeout(() => URL.revokeObjectURL(url), 1500);
         } catch (err) {
-          showToast("error", err?.message || RYTM.i18n.t("err_export_playlist") || "Failed to export playlist");
+          showToast("error", err?.message || RYTM.i18n.t("err_export_playlist"));
         }
       });
     });
@@ -6037,14 +6092,19 @@
     closeModal(document.getElementById("shortcutsModal"));
   }
 
+  function isPaletteShortcut(e) {
+    return (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k";
+  }
+
   function handleModalKey(e) {
     if (e.isComposing || e.keyCode === 229) return false;
     const modal = document.querySelector("#settingsModal.open, #shortcutsModal.open");
     if (!modal) return false;
-    const openPalette = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k";
+    const openPalette = isPaletteShortcut(e);
     const unmodifiedEscape = e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey;
     if (openPalette || unmodifiedEscape) {
       e.preventDefault();
+      if (e.repeat) return true;
       if (modal.id === "settingsModal") closeSettingsModal();
       else closeShortcutsModal();
       if (openPalette) RYTM.commandPalette?.open?.();
@@ -6090,6 +6150,7 @@
     const syncNativeVal = c.video_sync_native_audio !== false;
     const videoQualityVal = c.video_preferred_quality || "1080p";
     const densityVal = normalizeDensityId(c.ui_density);
+    const glassMode = normalizeGlassMode(c.glass_mode);
     const waveformFxVal = normalizeWaveformFxMode(c.waveform_fx_mode);
     const sp = state.signalPath || state.snapshot?.signal_path || null;
     const lm = state.loudness || state.snapshot?.loudness || null;
@@ -6109,6 +6170,15 @@
           <option value="compact" ${densityVal === "compact" ? "selected" : ""}>${escapeHtml(t("density_compact"))}</option>
           <option value="standard" ${densityVal === "standard" ? "selected" : ""}>${escapeHtml(t("density_standard"))}</option>
           <option value="comfortable" ${densityVal === "comfortable" ? "selected" : ""}>${escapeHtml(t("density_comfortable"))}</option>
+        </select>
+      </div>
+
+      <div class="settings-row">
+        <label for="cfgGlassMode">${escapeHtml(t("setting_glass_mode"))}</label>
+        <select class="tb-pill-btn" id="cfgGlassMode">
+          <option value="off" ${glassMode === "off" ? "selected" : ""}>${escapeHtml(t("glass_mode_off"))}</option>
+          <option value="clear" ${glassMode === "clear" ? "selected" : ""}>${escapeHtml(t("glass_mode_clear"))}</option>
+          <option value="dark" ${glassMode === "dark" ? "selected" : ""}>${escapeHtml(t("glass_mode_dark"))}</option>
         </select>
       </div>
 
@@ -6372,6 +6442,7 @@
       const wasapiExcl = Boolean(body.querySelector("#cfgWasapiExclusive")?.classList.contains("on"));
       const patch = {
         theme: getCommittedTheme(),
+        glass_mode: normalizeGlassMode(body.querySelector("#cfgGlassMode")?.value),
         ui_density: normalizeDensityId(body.querySelector("#cfgUiDensity")?.value || state.config?.ui_density),
         album_art_adaptive_tint: Boolean(state.config?.album_art_adaptive_tint),
         custom_theme: settingsStudioCtrl?.getCustomTheme?.() || state.config?.custom_theme,
@@ -6402,13 +6473,15 @@
         save.disabled = false;
         return;
       }
-      await RYTM.api.setAudioOutput({ device_id: selectedDevice, exclusive: wasapiExcl }).catch((err) => {
-        showToast("error", err?.message || RYTM.i18n.t("err_update_audio_device"));
-        return null;
-      });
+      if (selectedDevice !== (c.audio_output_device || null) || wasapiExcl !== Boolean(c.wasapi_exclusive)) {
+        await RYTM.api.setAudioOutput({ device_id: selectedDevice, exclusive: wasapiExcl }).catch((err) => {
+          showToast("error", err?.message || RYTM.i18n.t("err_update_audio_device"));
+        });
+      }
 
       const effective = saved || { ...state.config, ...patch };
       state.config = effective;
+      document.documentElement.dataset.glassMode = normalizeGlassMode(effective.glass_mode);
       commitTheme(effective.theme, { persist: false });
       applyCurrentCustomTheme(effective.custom_theme);
       applyDensitySetting(effective.ui_density, { persist: false });
@@ -6473,10 +6546,14 @@
       [t("shortcut_handoff_youtube"), "V"],
       [t("shortcut_cinema_transport"), "J / L / K / M"],
       [t("shortcut_cinema_view"), "F / C / 0-9"],
+      [t("shortcut_talk_translate"), "Ctrl+Shift+L"],
       [t("shortcut_stage"), "L"],
       [t("shortcut_eq"), "E"],
       [t("shortcut_queue"), "Q"],
-      [t("shortcut_mini"), "F"],
+      [t("queue_search"), "Ctrl+F"],
+      [t("shortcut_share_time"), "Ctrl+Shift+C"],
+      [t("shortcut_music_fullscreen"), "F"],
+      [t("shortcut_mini"), "Shift+F"],
       [t("shortcut_help"), "?"],
       [t("shortcut_close"), "Esc"]
     ];
@@ -6489,6 +6566,63 @@
   // =========================================================================
   // Actions & Playback Helpers
   // =========================================================================
+  async function toggleAppFullscreen() {
+    const root = document.documentElement;
+    const fullscreen = document.fullscreenElement || document.webkitFullscreenElement || document.webkitCurrentFullScreenElement;
+    const target = fullscreen ? document : root;
+    const toggle = fullscreen
+      ? document.exitFullscreen || document.webkitExitFullscreen || document.webkitCancelFullScreen
+      : root.requestFullscreen || root.webkitRequestFullscreen || root.webkitRequestFullScreen;
+    if (toggle) {
+      try {
+        await toggle.call(target);
+        return;
+      } catch (_) {}
+    }
+    showToast("error", RYTM.i18n.t("fullscreen_unavailable"));
+  }
+
+  async function copyPlaybackLink() {
+    const t = RYTM.i18n.t;
+    const cinema = state.axis === "youtube";
+    const video = cinema ? RYTM.youtubeAxis?.currentVideo : null;
+    const track = cinema ? null : state.snapshot?.current_track;
+    const id = video?.id ?? track?.id;
+    if (track?.source === "local" || !/^[A-Za-z0-9_-]{11}$/.test(id ?? "")) {
+      showToast("info", t("share_time_no_media"));
+      return;
+    }
+
+    const pos = cinema ? RYTM.youtubeAxis.getCurrentPositionMs() : getInterpolatedPosMs();
+    const seconds = Math.floor(Math.max(0, Number.isFinite(pos) ? pos : 0) / 1000);
+    const live = cinema && Boolean(RYTM.youtubeAxis.videoMeta?.is_live || video.is_live || video.live);
+    const url = cinema
+      ? `https://youtu.be/${id}${live ? "" : `?t=${seconds}s`}`
+      : `https://music.youtube.com/watch?v=${id}&t=${seconds}s`;
+    try {
+      if (typeof navigator.clipboard?.writeText === "function") {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const input = document.createElement("textarea");
+        const focus = document.activeElement;
+        input.value = url;
+        input.readOnly = true;
+        input.style.cssText = "position:fixed;opacity:0";
+        document.body.append(input);
+        try {
+          input.select();
+          if (!document.execCommand("copy")) throw new Error("Copy failed");
+        } finally {
+          input.remove();
+          focus?.focus();
+        }
+      }
+      showToast("info", t(live || !seconds ? "share_time_copied" : "share_time_copied_at", { time: fmtTime(seconds * 1000) }));
+    } catch (_) {
+      showToast("error", t("share_time_failed"));
+    }
+  }
+
   function openLyricsPlayerForTrack(track) {
     if (state.view !== "stage") {
       navigateView("stage");
@@ -6718,9 +6852,6 @@
       btn.classList.toggle("active", flag);
       btn.style.color = flag ? "var(--danger)" : "";
       btn.setAttribute("aria-pressed", flag ? "true" : "false");
-      if (!btn.querySelector("svg")) {
-        btn.textContent = flag ? "♥" : "♡";
-      }
     });
 
     syncDockUI();
@@ -6790,7 +6921,7 @@
 
   function trackMoreButton() {
     const label = escapeAttr(tx("common_more_actions", "More actions", "その他の操作"));
-    return `<button class="tb-icon-btn track-more-btn" data-track-more type="button" aria-haspopup="menu" aria-expanded="false" aria-label="${label}" title="${label}">⋮</button>`;
+    return `<button class="tb-icon-btn track-more-btn" data-track-more type="button" aria-haspopup="menu" aria-expanded="false" aria-label="${label}" title="${label}">${RYTM.rowIcons.more}</button>`;
   }
 
   async function playNextTrack(track) {
@@ -6981,8 +7112,8 @@
       <div class="media-card ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}">
         <div class="media-thumb-wrap">
           <img class="media-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
-          ${tr.is_cached ? `<span class="thumb-badge">CACHE</span>` : ""}
-          <button class="thumb-like-fab ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}">${liked ? "♥" : "♡"}</button>
+          ${tr.is_cached ? `<span class="thumb-badge">${escapeHtml(RYTM.i18n.t("track_cached"))}</span>` : ""}
+          <button class="thumb-like-fab ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}">${RYTM.rowIcons.like}</button>
           <span class="thumb-play-fab" aria-hidden="true">▶</span>
         </div>
         <button class="media-card-trigger media-title truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}">${escapeHtml(tr.title)}</button>
@@ -7008,11 +7139,11 @@
         </div>
         <div class="track-row-actions">
           ${rankBadge ? `<span class="tag-pill explore-rank-badge">${escapeHtml(rankBadge)}</span>` : ""}
-          ${tr.is_cached ? `<span class="tag-pill accent">CACHE</span>` : ""}
-          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${liked ? "var(--danger)" : ""}" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}">${liked ? "♥" : "♡"}</button>
-          <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}" aria-label="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}">+</button>
+          ${tr.is_cached ? `<span class="tag-pill accent">${escapeHtml(RYTM.i18n.t("track_cached"))}</span>` : ""}
+          <button class="tb-icon-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" style="color:${liked ? "var(--danger)" : ""}" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}">${RYTM.rowIcons.like}</button>
+          <button class="tb-icon-btn" data-row-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}" aria-label="${escapeAttr(RYTM.i18n.t("track_add_queue_title"))}">${RYTM.rowIcons.add}</button>
           ${trackMoreButton()}
-          ${removeFromPlaylistId ? `<button class="tb-icon-btn" data-row-pl-remove="${escapeAttr(tr.id)}" data-pl-id="${escapeAttr(removeFromPlaylistId)}" type="button" title="${escapeAttr(RYTM.i18n.t("delete"))}" aria-label="${escapeAttr(RYTM.i18n.t("delete"))}" style="color:var(--danger)">×</button>` : ""}
+          ${removeFromPlaylistId ? `<button class="tb-icon-btn" data-row-pl-remove="${escapeAttr(tr.id)}" data-pl-id="${escapeAttr(removeFromPlaylistId)}" type="button" title="${escapeAttr(RYTM.i18n.t("delete"))}" aria-label="${escapeAttr(RYTM.i18n.t("delete"))}" style="color:var(--danger)">${RYTM.rowIcons.remove}</button>` : ""}
         </div>
         <span class="mono" style="font-size:11px;color:var(--text-muted)">${trackDurationLabel(tr)}</span>
       </div>
@@ -7587,16 +7718,7 @@
     });
     document.getElementById("winMaxBtn")?.addEventListener("click", async () => {
       if (RYTM.api.ipc("maximize")) return;
-      const root = document.documentElement;
-      try {
-        if (document.fullscreenElement || document.webkitFullscreenElement || document.webkitCurrentFullScreenElement) {
-          await (document.exitFullscreen || document.webkitExitFullscreen || document.webkitCancelFullScreen)?.call(document);
-        } else {
-          await (root.requestFullscreen || root.webkitRequestFullscreen || root.webkitRequestFullScreen)?.call(root);
-        }
-      } catch (_) {
-        showToast("error", tx("fullscreen_unavailable", "Could not change fullscreen mode.", "全画面表示を切り替えられませんでした。"));
-      }
+      await toggleAppFullscreen();
     });
     document.getElementById("winCloseBtn")?.addEventListener("click", () => {
       if (!RYTM.api.ipc("close")) {
@@ -7680,6 +7802,7 @@
     document.getElementById("queueBackdrop")?.addEventListener("click", () => setQueueDrawer(false));
     window.addEventListener("resize", syncQueueLayout);
     document.getElementById("queueCloseBtn")?.addEventListener("click", () => setQueueDrawer(false));
+    document.getElementById("queueSearchInput")?.addEventListener("input", filterQueueRows);
     document.getElementById("queueClearBtn")?.addEventListener("click", () => clearQueueAction());
 
     document.getElementById("dockShuffleBtn")?.addEventListener("click", async () => {
@@ -7752,8 +7875,9 @@
       const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)
         || Boolean(document.activeElement?.isContentEditable);
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (isPaletteShortcut(e)) {
         e.preventDefault();
+        if (e.repeat) return;
         closeThemeStudio({ restoreCommitted: true });
         RYTM.commandPalette.toggle();
         return;
@@ -7784,11 +7908,28 @@
         return;
       }
 
-      if (typing || RYTM.commandPalette.isOpen()) return;
-      if (e.key === " " && lastFocusViaKeyboard && e.target?.closest?.("button, summary")) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
       const lower = e.key.toLowerCase();
+      const queueSearchFocused = document.activeElement?.id === "queueSearchInput";
+      if ((typing && !queueSearchFocused) || RYTM.commandPalette.isOpen()) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && lower === "f") {
+        e.preventDefault();
+        if (!state.queueOpen) setQueueDrawer(true);
+        document.getElementById("queueSearchInput")?.focus();
+        document.getElementById("queueSearchInput")?.select();
+        return;
+      }
+      if (typing) return;
+      if (e.key === " " && lastFocusViaKeyboard && e.target?.closest?.("button, summary")) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && lower === "c") {
+        e.preventDefault();
+        if (!e.repeat) copyPlaybackLink();
+        return;
+      }
+      if (state.axis === "youtube" && (e.ctrlKey || e.metaKey) && !e.altKey && e.shiftKey && lower === "l") {
+        RYTM.youtubeAxis?.handleMediaKey?.(e);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === "/") {
         e.preventDefault();
@@ -7866,7 +8007,12 @@
       else if (lower === "l") { e.preventDefault(); navigateView("stage"); }
       else if (lower === "e") { e.preventDefault(); navigateView("eq"); }
       else if (lower === "q") { e.preventDefault(); toggleQueueDrawer(); }
-      else if (lower === "f") { e.preventDefault(); RYTM.miniPlayer.toggle(); }
+      else if (lower === "f") {
+        e.preventDefault();
+        if (e.repeat) return;
+        if (e.shiftKey) RYTM.miniPlayer.toggle();
+        else toggleAppFullscreen();
+      }
     });
   }
 
@@ -7879,6 +8025,11 @@
       closeTrackMenu?.();
       state.queueReturnFocus = document.activeElement;
     } else {
+      const search = document.getElementById("queueSearchInput");
+      if (search?.value) {
+        search.value = "";
+        filterQueueRows();
+      }
       if (drawer.contains(document.activeElement)) {
         state.queueReturnFocus?.focus();
         if (drawer.contains(document.activeElement)) {
@@ -8238,6 +8389,7 @@
       update_include_prereleases: true,
       ...loadedCfg,
       theme: normalizeThemeId(loadedCfg?.theme || "studio-noir"),
+      glass_mode: normalizeGlassMode(loadedCfg?.glass_mode),
       ui_density: normalizeDensityId(loadedCfg?.ui_density || "standard"),
       album_art_adaptive_tint: Boolean(loadedCfg?.album_art_adaptive_tint),
       hide_shorts: loadedCfg?.hide_shorts !== false,
@@ -8250,6 +8402,7 @@
     };
 
     commitTheme(state.config.theme, { persist: false });
+    document.documentElement.dataset.glassMode = state.config.glass_mode;
     applyCurrentCustomTheme(state.config.custom_theme);
     applyDensitySetting(state.config.ui_density, { persist: false });
     setAdaptiveTintEnabled(state.config.album_art_adaptive_tint, { persist: false });

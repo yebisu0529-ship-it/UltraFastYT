@@ -372,10 +372,10 @@
             </div>
           </div>
           <div class="discover-track-actions">
-            <button class="icon-btn-sm row-like-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-label="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">${liked ? "♥" : "♡"}</button>
-            <button class="btn btn-sm" data-disc-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("add_to_queue", null, "Queue"))}">+</button>
+            <button class="icon-btn-sm row-like-btn ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-label="${escapeAttr(t("common_like", null, "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}" style="${liked ? "color:var(--danger)" : ""}">${RYTM.rowIcons.like}</button>
+            <button class="btn btn-sm" data-disc-queue="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("add_to_queue", null, "Queue"))}">${RYTM.rowIcons.add}</button>
             <button class="btn btn-sm" data-disc-radio="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(t("start_radio", null, "Smart Radio"))}">${escapeHtml(t("start_radio", null, "Radio"))}</button>
-            <button class="tb-icon-btn" data-track-more type="button" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeAttr(t("common_more_actions", null, "More actions", "その他の操作"))}">⋮</button>
+            <button class="tb-icon-btn" data-track-more type="button" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeAttr(t("common_more_actions", null, "More actions", "その他の操作"))}">${RYTM.rowIcons.more}</button>
             <span class="mono" style="font-size:11px;color:var(--text-muted);min-width:36px;text-align:right">${durText}</span>
           </div>
         </div>

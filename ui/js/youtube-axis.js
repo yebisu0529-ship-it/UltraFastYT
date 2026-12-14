@@ -156,7 +156,7 @@
   }
 
   function contextMenuLabel() {
-    return tr("yt_context_menu", RYTM.i18n?.getLocale?.() === "ja" ? "プレーヤーメニュー" : "Player menu");
+    return tr("yt_context_menu", RYTM.i18n?.getLocale?.() === "ja" ? "プレイヤーメニュー" : "Player menu");
   }
 
   function normalizeQuality(raw) {
@@ -1646,6 +1646,7 @@
       if (!snap) return;
       const axis = RYTM.api.normalizeAxis(snap.axis);
       if (axis === "youtube" && this.currentVideo && snap.current_video?.id !== this.currentVideo.id) return;
+      if (snap.sync_epoch && snap.sync_epoch < this.sync.syncEpoch) return;
       this.latestSnapshot = snap;
 
       if (typeof snap.volume === "number") {
@@ -1686,7 +1687,8 @@
           this.sync.anchor = {
             media_id: snap.current_video.id,
             sync_epoch: snap.sync_epoch || this.sync.syncEpoch,
-            seq: this.sync.anchor?.seq || 0,
+            seq: this.sync.anchor?.media_id === snap.current_video.id
+              && this.sync.anchor.sync_epoch === this.sync.syncEpoch ? this.sync.anchor.seq : 0,
             media_pts_ms: Number(snap.position_ms) || 0,
             rate: Number(snap.playback_rate) || this.playbackRate || 1.0,
             running: isPlayingState(snap),
@@ -1760,12 +1762,17 @@
     onVideoSyncFrame(frame) {
       if (!frame || !this.currentVideo || frame.media_id !== this.currentVideo.id) return;
       if (this.sync.syncEpoch && frame.sync_epoch && frame.sync_epoch < this.sync.syncEpoch) return;
-      if (frame.sync_epoch) this.sync.syncEpoch = frame.sync_epoch;
+      const epoch = frame.sync_epoch || this.sync.syncEpoch;
+      const seq = Number(frame.seq) || 0;
+      const previous = this.sync.anchor;
+      if (previous?.media_id === frame.media_id && previous.sync_epoch === epoch
+          && previous.seq > 0 && seq <= previous.seq) return;
+      this.sync.syncEpoch = epoch;
 
       this.sync.anchor = {
         media_id: frame.media_id,
-        sync_epoch: frame.sync_epoch || this.sync.syncEpoch,
-        seq: Number(frame.seq) || 0,
+        sync_epoch: epoch,
+        seq,
         media_pts_ms: Number(frame.media_pts_ms) || 0,
         rate: Number(frame.rate) || this.playbackRate || 1.0,
         running: Boolean(frame.running),
@@ -2750,10 +2757,10 @@
 
     handleMediaKey(e) {
       if (!e || e.isComposing || e.keyCode === 229) return false;
-      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && String(e.key || "").toLowerCase() === "l") {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && String(e.key || "").toLowerCase() === "l") {
         if (this.activeTab === "cinema" && this.currentVideo) {
           e.preventDefault();
-          this.toggleTalkTranslate();
+          if (!e.repeat) this.toggleTalkTranslate();
           return true;
         }
       }

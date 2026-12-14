@@ -457,7 +457,7 @@ function playStage({
   const frames = [];
   const total = Math.round(seconds * FPS);
   for (let f = 0; f < total; f += 1) {
-    onFrame(f, env);
+    onFrame(f, env, visualizer);
     clock.now += 1000 / FPS;
     ops = [];
     if (f < silenceFrame) visualizer.pushSpectrum(spectrum(f));
@@ -635,6 +635,29 @@ test("changing tracks or pausing clears the previous cover's particles", () => {
     const dots = dotsOf(playStage(opts), playStage({ ...opts, halo: false }));
     assert.ok(dots[FPS - 1].length);
     assert.equal(dots.slice(FPS).flat().length, 0);
+  }
+});
+
+test("an effect failure is isolated to one track without retrying on every frame", () => {
+  for (const method of ["draw", "update"]) {
+    let attempts = 0;
+    const opts = {
+      fxSource: "state", seconds: 3,
+      onFrame(f, env, visualizer) {
+        env.wave = { playing: true, trackId: f < FPS ? "one" : "two" };
+        if (f === 4 && visualizer.coverHalo) {
+          const previous = visualizer.coverHalo[method];
+          visualizer.coverHalo[method] = function (...args) {
+            if (!attempts++) throw new Error("one bad frame");
+            return previous.apply(this, args);
+          };
+        }
+      }
+    };
+    const dots = dotsOf(playStage(opts), playStage({ ...opts, halo: false }));
+    assert.equal(attempts, 1);
+    assert.equal(dots.slice(5, FPS).flat().length, 0);
+    assert.ok(dots.slice(FPS + 1).flat().length, method + " recovers on a new track");
   }
 });
 

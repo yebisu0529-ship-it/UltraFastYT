@@ -2152,6 +2152,7 @@
             e.preventDefault();
             e.stopPropagation();
             e.stopImmediatePropagation();
+            if (e.repeat) return;
             RYTM.commandPalette?.close?.();
             this.toggle();
           }
@@ -3253,6 +3254,21 @@
       return sample.prompt ? this.sendPrompt(sample.prompt, { sample }) : this.runLocalAction(sample);
     }
 
+    async requestLocalAction(action) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), LOCAL_ACTION_TIMEOUT_MS) : null;
+      try {
+        return await apiCall(
+          "POST",
+          "/api/ai/action",
+          { action, locale: uiLocale(), publish: false },
+          controller ? { signal: controller.signal } : {}
+        );
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
     async runLocalAction(sample) {
       if (!sample || !sample.id || this.isBusy()) return null;
       this.open();
@@ -3281,24 +3297,15 @@
       this.messages.push(msg);
       this.renderMessages({ forceScrollBottom: true });
 
-      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), LOCAL_ACTION_TIMEOUT_MS) : null;
       try {
         if (isPreviewMode()) {
           msg.text = tr("ai_preview_reply");
         } else {
-          const res = await apiCall(
-            "POST",
-            "/api/ai/action",
-            { action: sample.id, locale: uiLocale(), publish: false },
-            controller ? { signal: controller.signal } : {}
-          );
-          this.applyActionReply(msg, res);
+          this.applyActionReply(msg, await this.requestLocalAction(sample.id));
         }
       } catch (err) {
         msg.error = describeRequestError(err);
       } finally {
-        if (timer) clearTimeout(timer);
         msg.pending = false;
         this.localBusy = false;
         this.renderGallery();
@@ -3396,15 +3403,17 @@
     playbackOfferHtml(offer) {
       const item = this.playbackSample(offer.action);
       if (!item) return "";
-      const decided = offer.accepted != null;
-      const hint = decided ? tr(offer.accepted ? "ai_playback_approved" : "ai_playback_dismissed") : tr("ai_playback_offer");
-      const buttons = decided ? "" : `<div class="rytm-ai-proposal-actions">
-        <button type="button" class="btn btn-sm btn-accent" data-ai-playback="${escapeAttr(offer.id)}" data-decision="apply" ${this.isBusy() ? "disabled" : ""}>${escapeHtml(tr("ai_playback_apply"))}</button>
+      const status = offer.status || "offer";
+      const retry = status === "rejected";
+      const hint = tr(`ai_playback_${status}`);
+      const detail = offer.detail ? `<div>${escapeHtml(offer.detail)}</div>` : "";
+      const buttons = status !== "offer" && !retry ? "" : `<div class="rytm-ai-proposal-actions">
+        <button type="button" class="btn btn-sm btn-accent" data-ai-playback="${escapeAttr(offer.id)}" data-decision="${retry ? "retry" : "apply"}" ${this.isBusy() ? "disabled" : ""}>${escapeHtml(tr(retry ? "ai_playback_retry" : "ai_playback_apply"))}</button>
         <button type="button" class="btn btn-sm" data-ai-playback="${escapeAttr(offer.id)}" data-decision="dismiss">${escapeHtml(tr("ai_playback_dismiss"))}</button>
       </div>`;
       return `<div class="rytm-ai-proposal-card">
         <div class="rytm-ai-proposal-head"><span class="rytm-ai-proposal-title">${escapeHtml(item.title)}</span></div>
-        <div class="rytm-ai-proposal-rationale">${escapeHtml(hint)}</div>${buttons}
+        <div class="rytm-ai-proposal-rationale" role="status">${escapeHtml(hint)}${detail}</div>${buttons}
       </div>`;
     }
 
@@ -3416,14 +3425,44 @@
       return null;
     }
 
-    decidePlayback(id, decision) {
+    async decidePlayback(id, decision) {
       const offer = this.findPlaybackOffer(id);
-      if (!offer || offer.accepted != null || !["apply", "dismiss"].includes(decision)) return;
+      if (!offer || (offer.status && offer.status !== "rejected")) return;
+      if (decision === "dismiss") {
+        offer.status = "dismissed";
+        offer.detail = "";
+        this.renderMessages({ preserveScroll: true });
+        return;
+      }
+      if (decision !== (offer.status === "rejected" ? "retry" : "apply") || this.isBusy()) return;
       const item = this.playbackSample(offer.action);
-      if (!item || (decision === "apply" && this.isBusy())) return;
-      offer.accepted = decision === "apply";
-      if (offer.accepted) return this.runLocalAction(item);
+      if (!item) return;
+      if (isPreviewMode()) {
+        offer.status = "preview";
+        this.renderMessages({ preserveScroll: true });
+        return;
+      }
+      offer.status = "applying";
+      offer.detail = "";
+      this.localBusy = true;
+      this.renderGallery();
       this.renderMessages({ preserveScroll: true });
+      try {
+        const result = await this.requestLocalAction(item.id);
+        if (result?.action === item.id && typeof result.reply === "string" && result.reply.trim()) {
+          offer.status = "applied";
+          offer.detail = result.reply.trim();
+        } else {
+          offer.status = "unconfirmed";
+        }
+      } catch (error) {
+        offer.status = error?.status === 400 ? "rejected" : "unconfirmed";
+        offer.detail = describeRequestError(error);
+      } finally {
+        this.localBusy = false;
+        this.renderGallery();
+        this.renderMessages({ preserveScroll: true });
+      }
     }
 
     attachEqOffer(step, stepRunId) {
