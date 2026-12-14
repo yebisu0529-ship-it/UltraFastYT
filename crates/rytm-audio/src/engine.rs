@@ -1704,6 +1704,30 @@ impl AudioEngine {
     /// Create the engine, opening the default output device when available and
     /// falling back to a silent headless clock otherwise.
     pub fn new() -> Self {
+        let engine = Self::without_output();
+        let mut stream = engine.inner.stream.lock();
+        match open_cpal_output_stream(None, Arc::clone(&engine.inner), None) {
+            Ok(output) => {
+                tracing::info!(rate = output.rate, channels = output.channels, device = %output.name, "audio output opened");
+                engine.install_shared_output(output, &mut stream);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no audio output device; headless clock fallback");
+                engine.install_headless_output();
+            }
+        }
+        drop(stream);
+        engine
+    }
+
+    /// Run the normal decoder and mixer on a silent realtime clock without opening a device.
+    pub fn new_headless() -> Self {
+        let engine = Self::without_output();
+        engine.install_headless_output();
+        engine
+    }
+
+    fn without_output() -> Self {
         let eq_default = EqSettings::default();
         let initial_proc = EqProcessor::new(DEFAULT_RATE);
         let initial_stages = initial_proc.describe();
@@ -1785,21 +1809,7 @@ impl AudioEngine {
             stream: Mutex::new(None),
             exclusive_stream: Mutex::new(None),
         });
-
-        let engine = AudioEngine { inner };
-        let mut stream = engine.inner.stream.lock();
-        match open_cpal_output_stream(None, Arc::clone(&engine.inner), None) {
-            Ok(output) => {
-                tracing::info!(rate = output.rate, channels = output.channels, device = %output.name, "audio output opened");
-                engine.install_shared_output(output, &mut stream);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "no audio output device; headless clock fallback");
-                engine.install_headless_output();
-            }
-        }
-        drop(stream);
-        engine
+        Self { inner }
     }
 
     /// Start playing `source`. Returns immediately; playback progress and
@@ -3416,6 +3426,26 @@ mod tests {
         assert!(!m.muted);
         assert!(engine.spectrum().0.len() == crate::fft::NUM_BANDS);
         assert_eq!(engine.loudness_tap_label(), "post-DSP / pre-volume");
+    }
+
+    #[test]
+    fn headless_playback_consumes_the_wav_without_a_device_stream() {
+        let engine = AudioEngine::new_headless();
+        let wav = test_wav(&engine, "headless-eof.wav", 0.25);
+        engine
+            .play_source(AudioInput::File(wav.clone()), 0, "wav".into())
+            .unwrap();
+        assert!(wait_for_status(
+            &engine,
+            PlaybackStatus::Stopped,
+            Duration::from_secs(5)
+        ));
+        let metrics = engine.snapshot_metrics();
+        assert_eq!(metrics.raw_position_ms, 250);
+        assert!(engine.is_headless());
+        assert!(engine.inner.stream.lock().is_none());
+        assert!(engine.inner.exclusive_stream.lock().is_none());
+        let _ = std::fs::remove_file(wav);
     }
 
     #[test]

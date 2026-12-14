@@ -660,7 +660,11 @@ impl LiveBackend {
                 }
             };
 
-        let audio = AudioEngine::new();
+        let audio = if cfg!(test) {
+            AudioEngine::new_headless()
+        } else {
+            AudioEngine::new()
+        };
         audio.set_eq(config.eq.clone());
         let native_enabled = !web_only && config.audio_engine.eq_ignore_ascii_case("native");
         if native_enabled && (config.audio_output_device.is_some() || config.wasapi_exclusive) {
@@ -12132,6 +12136,7 @@ mod tests {
     #[cfg(feature = "rustyoutube")]
     async fn queue_reorder_keeps_the_standby_track_that_already_started() {
         let (dir, backend, path) = start_muted_wav_queue().await;
+        assert!(backend.inner.audio.is_headless());
         backend
             .inner
             .audio
@@ -12149,7 +12154,13 @@ mod tests {
             }
         })
         .await
-        .expect("audio engine should promote the standby track");
+        .unwrap_or_else(|_| {
+            panic!(
+                "standby promotion timed out: audio={:?}, standby={:?}",
+                backend.inner.audio.snapshot_metrics(),
+                backend.inner.audio.standby_health(),
+            )
+        });
 
         backend.pause().await.unwrap();
         backend.reorder_queue(1, 2).await.unwrap();
@@ -12895,6 +12906,7 @@ mod tests {
     fn native_video_eof_replays_from_start_and_repeats_until_sleep() {
         let dir = std::env::temp_dir().join(format!("rytm-cinema-eof-{}", uuid::Uuid::new_v4()));
         let (backend, rt) = resume_test_backend(&dir, AppAxis::YouTube);
+        assert!(backend.inner.audio.is_headless());
         let path = dir.join("one-second.wav");
         write_test_wav(&path);
         let video = VideoItem {
@@ -12926,7 +12938,14 @@ mod tests {
                     }
                 })
                 .await
-                .expect("native WAV transport must reach the expected state")
+                .unwrap_or_else(|_| {
+                    let snap = backend.current_snapshot();
+                    panic!(
+                        "native WAV timeout: repeating={repeating}, epoch={epoch}, status={:?}, position_ms={}, sync_epoch={}, audio={:?}",
+                        snap.status, snap.position_ms, snap.sync_epoch,
+                        backend.inner.audio.snapshot_metrics(),
+                    )
+                })
             }
         };
         rt.block_on(async {
