@@ -314,9 +314,10 @@ test("a lyrics offset response from a previous track leaves the current track al
   assert.equal(lyrics.offsetMs, 700);
 });
 
-test("an empty home opens search and never leaves controls attached to a vanished track", () => {
+function checkEmptyHome(locale, search, selectTrack, ready) {
   const page = createPage();
   const { rytm, state, makeElement } = page;
+  rytm.i18n.setLocale(locale);
   const { activateHomeLead, updateHomeHero } = page.sandbox.testApp;
   const title = makeElement("homeHeroTitle");
   const artist = makeElement("homeHeroArtist");
@@ -331,7 +332,7 @@ test("an empty home opens search and never leaves controls attached to a vanishe
   rytm.commandPalette.open = () => searches++;
   state.homeData = { quick_picks: [] };
   updateHomeHero();
-  assert.equal(action.textContent, "検索");
+  assert.equal(action.textContent, search);
   activateHomeLead();
   assert.equal(searches, 1);
   assert.equal(menu.classList.contains("hidden"), true);
@@ -345,10 +346,19 @@ test("an empty home opens search and never leaves controls attached to a vanishe
   assert.equal(next.disabled, false);
   state.snapshot = {};
   updateHomeHero();
-  assert.equal(title.textContent, "曲を選択");
-  assert.equal(artist.textContent, "再生待機中");
+  assert.equal(action.textContent, search);
+  assert.equal(title.textContent, selectTrack);
+  assert.equal(artist.textContent, ready);
   assert.equal(cover.src, "placeholder");
   assert.equal(placeholders, 1);
+}
+
+test("an empty home opens search and clears stale track controls in Japanese", () => {
+  checkEmptyHome("ja", "検索", "曲を選択", "再生待機中");
+});
+
+test("an empty home opens search and clears stale track controls in English", () => {
+  checkEmptyHome("en", "Search", "Select a track", "Ready");
 });
 
 test("both dictionaries cover translated Web template attributes and literal player labels", () => {
