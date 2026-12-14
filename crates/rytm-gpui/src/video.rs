@@ -90,6 +90,8 @@ pub trait NativeVideoEngine {
     fn viewport_hidden(&self) -> bool {
         false
     }
+
+    fn retry_decoder_discovery(&mut self) {}
 }
 
 #[derive(Default)]
@@ -419,16 +421,20 @@ where
     state
 }
 
+fn spawn_ffmpeg_probe(state: Arc<Mutex<FfmpegProbeState>>) -> Arc<Mutex<FfmpegProbeState>> {
+    run_background_ffmpeg_probe(state, resolve_ffmpeg, |task| {
+        thread::Builder::new()
+            .name("cinema-ffmpeg-probe".into())
+            .spawn(task)
+            .map(|_| ())
+    })
+}
+
 fn start_background_ffmpeg_probe() -> Arc<Mutex<FfmpegProbeState>> {
-    Arc::clone(FFMPEG_PROBE.get_or_init(|| {
-        let state = Arc::new(Mutex::new(FfmpegProbeState::Pending));
-        run_background_ffmpeg_probe(state, resolve_ffmpeg, |task| {
-            thread::Builder::new()
-                .name("cinema-ffmpeg-probe".into())
-                .spawn(task)
-                .map(|_| ())
-        })
-    }))
+    Arc::clone(
+        FFMPEG_PROBE
+            .get_or_init(|| spawn_ffmpeg_probe(Arc::new(Mutex::new(FfmpegProbeState::Pending)))),
+    )
 }
 
 pub fn create_native_video_engine() -> Box<dyn NativeVideoEngine> {
@@ -562,7 +568,9 @@ impl HybridVideoEngine {
             self.playing,
             self.speed,
             allow_seek,
-            window,
+            |image| {
+                let _ = window.drop_image(image);
+            },
         ) {
             Ok(true) => None,
             Ok(false) => Some("Buffering video…"),
@@ -584,17 +592,19 @@ impl NativeVideoEngine for HybridVideoEngine {
     }
 
     fn backend_kind(&self) -> VideoBackendKind {
-        self.active.unwrap_or_else(|| {
-            if self.mpv.is_some() {
-                VideoBackendKind::Mpv
-            } else if self.ffmpeg.is_some()
-                || matches!(&*self.ffmpeg_probe.lock(), FfmpegProbeState::Ready(Some(_)))
-            {
-                VideoBackendKind::FfmpegNative
-            } else {
-                VideoBackendKind::Stub
-            }
-        })
+        self.active
+            .filter(|_| self.source.is_some())
+            .unwrap_or_else(|| {
+                if self.mpv.is_some() {
+                    VideoBackendKind::Mpv
+                } else if self.ffmpeg.is_some()
+                    || matches!(&*self.ffmpeg_probe.lock(), FfmpegProbeState::Ready(Some(_)))
+                {
+                    VideoBackendKind::FfmpegNative
+                } else {
+                    VideoBackendKind::Stub
+                }
+            })
     }
 
     fn load(
@@ -790,6 +800,18 @@ impl NativeVideoEngine for HybridVideoEngine {
                 Some(VideoBackendKind::Mpv) => self.status.is_some(),
                 _ => self.status == Some("Detecting native video decoder…"),
             }
+    }
+
+    fn retry_decoder_discovery(&mut self) {
+        if self.mpv.is_none() && self.ffmpeg.is_none() {
+            self.mpv = mpv::MpvBackend::probe();
+            let mut probe = self.ffmpeg_probe.lock();
+            if self.mpv.is_none() && *probe == FfmpegProbeState::Ready(None) {
+                *probe = FfmpegProbeState::Pending;
+                drop(probe);
+                spawn_ffmpeg_probe(Arc::clone(&self.ffmpeg_probe));
+            }
+        }
     }
 }
 
@@ -1349,6 +1371,19 @@ impl FfmpegFrameBackend {
         }
     }
 
+    fn reseek_dimensions(&mut self, dimensions: (u32, u32), now: Instant) -> Option<(u32, u32)> {
+        if self.standby.as_ref().is_some_and(|standby| {
+            now.saturating_duration_since(standby.started) <= Duration::from_secs(3)
+        }) {
+            return None;
+        }
+        self.consecutive_reseeks = self.consecutive_reseeks.saturating_add(1);
+        if self.consecutive_reseeks >= 2 && (dimensions.0 > 1280 || dimensions.1 > 720) {
+            self.downscale_fallback = true;
+        }
+        Some(self.target_dimensions(dimensions))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sync(
         &mut self,
@@ -1358,7 +1393,7 @@ impl FfmpegFrameBackend {
         playing: bool,
         speed: f32,
         allow_seek: bool,
-        window: &mut Window,
+        mut retire_image: impl FnMut(Arc<RenderImage>),
     ) -> Result<bool> {
         let now = Instant::now();
         let jump = allow_seek
@@ -1379,11 +1414,9 @@ impl FfmpegFrameBackend {
             self.standby_pending = None;
             self.restart = false;
             self.failed = false;
-            if jump {
-                self.consecutive_reseeks = 0;
-            }
+            self.consecutive_reseeks = 0;
             if let Some(frame) = self.current.take() {
-                let _ = window.drop_image(frame.image);
+                retire_image(frame.image);
             }
         }
         if self.failed {
@@ -1485,38 +1518,27 @@ impl FfmpegFrameBackend {
             bail!("FFmpeg did not produce a video frame");
         }
         if let Some(frame) = candidate {
+            let drift = compute_av_drift_decision(frame.pts_ms, position);
             if playing
                 && allow_seek
                 && !decoder.exhausted
                 && decoder
                     .first_frame_at
                     .is_some_and(|first| first.elapsed() > Duration::from_millis(2500))
-                && compute_av_drift_decision(frame.pts_ms, position) == AvDriftDecision::Reseek
+                && drift == AvDriftDecision::Reseek
             {
-                self.consecutive_reseeks = self.consecutive_reseeks.saturating_add(1);
-                if self.consecutive_reseeks >= 2 && (dimensions.0 > 1280 || dimensions.1 > 720) {
-                    self.downscale_fallback = true;
-                }
-                let next_dims = if self.downscale_fallback {
-                    cap_dimensions_720p(dimensions)
-                } else {
-                    dimensions
-                };
-                if self.standby.is_none() {
+                if let Some(next_dims) = self.reseek_dimensions(dimensions, now) {
+                    self.standby = None;
                     self.standby_pending = None;
                     self.standby =
                         Decoder::start(&self.binary, source, next_dims, position, self.hardware)
                             .ok();
-                } else if self
-                    .standby
-                    .as_ref()
-                    .is_some_and(|s| s.started.elapsed() > Duration::from_secs(3))
-                {
-                    self.restart = true;
                 }
                 return Ok(self.current.is_some());
             }
-            self.consecutive_reseeks = 0;
+            if drift != AvDriftDecision::Reseek {
+                self.consecutive_reseeks = 0;
+            }
             let current_key = self
                 .current
                 .as_ref()
@@ -1534,7 +1556,7 @@ impl FfmpegFrameBackend {
                     image,
                 });
                 if let Some(old) = old {
-                    let _ = window.drop_image(old.image);
+                    retire_image(old.image);
                 }
             }
         }
@@ -3021,6 +3043,81 @@ mod tests {
                 exhausted: false,
             },
         )
+    }
+
+    #[test]
+    fn waiting_for_a_reseek_does_not_reduce_quality_until_another_attempt() -> Result<()> {
+        let dimensions = (1920, 1080);
+        let source = Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 30, false),
+        };
+        let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+        let first = Instant::now() - Duration::from_secs(5);
+        let (frames, mut active) = test_decoder(first, dimensions);
+        active.first_frame_at = Some(first);
+        backend.decoder = Some(active);
+
+        let (hold, standby) = test_decoder(Instant::now(), dimensions);
+        backend.standby = Some(standby);
+        for i in 0..3 {
+            let pts_ms = 2000 + i * 33;
+            frames.send(RawFrame {
+                session_id: 8,
+                pts_ms,
+                pixels: Vec::new(),
+            })?;
+            backend.sync(&source, dimensions, pts_ms + 1000, true, 1.0, true, |_| {})?;
+        }
+        assert_eq!(backend.consecutive_reseeks, 0);
+        assert_eq!(backend.target_dimensions(dimensions), dimensions);
+        assert!(backend.standby.is_some());
+        drop(hold);
+
+        for (pts_ms, count, target) in [(2099, 1, dimensions), (2132, 2, (1280, 720))] {
+            frames.send(RawFrame {
+                session_id: 8,
+                pts_ms,
+                pixels: Vec::new(),
+            })?;
+            backend.sync(&source, dimensions, pts_ms + 1000, true, 1.0, true, |_| {})?;
+            assert_eq!(backend.consecutive_reseeks, count);
+            assert_eq!(backend.target_dimensions(dimensions), target);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playback_speed_uses_the_media_clock_without_rescaling_frame_timestamps() -> Result<()> {
+        let dimensions = (2, 2);
+        let source = Source {
+            url: stream_endpoint("http://127.0.0.1:7890", "test", "fixture", 137).unwrap(),
+            user_agent: None,
+            format: format(137, 1080, 30, false),
+        };
+        let first = Instant::now() - Duration::from_secs(3);
+        for speed in [0.5, 1.0, 2.0] {
+            let mut backend = FfmpegFrameBackend::new(PathBuf::new());
+            let (frames, mut active) = test_decoder(first, dimensions);
+            active.first_frame_at = Some(first);
+            backend.decoder = Some(active);
+            for frame in 0..120 {
+                frames.send(RawFrame {
+                    session_id: 8,
+                    pts_ms: frame * 1000 / 30,
+                    pixels: vec![0; 16],
+                })?;
+            }
+            for tick in 0..120 {
+                let position = (f64::from(tick) * f64::from(speed) * 1000.0 / 60.0) as u64;
+                assert!(backend.sync(&source, dimensions, position, true, speed, true, |_| {})?);
+                let pts = backend.current.as_ref().unwrap().position_ms;
+                assert!(pts <= position && position - pts < 34);
+            }
+            assert_eq!(backend.consecutive_reseeks, 0);
+        }
+        Ok(())
     }
 
     #[test]

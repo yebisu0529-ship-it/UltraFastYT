@@ -29,8 +29,8 @@ labels! {
     Music => "Music", "音楽";
     YouTube => "YouTube", "YouTube";
     Home => "Home", "ホーム";
-    Explore => "Explore", "探索";
-    Discover => "Discover", "見つける";
+    Explore => "Explore & Charts", "探索・チャート";
+    Discover => "Discover", "ディスカバリー";
     Library => "Library", "ライブラリ";
     Search => "Search", "検索";
     SearchOrPaste => "Search or paste a media URL", "検索またはメディア URL を貼り付け";
@@ -52,7 +52,7 @@ labels! {
     Mute => "Mute", "ミュート";
     Unmute => "Unmute", "ミュート解除";
     NothingPlaying => "Nothing playing", "再生中の項目はありません";
-    MiniPlayer => "Mini player", "ミニプレーヤー";
+    MiniPlayer => "Mini player", "ミニプレイヤー";
     Stage => "Player", "プレイヤー";
     Lyrics => "Lyrics", "歌詞";
     Eq => "Equalizer", "イコライザー";

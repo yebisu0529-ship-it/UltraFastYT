@@ -1,11 +1,16 @@
 use gpui::prelude::FluentBuilder as _;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use chrono::{Days, NaiveDate, Utc};
 use gpui::{
-    AppContext, Bounds, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    UniformListScrollHandle, Window, canvas, div, img, point, px, quad, rgb, size, uniform_list,
+    App, AppContext, Bounds, Context, Div, ElementId, Entity, Global, Hsla, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, UniformListScrollHandle, Window, canvas, div, img, point, px, quad, rgb, size,
+    uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Selectable, Sizable,
@@ -34,7 +39,8 @@ struct LibraryUi {
     adding: Option<Track>,
     cloud_selected: Option<String>,
     cloud_playlist: Option<Playlist>,
-    loaded: Option<(LibraryTab, Option<AccountStatus>)>,
+    cloud_request: u64,
+    loaded: Option<(LibraryTab, Option<(u64, AccountStatus)>)>,
     revision: u64,
     loading: bool,
     liked_scroll: UniformListScrollHandle,
@@ -43,18 +49,82 @@ struct LibraryUi {
     cloud_scroll: UniformListScrollHandle,
 }
 
+#[derive(Default)]
+struct LikeChanges {
+    pending: HashSet<String>,
+    revision: u64,
+}
+
+impl Global for LikeChanges {}
+
+impl LikeChanges {
+    fn apply(&mut self, list: &mut Vec<Track>, mut track: Track, liked: bool) {
+        self.pending.remove(&track.id);
+        self.revision += 1;
+        list.retain(|item| item.id != track.id);
+        if liked {
+            track.is_liked = true;
+            list.insert(0, track);
+        }
+    }
+}
+
+fn like_revision(cx: &App) -> u64 {
+    cx.try_global::<LikeChanges>()
+        .map_or(0, |changes| changes.revision)
+}
+
+pub(crate) fn like_pending(id: &str, cx: &App) -> bool {
+    cx.try_global::<LikeChanges>()
+        .is_some_and(|changes| changes.pending.contains(id))
+}
+
+pub(crate) fn toggle_like(app: &UltraFastApp, track: Track, cx: &mut AppCx<'_>) {
+    let id = track.id.clone();
+    if !cx
+        .default_global::<LikeChanges>()
+        .pending
+        .insert(id.clone())
+    {
+        return;
+    }
+    let request_track = track.clone();
+    app.run_backend_with_err(
+        move |backend| async move { backend.toggle_like(request_track).await },
+        move |app, liked, cx| {
+            let playback = &mut app.store.playback;
+            for item in playback
+                .current_track
+                .iter_mut()
+                .chain(&mut playback.queue.items)
+            {
+                if item.id == track.id {
+                    item.is_liked = liked;
+                }
+            }
+            cx.default_global::<LikeChanges>()
+                .apply(&mut app.store.liked, track, liked);
+        },
+        move |_, cx| {
+            cx.default_global::<LikeChanges>().pending.remove(&id);
+        },
+        cx,
+    );
+    cx.notify();
+}
+
 fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
     let tab = app.store.library_tab;
     let cloud = matches!(
         tab,
         LibraryTab::CloudLiked | LibraryTab::CloudPlaylists | LibraryTab::CloudHistory
     );
-    let account = cloud.then(|| app.store.account.clone());
-    let key = (tab, account.clone());
+    let auth = cloud.then(|| (app.store.auth_generation, app.store.account.clone()));
+    let key = (tab, auth.clone());
     if ui.read(cx).loaded.as_ref() == Some(&key) {
         return;
     }
-    let fetch = account.as_ref().is_none_or(|account| account.signed_in);
+    let fetch = auth.as_ref().is_none_or(|(_, account)| account.signed_in);
     let revision = ui.update(cx, |state, _| {
         state.loaded = Some(key);
         state.adding = None;
@@ -68,6 +138,7 @@ fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
     if !fetch {
         return;
     }
+    let likes_at_start = like_revision(cx);
     let ui = ui.downgrade();
     app.run_backend(
         move |backend| async move {
@@ -131,10 +202,15 @@ fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
             };
             if ui.read(cx).revision != revision
                 || tab != app.store.library_tab
-                || account
-                    .as_ref()
-                    .is_some_and(|account| account != &app.store.account)
+                || auth.as_ref().is_some_and(|(generation, account)| {
+                    *generation != app.store.auth_generation || account != &app.store.account
+                })
             {
+                return;
+            }
+            if tab == LibraryTab::Liked && likes_at_start != like_revision(cx) {
+                ui.update(cx, |state, _| state.loaded = None);
+                refresh(app, &ui, cx);
                 return;
             }
             ui.update(cx, |state, _| state.loading = false);
@@ -708,23 +784,10 @@ fn liked(app: &UltraFastApp, ui: &Entity<LibraryUi>, cx: &AppCx<'_>) -> Div {
                                                 ("liked-unlike", index),
                                                 app.store.t("Unlike", "高評価を取り消す"),
                                             )
+                                            .disabled(like_pending(&unlike.id, cx))
                                             .on_click(
                                                 cx.listener(move |app, _, _, cx| {
-                                                    let track = unlike.clone();
-                                                    let id = track.id.clone();
-                                                    app.run_backend(
-                                                        move |backend| async move {
-                                                            backend.toggle_like(track).await
-                                                        },
-                                                        move |app, liked, _| {
-                                                            if !liked {
-                                                                app.store
-                                                                    .liked
-                                                                    .retain(|track| track.id != id);
-                                                            }
-                                                        },
-                                                        cx,
-                                                    );
+                                                    toggle_like(app, unlike.clone(), cx);
                                                 }),
                                             ),
                                         )
@@ -1373,23 +1436,42 @@ fn stats(app: &UltraFastApp, scale_factor: f32, cx: &AppCx<'_>) -> Div {
 fn open_cloud_playlist(app: &UltraFastApp, ui: &Entity<LibraryUi>, id: String, cx: &mut AppCx<'_>) {
     let request_id = id.clone();
     let account = app.store.account.clone();
-    let revision = ui.update(cx, |state, cx| {
+    let auth_generation = app.store.auth_generation;
+    let (revision, request) = ui.update(cx, |state, cx| {
+        state.cloud_request += 1;
         state.cloud_selected = Some(id.clone());
         state.cloud_playlist = None;
         cx.notify();
-        state.revision
+        (state.revision, state.cloud_request)
     });
     let ui = ui.downgrade();
     app.run_backend(
-        move |backend| async move { backend.music_playlist(request_id).await },
-        move |app, playlist, cx| {
-            if app.store.account == account && app.store.library_tab == LibraryTab::CloudPlaylists {
-                let _ = ui.update(cx, |state, cx| {
-                    if state.revision == revision && state.cloud_selected.as_ref() == Some(&id) {
+        move |backend| async move { Ok(backend.music_playlist(request_id).await) },
+        move |app, result, cx| {
+            if auth_generation != app.store.auth_generation
+                || app.store.account != account
+                || app.store.library_tab != LibraryTab::CloudPlaylists
+            {
+                return;
+            }
+            let Some(ui) = ui.upgrade() else {
+                return;
+            };
+            let state = ui.read(cx);
+            if state.revision != revision
+                || state.cloud_request != request
+                || state.cloud_selected.as_ref() != Some(&id)
+            {
+                return;
+            }
+            match result {
+                Ok(playlist) => {
+                    ui.update(cx, |state, cx| {
                         state.cloud_playlist = Some(playlist);
                         cx.notify();
-                    }
-                });
+                    });
+                }
+                Err(error) => app.store.toast("error", error.to_string()),
             }
         },
         cx,
@@ -1666,6 +1748,7 @@ pub fn render(
             adding: None,
             cloud_selected: None,
             cloud_playlist: None,
+            cloud_request: 0,
             loaded: None,
             revision: 0,
             loading: false,
@@ -1835,6 +1918,38 @@ pub fn render(
 mod tests {
     use super::*;
     use rytm_core::{TrackWaveformMap, WAVEFORM_VERSION, WaveformUpdate};
+
+    #[test]
+    fn a_dock_like_is_inserted_once_and_an_unlike_removes_only_that_track() {
+        let other = Track {
+            id: "existing".into(),
+            ..Default::default()
+        };
+        let dock = Track {
+            id: "dock-track".into(),
+            title: "Now playing".into(),
+            ..Default::default()
+        };
+        let mut liked = vec![other.clone()];
+        let mut changes = LikeChanges::default();
+        let before_add = changes.revision;
+        changes.pending.insert(dock.id.clone());
+
+        changes.apply(&mut liked, dock.clone(), true);
+        assert!(!changes.pending.contains(&dock.id));
+        assert_ne!(before_add, changes.revision);
+        changes.apply(&mut liked, dock.clone(), true);
+        assert_eq!(liked.len(), 2);
+        assert_eq!(liked[0].id, dock.id);
+        assert_eq!(liked[0].title, dock.title);
+        assert!(liked[0].is_liked);
+        assert_eq!(liked[1], other);
+
+        let before_remove = changes.revision;
+        changes.apply(&mut liked, dock, false);
+        assert_ne!(before_remove, changes.revision);
+        assert_eq!(liked, [other]);
+    }
 
     fn mk_indexed(track_id: &str, map: TrackWaveformMap) -> IndexedWaveform {
         IndexedWaveform::from_update(WaveformUpdate {

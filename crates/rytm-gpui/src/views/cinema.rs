@@ -90,7 +90,7 @@ struct CinemaState {
     thumbs: ThumbCache,
     continuation_attempted: Option<String>,
     channel: Option<String>,
-    engine_key: Option<(String, String)>,
+    engine_key: Option<EngineLoadKey>,
     engine_error: Option<String>,
     streams_error: Option<String>,
     menu: Option<Menu>,
@@ -99,8 +99,32 @@ struct CinemaState {
     pending_seek: bool,
     seek_override: Option<(u64, u64, Instant)>,
     sponsor_retry_after: Option<Instant>,
-    subs_loading: bool,
-    watch_later_loading: bool,
+    subs_loading: Option<u64>,
+    watch_later_loading: Option<u64>,
+}
+
+#[derive(PartialEq, Eq)]
+struct EngineLoadKey {
+    video_id: String,
+    quality: String,
+    itag: Option<u32>,
+    proxy_available: bool,
+    decoder: VideoBackendKind,
+}
+
+impl EngineLoadKey {
+    fn needs_load(&self, previous: Option<&Self>, loaded: bool, failed: bool) -> bool {
+        previous.is_none_or(|previous| {
+            if loaded {
+                self.video_id != previous.video_id
+                    || self.quality != previous.quality
+                    || self.itag != previous.itag
+                    || self.proxy_available != previous.proxy_available
+            } else {
+                !failed || self != previous
+            }
+        })
+    }
 }
 
 pub fn render(
@@ -1035,12 +1059,7 @@ fn clear_button(
 }
 
 fn content_width(app: &UltraFastApp, window: &Window) -> f32 {
-    let sidebar = if app.show_sidebar() {
-        crate::components::sidebar::SIDEBAR_WIDTH
-    } else {
-        0.0
-    };
-    (f32::from(window.viewport_size().width) - sidebar - 32.0).max(240.0)
+    (app.content_width(window) - 32.0).max(240.0)
 }
 
 fn grid_card_width(app: &UltraFastApp, window: &Window) -> f32 {
@@ -1265,28 +1284,55 @@ fn grid<'a>(
     )
 }
 
+fn auth_list_request<T: Send + 'static, F, Fut>(
+    app: &UltraFastApp,
+    operation: F,
+    complete: impl FnOnce(&mut UltraFastApp, BackendResult<T>, &mut Context<UltraFastApp>) + 'static,
+    cx: &mut Context<UltraFastApp>,
+) where
+    F: FnOnce(Arc<dyn RytmBackend>) -> Fut + Send + 'static,
+    Fut: Future<Output = BackendResult<T>> + Send + 'static,
+{
+    let generation = app.store.auth_generation;
+    app.run_backend(
+        move |backend| async move { Ok(operation(backend).await) },
+        move |app, result, cx| {
+            if generation == app.store.auth_generation {
+                complete(app, result, cx);
+            }
+        },
+        cx,
+    );
+}
+
 fn load_subscriptions(
     app: &UltraFastApp,
     ui: &Entity<CinemaState>,
     cx: &mut Context<UltraFastApp>,
 ) {
-    app.run_backend(
+    let auth_generation = app.store.auth_generation;
+    auth_list_request(
+        app,
         |backend| async move { backend.youtube_subscriptions().await },
-        |app, channels, _| app.store.yt_subs = channels,
+        |app, result, _| match result {
+            Ok(channels) => app.store.yt_subs = channels,
+            Err(error) => app.store.toast("error", error.to_string()),
+        },
         cx,
     );
     if app.store.yt_view == YtView::Subscriptions {
-        ui.update(cx, |ui, _| ui.subs_loading = true);
+        ui.update(cx, |ui, _| ui.subs_loading = Some(auth_generation));
         let state = ui.downgrade();
-        app.run_backend(
-            |backend| async move { Ok(backend.youtube_feed().await) },
+        auth_list_request(
+            app,
+            |backend| async move { backend.youtube_feed().await },
             move |app, feed, cx| {
                 match feed {
                     Ok(feed) => app.store.yt_feed = feed,
                     Err(error) => app.store.toast("error", error.to_string()),
                 }
                 if let Some(state) = state.upgrade() {
-                    state.update(cx, |ui, _| ui.subs_loading = false);
+                    state.update(cx, |ui, _| ui.subs_loading = None);
                 }
             },
             cx,
@@ -1302,7 +1348,7 @@ fn subscriptions(
 ) -> impl IntoElement + use<> {
     let all = ui.clone();
     let selected = ui.read(cx).channel.as_deref();
-    let subs_loading = ui.read(cx).subs_loading;
+    let subs_loading = ui.read(cx).subs_loading == Some(app.store.auth_generation);
     let palette = current_palette(app);
     let glass = glass_mode(app);
     let is_ja = app.store.locale == Locale::Ja;
@@ -1410,17 +1456,19 @@ fn subscriptions(
 }
 
 fn load_watch_later(app: &UltraFastApp, ui: &Entity<CinemaState>, cx: &mut Context<UltraFastApp>) {
-    ui.update(cx, |ui, _| ui.watch_later_loading = true);
+    let auth_generation = app.store.auth_generation;
+    ui.update(cx, |ui, _| ui.watch_later_loading = Some(auth_generation));
     let state = ui.downgrade();
-    app.run_backend(
-        |backend| async move { Ok(backend.youtube_watch_later().await) },
+    auth_list_request(
+        app,
+        |backend| async move { backend.youtube_watch_later().await },
         move |app, videos, cx| {
             match videos {
                 Ok(videos) => app.store.yt_watch_later = videos,
                 Err(error) => app.store.toast("error", error.to_string()),
             }
             if let Some(state) = state.upgrade() {
-                state.update(cx, |ui, _| ui.watch_later_loading = false);
+                state.update(cx, |ui, _| ui.watch_later_loading = None);
             }
         },
         cx,
@@ -1433,7 +1481,7 @@ fn watch_later(
     window: &Window,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
-    let watch_later_loading = ui.read(cx).watch_later_loading;
+    let watch_later_loading = ui.read(cx).watch_later_loading == Some(app.store.auth_generation);
     let palette = current_palette(app);
     let is_ja = app.store.locale == Locale::Ja;
     scroll("youtube-watch-later").child(
@@ -1630,7 +1678,8 @@ fn toggle_watch_later(
     item: Option<VideoItem>,
     cx: &mut Context<UltraFastApp>,
 ) {
-    app.run_backend(
+    auth_list_request(
+        app,
         move |backend| async move {
             if let Some(item) = item {
                 backend.youtube_add_watch_later(item).await?;
@@ -1639,7 +1688,10 @@ fn toggle_watch_later(
             }
             backend.youtube_watch_later().await
         },
-        |app, items, _| app.store.yt_watch_later = items,
+        |app, result, _| match result {
+            Ok(items) => app.store.yt_watch_later = items,
+            Err(error) => app.store.toast("error", error.to_string()),
+        },
         cx,
     );
 }
@@ -1651,7 +1703,8 @@ fn toggle_subscription(
     avatar: Option<String>,
     cx: &mut Context<UltraFastApp>,
 ) {
-    app.run_backend(
+    auth_list_request(
+        app,
         move |backend| async move {
             if let Some(name) = name {
                 backend.youtube_subscribe(id, name, avatar).await?;
@@ -1660,9 +1713,12 @@ fn toggle_subscription(
             }
             tokio::try_join!(backend.youtube_subscriptions(), backend.youtube_feed())
         },
-        |app, (channels, videos), _| {
-            app.store.yt_subs = channels;
-            app.store.yt_feed = videos;
+        |app, result, _| match result {
+            Ok((channels, videos)) => {
+                app.store.yt_subs = channels;
+                app.store.yt_feed = videos;
+            }
+            Err(error) => app.store.toast("error", error.to_string()),
         },
         cx,
     );
@@ -1713,6 +1769,7 @@ fn load_watch(
     app.store.yt_streams = None;
     app.store.yt_comments.clear();
     app.store.sponsor_segments.clear();
+    app.store.cinema_caption_generation = app.store.cinema_caption_generation.wrapping_add(1);
     app.store.cinema_caption_lang = None;
     app.store.cinema_caption_vtt = None;
     app.store.scrub_dragging = false;
@@ -1815,6 +1872,11 @@ fn start_watcher(
                 .await;
             let keep_going = cx.update(|window, cx| {
                 view.update(cx, |app, cx| {
+                    if app.store.scrub_dragging && (!in_cinema(app) || !window.is_window_active()) {
+                        app.store.scrub_dragging = false;
+                        app.store.scrub_hover_ratio = None;
+                        cx.notify();
+                    }
                     if !in_cinema(app) || crate::app::is_window_minimized(window) {
                         app.video_engine.stop(Some(window));
                         if let Some(state) = state.upgrade() {
@@ -1976,9 +2038,24 @@ fn load_engine(
     else {
         return;
     };
-    let quality = app.store.cinema_quality.clone();
-    let key = (id.to_owned(), quality.clone());
-    if ui.read(cx).engine_key.as_ref() == Some(&key) && app.video_engine.is_loaded() {
+    let quality = &app.store.cinema_quality;
+    let itag = select_video_format_for_quality(&streams.formats, quality).map(|format| format.itag);
+    let proxy_available = itag.is_some_and(|itag| {
+        stream_endpoint(&app.store.local_base_url, id, &app.store.api_token, itag).is_some()
+    });
+    let key = EngineLoadKey {
+        video_id: id.to_owned(),
+        quality: quality.clone(),
+        itag,
+        proxy_available,
+        decoder: app.video_engine.backend_kind(),
+    };
+    let state = ui.read(cx);
+    if !key.needs_load(
+        state.engine_key.as_ref(),
+        app.video_engine.is_loaded(),
+        state.engine_error.is_some(),
+    ) {
         return;
     }
     ui.update(cx, |ui, _| {
@@ -1986,16 +2063,7 @@ fn load_engine(
         ui.engine_error = None;
     });
     app.video_engine.stop(Some(window));
-    let selected = select_video_format_for_quality(&streams.formats, &quality);
-    if let Some(format) = selected
-        && stream_endpoint(
-            &app.store.local_base_url,
-            id,
-            &app.store.api_token,
-            format.itag,
-        )
-        .is_none()
-    {
+    if itag.is_some() && !proxy_available {
         ui.update(cx, |ui, _| {
             ui.engine_error = Some(
                 app.store
@@ -2013,7 +2081,7 @@ fn load_engine(
         &app.store.local_base_url,
         &app.store.api_token,
         position,
-        &quality,
+        quality,
         None,
     );
     ui.update(cx, |ui, _| {
@@ -2449,20 +2517,21 @@ fn toggle_mute(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
 }
 
 fn set_caption(app: &mut UltraFastApp, language: Option<String>, cx: &mut Context<UltraFastApp>) {
+    app.store.cinema_caption_generation = app.store.cinema_caption_generation.wrapping_add(1);
+    let generation = app.store.cinema_caption_generation;
     app.store.cinema_caption_lang.clone_from(&language);
     app.store.cinema_caption_vtt = None;
     app.video_engine.set_caption_vtt(None);
+    cx.notify();
     let (Some(id), Some(language)) = (current_id(app), language) else {
-        cx.notify();
         return;
     };
-    let requested = language.clone();
     watch_result(
         app,
         id,
         move |backend, id| async move { backend.youtube_captions(id, Some(language)).await },
         move |app, result, _| {
-            if app.store.cinema_caption_lang.as_ref() != Some(&requested) {
+            if app.store.cinema_caption_generation != generation {
                 return;
             }
             match result {
@@ -2471,7 +2540,6 @@ fn set_caption(app: &mut UltraFastApp, language: Option<String>, cx: &mut Contex
                     app.store.cinema_caption_vtt = Some(vtt);
                 }
                 Err(error) => {
-                    app.store.cinema_caption_lang = None;
                     app.store.toast("error", error.to_string());
                 }
             }
@@ -2745,6 +2813,7 @@ fn controls(
                 .label(store.t("Retry video", "動画を再試行"))
                 .on_click(cx.listener(move |app, _, window, cx| {
                     ensure_stopped(app, &state, window, cx);
+                    app.video_engine.retry_decoder_discovery();
                     state.update(cx, |ui, _| {
                         ui.engine_error = None;
                         ui.streams_error = None;
@@ -3309,16 +3378,17 @@ fn scrub_bar(
                     }
                     // A drag keeps following the pointer after it leaves the thin bar.
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                        if phase != gpui::DispatchPhase::Bubble
-                            || event.pressed_button != Some(MouseButton::Left)
-                        {
+                        if phase != gpui::DispatchPhase::Bubble {
                             return;
                         }
                         let hover = ((event.position.x - bounds.origin.x) / bounds.size.width)
                             .clamp(0.0, 1.0);
                         let _ = view.update(cx, |app, cx| {
                             if app.store.scrub_dragging {
-                                app.store.scrub_hover_ratio = Some(hover);
+                                app.store.scrub_dragging =
+                                    event.pressed_button == Some(MouseButton::Left);
+                                app.store.scrub_hover_ratio =
+                                    app.store.scrub_dragging.then_some(hover);
                                 cx.notify();
                             }
                         });
@@ -3697,7 +3767,35 @@ fn views_label(locale: crate::i18n::Locale, text: &str) -> String {
 
 #[cfg(test)]
 mod watch_view_tests {
-    use super::{ENGINE_MESSAGES_JA, chapter_at, engine_message, published_label, views_label};
+    use super::{
+        ENGINE_MESSAGES_JA, EngineLoadKey, VideoBackendKind, chapter_at, engine_message,
+        published_label, views_label,
+    };
+
+    #[test]
+    fn a_synchronous_startup_failure_waits_for_retry_or_changed_inputs() {
+        let failed = EngineLoadKey {
+            video_id: "video".into(),
+            quality: "auto".into(),
+            itag: Some(137),
+            proxy_available: true,
+            decoder: VideoBackendKind::Stub,
+        };
+        assert!(failed.needs_load(None, false, false));
+        for _ in 0..5 {
+            assert!(!failed.needs_load(Some(&failed), false, true));
+        }
+        let changed = EngineLoadKey {
+            video_id: failed.video_id.clone(),
+            quality: failed.quality.clone(),
+            decoder: VideoBackendKind::FfmpegNative,
+            ..failed
+        };
+        assert!(changed.needs_load(Some(&failed), false, true));
+        assert!(!changed.needs_load(Some(&failed), true, false));
+        assert!(failed.needs_load(None, false, true));
+        assert!(failed.needs_load(Some(&failed), false, false));
+    }
     use crate::i18n::Locale;
     use rytm_core::Chapter;
 

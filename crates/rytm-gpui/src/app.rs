@@ -536,6 +536,35 @@ enum Modifier {
     Control,
 }
 
+pub(crate) fn shortcut_label(keys: &'static str) -> gpui::SharedString {
+    if cfg!(target_os = "macos") && keys.contains("Ctrl+") {
+        keys.replace("Ctrl+", "Cmd+").into()
+    } else {
+        keys.into()
+    }
+}
+
+fn primary_modifier(mods: gpui::Modifiers, macos: bool) -> bool {
+    !mods.alt
+        && !mods.function
+        && ((mods.control && !mods.platform) || (macos && mods.platform && !mods.control))
+}
+
+fn command_toggle(key: &str, shift: bool, cinema: bool, held: bool) -> Option<ControlAction> {
+    if held {
+        return None;
+    }
+    if !shift && key.eq_ignore_ascii_case("k") {
+        Some(ControlAction::Toggle(Overlay::Palette))
+    } else if !shift && key.eq_ignore_ascii_case("j") {
+        Some(ControlAction::Toggle(Overlay::Copilot))
+    } else if shift && cinema && key.eq_ignore_ascii_case("l") {
+        Some(ControlAction::ToggleTalkTranslate)
+    } else {
+        None
+    }
+}
+
 pub static SHORTCUTS: &[Shortcut] = &[
     Shortcut::new(
         "M",
@@ -756,6 +785,15 @@ impl UltraFastApp {
         !(self.store.fullscreen
             || self.store.focus_mode
             || (self.watching_video() && self.store.cinema_theater))
+    }
+
+    pub(crate) fn content_width(&self, window: &Window) -> f32 {
+        let width = f32::from(window.viewport_size().width);
+        if self.show_sidebar() {
+            width - sidebar::width_for(width)
+        } else {
+            width
+        }
     }
 
     pub(crate) fn is_effectively_visible(&self) -> bool {
@@ -1217,7 +1255,7 @@ impl UltraFastApp {
         self.run_backend_with_err(operation, complete, |_, _| {}, cx);
     }
 
-    fn run_backend_with_err<F, Fut, T>(
+    pub(crate) fn run_backend_with_err<F, Fut, T>(
         &self,
         operation: F,
         complete: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
@@ -1718,8 +1756,10 @@ impl UltraFastApp {
             }
             return;
         }
-        if mods.control && !mods.alt && !mods.shift && !mods.platform {
-            if key.key == "f"
+        let primary = primary_modifier(mods, cfg!(target_os = "macos"));
+        if primary {
+            if !mods.shift
+                && key.key.eq_ignore_ascii_case("f")
                 && !self.store.mini_mode
                 && matches!(self.overlay(), None | Some(Overlay::Queue))
                 && (!input_focused || views::stage::queue_visible(&self.store, window))
@@ -1736,28 +1776,13 @@ impl UltraFastApp {
                 cx.stop_propagation();
                 return;
             }
-            if key.key == "k" {
-                self.dispatch(ControlAction::Toggle(Overlay::Palette), window, cx);
+            let cinema =
+                self.store.axis == AppAxis::YouTube && self.store.yt_view == YtView::Cinema;
+            if let Some(action) = command_toggle(&key.key, mods.shift, cinema, event.is_held) {
+                self.dispatch(action, window, cx);
                 cx.stop_propagation();
                 return;
             }
-            if key.key == "j" {
-                self.dispatch(ControlAction::Toggle(Overlay::Copilot), window, cx);
-                cx.stop_propagation();
-                return;
-            }
-        }
-        if mods.control
-            && mods.shift
-            && !mods.alt
-            && !mods.platform
-            && key.key.eq_ignore_ascii_case("l")
-            && self.store.axis == AppAxis::YouTube
-            && self.store.yt_view == YtView::Cinema
-        {
-            self.dispatch(ControlAction::ToggleTalkTranslate, window, cx);
-            cx.stop_propagation();
-            return;
         }
 
         if input_focused
@@ -1770,10 +1795,10 @@ impl UltraFastApp {
         {
             return;
         }
-        if mods.alt || mods.platform || mods.function {
+        if mods.alt || (mods.platform && !primary) || mods.function {
             return;
         }
-        if mods.control && mods.shift {
+        if primary && mods.shift {
             if key.key.eq_ignore_ascii_case("c") && self.overlay().is_none() {
                 if !event.is_held {
                     self.copy_playback_link(cx);
@@ -1795,14 +1820,14 @@ impl UltraFastApp {
             }
             return;
         }
-        let (key_name, modifier) = if key.key_char.as_deref() == Some("?") && !mods.control {
+        let (key_name, modifier) = if key.key_char.as_deref() == Some("?") && !primary {
             ("?", Modifier::None)
         } else {
             (
                 key.key.as_str(),
                 if mods.shift {
                     Modifier::Shift
-                } else if mods.control {
+                } else if primary {
                     Modifier::Control
                 } else {
                     Modifier::None
@@ -2826,6 +2851,44 @@ fn resolve_click_control(
 #[cfg(test)]
 mod tests {
     use super::{LruBudget, decode_wallpaper_render_image};
+
+    #[test]
+    fn command_keys_respect_the_os_input_modifiers_and_do_not_toggle_on_repeat() {
+        use super::{ControlAction, Overlay, command_toggle, primary_modifier};
+        use gpui::Modifiers;
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert!(primary_modifier(cmd, true));
+        assert!(!primary_modifier(cmd, false));
+        for mac in [true, false] {
+            assert!(primary_modifier(ctrl, mac));
+            assert!(!primary_modifier(Modifiers { alt: true, ..ctrl }, mac));
+            assert!(!primary_modifier(
+                Modifiers {
+                    platform: true,
+                    ..ctrl
+                },
+                mac
+            ));
+            assert!(!primary_modifier(Modifiers::default(), mac));
+        }
+        for (key, shift, action) in [
+            ("k", false, ControlAction::Toggle(Overlay::Palette)),
+            ("j", false, ControlAction::Toggle(Overlay::Copilot)),
+            ("L", true, ControlAction::ToggleTalkTranslate),
+        ] {
+            assert_eq!(command_toggle(key, shift, true, false), Some(action));
+            assert_eq!(command_toggle(key, shift, true, true), None);
+        }
+        assert_eq!(command_toggle("l", true, false, false), None);
+        assert_eq!(command_toggle("l", false, true, false), None);
+    }
 
     #[test]
     fn timestamp_link_follows_the_playing_media_and_never_exposes_local_paths() {

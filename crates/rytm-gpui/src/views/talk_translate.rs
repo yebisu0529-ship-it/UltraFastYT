@@ -14,8 +14,8 @@ use gpui_component::{
     spinner::Spinner,
 };
 use rytm_core::{
-    AppConfig, CaptionParagraph, PLAMO_CREDIT_LINE, TalkTranslateRequest, TalkTranslateStatus,
-    format_talk_export, group_vtt_into_paragraphs,
+    AppConfig, CaptionParagraph, PLAMO_CREDIT_LINE, TalkTranslateConfig, TalkTranslateRequest,
+    TalkTranslateResponse, TalkTranslateStatus, format_talk_export, group_vtt_into_paragraphs,
 };
 
 use crate::{
@@ -26,22 +26,173 @@ use crate::{
 
 type AppCx<'a> = Context<'a, UltraFastApp>;
 
+#[derive(Clone, PartialEq, Eq)]
+struct CaptionSelection {
+    video_id: String,
+    language: Option<String>,
+    generation: u64,
+}
+
+impl CaptionSelection {
+    fn matches(&self, app: &UltraFastApp) -> bool {
+        app.store
+            .playback
+            .current_video
+            .as_ref()
+            .is_some_and(|video| video.id == self.video_id)
+            && app.store.cinema_caption_lang == self.language
+            && app.store.cinema_caption_generation == self.generation
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TranslationSettings {
+    endpoint: String,
+    target_lang: String,
+    easy_japanese: bool,
+    generation: u64,
+}
+
+impl TranslationSettings {
+    fn new(config: &TalkTranslateConfig, generation: u64) -> Self {
+        Self {
+            endpoint: config.endpoint.clone(),
+            target_lang: config.target_lang.clone(),
+            easy_japanese: config.easy_japanese,
+            generation,
+        }
+    }
+
+    fn current(app: &UltraFastApp) -> Self {
+        Self::new(
+            &app.store.config.talk_translate,
+            app.store.talk_translate_generation,
+        )
+    }
+}
+
 #[derive(Default)]
 struct TalkTranslateState {
-    video_id: Option<String>,
+    caption_selection: Option<CaptionSelection>,
+    translation_settings: Option<TranslationSettings>,
+    translation_generation: u64,
     paragraphs: Vec<CaptionParagraph>,
-    translations: HashMap<(usize, bool), Vec<String>>,
-    in_flight: HashSet<(usize, bool)>,
-    errors: HashMap<(usize, bool), String>,
+    translations: HashMap<usize, Vec<String>>,
+    in_flight: HashSet<usize>,
+    errors: HashMap<usize, String>,
     expanded_orig: HashSet<usize>,
     status: Option<TalkTranslateStatus>,
+    status_generation: u64,
     status_checked_at: Option<Instant>,
     status_loading: bool,
+    status_error: Option<String>,
     starting: bool,
     captions_loading: bool,
     captions_error: Option<String>,
     scroll: ScrollHandle,
     last_translated_count: usize,
+}
+
+impl TalkTranslateState {
+    fn invalidate_translations(&mut self) {
+        self.translation_generation = self.translation_generation.wrapping_add(1);
+        self.translations.clear();
+        self.in_flight.clear();
+        self.errors.clear();
+        self.last_translated_count = 0;
+    }
+
+    fn set_translation_settings(&mut self, settings: TranslationSettings) {
+        if self.translation_settings.as_ref() == Some(&settings) {
+            return;
+        }
+        if self
+            .translation_settings
+            .as_ref()
+            .is_some_and(|previous| previous.endpoint != settings.endpoint)
+        {
+            self.status_generation = self.status_generation.wrapping_add(1);
+            self.status = None;
+            self.status_checked_at = None;
+            self.status_loading = false;
+            self.status_error = None;
+            self.starting = false;
+        }
+        self.translation_settings = Some(settings);
+        self.invalidate_translations();
+    }
+
+    fn begin_captions(&mut self, selection: CaptionSelection) {
+        self.caption_selection = Some(selection);
+        self.invalidate_translations();
+        self.paragraphs.clear();
+        self.expanded_orig.clear();
+        self.captions_error = None;
+        self.captions_loading = true;
+    }
+
+    fn finish_captions(&mut self, selection: &CaptionSelection, outcome: Result<&str, String>) {
+        if self.caption_selection.as_ref() != Some(selection) {
+            return;
+        }
+        self.captions_loading = false;
+        match outcome {
+            Ok(vtt) => {
+                self.paragraphs = group_vtt_into_paragraphs(vtt);
+                if self.paragraphs.is_empty() {
+                    self.captions_error = Some("No caption cues found for this video.".into());
+                }
+            }
+            Err(error) => self.captions_error = Some(error),
+        }
+    }
+
+    fn finish_translation(
+        &mut self,
+        generation: u64,
+        index: usize,
+        outcome: Result<TalkTranslateResponse, String>,
+    ) {
+        if self.translation_generation != generation || !self.in_flight.remove(&index) {
+            return;
+        }
+        match outcome {
+            Ok(response) => {
+                let bubbles = if response.bubbles.is_empty() {
+                    vec![response.translated]
+                } else {
+                    response.bubbles
+                };
+                self.translations.insert(index, bubbles);
+            }
+            Err(error) => {
+                self.errors.insert(index, error);
+            }
+        }
+    }
+
+    fn status_refresh_due(&self) -> bool {
+        !self.starting
+            && !self.status_loading
+            && self.status_error.is_none()
+            && self
+                .status_checked_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+    }
+
+    fn finish_status_refresh(&mut self, outcome: Result<TalkTranslateStatus, String>) {
+        self.status_loading = false;
+        self.status_checked_at = Some(Instant::now());
+        match outcome {
+            Ok(status) => self.status = Some(status),
+            Err(error) => self.status_error = Some(error),
+        }
+    }
+
+    fn retry_status_refresh(&mut self) {
+        self.status_error = None;
+        self.status_checked_at = None;
+    }
 }
 
 fn format_mm_ss(ms: u64) -> String {
@@ -60,37 +211,41 @@ fn update_talk_config(
     super::settings::change_config(app, cx, move |config| config.talk_translate = next);
 }
 
-fn trigger_status_refresh(
-    app: &UltraFastApp,
-    ui: &Entity<TalkTranslateState>,
-    cx: &mut AppCx<'_>,
-) {
-    let stale = {
-        let st = ui.read(cx);
-        !st.status_loading
-            && st
-                .status_checked_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
-    };
-    if !stale {
+fn trigger_status_refresh(app: &UltraFastApp, ui: &Entity<TalkTranslateState>, cx: &mut AppCx<'_>) {
+    if !ui.read(cx).status_refresh_due() {
         return;
     }
-    ui.update(cx, |st, _| {
+    let generation = ui.update(cx, |st, _| {
         st.status_loading = true;
+        st.status_generation
     });
+    let endpoint = app.store.config.talk_translate.endpoint.clone();
     let state = ui.downgrade();
-    app.run_backend(
-        |backend| async move { backend.youtube_talk_translate_status().await },
-        move |_, status, cx| {
+    let job = app.store.spawn_backend(|backend| async move {
+        backend
+            .youtube_talk_translate_status()
+            .await
+            .map_err(|error| error.to_string())
+    });
+    cx.spawn(async move |view, cx| {
+        let outcome = job
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        let _ = view.update(cx, |app, cx| {
+            if app.store.config.talk_translate.endpoint != endpoint {
+                return;
+            }
             let _ = state.update(cx, |st, cx| {
-                st.status = Some(status);
-                st.status_checked_at = Some(Instant::now());
-                st.status_loading = false;
-                cx.notify();
+                if st.status_generation == generation {
+                    st.finish_status_refresh(outcome);
+                    cx.notify();
+                }
             });
-        },
-        cx,
-    );
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 fn ensure_captions_loaded(
@@ -99,51 +254,44 @@ fn ensure_captions_loaded(
     video_id: &str,
     cx: &mut AppCx<'_>,
 ) {
-    let needs_load = ui.read(cx).video_id.as_deref() != Some(video_id);
-    if !needs_load {
+    let selection = CaptionSelection {
+        video_id: video_id.to_owned(),
+        language: app.store.cinema_caption_lang.clone(),
+        generation: app.store.cinema_caption_generation,
+    };
+    if ui.read(cx).caption_selection.as_ref() == Some(&selection) {
         return;
     }
-    let existing_vtt = app.store.cinema_caption_vtt.clone();
     ui.update(cx, |st, _| {
-        st.video_id = Some(video_id.to_owned());
-        st.paragraphs.clear();
-        st.translations.clear();
-        st.in_flight.clear();
-        st.errors.clear();
-        st.expanded_orig.clear();
-        st.captions_error = None;
-        st.last_translated_count = 0;
-        if let Some(vtt) = existing_vtt.as_deref().filter(|v| !v.trim().is_empty()) {
-            st.paragraphs = group_vtt_into_paragraphs(vtt);
-            st.captions_loading = false;
-        } else {
-            st.captions_loading = true;
+        st.begin_captions(selection.clone());
+        if let Some(vtt) = app
+            .store
+            .cinema_caption_vtt
+            .as_ref()
+            .filter(|vtt| !vtt.trim().is_empty())
+        {
+            st.finish_captions(&selection, Ok(vtt));
         }
     });
     if !ui.read(cx).captions_loading {
         return;
     }
     let state = ui.downgrade();
-    let vid = video_id.to_owned();
+    let vid = selection.video_id.clone();
+    let language = selection.language.clone();
     app.run_backend(
         move |backend| async move {
             Ok(backend
-                .youtube_captions(vid, None)
+                .youtube_captions(vid, language)
                 .await
                 .map_err(|e| e.to_string()))
         },
-        move |_, outcome, cx| {
+        move |app, outcome, cx| {
+            if !selection.matches(app) {
+                return;
+            }
             let _ = state.update(cx, |st, cx| {
-                st.captions_loading = false;
-                match outcome {
-                    Ok(vtt) => {
-                        st.paragraphs = group_vtt_into_paragraphs(&vtt);
-                        if st.paragraphs.is_empty() {
-                            st.captions_error = Some("No caption cues found for this video.".into());
-                        }
-                    }
-                    Err(err) => st.captions_error = Some(err),
-                }
+                st.finish_captions(&selection, outcome.as_deref().map_err(Clone::clone));
                 cx.notify();
             });
         },
@@ -157,8 +305,14 @@ fn schedule_translations(
     position_ms: u64,
     cx: &mut AppCx<'_>,
 ) {
-    let easy_jp = app.store.config.talk_translate.easy_japanese;
-    let target_lang = app.store.config.talk_translate.target_lang.clone();
+    let state = ui.read(cx);
+    let (Some(selection), Some(settings)) = (&state.caption_selection, &state.translation_settings)
+    else {
+        return;
+    };
+    let selection = selection.clone();
+    let settings = settings.clone();
+    let generation = state.translation_generation;
     let jobs: Vec<(usize, String)> = ui.update(cx, |st, _| {
         if !st.status.as_ref().is_some_and(|s| s.running) || st.paragraphs.is_empty() {
             return Vec::new();
@@ -172,17 +326,16 @@ fn schedule_translations(
         let end_idx = (active_idx + 2).min(st.paragraphs.len().saturating_sub(1));
         let mut out = Vec::new();
         for idx in start_idx..=end_idx {
-            if st.in_flight.len() + out.len() >= 2 {
+            if st.in_flight.len() >= 2 {
                 break;
             }
-            let key = (idx, easy_jp);
-            if st.translations.contains_key(&key)
-                || st.in_flight.contains(&key)
-                || st.errors.contains_key(&key)
+            if st.translations.contains_key(&idx)
+                || st.in_flight.contains(&idx)
+                || st.errors.contains_key(&idx)
             {
                 continue;
             }
-            st.in_flight.insert(key);
+            st.in_flight.insert(idx);
             out.push((idx, st.paragraphs[idx].text.clone()));
         }
         out
@@ -190,37 +343,30 @@ fn schedule_translations(
 
     for (idx, text) in jobs {
         let state = ui.downgrade();
-        let target = target_lang.clone();
+        let selection = selection.clone();
+        let settings = settings.clone();
+        let request = TalkTranslateRequest {
+            text,
+            source_lang: Some("auto".to_string()),
+            target_lang: Some(settings.target_lang.clone()),
+            easy_japanese: settings.easy_japanese,
+            endpoint: Some(settings.endpoint.clone()),
+        };
         app.run_backend(
             move |backend| async move {
                 Ok(backend
-                    .youtube_talk_translate(TalkTranslateRequest {
-                        text,
-                        source_lang: Some("auto".to_string()),
-                        target_lang: Some(target),
-                        easy_japanese: easy_jp,
-                        endpoint: None,
-                    })
+                    .youtube_talk_translate(request)
                     .await
                     .map_err(|e| e.to_string()))
             },
-            move |_, outcome, cx| {
+            move |app, outcome, cx| {
+                if !selection.matches(app)
+                    || settings.generation != app.store.talk_translate_generation
+                {
+                    return;
+                }
                 let _ = state.update(cx, |st, cx| {
-                    let key = (idx, easy_jp);
-                    st.in_flight.remove(&key);
-                    match outcome {
-                        Ok(res) => {
-                            let bubbles = if res.bubbles.is_empty() {
-                                vec![res.translated]
-                            } else {
-                                res.bubbles
-                            };
-                            st.translations.insert(key, bubbles);
-                        }
-                        Err(err) => {
-                            st.errors.insert(key, err);
-                        }
-                    }
+                    st.finish_translation(generation, idx, outcome);
                     cx.notify();
                 });
             },
@@ -239,6 +385,9 @@ pub(crate) fn render(
     let ui = window.use_keyed_state("youtube-talk-translate-state", cx, |_, _| {
         TalkTranslateState::default()
     });
+    ui.update(cx, |st, _| {
+        st.set_translation_settings(TranslationSettings::current(app));
+    });
     trigger_status_refresh(app, &ui, cx);
     ensure_captions_loaded(app, &ui, video_id, cx);
     schedule_translations(app, &ui, position_ms, cx);
@@ -256,9 +405,12 @@ pub(crate) fn render(
 
     let st = ui.read(cx);
     let status = st.status.as_ref();
+    let initial_status_loading = st.status_loading && status.is_none();
     let installed = status.is_some_and(|s| s.installed);
     let running = status.is_some_and(|s| s.running);
     let starting = st.starting;
+    let status_loading = st.status_loading;
+    let status_error = st.status_error.clone();
     let captions_loading = st.captions_loading;
     let captions_error = st.captions_error.clone();
     let paragraphs = st.paragraphs.clone();
@@ -272,7 +424,7 @@ pub(crate) fn render(
 
     let translated_count = paragraphs
         .iter()
-        .filter(|p| translations.contains_key(&(p.index, easy_jp)))
+        .filter(|p| translations.contains_key(&p.index))
         .count();
     let scroll = ui.update(cx, |state, _| {
         if state.last_translated_count != translated_count {
@@ -285,11 +437,14 @@ pub(crate) fn render(
     });
 
     let start_ui = ui.clone();
+    let status_retry_ui = ui.clone();
+    let caption_retry_ui = ui.clone();
+    let settings_ui = ui.clone();
     let copy_items: Vec<(u64, String)> = paragraphs
         .iter()
         .filter_map(|p| {
             translations
-                .get(&(p.index, easy_jp))
+                .get(&p.index)
                 .map(|b| (p.start_ms, b.join(" ")))
         })
         .collect();
@@ -347,20 +502,48 @@ pub(crate) fn render(
                 .flex_wrap()
                 .items_center()
                 .gap_1()
+                .when_some(status_error, |bar, error| {
+                    bar.child(div().text_xs().text_color(muted_fg).child(error))
+                        .child(
+                            Button::new("talk-retry-status")
+                                .xsmall()
+                                .label(app.store.t("Retry status check", "状態確認を再試行"))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    status_retry_ui.update(cx, |st, _| st.retry_status_refresh());
+                                    trigger_status_refresh(app, &status_retry_ui, cx);
+                                    cx.notify();
+                                })),
+                        )
+                })
+                .when(captions_error.is_some(), |bar| {
+                    bar.child(
+                        Button::new("talk-retry-captions")
+                            .xsmall()
+                            .label(app.store.t("Retry captions", "字幕を再試行"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                caption_retry_ui.update(cx, |st, _| st.caption_selection = None);
+                                cx.notify();
+                            })),
+                    )
+                })
                 .when(installed && !running, |bar| {
                     let s_ui = start_ui.clone();
                     bar.child(
                         Button::new("talk-start-plamo")
                             .xsmall()
                             .primary()
-                            .disabled(starting)
+                            .disabled(starting || status_loading)
                             .label(if starting {
                                 app.store.t("Starting…", "起動中…")
                             } else {
                                 app.store.t("Start PLaMo", "PLaMo起動")
                             })
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                s_ui.update(cx, |s, _| s.starting = true);
+                                let generation = s_ui.update(cx, |st, _| {
+                                    st.starting = true;
+                                    st.status_generation
+                                });
+                                let endpoint = app.store.config.talk_translate.endpoint.clone();
                                 let weak = s_ui.downgrade();
                                 app.run_backend(
                                     |backend| async move {
@@ -370,7 +553,13 @@ pub(crate) fn render(
                                             .map_err(|e| e.to_string()))
                                     },
                                     move |app, res, cx| {
+                                        if app.store.config.talk_translate.endpoint != endpoint {
+                                            return;
+                                        }
                                         let _ = weak.update(cx, |s, cx| {
+                                            if s.status_generation != generation {
+                                                return;
+                                            }
                                             s.starting = false;
                                             s.status_checked_at = Some(Instant::now());
                                             match res {
@@ -390,9 +579,14 @@ pub(crate) fn render(
                         .xsmall()
                         .selected(easy_jp)
                         .label(app.store.t("Easy JP", "やさしい"))
-                        .on_click(cx.listener(|app, _, _, cx| {
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.store.talk_translate_generation =
+                                app.store.talk_translate_generation.wrapping_add(1);
                             update_talk_config(app, cx, |c| {
                                 c.talk_translate.easy_japanese = !c.talk_translate.easy_japanese;
+                            });
+                            settings_ui.update(cx, |st, _| {
+                                st.set_translation_settings(TranslationSettings::current(app));
                             });
                         })),
                 )
@@ -435,10 +629,8 @@ pub(crate) fn render(
                         .label(app.store.t("Clear", "消去"))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             clear_ui.update(cx, |s, cx| {
-                                s.translations.clear();
-                                s.errors.clear();
+                                s.invalidate_translations();
                                 s.expanded_orig.clear();
-                                s.last_translated_count = 0;
                                 cx.notify();
                             });
                         })),
@@ -466,6 +658,20 @@ pub(crate) fn render(
                 .text_color(muted_fg)
                 .child(Spinner::new().small())
                 .child(app.store.t("Loading video captions…", "動画の字幕を読み込み中…")),
+        );
+    } else if initial_status_loading {
+        feed = feed.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(Spinner::new().small())
+                .child(
+                    app.store
+                        .t("Checking PLaMo status…", "PLaMoの状態を確認中…"),
+                ),
         );
     } else if !running {
         let msg = if installed {
@@ -509,7 +715,7 @@ pub(crate) fn render(
         );
     } else {
         for p in &paragraphs {
-            let key = (p.index, easy_jp);
+            let key = p.index;
             let bubbles = translations.get(&key);
             let err = errors.get(&key);
             let is_active = position_ms >= p.start_ms && position_ms <= p.end_ms;
@@ -624,4 +830,95 @@ pub(crate) fn render(
         .child(header)
         .child(feed)
         .child(footer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_status_failure_ends_loading_and_can_be_retried() {
+        let mut state = TalkTranslateState {
+            status_loading: true,
+            ..Default::default()
+        };
+        state.finish_status_refresh(Err("backend unavailable".into()));
+        assert!(!state.status_loading);
+        assert_eq!(state.status_error.as_deref(), Some("backend unavailable"));
+        assert!(!state.status_refresh_due());
+
+        state.retry_status_refresh();
+        assert!(state.status_refresh_due());
+        let status = TalkTranslateStatus {
+            installed: true,
+            running: true,
+            managed_by_app: true,
+            endpoint: "http://127.0.0.1:17860".into(),
+            model_name: None,
+            engine_label: "PLaMo".into(),
+            credit: String::new(),
+            error: None,
+        };
+        state.finish_status_refresh(Ok(status));
+        assert!(state.status.as_ref().unwrap().running);
+        assert!(state.status_error.is_none());
+    }
+
+    #[test]
+    fn late_captions_cannot_replace_the_selected_track_after_switching_back() {
+        let first = CaptionSelection {
+            video_id: "first".into(),
+            language: Some("en".into()),
+            generation: 1,
+        };
+        let selected = CaptionSelection {
+            generation: 3,
+            ..first.clone()
+        };
+        let mut state = TalkTranslateState::default();
+        state.begin_captions(first.clone());
+        state.begin_captions(CaptionSelection {
+            video_id: "other".into(),
+            language: Some("ja".into()),
+            generation: 2,
+        });
+        state.begin_captions(selected.clone());
+        state.finish_captions(&first, Err("old request failed".into()));
+        assert!(state.captions_loading);
+        assert!(state.captions_error.is_none());
+
+        state.finish_captions(
+            &selected,
+            Ok("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nSelected track\n"),
+        );
+        assert!(!state.captions_loading);
+        assert_eq!(state.paragraphs[0].text, "Selected track");
+    }
+
+    #[test]
+    fn late_translations_leave_current_jobs_and_results_intact() {
+        let mut state = TalkTranslateState::default();
+        let config = TalkTranslateConfig::default();
+        state.set_translation_settings(TranslationSettings::new(&config, 1));
+        let old_generation = state.translation_generation;
+        state.in_flight.insert(0);
+
+        state.set_translation_settings(TranslationSettings::new(&config, 3));
+        let generation = state.translation_generation;
+        state.in_flight.insert(0);
+        state.finish_translation(old_generation, 0, Err("old error".into()));
+        assert!(state.in_flight.contains(&0));
+        assert!(state.errors.is_empty());
+        let response = TalkTranslateResponse {
+            ok: true,
+            translated: "current".into(),
+            bubbles: Vec::new(),
+            source_text: String::new(),
+            engine: String::new(),
+            credit: String::new(),
+        };
+        state.finish_translation(generation, 0, Ok(response));
+        assert_eq!(state.translations.get(&0).unwrap(), &["current"]);
+        assert!(state.in_flight.is_empty());
+    }
 }

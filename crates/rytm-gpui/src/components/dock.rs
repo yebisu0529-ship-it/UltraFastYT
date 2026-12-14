@@ -4,13 +4,14 @@ use gpui::{
     Anchor, Background, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, PaintQuad, ParentElement, Pixels, StatefulInteractiveElement, Styled,
-    StyledImage, Window, anchored, canvas, deferred, div, fill, img, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder as _, px, relative, rgb, size,
+    StyledImage, Subscription, Window, anchored, canvas, deferred, div, fill, img,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, relative, rgb,
+    size,
 };
 use gpui_component::tooltip::Tooltip;
 use rytm_core::{
-    AppAxis, GlassMode, PlaybackSnapshot, PlaybackStatus, RepeatMode, SponsorSegment, Track,
-    WaveformFxMode, WaveformSectionKind,
+    AppAxis, GlassMode, PlaybackSnapshot, PlaybackStatus, RepeatMode, SleepTimerStatus,
+    SponsorSegment, Track, WaveformFxMode, WaveformSectionKind,
 };
 use rytm_server::EnqueueRequest;
 
@@ -23,6 +24,7 @@ use crate::{
     icons::{IconName, icon},
     state::{IndexedWaveform, MusicView, PlaybackCommand},
     theme::{RytmThemePalette, control_fills, glow, mix_accent, selected_fill},
+    views::library,
 };
 
 pub(crate) fn next_queued_track(pb: &PlaybackSnapshot) -> Option<&Track> {
@@ -141,10 +143,54 @@ const MAX_SCRUB_BARS: usize = 140;
 const CLIMAX_MAGNET_PX: f32 = 6.0;
 const DROP_APPROACH_WINDOW_MS: u64 = 15_000;
 
-#[derive(Default)]
 struct DockScrubState {
     canvas_w: f32,
     alt_held: bool,
+    _activation: Subscription,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DockLayout {
+    Stacked,
+    Compact,
+    Navigation,
+    Full,
+    Wide,
+}
+
+impl DockLayout {
+    fn for_width(width: f32) -> Self {
+        if width < 640.0 {
+            Self::Stacked
+        } else if width < 760.0 {
+            Self::Compact
+        } else if width < 920.0 {
+            Self::Navigation
+        } else if width < 1060.0 {
+            Self::Full
+        } else {
+            Self::Wide
+        }
+    }
+}
+
+fn sleep_option_selected(status: &SleepTimerStatus, mode: &str, minutes: Option<u32>) -> bool {
+    if !status.active {
+        return mode == "off";
+    }
+    match status.mode.as_str() {
+        "minutes" | "duration" | "countdown" => {
+            mode == "minutes" && minutes.is_some() && minutes == status.minutes
+        }
+        "end_of_track" => mode == "end_of_track",
+        _ => false,
+    }
+}
+
+fn cancel_scrub(app: &mut UltraFastApp) -> bool {
+    let dragging = std::mem::take(&mut app.store.scrub_dragging);
+    let preview = app.store.scrub_hover_ratio.take();
+    dragging || preview.is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -845,18 +891,25 @@ fn render_scrub_canvas(
             let hb_move = hitbox.clone();
             let st_move = scrub_state_for_paint.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || w <= 1.0 {
+                if phase != DispatchPhase::Capture {
                     return;
                 }
-                let x_px: f32 = (event.position.x - bounds.origin.x).into();
-                let ratio = (x_px / w).clamp(0.0, 1.0);
                 let is_over = window.is_window_hovered() && hb_move.is_hovered(window);
                 let alt = event.modifiers.alt;
                 let _ = e_move.update(cx, |app, cx| {
-                    if app.store.scrub_dragging && event.pressed_button != Some(MouseButton::Left) {
-                        app.store.scrub_dragging = false;
+                    if !window.is_window_active()
+                        || w <= 1.0
+                        || (app.store.scrub_dragging
+                            && event.pressed_button != Some(MouseButton::Left))
+                    {
+                        if cancel_scrub(app) {
+                            cx.notify();
+                        }
+                        return;
                     }
                     if app.store.scrub_dragging || is_over {
+                        let x_px: f32 = (event.position.x - bounds.origin.x).into();
+                        let ratio = (x_px / w).clamp(0.0, 1.0);
                         st_move.update(cx, |st, _| {
                             st.canvas_w = w;
                             st.alt_held = alt;
@@ -874,7 +927,15 @@ fn render_scrub_canvas(
             let hb_up = hitbox;
             let st_up = scrub_state_for_paint;
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || w <= 1.0 {
+                if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                    return;
+                }
+                if !window.is_window_active() || w <= 1.0 {
+                    let _ = e_up.update(cx, |app, cx| {
+                        if cancel_scrub(app) {
+                            cx.notify();
+                        }
+                    });
                     return;
                 }
                 let x_px: f32 = (event.position.x - bounds.origin.x).into();
@@ -925,6 +986,32 @@ pub fn render(
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
     let scale = window.scale_factor();
+    let layout = DockLayout::for_width(window.viewport_size().width.into());
+    let stacked = layout == DockLayout::Stacked;
+    let navigation = matches!(
+        layout,
+        DockLayout::Navigation | DockLayout::Full | DockLayout::Wide
+    );
+    let volume_rail = matches!(layout, DockLayout::Full | DockLayout::Wide);
+    if !volume_rail {
+        volume::cancel_drag(cx);
+    }
+    let cover_size = if stacked { 36.0 } else { 48.0 };
+    let owner = cx.weak_entity();
+    let scrub_state = window.use_state(cx, |window, cx| DockScrubState {
+        canvas_w: 0.0,
+        alt_held: false,
+        _activation: cx.observe_window_activation(window, move |_, window, cx| {
+            if !window.is_window_active() {
+                volume::cancel_drag(cx);
+                let _ = owner.update(cx, |app, cx| {
+                    if cancel_scrub(app) {
+                        cx.notify();
+                    }
+                });
+            }
+        }),
+    });
     let palette = current_palette(app);
     let glass_mode = app.store.config.glass_mode;
     let accent = rgb(palette.accent);
@@ -950,17 +1037,24 @@ pub fn render(
         .as_ref()
         .map(|t| t.title.clone())
         .or_else(|| current_video.as_ref().map(|v| v.title.clone()))
-        .unwrap_or_else(|| app.store.tr(Text::NothingPlaying).to_string());
+        .unwrap_or_else(|| {
+            if stacked {
+                app.store.t("Ready", "再生待機中")
+            } else {
+                app.store.tr(Text::NothingPlaying)
+            }
+            .to_string()
+        });
     let media_sub = current_track
         .as_ref()
         .map(|t| t.artist.clone())
         .or_else(|| current_video.as_ref().map(|v| v.channel.clone()))
-        .unwrap_or_else(|| app.store.t("Ready for playback", "再生待機中").to_string());
+        .filter(|subtitle| !subtitle.is_empty());
     let art_url = current_track
         .as_ref()
         .map(|t| t.thumbnail_url.as_str())
         .or_else(|| current_video.as_ref().map(|v| v.thumbnail_url.as_str()))
-        .and_then(|raw| sized_cover_url(raw, 48.0, scale));
+        .and_then(|raw| sized_cover_url(raw, cover_size, scale));
     let next_tooltip =
         next_queued_track(pb).map(|t| format!("{}: {}", app.store.t("Next", "次"), t.title));
     let in_video = current_video.is_some() && (current_track.is_none() || pb.video_mode.is_some());
@@ -983,7 +1077,6 @@ pub fn render(
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = pb.duration_ms;
     let ja = app.store.locale == Locale::Ja;
-    let scrub_state = window.use_state(cx, |_, _| DockScrubState::default());
     let (scrub_canvas_w, scrub_alt_held) = {
         let st = scrub_state.read(cx);
         (st.canvas_w, st.alt_held)
@@ -1034,8 +1127,16 @@ pub fn render(
 
     // LEFT ZONE: 48x48 cover art + title/artist + Like heart + Cinema handoff V
     let left_zone = div()
-        .w(px(280.0))
-        .flex_none()
+        .when(stacked, |zone| zone.flex_1())
+        .when(!stacked, |zone| {
+            let width = match layout {
+                DockLayout::Stacked | DockLayout::Compact => 152.0,
+                DockLayout::Navigation => 184.0,
+                DockLayout::Full => 216.0,
+                DockLayout::Wide => 280.0,
+            };
+            zone.w(px(width)).flex_none()
+        })
         .min_w_0()
         .flex()
         .items_center()
@@ -1044,8 +1145,7 @@ pub fn render(
             div()
                 .id("dock-cover-art")
                 .key_context(SHORTCUT_CONTEXT)
-                .w(px(48.0))
-                .h(px(48.0))
+                .size(px(cover_size))
                 .flex_none()
                 .rounded(px(8.0))
                 .overflow_hidden()
@@ -1089,16 +1189,21 @@ pub fn render(
                         .truncate()
                         .child(media_title),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .truncate()
-                        .child(media_sub),
-                ),
+                .when_some(media_sub, |column, subtitle| {
+                    column.child(
+                        div()
+                            .text_xs()
+                            .text_color(fg_muted)
+                            .truncate()
+                            .child(subtitle),
+                    )
+                }),
         )
         .child({
             let like_track = current_track.clone();
+            let pending = like_track
+                .as_ref()
+                .is_some_and(|track| library::like_pending(&track.id, cx));
             div()
                 .id("dock-like-btn")
                 .key_context(SHORTCUT_CONTEXT)
@@ -1117,29 +1222,16 @@ pub fn render(
                     gpui::transparent_black().into()
                 })
                 .hover(|s| s.bg(bg_hover).text_color(accent))
+                .when(pending, |button| button.opacity(0.65))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let Some(track) = like_track.clone() else {
                         return;
                     };
-                    let tid = track.id.clone();
-                    app.run_backend(
-                        move |backend| async move { backend.toggle_like(track).await },
-                        move |app, liked, _| {
-                            if let Some(cur) = app.store.playback.current_track.as_mut()
-                                && cur.id == tid
-                            {
-                                cur.is_liked = liked;
-                            }
-                            if !liked {
-                                app.store.liked.retain(|t| t.id != tid);
-                            }
-                        },
-                        cx,
-                    );
+                    library::toggle_like(app, track, cx);
                 }))
                 .child(icon(IconName::Heart).size(px(14.0)))
         })
-        .when(yt_enabled, |left| {
+        .when(yt_enabled && navigation, |left| {
             let label = app.store.t("Open video (V)", "動画を開く (V)");
             left.child(
                 div()
@@ -1185,7 +1277,8 @@ pub fn render(
     };
 
     let center_zone = div()
-        .flex_1()
+        .when(stacked, |zone| zone.w_full())
+        .when(!stacked, |zone| zone.flex_1())
         .min_w_0()
         .max_w(px(620.0))
         .flex()
@@ -1436,8 +1529,9 @@ pub fn render(
                 .gap_2()
                 .child(
                     div()
-                        .w(px(42.0))
+                        .min_w(px(42.0))
                         .flex_none()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_right()
                         .text_color(if hover_pos_ms.is_some() {
@@ -1527,8 +1621,9 @@ pub fn render(
                 )
                 .child(
                     div()
-                        .w(px(42.0))
+                        .min_w(px(42.0))
                         .flex_none()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(fg_muted)
                         .child(format_mmss(dur_ms)),
@@ -1873,10 +1968,8 @@ pub fn render(
                                     )
                                     .children(sleep_options.into_iter().map(
                                         |(id, label, mode, mins)| {
-                                            let active = (!sleep_timer.active && mode == "off")
-                                                || (sleep_timer.active
-                                                    && sleep_timer.mode == mode
-                                                    && mins.is_none());
+                                            let active =
+                                                sleep_option_selected(&sleep_timer, mode, mins);
                                             div()
                                                 .id(id)
                                                 .px_2()
@@ -1929,52 +2022,54 @@ pub fn render(
         .gap_1()
         .child(speed_trigger)
         .child(sleep_trigger)
-        .child(
-            div()
-                .id("dock-stage-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(radius_sm)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(if stage_active { accent } else { fg_sec })
-                .bg(if stage_active {
-                    selected_fill(accent, glass_mode, 0.16)
-                } else {
-                    gpui::transparent_black().into()
-                })
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
-                }))
-                .child(icon(IconName::Disc3).size(px(14.0))),
-        )
-        .child(
-            div()
-                .id("dock-eq-btn")
-                .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(radius_sm)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(if eq_active { accent } else { fg_sec })
-                .bg(if eq_active {
-                    selected_fill(accent, glass_mode, 0.16)
-                } else {
-                    gpui::transparent_black().into()
-                })
-                .hover(|s| s.bg(bg_hover).text_color(fg))
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
-                }))
-                .child(icon(IconName::SlidersHorizontal).size(px(14.0))),
-        )
+        .when(navigation, |zone| {
+            zone.child(
+                div()
+                    .id("dock-stage-btn")
+                    .key_context(SHORTCUT_CONTEXT)
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(radius_sm)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(if stage_active { accent } else { fg_sec })
+                    .bg(if stage_active {
+                        selected_fill(accent, glass_mode, 0.16)
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .hover(|s| s.bg(bg_hover).text_color(fg))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
+                    }))
+                    .child(icon(IconName::Disc3).size(px(14.0))),
+            )
+            .child(
+                div()
+                    .id("dock-eq-btn")
+                    .key_context(SHORTCUT_CONTEXT)
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(radius_sm)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(if eq_active { accent } else { fg_sec })
+                    .bg(if eq_active {
+                        selected_fill(accent, glass_mode, 0.16)
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .hover(|s| s.bg(bg_hover).text_color(fg))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
+                    }))
+                    .child(icon(IconName::SlidersHorizontal).size(px(14.0))),
+            )
+        })
         .child(
             div()
                 .id("dock-queue-btn")
@@ -1999,7 +2094,9 @@ pub fn render(
                 }))
                 .child(icon(IconName::ListMusic).size(px(14.0))),
         )
-        .child(div().w(px(1.0)).h(px(18.0)).mx_0p5().bg(border))
+        .when(volume_rail, |zone| {
+            zone.child(div().w(px(1.0)).h(px(18.0)).mx_0p5().bg(border))
+        })
         .child(
             div()
                 .id("dock-mute-btn")
@@ -2022,7 +2119,9 @@ pub fn render(
                 }))
                 .child(icon(vol_icon).size(px(15.0))),
         )
-        .child(render_volume_canvas(app, &palette, cx));
+        .when(volume_rail, |zone| {
+            zone.child(render_volume_canvas(app, &palette, cx))
+        });
 
     let (root_bg, root_edge) = if glass_mode == GlassMode::Off {
         (Background::from(bg_elevated.alpha(0.94)), border)
@@ -2033,21 +2132,37 @@ pub fn render(
         )
     };
 
-    div()
-        .h(px(72.0))
+    let root = div()
         .w_full()
         .flex_none()
-        .px_4()
         .bg(root_bg)
         .border_t_1()
         .border_color(root_edge)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .child(left_zone)
-        .child(center_zone)
-        .child(right_zone)
+        .flex();
+    if stacked {
+        root.flex_col()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(left_zone)
+                    .child(right_zone),
+            )
+            .child(center_zone)
+    } else {
+        root.h(px(72.0))
+            .px_4()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(left_zone)
+            .child(center_zone)
+            .child(right_zone)
+    }
 }
 
 #[cfg(test)]
@@ -2057,11 +2172,55 @@ mod tests {
     };
 
     use super::{
-        MAX_SCRUB_BARS, active_scrub_hover_ratio, loading_sweep_width, play_halo_metrics,
-        resolve_scrub_hover_preview, sample_scrub_bar, scrub_bar_count, snap_climax_seek_ms,
-        thumb_center_x, waveform_bar_height,
+        DockLayout, MAX_SCRUB_BARS, SleepTimerStatus, active_scrub_hover_ratio,
+        loading_sweep_width, play_halo_metrics, resolve_scrub_hover_preview, sample_scrub_bar,
+        scrub_bar_count, sleep_option_selected, snap_climax_seek_ms, thumb_center_x,
+        waveform_bar_height,
     };
     use crate::state::IndexedWaveform;
+
+    #[test]
+    fn dock_adds_navigation_and_the_rail_as_width_allows() {
+        use DockLayout::*;
+
+        for (width, layout) in [
+            (360.0, Stacked),
+            (639.0, Stacked),
+            (640.0, Compact),
+            (720.0, Compact),
+            (760.0, Navigation),
+            (920.0, Full),
+            (1060.0, Wide),
+            (1280.0, Wide),
+        ] {
+            assert_eq!(DockLayout::for_width(width), layout, "{width}px");
+        }
+    }
+
+    #[test]
+    fn the_selected_sleep_preset_does_not_change_with_the_remaining_time() {
+        let mut status = SleepTimerStatus::default();
+        assert!(sleep_option_selected(&status, "off", None));
+        status.active = true;
+        for alias in ["minutes", "duration", "countdown"] {
+            status.mode = alias.into();
+            for selected in [15, 30, 60] {
+                status.minutes = Some(selected);
+                status.remaining_ms = 26_000;
+                for row in [15, 30, 60] {
+                    assert_eq!(
+                        sleep_option_selected(&status, "minutes", Some(row)),
+                        selected == row
+                    );
+                }
+                assert!(!sleep_option_selected(&status, "off", None));
+            }
+        }
+        status.mode = "end_of_track".into();
+        status.minutes = None;
+        assert!(sleep_option_selected(&status, "end_of_track", None));
+        assert!(!sleep_option_selected(&status, "minutes", Some(15)));
+    }
 
     #[test]
     fn up_next_preserves_duplicate_positions_and_shuffle_order() {

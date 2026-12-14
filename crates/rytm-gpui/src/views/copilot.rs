@@ -6,6 +6,7 @@ mod replies;
 use gpui::prelude::FluentBuilder as _;
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -25,7 +26,8 @@ use gpui_component::{
     spinner::Spinner,
     text::TextView,
 };
-use rytm_core::{ApprovePlaylistProposalRequest, PlaylistProposalTarget};
+use rytm_core::{ApprovePlaylistProposalRequest, PlaylistProposalTarget, WsEvent};
+use rytm_server::{BackendError, BackendResult, RytmBackend};
 use serde_json::{Value, json};
 
 use crate::{
@@ -40,9 +42,36 @@ type AppCx<'a> = Context<'a, UltraFastApp>;
 
 const PROVIDERS: &[(&str, &str)] = &[
     ("codex_cli", "Codex CLI"),
-    ("openai_api", "OpenAI"),
+    ("openai_oauth", "OpenAI OAuth"),
+    ("openai_api", "OpenAI API"),
+    ("openrouter", "OpenRouter"),
+    ("gemini_api", "Gemini"),
+    ("anthropic_api", "Anthropic"),
     ("ollama", "Ollama"),
     ("custom_openai_compatible", "Custom"),
+];
+
+const OAUTH_FIELDS: [(&str, &str, &str); 4] = [
+    (
+        "oauth_client_id",
+        "OAuth client ID (required)",
+        "OAuth クライアント ID（必須）",
+    ),
+    (
+        "oauth_scopes",
+        "OAuth scopes (optional)",
+        "OAuth スコープ（任意）",
+    ),
+    (
+        "oauth_authorize_url",
+        "Authorization URL (optional)",
+        "認可 URL（任意）",
+    ),
+    (
+        "oauth_token_url",
+        "Token URL (optional)",
+        "トークン URL（任意）",
+    ),
 ];
 
 static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -67,11 +96,45 @@ impl Drawer {
 
 #[derive(Default)]
 struct Connection {
-    requested: bool,
+    load: ConfigLoad,
     draft_provider: Option<&'static str>,
     loaded_provider: Option<String>,
     busy: bool,
+    oauth_pending: bool,
+    oauth_inputs: Option<[Entity<InputState>; 4]>,
     test_result: Option<Value>,
+}
+
+#[derive(Default)]
+enum ConfigLoad {
+    #[default]
+    Initial,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+impl Connection {
+    fn begin_load(&mut self) -> bool {
+        if self.busy || matches!(self.load, ConfigLoad::Loading) {
+            return false;
+        }
+        self.load = ConfigLoad::Loading;
+        true
+    }
+
+    fn finish_load(&mut self, result: BackendResult<Value>) -> Option<Value> {
+        match result {
+            Ok(config) => {
+                self.load = ConfigLoad::Ready;
+                Some(config)
+            }
+            Err(error) => {
+                self.load = ConfigLoad::Failed(action_error(error));
+                None
+            }
+        }
+    }
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -87,6 +150,29 @@ fn action_error(error: rytm_server::BackendError) -> String {
         rytm_server::BackendError::BadRequest(reason) => reason,
         other => other.to_string(),
     }
+}
+
+fn run_backend_result<F, Fut, T>(
+    app: &UltraFastApp,
+    operation: F,
+    complete: impl FnOnce(&mut UltraFastApp, BackendResult<T>, &mut AppCx<'_>) + 'static,
+    cx: &mut AppCx<'_>,
+) where
+    F: FnOnce(Arc<dyn RytmBackend>) -> Fut + Send + 'static,
+    Fut: Future<Output = BackendResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let job = app.store.spawn_backend(operation);
+    cx.spawn(async move |view, cx| {
+        let result = job
+            .await
+            .unwrap_or_else(|error| Err(BackendError::internal(error.to_string())));
+        let _ = view.update(cx, |app, cx| {
+            complete(app, result, cx);
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 pub(super) fn suggest_eq(
@@ -729,13 +815,8 @@ fn render_proposal_card(
     card.child(footer)
 }
 
-fn local_result(app: &UltraFastApp, message: &AiUiMessage, index: usize, cx: &AppCx<'_>) -> Div {
-    let step = message.step.as_ref().unwrap_or(&Value::Null);
-    let failed = step["kind"] == "local_error";
-    let id = field(step, "action").unwrap_or_default();
-    let follow = if failed {
-        Some(id)
-    } else if id.starts_with("loop_") && id != "loop_off" {
+fn local_follow_up(id: &str) -> Option<&'static str> {
+    if id.starts_with("loop_") && id != "loop_off" {
         Some("loop_off")
     } else if id.starts_with("sleep_") && id != "sleep_off" {
         Some("sleep_off")
@@ -745,6 +826,17 @@ fn local_result(app: &UltraFastApp, message: &AiUiMessage, index: usize, cx: &Ap
         Some("up_next")
     } else {
         None
+    }
+}
+
+fn local_result(app: &UltraFastApp, message: &AiUiMessage, index: usize, cx: &AppCx<'_>) -> Div {
+    let step = message.step.as_ref().unwrap_or(&Value::Null);
+    let failed = step["kind"] == "local_error";
+    let id = field(step, "action").unwrap_or_default();
+    let follow = if failed {
+        Some(id)
+    } else {
+        local_follow_up(id)
     };
     let action = follow
         .and_then(rytm_core::copilot::sample)
@@ -1260,6 +1352,94 @@ fn chat(
         )
 }
 
+fn load_connection(app: &UltraFastApp, ui: &Entity<Connection>, cx: &mut AppCx<'_>) {
+    if !ui.update(cx, |ui, _| ui.begin_load()) {
+        return;
+    }
+    let ui = ui.clone();
+    run_backend_result(
+        app,
+        |backend| async move { backend.ai_get_config().await },
+        move |app, result, cx| {
+            if let Some(config) = ui.update(cx, |ui, _| ui.finish_load(result)) {
+                ui.update(cx, |ui, _| ui.test_result = None);
+                app.store.ai_settings = Some(config);
+            }
+        },
+        cx,
+    );
+    cx.notify();
+}
+
+fn oauth_outcome(step: &Value, provider: &str) -> Option<BackendResult<()>> {
+    if field(step, "provider") != Some(provider) {
+        return None;
+    }
+    match field(step, "kind") {
+        Some("oauth_connected") => Some(Ok(())),
+        Some("oauth_error") => Some(Err(BackendError::bad_request(
+            field(step, "error").unwrap_or("OAuth sign-in failed"),
+        ))),
+        _ => None,
+    }
+}
+
+fn start_oauth(app: &UltraFastApp, provider: String, ui: &Entity<Connection>, cx: &mut AppCx<'_>) {
+    if ui.read(cx).busy || !matches!(ui.read(cx).load, ConfigLoad::Ready) {
+        return;
+    }
+    ui.update(cx, |ui, _| {
+        ui.busy = true;
+        ui.oauth_pending = true;
+        ui.test_result = None;
+    });
+    let mut events = app.store.subscribe();
+    let ui = ui.clone();
+    let timeout = app.store.t(
+        "Sign-in could not be confirmed. Check the connection status before trying again.",
+        "ログインを確認できませんでした。再試行の前に接続状態を確認してください。",
+    );
+    run_backend_result(
+        app,
+        move |backend| async move {
+            let start = backend.ai_start_oauth(json!({"provider":provider})).await?;
+            if start["provider"] == provider
+                && (start["connected"] == true || start["already_logged_in"] == true)
+            {
+                return Ok(());
+            }
+            use tokio::sync::broadcast::error::RecvError;
+            tokio::time::timeout(Duration::from_secs(305), async {
+                loop {
+                    match events.recv().await {
+                        Ok(WsEvent::AiStep(step)) => {
+                            if let Some(result) = oauth_outcome(&step, &provider) {
+                                return result;
+                            }
+                        }
+                        Err(RecvError::Closed) => return Err(BackendError::bad_request(timeout)),
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    }
+                }
+            })
+            .await
+            .map_err(|_| BackendError::bad_request(timeout))?
+        },
+        move |app, result, cx| {
+            ui.update(cx, |ui, _| {
+                ui.busy = false;
+                ui.oauth_pending = false;
+            });
+            if let Err(error) = result {
+                app.store.toast("error", action_error(error));
+            }
+            load_connection(app, &ui, cx);
+        },
+        cx,
+    );
+    cx.notify();
+}
+
 fn update_ai(
     app: &UltraFastApp,
     patch: Value,
@@ -1267,7 +1447,7 @@ fn update_ai(
     ui: &Entity<Connection>,
     cx: &mut AppCx<'_>,
 ) {
-    if ui.read(cx).busy {
+    if ui.read(cx).busy || !matches!(ui.read(cx).load, ConfigLoad::Ready) {
         return;
     }
     ui.update(cx, |ui, cx| {
@@ -1275,13 +1455,14 @@ fn update_ai(
         cx.notify();
     });
     let ui = ui.clone();
-    app.run_backend(
+    run_backend_result(
+        app,
         move |backend| async move {
-            Ok(if save_key {
+            if save_key {
                 backend.ai_save_credentials(patch).await
             } else {
                 backend.ai_update_config(patch).await
-            })
+            }
         },
         move |app, result, cx| {
             ui.update(cx, |ui, cx| {
@@ -1303,7 +1484,10 @@ fn update_ai(
                             .t("Copilot settings saved", "Copilot の設定を保存しました"),
                     );
                 }
-                Err(error) => app.store.toast("error", error.to_string()),
+                Err(error) => {
+                    app.store.toast("error", action_error(error));
+                    load_connection(app, &ui, cx);
+                }
             }
         },
         cx,
@@ -1335,6 +1519,21 @@ fn connection_input(input: Entity<InputState>, cx: &mut AppCx<'_>) -> Entity<Inp
     })
     .detach();
     input
+}
+
+fn supports_api_key(provider: &str) -> bool {
+    matches!(
+        provider,
+        "openai_api" | "openrouter" | "gemini_api" | "anthropic_api" | "custom_openai_compatible"
+    )
+}
+
+fn oauth_draft_value<'a>(settings: &'a Value, key: &str, selected_saved: bool) -> &'a str {
+    if selected_saved || matches!(key, "oauth_client_id" | "oauth_scopes") {
+        field(settings, key).unwrap_or_default()
+    } else {
+        ""
+    }
 }
 
 fn connection_result(
@@ -1417,13 +1616,8 @@ fn connection_result(
 
 fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -> Div {
     let ui = window.use_keyed_state("copilot-connection", cx, |_, _| Connection::default());
-    if !ui.read(cx).requested {
-        ui.update(cx, |ui, _| ui.requested = true);
-        app.run_backend(
-            |backend| async move { backend.ai_get_config().await },
-            |app, config, _| app.store.ai_settings = Some(config),
-            cx,
-        );
+    if matches!(ui.read(cx).load, ConfigLoad::Initial) {
+        load_connection(app, &ui, cx);
     }
     let settings = app.store.ai_settings.as_ref().unwrap_or(&Value::Null);
     let (provider, model, base_url) = connection_draft(settings, ui.read(cx).draft_provider);
@@ -1433,7 +1627,28 @@ fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -
     let secret_saved = selected_saved && settings["has_api_key"] == true;
     let confirm = settings["confirm_destructive"].as_bool().unwrap_or(true);
     let editable_url = matches!(provider.as_str(), "ollama" | "custom_openai_compatible");
-    let editable_secret = matches!(provider.as_str(), "openai_api" | "custom_openai_compatible");
+    let editable_secret = supports_api_key(&provider);
+    let openai_oauth = provider == "openai_oauth";
+    let has_browser_oauth = openai_oauth || provider == "openrouter";
+    let oauth_inputs = openai_oauth.then(|| {
+        let mut inputs = ui.read(cx).oauth_inputs.clone();
+        let inputs = inputs.get_or_insert_with(|| {
+            let inputs = OAUTH_FIELDS.map(|(key, _, _)| {
+                let value = oauth_draft_value(settings, key, selected_saved);
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+                connection_input(input, cx)
+            });
+            ui.update(cx, |ui, _| ui.oauth_inputs = Some(inputs.clone()));
+            inputs
+        });
+        for ((key, _, _), input) in OAUTH_FIELDS.iter().zip(inputs.iter()) {
+            if provider_changed {
+                let value = oauth_draft_value(settings, key, selected_saved);
+                input.update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+        }
+        inputs.clone()
+    });
     let model_input = app
         .store
         .copilot_model_input
@@ -1464,7 +1679,13 @@ fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -
         key_input.update(cx, |input, cx| input.set_value("", window, cx));
         ui.update(cx, |ui, _| ui.loaded_provider = Some(provider.clone()));
     }
-    let busy = ui.read(cx).busy || app.store.ai_settings.is_none();
+    let oauth_pending = ui.read(cx).oauth_pending;
+    let loading = matches!(ui.read(cx).load, ConfigLoad::Loading);
+    let load_error = match &ui.read(cx).load {
+        ConfigLoad::Failed(error) => Some(error.clone()),
+        _ => None,
+    };
+    let busy = ui.read(cx).busy || !matches!(ui.read(cx).load, ConfigLoad::Ready);
     let border = cx.theme().border;
     let muted = cx.theme().muted_foreground;
     let providers = div()
@@ -1487,13 +1708,22 @@ fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -
     let save_base = base_input.clone();
     let save_key = key_input.clone();
     let save_provider = provider.clone();
+    let oauth_provider = provider.clone();
+    let oauth_save = oauth_inputs.clone();
     let model_choice = model_input.read(cx).value().trim().to_owned();
     let unsaved = !selected_saved
         || model_choice != field(settings, "model").unwrap_or("")
         || editable_url
             && base_input.read(cx).value().trim() != field(settings, "base_url").unwrap_or("")
-        || editable_secret && !key_input.read(cx).value().trim().is_empty();
+        || editable_secret && !key_input.read(cx).value().trim().is_empty()
+        || oauth_inputs.as_ref().is_some_and(|inputs| {
+            OAUTH_FIELDS.iter().zip(inputs).any(|((key, _, _), input)| {
+                input.read(cx).value().trim() != field(settings, key).unwrap_or("")
+            })
+        });
     let verified = ui.read(cx).test_result.clone().filter(|_| selected_saved);
+    let refresh = ui.clone();
+    let oauth = ui.clone();
     let (save, safety, test) = (ui.clone(), ui.clone(), ui);
     let endpoint = format!("{}/mcp", app.store.local_base_url.trim_end_matches('/'));
     let snippet = if app.store.ai_mcp_snippet.is_empty() {
@@ -1508,12 +1738,19 @@ fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -
     div().flex_1().min_h_0().flex().flex_col().child(div().id("copilot-connection-scroll").flex_1().min_h_0().overflow_y_scroll().p_4().child(
         div().flex().flex_col().gap_3()
             .child(providers)
-            .when(app.store.ai_settings.is_none(),|view|view.child(div().text_sm().text_color(muted)
+            .when(loading, |view|view.child(div().text_sm().text_color(muted)
                 .child(app.store.t("Loading settings…","設定を読み込み中…"))))
+            .when_some(load_error.clone(), |view, error| view.child(div().text_sm().text_color(cx.theme().danger)
+                .child(app.store.t("Could not load settings", "設定を読み込めませんでした"))
+                .child(div().text_xs().child(error))))
             .when_some(connected, |view, connected| view.child(div().text_sm().text_color(muted)
                 .child(if provider=="codex_cli" {
                     if connected { app.store.t("Codex CLI signed in", "Codex CLI にログイン済み") } else { app.store.t("Check your Codex CLI login", "Codex CLI のログインを確認してください") }
+                } else if openai_oauth || settings["oauth_connected"] == true {
+                    if settings["oauth_connected"] == true { app.store.t("OAuth connected", "OAuth 接続済み") } else { app.store.t("OAuth sign-in required", "OAuth ログインが必要です") }
                 } else if settings["has_credentials"]==true { app.store.t("Credentials saved", "認証情報を保存済み") } else { app.store.t("No credentials saved", "認証情報は未設定です") })))
+            .when(oauth_pending, |view| view.child(div().text_sm().text_color(muted)
+                .child(app.store.t("Complete sign-in in your browser.", "ブラウザーでログインを完了してください。"))))
             .child(div().text_sm().child(model_label).child(Input::new(&model_input).aria_label(model_label)))
             .when(provider=="codex_cli",|el|el.child(div().flex().flex_col().gap_1()
                 .child(div().flex().gap_2().flex_wrap().children([("auto",app.store.t("Auto","自動")),("gpt-6.3-astra","GPT-6.3 Astra"),("gpt-6.2-sol","GPT-6.2 Sol")].into_iter().map(|(id,name)|{
@@ -1528,9 +1765,15 @@ fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -
                 .when(secret_saved, |view| view.child(div().text_xs().text_color(muted)
                     .child(app.store.t("A key is saved. Enter a new key to replace it.", "キーを保存済みです。変更する場合は新しいキーを入力してください。"))))
                 .child(Input::new(&key_input).aria_label(key_label))))
+            .when_some(oauth_inputs, |view, inputs| {
+                view.children(OAUTH_FIELDS.into_iter().zip(inputs).map(|((_, en, ja), input)| {
+                    let label = app.store.t(en, ja);
+                    div().text_sm().child(label).child(Input::new(&input).aria_label(label))
+                }))
+            })
             .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(Button::new("copilot-config-save").small().primary().disabled(busy).label(app.store.t("Save connection", "接続設定を保存"))
-                    .on_click(cx.listener(move |app, _, window, cx| {
+                    .on_click(cx.listener(move |app, _, _, cx| {
                         let model=save_model.read(cx).value();
                         if model.trim().is_empty() {
                             app.store.toast("error",app.store.t("Enter a model first.", "モデル名を入力してください。"));
@@ -1538,21 +1781,26 @@ fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -
                         }
                         let mut patch = json!({ "provider":save_provider,"model": model.trim() });
                         if editable_url { patch["base_url"] = json!(save_base.read(cx).value().trim()); }
+                        if let Some(inputs) = &oauth_save {
+                            for ((key, _, _), input) in OAUTH_FIELDS.iter().zip(inputs) {
+                                patch[*key] = json!(input.read(cx).value().trim());
+                            }
+                        }
                         let secret = save_key.read(cx).value();
                         let replace_key = editable_secret && !secret.trim().is_empty();
                         if replace_key {
                             patch["api_key"] = json!(secret.trim());
-                            save_key.update(cx, |input, cx| input.set_value("", window, cx));
                         }
                         update_ai(app, patch, replace_key, &save, cx);
                     })))
                 .child(Button::new("copilot-test").small().disabled(busy||unsaved).label(if provider=="codex_cli" {app.store.t("Check sign-in","ログイン確認")} else { app.store.t("Test connection", "接続テスト") })
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        if test.read(cx).busy { return; }
+                        if test.read(cx).busy || !matches!(test.read(cx).load, ConfigLoad::Ready) { return; }
                         test.update(cx, |ui, cx| { ui.busy = true; cx.notify(); });
                         let test = test.clone();
-                        app.run_backend(
-                            |backend| async move { Ok(backend.ai_test_connection().await) },
+                        run_backend_result(
+                            app,
+                            |backend| async move { backend.ai_test_connection().await },
                             move |app, result, cx| {
                                 test.update(cx, |ui, cx| { ui.busy = false; cx.notify(); });
                                 match result {
@@ -1565,12 +1813,32 @@ fn connection(app: &mut UltraFastApp, window: &mut Window, cx: &mut AppCx<'_>) -
                                         };
                                         app.store.toast(level, if value["ok"]==true {fallback} else {field(&value, "message").unwrap_or(fallback)});
                                     }
-                                    Err(error) => app.store.toast("error", error.to_string()),
+                                    Err(error) => {
+                                        let error = action_error(error);
+                                        test.update(cx, |ui, _| {
+                                            ui.test_result = Some(json!({"ok":false, "message":error}));
+                                        });
+                                        app.store.toast("error", error);
+                                    }
                                 }
                             },
                             cx,
                         );
-                    }))))
+                    })))
+                .when(has_browser_oauth, |row| {
+                    row.child(Button::new("copilot-oauth").small()
+                        .disabled(busy || unsaved || openai_oauth && field(settings, "oauth_client_id").is_none_or(str::is_empty))
+                        .label(app.store.t("Connect in browser", "ブラウザーで接続"))
+                        .on_click(cx.listener(move |app, _, _, cx| start_oauth(app, oauth_provider.clone(), &oauth, cx))))
+                })
+                .child(Button::new("copilot-config-refresh").small()
+                    .disabled(loading || oauth_pending || refresh.read(cx).busy)
+                    .label(if load_error.is_some() {
+                        app.store.t("Retry loading settings", "設定を再読込")
+                    } else {
+                        app.store.t("Refresh status", "状態を更新")
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| load_connection(app, &refresh, cx)))))
             .when(unsaved && app.store.ai_settings.is_some(), |v|v.child(div().text_xs().text_color(muted)
                 .child(app.store.t("Save changes before testing. The saved connection stays active until then.","保存後に接続を確認できます。保存するまでは現在の接続を使います。"))))
             .when(unsaved && settings["has_credentials"]==true && settings["base_url"].is_string()
@@ -1661,6 +1929,7 @@ pub fn render(
                     div()
                         .p_3()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .border_b_1()
@@ -1724,6 +1993,7 @@ pub fn render(
                         .px_3()
                         .py_2()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .border_b_1()
                         .border_color(border)
@@ -1802,5 +2072,81 @@ mod tests {
                 "http://127.0.0.1:8080/v1".into()
             )
         );
+    }
+
+    #[test]
+    fn config_read_failure_clears_loading_and_allows_explicit_retry() {
+        let mut connection = Connection::default();
+        assert!(connection.begin_load());
+        assert!(!connection.begin_load());
+        let result = connection.finish_load(Err(BackendError::internal("mock config failure")));
+        assert!(result.is_none());
+        assert!(
+            matches!(&connection.load, ConfigLoad::Failed(error) if error.contains("mock config failure"))
+        );
+
+        assert!(connection.begin_load());
+        let config = json!({"provider":"gemini_api", "model":"gemini-2.5-flash"});
+        assert_eq!(connection.finish_load(Ok(config.clone())), Some(config));
+        assert!(matches!(connection.load, ConfigLoad::Ready));
+    }
+
+    #[test]
+    fn connection_choices_include_every_provider_and_its_credential_mode() {
+        for (provider, accepts_api_key) in [
+            ("codex_cli", false),
+            ("openai_oauth", false),
+            ("openai_api", true),
+            ("openrouter", true),
+            ("gemini_api", true),
+            ("anthropic_api", true),
+            ("ollama", false),
+            ("custom_openai_compatible", true),
+        ] {
+            assert_eq!(
+                PROVIDERS.iter().filter(|(id, _)| *id == provider).count(),
+                1
+            );
+            assert_eq!(supports_api_key(provider), accepts_api_key);
+        }
+        assert_eq!(PROVIDERS.len(), 8);
+    }
+
+    #[test]
+    fn oauth_uses_saved_metadata_and_matches_only_its_provider_event() {
+        let settings = json!({
+            "oauth_client_id":"fixture-client", "oauth_scopes":"fixture-scope",
+            "oauth_authorize_url":"https://example.invalid/authorize",
+            "oauth_token_url":"https://example.invalid/token",
+        });
+        for (key, _, _) in OAUTH_FIELDS {
+            assert_eq!(oauth_draft_value(&settings, key, true), settings[key]);
+        }
+        assert_eq!(
+            oauth_draft_value(&settings, "oauth_client_id", false),
+            "fixture-client"
+        );
+        assert_eq!(
+            oauth_draft_value(&settings, "oauth_authorize_url", false),
+            ""
+        );
+        assert!(
+            oauth_outcome(
+                &json!({"kind":"oauth_connected","provider":"openrouter"}),
+                "openai_oauth"
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            oauth_outcome(
+                &json!({"kind":"oauth_connected","provider":"openai_oauth"}),
+                "openai_oauth"
+            ),
+            Some(Ok(()))
+        ));
+        assert!(matches!(
+            oauth_outcome(&json!({"kind":"oauth_error","provider":"openai_oauth","error":"denied"}), "openai_oauth"),
+            Some(Err(BackendError::BadRequest(reason))) if reason == "denied"
+        ));
     }
 }

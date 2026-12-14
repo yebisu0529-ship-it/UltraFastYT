@@ -444,14 +444,17 @@ fn is_particle_char(ch: char) -> bool {
 
 /// Split a lyric line at a natural punctuation, whitespace, script-transition, or particle boundary.
 pub(super) fn split_pv_phrases(text: &str) -> (&str, Option<&str>) {
-    let trimmed = trim_subslice(text);
-    if trimmed.is_empty() {
-        return ("", None);
-    }
+    let (a, b) = pv_phrase_ranges(text);
+    (&text[a], b.map(|range| &text[range]))
+}
+
+fn pv_phrase_ranges(text: &str) -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
+    let (start, end) = trim_bounds(text);
+    let trimmed = &text[start..end];
     let unit_ranges = grapheme_unit_ranges(trimmed);
     let total_units = unit_ranges.len();
     if total_units <= 5 {
-        return (trimmed, None);
+        return (start..end, None);
     }
 
     let mid = total_units as f32 * 0.5;
@@ -525,8 +528,8 @@ pub(super) fn split_pv_phrases(text: &str) -> (&str, Option<&str>) {
         .filter(|(l, r)| !l.is_empty() && !r.is_empty());
 
     match picked {
-        Some((l, r)) => (l, Some(r)),
-        None => (trimmed, None),
+        Some((l, r)) => (start..start + l.len(), Some(end - r.len()..end)),
+        None => (start..end, None),
     }
 }
 
@@ -1651,7 +1654,7 @@ pub(super) fn render_jizura_kinetic_stage(
     } else if let Some(line) = input.active_line {
         let sweep = line_sweep_progress(line, input.next_raw_time_ms, input.clock_ms);
         let line_end = line.end_ms.or(input.next_raw_time_ms);
-        let (full_text, base_runs) = if !line.words.is_empty() {
+        let (display_text, base_runs) = if line.words.iter().any(|w| !w.text.trim().is_empty()) {
             build_kinetic_word_highlight_runs_with_vocal(
                 &line.words,
                 line_end,
@@ -1673,11 +1676,6 @@ pub(super) fn render_jizura_kinetic_stage(
                 input.choreo.vocal_glow_luma_boost,
             );
             (line.text.clone(), runs)
-        };
-        let display_text = if full_text.is_empty() {
-            line.text.clone()
-        } else {
-            full_text
         };
 
         let particle_ranges = if plan.layout != PvLayoutKind::Stamp && plan.is_japanese {
@@ -1703,14 +1701,12 @@ pub(super) fn render_jizura_kinetic_stage(
         let cyan: Hsla = rgb(0x38bdf8).into();
         let amber: Hsla = rgb(0xf59e0b).into();
 
-        let (phrase_a, phrase_b) = split_pv_phrases(&display_text);
-        let a_start = phrase_a.as_ptr() as usize - display_text.as_ptr() as usize;
-        let a_end = a_start + phrase_a.len();
-        let a_runs = slice_highlight_runs(&runs, a_start, a_end);
-        let b_parts = phrase_b.map(|pb| {
-            let b_start = pb.as_ptr() as usize - display_text.as_ptr() as usize;
-            let b_end = b_start + pb.len();
-            (pb.to_owned(), slice_highlight_runs(&runs, b_start, b_end))
+        let (a, b) = pv_phrase_ranges(&display_text);
+        let a_runs = slice_highlight_runs(&runs, a.start, a.end);
+        let phrase_a = &display_text[a];
+        let b_parts = b.map(|range| {
+            let runs = slice_highlight_runs(&runs, range.start, range.end);
+            (display_text[range].to_owned(), runs)
         });
 
         let translation_el = line
@@ -2361,6 +2357,19 @@ mod tests {
         assert!(lyric_buckets.contains(&p_calm.hero_font_px));
         assert!(lyric_buckets.contains(&p_hot.hero_font_px));
         assert_eq!(p_calm.hero_font_px, p_hot.hero_font_px);
+    }
+
+    #[test]
+    fn phrase_offsets_stay_in_the_source_for_empty_or_repeated_words() {
+        for text in ["", "   ", "　 ", "\t\n"] {
+            assert_eq!(pv_phrase_ranges(text), (text.len()..text.len(), None));
+        }
+        let text = "　東京の夜 ／ 東京の夜  ";
+        let (a, b) = pv_phrase_ranges(text);
+        let b = b.unwrap();
+        assert_eq!(&text[a.clone()], "東京の夜");
+        assert_eq!(&text[b.clone()], "東京の夜");
+        assert!(b.start > a.end);
     }
 
     #[test]

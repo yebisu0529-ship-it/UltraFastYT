@@ -756,7 +756,7 @@ pub fn render(
                         .text_xs()
                         .text_color(fg_muted)
                         .when(search_width < 196.0, |el| el.hidden())
-                        .child("Ctrl+K"),
+                        .child(crate::app::shortcut_label("Ctrl+K")),
                 ),
         )
         .child(
@@ -1252,6 +1252,7 @@ pub fn render(
                                                     .gap_0p5()
                                                     .child(
                                                         div()
+                                                            .min_w_0()
                                                             .flex()
                                                             .items_center()
                                                             .gap_1p5()
@@ -1262,12 +1263,14 @@ pub fn render(
                                                                         gpui::FontWeight::SEMIBOLD,
                                                                     )
                                                                     .text_color(fg)
+                                                                    .min_w_0()
                                                                     .truncate()
                                                                     .child(account_name.clone()),
                                                             )
                                                             .when(account.is_premium, |r| {
                                                                 r.child(
                                                                     div()
+                                                                        .flex_none()
                                                                         .px_1p5()
                                                                         .py(px(1.0))
                                                                         .rounded_full()
@@ -1282,6 +1285,7 @@ pub fn render(
                                                         div()
                                                             .text_xs()
                                                             .text_color(fg_muted)
+                                                            .min_w_0()
                                                             .truncate()
                                                             .child(account_sub.clone()),
                                                     ),
@@ -1372,17 +1376,21 @@ pub fn render(
                                                         })
                                                         .on_click(cx.listener(|app, _, _, cx| {
                                                             app.store.account_popover_open = false;
+                                                            let generation =
+                                                                app.store.auth_generation;
                                                             app.run_backend(
                                                                 |backend| async move {
                                                                     backend.auth_sign_out().await
                                                                 },
-                                                                |app, status, _| {
-                                                                    app.store.account = status;
-                                                                    app.store.cloud_liked.clear();
-                                                                    app.store
-                                                                        .cloud_playlists
-                                                                        .clear();
-                                                                    app.store.cloud_history.clear();
+                                                                move |app, status, _| {
+                                                                    if app.store.auth_generation
+                                                                        == generation
+                                                                    {
+                                                                        app.store
+                                                                            .apply_auth_change(
+                                                                                status,
+                                                                            );
+                                                                    }
                                                                 },
                                                                 cx,
                                                             );

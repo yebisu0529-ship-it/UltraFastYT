@@ -1146,6 +1146,7 @@ pub fn render(
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg)
+                                .min_w_0()
                                 .truncate()
                                 .child(title),
                         )
@@ -1171,6 +1172,7 @@ pub fn render(
                                     div()
                                         .text_xs()
                                         .text_color(fg_sec)
+                                        .min_w_0()
                                         .truncate()
                                         .child(next_title),
                                 )
@@ -1179,6 +1181,7 @@ pub fn render(
                             div()
                                 .text_xs()
                                 .text_color(fg_muted)
+                                .min_w_0()
                                 .truncate()
                                 .child(artist)
                                 .into_any_element()

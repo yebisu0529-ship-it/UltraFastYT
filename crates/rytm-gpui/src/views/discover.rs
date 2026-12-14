@@ -255,7 +255,7 @@ pub fn render(
                                 .text_xl()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(fg)
-                                .child(app.store.t("Discover Studio", "ディスカバー")),
+                                .child(app.store.t("Discover", "ディスカバリー")),
                         )
                         .when_some(excluded_note, |r, note| {
                             r.child(

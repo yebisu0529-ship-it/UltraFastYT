@@ -269,6 +269,20 @@ fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
     rows_for_query(store, links::classify(&store.palette_query))
 }
 
+fn submitted_action(store: &AppStore, input: &str) -> Option<Action> {
+    let scope = SearchScope::active(store)?;
+    let search = &store.palette_search;
+    if input.trim() != store.palette_query || search.scope.is_some_and(|s| s != scope) {
+        return None;
+    }
+    search.selected_action().cloned().or_else(|| {
+        rows_for_store(store)
+            .into_iter()
+            .next()
+            .map(|row| row.action)
+    })
+}
+
 fn rows_for_query(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
     if !link.is_keywords() {
         return link_rows(store, link);
@@ -873,10 +887,7 @@ fn input(
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                if state.value().trim() == app.store.palette_query
-                    && SearchScope::active(&app.store) == app.store.palette_search.scope
-                    && let Some(action) = app.store.palette_search.selected_action().cloned()
-                {
+                if let Some(action) = submitted_action(&app.store, state.value().as_ref()) {
                     execute(app, action, window, cx);
                 }
             }
@@ -1610,6 +1621,32 @@ mod tests {
     }
 
     #[test]
+    fn enter_before_render_uses_the_current_query_and_rejects_stale_input() {
+        let (_rt, mut store) = test_store();
+        store.palette_open = true;
+        store.config.youtube_axis_enabled = true;
+        store.palette_query = "Open EQ".into();
+        let scope = SearchScope::active(&store).unwrap();
+        store.palette_search.begin(scope, true);
+        assert!(matches!(
+            submitted_action(&store, " Open EQ "),
+            Some(Action::Control(ControlAction::Music(MusicView::Eq)))
+        ));
+        assert!(submitted_action(&store, "Open Library").is_none());
+        store.palette_query = "https://youtu.be/AbCd0123-_Z?t=90".into();
+        store.palette_search.begin(scope, false);
+        assert!(matches!(
+            submitted_action(&store, &store.palette_query),
+            Some(Action::Link(_, AppAxis::YouTube))
+        ));
+        store.config.youtube_axis_enabled = false;
+        assert!(submitted_action(&store, &store.palette_query).is_none());
+        store.palette_open = false;
+        store.music_view = MusicView::Home;
+        assert!(submitted_action(&store, &store.palette_query).is_none());
+    }
+
+    #[test]
     fn selection_stays_with_the_item_when_rows_shift() {
         let (_rt, mut store) = test_store();
         store.palette_open = true;
@@ -1636,6 +1673,10 @@ mod tests {
         let expanded = rows_for_store(&store);
         assert_eq!(expanded.len(), 2);
         assert!(matches!(expanded[0].action, Action::Track(_)));
+        assert!(matches!(
+            submitted_action(&store, "test123"),
+            Some(Action::Video(_))
+        ));
         let index = selected_index(&expanded, store.palette_search.selected_action());
         assert_eq!(index, Some(1));
         assert_eq!(

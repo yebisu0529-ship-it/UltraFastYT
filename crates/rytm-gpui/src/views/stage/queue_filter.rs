@@ -926,9 +926,10 @@ pub(super) fn no_match(app: &UltraFastApp) -> AnyElement {
 
 /// The search button of the queue heading. It opens the filter and closes it when pressed again.
 pub(super) fn search_button(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Button {
-    let label = app
-        .store
-        .t("Find in queue (Ctrl+F)", "キュー内を検索（Ctrl+F）");
+    let label = crate::app::shortcut_label(
+        app.store
+            .t("Find in queue (Ctrl+F)", "キュー内を検索（Ctrl+F）"),
+    );
     let active = is_active(cx);
     Button::new("queue-search")
         .ghost()
@@ -936,7 +937,7 @@ pub(super) fn search_button(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> B
         .compact()
         .icon(IconName::Search)
         .selected(active)
-        .tooltip(label)
+        .tooltip(label.clone())
         .accessibility_label(label)
         .on_click(cx.listener(move |app, _, window, cx| {
             if !close(app, window, cx) {

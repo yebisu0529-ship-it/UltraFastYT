@@ -3,6 +3,7 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, Window, div, linear_color_stop,
     linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
+use gpui_component::tooltip::Tooltip;
 use rytm_core::{AppAxis, GlassMode, PlaybackStatus, WaveformFxMode, WaveformSectionKind};
 
 use crate::{
@@ -16,6 +17,22 @@ use crate::{
 };
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
+const RAIL_WIDTH: f32 = 44.0;
+
+pub(crate) fn width_for(viewport_width: f32) -> f32 {
+    if viewport_width < 640.0 {
+        RAIL_WIDTH
+    } else {
+        SIDEBAR_WIDTH
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NavStyle<'a> {
+    palette: &'a RytmThemePalette,
+    glass_mode: GlassMode,
+    compact: bool,
+}
 
 const BPM_MIN: u16 = 30;
 const BPM_MAX: u16 = 300;
@@ -139,10 +156,18 @@ fn current_palette(app: &UltraFastApp) -> RytmThemePalette {
 }
 
 fn section_header(
+    compact: bool,
     label: &'static str,
     fg_muted: gpui::Rgba,
     dot_color: Option<gpui::Rgba>,
 ) -> impl IntoElement {
+    if compact {
+        return div()
+            .h(px(1.0))
+            .mx_1()
+            .mb_1()
+            .bg(dot_color.unwrap_or(fg_muted.alpha(0.25)));
+    }
     div()
         .px_2p5()
         .pb_1()
@@ -169,10 +194,14 @@ fn nav_item(
     active: bool,
     action: ControlAction,
     trailing: Option<AnyElement>,
-    palette: &RytmThemePalette,
-    glass_mode: GlassMode,
+    style: NavStyle<'_>,
     cx: &Context<UltraFastApp>,
 ) -> impl IntoElement {
+    let NavStyle {
+        palette,
+        glass_mode,
+        compact,
+    } = style;
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
     let fg = rgb(palette.foreground);
@@ -196,7 +225,12 @@ fn nav_item(
         .key_context(SHORTCUT_CONTEXT)
         .relative()
         .h(px(34.0))
-        .px_2p5()
+        .flex_none()
+        .when(compact, |el| {
+            el.justify_center()
+                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        })
+        .when(!compact, |el| el.px_2p5())
         .rounded(radius)
         .flex()
         .items_center()
@@ -238,13 +272,15 @@ fn nav_item(
                 .flex_shrink_0()
                 .text_color(if active { accent } else { fg_muted }),
         )
-        .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
-        .when_some(trailing, |el, right| el.child(right))
+        .when(!compact, |el| {
+            el.child(div().flex_1().min_w_0().text_sm().truncate().child(label))
+                .when_some(trailing, |el, right| el.child(right))
+        })
 }
 
 pub fn render(
     app: &mut UltraFastApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
     let palette = current_palette(app);
@@ -268,7 +304,14 @@ pub fn render(
     let is_playing = app.store.playback.status == PlaybackStatus::Playing;
     let has_active_track = app.store.playback.current_track.is_some();
 
-    let stage_trailing = (axis == AppAxis::Music && has_active_track).then(|| {
+    let width = width_for(window.viewport_size().width.into());
+    let compact = width == RAIL_WIDTH;
+    let nav_style = NavStyle {
+        palette: &palette,
+        glass_mode,
+        compact,
+    };
+    let stage_trailing = (!compact && axis == AppAxis::Music && has_active_track).then(|| {
         waveform::render_micro_bars_el(
             "sidebar-stage-micro-bars",
             16.0,
@@ -280,7 +323,7 @@ pub fn render(
         )
     });
 
-    let discover_heading = app.store.t("DISCOVER", "見つける");
+    let discover_heading = app.store.t("LISTEN", "聴く");
     let studio_heading = app.store.t("STUDIO", "スタジオ");
     let library_heading = app.store.t("LIBRARY", "ライブラリ");
     let cloud_heading = "YT MUSIC CLOUD";
@@ -291,11 +334,12 @@ pub fn render(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_2p5()
-        .py_3()
+        .when(compact, |nav| nav.px_1().py_1())
+        .when(!compact, |nav| nav.px_2p5().py_3())
         .flex()
         .flex_col()
-        .gap_4()
+        .when(compact, |nav| nav.gap_2())
+        .when(!compact, |nav| nav.gap_4())
         .map(|col| match axis {
             AppAxis::Music => col
                 .child(
@@ -303,7 +347,7 @@ pub fn render(
                         .flex()
                         .flex_col()
                         .gap_0p5()
-                        .child(section_header(discover_heading, fg_muted, None))
+                        .child(section_header(compact, discover_heading, fg_muted, None))
                         .child(nav_item(
                             "nav-music-home",
                             app.store.tr(Text::Home),
@@ -311,8 +355,7 @@ pub fn render(
                             music_view == MusicView::Home,
                             ControlAction::Music(MusicView::Home),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -322,8 +365,7 @@ pub fn render(
                             music_view == MusicView::Explore,
                             ControlAction::Music(MusicView::Explore),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -333,8 +375,7 @@ pub fn render(
                             music_view == MusicView::Discover,
                             ControlAction::Music(MusicView::Discover),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         )),
                 )
@@ -343,7 +384,7 @@ pub fn render(
                         .flex()
                         .flex_col()
                         .gap_0p5()
-                        .child(section_header(studio_heading, fg_muted, None))
+                        .child(section_header(compact, studio_heading, fg_muted, None))
                         .child(nav_item(
                             "nav-music-stage",
                             app.store.tr(Text::Stage),
@@ -351,8 +392,7 @@ pub fn render(
                             music_view == MusicView::Stage,
                             ControlAction::Music(MusicView::Stage),
                             stage_trailing,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -362,8 +402,7 @@ pub fn render(
                             music_view == MusicView::Eq,
                             ControlAction::Music(MusicView::Eq),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         )),
                 )
@@ -372,7 +411,7 @@ pub fn render(
                         .flex()
                         .flex_col()
                         .gap_0p5()
-                        .child(section_header(library_heading, fg_muted, None))
+                        .child(section_header(compact, library_heading, fg_muted, None))
                         .child(nav_item(
                             "nav-lib-liked",
                             app.store.tr(Text::Liked),
@@ -380,8 +419,7 @@ pub fn render(
                             music_view == MusicView::Library && lib_tab == LibraryTab::Liked,
                             ControlAction::LibraryTab(LibraryTab::Liked),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -391,8 +429,7 @@ pub fn render(
                             music_view == MusicView::Library && lib_tab == LibraryTab::Playlists,
                             ControlAction::LibraryTab(LibraryTab::Playlists),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -402,8 +439,7 @@ pub fn render(
                             music_view == MusicView::Library && lib_tab == LibraryTab::History,
                             ControlAction::LibraryTab(LibraryTab::History),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -413,8 +449,7 @@ pub fn render(
                             music_view == MusicView::Library && lib_tab == LibraryTab::Stats,
                             ControlAction::LibraryTab(LibraryTab::Stats),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         )),
                 )
@@ -424,6 +459,7 @@ pub fn render(
                         .flex_col()
                         .gap_0p5()
                         .child(section_header(
+                            compact,
                             cloud_heading,
                             fg_muted,
                             Some(if signed_in {
@@ -439,8 +475,7 @@ pub fn render(
                             music_view == MusicView::Library && lib_tab == LibraryTab::CloudLiked,
                             ControlAction::LibraryTab(LibraryTab::CloudLiked),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -451,8 +486,7 @@ pub fn render(
                                 && lib_tab == LibraryTab::CloudPlaylists,
                             ControlAction::LibraryTab(LibraryTab::CloudPlaylists),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         ))
                         .child(nav_item(
@@ -462,8 +496,7 @@ pub fn render(
                             music_view == MusicView::Library && lib_tab == LibraryTab::CloudHistory,
                             ControlAction::LibraryTab(LibraryTab::CloudHistory),
                             None,
-                            &palette,
-                            glass_mode,
+                            nav_style,
                             cx,
                         )),
                 ),
@@ -472,7 +505,7 @@ pub fn render(
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(section_header(yt_heading, fg_muted, None))
+                    .child(section_header(compact, yt_heading, fg_muted, None))
                     .child(nav_item(
                         "nav-yt-home",
                         app.store.tr(Text::Home),
@@ -480,8 +513,7 @@ pub fn render(
                         yt_view == YtView::Home,
                         ControlAction::YouTube(YtView::Home),
                         None,
-                        &palette,
-                        glass_mode,
+                        nav_style,
                         cx,
                     ))
                     .child(nav_item(
@@ -491,8 +523,7 @@ pub fn render(
                         yt_view == YtView::Subscriptions,
                         ControlAction::YouTube(YtView::Subscriptions),
                         None,
-                        &palette,
-                        glass_mode,
+                        nav_style,
                         cx,
                     ))
                     .child(nav_item(
@@ -502,8 +533,7 @@ pub fn render(
                         yt_view == YtView::WatchLater,
                         ControlAction::YouTube(YtView::WatchLater),
                         None,
-                        &palette,
-                        glass_mode,
+                        nav_style,
                         cx,
                     ))
                     .child(nav_item(
@@ -513,8 +543,7 @@ pub fn render(
                         yt_view == YtView::Cinema,
                         ControlAction::YouTube(YtView::Cinema),
                         None,
-                        &palette,
-                        glass_mode,
+                        nav_style,
                         cx,
                     ))
                     .child(nav_item(
@@ -524,13 +553,65 @@ pub fn render(
                         yt_view == YtView::Search,
                         ControlAction::YouTube(YtView::Search),
                         None,
-                        &palette,
-                        glass_mode,
+                        nav_style,
                         cx,
                     )),
             ),
         });
 
+    let (root_bg, root_edge) = if glass_mode == GlassMode::Off {
+        (Background::from(bg_elevated), border)
+    } else {
+        (
+            glass::surface(&palette, glass_mode, Surface::Chrome),
+            glass::edge(glass_mode),
+        )
+    };
+
+    let root = div()
+        .w(px(width))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .bg(root_bg)
+        .border_r_1()
+        .border_color(root_edge)
+        .child(nav_scroll);
+    let shortcuts = div()
+        .id("sidebar-shortcuts-btn")
+        .key_context(SHORTCUT_CONTEXT)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_none()
+        .rounded(radius)
+        .bg(bg_panel)
+        .border_1()
+        .border_color(if app.store.shortcuts_open {
+            accent
+        } else {
+            border
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if app.store.shortcuts_open {
+            accent
+        } else {
+            fg_sec
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(bg_hover).text_color(fg))
+        .on_click(cx.listener(|app, _, window, cx| {
+            app.store.close_popovers();
+            app.dispatch(ControlAction::Toggle(Overlay::Shortcuts), window, cx);
+        }))
+        .child("?");
+    if compact {
+        return root.child(div().flex().justify_center().py_2().child(shortcuts));
+    }
     let pb = &app.store.playback;
     let ram_label = if pb.ram_mb > 0.1 {
         format!("{:.0} MB", pb.ram_mb)
@@ -622,6 +703,7 @@ pub fn render(
                             .justify_between()
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_color(fg_muted)
                                     .child(app.store.t("Engine", "エンジン")),
                             )
@@ -629,6 +711,7 @@ pub fn render(
                                 div()
                                     .text_color(fg)
                                     .font_weight(FontWeight::MEDIUM)
+                                    .min_w_0()
                                     .truncate()
                                     .child(if exclusive {
                                         format!("{engine_label} · EXCL")
@@ -652,6 +735,7 @@ pub fn render(
                             .child(
                                 div()
                                     .text_color(fg_sec)
+                                    .min_w_0()
                                     .truncate()
                                     .child(output_summary.clone()),
                             ),
@@ -763,39 +847,7 @@ pub fn render(
                             .text_color(fg_muted),
                         ),
                 )
-                .child(
-                    div()
-                        .id("sidebar-shortcuts-btn")
-                        .key_context(SHORTCUT_CONTEXT)
-                        .w(px(28.0))
-                        .h(px(28.0))
-                        .flex_none()
-                        .rounded(radius)
-                        .bg(bg_panel)
-                        .border_1()
-                        .border_color(if app.store.shortcuts_open {
-                            accent
-                        } else {
-                            border
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if app.store.shortcuts_open {
-                            accent
-                        } else {
-                            fg_sec
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(bg_hover).text_color(fg))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.store.close_popovers();
-                            app.dispatch(ControlAction::Toggle(Overlay::Shortcuts), window, cx);
-                        }))
-                        .child("?"),
-                ),
+                .child(shortcuts),
         );
 
     let active_waveform = active_track_waveform(
@@ -933,26 +985,7 @@ pub fn render(
         )
     });
 
-    let (root_bg, root_edge) = if glass_mode == GlassMode::Off {
-        (Background::from(bg_elevated), border)
-    } else {
-        (
-            glass::surface(&palette, glass_mode, Surface::Chrome),
-            glass::edge(glass_mode),
-        )
-    };
-
-    div()
-        .w(px(SIDEBAR_WIDTH))
-        .h_full()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .bg(root_bg)
-        .border_r_1()
-        .border_color(root_edge)
-        .child(nav_scroll)
-        .when_some(tempo_badge_row, |col, row| col.child(row))
+    root.when_some(tempo_badge_row, |col, row| col.child(row))
         .child(telemetry_footer)
 }
 
@@ -961,6 +994,14 @@ mod tests {
     use super::*;
     use crate::theme::THEME_REGISTRY;
     use rytm_core::{TrackWaveformMap, WaveformSection, WaveformUpdate};
+
+    #[test]
+    fn compact_navigation_leaves_room_for_the_player() {
+        assert_eq!(width_for(360.0), 44.0);
+        assert!(360.0 - width_for(360.0) >= 300.0);
+        assert_eq!(width_for(639.0), 44.0);
+        assert_eq!(width_for(640.0), SIDEBAR_WIDTH);
+    }
 
     fn mk_waveform(
         track_id: &str,

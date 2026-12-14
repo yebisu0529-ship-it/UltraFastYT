@@ -374,6 +374,12 @@ fn set_held(cx: &mut App, held: bool) {
     cx.default_global::<VolumeControl>().held = held;
 }
 
+pub(crate) fn cancel_drag(cx: &mut App) {
+    if is_held(cx) {
+        set_held(cx, false);
+    }
+}
+
 fn send(app: &mut UltraFastApp, intent: Intent, cx: &mut Context<UltraFastApp>) {
     app.store.playback.volume = intent.level.ratio();
     if intent.unmute {
@@ -590,11 +596,12 @@ fn listen(window: &mut Window, left: Pixels, hitbox: Hitbox, entity: WeakEntity<
 
     window.on_mouse_event({
         let entity = entity.clone();
-        move |event: &MouseMoveEvent, phase, _window, cx| {
+        move |event: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
-            let left_down = event.pressed_button == Some(MouseButton::Left);
+            let left_down =
+                window.is_window_active() && event.pressed_button == Some(MouseButton::Left);
             match sweep(is_held(cx), left_down) {
                 Sweep::Ignore => {}
                 Sweep::Lost => {

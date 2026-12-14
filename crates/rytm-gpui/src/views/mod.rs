@@ -66,6 +66,7 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
             ),
             (store.t("Jump to 0–90%", "0〜90％の位置へ移動"), "0 – 9"),
             (store.t("Captions", "字幕"), "C"),
+            (store.t("Talk translation", "トーク翻訳"), "Ctrl+Shift+L"),
             (store.t("Theater mode", "シアターモード"), "T"),
             (store.t("Loop this video", "この動画をリピート"), "Shift+L"),
             (store.t("Continue in Music", "音楽で続きを聴く"), "Shift+M"),
@@ -116,7 +117,7 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
                         .px_2()
                         .py_0p5()
                         .text_xs()
-                        .child(keys),
+                        .child(crate::app::shortcut_label(keys)),
                 )
         }))
 }

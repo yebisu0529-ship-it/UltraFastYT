@@ -328,7 +328,9 @@ fn subscribe(
                     app.sync_lyrics_offset_for_current_track(cx);
                     app.sync_waveform_for_current_track(cx, false);
                 }
-                if let Ok(account) = account { app.store.account = account; }
+                if let Ok(account) = account && account != app.store.account {
+                    app.store.apply_auth_change(account);
+                }
                 if let Ok(output) = output { app.store.audio_output = output; }
                 if let Ok(update) = update { app.store.update_status = update; }
                 if let Ok(sleep) = sleep { app.store.sleep_timer = sleep; }
@@ -338,6 +340,7 @@ fn subscribe(
             }));
         }
 
+        let mut replay = std::collections::VecDeque::new();
         loop {
             tokio::select! {
                 signal = signals.recv() => {
@@ -346,7 +349,12 @@ fn subscribe(
                         break;
                     }
                 }
-                event = events.recv() => match event {
+                event = async {
+                    match replay.pop_front() {
+                        Some(event) => Ok(event),
+                        None => events.recv().await,
+                    }
+                } => match event {
                     Ok(event) => {
                         if cx.update(|window, cx| view.update(cx, |app, cx| {
                             let effectively_visible = app.is_effectively_visible()
@@ -410,23 +418,27 @@ fn subscribe(
                     }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         tracing::debug!(missed, "native UI lagged behind WebSocket events");
+                        let pending = rytm_server::ws::LaggedEvents::drain(&mut events);
                         let refresh = cx.update(|_, cx| view.update(cx, |app, _| {
                             app.store.spawn_backend(|backend| async move {
                                 tokio::join!(backend.snapshot(), backend.auth_status(), backend.sleep_timer_status())
                             })
                         }));
-                        if let Ok(Ok(refresh)) = refresh && let Ok((state, account, sleep)) = refresh.await {
-                            let _ = cx.update(|_, cx| view.update(cx, |app, cx| {
-                                if let Ok(state) = state {
-                                    app.store.set_playback(state);
-                                    app.sync_lyrics_offset_for_current_track(cx);
-                                    app.sync_waveform_for_current_track(cx, true);
-                                }
-                                if let Ok(account) = account { app.store.account = account; }
-                                if let Ok(sleep) = sleep { app.store.sleep_timer = sleep; }
-                                app.sync_theme(cx);
-                                cx.notify();
-                            }));
+                        let Ok(Ok(refresh)) = refresh else { break };
+                        if let Ok((state, account, sleep)) = refresh.await {
+                            replay = pending.replay(state.ok(), sleep.ok());
+                            if let Ok(account) = account {
+                                replay.retain(|event| !matches!(event, WsEvent::Auth(_)));
+                                let _ = cx.update(|_, cx| view.update(cx, |app, cx| {
+                                    if account != app.store.account {
+                                        app.store.apply_auth_change(account);
+                                    }
+                                    app.invalidate_ui_snapshot();
+                                    cx.notify();
+                                }));
+                            }
+                        } else {
+                            replay = pending.replay(None, None);
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,

@@ -1,4 +1,4 @@
-use super::{AiUiMessage, AppCx, Drawer, UltraFastApp, send};
+use super::{AiUiMessage, AppCx, Drawer, UltraFastApp, run_backend_result, send};
 use crate::{
     icons::{IconName, icon},
     state::{AppStore, CopilotTab},
@@ -15,10 +15,12 @@ use gpui_component::{
 };
 use rytm_core::{
     WsEvent,
-    copilot::{ActionRequest, Group, LocalizedSample, SAMPLES, sample},
+    copilot::{ActionReply, ActionRequest, Group, LocalizedSample, SAMPLES, sample},
     i18n::Locale,
 };
-use serde_json::json;
+use rytm_server::{BackendError, BackendResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 const PICKS: &[&str] = &[
     "eq_balance",
@@ -128,23 +130,89 @@ fn playback_choice(step: &serde_json::Value, locale: Locale) -> Option<Localized
     (item.group == Group::Playback && item.prompt.is_none()).then(|| item.localized(locale))
 }
 
-fn resolve_playback(
-    messages: &mut [AiUiMessage],
-    id: &str,
-    locale: Locale,
-    apply: bool,
-) -> Option<LocalizedSample> {
-    let step = messages
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
+enum PlaybackExecution {
+    Applying,
+    Applied(String),
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+#[derive(Clone, Copy)]
+enum OfferDecision {
+    Apply,
+    Dismiss,
+    Retry,
+}
+
+fn playback_execution(step: &Value) -> Option<PlaybackExecution> {
+    serde_json::from_value(step["execution"].clone()).ok()
+}
+
+fn offer_step<'a>(messages: &'a mut [AiUiMessage], id: &str) -> Option<&'a mut Value> {
+    messages
         .iter_mut()
         .rev()
         .filter_map(|m| m.step.as_mut())
-        .find(|step| step["id"] == id && step["kind"] == "playback_offer")?;
-    if !step["accepted"].is_null() {
-        return None;
-    }
+        .find(|step| step["id"] == id && step["kind"] == "playback_offer")
+}
+
+fn resolve_playback(
+    step: &mut Value,
+    locale: Locale,
+    decision: OfferDecision,
+) -> Option<LocalizedSample> {
     let item = playback_choice(step, locale)?;
-    step["accepted"] = apply.into();
-    apply.then_some(item)
+    match decision {
+        OfferDecision::Apply if step["accepted"].is_null() => {
+            step["accepted"] = true.into();
+        }
+        OfferDecision::Dismiss if step["accepted"].is_null() => {
+            step["accepted"] = false.into();
+            return None;
+        }
+        OfferDecision::Retry
+            if step["accepted"] == true
+                && matches!(
+                    playback_execution(step),
+                    Some(PlaybackExecution::Rejected(_))
+                ) => {}
+        _ => return None,
+    }
+    step["execution"] = json!(PlaybackExecution::Applying);
+    Some(item)
+}
+
+fn settle_playback(step: &mut Value, result: BackendResult<ActionReply>) {
+    if !matches!(playback_execution(step), Some(PlaybackExecution::Applying)) {
+        return;
+    }
+    let outcome = match result {
+        Ok(reply) => PlaybackExecution::Applied(reply.reply),
+        Err(BackendError::BadRequest(reason)) => PlaybackExecution::Rejected(reason),
+        Err(error) => PlaybackExecution::Unconfirmed(super::action_error(error)),
+    };
+    step["execution"] = json!(outcome);
+}
+
+fn local_busy(store: &AppStore) -> bool {
+    store.ai_busy || store.ai_eq_busy || store.ai_local_busy
+}
+
+fn decide_playback(app: &mut UltraFastApp, id: &str, decision: OfferDecision, cx: &mut AppCx<'_>) {
+    if local_busy(&app.store) && !matches!(decision, OfferDecision::Dismiss) {
+        return;
+    }
+    let locale = app.store.locale;
+    let Some(step) = offer_step(&mut app.store.ai_messages, id) else {
+        return;
+    };
+    let item = resolve_playback(step, locale, decision);
+    cx.notify();
+    if let Some(item) = item {
+        execute(app, item.id, Some(id.to_owned()), cx);
+    }
 }
 
 pub(super) fn playback_offer(
@@ -158,7 +226,7 @@ pub(super) fn playback_offer(
     let id = step["id"].as_str()?.to_owned();
     let dismiss = id.clone();
     let p = app.active_palette();
-    let busy = app.store.ai_busy || app.store.ai_eq_busy || app.store.ai_local_busy;
+    let busy = local_busy(&app.store);
     let decision = step["accepted"].as_bool();
     let hint = match decision {
         Some(true) => app.store.t("Approved", "承認済み"),
@@ -167,6 +235,30 @@ pub(super) fn playback_offer(
             "Applies to playback when you select Apply.",
             "「適用」を押した時点の再生に反映します。",
         ),
+    };
+    let execution = playback_execution(step);
+    let retry = matches!(execution, Some(PlaybackExecution::Rejected(_)));
+    let follow_up = matches!(execution, Some(PlaybackExecution::Applied(_)))
+        .then(|| super::local_follow_up(item.id).and_then(sample))
+        .flatten()
+        .map(|entry| entry.localized(app.store.locale));
+    let status = match execution {
+        Some(PlaybackExecution::Applying) => Some((app.store.t("Applying…", "適用中…"), None)),
+        Some(PlaybackExecution::Applied(reply)) => {
+            Some((app.store.t("Applied", "適用済み"), Some(reply)))
+        }
+        Some(PlaybackExecution::Rejected(reason)) => Some((
+            app.store.t("Could not apply", "適用できませんでした"),
+            Some(reason),
+        )),
+        Some(PlaybackExecution::Unconfirmed(reason)) => Some((
+            app.store.t(
+                "Result unconfirmed. Check playback before applying this action again.",
+                "実行結果を確認できませんでした。再度適用する前に再生状態を確認してください。",
+            ),
+            Some(reason),
+        )),
+        None => None,
     };
     Some(
         div()
@@ -193,10 +285,49 @@ pub(super) fn playback_offer(
                     .text_color(rgb(p.secondary_text))
                     .child(hint),
             )
+            .when_some(status, |card, (label, details)| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_sm()
+                        .child(label)
+                        .when_some(details, |status, details| {
+                            status.child(div().text_xs().child(details))
+                        }),
+                )
+            })
+            .when(retry, |card| {
+                let id = id.clone();
+                card.child(
+                    div().flex().flex_wrap().child(
+                        Button::new(("retry-playback-offer", index))
+                            .small()
+                            .label(app.store.t("Retry this action", "この操作を再試行"))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                decide_playback(app, &id, OfferDecision::Retry, cx);
+                            })),
+                    ),
+                )
+            })
+            .when_some(follow_up, |card, action| {
+                card.child(
+                    div().flex().flex_wrap().child(
+                        Button::new(("playback-offer-follow-up", index))
+                            .small()
+                            .label(action.title)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |app, _, _, cx| choose(app, action, cx))),
+                    ),
+                )
+            })
             .when(decision.is_none(), |card| {
                 card.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             Button::new(("apply-playback-offer", index))
@@ -205,20 +336,7 @@ pub(super) fn playback_offer(
                                 .label(app.store.t("Apply", "適用"))
                                 .disabled(busy)
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    if app.store.ai_busy
-                                        || app.store.ai_eq_busy
-                                        || app.store.ai_local_busy
-                                    {
-                                        return;
-                                    }
-                                    if let Some(item) = resolve_playback(
-                                        &mut app.store.ai_messages,
-                                        &id,
-                                        app.store.locale,
-                                        true,
-                                    ) {
-                                        choose(app, item, cx);
-                                    }
+                                    decide_playback(app, &id, OfferDecision::Apply, cx);
                                 })),
                         )
                         .child(
@@ -227,13 +345,7 @@ pub(super) fn playback_offer(
                                 .ghost()
                                 .label(app.store.t("Dismiss", "見送る"))
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    resolve_playback(
-                                        &mut app.store.ai_messages,
-                                        &dismiss,
-                                        app.store.locale,
-                                        false,
-                                    );
-                                    cx.notify();
+                                    decide_playback(app, &dismiss, OfferDecision::Dismiss, cx);
                                 })),
                         ),
                 )
@@ -242,7 +354,7 @@ pub(super) fn playback_offer(
 }
 
 pub(super) fn choose(app: &mut UltraFastApp, item: LocalizedSample, cx: &mut AppCx<'_>) {
-    if app.store.ai_busy || app.store.ai_local_busy || app.store.ai_eq_busy {
+    if local_busy(&app.store) {
         return;
     }
     app.store.copilot_tab = CopilotTab::Chat;
@@ -250,6 +362,15 @@ pub(super) fn choose(app: &mut UltraFastApp, item: LocalizedSample, cx: &mut App
         return send(app, prompt.into(), cx);
     }
     let id = item.id;
+    app.store.push_ai(AiUiMessage {
+        role: "user".into(),
+        text: item.title.into(),
+        step: Some(json!({"kind":"local_request","action":id})),
+    });
+    execute(app, id, None, cx);
+}
+
+fn execute(app: &mut UltraFastApp, id: &'static str, offer: Option<String>, cx: &mut AppCx<'_>) {
     let request = ActionRequest {
         action: id.into(),
         locale: Some(app.store.locale.code().into()),
@@ -257,16 +378,18 @@ pub(super) fn choose(app: &mut UltraFastApp, item: LocalizedSample, cx: &mut App
         run_id: None,
         suggest_only: false,
     };
-    app.store.push_ai(AiUiMessage {
-        role: "user".into(),
-        text: item.title.into(),
-        step: Some(json!({"kind":"local_request","action":id})),
-    });
     app.store.ai_local_busy = true;
-    app.run_backend(
-        move |backend| async move { Ok(backend.ai_action(request).await) },
+    run_backend_result(
+        app,
+        move |backend| async move { backend.ai_action(request).await },
         move |app, result, cx| {
             app.store.ai_local_busy = false;
+            if let Some(offer) = offer {
+                if let Some(step) = offer_step(&mut app.store.ai_messages, &offer) {
+                    settle_playback(step, result);
+                }
+                return;
+            }
             match result {
                 Ok(reply) => {
                     if let Some(card) = reply.card() {
@@ -777,15 +900,71 @@ mod tests {
             step: Some(json!({"kind":"playback_offer","id":id,"action":action,"title":"forged"})),
         };
         let mut messages = [message("one", "sleep_25"), message("two", "rate_fast")];
-        assert!(resolve_playback(&mut messages, "missing", Locale::Ja, true).is_none());
-        assert!(resolve_playback(&mut messages, "two", Locale::Ja, false).is_none());
-        assert!(resolve_playback(&mut messages, "two", Locale::Ja, true).is_none());
-        let item = resolve_playback(&mut messages, "one", Locale::Ja, true).unwrap();
+        assert!(offer_step(&mut messages, "missing").is_none());
+        let two = offer_step(&mut messages, "two").unwrap();
+        assert!(resolve_playback(two, Locale::Ja, OfferDecision::Dismiss).is_none());
+        assert!(resolve_playback(two, Locale::Ja, OfferDecision::Apply).is_none());
+        assert_eq!(two["accepted"], false);
+        let one = offer_step(&mut messages, "one").unwrap();
+        let item = resolve_playback(one, Locale::Ja, OfferDecision::Apply).unwrap();
         assert_eq!(item.title, "25分で止める");
-        assert!(resolve_playback(&mut messages, "one", Locale::Ja, true).is_none());
+        assert_eq!(one["accepted"], true);
+        assert!(resolve_playback(one, Locale::Ja, OfferDecision::Apply).is_none());
         for bad in ["ask_practice", "eq_vocal", "unknown", "focus_25"] {
-            assert!(resolve_playback(&mut [message("x", bad)], "x", Locale::En, true).is_none());
+            let mut bad_message = message("x", bad);
+            let step = bad_message.step.as_mut().unwrap();
+            assert!(resolve_playback(step, Locale::En, OfferDecision::Apply).is_none());
         }
+    }
+
+    #[test]
+    fn rejected_playback_requires_a_retry_and_keeps_its_approval() {
+        let mut step = json!({"kind":"playback_offer","id":"offer","action":"sleep_25"});
+        resolve_playback(&mut step, Locale::En, OfferDecision::Apply).unwrap();
+        assert!(resolve_playback(&mut step, Locale::En, OfferDecision::Retry).is_none());
+        settle_playback(&mut step, Err(BackendError::bad_request("precondition")));
+        assert_eq!(step["accepted"], true);
+        assert!(matches!(
+            playback_execution(&step),
+            Some(PlaybackExecution::Rejected(reason)) if reason == "precondition"
+        ));
+        assert!(resolve_playback(&mut step, Locale::En, OfferDecision::Apply).is_none());
+        let action = resolve_playback(&mut step, Locale::En, OfferDecision::Retry).unwrap();
+        assert_eq!(action.id, "sleep_25");
+        settle_playback(
+            &mut step,
+            Ok(ActionReply {
+                action: action.id.into(),
+                reply: "Timer set".into(),
+                eq: None,
+                proposal: None,
+            }),
+        );
+        assert!(matches!(
+            playback_execution(&step),
+            Some(PlaybackExecution::Applied(reply)) if reply == "Timer set"
+        ));
+        assert!(resolve_playback(&mut step, Locale::En, OfferDecision::Retry).is_none());
+    }
+
+    #[test]
+    fn unconfirmed_playback_cannot_be_resent_from_the_same_card() {
+        let mut step = json!({"kind":"playback_offer","id":"offer","action":"sleep_25"});
+        resolve_playback(&mut step, Locale::En, OfferDecision::Apply).unwrap();
+        settle_playback(&mut step, Err(BackendError::internal("response lost")));
+        assert_eq!(step["accepted"], true);
+        assert!(matches!(
+            playback_execution(&step),
+            Some(PlaybackExecution::Unconfirmed(_))
+        ));
+        for decision in [
+            OfferDecision::Retry,
+            OfferDecision::Apply,
+            OfferDecision::Dismiss,
+        ] {
+            assert!(resolve_playback(&mut step, Locale::En, decision).is_none());
+        }
+        assert_eq!(step["accepted"], true);
     }
 
     #[test]

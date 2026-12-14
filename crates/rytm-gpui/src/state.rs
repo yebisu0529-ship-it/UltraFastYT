@@ -630,6 +630,7 @@ pub struct AppStore {
     pub shortcuts_open: bool,
     pub queue_open: bool,
     pub talk_translate_open: bool,
+    pub(crate) talk_translate_generation: u64,
     pub mini_mode: bool,
     pub fullscreen: bool,
     pub focus_mode: bool,
@@ -638,6 +639,7 @@ pub struct AppStore {
     pub playback: PlaybackSnapshot,
     pub config: AppConfig,
     pub account: AccountStatus,
+    pub(crate) auth_generation: u64,
     pub audio_output: AudioOutputState,
     pub update_status: UpdateStatus,
     pub sleep_timer: SleepTimerStatus,
@@ -704,6 +706,7 @@ pub struct AppStore {
     pub cinema_comments_open: bool,
     pub cinema_hide_shorts: bool,
     pub cinema_audio_only: bool,
+    pub(crate) cinema_caption_generation: u64,
     pub cinema_caption_lang: Option<String>,
     pub cinema_caption_vtt: Option<String>,
     pub cinema_quality: String,
@@ -776,6 +779,7 @@ impl AppStore {
             shortcuts_open: false,
             queue_open: false,
             talk_translate_open: false,
+            talk_translate_generation: 0,
             mini_mode: cfg.initial_mini,
             fullscreen: false,
             focus_mode: false,
@@ -787,6 +791,7 @@ impl AppStore {
             },
             config: config.clone(),
             account: AccountStatus::default(),
+            auth_generation: 0,
             audio_output: AudioOutputState::default(),
             update_status: UpdateStatus::default(),
             sleep_timer: SleepTimerStatus::default(),
@@ -860,6 +865,7 @@ impl AppStore {
             cinema_comments_open: false,
             cinema_hide_shorts: config.hide_shorts,
             cinema_audio_only: false,
+            cinema_caption_generation: 0,
             cinema_caption_lang: None,
             cinema_caption_vtt: None,
             cinema_quality: config.video_preferred_quality.clone(),
@@ -1407,12 +1413,30 @@ impl AppStore {
     }
 
     pub fn set_config(&mut self, config: AppConfig) {
+        let old = &self.config.talk_translate;
+        let new = &config.talk_translate;
+        if old.endpoint != new.endpoint
+            || old.target_lang != new.target_lang
+            || old.easy_japanese != new.easy_japanese
+        {
+            self.talk_translate_generation = self.talk_translate_generation.wrapping_add(1);
+        }
         self.locale = Locale::resolve(&config.locale);
         if config.waveform_fx_mode == WaveformFxMode::Off {
             self.clear_waveform_transients();
         }
         self.waveform_frame.fx_mode = config.waveform_fx_mode;
         self.config = config;
+    }
+
+    pub(crate) fn apply_auth_change(&mut self, account: AccountStatus) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.account = account;
+        self.cloud_liked.clear();
+        self.cloud_playlists.clear();
+        self.cloud_history.clear();
+        self.yt_subs.clear();
+        self.yt_watch_later.clear();
     }
 
     pub fn set_playback(&mut self, snapshot: PlaybackSnapshot) {
@@ -1449,6 +1473,8 @@ impl AppStore {
             };
         }
         if media_changed {
+            self.cinema_caption_generation = self.cinema_caption_generation.wrapping_add(1);
+            self.last_watch_video_id = None;
             self.lyrics = None;
             self.lyrics_offset.reset_for_track();
             if video_changed
@@ -1642,14 +1668,7 @@ impl AppStore {
                     ),
                 );
             }
-            WsEvent::Auth(account) => {
-                self.account = account;
-                self.cloud_liked.clear();
-                self.cloud_playlists.clear();
-                self.cloud_history.clear();
-                self.yt_subs.clear();
-                self.yt_watch_later.clear();
-            }
+            WsEvent::Auth(account) => self.apply_auth_change(account),
             WsEvent::Loudness(frame) => self.playback.loudness = Some(frame),
             WsEvent::SignalPath(path) => self.playback.signal_path = Some(path),
             WsEvent::VideoSync(frame) => {
@@ -2249,6 +2268,66 @@ mod tests {
                 chapters: Vec::new(),
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn translation_responses_are_scoped_to_each_visit_and_language_change() {
+        let (_rt, mut store) = test_store();
+        let first = video_snapshot();
+        store.set_playback(first.clone());
+        store.last_watch_video_id = Some("v1".into());
+        let generation = store.cinema_caption_generation;
+        let mut changed = first.clone();
+        changed.position_ms += 500;
+        store.set_playback(changed.clone());
+        assert_eq!(store.cinema_caption_generation, generation);
+        assert_eq!(store.last_watch_video_id.as_deref(), Some("v1"));
+        changed.current_video.as_mut().unwrap().id = "v2".into();
+        store.set_playback(changed);
+        store.set_playback(first);
+        assert_eq!(store.cinema_caption_generation, generation + 2);
+        assert!(store.last_watch_video_id.is_none());
+        let original = store.config.clone();
+        let mut next = original.clone();
+        let before = store.talk_translate_generation;
+        next.talk_translate.enabled = !next.talk_translate.enabled;
+        store.set_config(next.clone());
+        assert_eq!(store.talk_translate_generation, before);
+        next.talk_translate.target_lang = "de".into();
+        store.set_config(next.clone());
+        next.talk_translate.easy_japanese = !next.talk_translate.easy_japanese;
+        store.set_config(next.clone());
+        next.talk_translate.endpoint.push_str("/other");
+        store.set_config(next);
+        store.set_config(original);
+        assert_eq!(store.talk_translate_generation, before + 4);
+    }
+
+    #[test]
+    fn sign_out_and_auth_events_clear_personal_shelves_and_invalidate_pending_requests() {
+        let (_rt, mut store) = test_store();
+        for through_ws in [false, true] {
+            store.cloud_liked.push(mk_test_track("liked", 1000));
+            store
+                .yt_watch_later
+                .push(video_snapshot().current_video.unwrap());
+            store.yt_subs.push(rytm_core::ChannelSubscription {
+                channel_id: "channel".into(),
+                name: "name".into(),
+                avatar_url: None,
+                subscribed_at: String::new(),
+            });
+            let old = store.auth_generation;
+            if through_ws {
+                store.apply_ws_event(WsEvent::Auth(Default::default()));
+            } else {
+                store.apply_auth_change(Default::default());
+            }
+            assert_eq!(store.auth_generation, old + 1);
+            assert!(store.cloud_liked.is_empty());
+            assert!(store.yt_subs.is_empty());
+            assert!(store.yt_watch_later.is_empty());
         }
     }
 

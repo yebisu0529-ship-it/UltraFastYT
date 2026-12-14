@@ -87,18 +87,19 @@ pub fn render(
     let primary = art_color(&art_palette.ambient_primary, p.accent);
     let secondary = art_color(&art_palette.ambient_secondary, p.secondary_accent);
     let luminous = art_color(&art_palette.accent_luminous, p.accent);
-    let sidebar = if app.store.focus_mode || app.store.fullscreen {
-        0.0
-    } else {
-        crate::components::sidebar::SIDEBAR_WIDTH
-    };
     let viewport = window.viewport_size();
-    let width = (f32::from(viewport.width) - sidebar).max(320.0);
+    let width = app.content_width(window).max(280.0);
     let stage_h = f32::from(viewport.height).max(360.0);
     let stacked = width < 740.0;
     let inline_queue =
         !app.store.queue_open && app.store.stage_queue_open && can_dock_queue(&app.store, window);
-    let pad = if width < 1080.0 { 16.0 } else { 20.0 };
+    let pad = if width < 360.0 {
+        8.0
+    } else if width < 1080.0 {
+        16.0
+    } else {
+        20.0
+    };
     let queue_w = if inline_queue { 296.0 } else { 0.0 };
     let has_timed_lyrics = track.as_ref().is_some_and(|t| {
         app.store
@@ -112,7 +113,7 @@ pub fn render(
         && has_timed_lyrics;
 
     let stage_pad = if full_kinetic_focus { 0.0 } else { pad };
-    let inner = (width - 2.0 * stage_pad - queue_w).max(320.0);
+    let inner = (width - 2.0 * stage_pad - queue_w).max(280.0);
     let container_w = if full_kinetic_focus {
         inner
     } else {

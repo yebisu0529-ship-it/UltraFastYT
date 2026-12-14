@@ -2,10 +2,10 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Bounds, Context, CursorStyle, DispatchPhase, Div, Entity, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, linear_color_stop,
-    linear_gradient, point, px, rgb, size,
+    Bounds, Context, CursorStyle, DispatchPhase, Div, Entity, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
+    Point, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, fill,
+    linear_color_stop, linear_gradient, point, px, rgb, size,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
@@ -20,6 +20,7 @@ use crate::{
     components::waveform,
     i18n::{Locale, Text},
     icons::{IconName, icon},
+    state::AppStore,
     theme::RytmThemePalette,
 };
 
@@ -57,11 +58,25 @@ const PRESETS: [(&str, &str, [f32; 10]); 6] = [
     ),
 ];
 
-#[derive(Default)]
 struct EqEditor {
     pending: Option<EqSettings>,
     saving: bool,
     original_gain: Option<f32>,
+    _activation: Subscription,
+}
+
+impl EqEditor {
+    fn cancel_drag(&mut self, store: &mut AppStore) -> bool {
+        self.original_gain = None;
+        let dragging = store.eq_dragging_band.take().is_some();
+        let hovered = store.eq_hover_band.take().is_some();
+        if dragging {
+            let eq = self.pending.as_ref().unwrap_or(&store.playback.eq);
+            store.eq_live_gains = eq.bands_db;
+            store.eq_preset_name.clone_from(&eq.preset);
+        }
+        dragging || hovered
+    }
 }
 
 pub fn render(
@@ -69,9 +84,26 @@ pub fn render(
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
-    let editor = window.use_state(cx, |_, _| EqEditor::default());
-    if editor.read(cx).original_gain.is_none() {
-        app.store.eq_dragging_band = None;
+    let owner = cx.weak_entity();
+    let editor = window.use_state(cx, |window, cx| EqEditor {
+        pending: None,
+        saving: false,
+        original_gain: None,
+        _activation: cx.observe_window_activation(
+            window,
+            move |editor: &mut EqEditor, window, cx| {
+                if !window.is_window_active() {
+                    let _ = owner.update(cx, |app, cx| {
+                        if editor.cancel_drag(&mut app.store) {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        ),
+    });
+    if editor.read(cx).original_gain.is_none() && app.store.eq_dragging_band.is_some() {
+        editor.update(cx, |editor, _| editor.cancel_drag(&mut app.store));
     }
     let eq = editor
         .read(cx)
@@ -95,12 +127,7 @@ pub fn render(
         app.store.eq_dragging_band.is_some(),
     );
     let selected_band = app.store.eq_dragging_band.or(app.store.eq_hover_band);
-    let side = if app.store.focus_mode || app.store.fullscreen {
-        0.0
-    } else {
-        crate::components::sidebar::SIDEBAR_WIDTH
-    };
-    let available_width = f32::from(window.viewport_size().width) - side;
+    let available_width = app.content_width(window);
     let p = active_palette(app);
     let store = &app.store;
     let preset_name = if let Some(pending) = &editor.read(cx).pending {
@@ -232,7 +259,11 @@ pub fn render(
                                 .child(
                                     div()
                                         .font_semibold()
-                                        .child(store.t("Gain curve", "ゲインカーブ")),
+                                        .child(if available_width < 600.0 {
+                                            store.t("Gain (dB)", "ゲイン (dB)")
+                                        } else {
+                                            store.t("Gain curve", "ゲインカーブ")
+                                        }),
                                 )
                                 .when_some(selected_band, |view, band| {
                                     view.child(
@@ -458,7 +489,12 @@ fn monotone_tangents(gains: &[f32; 10]) -> [f32; 10] {
     m
 }
 
-fn sample_gain_with_tangents(gains: &[f32; 10], tangents: &[f32; 10], segment: usize, t: f32) -> f32 {
+fn sample_gain_with_tangents(
+    gains: &[f32; 10],
+    tangents: &[f32; 10],
+    segment: usize,
+    t: f32,
+) -> f32 {
     let t2 = t * t;
     let t3 = t2 * t;
     let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
@@ -549,9 +585,15 @@ fn graph(
     let prepaint = bounds.clone();
     let hit_test = bounds.clone();
     let drag_editor = editor.clone();
+    let at_move = editor.clone();
     let at_release = editor.clone();
-    let drag = cx.listener(move |app, event: &MouseMoveEvent, _, cx| {
+    let drag = cx.listener(move |app, event: &MouseMoveEvent, window, cx| {
         if let Some(band) = app.store.eq_dragging_band {
+            if !window.is_window_active() || event.pressed_button != Some(MouseButton::Left) {
+                at_move.update(cx, |editor, _| editor.cancel_drag(&mut app.store));
+                cx.notify();
+                return;
+            }
             let gain = Plot::new(bounds.get(), gutter).gain_at(event.position.y);
             if app.store.eq_live_gains[band] != gain {
                 app.store.eq_live_gains[band] = gain;
@@ -559,13 +601,18 @@ fn graph(
             }
         }
     });
-    let release = cx.listener(move |app, event: &MouseUpEvent, _, cx| {
-        let Some(band) = app.store.eq_dragging_band.take() else {
+    let release = cx.listener(move |app, event: &MouseUpEvent, window, cx| {
+        let Some(band) = app.store.eq_dragging_band else {
             return;
         };
-        let original = at_release.update(cx, |editor, _| editor.original_gain.take());
         let gain = Plot::new(prepaint.get(), gutter).gain_at(event.position.y);
-        if original.is_some_and(|original| gain != original) {
+        let changed = window.is_window_active()
+            && at_release
+                .read(cx)
+                .original_gain
+                .is_some_and(|original| gain != original);
+        at_release.update(cx, |editor, _| editor.cancel_drag(&mut app.store));
+        if changed {
             edit_eq(app, &at_release, cx, |eq| set_band(eq, band, gain));
         } else {
             cx.notify();
@@ -591,7 +638,7 @@ fn graph(
                 move |bounds, (), window, _| {
                     paint_graph(Plot::new(bounds, gutter), &gains, selected, p, window);
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture && event.dragging() {
+                        if phase == DispatchPhase::Capture {
                             drag(event, window, cx);
                         }
                     });
@@ -621,15 +668,17 @@ fn graph(
                     format!("{gain:+.0}")
                 })
         }))
-        .child(
-            div()
-                .absolute()
-                .left_2()
-                .bottom_3()
-                .text_xs()
-                .text_color(rgb(p.muted_text))
-                .child("dB"),
-        )
+        .when(width >= 600.0, |chart| {
+            chart.child(
+                div()
+                    .absolute()
+                    .left_2()
+                    .bottom_3()
+                    .text_xs()
+                    .text_color(rgb(p.muted_text))
+                    .child("dB"),
+            )
+        })
         .child(
             div()
                 .absolute()
@@ -668,6 +717,12 @@ fn graph(
                     edit_eq(app, &drag_editor, cx, |eq| set_band(eq, band, 0.0));
                     return;
                 }
+                let eq = drag_editor
+                    .read(cx)
+                    .pending
+                    .as_ref()
+                    .unwrap_or(&app.store.playback.eq);
+                let gains = eq.bands_db.map(clamp_gain);
                 let original = gains[band];
                 drag_editor.update(cx, |editor, _| editor.original_gain = Some(original));
                 app.store.eq_dragging_band = Some(band);
@@ -1564,6 +1619,58 @@ fn stepper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_drag_restores_the_latest_pending_edit_and_allows_a_new_drag() {
+        use std::sync::Arc;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let backend = Arc::new(rytm_server::MockBackend::new(std::env::temp_dir()));
+        let mut store = AppStore::new(&crate::GpuiDesktopConfig {
+            runtime: runtime.handle().clone(),
+            server_state: Arc::new(rytm_server::ServerState::new(backend, "test")),
+            data_dir: std::env::temp_dir(),
+            local_base_url: "http://127.0.0.1:0".into(),
+            initial_axis: rytm_core::AppAxis::Music,
+            initial_config: rytm_core::AppConfig::default(),
+            initial_mini: false,
+            no_tray: true,
+            on_open_auth: Arc::new(|_| {}),
+            on_window_action: Arc::new(|_| {}),
+            on_drop_files: Arc::new(|_| {}),
+            stop_playback: Arc::new(|| {}),
+        });
+        let mut pending = store.playback.eq.clone();
+        set_band(&mut pending, 2, 4.0);
+        let mut editor = EqEditor {
+            pending: Some(pending.clone()),
+            saving: true,
+            original_gain: Some(4.0),
+            _activation: Subscription::new(|| {}),
+        };
+        store.eq_dragging_band = Some(2);
+        store.eq_hover_band = Some(2);
+        store.eq_live_gains[2] = -7.0;
+
+        assert!(editor.cancel_drag(&mut store));
+        assert_eq!(editor.original_gain, None);
+        assert_eq!(store.eq_dragging_band, None);
+        assert_eq!(store.eq_hover_band, None);
+        assert_eq!(store.eq_live_gains, pending.bands_db);
+        assert_eq!(store.eq_preset_name, pending.preset);
+        assert_eq!(editor.pending.as_ref(), Some(&pending));
+        assert!(editor.saving);
+        assert!(!editor.cancel_drag(&mut store));
+
+        editor.pending = None;
+        editor.original_gain = Some(store.playback.eq.bands_db[5]);
+        store.eq_dragging_band = Some(5);
+        store.eq_live_gains[5] = 9.0;
+        assert!(editor.cancel_drag(&mut store));
+        assert_eq!(store.eq_live_gains, store.playback.eq.bands_db);
+    }
 
     #[test]
     fn loudness_smoothing_preserves_peak_attack_and_missing_values() {

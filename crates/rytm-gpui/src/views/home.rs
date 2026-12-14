@@ -1151,9 +1151,8 @@ pub fn render(
             .or_else(|| data.quick_picks.first().cloned())
             .or_else(|| data.sections.iter().find_map(|s| s.items.first().cloned()));
         let transport = hero_transport(current_status);
-        let available = f32::from(window.viewport_size().width)
-            - crate::components::sidebar::SIDEBAR_WIDTH
-            - 48.0;
+        let available = app.content_width(window) - 48.0;
+        let portrait = available < 374.0;
         let stack_picks = available < 470.0 + 16.0 + 380.0;
         let art_size = if available < 480.0 { 96.0 } else { 148.0 };
 
@@ -1188,6 +1187,7 @@ pub fn render(
             })
             .flex()
             .items_center()
+            .when(portrait, |el| el.flex_col())
             .gap_5()
             .map(|card| {
                 let Some(track) = hero_track else {
@@ -1340,7 +1340,8 @@ pub fn render(
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .when(portrait, |el| el.w_full().flex_none())
+                        .when(!portrait, |el| el.flex_1())
                         .min_w_0()
                         .flex()
                         .flex_col()
