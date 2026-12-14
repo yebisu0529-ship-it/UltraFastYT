@@ -331,7 +331,7 @@
           <div class="section-eyebrow">02 / INTERFACE</div>
           <h2 class="section-title" data-i18n="gallerySectionTitle">画面プレビュー</h2>
           <p class="section-lead" data-i18n="gallerySectionLead">
-            同期歌詞ステージ、AI Copilot ドロワー、ホーム＆楽曲発掘、10バンド EQ の主要画面を切り替えて確認できます。
+            実際のデスクトップ版を、架空の曲と歌詞で撮影しました。タブで4つの画面を切り替えられます。
           </p>
         </div>
 
@@ -340,29 +340,29 @@
             <button type="button" class="gallery-tab is-active" role="tab" aria-selected="true" data-gallery-id="stage">
               <span class="gallery-tab-num">01</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galStageTab">3カラム同期歌詞 &amp; 公式 MV</span>
-                <span class="gallery-tab-sub" data-i18n="galStageSub">同期 LRC · 再生キュー · オプトイン MV</span>
+                <span class="gallery-tab-title" data-i18n="galStageTab">プレイヤーと同期歌詞</span>
+                <span class="gallery-tab-sub" data-i18n="galStageSub">ジャケット · 同期歌詞 · 再生キュー</span>
               </span>
             </button>
             <button type="button" class="gallery-tab" role="tab" aria-selected="false" data-gallery-id="copilot">
               <span class="gallery-tab-num">02</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galCopilotTab">AI Copilot &amp; MCP ヘッドレス制御</span>
+                <span class="gallery-tab-title" data-i18n="galCopilotTab">AI Copilot のサンプル</span>
                 <span class="gallery-tab-sub" data-i18n="galCopilotSub">Ctrl+J · 62 サンプル · 端末内で 38 項目</span>
               </span>
             </button>
             <button type="button" class="gallery-tab" role="tab" aria-selected="false" data-gallery-id="home">
               <span class="gallery-tab-num">03</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galHomeTab">ホーム &amp; Discovery Lab</span>
-                <span class="gallery-tab-sub" data-i18n="galHomeSub">未知楽曲発掘 · チャート · Quick Picks</span>
+                <span class="gallery-tab-title" data-i18n="galHomeTab">ホームとクイックピック</span>
+                <span class="gallery-tab-sub" data-i18n="galHomeSub">クリアガラス · 再生の再開 · 次の曲</span>
               </span>
             </button>
             <button type="button" class="gallery-tab" role="tab" aria-selected="false" data-gallery-id="eq">
               <span class="gallery-tab-num">04</span>
               <span class="gallery-tab-copy">
-                <span class="gallery-tab-title" data-i18n="galEqTab">10バンド EQ &amp; 音質調整</span>
-                <span class="gallery-tab-sub" data-i18n="galEqSub">f64 PEQ · WSOLA · True-Peak LUFS</span>
+                <span class="gallery-tab-title" data-i18n="galEqTab">10バンド EQ</span>
+                <span class="gallery-tab-sub" data-i18n="galEqSub">プリセット · ゲインカーブ · 曲別 EQ</span>
               </span>
             </button>
           </div>
@@ -383,9 +383,9 @@
               <img
                 id="galleryImage"
                 src="assets/screen-stage.png"
-                alt="UltraFastYT の 3カラム同期歌詞ステージと公式 MV 表示"
-                width="1280"
-                height="720"
+                alt="左にジャケット、中央に今の行を強調した歌詞、右に12曲の再生キュー"
+                width="1536"
+                height="864"
                 loading="eager"
                 onerror="this.onerror=null;this.src='assets/cover.png';"
               >
@@ -393,15 +393,15 @@
 
             <figcaption class="stage-caption-bar">
               <div class="stage-caption-text">
-                <h3 class="stage-caption-title" id="galleryCaptionTitle">3カラム同期歌詞 &amp; 公式 MV</h3>
+                <h3 class="stage-caption-title" id="galleryCaptionTitle">プレイヤーと同期歌詞</h3>
                 <p class="stage-caption-desc" id="galleryCaptionDesc">
-                  ジャケットやミュート公式 MV、タイミング調整できる同期歌詞（LRCLIB / ネイティブ歌詞）、再生順キューを 3 カラムで見やすく並べて表示します。
+                  歌詞を追いながら、タイミングを調整したり好きな区間を繰り返したりできます。右のキューでは曲の検索や並べ替えができます。
                 </p>
               </div>
               <div class="stage-tags" id="galleryTags">
                 <span class="mono-tag">LRCLIB + MPLYt</span>
-                <span class="mono-tag">±0.25s Offset</span>
-                <span class="mono-tag">Opt-In MV</span>
+                <span class="mono-tag">±0.1s · Shift ±0.5s</span>
+                <span class="mono-tag">A–B</span>
               </div>
             </figcaption>
           </figure>
@@ -461,7 +461,7 @@
             </div>
             <h3 class="feature-title" data-i18n="feat3Title">3カラム同期歌詞 &amp; 公式 MV</h3>
             <p class="feature-desc" data-i18n="feat3Desc">
-              LRCLIB とネイティブ歌詞、再生キュー、ミュート公式 MV を 3 カラムで見やすく並べます。±0.25 秒のタイミング調整、文字サイズ変更、SponsorBlock スキップにも対応します。
+              LRCLIB とネイティブ歌詞、再生キュー、ミュート公式 MV を 3 カラムで見やすく並べます。0.1秒刻みの同期調整（Shiftで0.5秒）、文字サイズ変更、SponsorBlock スキップにも対応します。
             </p>
             <div class="feature-tags">
               <span class="mono-tag">LRCLIB</span>
@@ -806,6 +806,13 @@
       </div>
 
       <div class="footer-legal">
+        <p class="footer-credits">
+          <span data-i18n="footerContributors">コントリビューター（レビュー・不具合報告）</span>
+          <a href="https://github.com/MaryCache">@MaryCache</a>
+          · <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues/1">#1</a>
+          · <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues/2">#2</a>
+          · <a href="https://github.com/yebisu0529-ship-it/UltraFastYT/issues/3">#3</a>
+        </p>
         <p class="footer-copyright">Copyright © 2026 yebisu0529-ship-it / UltraFastYT Contributors · MIT License</p>
         <p class="footer-disclaimer" data-i18n="footerDisclaimer">
           本プロジェクトは非公式クライアントです。YouTube、YouTube Music および Google LLC とは一切関係ありません。

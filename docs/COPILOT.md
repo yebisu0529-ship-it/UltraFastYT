@@ -33,9 +33,11 @@
 
 ### AIを使うとき
 
-デスクトップ版は「接続と MCP」、Web版はAIの設定タブで接続先を選びます。Codex CLIは「自動」でCLIの既定モデルを使用します。アカウントで利用できる場合は **GPT-6.3 Astra** を選び、保存すると切り替わります。
+デスクトップ版は「接続と MCP」、Web版は「AI接続」で接続先を選びます。どちらも Codex CLI、OpenAI OAuth、OpenAI API、OpenRouter、Gemini、Anthropic、Ollama、OpenAI 互換のカスタム接続に対応します。Codex CLIは「自動」でCLIの既定モデルを使用します。アカウントで利用できる場合は **GPT-6.3 Astra** を選び、保存すると切り替わります。
 
 組み込みの質問では必要な情報だけを用意します。たとえば、音質の相談には帯域の数値、歌詞の解説には取得できた歌詞本文の一部または全部、週間の振り返りには集計結果を渡します。クラウドのAIを選ぶと、その情報と質問が接続先に送られます。編集した文面と追加質問は自由入力として扱われます。チャット経由でタイマー、ループ、速度のサンプルを提案されたら、カードの「適用」を押すまで再生は変わりません。
+
+操作が拒否された場合は、原因を確認してから同じカードで再試行できます。通信が途切れて結果を確認できない場合は、自動で再実行しません。二重に適用しないよう、まず現在の再生状態を確認してください。
 
 ## Start with a sample
 
@@ -55,7 +57,9 @@ When the track changes, suggestions measured from the previous track expire. On 
 
 ### AI and your data
 
-Under **Connection & MCP**, choose a provider. With Codex CLI, *Auto* uses the CLI default. If available on your account, select **GPT-6.3 Astra** and save. A built-in question supplies relevant readings to the configured provider. Depending on the question, this can include song details, up to 8 KiB of retrieved lyrics, EQ measurements or listening summaries. Edited prompts and follow-ups use the general assistant. *Ask a follow-up* includes up to 1,800 characters of the selected answer. Close the quote to send a new question on its own.
+Open **Connection & MCP** on desktop or the AI connection tab on the web. Both offer Codex CLI, OpenAI OAuth, OpenAI API, OpenRouter, Gemini, Anthropic, Ollama and a custom OpenAI-compatible endpoint. With Codex CLI, *Auto* uses the CLI default. If available on your account, select **GPT-6.3 Astra** and save. A built-in question supplies relevant readings to the configured provider. Depending on the question, this can include song details, up to 8 KiB of retrieved lyrics, EQ measurements or listening summaries. Edited prompts and follow-ups use the general assistant. *Ask a follow-up* includes up to 1,800 characters of the selected answer. Close the quote to send a new question on its own.
+
+If the player rejects a playback action, you can retry it from the same card. If the connection drops before the result arrives, check playback before trying again. Copilot does not repeat the action automatically.
 
 ## CLI
 

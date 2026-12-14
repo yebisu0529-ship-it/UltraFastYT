@@ -321,6 +321,8 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 
 ## キーボードショートカット
 
+macOSのネイティブ版では、検索、Copilot、キュー内検索、ガラス切替、トーク翻訳、時刻付きリンクのコピーに `Cmd` も使えます。Web版の音楽画面では `F` で全画面表示、`Shift+F` でミニプレイヤーを切り替えます。
+
 | キー | 操作 |
 | --- | --- |
 | `Space` | 再生 / 一時停止（YouTube 軸ではシネマ操作） |
@@ -333,7 +335,8 @@ cargo build --release --no-default-features --features desktop -p rytm-app --bin
 | `Shift+M` | 動画の続きを音楽で聴く |
 | `V` | 配信曲を動画で開く、またはシネマへ移動 |
 | `L` | Lyrics Stage (Music) / 10秒進む (シネマ) |
-| `Shift+L` | 単曲動画ループ (シネマ) |
+| `Shift+L` | この動画をリピート（シネマ） |
+| `Ctrl+Shift+L` | トーク翻訳を切り替える（シネマ） |
 | `E` | EQ Studio (Music) |
 | `Q` | 再生キューを開く・閉じる |
 | `J` / `K` / `Left` / `Right` | 10秒戻る / 再生・一時停止 / 5秒戻る / 5秒進む (シネマ) |
@@ -375,6 +378,10 @@ CLI と IPC の詳細は [docs/API_CONTRACT.md](docs/API_CONTRACT.md) を参照�
 Windows では `scripts/package.ps1`、macOS と Linux では `bash scripts/package-unix.sh` を使います。アーカイブと `SHA256SUMS.txt` は `dist/` に出力されます。Music 単体版は `-MusicOnly` または `--musiconly` を指定します。
 
 `v*` タグを push すると、Windows x64、macOS の Apple silicon と Intel、Linux x64 向けに両軸版と Music 単体版をビルドします。リリースにはアーカイブ、統合したチェックサム、単体のインストール用スクリプトが公開されます。
+
+## コントリビューター
+
+[@MaryCache](https://github.com/MaryCache) さんが[ネイティブプレイヤー](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/1)、[音声エンジンとストレージ](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/2)、[Web UIとドキュメント](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/3)をレビューし、再生や同期、操作性の問題を報告してくれました。
 
 ## ライセンス・著作権・非公式クライアントについて
 

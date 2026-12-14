@@ -321,6 +321,8 @@ The first command builds both axes. The second builds Music only.
 
 ## Keyboard shortcuts
 
+In the native macOS app, use `Cmd` in place of `Ctrl` for search, Copilot, the queue filter, glass mode, Talk translation, and timestamped links. In Web Music, `F` toggles fullscreen and `Shift+F` opens the mini player.
+
 | Key | Action |
 | --- | --- |
 | `Space` | Play / Pause (Cinema-scoped when on YouTube axis) |
@@ -334,6 +336,7 @@ The first command builds both axes. The second builds Music only.
 | `V` | Open the streamed song as a video or switch to Cinema |
 | `L` | Lyrics Stage (Music) / Seek +10s (Cinema) |
 | `Shift+L` | Single-video loop (Cinema) |
+| `Ctrl+Shift+L` | Toggle Talk translation in Cinema |
 | `E` | EQ Studio (Music) |
 | `Q` | Show or hide the queue |
 | `J` / `K` / `Left` / `Right` | Seek -10s / Play-Pause / Seek -5s / +5s (Cinema) |
@@ -375,6 +378,10 @@ CLI and IPC details: [docs/API_CONTRACT.md](docs/API_CONTRACT.md)
 Use `scripts/package.ps1` on Windows or `bash scripts/package-unix.sh` on macOS and Linux. They write the release archive and `SHA256SUMS.txt` under `dist/`. Use `-MusicOnly` or `--musiconly` to package the Music build.
 
 Pushing a `v*` tag builds full and Music-only archives for Windows x64, macOS Apple silicon and Intel, and Linux x64. The release job publishes the archives, the merged checksums, and standalone installer scripts.
+
+## Contributors
+
+[@MaryCache](https://github.com/MaryCache) reviewed the [native player](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/1), [audio engine and storage](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/2), and [Web UI and documentation](https://github.com/yebisu0529-ship-it/UltraFastYT/issues/3). Their reports helped us find playback, synchronization, and usability problems.
 
 ## License, copyright, and unofficial status
 

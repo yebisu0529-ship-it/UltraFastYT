@@ -3,7 +3,7 @@
 Base URL: `http://127.0.0.1:<port>` (loopback only).
 Auth: Every `/api/*` and `/ws` request requires either header `X-Rytm-Token: <session_token>` or query parameter `?token=<session_token>` (browser WebSocket and `<audio>`/`<video>` tags pass `?token=...`). Requests without a valid token (including `GET /api/health`) return `401 Unauthorized`.
 
-When running inside the `wry` WebView2 desktop window, `main.rs` injects `window.__RYTM_BOOTSTRAP__ = { token, port, axis, rustyoutube_compiled, mini }` via `initialization_script`, OR when accessed via `--web` / `http://127.0.0.1:<port>/?token=<tok>`, `ui/js/api.js` reads `?token=` or `window.__RYTM_BOOTSTRAP__.token`.
+The desktop app starts the native GPUI shell by default and calls the Rust backend directly. The optional `--legacy-webview` shell injects `window.__RYTM_BOOTSTRAP__ = { token, port, axis, rustyoutube_compiled, mini }` into its WebView. In browser mode (`--web`), open the loopback URL printed by the app. `ui/js/api.js` reads the session token from the URL or the bootstrap object.
 
 ## Authentication
 - Required on EVERY `/api/*` route and `/ws`:
@@ -13,6 +13,8 @@ When running inside the `wry` WebView2 desktop window, `main.rs` injects `window
   - Server HTTP tracing scrubs `?token=...` query values so bearer tokens are never emitted in logs.
 
 ## WebSocket `/ws?token=<token>`
+When a subscriber falls behind, the server sends the current playback snapshot, keeps pending notifications such as Copilot results, and refreshes the sleep timer. It discards obsolete audio meters and video clocks. Clients should ignore older sync epochs and non-increasing sequence numbers for the same media and epoch.
+
 Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", content = "payload", rename_all = "snake_case")]`):
 - `{ "type": "state", "payload": <PlaybackSnapshot> }`
 - `{ "type": "spectrum", "payload": { "bands": [f32; 64], "peak": f32, "position_ms": u64 } }`
@@ -28,7 +30,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `{ "type": "video_sync", "payload": <VideoSyncFrame> }`
   - `VideoSyncFrame`: `{ "media_id": String, "sync_epoch": u64, "seq": u64, "media_pts_ms": u64, "rate": f32, "running": bool }`
 - `{ "type": "sleep_timer", "payload": <SleepTimerStatus> }`
-  - `SleepTimerStatus`: `{ "active": bool, "mode": String, "remaining_ms": u64, "fading": bool }` (`mode`: `"off" | "countdown" | "end_of_track"`)
+- `SleepTimerStatus` has `active: bool`, `mode: String`, `remaining_ms: u64`, `fading: bool`, and optional `minutes: u32`. Countdown modes (`minutes`, `duration`, `countdown`) report the original duration in minutes. `off` and `end_of_track` omit it. Older servers may omit it in all modes.
 - `{ "type": "ui_command", "payload": { "request_id": String, "action": Value } }`
   - Dispatched by `POST /api/ui/command`; `RYTM.domBridge.handleRemoteCommand` executes the Browser-Use DOM action on the active renderer and posts the result back to `POST /api/ui/command-result`.
 - `{ "type": "ai_step", "payload": Value }`
@@ -49,6 +51,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
   - `AppConfig` fields:
     - `locale: String` (default `"auto"`)
     - `theme: String` (default `"studio-noir"`)
+- `glass_mode: "off" | "clear" | "dark"` (default `"off"`). The native shell and Web UI share this setting.
     - `youtube_axis_enabled: bool` (default `true`)
     - `audio_engine: String` (default `"native"`)
     - `audio_quality: String` (default `"high"`)
@@ -63,7 +66,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
     - `eq: EqSettings` (`enabled`, `preset`, `bands_db`, `loudness_norm`, `crossfade_secs`, `bass_boost`, `pure_direct`, `true_peak_limiter`, `auto_headroom`, `crossfeed`)
     - `hide_shorts: bool` (`#[serde(default = "default_true")]`, default `true`)
     - `album_art_adaptive_tint: bool` (`#[serde(default)]`, default `false`)
-    - `audio_output_device: Option<String>` (`#[serde(default)]`, default `null`)
+- `audio_output_device: Option<String>` (default `null`). A blank ID or `"default"` (case-insensitive) resolves to `null` and follows system output changes. Other IDs select a specific device.
     - `wasapi_exclusive: bool` (`#[serde(default)]`, default `false`)
     - `video_preferred_quality: String` (`#[serde(default = "default_video_quality")]`, default `"1080p"`)
     - `video_sync_native_audio: bool` (`#[serde(default = "default_true")]`, default `true`)
@@ -79,11 +82,11 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
       - `accent_secondary_hex: Option<String>` (default `null`, `#rrggbb`)
       - `canvas_hex: Option<String>` (default `null`, `#rrggbb`)
       - `custom_css: Option<String>` (default `null`)
-  - Canonical Themes (`CANONICAL_THEMES`, 12 total): `studio-noir`, `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, `catppuccin-mocha`.
+- The 20 canonical theme IDs in `CANONICAL_THEMES` are `studio-noir`, `kyoto-washi`, `oled-ink`, `braun-atelier`, `mcintosh-blue`, `nord-frost`, `tokyo-rain`, `sakura-dusk`, `matcha-zen`, `amber-tape`, `swiss-gallery`, `catppuccin-mocha`, `cyber-neon`, `sunset-lofi`, `emerald-vinyl`, `aurora-glass`, `crimson-studio`, `pastel-cream`, `ocean-abyss`, and `monochrome-zen`.
   - Legacy theme normalization (`normalize_theme_id`): `obsidian-vinyl` -> `studio-noir`, `kyoto-paper` -> `kyoto-washi`, `oled-pure` -> `oled-ink`, `phosphor-studio` -> `amber-tape`; unknown IDs -> `studio-noir`.
 - `GET /api/theme/wallpaper` -> raw wallpaper bytes with stored `Content-Type` and `Cache-Control: no-store` (`404 Not Found` if no wallpaper is stored)
-- `POST /api/theme/wallpaper` -> stores/imports a custom wallpaper (`DefaultBodyLimit` 16 MiB; raw body upload limit **15 MiB** / `15 * 1024 * 1024` bytes; dispatches on `Content-Type`):
-  - `application/json`: body `{ "path": String }` imports wallpaper from a local file path
+- `POST /api/theme/wallpaper` accepts raw uploads up to **15 MiB** (15 × 1024 × 1024 bytes). The router has a 16 MiB request limit.
+  - Sending `application/json`, including a local `path`, returns `400 Bad Request`. Read the file on the client and upload its bytes.
   - `image/*` or `application/octet-stream`: stores raw image bytes (empty body or `> 15 MiB` returns `400 Bad Request`)
   - Unsupported `Content-Type` returns `400 Bad Request`
   - Response: `{ "ok": true, "wallpaper_source": String }`
@@ -151,8 +154,8 @@ Endpoints:
 - `POST /api/player/ab-loop` (body `{ "a_ms": Option<u64>, "b_ms": Option<u64>, "clear": Option<bool> }`) -> `<PlaybackSnapshot>`
 - `POST /api/player/prefetch` (body `{ "id": String, "is_video": bool }`) -> `200 OK`
 - `POST /api/player/video-ended` (body `{ "media_id": String, "sync_epoch": u64 }`) -> `<PlaybackSnapshot>`
-- `GET /api/player/sleep-timer` -> `<SleepTimerStatus>` (`{ "active": bool, "mode": String, "remaining_ms": u64, "fading": bool }`)
-- `POST /api/player/sleep-timer` (body `{ "mode": String, "minutes": Option<u32> }`) -> `<SleepTimerStatus>`
+- `GET /api/player/sleep-timer` returns the current `SleepTimerStatus` described under WebSocket events.
+- `POST /api/player/sleep-timer` takes `{ "mode": String, "minutes": Option<u32> }` and returns `SleepTimerStatus`. Countdown modes default to 30 minutes, cap the duration at 480 minutes, and turn the timer off for zero.
 - `POST /api/player/play-file` (body `{ "path": String }`) -> `<PlaybackSnapshot>`
 - `GET /api/player/queue` -> `<QueueState>` (`{ "items": Vec<Track>, "current_index": Option<usize>, "shuffle": bool, "repeat": RepeatMode, "autoplay_radio": bool }`)
   - `RepeatMode`: `"off" | "all" | "one"` (default `"off"`; `"one"` repeats the current track on automatic end-of-track while explicit `POST /api/player/next` still advances past the focused track and wraps at end)
@@ -181,6 +184,8 @@ Endpoints:
 - `GET /api/library/cache` -> `<CacheSummary>`
 - `DELETE /api/library/cache` -> `<CacheSummary>`
 - `GET /api/lyrics/:id?title=...&artist=...&duration_ms=...` -> `<LyricsBundle>`
+- `GET /api/lyrics/:id/offset` returns `{ "offset_ms": i64 }` for the track.
+- `PUT /api/lyrics/:id/offset` takes `{ "offset_ms": i64 }` and returns `{ "ok": true }`. Both players adjust timing by 100 ms per click or 500 ms with Shift, within ±30 seconds.
 - `GET /api/sponsorblock/:id?axis=music|youtube` -> `{ "segments": Vec<SponsorSegment> }`
 
 ### Cloud Playlist Mutations (Official YouTube Music Account)
@@ -242,8 +247,9 @@ UltraFastYT exposes 21 tools and 4 resources over both stdio (`UltraFastYT.exe m
 - `copilot_action` accepts one local ID, for example `{"action":"eq_balance"}`. Its reply contains the action, an explanation and optional measurements or a draft count. The player receives the approval card separately. The tool does not accept an offer ID or an approval operation. Timers, loops and playback rates from this tool are suggestions. Ordinary MCP sessions receive the full queue from `get_player_state`. A Copilot session uses the bounded player view.
 - Exposed resources (4): `ultrafastyt://state`, `ultrafastyt://queue`, `ultrafastyt://playlists`, `ultrafastyt://ui/tree`.
 
-## Native Desktop Bridge (WebView2 `window.ipc.postMessage`)
-UI sends JSON string `{ "cmd": "...", ... }` to `wry` IPC handler:
+## Legacy WebView bridge (`--legacy-webview`)
+
+The legacy Web UI posts JSON strings such as `{ "cmd": "minimize" }` through `window.ipc.postMessage`. The `wry` handler supports these commands.
 - `minimize`
 - `maximize`
 - `close` (minimizes to tray if `tray_hibernate_webview` or hides window, unless `{ "force": true }`)

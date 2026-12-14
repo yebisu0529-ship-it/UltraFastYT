@@ -1700,6 +1700,19 @@ html[lang="en"] .hero-title {
   border-top: 1px solid var(--border);
 }
 
+.footer-credits {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.footer-credits a {
+  color: var(--amber);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .footer-copyright {
   margin: 0;
   font-family: var(--font-mono);
