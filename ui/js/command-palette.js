@@ -132,6 +132,7 @@
   class CommandPalette {
     constructor() {
       this.overlay = null;
+      this.returnFocus = null;
       this.input = null;
       this.resultsEl = null;
       this.items = [];
@@ -209,6 +210,7 @@
 
     open(prefill = "") {
       if (!this.overlay) return;
+      if (!this.isOpen()) this.returnFocus = document.activeElement;
       this.closeConflictingModals();
       this.input.placeholder = tr("cmd_placeholder", "Search Music, Library, YouTube, actions, or paste URL...");
       this.input.value = prefill;
@@ -221,12 +223,15 @@
       this.youtubeError = null;
       this.overlay.classList.add("open");
       this.rebuild();
-      requestAnimationFrame(() => this.input.focus());
+      this.input.focus({ preventScroll: true });
       if (prefill) this.scheduleRemoteSearch(prefill);
     }
 
     close() {
       if (!this.overlay) return;
+      const focused = document.activeElement;
+      const returnFocus = this.returnFocus;
+      this.returnFocus = null;
       this.overlay.classList.remove("open");
       clearTimeout(this.searchTimer);
       this.searchTimer = null;
@@ -236,6 +241,10 @@
       }
       this.searchSeq += 1;
       this.remoteLoading = false;
+      if (this.overlay.contains(focused)) {
+        focused.blur();
+        returnFocus?.focus?.({ preventScroll: true });
+      }
     }
 
     toggle() {
@@ -429,7 +438,7 @@
         { title: tr("stage_title", "Lyrics Player"), meta: "L", keywords: "lyrics player stage 歌詞付き再生 歌詞", run: () => this.hooks.navigate && this.hooks.navigate("stage") },
         { title: tr("eq_title", "10-Band Parametric EQ Studio"), meta: "E", keywords: "eq equalizer bass", run: () => this.hooks.navigate && this.hooks.navigate("eq") },
         { title: tr("cache_title", "Offline LRU Audio Cache"), meta: tr("nav_cache", "LRU Cache"), keywords: "cache storage lru キャッシュ ストレージ", run: () => this.hooks.navigate && this.hooks.navigate("cache") },
-        { title: tr("cmd_toggle_mini", "Toggle Mini-Player (360×112)"), meta: "F", keywords: "mini player compact", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
+        { title: tr("cmd_toggle_mini", "Toggle Mini-Player (360×112)"), meta: "Shift+F", keywords: "mini player compact", run: () => this.hooks.toggleMini && this.hooks.toggleMini() },
         {
           title: tr("theme_studio_title", "Open Theme Studio"),
           meta: tr("setting_theme", "Theme"),

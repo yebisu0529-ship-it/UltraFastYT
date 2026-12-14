@@ -60,12 +60,13 @@ function createPage() {
     const el = {
       id, tagName, value: "",
       focus: () => { document.activeElement = el; },
+      blur: () => { if (document.activeElement === el) document.activeElement = document.body; },
       select() {},
       contains: (target) => target === el || (id === "queueDrawer" && target?.id === "queueSearchInput"),
       setAttribute() {},
       classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); }, contains: (name) => classes.has(name) },
       addEventListener: (event, listener) => listeners.set(event, listener),
-      dispatch: (event) => listeners.get(event)()
+      dispatch: (event, detail) => listeners.get(event)(detail)
     };
     elements.set(id, el);
     return el;
@@ -185,6 +186,64 @@ test("Music F enters and exits fullscreen, while Shift+F opens Mini", () => {
   page.key("f", { repeat: true });
   assert.deepEqual(page.records.fullscreen, ["enter", "exit"]);
   assert.equal(page.records.mini, 1);
+});
+
+function createPalettePage() {
+  const page = createPage();
+  const frames = [];
+  page.sandbox.requestAnimationFrame = (callback) => frames.push(callback);
+  page.sandbox.clearTimeout = clearTimeout;
+  const opener = page.makeElement("cmdOpenBtn", "BUTTON");
+  const overlay = page.makeElement("cmdPaletteOverlay");
+  const input = page.makeElement("cmdPaletteInput", "INPUT");
+  const results = page.makeElement("cmdPaletteResults");
+  overlay.contains = (el) => el === input || el === results;
+  overlay.classList.add = (name) => overlay.classList.toggle(name, true);
+  overlay.classList.remove = (name) => overlay.classList.toggle(name, false);
+  results.querySelectorAll = () => [];
+  results.querySelector = () => null;
+  page.run("js/command-palette.js");
+  const palette = page.rytm.commandPalette;
+  palette.init({});
+  const flush = () => frames.splice(0).forEach((callback) => callback());
+  return { page, palette, opener, input, results, flush };
+}
+
+test("Escape restores palette focus before an immediate Ctrl+F can be mistaken for typing", () => {
+  const { page, palette, opener, input, flush } = createPalettePage();
+  page.makeElement("queueDrawer");
+  page.makeElement("queueBackdrop");
+  const search = page.makeElement("queueSearchInput", "INPUT");
+  page.wireGlobalEvents();
+  opener.focus();
+  palette.open();
+  flush();
+  assert.equal(page.document.activeElement, input);
+  input.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(palette.isOpen(), false);
+  assert.equal(page.document.activeElement.id, opener.id);
+  assert.equal(page.key("f", { ctrlKey: true }), true);
+  assert.equal(page.document.activeElement.id, search.id);
+});
+
+test("a closed palette never steals focus from a different control on the next frame", () => {
+  const { page, palette, opener, flush } = createPalettePage();
+  const next = page.makeElement("dockQueueBtn", "BUTTON");
+  opener.focus();
+  palette.open();
+  next.focus();
+  palette.close();
+  flush();
+  assert.equal(page.document.activeElement.id, next.id);
+});
+
+test("the palette shows the current Music shortcut for the mini player", () => {
+  const { page, palette, results } = createPalettePage();
+  palette.open();
+  const name = page.rytm.i18n.t("cmd_toggle_mini");
+  const row = results.innerHTML.split("data-pidx=").find((part) => part.includes(name));
+  assert.ok(row);
+  assert.match(row, />Shift\+F<\/span>/);
 });
 
 test("Ctrl+F opens and focuses queue search, which filters titles and artists without changing indices", () => {
