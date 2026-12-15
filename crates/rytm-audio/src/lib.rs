@@ -19,6 +19,7 @@
 
 pub mod decoder;
 pub mod dsp;
+mod endpoint;
 pub mod engine;
 mod eq_advice;
 pub mod fft;

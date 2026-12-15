@@ -265,6 +265,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn ram_mb(&self) -> BoxedFut<'_, BackendResult<f32>>;
     /// Whether the binary was compiled with the `rustyoutube` feature.
     fn rustyoutube_compiled(&self) -> BoxedFut<'_, BackendResult<bool>>;
+    /// Whether this shell can change the playback engine without restarting.
+    fn can_switch_audio_engine(&self) -> bool {
+        false
+    }
     /// Load the persisted [`AppConfig`].
     fn get_config(&self) -> BoxedFut<'_, BackendResult<AppConfig>>;
     /// Persist and return a new [`AppConfig`].
@@ -517,6 +521,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn audio_devices(&self) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
         Box::pin(async { Ok(AudioOutputState::default()) })
     }
+    /// `POST /api/audio/retry`. Retry a missing output without editing the saved preference.
+    fn retry_audio_output(&self) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        self.audio_devices()
+    }
     /// `POST /api/audio/output`.
     fn set_audio_output(
         &self,
@@ -545,7 +553,14 @@ pub trait RytmBackend: Send + Sync + 'static {
     /// `POST /api/player/prev`.
     fn prev(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>>;
     /// `POST /api/player/queue/jump` — jump playback to `index` in the existing queue.
-    fn play_queue_index(&self, _index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+    fn play_queue_index(&self, index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+        self.play_queue_index_at(index, None)
+    }
+    fn play_queue_index_at(
+        &self,
+        _index: usize,
+        _revision: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async { Err(BackendError::internal("play_queue_index unsupported")) })
     }
     /// `POST /api/player/seek`.
@@ -583,9 +598,35 @@ pub trait RytmBackend: Send + Sync + 'static {
         &self,
         from_index: usize,
         to_index: usize,
-    ) -> BoxedFut<'_, BackendResult<QueueState>>;
+    ) -> BoxedFut<'_, BackendResult<QueueState>> {
+        self.reorder_queue_at(from_index, to_index, None)
+    }
+    fn reorder_queue_at(
+        &self,
+        _from_index: usize,
+        _to_index: usize,
+        _revision: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async { Err(BackendError::not_found("reorder_queue unsupported")) })
+    }
     /// `DELETE /api/player/queue/:index`.
-    fn remove_queue_item(&self, index: usize) -> BoxedFut<'_, BackendResult<QueueState>>;
+    fn remove_queue_item(&self, index: usize) -> BoxedFut<'_, BackendResult<QueueState>> {
+        self.remove_queue_item_at(index, None)
+    }
+    /// A revision guards an index from a stale list, even for duplicate song IDs.
+    fn remove_queue_item_at(
+        &self,
+        index: usize,
+        revision: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<QueueState>> {
+        let _ = (index, revision);
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
+    /// `POST /api/player/queue/undo` — restore the latest removal without changing playback.
+    fn undo_queue_removal(&self, revision: u64) -> BoxedFut<'_, BackendResult<QueueState>> {
+        let _ = revision;
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
     /// `DELETE /api/player/queue` — drop every queued item and clear `current_index`.
     fn clear_queue(&self) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
@@ -741,7 +782,7 @@ pub trait RytmBackend: Send + Sync + 'static {
         let _ = (id, is_video);
         Box::pin(async { Ok(()) })
     }
-    /// Absolute path of the locally cached audio for `id`, if one is stored.
+    /// Cached audio path or, for a local ID, the active browser source opened by the user.
     fn get_cached_audio_path(&self, id: String) -> BoxedFut<'_, Option<PathBuf>>;
     /// Write-through cache: persist downloaded audio bytes and return the stored path.
     fn store_cached_audio(

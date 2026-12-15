@@ -595,6 +595,20 @@ pub static SHORTCUTS: &[Shortcut] = &[
         ControlAction::Playback(PlaybackCommand::Toggle),
     ),
     Shortcut::new(
+        "Shift+P",
+        Text::Previous,
+        "p",
+        Modifier::Shift,
+        ControlAction::Playback(PlaybackCommand::Previous),
+    ),
+    Shortcut::new(
+        "Shift+N",
+        Text::Next,
+        "n",
+        Modifier::Shift,
+        ControlAction::Playback(PlaybackCommand::Next),
+    ),
+    Shortcut::new(
         "←",
         Text::SeekBackward,
         "left",
@@ -1168,6 +1182,7 @@ impl UltraFastApp {
             }
             ControlAction::Visualizer(mode) => {
                 self.store.visualizer_mode = mode;
+                self.remember_stage(cx);
             }
             ControlAction::Toggle(Overlay::Queue) | ControlAction::CloseOverlay
                 if self.store.queue_open =>
@@ -1272,6 +1287,16 @@ impl UltraFastApp {
             let _ = view.update(cx, |app, cx| {
                 match outcome {
                     Ok(Ok(value)) => complete(app, value, cx),
+                    Ok(Err(rytm_server::BackendError::BadRequest(reason)))
+                        if reason == "queue_changed" =>
+                    {
+                        let text = app.store.t(
+                            "The queue changed. Choose the track again.",
+                            "キューが変わりました。曲を選び直してください。",
+                        );
+                        app.store.toast("info", text);
+                        on_error(app, cx);
+                    }
                     Ok(Err(error)) => {
                         app.store.toast("error", error.to_string());
                         on_error(app, cx);
@@ -1375,6 +1400,29 @@ impl UltraFastApp {
         self.playback(PlaybackCommand::Seek(target_ms), cx);
         cx.notify();
         true
+    }
+
+    pub(crate) fn remember_stage(&mut self, cx: &mut Context<Self>) {
+        let Some(stage) = self.store.begin_stage_write() else {
+            return;
+        };
+        self.run_backend_with_err(
+            move |backend| async move {
+                let _guard = views::settings::CONFIG_WRITE.lock().await;
+                let mut config = backend.get_config().await?;
+                config.stage = stage;
+                Ok(backend.update_config(config).await?.stage)
+            },
+            |app, saved, cx| {
+                app.store.finish_stage_write(Some(saved));
+                app.remember_stage(cx);
+            },
+            |app, cx| {
+                app.store.finish_stage_write(None);
+                app.remember_stage(cx);
+            },
+            cx,
+        );
     }
 
     pub fn set_waveform_fx_mode(&mut self, mode: WaveformFxMode, cx: &mut Context<Self>) {
@@ -1845,6 +1893,11 @@ impl UltraFastApp {
             .iter()
             .find(|item| item.key == key_name && item.modifier == modifier)
         {
+            if matches!(shortcut.label, Text::Next | Text::Previous)
+                && self.store.axis != AppAxis::Music
+            {
+                return;
+            }
             if !event.is_held
                 || matches!(
                     shortcut.action,

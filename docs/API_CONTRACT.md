@@ -28,7 +28,8 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `{ "type": "loudness", "payload": <LoudnessMeterSnapshot> }`
   - `LoudnessMeterSnapshot`: `{ "momentary_lufs": f32, "short_term_lufs": f32, "true_peak_dbtp": f32, "headroom_db": f32, "track_lkfs": Option<f32> }`
 - `{ "type": "signal_path", "payload": <SignalPath> }`
-  - `SignalPath`: `{ "overall_tier": String, "source_summary": String, "output_summary": String, "stages": Vec<SignalStage> }`
+  - `SignalPath`: `{ "overall_tier": String, "source_summary": String, "output_summary": String, "output": Option<OutputFormat>, "stages": Vec<SignalStage> }`
+  - `OutputFormat` reports the PCM stream opened by the native player. Its fields are `sample_rate_hz: u32`, `channels: u16` and booleans `bluetooth`, `voice`, `exclusive`, `stereo_preferred`, `bluetooth_headroom`. `voice` denotes a low-rate mono Bluetooth endpoint. The wireless codec and the actual rate over the air are unknown. The optional object is absent when no hardware stream is open.
   - `SignalStage`: `{ "name": String, "detail": String, "quality_tier": "lossless" | "enhanced" | "high" | "source" }`
 - `{ "type": "video_sync", "payload": <VideoSyncFrame> }`
   - `VideoSyncFrame`: `{ "media_id": String, "sync_epoch": u64, "seq": u64, "media_pts_ms": u64, "rate": f32, "running": bool }`
@@ -48,7 +49,8 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `GET /api/music/cloud/history` -> `{ "tracks": Vec<Track> }`
 
 ## Health, Settings & Audio Output
-- `GET /api/health` -> `{ "ok": true, "version": "0.1.0", "ram_mb": f32, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia" }`
+- `GET /api/health` -> `{ "ok": true, "version": "0.1.0", "ram_mb": f32, "rustyoutube_compiled": true, "youtube_axis_enabled": true, "axis": "music", "audio_engine": "rust-cpal-symphonia", "can_switch_audio_engine": false }`
+  - Only the legacy WebView shell can change playback engine at runtime. Browser-only and GPUI sessions keep their active engine when saving unrelated preferences.
 - `GET /api/settings` -> `<AppConfig>`
 - `PUT /api/settings` (body `<AppConfig>`) -> `<AppConfig>` (normalizes legacy theme IDs `obsidian-vinyl`/`kyoto-paper`/`oled-pure`/`phosphor-studio` to their canonical IDs while allowing custom strings to round-trip, and applies live `audio_output_device` / `wasapi_exclusive` / `eq` changes)
   - `AppConfig` fields:
@@ -57,7 +59,9 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `glass_mode: "off" | "clear" | "dark"` (default `"off"`). The native shell and Web UI share this setting.
     - `youtube_axis_enabled: bool` (default `true`)
     - `audio_engine: String` (default `"native"`)
-    - `audio_quality: String` (default `"high"`)
+    - `audio_quality: String` (legacy preference retained for compatibility, default `"high"`)
+    - `bluetooth_music_mode: bool` defaults to `true`. For a Bluetooth mono communications output, the shared default route can select a single verified stereo endpoint on the same accessory. An available explicitly selected endpoint takes precedence. With the native true-peak limiter active, Bluetooth music playback reserves 1 dB of additional peak headroom. Pure Direct bypasses it.
+    - `stage` stores native stage preferences. `visualizer` is `aurora`, `neon_bar`, `radial`, `prism` or `off`. `lyrics` and `focus_lyrics` are `calm` or `kinetic`. `font_scale` defaults to `1.0` and is clamped to `0.75`–`1.75`.
     - `invidious_url: Option<String>`
     - `yt_dlp_path: Option<String>`
     - `cookies_path: Option<String>`
@@ -69,7 +73,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
     - `eq: EqSettings` (`enabled`, `preset`, `bands_db`, `loudness_norm`, `crossfade_secs`, `bass_boost`, `pure_direct`, `true_peak_limiter`, `auto_headroom`, `crossfeed`)
     - `hide_shorts: bool` (`#[serde(default = "default_true")]`, default `true`)
     - `album_art_adaptive_tint: bool` (`#[serde(default)]`, default `false`)
-- `audio_output_device: Option<String>` (default `null`). A blank ID or `"default"` (case-insensitive) resolves to `null` and follows system output changes. Other IDs select a specific device.
+    - `audio_output_device: Option<String>` (default `null`). A blank ID or `"default"` (case-insensitive) resolves to `null` and follows system output changes. Other IDs select a specific device.
     - `wasapi_exclusive: bool` (`#[serde(default)]`, default `false`)
     - `video_preferred_quality: String` (`#[serde(default = "default_video_quality")]`, default `"1080p"`)
     - `video_sync_native_audio: bool` (`#[serde(default = "default_true")]`, default `true`)
@@ -96,7 +100,8 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
 - `DELETE /api/theme/wallpaper` -> clears the stored wallpaper (idempotent) -> `{ "ok": true }`
 - `POST /api/axis` (body `{ "axis": "music" | "youtube" }`) -> switches the active axis without modifying playback state -> `<PlaybackSnapshot>` (`422 Unprocessable Entity` on unknown axis)
 - `GET /api/audio/devices` -> `{ "active_device": String, "exclusive_active": bool, "devices": Vec<AudioDeviceInfo> }`
-  - `AudioDeviceInfo`: `{ "id": String, "name": String, "is_default": bool, "supported_rates": Vec<u32>, "supports_exclusive": bool }`
+  - `AudioDeviceInfo`: `{ "id": String, "name": String, "is_default": bool, "supported_rates": Vec<u32>, "supports_exclusive": bool, "device_kind": String, "interface_kind": String, "mix_rate_hz": u32, "mix_channels": u16 }`. Zero indicates an unknown mix rate or channel count.
+- `POST /api/audio/retry` retries a missing native output using the saved device and exclusive preference. It returns the same shape as `GET /api/audio/devices` and leaves playback and preferences unchanged when paused.
 - `POST /api/audio/output` (body `{ "device_id": Option<String>, "exclusive": bool }`) -> `{ "active_device": String, "exclusive_active": bool, "devices": Vec<AudioDeviceInfo> }`
 
 ## Music Axis
@@ -144,6 +149,7 @@ Return `403 Forbidden` `{ "error": "youtube_axis_disabled" }` if `!youtube_axis_
 - `sync_epoch: u64`
 - `audio_media_id: Option<String>`
 - `output_device: Option<String>`
+- `output_revision: u64` changes when the player refreshes the output route or device list. On change, request the device list again if visible.
 - `wasapi_exclusive_active: bool`
 
 Endpoints:
@@ -162,13 +168,17 @@ Endpoints:
 - `GET /api/player/sleep-timer` returns the current `SleepTimerStatus` described under WebSocket events.
 - `POST /api/player/sleep-timer` takes `{ "mode": String, "minutes": Option<u32> }` and returns `SleepTimerStatus`. Countdown modes default to 30 minutes, cap the duration at 480 minutes, and turn the timer off for zero.
 - `POST /api/player/play-file` (body `{ "path": String }`) -> `<PlaybackSnapshot>`
-- `GET /api/player/queue` -> `<QueueState>` (`{ "items": Vec<Track>, "current_index": Option<usize>, "shuffle": bool, "repeat": RepeatMode, "autoplay_radio": bool }`)
+  - During browser playback, this explicitly opened local file may be streamed through `GET /api/stream/audio/:id` while it is the current music track in this server session. The server checks the canonical path, supports byte ranges and uses `Cache-Control: no-store`. A stale or unknown `local:` ID returns `404` without a remote lookup. Opening the file in native mode also authorizes a later browser handoff during this session. The server does not serve the file while native playback owns the output.
+- `GET /api/player/queue` -> `<QueueState>` (`{ "revision": u64, "items": Vec<Track>, "current_index": Option<usize>, "shuffle": bool, "repeat": RepeatMode, "autoplay_radio": bool }`)
   - `RepeatMode`: `"off" | "all" | "one"` (default `"off"`; `"one"` repeats the current track on automatic end-of-track while explicit `POST /api/player/next` still advances past the focused track and wraps at end)
 - `POST /api/player/queue` (body `{ "tracks": Vec<Track>, "play_now": Option<bool>, "shuffle": Option<bool>, "repeat": Option<RepeatMode>, "autoplay_radio": Option<bool> }`) -> `<QueueState>`
   - When `play_now` is `true` and `tracks` is non-empty, replaces the entire queue with `tracks` and starts playing from index `0`; when `false` or omitted, appends `tracks` to the existing queue.
-- `PUT /api/player/queue` (body `{ "from_index": usize, "to_index": usize }`) -> `<QueueState>`
+- `POST /api/player/queue/jump` (body `{ "index": usize, "revision": Option<u64> }`) -> `<PlaybackSnapshot>`
+- `PUT /api/player/queue` (body `{ "from_index": usize, "to_index": usize, "revision": Option<u64> }`) -> `<QueueState>`
 - `DELETE /api/player/queue` -> clears every queued item and sets `current_index` to `null` (idempotent; preserves `shuffle`, `repeat`, `autoplay_radio`) -> `<QueueState>`
-- `DELETE /api/player/queue/:index` -> `<QueueState>`
+- `DELETE /api/player/queue/:index?revision=N` -> `<QueueState>`
+- `POST /api/player/queue/undo` (body `{ "revision": u64 }`) restores the most recent single removal at its original position and shuffle slot. Supply the revision returned by the removal. The player keeps its current playhead. A later queue edit, an earlier undo or a server restart invalidates this operation.
+  - Jump, reorder and remove use zero-based indices. Send the revision of the displayed queue to reject stale edits, even for duplicate track IDs. Omitting it preserves the legacy behavior. On `400` with `queue_changed`, fetch the queue again.
 - `POST /api/handoff` (body `{ "to_axis": AppAxis, "media_id": Option<String>, "position_ms": Option<u64> }`) -> `<PlaybackSnapshot>` (omitting `position_ms` during a same-ID `Music <-> YouTube` switch preserves the running native audio clock, queue, and A-B loop with zero restart)
 
 ## Streaming Proxy (Range / Caching)

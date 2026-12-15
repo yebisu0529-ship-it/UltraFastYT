@@ -1,20 +1,31 @@
+mod hints;
+mod layout;
+mod output;
+
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, Background, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior,
+    Anchor, Background, Bounds, Context, Corners, DispatchPhase, Div, FontWeight, HitboxBehavior,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PaintQuad, ParentElement, Pixels, StatefulInteractiveElement, Styled,
-    StyledImage, Subscription, Window, anchored, canvas, deferred, div, fill, img,
+    MouseUpEvent, ObjectFit, PaintQuad, ParentElement, Pixels, Rgba, StatefulInteractiveElement,
+    Styled, StyledImage, Subscription, Window, anchored, canvas, deferred, div, fill, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, relative, rgb,
     size,
 };
-use gpui_component::tooltip::Tooltip;
 use rytm_core::{
     AppAxis, GlassMode, PlaybackSnapshot, PlaybackStatus, RepeatMode, SleepTimerStatus,
     SponsorSegment, Track, WaveformFxMode, WaveformSectionKind,
 };
 use rytm_server::EnqueueRequest;
 
+use self::{
+    hints::Hinted as _,
+    layout::{
+        CENTER_MAX, CINEMA_BUTTON, COVER, DockLayout, DockRow, EDGE, ICON_BUTTON, OUTPUT_SLOT,
+        STACKED_EDGE, TOOL_GAP, TRACK_GAP, ZONE_GAP, jump_label_fits,
+    },
+    output::OutputBadge,
+};
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
     components::{SHORTCUT_CONTEXT, loading, volume, waveform},
@@ -22,7 +33,7 @@ use crate::{
     http_client::sized_cover_url,
     i18n::{Locale, Text},
     icons::{IconName, icon},
-    state::{IndexedWaveform, MusicView, PlaybackCommand},
+    state::{IndexedWaveform, MusicView, PlaybackCommand, SettingsTab},
     theme::{RytmThemePalette, control_fills, glow, mix_accent, selected_fill},
     views::library,
 };
@@ -149,29 +160,16 @@ struct DockScrubState {
     _activation: Subscription,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum DockLayout {
-    Stacked,
-    Compact,
-    Navigation,
-    Full,
-    Wide,
-}
-
-impl DockLayout {
-    fn for_width(width: f32) -> Self {
-        if width < 640.0 {
-            Self::Stacked
-        } else if width < 760.0 {
-            Self::Compact
-        } else if width < 920.0 {
-            Self::Navigation
-        } else if width < 1060.0 {
-            Self::Full
-        } else {
-            Self::Wide
-        }
-    }
+/// Marks a toggle that is on by shape, so its state does not rest on colour alone.
+fn state_dot(color: Rgba) -> Div {
+    const SIZE: f32 = 4.0;
+    div()
+        .absolute()
+        .bottom(px(2.0))
+        .left(px((ICON_BUTTON - SIZE) / 2.0))
+        .size(px(SIZE))
+        .rounded_full()
+        .bg(color)
 }
 
 fn sleep_option_selected(status: &SleepTimerStatus, mode: &str, minutes: Option<u32>) -> bool {
@@ -976,17 +974,15 @@ pub fn render(
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement {
     let scale = window.scale_factor();
-    let layout = DockLayout::for_width(window.viewport_size().width.into());
+    let viewport_w: f32 = window.viewport_size().width.into();
+    let layout = DockLayout::for_width(viewport_w);
     let stacked = layout == DockLayout::Stacked;
-    let navigation = matches!(
-        layout,
-        DockLayout::Navigation | DockLayout::Full | DockLayout::Wide
-    );
-    let volume_rail = matches!(layout, DockLayout::Full | DockLayout::Wide);
+    let navigation = layout.navigation();
+    let volume_rail = layout.volume_rail();
     if !volume_rail {
         volume::cancel_drag(cx);
     }
-    let cover_size = if stacked { 36.0 } else { 48.0 };
+    let cover_size = if stacked { 36.0 } else { COVER };
     let owner = cx.weak_entity();
     let scrub_state = window.use_state(cx, |window, cx| DockScrubState {
         canvas_w: 0.0,
@@ -1045,8 +1041,16 @@ pub fn render(
         .map(|t| t.thumbnail_url.as_str())
         .or_else(|| current_video.as_ref().map(|v| v.thumbnail_url.as_str()))
         .and_then(|raw| sized_cover_url(raw, cover_size, scale));
-    let next_tooltip =
-        next_queued_track(pb).map(|t| format!("{}: {}", app.store.t("Next", "次"), t.title));
+    let now_playing_hint = (current_track.is_some() || current_video.is_some()).then(|| {
+        media_sub.as_ref().map_or_else(
+            || media_title.clone(),
+            |subtitle| format!("{media_title} · {subtitle}"),
+        )
+    });
+    let next_hint = next_queued_track(pb).map_or_else(
+        || app.store.tr(Text::Next).to_string(),
+        |t| format!("{}: {}", app.store.t("Next", "次"), t.title),
+    );
     let in_video = current_video.is_some() && (current_track.is_none() || pb.video_mode.is_some());
 
     let is_liked = current_track
@@ -1066,7 +1070,40 @@ pub fn render(
     let ab_active = pb.ab_loop.is_some() || app.store.ab_a_ms.is_some();
     let pos_ms = app.store.playback_position_ms();
     let dur_ms = pb.duration_ms;
-    let ja = app.store.locale == Locale::Ja;
+    let locale = app.store.locale;
+    let ja = locale == Locale::Ja;
+    let cinema_button = yt_enabled && navigation;
+    let output = layout
+        .output_badge()
+        .then(|| pb.signal_path.as_ref()?.output.as_ref())
+        .flatten()
+        .and_then(OutputBadge::of);
+    let single_row =
+        (!stacked).then(|| DockRow::plan(viewport_w, layout, cinema_button, output.is_some()));
+    let jump_labelled =
+        jump_label_fits(single_row.map_or(viewport_w - 2.0 * STACKED_EDGE, |plan| plan.center));
+    let stage_hint = hints::keyed(app.store.tr(Text::Stage), Text::Stage);
+    let video_hint = hints::keyed(app.store.t("Open video", "動画を開く"), Text::Cinema);
+    let like_hint = current_track.is_some().then(|| {
+        if is_liked {
+            app.store.t("Unlike track", "高評価を取り消す")
+        } else {
+            app.store.t("Like track", "高評価にする")
+        }
+    });
+    let play_hint = hints::keyed(
+        app.store.tr(if is_playing || is_playback_loading {
+            Text::Pause
+        } else {
+            Text::Play
+        }),
+        Text::Play,
+    );
+    let mute_hint = hints::keyed(
+        app.store
+            .tr(if pb.muted { Text::Unmute } else { Text::Mute }),
+        Text::Mute,
+    );
     let (scrub_canvas_w, scrub_alt_held) = {
         let st = scrub_state.read(cx);
         (st.canvas_w, st.alt_held)
@@ -1113,23 +1150,26 @@ pub fn render(
     let stage_active = axis == AppAxis::Music && app.store.music_view == MusicView::Stage;
     let eq_active = axis == AppAxis::Music && app.store.music_view == MusicView::Eq;
     let queue_active = crate::views::stage::queue_visible(&app.store, window);
+    let eq_hint = hints::keyed(app.store.tr(Text::Eq), Text::Eq);
+    let queue_hint = hints::keyed(
+        if queue_active {
+            app.store.t("Hide queue", "キューを閉じる")
+        } else {
+            app.store.t("Show queue", "キューを開く")
+        },
+        Text::Queue,
+    );
 
-    // LEFT ZONE: 48x48 cover art + title/artist + Like heart + Cinema handoff V
+    // LEFT ZONE: cover art + title/artist + Like heart + Cinema handoff V
     let left_zone = div()
-        .when(stacked, |zone| zone.flex_1())
-        .when(!stacked, |zone| {
-            let width = match layout {
-                DockLayout::Stacked | DockLayout::Compact => 152.0,
-                DockLayout::Navigation => 184.0,
-                DockLayout::Full => 216.0,
-                DockLayout::Wide => 280.0,
-            };
-            zone.w(px(width)).flex_none()
+        .map(|zone| match single_row {
+            Some(plan) => zone.w(px(plan.left)).flex_none(),
+            None => zone.flex_1(),
         })
         .min_w_0()
         .flex()
         .items_center()
-        .gap_2p5()
+        .gap(px(TRACK_GAP))
         .child(
             div()
                 .id("dock-cover-art")
@@ -1146,6 +1186,11 @@ pub fn render(
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.border_color(accent))
+                .hint(if in_video && yt_enabled {
+                    video_hint.clone()
+                } else {
+                    stage_hint.clone()
+                })
                 .on_click(cx.listener(move |app, _, window, cx| {
                     if in_video && yt_enabled {
                         app.open_current_video(window, cx);
@@ -1165,17 +1210,21 @@ pub fn render(
         )
         .child(
             div()
-                .flex_1()
+                .id("dock-now-playing")
                 .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
+                .when_some(now_playing_hint, |column, hint| column.hint(hint))
                 .child(
+                    // A cut title keeps both ends: versions of one song differ at the tail.
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
                         .child(media_title),
                 )
                 .when_some(media_sub, |column, subtitle| {
@@ -1196,8 +1245,9 @@ pub fn render(
             div()
                 .id("dock-like-btn")
                 .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
+                .relative()
+                .w(px(ICON_BUTTON))
+                .h(px(ICON_BUTTON))
                 .flex_none()
                 .rounded_full()
                 .flex()
@@ -1212,6 +1262,7 @@ pub fn render(
                 })
                 .hover(|s| s.bg(bg_hover).text_color(accent))
                 .when(pending, |button| button.opacity(0.65))
+                .when_some(like_hint, |button, hint| button.hint(hint))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     let Some(track) = like_track.clone() else {
                         return;
@@ -1219,15 +1270,15 @@ pub fn render(
                     library::toggle_like(app, track, cx);
                 }))
                 .child(icon(IconName::Heart).size(px(14.0)))
+                .when(is_liked, |button| button.child(state_dot(accent)))
         })
-        .when(yt_enabled && navigation, |left| {
-            let label = app.store.t("Open video (V)", "動画を開く (V)");
+        .when(cinema_button, |left| {
             left.child(
                 div()
                     .id("dock-handoff-cinema")
                     .key_context(SHORTCUT_CONTEXT)
+                    .w(px(CINEMA_BUTTON))
                     .h(px(26.0))
-                    .px_2()
                     .flex_none()
                     .rounded(radius_sm)
                     .border_1()
@@ -1239,13 +1290,14 @@ pub fn render(
                     })
                     .flex()
                     .items_center()
+                    .justify_center()
                     .gap_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if in_video { accent } else { fg_sec })
                     .cursor_pointer()
                     .hover(|s| s.bg(bg_hover).text_color(fg).border_color(border_strong))
-                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .hint(video_hint)
                     .on_click(cx.listener(|app, _, window, cx| app.open_current_video(window, cx)))
                     .child(icon(IconName::Clapperboard).size(px(12.0)))
                     .child("V"),
@@ -1269,7 +1321,7 @@ pub fn render(
         .when(stacked, |zone| zone.w_full())
         .when(!stacked, |zone| zone.flex_1())
         .min_w_0()
-        .max_w(px(620.0))
+        .max_w(px(CENTER_MAX))
         .flex()
         .flex_col()
         .items_center()
@@ -1285,8 +1337,9 @@ pub fn render(
                     div()
                         .id("dock-shuffle")
                         .key_context(SHORTCUT_CONTEXT)
-                        .w(px(28.0))
-                        .h(px(28.0))
+                        .relative()
+                        .w(px(ICON_BUTTON))
+                        .h(px(ICON_BUTTON))
                         .rounded_full()
                         .flex()
                         .items_center()
@@ -1299,6 +1352,7 @@ pub fn render(
                             gpui::transparent_black().into()
                         })
                         .hover(|s| s.bg(bg_hover).text_color(fg))
+                        .hint(hints::shuffle(shuffle, locale))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             let next = !shuffle;
                             app.run_backend(
@@ -1314,7 +1368,8 @@ pub fn render(
                                 cx,
                             );
                         }))
-                        .child(icon(IconName::Shuffle).size(px(14.0))),
+                        .child(icon(IconName::Shuffle).size(px(14.0)))
+                        .when(shuffle, |button| button.child(state_dot(accent))),
                 )
                 .child(
                     div()
@@ -1329,6 +1384,7 @@ pub fn render(
                         .cursor_pointer()
                         .text_color(fg_sec)
                         .hover(|s| s.bg(bg_hover).text_color(fg))
+                        .hint(hints::keyed(app.store.tr(Text::Previous), Text::Previous))
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.dispatch(
                                 ControlAction::Playback(PlaybackCommand::Previous),
@@ -1383,6 +1439,7 @@ pub fn render(
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.92))
+                                .hint(play_hint)
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.dispatch(
                                         ControlAction::Playback(PlaybackCommand::Toggle),
@@ -1429,19 +1486,16 @@ pub fn render(
                                 cx,
                             );
                         }))
-                        .when_some(next_tooltip, |btn, label| {
-                            btn.tooltip(move |window, cx| {
-                                Tooltip::new(label.clone()).build(window, cx)
-                            })
-                        })
+                        .hint(hints::keyed(&next_hint, Text::Next))
                         .child(icon(IconName::SkipForward).size(px(16.0))),
                 )
                 .child(
                     div()
                         .id("dock-repeat")
                         .key_context(SHORTCUT_CONTEXT)
-                        .w(px(28.0))
-                        .h(px(28.0))
+                        .relative()
+                        .w(px(ICON_BUTTON))
+                        .h(px(ICON_BUTTON))
                         .rounded_full()
                         .flex()
                         .items_center()
@@ -1458,6 +1512,7 @@ pub fn render(
                             gpui::transparent_black().into()
                         })
                         .hover(|s| s.bg(bg_hover).text_color(fg))
+                        .hint(hints::repeat(repeat, locale))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.run_backend(
                                 move |backend| async move {
@@ -1472,7 +1527,10 @@ pub fn render(
                                 cx,
                             );
                         }))
-                        .child(icon(repeat_icon).size(px(14.0))),
+                        .child(icon(repeat_icon).size(px(14.0)))
+                        .when(repeat != RepeatMode::Off, |button| {
+                            button.child(state_dot(accent))
+                        }),
                 )
                 .when(ab_active, |row| {
                     row.child(
@@ -1493,6 +1551,7 @@ pub fn render(
                             .text_color(accent2)
                             .cursor_pointer()
                             .hover(|s| s.bg(accent2.alpha(0.28)))
+                            .hint(app.store.t("Clear A-B repeat", "A-B リピートを解除"))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.store.ab_a_ms = None;
                                 app.store.ab_b_ms = None;
@@ -1657,6 +1716,7 @@ pub fn render(
                                     .text_color(fg)
                                     .border_color(pill_tint)
                             })
+                            .hint(jump_label)
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.jump_to_next_climax(cx);
                             }))
@@ -1667,7 +1727,7 @@ pub fn render(
                                     accent.alpha(0.85)
                                 },
                             ))
-                            .child(jump_label),
+                            .when(jump_labelled, |pill| pill.child(jump_label)),
                     )
                 })
         });
@@ -1706,6 +1766,7 @@ pub fn render(
                 })
                 .cursor_pointer()
                 .hover(|s| s.bg(bg_hover).text_color(fg))
+                .when(!speed_open, |button| button.hint(speed_title))
                 .on_click(cx.listener(|app, _, _, cx| {
                     let next = !app.store.speed_popover_open;
                     app.store.close_popovers();
@@ -1895,6 +1956,7 @@ pub fn render(
                 })
                 .cursor_pointer()
                 .hover(|s| s.bg(bg_hover).text_color(fg))
+                .when(!sleep_open, |button| button.hint(sleep_title))
                 .on_click(cx.listener(|app, _, _, cx| {
                     let next = !app.store.sleep_popover_open;
                     app.store.close_popovers();
@@ -2005,9 +2067,51 @@ pub fn render(
 
     let right_zone = div()
         .flex_none()
+        .when(!stacked, |zone| zone.ml_auto())
         .flex()
         .items_center()
-        .gap_1()
+        .gap(px(TOOL_GAP))
+        .when_some(output, |zone, badge| {
+            let tone = if badge.call_quality() {
+                rgb(palette.warning)
+            } else {
+                fg_muted
+            };
+            zone.child(
+                div()
+                    .w(px(OUTPUT_SLOT))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("dock-output-badge")
+                            .key_context(SHORTCUT_CONTEXT)
+                            .h(px(26.0))
+                            .min_w_0()
+                            .max_w_full()
+                            .px_1p5()
+                            .rounded(radius_sm)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(tone)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bg_hover).text_color(fg))
+                            .hint(badge.hint(locale))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.dispatch(
+                                    ControlAction::SettingsTab(SettingsTab::Audio),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon(badge.icon()).size(px(12.0)))
+                            .child(div().min_w_0().truncate().child(badge.label(locale))),
+                    ),
+            )
+        })
         .child(speed_trigger)
         .child(sleep_trigger)
         .when(navigation, |zone| {
@@ -2015,8 +2119,8 @@ pub fn render(
                 div()
                     .id("dock-stage-btn")
                     .key_context(SHORTCUT_CONTEXT)
-                    .w(px(28.0))
-                    .h(px(28.0))
+                    .w(px(ICON_BUTTON))
+                    .h(px(ICON_BUTTON))
                     .rounded(radius_sm)
                     .flex()
                     .items_center()
@@ -2029,6 +2133,7 @@ pub fn render(
                         gpui::transparent_black().into()
                     })
                     .hover(|s| s.bg(bg_hover).text_color(fg))
+                    .hint(stage_hint)
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.dispatch(ControlAction::Music(MusicView::Stage), window, cx);
                     }))
@@ -2038,8 +2143,8 @@ pub fn render(
                 div()
                     .id("dock-eq-btn")
                     .key_context(SHORTCUT_CONTEXT)
-                    .w(px(28.0))
-                    .h(px(28.0))
+                    .w(px(ICON_BUTTON))
+                    .h(px(ICON_BUTTON))
                     .rounded(radius_sm)
                     .flex()
                     .items_center()
@@ -2052,6 +2157,7 @@ pub fn render(
                         gpui::transparent_black().into()
                     })
                     .hover(|s| s.bg(bg_hover).text_color(fg))
+                    .hint(eq_hint)
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
                     }))
@@ -2062,8 +2168,8 @@ pub fn render(
             div()
                 .id("dock-queue-btn")
                 .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
+                .w(px(ICON_BUTTON))
+                .h(px(ICON_BUTTON))
                 .rounded(radius_sm)
                 .flex()
                 .items_center()
@@ -2076,6 +2182,7 @@ pub fn render(
                     gpui::transparent_black().into()
                 })
                 .hover(|s| s.bg(bg_hover).text_color(fg))
+                .hint(queue_hint)
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.store.close_popovers();
                     app.dispatch(ControlAction::Toggle(Overlay::Queue), window, cx);
@@ -2089,8 +2196,8 @@ pub fn render(
             div()
                 .id("dock-mute-btn")
                 .key_context(SHORTCUT_CONTEXT)
-                .w(px(28.0))
-                .h(px(28.0))
+                .w(px(ICON_BUTTON))
+                .h(px(ICON_BUTTON))
                 .rounded(radius_sm)
                 .flex()
                 .items_center()
@@ -2098,6 +2205,7 @@ pub fn render(
                 .cursor_pointer()
                 .text_color(if muted { rgb(palette.danger) } else { fg_sec })
                 .hover(|s| s.bg(bg_hover).text_color(fg))
+                .hint(mute_hint)
                 .on_click(cx.listener(|app, _, window, cx| {
                     app.dispatch(
                         ControlAction::Playback(PlaybackCommand::ToggleMute),
@@ -2129,7 +2237,7 @@ pub fn render(
         .flex();
     if stacked {
         root.flex_col()
-            .px_2()
+            .px(px(STACKED_EDGE))
             .py_1()
             .gap_1()
             .child(
@@ -2142,11 +2250,12 @@ pub fn render(
             )
             .child(center_zone)
     } else {
+        // The tools' auto margin takes whatever a capped scrubber leaves, which keeps the
+        // transport where `DockRow` put it.
         root.h(px(72.0))
-            .px_4()
+            .px(px(EDGE))
             .items_center()
-            .justify_between()
-            .gap_4()
+            .gap(px(ZONE_GAP))
             .child(left_zone)
             .child(center_zone)
             .child(right_zone)
@@ -2160,30 +2269,11 @@ mod tests {
     };
 
     use super::{
-        DockLayout, MAX_SCRUB_BARS, SleepTimerStatus, active_scrub_hover_ratio,
-        loading_sweep_width, play_halo_metrics, resolve_scrub_hover_preview, sample_scrub_bar,
-        scrub_bar_count, sleep_option_selected, snap_climax_seek_ms, thumb_center_x,
-        waveform_bar_height,
+        MAX_SCRUB_BARS, SleepTimerStatus, active_scrub_hover_ratio, loading_sweep_width,
+        play_halo_metrics, resolve_scrub_hover_preview, sample_scrub_bar, scrub_bar_count,
+        sleep_option_selected, snap_climax_seek_ms, thumb_center_x, waveform_bar_height,
     };
     use crate::state::IndexedWaveform;
-
-    #[test]
-    fn dock_adds_navigation_and_the_rail_as_width_allows() {
-        use DockLayout::*;
-
-        for (width, layout) in [
-            (360.0, Stacked),
-            (639.0, Stacked),
-            (640.0, Compact),
-            (720.0, Compact),
-            (760.0, Navigation),
-            (920.0, Full),
-            (1060.0, Wide),
-            (1280.0, Wide),
-        ] {
-            assert_eq!(DockLayout::for_width(width), layout, "{width}px");
-        }
-    }
 
     #[test]
     fn the_selected_sleep_preset_does_not_change_with_the_remaining_time() {

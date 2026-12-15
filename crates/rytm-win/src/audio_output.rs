@@ -169,8 +169,9 @@ mod win_impl {
     use windows::core::{implement, PCWSTR};
     use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE};
     use windows::Win32::Media::Audio::{
-        eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDeviceEnumerator,
-        IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
+        DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+        IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, eConsole,
+        eMultimedia, eRender,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -235,8 +236,11 @@ mod win_impl {
         fn OnPropertyValueChanged(
             &self,
             _pwstrdeviceid: &PCWSTR,
-            _key: &PROPERTYKEY,
+            key: &PROPERTYKEY,
         ) -> windows::core::Result<()> {
+            if *key == PKEY_AudioEngine_DeviceFormat {
+                let _ = self.tx.send(AudioOutputEvent::DevicesChanged);
+            }
             Ok(())
         }
     }

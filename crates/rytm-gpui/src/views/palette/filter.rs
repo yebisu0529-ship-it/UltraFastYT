@@ -1,0 +1,725 @@
+//! The filter chips of a normal keyword search.
+//!
+//! A chip narrows the rows a search has already collected, so choosing one never asks a provider
+//! again. Only a keyword search has chips: an empty box and a pasted link list all they have.
+
+use gpui::{
+    Context, Div, Focusable as _, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
+};
+use gpui_component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+
+use super::{ResultRow, Section};
+use crate::{app::UltraFastApp, i18n::Locale, state::AppStore};
+
+/// Which results of a keyword search are listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ResultFilter {
+    #[default]
+    All,
+    Music,
+    Videos,
+    Playlists,
+    /// Quick actions and themes.
+    Commands,
+}
+
+impl ResultFilter {
+    /// Chips in display order.
+    const ORDER: [Self; 5] = [
+        Self::All,
+        Self::Music,
+        Self::Videos,
+        Self::Playlists,
+        Self::Commands,
+    ];
+
+    /// The filter a keyword search lists under. A choice of videos falls back to everything while
+    /// video playback is switched off, so a chip that is not on screen never hides the results.
+    pub(super) fn applied(store: &AppStore) -> Self {
+        let chosen = store.palette_search.filter;
+        if chosen.available(store) {
+            chosen
+        } else {
+            Self::All
+        }
+    }
+
+    fn available(self, store: &AppStore) -> bool {
+        self != Self::Videos || store.config.youtube_axis_enabled
+    }
+
+    pub(super) fn shows(self, section: Section) -> bool {
+        match self {
+            Self::All => true,
+            Self::Music => section == Section::Music,
+            Self::Videos => section == Section::Videos,
+            Self::Playlists => section == Section::Playlists,
+            Self::Commands => matches!(section, Section::Quick | Section::Themes),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::All => "filter-all",
+            Self::Music => "filter-music",
+            Self::Videos => "filter-videos",
+            Self::Playlists => "filter-playlists",
+            Self::Commands => "filter-commands",
+        }
+    }
+
+    fn label(self, store: &AppStore) -> &'static str {
+        match self {
+            Self::All => store.t("All", "すべて"),
+            Self::Music => store.t("Music", "音楽"),
+            Self::Videos => store.t("Videos", "動画"),
+            Self::Playlists => store.t("Playlists", "プレイリスト"),
+            Self::Commands => store.t("Commands", "コマンド"),
+        }
+    }
+
+    /// What the list says once the filter has settled with nothing to show.
+    pub(super) fn empty_message(self, store: &AppStore) -> &'static str {
+        match self {
+            Self::All => store.t("No matches", "一致する結果がありません"),
+            Self::Music => store.t("No songs match", "一致する楽曲がありません"),
+            Self::Videos => store.t("No videos match", "一致する動画がありません"),
+            Self::Playlists => store.t("No playlists match", "一致するプレイリストがありません"),
+            Self::Commands => store.t("No commands match", "一致するコマンドがありません"),
+        }
+    }
+}
+
+/// One chip of the filter row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Chip {
+    pub(super) filter: ResultFilter,
+    /// Rows the filter lists. `None` while a search it draws from is still running.
+    pub(super) count: Option<usize>,
+    pub(super) active: bool,
+}
+
+impl Chip {
+    /// The name a screen reader announces: the label and, once known, how many rows it lists.
+    pub(super) fn name(&self, store: &AppStore) -> String {
+        let label = self.filter.label(store);
+        match (self.count, store.locale) {
+            (None, _) => label.to_owned(),
+            (Some(1), Locale::En) => format!("{label}, 1 result"),
+            (Some(count), Locale::En) => format!("{label}, {count} results"),
+            (Some(count), Locale::Ja) => format!("{label}、{count} 件"),
+        }
+    }
+}
+
+/// The chips for the unfiltered `rows` of a keyword search. Videos are offered while video
+/// playback is on, and commands only when some match, so a media search keeps a short row.
+pub(super) fn chips(store: &AppStore, rows: &[ResultRow]) -> Vec<Chip> {
+    let active = ResultFilter::applied(store);
+    ResultFilter::ORDER
+        .into_iter()
+        .filter(|filter| filter.available(store))
+        .filter_map(|filter| {
+            let listed = rows.iter().filter(|row| filter.shows(row.section)).count();
+            let offered = filter != ResultFilter::Commands || listed > 0 || filter == active;
+            offered.then(|| Chip {
+                filter,
+                count: (!store.palette_search.is_searching(filter)).then_some(listed),
+                active: filter == active,
+            })
+        })
+        .collect()
+}
+
+/// The filter one chip after the active one, or one before it. The row wraps around.
+pub(super) fn neighbor(chips: &[Chip], forward: bool) -> Option<ResultFilter> {
+    let active = chips.iter().position(|chip| chip.active)?;
+    let step = if forward { 1 } else { chips.len() - 1 };
+    Some(chips[(active + step) % chips.len()].filter)
+}
+
+/// The chip row. A click narrows the list and hands the keyboard back to the search box.
+pub(super) fn bar(app: &UltraFastApp, chips: &[Chip], cx: &Context<UltraFastApp>) -> Div {
+    let store = &app.store;
+    let hint = store.t(
+        "Ctrl+Tab switches filters",
+        "Ctrl+Tab でフィルターを切り替え",
+    );
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .pt_2()
+        .children(chips.iter().map(|chip| {
+            let Chip {
+                filter,
+                count,
+                active,
+            } = *chip;
+            Button::new(filter.id())
+                .small()
+                .ghost()
+                .when(active, |button| button.primary())
+                .when(count == Some(0) && !active, |button| button.opacity(0.6))
+                .toggled(active)
+                .label(filter.label(store))
+                .when_some(count, |button, count| {
+                    button.child(div().text_xs().opacity(0.7).child(count.to_string()))
+                })
+                .accessibility_label(chip.name(store))
+                .tooltip(hint)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.store.palette_search.set_filter(filter);
+                    if let Some(input) = &app.store.palette_input {
+                        input.read(cx).focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                }))
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::Keystroke;
+    use rytm_core::{MusicSearchResults, MusicShelfPlaylist, Playlist, Track, VideoItem};
+    use rytm_server::BackendError;
+
+    use super::{
+        super::{
+            Action, Listing, SearchKey, SearchResponse, SearchScope, SelectionStep,
+            apply_search_response, highlighted, is_current_search, rows_for_store,
+            submitted_action,
+            tests::{music_response, search_status, test_store, video_response},
+        },
+        ResultFilter::{All, Commands, Music, Playlists, Videos},
+        *,
+    };
+    use crate::{app::ControlAction, state::MusicView, theme::THEME_REGISTRY};
+
+    /// Types `query` into the command palette, or into the search page when `inline`, and
+    /// starts its search.
+    fn searching(store: &mut AppStore, query: &str, inline: bool) -> u64 {
+        store.palette_open = !inline;
+        if inline {
+            store.music_view = MusicView::Search;
+        }
+        store.palette_query = query.into();
+        let scope = SearchScope::active(store).unwrap();
+        store.palette_search.begin(scope, true)
+    }
+
+    fn counts(store: &AppStore) -> Vec<(ResultFilter, Option<usize>)> {
+        Listing::of(store)
+            .chips
+            .iter()
+            .map(|chip| (chip.filter, chip.count))
+            .collect()
+    }
+
+    fn names(store: &AppStore) -> Vec<String> {
+        Listing::of(store)
+            .chips
+            .iter()
+            .map(|chip| chip.name(store))
+            .collect()
+    }
+
+    fn active(store: &AppStore) -> Option<ResultFilter> {
+        Listing::of(store)
+            .chips
+            .iter()
+            .find(|chip| chip.active)
+            .map(|chip| chip.filter)
+    }
+
+    fn actions(store: &AppStore) -> Vec<Action> {
+        rows_for_store(store)
+            .into_iter()
+            .map(|row| row.action)
+            .collect()
+    }
+
+    fn videos(ids: &[&str]) -> SearchResponse {
+        let SearchResponse::Videos(Ok(items)) = video_response() else {
+            unreachable!()
+        };
+        SearchResponse::Videos(Ok(ids
+            .iter()
+            .map(|id| VideoItem {
+                id: (*id).into(),
+                ..items[0].clone()
+            })
+            .collect()))
+    }
+
+    fn song_and_playlist() -> SearchResponse {
+        SearchResponse::Music(Ok(MusicSearchResults {
+            tracks: vec![Track {
+                id: "song".into(),
+                title: "A song".into(),
+                ..Default::default()
+            }],
+            playlists: vec![MusicShelfPlaylist {
+                id: "cloud-list".into(),
+                title: "Cloud mix".into(),
+                subtitle: None,
+                thumbnail_url: String::new(),
+            }],
+            ..Default::default()
+        }))
+    }
+
+    fn add_local_matches(store: &mut AppStore) {
+        store.liked.push(Track {
+            id: "local-song".into(),
+            title: "Test123 live".into(),
+            ..Default::default()
+        });
+        store.playlists.push(Playlist {
+            id: "local-list".into(),
+            name: "Test123 mix".into(),
+            description: None,
+            cover_url: None,
+            tracks: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+    }
+
+    #[test]
+    fn chips_name_and_count_what_each_filter_lists_in_both_languages() {
+        for inline in [false, true] {
+            let (_rt, mut store) = test_store();
+            store.config.youtube_axis_enabled = true;
+            add_local_matches(&mut store);
+            let generation = searching(&mut store, "test123", inline);
+            assert_eq!(
+                counts(&store),
+                [
+                    (All, None),
+                    (Music, None),
+                    (Videos, None),
+                    (Playlists, None)
+                ],
+                "a count waits for the searches its filter lists"
+            );
+
+            assert!(apply_search_response(
+                &mut store,
+                generation,
+                song_and_playlist()
+            ));
+            assert_eq!(
+                counts(&store),
+                [
+                    (All, None),
+                    (Music, Some(2)),
+                    (Videos, None),
+                    (Playlists, Some(2))
+                ]
+            );
+
+            assert!(apply_search_response(
+                &mut store,
+                generation,
+                videos(&["video"])
+            ));
+            assert_eq!(
+                counts(&store),
+                [
+                    (All, Some(5)),
+                    (Music, Some(2)),
+                    (Videos, Some(1)),
+                    (Playlists, Some(2))
+                ]
+            );
+            store.locale = Locale::En;
+            assert_eq!(
+                names(&store),
+                [
+                    "All, 5 results",
+                    "Music, 2 results",
+                    "Videos, 1 result",
+                    "Playlists, 2 results"
+                ]
+            );
+            store.locale = Locale::Ja;
+            assert_eq!(
+                names(&store),
+                [
+                    "すべて、5 件",
+                    "音楽、2 件",
+                    "動画、1 件",
+                    "プレイリスト、2 件"
+                ]
+            );
+
+            for chip in Listing::of(&store).chips {
+                store.palette_search.set_filter(chip.filter);
+                assert_eq!(
+                    Some(rows_for_store(&store).len()),
+                    chip.count,
+                    "{:?} lists as many rows as its chip says",
+                    chip.filter
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn choosing_a_filter_narrows_the_collected_results_without_searching_again() {
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = true;
+        let generation = searching(&mut store, "test123", false);
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            music_response()
+        ));
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            video_response()
+        ));
+        let everything = actions(&store);
+        assert_eq!(everything.len(), 2);
+
+        store.palette_search.set_filter(Videos);
+        assert!(matches!(actions(&store)[..], [Action::Video(_)]));
+        store.palette_search.set_filter(Music);
+        assert!(matches!(actions(&store)[..], [Action::Track(_)]));
+
+        assert!(
+            is_current_search(&store, generation),
+            "a filter must not start another search"
+        );
+        assert_eq!(search_status(&store, false), None);
+        assert_eq!(
+            counts(&store),
+            [
+                (All, Some(2)),
+                (Music, Some(1)),
+                (Videos, Some(1)),
+                (Playlists, Some(0))
+            ]
+        );
+        store.palette_search.set_filter(All);
+        assert!(actions(&store) == everything);
+    }
+
+    #[test]
+    fn the_chosen_filter_stays_through_more_typing_and_only_filters_keyword_searches() {
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.config.youtube_axis_enabled = true;
+        let first = searching(&mut store, "test", false);
+        store.palette_search.set_filter(Videos);
+        assert_eq!(search_status(&store, true), Some("Searching YouTube…"));
+
+        let second = searching(&mut store, "test123", false);
+        assert!(!apply_search_response(&mut store, first, video_response()));
+        assert!(apply_search_response(&mut store, second, music_response()));
+        assert!(rows_for_store(&store).is_empty());
+        assert_eq!(search_status(&store, true), Some("Searching YouTube…"));
+        assert!(apply_search_response(&mut store, second, video_response()));
+        assert!(matches!(actions(&store)[..], [Action::Video(_)]));
+        assert_eq!(active(&store), Some(Videos));
+
+        let scope = SearchScope::active(&store).unwrap();
+        store.palette_query.clear();
+        store.palette_search.begin(scope, false);
+        let emptied = Listing::of(&store);
+        assert!(emptied.chips.is_empty());
+        assert!(
+            emptied
+                .rows
+                .iter()
+                .any(|row| matches!(row.action, Action::Control(_))),
+            "an empty box lists its commands whatever the filter was"
+        );
+
+        store.palette_query = "https://youtu.be/dQw4w9WgXcQ?t=83".into();
+        store.palette_search.begin(scope, false);
+        let link = Listing::of(&store);
+        assert!(link.chips.is_empty());
+        assert_eq!(link.rows.len(), 2);
+        assert!(
+            link.rows
+                .iter()
+                .all(|row| matches!(row.action, Action::Link(..)))
+        );
+
+        let third = searching(&mut store, "test123", false);
+        assert_eq!(active(&store), Some(Videos));
+        assert!(apply_search_response(&mut store, third, music_response()));
+        assert!(apply_search_response(&mut store, third, video_response()));
+        assert!(matches!(actions(&store)[..], [Action::Video(_)]));
+    }
+
+    #[test]
+    fn enter_runs_the_row_the_filtered_list_highlights() {
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = true;
+        let generation = searching(&mut store, "test123", false);
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            music_response()
+        ));
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            videos(&["video", "second"])
+        ));
+
+        let rows = rows_for_store(&store);
+        store.palette_search.selected = Some((rows[0].action.clone(), 0));
+        assert!(submitted_action(&store, "test123") == Some(Action::Track("song".into())));
+
+        store.palette_search.set_filter(Videos);
+        assert!(submitted_action(&store, "test123") == Some(Action::Video("video".into())));
+
+        store.palette_search.selected = Some((Action::Track("song".into()), 0));
+        let rows = rows_for_store(&store);
+        let shown = highlighted(&rows, store.palette_search.selected_action()).unwrap();
+        assert!(
+            submitted_action(&store, "test123").as_ref() == Some(&rows[shown].action),
+            "Enter runs the highlighted row"
+        );
+        assert!(
+            rows[shown].action == Action::Video("video".into()),
+            "a row the filter hides is never run"
+        );
+
+        store.palette_search.selected = Some((rows[1].action.clone(), 1));
+        assert!(submitted_action(&store, "test123") == Some(Action::Video("second".into())));
+
+        store.palette_search.set_filter(All);
+        assert!(
+            submitted_action(&store, "test123") == Some(Action::Track("song".into())),
+            "another filter starts again from its first row"
+        );
+    }
+
+    #[test]
+    fn videos_are_neither_offered_nor_applied_while_video_playback_is_off() {
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.config.youtube_axis_enabled = true;
+        searching(&mut store, "test123", true);
+        store.palette_search.set_filter(Videos);
+
+        store.config.youtube_axis_enabled = false;
+        let generation = searching(&mut store, "test123", true);
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            music_response()
+        ));
+        assert_eq!(
+            counts(&store),
+            [(All, Some(1)), (Music, Some(1)), (Playlists, Some(0))]
+        );
+        assert_eq!(active(&store), Some(All));
+        assert!(matches!(actions(&store)[..], [Action::Track(_)]));
+        assert_eq!(search_status(&store, false), None);
+
+        let chips = Listing::of(&store).chips;
+        assert_eq!(neighbor(&chips, true), Some(Music));
+        assert_eq!(neighbor(&chips, false), Some(Playlists));
+    }
+
+    #[test]
+    fn a_settled_filter_with_no_rows_says_what_is_missing_in_both_languages() {
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.config.youtube_axis_enabled = true;
+        let generation = searching(&mut store, "test123", false);
+
+        store.palette_search.set_filter(Commands);
+        assert_eq!(
+            search_status(&store, true),
+            Some("No commands match"),
+            "commands are local and never wait for a provider"
+        );
+        assert!(Listing::of(&store).chips.contains(&Chip {
+            filter: Commands,
+            count: Some(0),
+            active: true,
+        }));
+
+        store.palette_search.set_filter(Videos);
+        assert_eq!(search_status(&store, true), Some("Searching YouTube…"));
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            SearchResponse::Music(Ok(MusicSearchResults::default())),
+        ));
+        assert!(apply_search_response(&mut store, generation, videos(&[])));
+
+        for (filter, english, japanese) in [
+            (All, "No matches", "一致する結果がありません"),
+            (Music, "No songs match", "一致する楽曲がありません"),
+            (Videos, "No videos match", "一致する動画がありません"),
+            (
+                Playlists,
+                "No playlists match",
+                "一致するプレイリストがありません",
+            ),
+            (
+                Commands,
+                "No commands match",
+                "一致するコマンドがありません",
+            ),
+        ] {
+            store.palette_search.set_filter(filter);
+            let empty = rows_for_store(&store).is_empty();
+            assert!(empty, "{filter:?}");
+            store.locale = Locale::En;
+            assert_eq!(search_status(&store, empty), Some(english));
+            store.locale = Locale::Ja;
+            assert_eq!(search_status(&store, empty), Some(japanese));
+        }
+    }
+
+    #[test]
+    fn local_matches_stay_listed_and_counted_when_a_search_fails() {
+        let (_rt, mut store) = test_store();
+        store.locale = Locale::En;
+        store.config.youtube_axis_enabled = true;
+        add_local_matches(&mut store);
+        let generation = searching(&mut store, "test123", false);
+        for failed in [
+            SearchResponse::Music(Err(BackendError::internal("offline"))),
+            SearchResponse::Videos(Err(BackendError::internal("offline"))),
+        ] {
+            assert!(apply_search_response(&mut store, generation, failed));
+        }
+        assert_eq!(
+            counts(&store),
+            [
+                (All, Some(2)),
+                (Music, Some(1)),
+                (Videos, Some(0)),
+                (Playlists, Some(1))
+            ]
+        );
+
+        store.palette_search.set_filter(Music);
+        assert!(actions(&store) == [Action::Track("local-song".into())]);
+        assert_eq!(
+            search_status(&store, false),
+            Some("Music search is unavailable")
+        );
+        store.palette_search.set_filter(Playlists);
+        assert!(actions(&store) == [Action::LocalPlaylist("local-list".into())]);
+        store.palette_search.set_filter(Videos);
+        assert!(rows_for_store(&store).is_empty());
+        assert_eq!(
+            search_status(&store, true),
+            Some("YouTube search is unavailable")
+        );
+    }
+
+    #[test]
+    fn commands_get_a_chip_only_while_a_command_or_theme_matches() {
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = true;
+
+        searching(&mut store, "test123", false);
+        assert!(counts(&store).iter().all(|(filter, _)| *filter != Commands));
+
+        searching(&mut store, "open eq", false);
+        assert!(
+            Listing::of(&store).chips.contains(&Chip {
+                filter: Commands,
+                count: Some(1),
+                active: false,
+            }),
+            "a matching command is counted before any provider answers"
+        );
+        store.palette_search.set_filter(Commands);
+        assert!(
+            submitted_action(&store, "open eq")
+                == Some(Action::Control(ControlAction::Music(MusicView::Eq)))
+        );
+
+        let generation = searching(&mut store, "theme", false);
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            music_response()
+        ));
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            video_response()
+        ));
+        let themes = rows_for_store(&store);
+        assert_eq!(themes.len(), THEME_REGISTRY.len());
+        assert!(
+            themes
+                .iter()
+                .all(|row| matches!(row.action, Action::Theme(_)))
+        );
+        store.palette_search.set_filter(All);
+        assert!(matches!(rows_for_store(&store)[0].action, Action::Track(_)));
+    }
+
+    #[test]
+    fn ctrl_tab_steps_through_the_chips_and_other_keys_stay_with_the_search_box() {
+        let key = |source: &'static str| SearchKey::of(&Keystroke::parse(source).unwrap());
+        assert_eq!(key("ctrl-tab"), Some(SearchKey::Filter { forward: true }));
+        assert_eq!(
+            key("ctrl-shift-tab"),
+            Some(SearchKey::Filter { forward: false })
+        );
+        assert_eq!(key("down"), Some(SearchKey::Select(SelectionStep::Down)));
+        assert_eq!(key("up"), Some(SearchKey::Select(SelectionStep::Up)));
+        for other in [
+            "tab",
+            "shift-tab",
+            "alt-tab",
+            "ctrl-alt-tab",
+            "enter",
+            "escape",
+            "space",
+            "backspace",
+            "left",
+            "right",
+            "shift-up",
+            "shift-down",
+            "ctrl-up",
+            "ctrl-down",
+            "alt-down",
+            "a",
+            "ctrl-a",
+            "ctrl-k",
+        ] {
+            assert_eq!(key(other), None, "{other}");
+        }
+
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = true;
+        searching(&mut store, "test123", false);
+        let mut step = |forward| {
+            let next = neighbor(&Listing::of(&store).chips, forward).unwrap();
+            store.palette_search.set_filter(next);
+            ResultFilter::applied(&store)
+        };
+        assert_eq!(
+            [step(true), step(true), step(true), step(true)],
+            [Music, Videos, Playlists, All]
+        );
+        assert_eq!([step(false), step(false)], [Playlists, Videos]);
+
+        store.palette_query.clear();
+        assert_eq!(neighbor(&Listing::of(&store).chips, true), None);
+    }
+}

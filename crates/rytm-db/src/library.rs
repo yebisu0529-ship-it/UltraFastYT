@@ -2148,6 +2148,7 @@ mod tests {
         assert_eq!(db.load_queue()?, None);
 
         let queue = QueueState {
+            revision: 7,
             items: vec![
                 track("a", "Alpha", "Artist A"),
                 track("b", "Beta", "Artist B"),

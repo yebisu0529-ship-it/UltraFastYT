@@ -40,6 +40,7 @@ const KNOB_HOT: f32 = 11.0;
 const KNOB_PAD: f32 = KNOB_HOT / 2.0;
 const LABEL_GAP: f32 = 6.0;
 const LABEL_W: f32 = 32.0;
+pub(crate) const CANVAS_WIDTH: f32 = RAIL_W + LABEL_GAP + LABEL_W;
 const LABEL_SIZE: f32 = 12.0;
 const LABEL_LINE: f32 = 14.0;
 
@@ -478,7 +479,7 @@ pub(crate) fn render_volume_canvas(
             listen(window, bounds.origin.x, hitbox, entity);
         },
     )
-    .w(px(RAIL_W + LABEL_GAP + LABEL_W))
+    .w(px(CANVAS_WIDTH))
     .h(px(RAIL_H))
     .flex_none()
 }

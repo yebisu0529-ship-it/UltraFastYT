@@ -38,7 +38,13 @@ use crate::{
     theme::RytmThemePalette,
 };
 
+mod layout;
+mod lyric_rows;
 pub(crate) mod queue_filter;
+mod queue_undo;
+
+use layout::{CompactTrack, HeroDensity, LyricsFit, StagePlan, StageSpace};
+use lyric_rows::{LyricEmphasis, LyricRowMetrics, LyricRowRole, ROW_HOVER_ALPHA};
 
 const TRASH2: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6m3 0V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m-6 4v7m4-7v7"/></svg>"#;
 const CROSSHAIR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>"#;
@@ -85,105 +91,87 @@ pub fn render(
     let primary = art_color(&art_palette.ambient_primary, p.accent);
     let secondary = art_color(&art_palette.ambient_secondary, p.secondary_accent);
     let luminous = art_color(&art_palette.accent_luminous, p.accent);
-    let viewport = window.viewport_size();
-    let width = app.content_width(window).max(280.0);
-    let stage_h = f32::from(viewport.height).max(360.0);
-    let stacked = width < 740.0;
     let inline_queue =
         !app.store.queue_open && app.store.stage_queue_open && can_dock_queue(&app.store, window);
-    let pad = if width < 360.0 {
-        8.0
-    } else if width < 1080.0 {
-        16.0
-    } else {
-        20.0
-    };
-    let queue_w = if inline_queue { 296.0 } else { 0.0 };
     let has_timed_lyrics = track.as_ref().is_some_and(|t| {
         app.store
             .lyrics
             .as_ref()
             .is_some_and(|b| b.track_id == t.id && b.synced && !b.lines.is_empty())
     });
-    let full_kinetic_focus = !stacked
-        && (app.store.focus_mode || app.store.fullscreen)
-        && app.store.active_lyrics_display_mode() == LyricsDisplayMode::Kinetic
-        && has_timed_lyrics;
-
-    let stage_pad = if full_kinetic_focus { 0.0 } else { pad };
-    let inner = (width - 2.0 * stage_pad - queue_w).max(280.0);
-    let container_w = if full_kinetic_focus {
-        inner
-    } else {
-        inner.min(1680.0)
-    };
-    let lyrics_col_w = if stacked || full_kinetic_focus {
-        container_w
-    } else {
-        ((container_w - 24.0) * 0.48).clamp(300.0, 720.0)
-    };
-    let left_pane_w = if stacked {
-        container_w
-    } else {
-        (container_w - 24.0 - lyrics_col_w).max(340.0)
-    };
-    let hero_col_w = if stacked {
-        container_w
-    } else {
-        left_pane_w.clamp(340.0, 534.0)
-    };
     let track_scroll = window
         .use_state(cx, |_, _| ScrollHandle::default())
         .read(cx)
         .clone();
-    let chrome_est = if app.store.focus_mode || app.store.fullscreen {
-        0.0
-    } else {
-        118.0
-    };
-    let measured_pane_h = f32::from(track_scroll.bounds().size.height);
-    let pane_h = if measured_pane_h > 64.0 {
-        measured_pane_h
-    } else {
-        (stage_h - chrome_est - 2.0 * pad).max(320.0)
-    };
-    let lyrics_col_h = if full_kinetic_focus {
-        stage_h.max(280.0)
-    } else if stacked {
-        320.0
-    } else {
-        pane_h.max(280.0)
-    };
+    let dock_hidden = app.store.focus_mode || app.store.fullscreen;
+    let plan = StagePlan::new(StageSpace {
+        content_w: app.content_width(window),
+        viewport_h: f32::from(window.viewport_size().height),
+        chrome_hidden: dock_hidden,
+        inline_queue,
+        kinetic_timed: app.store.active_lyrics_display_mode() == LyricsDisplayMode::Kinetic
+            && has_timed_lyrics,
+        measured_pane_h: f32::from(track_scroll.bounds().size.height),
+        full_hero_requested: layout::full_hero_requested(cx),
+    });
+    let StagePlan {
+        stacked,
+        full_kinetic_focus,
+        stage_pad,
+        container_w,
+        ..
+    } = plan;
+    let compact = plan.hero != HeroDensity::Full;
     let lyrics = render_lyrics(
         app,
         window,
         cx,
         LyricsRenderLayout {
-            stacked,
-            lyrics_col_w,
-            lyrics_col_h,
+            fit: plan.lyrics_fit,
+            lyrics_col_w: plan.lyrics_col_w,
+            lyrics_col_h: plan.lyrics_col_h,
             has_track: track.is_some(),
-            fill_width: full_kinetic_focus,
             primary,
             secondary,
             luminous,
         },
     );
-    let track_panel = (!full_kinetic_focus).then(|| {
-        render_track(
+    let track_panel = match plan.hero {
+        _ if full_kinetic_focus => None,
+        HeroDensity::Compact { art: art_px } => {
+            let transport = dock_hidden.then(|| inline_transport(app, cx).into_any_element());
+            Some(layout::render_compact_track(
+                app,
+                cx,
+                CompactTrack {
+                    track: track.as_ref(),
+                    art: art.clone(),
+                    art_px,
+                    transport,
+                    width: container_w,
+                },
+            ))
+        }
+        HeroDensity::Full => Some(render_track(
             app,
             window,
             cx,
             track.clone(),
             TrackPanelLayout {
                 luminous,
-                hero_col_w,
-                pane_h,
+                hero_col_w: plan.hero_col_w,
+                pane_h: plan.pane_h,
                 stacked,
                 track_scroll,
+                lyrics_first: plan.cramped,
             },
-        )
-    });
+        )),
+    };
+    if full_kinetic_focus || compact {
+        // The cover flow resets this flag itself. Off screen, a stale `true` would keep the
+        // 16 ms ticker running.
+        app.store.cover_flow_animating = false;
+    }
     let kinetic_hud =
         full_kinetic_focus.then(|| render_kinetic_focus_hud(app, window, cx, track.as_ref()));
     let queue_panel = inline_queue.then(|| {
@@ -211,15 +199,14 @@ pub fn render(
     let main_inner = div()
         .relative()
         .flex()
-        .gap(if full_kinetic_focus {
-            px(0.0)
-        } else {
-            px(24.0)
-        })
+        .gap(px(plan.gap()))
         .min_h_0()
         .min_w_0()
         .when(stacked || full_kinetic_focus, |view| view.flex_col())
-        .when(stacked, |view| view.w_full().flex_none())
+        .when(stacked && !compact, |view| view.w_full().flex_none())
+        .when(compact, |view| {
+            view.w_full().flex_1().min_h(px(plan.compact_min_h()))
+        })
         .when(full_kinetic_focus, |view| view.w_full().h_full())
         .when(!stacked && !full_kinetic_focus, |view| {
             view.w(px(container_w)).max_w_full().h_full()
@@ -360,6 +347,129 @@ struct TrackPanelLayout {
     pane_h: f32,
     stacked: bool,
     track_scroll: ScrollHandle,
+    /// The stage is cramped and the listener opened this panel over the lyrics, so it shows the
+    /// way back.
+    lyrics_first: bool,
+}
+
+fn inline_transport(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoElement + use<> {
+    let store = &app.store;
+    let p = active_palette(app);
+    let is_playing = matches!(
+        store.playback.status,
+        PlaybackStatus::Playing | PlaybackStatus::Loading
+    );
+    let pos_ms = store.playback_position_ms();
+    let dur_ms = store.playback.duration_ms.max(
+        store
+            .playback
+            .current_track
+            .as_ref()
+            .map_or(0, |track| track.duration_ms),
+    );
+    let was_fullscreen = store.fullscreen;
+    let focus_exit_label = if was_fullscreen {
+        store.t("Exit Fullscreen", "全画面を終了")
+    } else {
+        store.t("Exit Focus", "集中モードを終了")
+    };
+    div()
+        .id("stage-inline-transport")
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .w_full()
+        .min_w_0()
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.panel).alpha(0.85))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    Button::new("stage-inline-prev")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(icon(IconName::SkipBack))
+                        .accessibility_label(store.tr(Text::Previous))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(
+                                ControlAction::Playback(PlaybackCommand::Previous),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("stage-inline-play-pause")
+                        .primary()
+                        .small()
+                        .compact()
+                        .rounded_full()
+                        .icon(icon(if is_playing {
+                            IconName::Pause
+                        } else {
+                            IconName::Play
+                        }))
+                        .accessibility_label(store.tr(if is_playing {
+                            Text::Pause
+                        } else {
+                            Text::Play
+                        }))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(
+                                ControlAction::Playback(PlaybackCommand::Toggle),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("stage-inline-next")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(icon(IconName::SkipForward))
+                        .accessibility_label(store.tr(Text::Next))
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.dispatch(
+                                ControlAction::Playback(PlaybackCommand::Next),
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_features(tabular_nums())
+                .text_color(rgb(p.secondary_text))
+                .child(format!("{} / {}", timestamp(pos_ms), timestamp(dur_ms))),
+        )
+        .child(
+            pill("stage-inline-exit-focus", focus_exit_label, false).on_click(cx.listener(
+                move |app, _, window, cx| {
+                    if was_fullscreen {
+                        app.dispatch(
+                            ControlAction::Window(WindowAction::ToggleFullscreen),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        app.store.focus_mode = false;
+                        cx.notify();
+                    }
+                },
+            )),
+        )
 }
 
 fn render_track(
@@ -375,6 +485,7 @@ fn render_track(
         pane_h,
         stacked,
         track_scroll,
+        lyrics_first,
     } = layout;
     let p = active_palette(app);
     let glass = glass_mode(app);
@@ -392,122 +503,8 @@ fn render_track(
         .as_ref()
         .and_then(|track| track.album.clone())
         .filter(|album| !album.is_empty());
-    let dock_hidden = app.store.focus_mode || app.store.fullscreen;
-    let is_playing = matches!(
-        app.store.playback.status,
-        PlaybackStatus::Playing | PlaybackStatus::Loading
-    );
-    let pos_ms = app.store.playback_position_ms();
-    let dur_ms = app
-        .store
-        .playback
-        .duration_ms
-        .max(track.as_ref().map_or(0, |t| t.duration_ms));
-    let focus_exit_label = if app.store.fullscreen {
-        app.store.t("Exit Fullscreen", "全画面を終了")
-    } else {
-        app.store.t("Exit Focus", "集中モードを終了")
-    };
-    let was_fullscreen = app.store.fullscreen;
-    let inline_transport = dock_hidden.then(|| {
-        div()
-            .id("stage-inline-transport")
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full()
-            .min_w_0()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(rgb(p.border))
-            .bg(rgb(p.panel).alpha(0.85))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("stage-inline-prev")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .icon(icon(IconName::SkipBack))
-                            .accessibility_label(app.store.tr(Text::Previous))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.dispatch(
-                                    ControlAction::Playback(PlaybackCommand::Previous),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("stage-inline-play-pause")
-                            .primary()
-                            .small()
-                            .compact()
-                            .rounded_full()
-                            .icon(icon(if is_playing {
-                                IconName::Pause
-                            } else {
-                                IconName::Play
-                            }))
-                            .accessibility_label(app.store.tr(if is_playing {
-                                Text::Pause
-                            } else {
-                                Text::Play
-                            }))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.dispatch(
-                                    ControlAction::Playback(PlaybackCommand::Toggle),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("stage-inline-next")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .icon(icon(IconName::SkipForward))
-                            .accessibility_label(app.store.tr(Text::Next))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.dispatch(
-                                    ControlAction::Playback(PlaybackCommand::Next),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_features(tabular_nums())
-                    .text_color(rgb(p.secondary_text))
-                    .child(format!("{} / {}", timestamp(pos_ms), timestamp(dur_ms))),
-            )
-            .child(
-                pill("stage-inline-exit-focus", focus_exit_label, false).on_click(cx.listener(
-                    move |app, _, window, cx| {
-                        if was_fullscreen {
-                            app.dispatch(
-                                ControlAction::Window(WindowAction::ToggleFullscreen),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            app.store.focus_mode = false;
-                            cx.notify();
-                        }
-                    },
-                )),
-            )
-    });
+    let transport =
+        (app.store.focus_mode || app.store.fullscreen).then(|| inline_transport(app, cx));
     let mode = store.visualizer_mode;
     let modes = VisualizerMode::ALL
         .into_iter()
@@ -635,7 +632,7 @@ fn render_track(
                     )
                 }),
         )
-        .children(inline_transport)
+        .children(transport)
         .child(loop_controls(app, cx))
         .children(render_song_arc(app, cx, SongArcVariant::StagePane))
         .when(mode != VisualizerMode::Off && !cx.reduce_motion(), |el| {
@@ -678,6 +675,7 @@ fn render_track(
             .w_full()
             .flex_none()
             .items_center()
+            .children(lyrics_first.then(|| layout::render_lyrics_first_switch(app, cx)))
             .child(hero_stack)
             .into_any_element()
     } else {
@@ -864,7 +862,6 @@ fn word_progress(word: &LyricWord, line_end_ms: Option<u64>, clock_ms: u64) -> f
 pub(super) const LYRIC_READABLE_ALPHA: f32 = 0.84;
 pub(super) const LYRIC_UNSUNG_ALPHA: f32 = 0.94;
 const LYRIC_PANEL_ALPHA: f32 = 0.975;
-const ACTIVE_LYRIC_ROW_ALPHA: f32 = 0.105;
 const SUNG_ACCENT: f32 = 0.88;
 
 pub(super) fn blend_lyric_glow(
@@ -1261,13 +1258,17 @@ pub(super) fn build_line_sweep_highlight_runs_with_vocal(
     runs
 }
 
+/// How far down the list the current line rests.
+const LYRIC_FOLLOW_ANCHOR: f32 = 0.36;
+
 fn lyric_follow_target_y(
     viewport_top: f32,
     viewport_h: f32,
     line_center_y: f32,
     max_offset_y: f32,
 ) -> f32 {
-    (viewport_top + viewport_h * 0.36 - line_center_y).clamp(-max_offset_y.max(0.0), 0.0)
+    (viewport_top + viewport_h * LYRIC_FOLLOW_ANCHOR - line_center_y)
+        .clamp(-max_offset_y.max(0.0), 0.0)
 }
 
 pub(super) fn lyric_seek_ms(line_time_ms: u64, offset_ms: i64) -> u64 {
@@ -1386,7 +1387,7 @@ fn source_pill_spec(
             )
         };
     if has_words {
-        label.push_str(" · Word");
+        label.push_str(store.t(" · Word", " · 単語同期"));
     } else if has_vocal_map {
         label.push_str(store.t(" · Vocal", " · 声同期"));
         if tooltip.is_none() {
@@ -1406,11 +1407,10 @@ fn source_pill_spec(
 
 #[derive(Clone, Copy)]
 struct LyricsRenderLayout {
-    stacked: bool,
+    fit: LyricsFit,
     lyrics_col_w: f32,
     lyrics_col_h: f32,
     has_track: bool,
-    fill_width: bool,
     primary: Hsla,
     secondary: Hsla,
     luminous: Hsla,
@@ -2523,6 +2523,7 @@ fn render_kinetic_focus_hud(
                                 cx.listener(|app, _, _, cx| {
                                     app.store
                                         .set_active_lyrics_display_mode(LyricsDisplayMode::Calm);
+                                    app.remember_stage(cx);
                                     cx.notify();
                                 }),
                             ),
@@ -2646,10 +2647,7 @@ fn lyrics_panel(
     overlay: Option<AnyElement>,
 ) -> AnyElement {
     let LyricsRenderLayout {
-        stacked,
-        lyrics_col_w,
-        fill_width,
-        ..
+        fit, lyrics_col_w, ..
     } = layout;
     div()
         .flex()
@@ -2657,10 +2655,11 @@ fn lyrics_panel(
         .min_w_0()
         .min_h_0()
         .p(px(if is_kinetic { 8.0 } else { 14.0 }))
-        .when(stacked, |view| view.flex_none().w_full().h(px(360.0)))
-        .when(!stacked && fill_width, |view| view.flex_1().w_full())
-        .when(!stacked && !fill_width, |view| {
-            view.w(px(lyrics_col_w)).min_w(px(280.0)).flex_none()
+        .map(|view| match fit {
+            LyricsFit::Column => view.w(px(lyrics_col_w)).min_w(px(280.0)).flex_none(),
+            LyricsFit::Stage => view.flex_1().w_full(),
+            LyricsFit::Below { height } => view.flex_none().w_full().h(px(height)),
+            LyricsFit::Rest { min_h } => view.flex_1().w_full().min_h(px(min_h)),
         })
         .rounded(px(f32::from(p.radius_large).max(10.0)))
         .border_1()
@@ -2697,11 +2696,10 @@ fn render_lyrics(
     layout: LyricsRenderLayout,
 ) -> AnyElement {
     let LyricsRenderLayout {
-        stacked,
+        fit,
         lyrics_col_w,
         lyrics_col_h,
         has_track,
-        fill_width,
         primary,
         secondary,
         luminous,
@@ -2720,7 +2718,7 @@ fn render_lyrics(
     };
     let is_kinetic =
         store.active_lyrics_display_mode() == LyricsDisplayMode::Kinetic && timed.is_some();
-    let full_bleed = fill_width && is_kinetic;
+    let full_bleed = fit == LyricsFit::Stage && is_kinetic;
     let clock_ms = lyric_clock_ms(store);
     let active = timed.and_then(|bundle| active_line(bundle, clock_ms));
     let reduce_motion = cx.reduce_motion();
@@ -2769,10 +2767,25 @@ fn render_lyrics(
     };
     let source_pill = source_bundle.map(|bundle| {
         let spec = source_pill_spec(store, &p, bundle, timed.is_some());
-        let tooltip = spec
-            .tooltip
-            .map(SharedString::from)
-            .or_else(|| plan.compact.then(|| SharedString::from(spec.label.clone())));
+        let short_source = lyrics_col_w < 390.0;
+        let tooltip = match spec.tooltip {
+            Some(hint) if short_source => {
+                Some(SharedString::from(format!("{} · {hint}", spec.label)))
+            }
+            Some(hint) => Some(SharedString::from(hint)),
+            None if plan.compact => Some(SharedString::from(spec.label.clone())),
+            None => None,
+        };
+        let label = if short_source {
+            if timed.is_some() {
+                store.t("Sync", "同期")
+            } else {
+                store.t("Text", "歌詞")
+            }
+            .to_owned()
+        } else {
+            spec.label
+        };
         let pill_el = div()
             .id("stage-lyrics-source")
             .min_w_0()
@@ -2797,7 +2810,7 @@ fn render_lyrics(
                     .font_medium()
                     .text_color(rgb(spec.text_color))
                     .truncate()
-                    .child(spec.label),
+                    .child(label),
             );
         if let Some(tip) = tooltip {
             pill_el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -3037,6 +3050,7 @@ fn render_lyrics(
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.store.lyrics_font_scale =
                                 (app.store.lyrics_font_scale + delta).clamp(0.75, 1.75);
+                            app.remember_stage(cx);
                             cx.notify();
                         }))
                         .child(label)
@@ -3104,6 +3118,7 @@ fn render_lyrics(
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.store.set_active_lyrics_display_mode(item_mode);
+                        app.remember_stage(cx);
                         cx.notify();
                     }))
                     .child(label)
@@ -3382,10 +3397,18 @@ fn render_lyrics(
         return lyrics_panel(&p, layout, true, None, toolbar, body, None);
     }
 
-    let list_h =
-        f32::from(scroll_handle.bounds().size.height).max(if stacked { 290.0 } else { 420.0 });
-    let top_spacer_h = (list_h * 0.36 - 20.0).max(0.0);
-    let bottom_spacer_h = (list_h * 0.64 - 20.0).max(0.0);
+    let metrics = LyricRowMetrics::new(scale, lyrics_col_w < LYRICS_TOOLBAR_ROOMY_W);
+    let painted_list_h = f32::from(scroll_handle.bounds().size.height);
+    let list_h = if painted_list_h > 0.0 {
+        painted_list_h
+    } else {
+        match fit {
+            LyricsFit::Below { .. } | LyricsFit::Rest { .. } => lyrics_col_h - 30.0,
+            LyricsFit::Column | LyricsFit::Stage => 420.0,
+        }
+    };
+    let top_spacer_h = (list_h * LYRIC_FOLLOW_ANCHOR - metrics.half_row_h()).max(0.0);
+    let bottom_spacer_h = (list_h * (1.0 - LYRIC_FOLLOW_ANCHOR) - metrics.half_row_h()).max(0.0);
 
     let on_scroll_manual_at = manual_at.clone();
     let mut lines = div()
@@ -3407,7 +3430,7 @@ fn render_lyrics(
         let next_index = bundle
             .lines
             .partition_point(|line| line.time_ms <= clock_ms);
-        let compact = lyrics_col_w < LYRICS_TOOLBAR_ROOMY_W;
+        let emphasis = LyricEmphasis::for_palette(&p);
         let flash_info = row_flash.get().and_then(|(idx, at)| {
             let elapsed = at.elapsed().as_secs_f32();
             (!reduce_motion && elapsed < 0.5).then(|| {
@@ -3424,7 +3447,8 @@ fn render_lyrics(
                 let time = line.time_ms;
                 let next_line_time = bundle.lines.get(index + 1).map(|l| l.time_ms);
 
-                let text_alpha = lyric_row_alpha(index, active, next_index, manual_paused);
+                let text_alpha =
+                    emphasis.ink_alpha(LyricRowRole::of(index, active, next_index, manual_paused));
                 let progress =
                     current_non_empty.then(|| line_sweep_progress(line, next_line_time, clock_ms));
                 let count_in = active.is_none()
@@ -3438,7 +3462,7 @@ fn render_lyrics(
                 };
 
                 let base_row_alpha = if current_non_empty {
-                    ACTIVE_LYRIC_ROW_ALPHA
+                    emphasis.band_alpha
                 } else {
                     0.0
                 };
@@ -3493,9 +3517,9 @@ fn render_lyrics(
                     .group("lyric-row")
                     .flex_none()
                     .w_full()
-                    .py(px(6.0))
-                    .px(px(if compact { 7.0 } else { 10.0 }))
-                    .rounded(px(8.0))
+                    .py(px(metrics.pad_y))
+                    .px(px(metrics.pad_x))
+                    .rounded(px(10.0))
                     .cursor_pointer()
                     .when(row_bg_alpha > 0.0, |row| {
                         row.bg(gradient(
@@ -3505,7 +3529,7 @@ fn render_lyrics(
                         ))
                     })
                     .when(!current_non_empty, |row| {
-                        row.hover(|s| s.bg(rgb(p.hover).alpha(0.32)))
+                        row.hover(|s| s.bg(rgb(p.hover).alpha(ROW_HOVER_ALPHA)))
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
                         let seek_ms = lyric_seek_ms(time, offset_ms);
@@ -3517,12 +3541,12 @@ fn render_lyrics(
                             .min_w_0()
                             .flex()
                             .items_start()
-                            .gap(px(if compact { 6.0 } else { 10.0 }))
+                            .gap(px(metrics.gap))
                             .child(
                                 div()
                                     .flex_none()
                                     .w(px(4.0))
-                                    .h(px(26.0 * scale))
+                                    .h(px(metrics.line_px))
                                     .rounded(px(2.0))
                                     .overflow_hidden()
                                     .when_some(bar_fill_progress, |bar, prog| {
@@ -3564,8 +3588,8 @@ fn render_lyrics(
                                         div()
                                             .w_full()
                                             .min_w_0()
-                                            .text_size(px(18.0 * scale))
-                                            .line_height(px(26.0 * scale))
+                                            .text_size(px(metrics.text_px))
+                                            .line_height(px(metrics.line_px))
                                             .font_semibold()
                                             .whitespace_normal()
                                             .text_color(rgb(p.foreground).alpha(text_alpha))
@@ -3577,12 +3601,11 @@ fn render_lyrics(
                                             col.child(
                                                 div()
                                                     .whitespace_normal()
-                                                    .text_size(px(13.0 * scale))
-                                                    .line_height(px(18.0 * scale))
-                                                    .text_color(
-                                                        rgb(p.foreground)
-                                                            .alpha(LYRIC_READABLE_ALPHA),
-                                                    )
+                                                    .text_size(px(metrics.sub_text_px))
+                                                    .line_height(px(metrics.sub_line_px))
+                                                    .text_color(rgb(p.foreground).alpha(
+                                                        text_alpha.min(LYRIC_READABLE_ALPHA),
+                                                    ))
                                                     .child(text.clone()),
                                             )
                                         },
@@ -3594,7 +3617,7 @@ fn render_lyrics(
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .h(px(26.0 * scale))
+                                    .h(px(metrics.line_px))
                                     .opacity(0.0)
                                     .group_hover("lyric-row", |s| s.opacity(1.0))
                                     .child(
@@ -3780,23 +3803,6 @@ fn render_lyrics(
         lines.into_any_element(),
         resume_sync.map(IntoElement::into_any_element),
     )
-}
-
-fn lyric_row_alpha(
-    index: usize,
-    active: Option<usize>,
-    next_index: usize,
-    manual_paused: bool,
-) -> f32 {
-    if active == Some(index) {
-        1.0
-    } else if next_index == index || manual_paused {
-        0.90
-    } else if active.unwrap_or(next_index).abs_diff(index) <= 1 {
-        LYRIC_READABLE_ALPHA
-    } else {
-        0.76
-    }
 }
 
 fn follow_lyrics(scroll: &mut LyricScroll, active: Option<usize>, window: &Window, cx: &gpui::App) {
@@ -3999,6 +4005,7 @@ pub fn render_queue_drawer(
                     let p = active_palette(app);
                     let scale_factor = window.scale_factor();
                     let queue = &app.store.playback.queue;
+                    let revision = queue.revision;
                     let next_index =
                         crate::components::dock::next_queued_index(&app.store.playback);
                     let filtered = hits.is_some();
@@ -4128,7 +4135,7 @@ pub fn render_queue_drawer(
                                                 .on_click(cx.listener(
                                                     move |app, _, window, cx| {
                                                         app.playback(
-                                                            PlaybackCommand::JumpQueue(index),
+                                                            PlaybackCommand::JumpQueue(index, revision),
                                                             cx,
                                                         );
                                                         if filtered {
@@ -4180,8 +4187,8 @@ pub fn render_queue_drawer(
                                                             app.run_backend(
                                                                 move |backend| async move {
                                                                     backend
-                                                                        .reorder_queue(
-                                                                            index, target,
+                                                                        .reorder_queue_at(
+                                                                            index, target, Some(revision),
                                                                         )
                                                                         .await
                                                                 },
@@ -4206,14 +4213,10 @@ pub fn render_queue_drawer(
                                                         .size(px(13.0))
                                                         .text_color(rgb(p.muted_text)),
                                                 )
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.run_backend(
-                                                        move |backend| async move {
-                                                            backend.remove_queue_item(index).await
-                                                        },
-                                                        |_, _, _| {},
-                                                        cx,
-                                                    );
+                                                .on_click(cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
+                                                    if event.click_count() == 1 {
+                                                        queue_undo::remove(app, index, revision, window, cx);
+                                                    }
                                                 })),
                                         ),
                                 ),
@@ -5280,6 +5283,9 @@ mod tests {
     fn lyric_row_emphasis_follows_line_starts_and_releases_at_an_explicit_end() {
         let mut bundle = lyric_bundle("t", true, &["最初", "次", "最後"], None);
         bundle.lines[1].end_ms = Some(1_800);
+        let emphasis = LyricEmphasis::for_palette(&crate::theme::THEME_REGISTRY[0]);
+        let row_alpha =
+            |index, active, next| emphasis.ink_alpha(LyricRowRole::of(index, active, next, false));
         for (clock, expected) in [
             (999, Some(0)),
             (1_000, Some(1)),
@@ -5290,14 +5296,11 @@ mod tests {
         ] {
             let active = active_line(&bundle, clock);
             let next = bundle.lines.partition_point(|line| line.time_ms <= clock);
-            let strongest = (0..bundle.lines.len())
-                .find(|&index| lyric_row_alpha(index, active, next, false) == 1.0);
+            let strongest =
+                (0..bundle.lines.len()).find(|&index| row_alpha(index, active, next) == 1.0);
             assert_eq!(strongest, expected, "{clock}");
             if expected.is_none() {
-                assert!(
-                    lyric_row_alpha(next, active, next, false)
-                        > lyric_row_alpha(next - 1, active, next, false)
-                );
+                assert!(row_alpha(next, active, next) > row_alpha(next - 1, active, next));
             }
         }
     }
@@ -5348,13 +5351,14 @@ mod tests {
                     ..Default::default()
                 };
                 let palette = RytmThemePalette::resolve(&config, None);
+                let emphasis = LyricEmphasis::for_palette(&palette);
                 let adverse = rgb(if palette.dark { 0xffffff } else { 0x000000 });
                 let cover = rgb(if palette.dark { 0x000000 } else { 0xffffff });
                 let panel = adverse.blend(rgb(palette.panel).alpha(LYRIC_PANEL_ALPHA));
                 let surfaces = [
                     panel,
-                    panel.blend(rgb(palette.accent).alpha(ACTIVE_LYRIC_ROW_ALPHA)),
-                    panel.blend(rgb(palette.hover).alpha(0.32)),
+                    panel.blend(rgb(palette.accent).alpha(emphasis.band_alpha)),
+                    panel.blend(rgb(palette.hover).alpha(ROW_HOVER_ALPHA)),
                     rgb(palette.canvas),
                     rgb(palette.well),
                 ];
@@ -5367,7 +5371,8 @@ mod tests {
                         theme.id
                     );
                     for index in [0, 3, 4, 5, 10] {
-                        let ink = plain.alpha(lyric_row_alpha(index, Some(4), 5, false));
+                        let role = LyricRowRole::of(index, Some(4), 5, false);
+                        let ink = plain.alpha(emphasis.ink_alpha(role));
                         assert!(contrast(surface, ink) >= 4.5, "{} {mode:?}", theme.id);
                     }
                     for cover in [

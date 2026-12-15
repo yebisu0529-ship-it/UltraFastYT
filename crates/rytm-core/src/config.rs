@@ -126,6 +126,7 @@ pub fn sanitize_config(config: &mut AppConfig) {
 /// Replaces non-finite (`NaN`/`Infinity`) floats with field defaults and clamps
 /// all numeric config parameters to their valid ranges.
 pub fn sanitize_config_floats(config: &mut AppConfig) {
+    config.stage.font_scale = normalize_f32(config.stage.font_scale, 1.0, 0.75, 1.75);
     let theme_defaults = CustomThemeConfig::default();
     config.custom_theme.wallpaper_alpha = normalize_f32(
         config.custom_theme.wallpaper_alpha,
@@ -401,6 +402,37 @@ bass_boost = 0.0
         assert_eq!(cfg.custom_theme.canvas_hex, None);
         assert_eq!(cfg.custom_theme.custom_css, None);
         assert_eq!(cfg.waveform_fx_mode, WaveformFxMode::Dynamic);
+        assert!(cfg.bluetooth_music_mode);
+        assert_eq!(cfg.stage, crate::StagePreferences::default());
+    }
+
+    #[test]
+    fn output_and_stage_preferences_survive_a_cold_start() {
+        use crate::{LyricsDisplayMode, StagePreferences, VisualizerMode};
+        let dir = temp_dir("stage");
+        let manager = ConfigManager::from_dir(&dir);
+        let mut cfg = AppConfig {
+            bluetooth_music_mode: false,
+            stage: StagePreferences {
+                visualizer: VisualizerMode::NeonBar,
+                lyrics: LyricsDisplayMode::Kinetic,
+                focus_lyrics: LyricsDisplayMode::Calm,
+                font_scale: 1.375,
+            },
+            ..AppConfig::default()
+        };
+        manager.save(&cfg).unwrap();
+        assert_eq!(ConfigManager::from_dir(&dir).load().unwrap(), cfg);
+        for (requested, expected) in [(f32::NAN, 1.0), (0.1, 0.75), (9.0, 1.75)] {
+            cfg.stage.font_scale = requested;
+            manager.save(&cfg).unwrap();
+            assert_eq!(manager.load().unwrap().stage.font_scale, expected);
+        }
+        let newer: StagePreferences =
+            toml::from_str("visualizer = 'hologram'\nlyrics = 'future'").unwrap();
+        assert_eq!(newer, StagePreferences::default());
+        std::fs::remove_file(manager.config_path()).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

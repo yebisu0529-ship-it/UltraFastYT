@@ -34,7 +34,7 @@ Pick a task in AI Copilot. Run 44 actions on-device, including EQ suggestions ba
 - **Decode and resample** · `symphonia` + `rusty-opus` SIMD 48 kHz Opus decoding, with bit-exact `1:1` pass-through at 48 kHz or `Rubato` FFT64 resampling.
 - **EQ and crossfeed** · 10-band `f64` parametric EQ with a 5 Hz DC blocker, plus BS2B Crossfeed.
 - **Playback speed** · WSOLA preserves pitch as you change speed.
-- **True-Peak Limiter** · ITU-R BS.1770-4 Annex 2, 4x oversampling via a 48-tap (12x4 polyphase) FIR, with a ceiling of `-1.0 dBTP`.
+- **True-Peak Limiter** · ITU-R BS.1770-4 Annex 2, 4x oversampling via a 48-tap (12x4 polyphase) FIR, with a normal ceiling of `−1 dBTP`. Bluetooth music mode reserves an extra 1 dB on detected stereo Bluetooth outputs when the limiter is active.
 - **Metering and volume** · Momentary/Short-Term LUFS and True-Peak metering, a 60 dB perceptual logarithmic volume curve, and a live Signal Path inspector.
 - **Playback options** · Sleep Timer with smooth fade-out, drag-and-drop for local audio files, and repeat cycling (`off -> all -> one`).
 - **Track transitions** · Gapless playback and equal-power crossfade.
@@ -42,9 +42,21 @@ Pick a task in AI Copilot. Run 44 actions on-device, including EQ suggestions ba
 - **Fine volume control** · Hover over the volume slider in the music dock or video player to see the percentage. Each mouse wheel notch changes the volume by 1%. Scrolling keeps a muted player silent.
 - **Find in queue** · Press `Ctrl+F` to filter by title, artist, or album. Track numbers and playback order stay the same. Use `↑` and `↓` to choose a match, `Enter` to play it, or `Esc` to clear the filter.
 - **Share a moment** · Paste a YouTube or YouTube Music link into `Ctrl+K`, choose music or video, and press `Enter`. A link ending in `?t=1m23s` starts at 1 minute 23 seconds. The YouTube search field also accepts timestamped links. Press `Ctrl+Shift+C` to copy a link to the current moment in a streamed track or video.
-- **Search** · Press `Ctrl+K` or `/`. Songs and videos appear as each service responds. Your selection stays on the same item when more results arrive. Filter by Songs, Videos, or Playlists, or use the buttons on a song to play it next or add it to the end of the queue.
+- **Search** · Press `Ctrl+K` or `/`. Songs and videos appear as each service responds. Your selection stays on the same item when more results arrive. Switch between Music, Videos and Playlists with `Ctrl+Tab` in the native app. Choose **Play next** to insert a track after this song, or **Add to end of queue** to keep everything ahead of it.
+- **Undo a removal** · Select **Undo** after removing a song to put it back in its original slot. Undo expires when the queue is edited again. You keep listening from your current position.
+- **Browse your library** · Sort by title, artist or length in the native app. Sorting changes the view only. The count and running time follow your filter.
 - **Windows output** · Opt-in, event-driven WASAPI Exclusive (`IAudioClient`) with automatic WASAPI Shared fallback when unavailable or busy.
-- **Device switcher** · Change the audio output live while the app is running.
+- **Audio & output** · Open Settings, or select the output badge on a wide native player. Check the current device, PCM sample rate, channel count and exclusive mode. If another application has released the device, press Play or Refresh devices to reconnect.
+
+### Bluetooth music mode
+
+On by default for native playback. When the Windows default is a low-rate mono Bluetooth output, the player checks for a single stereo endpoint on the same headset. You can pin a particular device in **Settings → Audio & output**. The player remembers that choice across disconnects. When Bluetooth audio would move to another device unexpectedly, playback pauses. Check the output and press Play to resume.
+
+The displayed rate describes the app’s PCM output. The operating system and headset handle wireless encoding. If the sound narrows during a call, try using a separate microphone. [Microsoft explains when Windows switches profiles](https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/bluetooth-classic-audio). Pure Direct bypasses the peak limiter.
+
+### Reading lyrics
+
+In a small native window, open Lyrics Stage with `L` to put lyrics first. Select the artwork to expand the visualizer. The app remembers the text size, lyric styles and visualizer. On the web, scroll to read ahead and use **Back to current line** or `Esc` to resume following.
 
 ### 4K YouTube Cinema (`ryt`)
 
@@ -330,6 +342,8 @@ In the native macOS app, use `Cmd` in place of `Ctrl` for search, Copilot, the q
 | `Space` | Play / Pause (Cinema-scoped when on YouTube axis) |
 | `Ctrl+K` or `/` | Command Palette |
 | `Ctrl+F` | Find in queue |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous search filter (native) |
+| `Shift+P` / `Shift+N` | Previous / next track (Music) |
 | `Ctrl+Shift+G` | Cycle glass mode (Standard → Clear Glass → Dark Glass) |
 | `Ctrl+Shift+C` | Copy link at current playback time |
 | `Ctrl+J` / `Cmd+J` | Toggle AI Copilot Drawer |

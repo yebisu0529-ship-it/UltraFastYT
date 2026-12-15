@@ -79,6 +79,15 @@ pub struct PlayerEngineState {
     /// with the focused item first. Identity when shuffle is off.
     shuffle_order: Vec<usize>,
     rng: u64,
+    last_removal: Option<RemovedItem>,
+}
+
+#[derive(Debug, Clone)]
+struct RemovedItem {
+    index: usize,
+    track: Track,
+    order_slot: usize,
+    was_current: bool,
 }
 
 impl Default for PlayerEngineState {
@@ -100,6 +109,7 @@ impl PlayerEngineState {
         let mut state = Self {
             snapshot,
             shuffle_order: Vec::new(),
+            last_removal: None,
             rng: if seed == 0 { FALLBACK_SEED } else { seed },
         };
         state.rebuild_order();
@@ -190,6 +200,9 @@ impl PlayerEngineState {
         self.snapshot.current_track = Some(track);
         self.reset_transport();
         self.snapshot.status = PlaybackStatus::Loading;
+        if added || self.snapshot.queue.shuffle {
+            self.queue_edited();
+        }
         self.rebuild_order();
         added
     }
@@ -419,6 +432,7 @@ impl PlayerEngineState {
             Some(index) => self.jump_to(index),
             None if wrap_at_end => {
                 if self.snapshot.queue.shuffle && queue_len > 1 {
+                    self.queue_edited();
                     self.rebuild_order();
                     let index = self.shuffle_order[1];
                     self.jump_to(index)
@@ -491,6 +505,7 @@ impl PlayerEngineState {
     /// Toggle shuffle playback order.
     pub fn set_shuffle(&mut self, on: bool) {
         if self.snapshot.queue.shuffle != on {
+            self.queue_edited();
             self.snapshot.queue.shuffle = on;
             self.rebuild_order();
         }
@@ -558,6 +573,7 @@ impl PlayerEngineState {
     /// so an append (e.g. autoplay radio) never makes already played tracks
     /// immediately reappear.
     pub fn enqueue(&mut self, track: Track) -> usize {
+        self.queue_edited();
         self.snapshot.queue.items.push(track);
         let index = self.snapshot.queue.items.len() - 1;
         self.append_to_shuffle_order(index);
@@ -566,6 +582,7 @@ impl PlayerEngineState {
 
     /// Insert directly after the current track in both queue and playback order.
     pub fn enqueue_next(&mut self, track: Track) -> usize {
+        self.queue_edited();
         let current = self.snapshot.queue.current_index;
         let index = current.map_or(0, |i| i + 1);
         self.snapshot.queue.items.insert(index, track);
@@ -594,6 +611,7 @@ impl PlayerEngineState {
         if from >= len || to >= len || from == to {
             return false;
         }
+        self.queue_edited();
         let item = self.snapshot.queue.items.remove(from);
         self.snapshot.queue.items.insert(to, item);
         if let Some(current) = self.snapshot.queue.current_index {
@@ -625,7 +643,28 @@ impl PlayerEngineState {
             return false;
         }
         let was_current = self.snapshot.queue.current_index == Some(index);
-        self.snapshot.queue.items.remove(index);
+        self.queue_edited();
+        if self.shuffle_order.len() != len {
+            self.rebuild_order();
+        }
+        let order_slot = self.shuffle_order.iter().position(|&i| i == index);
+        let track = self.snapshot.queue.items.remove(index);
+        if let Some(order_slot) = order_slot {
+            self.shuffle_order.remove(order_slot);
+            for item in &mut self.shuffle_order {
+                if *item > index {
+                    *item -= 1;
+                }
+            }
+            self.last_removal = Some(RemovedItem {
+                index,
+                track,
+                order_slot,
+                was_current,
+            });
+        } else {
+            self.rebuild_order();
+        }
         match self.snapshot.queue.current_index {
             Some(current) if current > index => {
                 self.snapshot.queue.current_index = Some(current - 1);
@@ -647,7 +686,51 @@ impl PlayerEngineState {
             }
             _ => {}
         }
-        self.rebuild_order();
+        true
+    }
+
+    fn queue_edited(&mut self) {
+        self.snapshot.queue.revision = self.snapshot.queue.revision.wrapping_add(1);
+        self.last_removal = None;
+    }
+
+    /// Undo only the most recent removal. Playback stays on the current
+    /// track, even when a different occurrence of the same song is restored.
+    pub fn undo_queue_removal(&mut self, revision: u64) -> bool {
+        let Some(removal) = &self.last_removal else {
+            return false;
+        };
+        if revision != self.snapshot.queue.revision
+            || removal.index > self.queue_len()
+            || removal.order_slot > self.shuffle_order.len()
+        {
+            return false;
+        }
+        let RemovedItem {
+            index,
+            track,
+            order_slot,
+            was_current,
+        } = self.last_removal.take().expect("removal checked above");
+        self.queue_edited();
+        for item in &mut self.shuffle_order {
+            if *item >= index {
+                *item += 1;
+            }
+        }
+        self.shuffle_order.insert(order_slot, index);
+        let queue = &mut self.snapshot.queue;
+        queue.items.insert(index, track);
+        if let Some(current) = &mut queue.current_index {
+            if *current >= index {
+                *current += 1;
+            }
+        } else if was_current && queue.items.len() == 1 {
+            queue.current_index = Some(0);
+            if self.snapshot.current_video.is_none() {
+                self.load_current();
+            }
+        }
         true
     }
 
@@ -698,6 +781,7 @@ impl PlayerEngineState {
     /// Returns the selected track, or `None` when the replacement queue is
     /// empty.
     pub fn replace_queue(&mut self, tracks: Vec<Track>, start_index: usize) -> Option<Track> {
+        self.queue_edited();
         self.snapshot.queue.items = tracks;
         let selected = if self.snapshot.queue.items.is_empty() {
             self.snapshot.queue.current_index = None;
@@ -734,6 +818,7 @@ impl PlayerEngineState {
     /// `repeat`, `autoplay_radio`) and any loaded video on the other axis are
     /// kept.
     pub fn clear_queue(&mut self) {
+        self.queue_edited();
         self.snapshot.queue.items.clear();
         self.snapshot.queue.current_index = None;
         self.shuffle_order.clear();
@@ -1292,6 +1377,86 @@ mod tests {
         assert_eq!(state.current_index(), None);
         assert!(state.snapshot.current_track.is_none());
         assert_eq!(state.snapshot.status, PlaybackStatus::Stopped);
+    }
+
+    #[test]
+    fn undo_queue_removal_preserves_duplicates_shuffle_cursor_and_timing() {
+        for shuffle in [false, true] {
+            for index in 0..5 {
+                let mut state = PlayerEngineState::new(121);
+                let songs = vec![
+                    track("a", 10),
+                    track("dup", 20),
+                    track("b", 30),
+                    track("dup", 40),
+                    track("c", 50),
+                ];
+                state.replace_queue(songs.clone(), 3);
+                state.set_shuffle(shuffle);
+                state.set_status(PlaybackStatus::Playing);
+                let order = state.shuffle_order().to_vec();
+                let rev = state.snapshot.queue.revision;
+                assert!(state.remove_queue_item(index));
+                assert!(!state.undo_queue_removal(rev));
+                let revision = state.snapshot.queue.revision;
+                state.set_position(4);
+                let current = state.snapshot.current_track.clone();
+                assert!(state.undo_queue_removal(revision));
+                assert_eq!(state.snapshot.queue.items, songs);
+                assert_eq!(state.shuffle_order(), order);
+                assert_eq!(state.snapshot.current_track, current);
+                assert_eq!(
+                    state.snapshot.current_track.as_ref(),
+                    songs.get(state.current_index().unwrap())
+                );
+                assert_eq!(state.snapshot.position_ms, 4);
+                assert_eq!(state.snapshot.status, PlaybackStatus::Playing);
+                assert!(!state.undo_queue_removal(revision));
+            }
+        }
+    }
+
+    #[test]
+    fn undo_queue_removal_expires_on_edits_even_if_ids_and_count_match() {
+        let mut state = playing_queue(22);
+        state.remove_queue_item(1);
+        let revision = state.snapshot.queue.revision;
+        let mut copy = state.clone();
+        copy.enqueue_next(track("b", 110_000));
+        copy.remove_queue_item(1);
+        assert!(!copy.undo_queue_removal(revision));
+        assert!(copy.undo_queue_removal(copy.snapshot.queue.revision));
+        for edit in 0..5 {
+            let mut changed = state.clone();
+            match edit {
+                0 => {
+                    changed.reorder_queue(0, 1);
+                }
+                1 => {
+                    changed.enqueue(track("extra", 5));
+                }
+                2 => {
+                    changed.clear_queue();
+                }
+                3 => {
+                    changed.replace_queue(changed.snapshot.queue.items.clone(), 0);
+                }
+                _ => changed.set_shuffle(true),
+            }
+            assert!(!changed.undo_queue_removal(revision));
+            assert!(!changed.undo_queue_removal(changed.snapshot.queue.revision));
+        }
+    }
+
+    #[test]
+    fn undo_queue_removal_of_the_last_song_does_not_start_playback() {
+        let mut state = PlayerEngineState::default();
+        state.play_track(track("last", 1_000));
+        state.remove_queue_item(0);
+        assert!(state.undo_queue_removal(state.snapshot.queue.revision));
+        assert_eq!(state.snapshot.status, PlaybackStatus::Stopped);
+        assert_eq!(state.current_index(), Some(0));
+        assert_eq!(state.snapshot.duration_ms, 1000);
     }
 
     #[test]

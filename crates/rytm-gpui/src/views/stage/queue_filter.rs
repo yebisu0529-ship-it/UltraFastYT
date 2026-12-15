@@ -646,7 +646,8 @@ fn play_selected(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<U
         app.store.playback_received_at,
     );
     if let Some(index) = core.selection() {
-        app.playback(PlaybackCommand::JumpQueue(index), cx);
+        let revision = app.store.playback.queue.revision;
+        app.playback(PlaybackCommand::JumpQueue(index, revision), cx);
         finish(app, Some(index), window, cx);
     }
 }

@@ -644,131 +644,7 @@ fn set_output(app: &UltraFastApp, device: Option<String>, exclusive: bool, cx: &
     );
 }
 
-fn audio(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
-    let output = &app.store.audio_output;
-    let exclusive = app.store.config.wasapi_exclusive;
-    let active = app.store.config.audio_output_device.clone();
-    let default = Button::new("audio-system-output")
-        .small()
-        .selected(active.is_none())
-        .label(app.store.t("System default", "システム既定"))
-        .on_click(cx.listener(move |app, _, _, cx| {
-            set_output(app, None, app.store.config.wasapi_exclusive, cx)
-        }));
-    let devices = div().flex().flex_col().gap_2().child(default).children(
-        output.devices.iter().enumerate().map(|(index, device)| {
-            let id = device.id.clone();
-            let rates = device
-                .supported_rates
-                .iter()
-                .map(|hz| format!("{} kHz", f64::from(*hz) / 1000.))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .bg(cx.theme().muted)
-                .child(
-                    Button::new(("audio-output", index))
-                        .small()
-                        .selected(active.as_ref() == Some(&id))
-                        .label(device.name.clone())
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            set_output(app, Some(id.clone()), app.store.config.wasapi_exclusive, cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(rates)
-                        .when(device.is_default, |view| {
-                            view.child(app.store.t("Default", "既定"))
-                        })
-                        .when(device.supports_exclusive, |view| {
-                            view.child(app.store.t("Exclusive supported", "排他モード対応"))
-                        }),
-                )
-        }),
-    );
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(group(
-            app.store.t("Output devices", "出力デバイス"),
-            devices,
-            cx,
-        ))
-        .child(group(
-            app.store.t("Audio playback", "音声再生"),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(property(
-                    app.store.t("WASAPI Exclusive", "WASAPI 排他モード"),
-                    Button::new("audio-exclusive")
-                        .small()
-                        .selected(exclusive)
-                        .label(if exclusive {
-                            app.store.t("On", "オン")
-                        } else {
-                            app.store.t("Off", "オフ")
-                        })
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            set_output(
-                                app,
-                                app.store.config.audio_output_device.clone(),
-                                !app.store.config.wasapi_exclusive,
-                                cx,
-                            )
-                        })),
-                ))
-                .when(exclusive && !output.exclusive_active, |ui| {
-                    ui.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(app.store.t(
-                                "The current output is using shared mode.",
-                                "現在の出力は共有モードです。",
-                            )),
-                    )
-                })
-                .child(choices(
-                    "audio-quality",
-                    app.store.t("Audio quality", "音質"),
-                    &app.store.config.audio_quality,
-                    &[
-                        ("low", app.store.t("Low", "低")),
-                        ("medium", app.store.t("Medium", "中")),
-                        ("high", app.store.t("High", "高")),
-                    ],
-                    cx,
-                    |config, value| config.audio_quality = value.into(),
-                ))
-                .child(
-                    Button::new("audio-eq")
-                        .small()
-                        .label(app.store.t(
-                            "Crossfade and loudness in EQ Studio",
-                            "EQ Studio でクロスフェードとラウドネスを調整",
-                        ))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(ControlAction::CloseOverlay, window, cx);
-                            app.dispatch(ControlAction::Music(MusicView::Eq), window, cx);
-                        })),
-                ),
-            cx,
-        ))
-}
+mod audio;
 
 fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
     let config = &app.store.config;
@@ -1008,6 +884,8 @@ fn security(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
 #[derive(Default)]
 struct SettingsUi {
     last_tab: Option<SettingsTab>,
+    last_audio_revision: Option<u64>,
+    audio_request: u64,
     update_running: bool,
 }
 
@@ -1201,17 +1079,18 @@ pub fn render(
     let ui = window.use_keyed_state("settings-studio-ui", cx, |_, _| SettingsUi::default());
     let tab = app.store.settings_tab;
     let stacked = window.viewport_size().width < px(640.0);
+    if tab == SettingsTab::Audio
+        && (ui.read(cx).last_tab != Some(tab)
+            || ui.read(cx).last_audio_revision != Some(app.store.playback.output_revision))
+    {
+        audio::load_devices(app, &ui, cx);
+    }
     if ui.read(cx).last_tab != Some(tab) {
         ui.update(cx, |ui, _| ui.last_tab = Some(tab));
         match tab {
             SettingsTab::Storage => app.run_backend(
                 |backend| async move { backend.cache_summary().await },
                 |app, summary, _| app.store.cache_summary = Some(summary),
-                cx,
-            ),
-            SettingsTab::Audio => app.run_backend(
-                |backend| async move { backend.audio_devices().await },
-                |app, devices, _| app.store.audio_output = devices,
                 cx,
             ),
             SettingsTab::Updates => app.run_backend(
@@ -1236,7 +1115,7 @@ pub fn render(
                 super::recommendations::hidden_songs(app, window, cx),
                 cx,
             )),
-        SettingsTab::Audio => audio(app, cx),
+        SettingsTab::Audio => audio::render(app, &ui, cx),
         SettingsTab::Video => video(app, cx),
         SettingsTab::Storage => storage(app, window, cx),
         SettingsTab::Security => security(app, cx),

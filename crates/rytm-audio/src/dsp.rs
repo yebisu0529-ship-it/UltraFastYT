@@ -17,7 +17,7 @@
 //! 6. Complementary Bauer `bs2b` headphone crossfeed (`off`, `default`, `cmoy`,
 //!    `jmeier`) with zero mono tonal coloration.
 //! 7. A stereo-linked 48-tap (12x4 polyphase) ITU-R BS.1770-4 Annex 2 4x
-//!    True-Peak limiter pinned to −1.0 dBTP (plus `tanh` soft-clipping safety
+//!    True-Peak limiter with a route-specific ceiling (plus `tanh` soft-clipping safety
 //!    when disabled).
 
 use rytm_core::{EqSettings, SignalStage, EQ_FREQUENCIES_HZ};
@@ -55,7 +55,8 @@ const LIMITER_KNEE: f64 = 0.95;
 
 /// True-peak ceiling (−1.0 dBTP = `10^(-1/20)`).
 const TRUE_PEAK_CEILING: f64 = 0.891_250_938_133_745_6;
-const TRUE_PEAK_OUTPUT_LIMIT: f64 = TRUE_PEAK_CEILING - f32::EPSILON as f64;
+const BLUETOOTH_CEILING: f64 = 0.794_328_234_724_281_5; // −2 dBTP before wireless encoding
+const BLUETOOTH_LIMIT: f64 = BLUETOOTH_CEILING - f32::EPSILON as f64;
 const TRUE_PEAK_FIR_TAPS: usize = ITU_BS1770_4X_FIR[0].len();
 const TRUE_PEAK_FIR_TAIL: usize = TRUE_PEAK_FIR_TAPS - 1;
 const TRUE_PEAK_EDGE_PROBE_FRAMES: usize = 2;
@@ -600,7 +601,7 @@ impl DcBlocker {
     }
 }
 
-/// Stereo-linked block-lookahead 4x ITU-R BS.1770-4 FIR True-Peak limiter pinned to −1.0 dBTP.
+/// Stereo-linked block-lookahead 4x ITU-R BS.1770-4 FIR True-Peak limiter with a route-specific ceiling.
 #[derive(Debug, Clone)]
 struct TruePeakLimiter {
     fir: [TruePeak4xFir; 2],
@@ -608,6 +609,7 @@ struct TruePeakLimiter {
     output_tail: StereoFirTail,
     gain_env: f64,
     release_coef: f64,
+    output_limit: f64,
     safe_sample_peak: f64,
     peak_scratch: Box<[f64]>,
 }
@@ -621,18 +623,24 @@ fn remember_stereo_tail(tail: &mut StereoFirTail, work: &[[f64; 2]]) {
 }
 
 impl TruePeakLimiter {
-    fn new(sample_rate: f64) -> Self {
+    fn safe_peak(limit: f64) -> f64 {
         let fir_abs_sum = ITU_BS1770_4X_FIR
             .iter()
             .map(|phase| phase.iter().map(|tap| tap.abs()).sum::<f64>())
             .fold(1.0, f64::max);
+        limit / fir_abs_sum
+    }
+
+    fn new(sample_rate: f64) -> Self {
+        let output_limit = TRUE_PEAK_CEILING - f32::EPSILON as f64;
         TruePeakLimiter {
             fir: [TruePeak4xFir::new(), TruePeak4xFir::new()],
             input_tail: [[0.0; 2]; TRUE_PEAK_FIR_TAIL],
             output_tail: [[0.0; 2]; TRUE_PEAK_FIR_TAIL],
             gain_env: 1.0,
             release_coef: smoothing_coef(TRUE_PEAK_RELEASE_TAU_SECS, sample_rate),
-            safe_sample_peak: TRUE_PEAK_OUTPUT_LIMIT / fir_abs_sum,
+            output_limit,
+            safe_sample_peak: Self::safe_peak(output_limit),
             peak_scratch: vec![0.0; MAX_DSP_BLOCK_FRAMES + TRUE_PEAK_FIR_TAIL].into_boxed_slice(),
         }
     }
@@ -645,7 +653,7 @@ impl TruePeakLimiter {
         self.gain_env = 1.0;
     }
 
-    /// Apply −1.0 dBTP true-peak limiting across a stereo buffer.
+    /// Apply true-peak limiting across a stereo buffer.
     fn process_stereo_f64(&mut self, work: &mut [[f64; 2]]) {
         if work.is_empty() {
             return;
@@ -672,23 +680,23 @@ impl TruePeakLimiter {
                 .iter()
                 .copied()
                 .fold(peak_in_support, f64::max);
-            let target_gain = (TRUE_PEAK_OUTPUT_LIMIT / peak_ahead).min(1.0);
+            let target_gain = (self.output_limit / peak_ahead).min(1.0);
             if target_gain < self.gain_env {
                 self.gain_env += (target_gain - self.gain_env) * 0.25;
             } else {
                 self.gain_env =
                     (self.gain_env + self.release_coef * (1.0 - self.gain_env)).min(target_gain);
             }
-            self.gain_env = self.gain_env.min(TRUE_PEAK_OUTPUT_LIMIT / peak_in_support);
+            self.gain_env = self.gain_env.min(self.output_limit / peak_in_support);
             frame[0] *= self.gain_env;
             frame[1] *= self.gain_env;
         }
 
         let peak = self.output_peak_bound(work, 1.0, work.len() + TRUE_PEAK_FIR_TAIL);
-        if peak > TRUE_PEAK_OUTPUT_LIMIT {
-            let gain = TRUE_PEAK_OUTPUT_LIMIT / peak;
+        if peak > self.output_limit {
+            let gain = self.output_limit / peak;
             // Only the first FIR tail overlaps samples already sent to the device.
-            if self.output_peak_bound(work, gain, TRUE_PEAK_FIR_TAIL) <= TRUE_PEAK_OUTPUT_LIMIT {
+            if self.output_peak_bound(work, gain, TRUE_PEAK_FIR_TAIL) <= self.output_limit {
                 for sample in work.iter_mut().flatten() {
                     *sample *= gain;
                 }
@@ -706,7 +714,7 @@ impl TruePeakLimiter {
         let probe: [f64; 2] = std::array::from_fn(|ch| {
             let step = (latest[ch] - previous[ch]).abs().min(latest[ch].abs());
             let mix = ((step - self.safe_sample_peak)
-                / (TRUE_PEAK_CEILING - self.safe_sample_peak))
+                / (self.output_limit + f32::EPSILON as f64 - self.safe_sample_peak))
                 .clamp(0.0, 1.0);
             step * mix
         });
@@ -780,8 +788,8 @@ impl TruePeakLimiter {
                     for (&previous, &tap) in remaining.iter().zip(phase) {
                         let next = tap * sample;
                         let projected = previous + gain * next;
-                        if projected.abs() > TRUE_PEAK_OUTPUT_LIMIT && projected * next > 0.0 {
-                            let allowed = (TRUE_PEAK_OUTPUT_LIMIT.copysign(next) - previous) / next;
+                        if projected.abs() > self.output_limit && projected * next > 0.0 {
+                            let allowed = (self.output_limit.copysign(next) - previous) / next;
                             gain = gain.min(allowed.max(0.0));
                         }
                     }
@@ -883,7 +891,7 @@ pub struct EqProcessor {
     k_weight: [KWeighting; 2],
     // Bauer headphone crossfeed.
     crossfeed: Bs2bCrossfeed,
-    // 4x oversampled True-Peak limiter (-1.0 dBTP).
+    // 4x oversampled True-Peak limiter.
     limiter: TruePeakLimiter,
     // Snapshot of the active configuration.
     enabled: bool,
@@ -1010,6 +1018,18 @@ impl EqProcessor {
         self.track_loudness_lkfs
     }
 
+    pub(crate) fn set_bluetooth_headroom(&mut self, active: bool) {
+        let limit = if active {
+            BLUETOOTH_LIMIT
+        } else {
+            TRUE_PEAK_CEILING - f32::EPSILON as f64
+        };
+        if self.limiter.output_limit != limit {
+            self.limiter.output_limit = limit;
+            self.limiter.safe_sample_peak = TruePeakLimiter::safe_peak(limit);
+        }
+    }
+
     /// Describe active DSP stages for `SignalPath` telemetry.
     pub fn describe(&self) -> Vec<SignalStage> {
         if self.is_bypassed() {
@@ -1068,7 +1088,11 @@ impl EqProcessor {
         }
         if self.true_peak_limiter {
             stages.push(SignalStage {
-                name: "4x True-Peak Limiter (-1.0 dBTP)".to_string(),
+                name: if self.limiter.output_limit == BLUETOOTH_LIMIT {
+                    "4x True-Peak Limiter (-2.0 dBTP)".to_string()
+                } else {
+                    "4x True-Peak Limiter (-1.0 dBTP)".to_string()
+                },
                 detail: "ITU-R BS.1770-4 48-tap FIR 4x lookahead".to_string(),
                 quality_tier: "enhanced".to_string(),
             });
@@ -1252,7 +1276,7 @@ impl EqProcessor {
             *filtered = [cl, cr];
         }
 
-        // 4. Stereo-linked 4x True-Peak limiter (-1.0 dBTP) or soft safety clip.
+        // 4. Stereo-linked 4x True-Peak limiter or soft safety clip.
         if self.true_peak_limiter {
             self.limiter.process_stereo_f64(work);
             for (out, frame) in interleaved.iter_mut().zip(work.iter()) {
@@ -1749,6 +1773,83 @@ mod tests {
                     .max(fir[1].process(f64::from(frame[1])))
             })
             .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn bluetooth_guard_limits_hot_pcm_without_ducking_quiet_audio() {
+        let mut eq = settings([0.0; 10], 0.0, false);
+        eq.true_peak_limiter = true;
+        for rate in [44_100, 48_000, 96_000] {
+            let mut wired = EqProcessor::new(rate);
+            wired.apply_settings(&eq);
+            let mut radio = wired.clone();
+            radio.set_bluetooth_headroom(true);
+            let mut soft = sine(520.0, 0.12, 0.05, rate);
+            let mut reference = soft.clone();
+            wired.process(&mut reference);
+            radio.process(&mut soft);
+            assert_eq!(soft, reference);
+            for frames in [1, 57, 256, 1024] {
+                radio.reset_state();
+                wired.reset_state();
+                let mut hot = sine(997.0, 1.0, 0.12, rate);
+                for ch in hot.iter_mut().skip(1).step_by(2) {
+                    *ch *= -0.5;
+                }
+                let mut baseline = hot.clone();
+                for chunk in hot.chunks_mut(frames * 2) {
+                    radio.process(chunk);
+                }
+                for chunk in baseline.chunks_mut(frames * 2) {
+                    wired.process(chunk);
+                }
+                let peak = measured_true_peak(&hot);
+                assert!(
+                    peak <= 10_f64.powf(-2.0 / 20.0),
+                    "rate={rate}, block={frames}, peak={peak}"
+                );
+                assert!(peak > 0.7 && measured_true_peak(&baseline) > peak * 1.1);
+                assert!(hot.as_chunks::<2>().0.iter().all(|s| s[0] == -2.0 * s[1]));
+            }
+            assert!(
+                radio
+                    .describe()
+                    .iter()
+                    .any(|stage| stage.name.contains("-2.0 dBTP"))
+            );
+            radio.set_bluetooth_headroom(false);
+            radio.reset_state();
+            wired.reset_state();
+            let mut hot = sine(940.0, 0.97, 0.1, rate);
+            let mut reference = hot.clone();
+            wired.process(&mut reference);
+            radio.process(&mut hot);
+            assert_eq!(hot, reference);
+        }
+    }
+
+    #[test]
+    fn bluetooth_guard_respects_bypass_and_disabled_limiter() {
+        for (enabled, pure_direct, limiter) in [
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut p = EqProcessor::new(SR);
+            let mut eq = settings([0.0; 10], 0.0, false);
+            eq.enabled = enabled;
+            eq.pure_direct = pure_direct;
+            eq.true_peak_limiter = limiter;
+            p.apply_settings(&eq);
+            let mut guarded = p.clone();
+            guarded.set_bluetooth_headroom(true);
+            let mut out = sine(1120.0, 0.99, 0.1, SR);
+            let mut reference = out.clone();
+            p.process(&mut reference);
+            guarded.process(&mut out);
+            assert_eq!(reference, out);
+            assert_eq!(guarded.describe(), p.describe());
+        }
     }
 
     #[test]

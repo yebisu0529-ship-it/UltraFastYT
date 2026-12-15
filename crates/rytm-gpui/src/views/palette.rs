@@ -23,7 +23,9 @@ use crate::{
     theme::THEME_REGISTRY,
 };
 
+mod filter;
 mod links;
+use filter::ResultFilter;
 use links::{LinkQuery, Unsupported, VideoLink};
 
 #[derive(Clone, PartialEq)]
@@ -97,6 +99,11 @@ enum SelectionStep {
 fn selected_index(rows: &[ResultRow], selected: Option<&Action>) -> Option<usize> {
     let selected = selected?;
     rows.iter().position(|row| &row.action == selected)
+}
+
+/// The row the list highlights and Enter runs: the chosen one while it is listed, else the first.
+fn highlighted(rows: &[ResultRow], selected: Option<&Action>) -> Option<usize> {
+    selected_index(rows, selected).or_else(|| (!rows.is_empty()).then_some(0))
 }
 
 fn step_selection(selected: Option<usize>, count: usize, step: SelectionStep) -> Option<usize> {
@@ -239,8 +246,41 @@ fn unsupported_message(store: &AppStore, kind: Unsupported) -> &'static str {
     }
 }
 
+/// The filter a query lists under. Only a normal keyword search has one: an empty box and a
+/// pasted link list all they have.
+fn filter_for(store: &AppStore, link: &LinkQuery) -> Option<ResultFilter> {
+    (link.is_keywords() && !store.palette_query.trim().is_empty())
+        .then(|| ResultFilter::applied(store))
+}
+
+/// What a query puts on screen: its rows and, for a keyword search, the filter chips above them.
+struct Listing {
+    rows: Vec<ResultRow>,
+    chips: Vec<filter::Chip>,
+}
+
+impl Listing {
+    fn of(store: &AppStore) -> Self {
+        Self::for_query(store, links::classify(&store.palette_query))
+    }
+
+    fn for_query(store: &AppStore, link: LinkQuery) -> Self {
+        let filter = filter_for(store, &link);
+        let mut rows = unfiltered_rows(store, link);
+        let Some(filter) = filter else {
+            return Self {
+                rows,
+                chips: Vec::new(),
+            };
+        };
+        let chips = filter::chips(store, &rows);
+        rows.retain(|row| filter.shows(row.section));
+        Self { rows, chips }
+    }
+}
+
 fn rows_for_store(store: &AppStore) -> Vec<ResultRow> {
-    rows_for_query(store, links::classify(&store.palette_query))
+    Listing::of(store).rows
 }
 
 fn submitted_action(store: &AppStore, input: &str) -> Option<Action> {
@@ -249,15 +289,12 @@ fn submitted_action(store: &AppStore, input: &str) -> Option<Action> {
     if input.trim() != store.palette_query || search.scope.is_some_and(|s| s != scope) {
         return None;
     }
-    search.selected_action().cloned().or_else(|| {
-        rows_for_store(store)
-            .into_iter()
-            .next()
-            .map(|row| row.action)
-    })
+    let mut rows = rows_for_store(store);
+    let index = highlighted(&rows, search.selected_action())?;
+    Some(rows.swap_remove(index).action)
 }
 
-fn rows_for_query(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
+fn unfiltered_rows(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
     if !link.is_keywords() {
         return link_rows(store, link);
     }
@@ -432,9 +469,6 @@ fn rows_for_query(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
             IconName::ListMusic,
             Action::CloudPlaylist(playlist.id.clone()),
         ));
-    }
-    if let Some(section) = store.palette_search.filter {
-        results.retain(|row| row.section == section);
     }
     results
 }
@@ -698,7 +732,9 @@ enum SearchResponse {
 #[derive(Default)]
 pub(crate) struct PaletteSearch {
     generation: u64,
-    filter: Option<Section>,
+    /// The chip chosen in this search box. Typing keeps it, and a box that comes back on screen
+    /// starts from everything again.
+    filter: ResultFilter,
     scope: Option<SearchScope>,
     jobs: Option<WeakEntity<SearchJob>>,
     selected: Option<(Action, usize)>,
@@ -709,9 +745,6 @@ pub(crate) struct PaletteSearch {
 impl PaletteSearch {
     fn begin(&mut self, scope: SearchScope, search_remote: bool) -> u64 {
         self.generation += 1;
-        if !search_remote || self.scope != Some(scope) {
-            self.filter = None;
-        }
         self.scope = Some(scope);
         self.selected = None;
         self.music = if search_remote {
@@ -736,6 +769,37 @@ impl PaletteSearch {
 
     fn selected_action(&self) -> Option<&Action> {
         self.selected.as_ref().map(|(action, _)| action)
+    }
+
+    /// Narrows the rows already collected. The highlight returns to the top of the new list.
+    fn set_filter(&mut self, filter: ResultFilter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.selected = None;
+        }
+    }
+
+    /// The remote searches a filter lists results from. One it does not use reads as idle.
+    fn sources(
+        &self,
+        filter: ResultFilter,
+    ) -> (
+        &RemoteSearch<MusicSearchResults>,
+        &RemoteSearch<Vec<VideoItem>>,
+    ) {
+        match filter {
+            ResultFilter::All => (&self.music, &self.videos),
+            ResultFilter::Music | ResultFilter::Playlists => (&self.music, &RemoteSearch::Idle),
+            ResultFilter::Videos => (&RemoteSearch::Idle, &self.videos),
+            ResultFilter::Commands => (&RemoteSearch::Idle, &RemoteSearch::Idle),
+        }
+    }
+
+    fn is_searching(&self, filter: ResultFilter) -> bool {
+        matches!(
+            self.sources(filter),
+            (RemoteSearch::Pending, _) | (_, RemoteSearch::Pending)
+        )
     }
 }
 
@@ -900,30 +964,19 @@ fn load_local(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
     );
 }
 
-fn keyword_status(store: &AppStore, empty: bool) -> Option<&'static str> {
+fn keyword_status(store: &AppStore, filter: ResultFilter, empty: bool) -> Option<&'static str> {
     use RemoteSearch::{Failed, Pending};
-    let search = &store.palette_search;
-    let music = if search.filter == Some(Section::Videos) {
-        &RemoteSearch::Idle
-    } else {
-        &search.music
-    };
-    let videos = if matches!(search.filter, Some(Section::Music | Section::Playlists)) {
-        &RemoteSearch::Idle
-    } else {
-        &search.videos
-    };
-    let status = match (music, videos) {
+    let status = match store.palette_search.sources(filter) {
         (Pending, Pending) => store.t("Searching…", "検索中…"),
-        (Pending, _) => store.t("Searching music…", "楽曲を検索中…"),
+        (Pending, _) => store.t("Searching music…", "音楽を検索中…"),
         (_, Pending) => store.t("Searching YouTube…", "YouTube を検索中…"),
         (Failed, Failed) => store.t("Search is unavailable", "現在検索できません"),
-        (Failed, _) => store.t("Music search is unavailable", "現在楽曲を検索できません"),
+        (Failed, _) => store.t("Music search is unavailable", "現在音楽を検索できません"),
         (_, Failed) => store.t(
             "YouTube search is unavailable",
             "現在 YouTube を検索できません",
         ),
-        _ if empty => store.t("No matches", "一致する結果がありません"),
+        _ if empty => filter.empty_message(store),
         _ => return None,
     };
     Some(status)
@@ -939,7 +992,9 @@ fn scroll_to_row(scroll: &ScrollHandle, rows: &[ResultRow], index: usize) {
 fn status_for_query(store: &AppStore, query: &LinkQuery, empty: bool) -> Option<&'static str> {
     match query {
         LinkQuery::Unsupported(kind) => Some(unsupported_message(store, *kind)),
-        LinkQuery::Keywords => keyword_status(store, empty),
+        LinkQuery::Keywords => {
+            keyword_status(store, filter_for(store, query).unwrap_or_default(), empty)
+        }
         _ => None,
     }
 }
@@ -949,12 +1004,13 @@ fn results(
     scroll: &ScrollHandle,
     active: bool,
     query: &LinkQuery,
+    rows: Vec<ResultRow>,
     cx: &mut Context<UltraFastApp>,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
-    let rows = rows_for_query(&app.store, query.clone());
-    let matched = selected_index(&rows, app.store.palette_search.selected_action());
-    let selected = matched.or_else(|| (!rows.is_empty()).then_some(0));
+    let chosen = app.store.palette_search.selected_action();
+    let matched = selected_index(&rows, chosen);
+    let selected = highlighted(&rows, chosen);
     if active {
         let selection = &mut app.store.palette_search.selected;
         if let (Some(index), Some((_, previous))) = (matched, selection.as_mut()) {
@@ -1089,52 +1145,28 @@ fn results(
     })
 }
 
-fn filters(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Div {
-    let search = &app.store.palette_search;
-    let mut bar = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1()
-        .px_3()
-        .pt_2();
-    for (id, section, label) in [
-        ("all", None, app.store.t("All", "すべて")),
-        ("songs", Some(Section::Music), app.store.t("Songs", "楽曲")),
-        (
-            "videos",
-            Some(Section::Videos),
-            app.store.t("Videos", "動画"),
-        ),
-        (
-            "lists",
-            Some(Section::Playlists),
-            app.store.t("Playlists", "プレイリスト"),
-        ),
-    ] {
-        if section == Some(Section::Videos) && !app.store.config.youtube_axis_enabled {
-            continue;
+/// A key the search view answers while the caret stays in the search box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchKey {
+    Select(SelectionStep),
+    Filter { forward: bool },
+}
+
+impl SearchKey {
+    /// Plain Up and Down move the highlight, and Ctrl+Tab steps through the filter chips. Every
+    /// other key, plain Tab included, stays with the search box and the focus order.
+    fn of(keystroke: &gpui::Keystroke) -> Option<Self> {
+        let modifiers = keystroke.modifiers;
+        if modifiers.alt || modifiers.platform {
+            return None;
         }
-        bar = bar.child(
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
-                .when(search.filter == section, |button| button.primary())
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    let search = &mut app.store.palette_search;
-                    if search.filter != section {
-                        search.filter = section;
-                        search.selected = None;
-                    }
-                    if let Some(input) = &app.store.palette_input {
-                        input.read(cx).focus_handle(cx).focus(window, cx);
-                    }
-                    cx.notify();
-                })),
-        );
+        match (keystroke.key.as_str(), modifiers.control, modifiers.shift) {
+            ("down", false, false) => Some(Self::Select(SelectionStep::Down)),
+            ("up", false, false) => Some(Self::Select(SelectionStep::Up)),
+            ("tab", true, back) => Some(Self::Filter { forward: !back }),
+            _ => None,
+        }
     }
-    bar
 }
 
 fn search_view(
@@ -1154,18 +1186,21 @@ fn search_view(
         };
         let jobs = window.use_keyed_state(key, cx, |_, _| SearchJob::default());
         let search = &mut app.store.palette_search;
-        if search.scope != Some(scope)
-            || search
-                .jobs
-                .as_ref()
-                .is_none_or(|job| job.entity_id() != jobs.entity_id())
-        {
+        let reopened = search
+            .jobs
+            .as_ref()
+            .is_none_or(|job| job.entity_id() != jobs.entity_id());
+        if reopened || search.scope != Some(scope) {
             if let Some(previous) = search.jobs.replace(jobs.downgrade()) {
                 let _ = previous.update(cx, |job, _| job.task = None);
+            }
+            if reopened {
+                search.filter = ResultFilter::All;
             }
             start_search(&mut app.store, &jobs, scope, cx);
         }
     }
+    let Listing { rows, chips } = Listing::for_query(&app.store, query.clone());
     let key_input = input.clone();
     let border = cx.theme().border;
     let palette = app.active_palette();
@@ -1187,28 +1222,30 @@ fn search_view(
         .flex_col()
         .when(glass.is_some(), |view| view.p_4().gap_3())
         .on_key_down(cx.listener(move |app, event: &gpui::KeyDownEvent, _, cx| {
-            let modifiers = event.keystroke.modifiers;
-            if !show_input
-                || modifiers.control
-                || modifiers.alt
-                || modifiers.shift
-                || modifiers.platform
-                || key_input.read(cx).is_composing()
-            {
+            if !show_input || key_input.read(cx).is_composing() {
                 return;
             }
-            let step = match event.keystroke.key.as_str() {
-                "down" => SelectionStep::Down,
-                "up" => SelectionStep::Up,
-                _ => return,
-            };
-            let rows = rows_for_store(&app.store);
-            let selected = selected_index(&rows, app.store.palette_search.selected_action());
-            let Some(next) = step_selection(selected, rows.len(), step) else {
+            let Some(key) = SearchKey::of(&event.keystroke) else {
                 return;
             };
-            app.store.palette_search.selected = Some((rows[next].action.clone(), next));
-            scroll_to_row(&keyboard_scroll, &rows, next);
+            let Listing { rows, chips } = Listing::of(&app.store);
+            let search = &mut app.store.palette_search;
+            match key {
+                SearchKey::Select(step) => {
+                    let selected = selected_index(&rows, search.selected_action());
+                    let Some(next) = step_selection(selected, rows.len(), step) else {
+                        return;
+                    };
+                    search.selected = Some((rows[next].action.clone(), next));
+                    scroll_to_row(&keyboard_scroll, &rows, next);
+                }
+                SearchKey::Filter { forward } => {
+                    let Some(next) = filter::neighbor(&chips, forward) else {
+                        return;
+                    };
+                    search.set_filter(next);
+                }
+            }
             cx.stop_propagation();
             cx.notify();
         }))
@@ -1248,10 +1285,9 @@ fn search_view(
                     }),
             )
         })
-        .when(
-            show_input && !app.store.palette_query.is_empty() && query.is_keywords(),
-            |view| view.child(filters(app, cx)),
-        )
+        .when(show_input && !chips.is_empty(), |view| {
+            view.child(filter::bar(app, &chips, cx))
+        })
         .child(match glass {
             Some(mode) => {
                 let frame = div()
@@ -1263,10 +1299,10 @@ fn search_view(
                     .border_1();
                 glass_plate(frame, mode, &palette, Surface::Overlay)
                     .overflow_hidden()
-                    .child(results(app, &scroll, show_input, query, cx))
+                    .child(results(app, &scroll, show_input, query, rows, cx))
                     .into_any_element()
             }
-            None => results(app, &scroll, show_input, query, cx).into_any_element(),
+            None => results(app, &scroll, show_input, query, rows, cx).into_any_element(),
         })
 }
 
@@ -1359,7 +1395,7 @@ pub fn render_inline_search(
 mod tests {
     use super::*;
 
-    fn search_status(store: &AppStore, empty: bool) -> Option<&'static str> {
+    pub(super) fn search_status(store: &AppStore, empty: bool) -> Option<&'static str> {
         status_for_query(store, &links::classify(&store.palette_query), empty)
     }
 
@@ -1672,7 +1708,7 @@ mod tests {
         assert_eq!(step_selection(None, 0, SelectionStep::Up), None);
     }
 
-    fn test_store() -> (tokio::runtime::Runtime, AppStore) {
+    pub(super) fn test_store() -> (tokio::runtime::Runtime, AppStore) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let backend = std::sync::Arc::new(rytm_server::MockBackend::new(std::env::temp_dir()));
         let state = std::sync::Arc::new(rytm_server::ServerState::new(backend, "tok"));
@@ -1694,7 +1730,7 @@ mod tests {
         (rt, store)
     }
 
-    fn music_response() -> SearchResponse {
+    pub(super) fn music_response() -> SearchResponse {
         SearchResponse::Music(Ok(MusicSearchResults {
             tracks: vec![Track {
                 id: "song".into(),
@@ -1705,7 +1741,7 @@ mod tests {
         }))
     }
 
-    fn video_response() -> SearchResponse {
+    pub(super) fn video_response() -> SearchResponse {
         SearchResponse::Videos(Ok(vec![VideoItem {
             id: "video".into(),
             title: "A video".into(),
@@ -1761,22 +1797,17 @@ mod tests {
         store.axis = AppAxis::YouTube;
         let scope = SearchScope::active(&store).unwrap();
         store.palette_search.begin(scope, true);
-        store.palette_search.filter = Some(Section::Videos);
+        store.palette_search.set_filter(ResultFilter::Videos);
         store.palette_search.apply(video_response());
         assert_eq!(search_status(&store, false), None);
         store.palette_search.apply(music_response());
         let filtered = rows_for_store(&store);
         assert_eq!(filtered.len(), 1);
         assert!(matches!(filtered[0].action, Action::Video(_)));
-        store.palette_search.filter = Some(Section::Music);
+        store.palette_search.set_filter(ResultFilter::Music);
         assert!(matches!(rows_for_store(&store)[0].action, Action::Track(_)));
-        store.palette_search.filter = None;
+        store.palette_search.set_filter(ResultFilter::All);
         assert!(matches!(rows_for_store(&store)[0].action, Action::Video(_)));
-        store.palette_search.filter = Some(Section::Videos);
-        store.palette_search.begin(scope, true);
-        assert!(store.palette_search.filter == Some(Section::Videos));
-        store.palette_search.begin(scope, false);
-        assert!(store.palette_search.filter.is_none());
     }
 
     #[test]

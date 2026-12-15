@@ -1,0 +1,229 @@
+/* Queue and transport: what is playing, what comes next, and controls a finger can hit.
+   Loaded after kodama.css. Nothing here moves on its own, so Reduce Motion has nothing to switch off. */
+
+/* --------------------------------------------------------------------------
+   Queue drawer: now playing, up next, time left
+   -------------------------------------------------------------------------- */
+.queue-drawer { max-width: 100vw; }
+
+#queueSubtitle,
+.queue-now-remain { font-variant-numeric: tabular-nums; }
+
+.queue-now {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.queue-now[hidden] { display: none; }
+
+.queue-now-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-accent);
+  background: var(--bg-active);
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.queue-now-btn:hover { border-color: var(--accent-luminous); }
+
+.queue-now-art {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  border-radius: var(--radius-art);
+  object-fit: cover;
+  background: var(--bg-well);
+}
+
+.queue-now-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.queue-now-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.queue-now-label,
+.queue-next-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.queue-now-remain { font-size: 11px; color: var(--text-secondary); }
+.queue-now-title { font-size: 13px; font-weight: 600; }
+.queue-now-artist { font-size: 11.5px; color: var(--text-secondary); }
+
+.queue-next {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.queue-next-text { min-width: 0; }
+.queue-next-text:not([data-kind="track"]) { color: var(--text-secondary); }
+
+/* --------------------------------------------------------------------------
+   Queue rows: the next row is outlined and tagged, never told apart by colour alone
+   -------------------------------------------------------------------------- */
+:where(.queue-item).is-next { border-color: var(--border-strong); }
+.queue-item.is-played .track-row-trigger { color: var(--text-secondary); }
+.queue-item.is-played .queue-thumb { opacity: 0.6; }
+
+.queue-tag {
+  display: inline-block;
+  margin-right: 2px;
+  padding: 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.queue-item.current .queue-tag { border-color: var(--border-accent); }
+
+.queue-item-actions { align-items: center; }
+.queue-item-actions .tb-icon-btn { width: 24px; height: 24px; }
+/* Removing is the one action here that loses something, so it stands apart from the move buttons. */
+.queue-item-actions .queue-remove { margin-left: 4px; }
+
+/* --------------------------------------------------------------------------
+   Track menu: "Play Next" and "Add to End of Queue" each say where the track lands
+   -------------------------------------------------------------------------- */
+.track-actions-menu .account-menu-item { align-items: flex-start; }
+.track-actions-menu .account-menu-item svg { margin-top: 1px; color: var(--text-secondary); }
+
+.track-menu-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.track-menu-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+/* --------------------------------------------------------------------------
+   Dock: shuffle shows its state with a dot as well as its colour
+   -------------------------------------------------------------------------- */
+#dockShuffleBtn { position: relative; }
+
+#dockShuffleBtn[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 2px;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+@media (forced-colors: active) {
+  #dockShuffleBtn[aria-pressed="true"]::after {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Narrow windows and phones: the queue stays one tap away and fits the screen
+   -------------------------------------------------------------------------- */
+@media (max-width: 640px) {
+  .floating-dock { grid-template-columns: minmax(96px, 1fr) auto auto; }
+  .dock-right { display: flex; }
+  .dock-right > :not(#dockQueueBtn) { display: none; }
+}
+
+@media (max-width: 640px) and (min-height: 181px) {
+  :root, :root[data-density] { --dock-h: 86px; }
+  .floating-dock {
+    height: var(--dock-h);
+    grid-template-rows: 44px 26px;
+    gap: 3px 8px;
+    padding: 6px 10px;
+  }
+  .dock-center { display: contents; }
+  .dock-transport { grid-area: 1 / 2; }
+  .dock-right { grid-area: 1 / 3; }
+  .dock-scrub-row { grid-area: 2 / 1 / 3 / -1; max-width: none; }
+  .dock-waveform { height: 26px; }
+}
+
+@media (max-width: 480px) {
+  .queue-drawer {
+    width: 100vw;
+    border-left: 0;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Touch: the target grows around the same icon, so a finger lands on what it aimed at
+   -------------------------------------------------------------------------- */
+@media (pointer: coarse) {
+  .floating-dock .ctrl-btn,
+  .floating-dock .play-orb,
+  .queue-item-actions .tb-icon-btn,
+  #queueCloseBtn { position: relative; }
+
+  .floating-dock .ctrl-btn::before,
+  .floating-dock .play-orb::before,
+  .queue-item-actions .tb-icon-btn::before,
+  .track-row-actions .tb-icon-btn::before,
+  #queueCloseBtn::before {
+    content: "";
+    position: absolute;
+  }
+
+  /* Sideways growth stops at half the gap to the neighbour: an overlap would hand its taps to the later button. */
+  .floating-dock .ctrl-btn::before { inset: -7px -3px; }
+  .floating-dock .play-orb::before { inset: -5px; }
+  .dock-transport { gap: 10px; }
+  .dock-transport .ctrl-btn::before { inset: -7px -5px; }
+
+  .queue-item { min-height: 52px; }
+  .queue-item-actions .tb-icon-btn { width: 32px; height: 32px; }
+  .queue-item-actions .tb-icon-btn::before { inset: -8px 0; }
+  .queue-item-actions .queue-remove { margin-left: 8px; }
+
+  .queue-drawer .section-bar-actions { gap: 12px; }
+  #queueClearBtn { min-height: 40px; }
+  #queueCloseBtn::before { inset: -6px; }
+
+  .track-row-actions { gap: 10px; }
+  .track-row-actions .tb-icon-btn::before { inset: -8px -5px; }
+  .track-actions-menu .account-menu-item { min-height: 44px; }
+}
+
+@media (pointer: coarse) and (min-width: 481px) {
+  .queue-drawer { width: 380px; }
+}
+
+@media (pointer: coarse) and (max-width: 640px) {
+  #dockQueueBtn { width: 40px; height: 40px; }
+}

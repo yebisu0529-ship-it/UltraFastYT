@@ -11,12 +11,28 @@ pub struct SignalStage {
     pub quality_tier: String,
 }
 
+/// PCM delivered to an open native endpoint. Wireless transport and codec
+/// negotiation happen downstream, in the OS.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct OutputFormat {
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub bluetooth: bool,
+    pub voice: bool,
+    pub exclusive: bool,
+    pub stereo_preferred: bool,
+    pub bluetooth_headroom: bool,
+}
+
 /// Full end-to-end audio signal path description for the UI/inspector.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SignalPath {
     pub overall_tier: String,
     pub source_summary: String,
     pub output_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputFormat>,
     pub stages: Vec<SignalStage>,
 }
 
@@ -42,6 +58,10 @@ pub struct AudioDeviceInfo {
     pub device_kind: String,
     #[serde(default)]
     pub interface_kind: String,
+    #[serde(default)]
+    pub mix_rate_hz: u32,
+    #[serde(default)]
+    pub mix_channels: u16,
 }
 
 /// Video or muxed stream format entry from InnerTube player metadata.

@@ -32,6 +32,7 @@ struct NavStyle<'a> {
     palette: &'a RytmThemePalette,
     glass_mode: GlassMode,
     compact: bool,
+    row_px: f32,
 }
 
 const BPM_MIN: u16 = 30;
@@ -200,6 +201,7 @@ fn nav_item(
         palette,
         glass_mode,
         compact,
+        row_px,
     } = style;
     let accent = rgb(palette.accent);
     let accent2 = rgb(palette.secondary_accent);
@@ -223,7 +225,7 @@ fn nav_item(
         .id(id)
         .key_context(SHORTCUT_CONTEXT)
         .relative()
-        .h(px(34.0))
+        .h(px(row_px))
         .flex_none()
         .when(compact, |el| {
             el.justify_center()
@@ -305,10 +307,12 @@ pub fn render(
 
     let width = width_for(window.viewport_size().width.into());
     let compact = width == RAIL_WIDTH;
+    let short = f32::from(window.viewport_size().height) < 798.0;
     let nav_style = NavStyle {
         palette: &palette,
         glass_mode,
         compact,
+        row_px: if short { 30.0 } else { 34.0 },
     };
     let stage_trailing = (!compact && axis == AppAxis::Music && has_active_track).then(|| {
         waveform::render_micro_bars_el(
@@ -325,7 +329,7 @@ pub fn render(
     let discover_heading = app.store.t("LISTEN", "聴く");
     let studio_heading = app.store.t("STUDIO", "スタジオ");
     let library_heading = app.store.t("LIBRARY", "ライブラリ");
-    let cloud_heading = "YT MUSIC CLOUD";
+    let cloud_heading = app.store.t("YT MUSIC CLOUD", "クラウド");
     let yt_heading = "YOUTUBE";
 
     let nav_scroll = div()
@@ -334,18 +338,26 @@ pub fn render(
         .min_h_0()
         .overflow_y_scroll()
         .when(compact, |nav| nav.px_1().py_1())
-        .when(!compact, |nav| nav.px_2p5().py_3())
+        .when(!compact, |nav| {
+            nav.px_2p5().py(px(if short { 5.0 } else { 12.0 }))
+        })
         .flex()
         .flex_col()
-        .when(compact, |nav| nav.gap_2())
-        .when(!compact, |nav| nav.gap_4())
+        .gap(px(if short {
+            6.0
+        } else if compact {
+            8.0
+        } else {
+            16.0
+        }))
         .map(|col| match axis {
             AppAxis::Music => col
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .flex_none()
+                        .gap(px(if short { 1.0 } else { 2.0 }))
                         .child(section_header(compact, discover_heading, fg_muted, None))
                         .child(nav_item(
                             "nav-music-home",
@@ -382,7 +394,8 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .flex_none()
+                        .gap(px(if short { 1.0 } else { 2.0 }))
                         .child(section_header(compact, studio_heading, fg_muted, None))
                         .child(nav_item(
                             "nav-music-stage",
@@ -409,7 +422,8 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .flex_none()
+                        .gap(px(if short { 1.0 } else { 2.0 }))
                         .child(section_header(compact, library_heading, fg_muted, None))
                         .child(nav_item(
                             "nav-lib-liked",
@@ -456,7 +470,8 @@ pub fn render(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .flex_none()
+                        .gap(px(if short { 1.0 } else { 2.0 }))
                         .child(section_header(
                             compact,
                             cloud_heading,
@@ -503,7 +518,8 @@ pub fn render(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .flex_none()
+                    .gap(px(if short { 1.0 } else { 2.0 }))
                     .child(section_header(compact, yt_heading, fg_muted, None))
                     .child(nav_item(
                         "nav-yt-home",
@@ -576,7 +592,16 @@ pub fn render(
         .bg(root_bg)
         .border_r_1()
         .border_color(root_edge)
-        .child(nav_scroll);
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .pb_2()
+                .child(nav_scroll),
+        );
     let shortcuts = div()
         .id("sidebar-shortcuts-btn")
         .key_context(SHORTCUT_CONTEXT)

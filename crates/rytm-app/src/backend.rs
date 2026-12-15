@@ -54,6 +54,7 @@ use crate::updater::{self, InstallTarget, RelaunchOptions, ReleaseUpdate};
 
 #[path = "copilot/mod.rs"]
 mod copilot;
+mod output_changes;
 
 /// Discord application client id for UltraFastYT Rich Presence (optional best-effort decoration).
 const DISCORD_CLIENT_ID: &str = "1314000000000000000";
@@ -482,6 +483,7 @@ struct LiveInner {
     db: LibraryDb,
     resume_persistence: Mutex<ResumePersistence>,
     cache: RwLock<AudioCacheManager>,
+    browser_files: RwLock<HashMap<String, PathBuf>>,
     data_dir: PathBuf,
     lyrics: LyricsClient,
     sponsorblock: SponsorBlockClient,
@@ -545,6 +547,8 @@ struct LiveInner {
     feed_cache_gen: AtomicU64,
     home_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     audio_watcher: Mutex<rytm_win::AudioOutputWatcher>,
+    output_events: Mutex<output_changes::Changes>,
+    output_revision: AtomicU64,
     talk_translate: Arc<PlamoServerManager>,
 }
 
@@ -670,20 +674,21 @@ impl LiveBackend {
                 }
             };
 
-        let audio = if cfg!(test) {
-            AudioEngine::new_headless()
+        let native_enabled = !web_only && config.audio_engine.eq_ignore_ascii_case("native");
+        let audio = if cfg!(test) || web_only {
+            let audio = AudioEngine::new_headless();
+            audio.set_bluetooth_music_mode(config.bluetooth_music_mode);
+            audio
+        } else if native_enabled {
+            AudioEngine::for_playback(
+                config.audio_output_device.clone(),
+                config.wasapi_exclusive,
+                config.bluetooth_music_mode,
+            )
         } else {
-            AudioEngine::new()
+            AudioEngine::standby(config.bluetooth_music_mode)
         };
         audio.set_eq(config.eq.clone());
-        let native_enabled = !web_only && config.audio_engine.eq_ignore_ascii_case("native");
-        if native_enabled && (config.audio_output_device.is_some() || config.wasapi_exclusive) {
-            if let Err(err) =
-                audio.set_output_device(config.audio_output_device.clone(), config.wasapi_exclusive)
-            {
-                tracing::warn!(error = %err, "failed to apply configured audio output device at startup");
-            }
-        }
 
         let initial_video_mode = if initial_axis == AppAxis::YouTube {
             Some(if native_enabled && config.video_sync_native_audio {
@@ -761,6 +766,7 @@ impl LiveBackend {
                     ..Default::default()
                 }),
                 cache: RwLock::new(cache),
+                browser_files: RwLock::new(HashMap::new()),
                 data_dir,
                 lyrics,
                 sponsorblock,
@@ -824,6 +830,8 @@ impl LiveBackend {
                 feed_cache_gen: AtomicU64::new(1),
                 home_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 audio_watcher: Mutex::new(rytm_win::AudioOutputWatcher::start()),
+                output_events: Mutex::default(),
+                output_revision: AtomicU64::new(0),
                 talk_translate: Arc::new(PlamoServerManager::new()),
             }),
         };
@@ -884,10 +892,25 @@ impl LiveBackend {
     }
 
     pub fn set_native_gpui_shell(&self, enabled: bool) {
+        let was_native = self.should_use_native_audio();
         self.inner
             .native_gpui_shell
             .store(enabled, Ordering::Release);
         if enabled {
+            if !was_native && !self.inner.web_only {
+                let _change = self.inner.output_change.lock();
+                let cfg = self.inner.config.read();
+                if (cfg.audio_output_device.is_some()
+                    || cfg.wasapi_exclusive
+                    || self.inner.audio.output_unavailable())
+                    && let Err(error) = self
+                        .inner
+                        .audio
+                        .set_output_device(cfg.audio_output_device.clone(), cfg.wasapi_exclusive)
+                {
+                    tracing::warn!(%error, "could not restore the selected audio output");
+                }
+            }
             let mut mode = self.inner.video_mode.write();
             if *mode == Some(CinemaVideoMode::MuxedBrowser) {
                 *mode = Some(CinemaVideoMode::SyncedNative);
@@ -1413,58 +1436,33 @@ impl LiveBackend {
         })
     }
 
-    fn follow_system_output(&self) {
-        let _change = self.inner.output_change.lock();
-        let exclusive = {
-            let cfg = self.inner.config.read();
-            cfg.audio_output_device
-                .is_none()
-                .then_some(cfg.wasapi_exclusive)
+    fn pause_playback(&self) -> PlaybackSnapshot {
+        self.checkpoint_playback(Checkpoint::Boundary);
+        *self.inner.stall_watchdog.lock() = StallWatchdogState::default();
+        let (axis, status) = {
+            let player = self.inner.player.read();
+            (player.snapshot.axis, player.snapshot.status.clone())
         };
-        if let Some(exclusive) = exclusive
-            && self.should_use_native_audio()
-        {
-            if let Err(err) = self.inner.audio.set_output_device(None, exclusive) {
-                tracing::warn!(%err, "failed to follow default audio output change");
-            }
-            self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
+        if status == PlaybackStatus::Loading {
+            self.inner
+                .pending_pause_while_loading
+                .store(true, Ordering::Release);
         }
-        self.emit_ws(WsEvent::State(self.current_snapshot()));
-    }
-
-    fn recover_errored_output(&self) {
-        let Some(_change) = self.inner.output_change.try_lock() else {
-            return;
-        };
-        let mut last = self.inner.last_output_recovery.lock();
-        let now = Instant::now();
-        if last.is_some_and(|at| now - at < OUTPUT_RECOVERY_COOLDOWN) {
-            return;
+        if self.is_native_playback_active(axis) {
+            self.inner.audio.pause();
         }
-        let Some(stream_error) = self.inner.audio.take_stream_error() else {
-            return;
-        };
-        *last = Some(now);
-        drop(last);
-
-        let (configured_device, wasapi_exclusive) = {
-            let cfg = self.inner.config.read();
-            (cfg.audio_output_device.clone(), cfg.wasapi_exclusive)
-        };
-        match self
-            .inner
-            .audio
-            .set_output_device(configured_device, wasapi_exclusive)
-        {
-            Ok((device, exclusive)) => tracing::info!(%stream_error, %device, exclusive, "handled audio output interruption"),
-            Err(error) => {
-                tracing::warn!(%stream_error, %error, "audio output recovery failed");
-                self.emit_ws(WsEvent::Toast {
-                    level: "warn".to_string(),
-                    message: format!("Audio output recovery failed: {error}"),
-                });
-            }
+        self.inner.player.write().set_status(PlaybackStatus::Paused);
+        let snap = self.current_snapshot();
+        self.refresh_smtc_state(&snap);
+        self.maybe_update_discord(&snap);
+        if snap.axis == AppAxis::YouTube && snap.video_mode == Some(CinemaVideoMode::SyncedNative) {
+            let mut frame = self.inner.audio.sync_clock();
+            frame.sync_epoch = snap.sync_epoch;
+            frame.running = false;
+            self.emit_ws(WsEvent::VideoSync(frame));
         }
+        self.emit_ws(WsEvent::State(snap.clone()));
+        snap
     }
 
     fn reset_music_recovery(&self) {
@@ -1539,10 +1537,21 @@ impl LiveBackend {
                 {
                     *last = Some(now);
                     drop(last);
-                    match bg.inner.audio.recover_output_stream() {
-                        Ok(()) => return,
+                    match bg.inner.audio.recover_output_route() {
+                        Ok(handoff) => {
+                            bg.finish_output_switch(handoff);
+                            bg.publish_output_change();
+                            return;
+                        }
                         Err(error) => {
-                            tracing::warn!(%error, "stalled audio output could not be reopened")
+                            tracing::warn!(%error, "stalled audio output could not be reopened");
+                            if bg.inner.audio.output_unavailable() {
+                                if bg.pause_for_output_loss() {
+                                    bg.notify_output_loss(true);
+                                }
+                                bg.publish_output_change();
+                                return;
+                            }
                         }
                     }
                 }
@@ -1565,21 +1574,7 @@ impl LiveBackend {
         self.tick_sleep_timer().await;
 
         let use_native = self.should_use_native_audio();
-        if use_native {
-            self.recover_errored_output();
-        }
-        let audio_events = self.inner.audio_watcher.lock().poll();
-        if !audio_events.is_empty() {
-            let default_changed = audio_events
-                .iter()
-                .any(|ev| matches!(ev, rytm_win::AudioOutputEvent::DefaultChanged(_)));
-            if default_changed && use_native {
-                let bg = self.clone();
-                tokio::task::spawn_blocking(move || bg.follow_system_output());
-            } else {
-                self.emit_ws(WsEvent::State(self.current_snapshot()));
-            }
-        }
+        self.poll_audio_outputs(use_native);
 
         let (axis, video_mode, mut audio_media_id) = {
             let axis = self.inner.player.read().snapshot.axis;
@@ -2625,7 +2620,9 @@ impl LiveBackend {
             if dev.id != "default" && dev.device_kind.is_empty() {
                 let (kind, iface) = rytm_win::classify_audio_device(&dev.name);
                 dev.device_kind = kind.to_string();
-                dev.interface_kind = iface.to_string();
+                if dev.interface_kind.is_empty() && iface != "bluetooth" {
+                    dev.interface_kind = iface.to_string();
+                }
             }
         }
         AudioOutputState {
@@ -2713,6 +2710,7 @@ impl LiveBackend {
         } else {
             "Browser Audio Output".to_string()
         });
+        snap.output_revision = self.inner.output_revision.load(Ordering::Acquire);
         snap.wasapi_exclusive_active = native && excl_active;
         snap
     }
@@ -4242,6 +4240,48 @@ impl LiveBackend {
         })
     }
 
+    async fn handoff_music_audio(&self, native: bool) {
+        let (track, position_ms, play_gen) = {
+            let mut player = self.inner.player.write();
+            if player.snapshot.axis != AppAxis::Music || self.should_use_native_audio() != native {
+                return;
+            }
+            let Some(track) = player.snapshot.current_track.clone() else {
+                return;
+            };
+            self.bump_sync_epoch();
+            if !matches!(
+                player.snapshot.status,
+                PlaybackStatus::Loading | PlaybackStatus::Playing
+            ) {
+                return;
+            }
+            if !native {
+                player.snapshot.codec_info = "Browser Stream".to_string();
+                player.set_status(PlaybackStatus::Playing);
+                return;
+            }
+            (
+                track,
+                player.snapshot.position_ms,
+                self.inner.play_generation.load(Ordering::Acquire),
+            )
+        };
+        let allow_counterpart = self
+            .inner
+            .current_play_allow_counterpart
+            .load(Ordering::Acquire);
+        self.start_music_track_inner(
+            track,
+            MusicStart::Recovery {
+                position_ms,
+                play_gen,
+            },
+            allow_counterpart,
+        )
+        .await;
+    }
+
     async fn start_music_track(&self, track: Track, start_pos_ms: Option<u64>) {
         self.start_music_track_inner(track, MusicStart::Requested(start_pos_ms), true)
             .await;
@@ -4634,6 +4674,58 @@ impl LiveBackend {
                 }
             });
         })
+    }
+
+    fn handoff_cinema_audio(&self) {
+        let synced = self.should_use_synced_cinema_audio();
+        let target = if synced {
+            CinemaVideoMode::SyncedNative
+        } else {
+            CinemaVideoMode::MuxedBrowser
+        };
+        let (video, paused, session) = {
+            let player = self.inner.player.read();
+            let snap = &player.snapshot;
+            if snap.axis != AppAxis::YouTube {
+                return;
+            }
+            let mut mode = self.inner.video_mode.write();
+            if mode.is_none() || *mode == Some(target) {
+                return;
+            }
+            let active = matches!(
+                snap.status,
+                PlaybackStatus::Playing | PlaybackStatus::Loading
+            );
+            let paused = snap.status == PlaybackStatus::Paused;
+            if synced || (!active && !paused) || snap.current_video.is_none() {
+                *mode = Some(target);
+                if !active {
+                    return;
+                }
+            }
+            let Some(video) = snap.current_video.clone() else {
+                return;
+            };
+            (
+                video,
+                paused,
+                self.inner.active_video_seq.load(Ordering::Acquire),
+            )
+        };
+        if synced {
+            self.start_youtube_synced_audio(
+                video,
+                None,
+                false,
+                CinemaStart::Reopen {
+                    session,
+                    repeat: false,
+                },
+            );
+        } else {
+            self.fallback_cinema_to_muxed(&video.id, paused, session);
+        }
     }
 
     fn fallback_cinema_to_muxed(&self, video_id: &str, start_paused: bool, session: u64) {
@@ -5908,6 +6000,7 @@ fn browser_signal_path(snap: &PlaybackSnapshot) -> SignalPath {
         overall_tier: "source".to_string(),
         source_summary: source.to_string(),
         output_summary: output.to_string(),
+        output: None,
         stages,
     }
 }
@@ -6024,6 +6117,10 @@ impl RytmBackend for LiveBackend {
         Box::pin(async { Ok(rytm_win::memory::current_process_ram_mb()) })
     }
 
+    fn can_switch_audio_engine(&self) -> bool {
+        !self.inner.web_only && !self.inner.native_gpui_shell.load(Ordering::Acquire)
+    }
+
     fn rustyoutube_compiled(&self) -> BoxedFut<'_, BackendResult<bool>> {
         Box::pin(async { Ok(cfg!(feature = "rustyoutube")) })
     }
@@ -6046,152 +6143,174 @@ impl RytmBackend for LiveBackend {
             config.theme = normalize_config_theme(&config.theme);
             rytm_core::config::sanitize_config(&mut config);
 
-            let mut studio = self.inner.eq_studio.lock();
-            let output_change = self.inner.output_change.lock();
-            let (prev, live_eq, eq_was_set, is_stale_baseline) = {
-                let prev = self.inner.config.read().clone();
-                let live_eq = self.inner.player.read().snapshot.eq.clone();
-                let eq_was_set = self.inner.eq_from_set_eq.load(Ordering::Acquire);
-                let is_stale_baseline = self.inner.stale_eq_baselines.lock().contains(&config.eq);
-                (prev, live_eq, eq_was_set, is_stale_baseline)
-            };
+            let (new_native, engine_changed, output_changed, sync_pref_changed) = {
+                let mut studio = self.inner.eq_studio.lock();
+                let output_change = self.inner.output_change.lock();
+                let (prev, live_eq, eq_was_set, is_stale_baseline) = {
+                    let prev = self.inner.config.read().clone();
+                    let live_eq = self.inner.player.read().snapshot.eq.clone();
+                    let eq_was_set = self.inner.eq_from_set_eq.load(Ordering::Acquire);
+                    let is_stale_baseline =
+                        self.inner.stale_eq_baselines.lock().contains(&config.eq);
+                    (prev, live_eq, eq_was_set, is_stale_baseline)
+                };
 
-            if config.yt_dlp_path != prev.yt_dlp_path
-                || config.cookies_path != prev.cookies_path
-                || config.invidious_url != prev.invidious_url
-            {
-                return Err(BackendError::bad_request(
-                    "yt_dlp_path, cookies_path, and invidious_url can only be changed directly in config.toml",
-                ));
-            }
-
-            let other_settings_changed = prev.theme != config.theme
-                || prev.glass_mode != config.glass_mode
-                || prev.custom_theme != config.custom_theme
-                || prev.locale != config.locale
-                || prev.ui_density != config.ui_density
-                || prev.album_art_adaptive_tint != config.album_art_adaptive_tint
-                || prev.youtube_axis_enabled != config.youtube_axis_enabled
-                || prev.audio_engine != config.audio_engine
-                || prev.audio_quality != config.audio_quality
-                || prev.hide_shorts != config.hide_shorts
-                || prev.cache_max_mb != config.cache_max_mb
-                || prev.sponsorblock_music_skip != config.sponsorblock_music_skip
-                || prev.sponsorblock_video_categories != config.sponsorblock_video_categories
-                || prev.discord_rpc_enabled != config.discord_rpc_enabled
-                || prev.tray_hibernate_webview != config.tray_hibernate_webview
-                || prev.audio_output_device != config.audio_output_device
-                || prev.wasapi_exclusive != config.wasapi_exclusive
-                || prev.video_preferred_quality != config.video_preferred_quality
-                || prev.video_sync_native_audio != config.video_sync_native_audio
-                || prev.talk_translate != config.talk_translate
-                || prev.waveform_fx_mode != config.waveform_fx_mode;
-
-            let preserve_live_eq = (eq_was_set
-                && (is_stale_baseline || config.eq == EqSettings::default()))
-                || (live_eq != EqSettings::default()
-                    && config.eq == EqSettings::default()
-                    && other_settings_changed);
-
-            let apply_eq = !preserve_live_eq && config.eq != live_eq;
-            if preserve_live_eq {
-                config.eq = live_eq;
-            } else {
-                config.eq.crossfade_secs = sanitize_crossfade(config.eq.crossfade_secs);
-                self.inner.eq_from_set_eq.store(false, Ordering::Release);
-                self.inner.stale_eq_baselines.lock().clear();
-            }
-            rytm_core::config::sanitize_config_floats(&mut config);
-
-            self.inner
-                .config_manager
-                .save(&config)
-                .map_err(|e| BackendError::internal(format!("failed to save config: {e}")))?;
-
-            let rebuild_innertube = prev.locale != config.locale;
-            let rebuild_cache = prev.cache_max_mb != config.cache_max_mb;
-            let output_changed = prev.audio_output_device != config.audio_output_device
-                || prev.wasapi_exclusive != config.wasapi_exclusive;
-            let engine_changed = !prev.audio_engine.eq_ignore_ascii_case(&config.audio_engine);
-            let sync_pref_changed = prev.video_sync_native_audio != config.video_sync_native_audio;
-
-            if rebuild_innertube {
-                let new_it = Arc::new(build_innertube(&config, &self.inner.data_dir));
-                let mut it_guard = self.inner.innertube.write();
-                let active_session = self.inner.auth_session.read().clone();
-                new_it.set_auth(active_session);
-                new_it.set_premium(self.inner.account_status.read().is_premium);
-                *it_guard = new_it;
-            }
-            if rebuild_cache {
-                if let Ok(new_cache) = AudioCacheManager::new(
-                    &self.inner.data_dir,
-                    config.cache_max_mb,
-                    self.inner.db.clone(),
-                ) {
-                    *self.inner.cache.write() = new_cache;
+                if config.yt_dlp_path != prev.yt_dlp_path
+                    || config.cookies_path != prev.cookies_path
+                    || config.invidious_url != prev.invidious_url
+                {
+                    return Err(BackendError::bad_request(
+                        "yt_dlp_path, cookies_path, and invidious_url can only be changed directly in config.toml",
+                    ));
                 }
-            }
-            if !config.discord_rpc_enabled {
-                self.inner.discord.disconnect();
-            }
 
-            let new_native = self.inner.native_gpui_shell.load(Ordering::Acquire)
-                || (!self.inner.web_only && config.audio_engine.eq_ignore_ascii_case("native"));
-            if engine_changed && !new_native {
-                self.inner.audio.stop();
-                *self.inner.audio_media_id.write() = None;
-                self.stop_waveform_pipeline();
-            } else if (output_changed || (engine_changed && new_native)) && new_native {
-                if let Err(err) = self
+                let other_settings_changed = prev.theme != config.theme
+                    || prev.glass_mode != config.glass_mode
+                    || prev.custom_theme != config.custom_theme
+                    || prev.locale != config.locale
+                    || prev.ui_density != config.ui_density
+                    || prev.album_art_adaptive_tint != config.album_art_adaptive_tint
+                    || prev.youtube_axis_enabled != config.youtube_axis_enabled
+                    || prev.audio_engine != config.audio_engine
+                    || prev.audio_quality != config.audio_quality
+                    || prev.bluetooth_music_mode != config.bluetooth_music_mode
+                    || prev.stage != config.stage
+                    || prev.hide_shorts != config.hide_shorts
+                    || prev.cache_max_mb != config.cache_max_mb
+                    || prev.sponsorblock_music_skip != config.sponsorblock_music_skip
+                    || prev.sponsorblock_video_categories != config.sponsorblock_video_categories
+                    || prev.discord_rpc_enabled != config.discord_rpc_enabled
+                    || prev.tray_hibernate_webview != config.tray_hibernate_webview
+                    || prev.audio_output_device != config.audio_output_device
+                    || prev.wasapi_exclusive != config.wasapi_exclusive
+                    || prev.video_preferred_quality != config.video_preferred_quality
+                    || prev.video_sync_native_audio != config.video_sync_native_audio
+                    || prev.talk_translate != config.talk_translate
+                    || prev.waveform_fx_mode != config.waveform_fx_mode;
+
+                let preserve_live_eq = (eq_was_set
+                    && (is_stale_baseline || config.eq == EqSettings::default()))
+                    || (live_eq != EqSettings::default()
+                        && config.eq == EqSettings::default()
+                        && other_settings_changed);
+
+                let apply_eq = !preserve_live_eq && config.eq != live_eq;
+                if preserve_live_eq {
+                    config.eq = live_eq;
+                } else {
+                    config.eq.crossfade_secs = sanitize_crossfade(config.eq.crossfade_secs);
+                    self.inner.eq_from_set_eq.store(false, Ordering::Release);
+                    self.inner.stale_eq_baselines.lock().clear();
+                }
+                rytm_core::config::sanitize_config_floats(&mut config);
+
+                self.inner
+                    .config_manager
+                    .save(&config)
+                    .map_err(|e| BackendError::internal(format!("failed to save config: {e}")))?;
+
+                let rebuild_innertube = prev.locale != config.locale;
+                let rebuild_cache = prev.cache_max_mb != config.cache_max_mb;
+                let refresh_default = self
                     .inner
                     .audio
-                    .set_output_device(config.audio_output_device.clone(), config.wasapi_exclusive)
-                {
-                    tracing::warn!(error = %err, "failed to switch audio output device in update_config");
+                    .set_bluetooth_music_mode(config.bluetooth_music_mode);
+                let selected = prev.audio_output_device != config.audio_output_device;
+                let output_changed = selected
+                    || prev.wasapi_exclusive != config.wasapi_exclusive
+                    || (refresh_default
+                        && self.inner.audio.output_refresh(
+                            config.audio_output_device.as_deref(),
+                            false,
+                            false,
+                        ) != rytm_audio::engine::OutputRefresh::Keep);
+                let new_native = self.inner.native_gpui_shell.load(Ordering::Acquire)
+                    || (!self.inner.web_only && config.audio_engine.eq_ignore_ascii_case("native"));
+                let engine_changed = self.should_use_native_audio() != new_native;
+                let sync_pref_changed =
+                    prev.video_sync_native_audio != config.video_sync_native_audio;
+
+                if rebuild_innertube {
+                    let new_it = Arc::new(build_innertube(&config, &self.inner.data_dir));
+                    let mut it_guard = self.inner.innertube.write();
+                    let active_session = self.inner.auth_session.read().clone();
+                    new_it.set_auth(active_session);
+                    new_it.set_premium(self.inner.account_status.read().is_premium);
+                    *it_guard = new_it;
                 }
-            }
-
-            if apply_eq {
-                studio.reset(self);
-                self.inner.audio.set_eq(config.eq.clone());
-                self.inner.player.write().apply_eq(config.eq.clone());
-            }
-            *self.inner.config.write() = config.clone();
-            drop(output_change);
-            drop(studio);
-            if prev.locale != config.locale {
-                self.invalidate_feed_caches();
-            }
-
-            if (sync_pref_changed || engine_changed)
-                && self.inner.player.read().snapshot.axis == AppAxis::YouTube
-            {
-                if self.should_use_synced_cinema_audio() {
-                    if *self.inner.video_mode.read() == Some(CinemaVideoMode::MuxedBrowser) {
-                        *self.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+                if rebuild_cache {
+                    if let Ok(new_cache) = AudioCacheManager::new(
+                        &self.inner.data_dir,
+                        config.cache_max_mb,
+                        self.inner.db.clone(),
+                    ) {
+                        *self.inner.cache.write() = new_cache;
                     }
-                } else if *self.inner.video_mode.read() == Some(CinemaVideoMode::SyncedNative) {
-                    let cur_vid = self
-                        .inner
-                        .player
-                        .read()
-                        .snapshot
-                        .current_video
-                        .as_ref()
-                        .map(|v| v.id.clone())
-                        .unwrap_or_default();
-                    let paused = self.inner.player.read().snapshot.status == PlaybackStatus::Paused;
-                    self.fallback_cinema_to_muxed(
-                        &cur_vid,
-                        paused,
-                        self.inner.active_video_seq.load(Ordering::Acquire),
-                    );
                 }
+                if !config.discord_rpc_enabled {
+                    self.inner.discord.disconnect();
+                }
+
+                if engine_changed && !new_native {
+                    self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+                    self.invalidate_gapless_standby();
+                    self.inner.audio.stop();
+                    self.inner.audio.release_output();
+                    *self.inner.audio_media_id.write() = None;
+                    self.stop_waveform_pipeline();
+                } else if new_native
+                    && (output_changed || (engine_changed && self.inner.audio.output_unavailable()))
+                {
+                    if let Err(err) = self.apply_audio_choice(
+                        config.audio_output_device.clone(),
+                        config.wasapi_exclusive,
+                        selected,
+                    ) {
+                        tracing::warn!(error = %err, "failed to switch audio output device in update_config");
+                    }
+                }
+
+                if apply_eq {
+                    studio.reset(self);
+                    self.inner.audio.set_eq(config.eq.clone());
+                    self.inner.player.write().apply_eq(config.eq.clone());
+                }
+                *self.inner.config.write() = config.clone();
+                if output_changed || engine_changed {
+                    self.inner.output_revision.fetch_add(1, Ordering::Release);
+                }
+                drop(output_change);
+                drop(studio);
+                if prev.locale != config.locale {
+                    self.invalidate_feed_caches();
+                }
+                (
+                    new_native,
+                    engine_changed,
+                    output_changed,
+                    sync_pref_changed,
+                )
+            };
+
+            if engine_changed {
+                self.handoff_music_audio(new_native).await;
+            }
+
+            if sync_pref_changed || engine_changed {
+                self.handoff_cinema_audio();
             }
 
             let snap = self.current_snapshot();
             if new_native {
+                if (output_changed || engine_changed)
+                    && config.wasapi_exclusive
+                    && !snap.wasapi_exclusive_active
+                {
+                    self.emit_ws(WsEvent::Toast {
+                        level: "warn".to_string(),
+                        message: exclusive_audio_unavailable_message().to_string(),
+                    });
+                }
                 self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
             }
             self.emit_ws(WsEvent::State(snap));
@@ -7134,6 +7253,18 @@ impl RytmBackend for LiveBackend {
         Box::pin(async { Ok(self.current_audio_output_state()) })
     }
 
+    fn retry_audio_output(&self) -> BoxedFut<'_, BackendResult<AudioOutputState>> {
+        let backend = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                backend.retry_current_output();
+                backend.current_audio_output_state()
+            })
+            .await
+            .map_err(|err| BackendError::internal(format!("retry audio output: {err}")))
+        })
+    }
+
     fn set_audio_output(
         &self,
         device_id: Option<String>,
@@ -7143,31 +7274,37 @@ impl RytmBackend for LiveBackend {
             let normalized_id =
                 rytm_core::config::normalize_output_device(device_id.as_deref()).map(str::to_owned);
             let _change = self.inner.output_change.lock();
+            let previous_pin = {
+                let mut cfg = self.inner.config.write();
+                let mut next = cfg.clone();
+                next.audio_output_device.clone_from(&normalized_id);
+                next.wasapi_exclusive = exclusive;
+                self.inner.config_manager.save(&next).map_err(|e| {
+                    BackendError::internal(format!("failed to save audio output: {e}"))
+                })?;
+                std::mem::replace(&mut *cfg, next).audio_output_device
+            };
 
             if self.should_use_native_audio() {
-                let (cur_id, _cur_name, cur_excl) = self.inner.audio.active_output_info();
-                let same_device = match (&normalized_id, &cur_id) {
-                    (Some(req), Some(cur)) => req == cur,
-                    (None, _) => self.inner.config.read().audio_output_device.is_none(),
-                    _ => false,
-                };
-                if !(same_device && cur_excl == exclusive) {
-                    self.inner
-                        .audio
-                        .set_output_device(normalized_id.clone(), exclusive)
-                        .map_err(|e| {
-                            BackendError::internal(format!("audio output switch failed: {e}"))
-                        })?;
+                let audio = &self.inner.audio;
+                let (cur_id, _, cur_excl) = audio.active_output_info();
+                let same_device = previous_pin == normalized_id
+                    && normalized_id
+                        .as_ref()
+                        .is_none_or(|id| cur_id.as_ref() == Some(id));
+                if !same_device || cur_excl != exclusive || audio.output_unavailable() {
+                    self.apply_audio_choice(
+                        normalized_id.clone(),
+                        exclusive,
+                        previous_pin != normalized_id,
+                    )
+                    .map_err(|e| {
+                        BackendError::internal(format!("audio output switch failed: {e}"))
+                    })?;
                 }
             }
 
-            {
-                let mut cfg = self.inner.config.write();
-                cfg.audio_output_device = normalized_id;
-                cfg.wasapi_exclusive = exclusive;
-                let _ = self.inner.config_manager.save(&cfg);
-            }
-
+            self.inner.output_revision.fetch_add(1, Ordering::Release);
             let state = self.current_audio_output_state();
             if exclusive && !state.exclusive_active && self.should_use_native_audio() {
                 self.emit_ws(WsEvent::Toast {
@@ -7446,36 +7583,7 @@ impl RytmBackend for LiveBackend {
     }
 
     fn pause(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
-        Box::pin(async move {
-            self.checkpoint_playback(Checkpoint::Boundary);
-            *self.inner.stall_watchdog.lock() = StallWatchdogState::default();
-            let (axis, status) = {
-                let player = self.inner.player.read();
-                (player.snapshot.axis, player.snapshot.status.clone())
-            };
-            if status == PlaybackStatus::Loading {
-                self.inner
-                    .pending_pause_while_loading
-                    .store(true, Ordering::Release);
-            }
-            if self.is_native_playback_active(axis) {
-                self.inner.audio.pause();
-            }
-            self.inner.player.write().set_status(PlaybackStatus::Paused);
-            let snap = self.current_snapshot();
-            self.refresh_smtc_state(&snap);
-            self.maybe_update_discord(&snap);
-            if snap.axis == AppAxis::YouTube
-                && snap.video_mode == Some(CinemaVideoMode::SyncedNative)
-            {
-                let mut frame = self.inner.audio.sync_clock();
-                frame.sync_epoch = snap.sync_epoch;
-                frame.running = false;
-                self.emit_ws(WsEvent::VideoSync(frame));
-            }
-            self.emit_ws(WsEvent::State(snap.clone()));
-            Ok(snap)
-        })
+        Box::pin(async move { Ok(self.pause_playback()) })
     }
 
     fn resume(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
@@ -7643,10 +7751,17 @@ impl RytmBackend for LiveBackend {
         })
     }
 
-    fn play_queue_index(&self, index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+    fn play_queue_index_at(
+        &self,
+        index: usize,
+        revision: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let (prev_track, prev_pos, len) = {
                 let player = self.inner.player.read();
+                if revision.is_some_and(|r| r != player.snapshot.queue.revision) {
+                    return Err(BackendError::bad_request("queue_changed"));
+                }
                 (
                     player.snapshot.current_track.clone(),
                     player.snapshot.position_ms,
@@ -7675,6 +7790,9 @@ impl RytmBackend for LiveBackend {
 
             let track = {
                 let mut player = self.inner.player.write();
+                if revision.is_some_and(|r| r != player.snapshot.queue.revision) {
+                    return Err(BackendError::bad_request("queue_changed"));
+                }
                 if index >= player.snapshot.queue.items.len() {
                     return Err(BackendError::bad_request(format!(
                         "queue index {index} out of bounds"
@@ -7894,16 +8012,23 @@ impl RytmBackend for LiveBackend {
         })
     }
 
-    fn reorder_queue(
+    fn reorder_queue_at(
         &self,
         from_index: usize,
         to_index: usize,
+        revision: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
+            if revision.is_some_and(|r| r != self.inner.player.read().snapshot.queue.revision) {
+                return Err(BackendError::bad_request("queue_changed"));
+            }
             let (ok, len) = self.edit_music_queue(|player| {
+                if revision.is_some_and(|r| r != player.snapshot.queue.revision) {
+                    return Err(BackendError::bad_request("queue_changed"));
+                }
                 let ok = player.reorder_queue(from_index, to_index);
-                (ok, player.queue_len())
-            });
+                Ok((ok, player.queue_len()))
+            })?;
             if !ok && (from_index >= len || to_index >= len) {
                 return Err(BackendError::bad_request(format!(
                     "queue reorder out of range: {from_index} -> {to_index} (len {len})"
@@ -7917,10 +8042,20 @@ impl RytmBackend for LiveBackend {
         })
     }
 
-    fn remove_queue_item(&self, index: usize) -> BoxedFut<'_, BackendResult<QueueState>> {
+    fn remove_queue_item_at(
+        &self,
+        index: usize,
+        revision: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
+            if revision.is_some_and(|r| r != self.inner.player.read().snapshot.queue.revision) {
+                return Err(BackendError::bad_request("queue_changed"));
+            }
             let (removed, was_current, music_selected, prev_status, mut replacement) = self
                 .edit_music_queue(|player| {
+                    if revision.is_some_and(|r| r != player.snapshot.queue.revision) {
+                        return Err(BackendError::bad_request("queue_changed"));
+                    }
                     let music_selected = player.snapshot.current_video.is_none()
                         || self.inner.video_mode.read().is_none();
                     let prev_status = player.snapshot.status.clone();
@@ -7950,8 +8085,8 @@ impl RytmBackend for LiveBackend {
                         };
                     }
                     let next_track = player.snapshot.current_track.clone();
-                    (ok, was_cur, music_selected, prev_status, next_track)
-                });
+                    Ok((ok, was_cur, music_selected, prev_status, next_track))
+                })?;
             if !removed {
                 return Err(BackendError::bad_request(format!(
                     "queue index {index} out of range"
@@ -7990,6 +8125,22 @@ impl RytmBackend for LiveBackend {
             let queue = snap.queue.clone();
             self.refresh_smtc_state(&snap);
             self.maybe_update_discord(&snap);
+            self.emit_ws(WsEvent::State(snap));
+            Ok(queue)
+        })
+    }
+
+    fn undo_queue_removal(&self, revision: u64) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            if self.inner.player.read().snapshot.queue.revision != revision
+                || !self.edit_music_queue(|player| player.undo_queue_removal(revision))
+            {
+                return Err(BackendError::bad_request("queue_changed"));
+            }
+            self.persist_queue_best_effort();
+            let snap = self.current_snapshot();
+            let queue = snap.queue.clone();
+            self.refresh_smtc_state(&snap);
             self.emit_ws(WsEvent::State(snap));
             Ok(queue)
         })
@@ -8863,6 +9014,18 @@ impl RytmBackend for LiveBackend {
                 BackendError::bad_request(format!("failed to resolve local audio path: {err}"))
             })?;
 
+            if !canonical
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| {
+                    ALLOWED_EXTS
+                        .iter()
+                        .any(|allowed| s.eq_ignore_ascii_case(allowed))
+                })
+            {
+                return Err(BackendError::bad_request("unsupported local audio target"));
+            }
+
             let title = canonical
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -8875,6 +9038,10 @@ impl RytmBackend for LiveBackend {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_string());
             let track_id = local_track_id(&canonical);
+            self.inner
+                .browser_files
+                .write()
+                .insert(track_id.clone(), canonical.clone());
             let codec_label = format!("Local · {}", ext.to_ascii_uppercase());
             self.checkpoint_playback(Checkpoint::Boundary);
 
@@ -8907,8 +9074,9 @@ impl RytmBackend for LiveBackend {
             self.inner.audio.set_sleep_fade_gain(1.0);
             self.inner.audio.stop();
             *self.inner.last_audio_status.lock() = PlaybackStatus::Stopped;
-            self.inner.audio.set_active_media_id(Some(track_id.clone()));
-            *self.inner.audio_media_id.write() = Some(track_id.clone());
+            let native_id = self.should_use_native_audio().then(|| track_id.clone());
+            self.inner.audio.set_active_media_id(native_id.clone());
+            *self.inner.audio_media_id.write() = native_id;
             self.bump_sync_epoch();
             self.start_waveform_pipeline(
                 &track_id,
@@ -8963,6 +9131,24 @@ impl RytmBackend for LiveBackend {
 
     fn get_cached_audio_path(&self, id: String) -> BoxedFut<'_, Option<PathBuf>> {
         Box::pin(async move {
+            if id.starts_with("local:") {
+                if !self.should_use_browser_audio() {
+                    return None;
+                }
+                // Queue metadata alone never grants permission to serve a file.
+                let selected = self.inner.browser_files.read().get(&id)?.clone();
+                let canonical = tokio::fs::canonicalize(&selected).await.ok()?;
+                if canonical != selected {
+                    return None;
+                }
+                let player = self.inner.player.read();
+                let track = player.snapshot.current_track.as_ref()?;
+                return (player.snapshot.axis == AppAxis::Music
+                    && track.source == MediaSource::Local
+                    && track.id == id
+                    && Path::new(track.local_path.as_deref()?) == selected)
+                    .then_some(selected);
+            }
             self.inner
                 .cache
                 .read()
@@ -12594,6 +12780,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn output_loss_pauses_once_without_touching_levels_or_browser_playback() {
+        let (dir, backend) = security_test_backend();
+        {
+            let mut player = backend.inner.player.write();
+            player.snapshot.position_ms = 12_345;
+            player.snapshot.volume = 0.32;
+            player.snapshot.muted = true;
+            player.set_status(PlaybackStatus::Playing);
+        }
+        assert!(
+            !backend.pause_for_output_loss(),
+            "browser controls its own output"
+        );
+        backend.set_native_gpui_shell(true);
+        assert!(backend.pause_for_output_loss());
+        assert!(
+            !backend.pause_for_output_loss(),
+            "a second event must not toggle pause"
+        );
+        let snap = backend.current_snapshot();
+        assert_eq!(snap.status, PlaybackStatus::Paused);
+        assert_eq!(snap.position_ms, 12_345);
+        assert_eq!(snap.volume, 0.32);
+        assert!(snap.muted);
+        backend
+            .inner
+            .player
+            .write()
+            .set_status(PlaybackStatus::Loading);
+        assert!(backend.pause_for_output_loss());
+        assert!(
+            backend
+                .inner
+                .pending_pause_while_loading
+                .load(Ordering::Acquire)
+        );
+        {
+            let mut player = backend.inner.player.write();
+            player.snapshot.axis = AppAxis::YouTube;
+            player.set_status(PlaybackStatus::Playing);
+        }
+        *backend.inner.video_mode.write() = Some(CinemaVideoMode::MuxedBrowser);
+        assert!(!backend.pause_for_output_loss());
+        *backend.inner.video_mode.write() = Some(CinemaVideoMode::SyncedNative);
+        assert!(backend.pause_for_output_loss());
+        assert_eq!(backend.current_snapshot().status, PlaybackStatus::Paused);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn output_retry_uses_current_preferences_and_never_starts_paused_music() {
+        let (dir, mut backend) = security_test_backend();
+        backend.inner.audio.set_waveform_callback(None);
+        Arc::get_mut(&mut backend.inner).unwrap().audio = AudioEngine::standby(true);
+        backend.install_waveform_callback();
+        backend
+            .inner
+            .player
+            .write()
+            .set_status(PlaybackStatus::Paused);
+        backend.retry_audio_output().await.unwrap();
+        assert!(backend.inner.audio.output_unavailable());
+        assert_eq!(
+            backend.current_snapshot().output_revision,
+            0,
+            "browser mode must not grab the DAC"
+        );
+        backend.set_native_gpui_shell(true);
+        backend.inner.config.write().audio_output_device = Some("unplugged-pin".into());
+        backend.retry_audio_output().await.unwrap();
+        let snap = backend.current_snapshot();
+        assert_eq!(
+            snap.output_revision, 1,
+            "explicit retry re-opens even with no OS event"
+        );
+        assert_eq!(snap.status, PlaybackStatus::Paused);
+        assert_eq!(
+            backend.inner.config.read().audio_output_device.as_deref(),
+            Some("unplugged-pin")
+        );
+        assert!(!backend.inner.config_manager.config_path().exists());
+        assert_eq!(
+            backend.inner.audio.signal_path().output.is_none(),
+            backend.inner.audio.output_unavailable()
+        );
+
+        backend.inner.audio.release_output();
+        assert!(backend.inner.audio.output_unavailable());
+        assert!(backend.inner.audio.signal_path().output.is_none());
+        backend
+            .inner
+            .player
+            .write()
+            .set_status(PlaybackStatus::Loading);
+        for _ in 0..4 {
+            backend.poll_audio_outputs(true);
+        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while backend.inner.output_events.lock().in_flight() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let retried = backend.current_snapshot();
+        assert_eq!(
+            retried.output_revision, 2,
+            "one new playback request gets one retry"
+        );
+        if backend.inner.audio.output_unavailable() {
+            assert_eq!(retried.status, PlaybackStatus::Paused);
+        }
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn audio_device_save_failure_does_not_commit_an_unsaved_pin() {
+        let (dir, backend) = security_test_backend();
+        let path = dir.join("config.toml");
+        if path.is_file() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        let before = backend.current_snapshot().output_revision;
+        let result = backend
+            .set_audio_output(Some("test-device".to_owned()), true)
+            .await;
+        assert!(result.is_err());
+        let config = backend.get_config().await.unwrap();
+        assert_eq!(config.audio_output_device, None);
+        assert!(!config.wasapi_exclusive);
+        assert_eq!(backend.current_snapshot().output_revision, before);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn audio_preferences_survive_reload_alongside_the_live_eq() {
+        let (dir, backend) = security_test_backend();
+        let mut config = backend.get_config().await.unwrap();
+        let mut eq = config.eq.clone();
+        eq.bass_boost = 3.25;
+        eq.bands_db[2] = -2.5;
+        backend.set_eq(eq.clone()).await.unwrap();
+        config.bluetooth_music_mode = false;
+        config.stage.font_scale = 1.2;
+        backend.update_config(config).await.unwrap();
+        let persisted = ConfigManager::from_dir(&dir).load().unwrap();
+        assert!(!persisted.bluetooth_music_mode);
+        assert_eq!(persisted.stage.font_scale, 1.2);
+        assert_eq!(persisted.eq, eq);
+        assert_eq!(backend.inner.audio.eq(), eq);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn default_output_follows_system_for_device_row_and_config_update() {
         let dir = std::env::temp_dir().join(format!("rytm-output-{}", uuid::Uuid::new_v4()));
         let manager = ConfigManager::from_dir(&dir);
@@ -13022,6 +13367,62 @@ mod tests {
         });
         drop(backend);
         drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn cinema_engine_change_reopens_the_current_video_at_its_media_time() {
+        let dir = std::env::temp_dir().join(format!("rytm-video-handoff-{}", uuid::Uuid::new_v4()));
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::YouTube,
+            false,
+        )
+        .unwrap();
+        backend.inner.audio.set_muted(true);
+        let path = dir.join("video.wav");
+        write_test_wav_seconds(&path, 10);
+        let video = VideoItem {
+            duration_ms: 10_000,
+            thumbnail_url: "about:blank".into(),
+            ..fallback_video("video-retry")
+        };
+        backend
+            .inner
+            .cache
+            .read()
+            .write_cached_bytes(&video.id, "wav", "audio/wav", &std::fs::read(path).unwrap())
+            .unwrap();
+        let mut config = backend.config_snapshot();
+        config.video_sync_native_audio = false;
+        backend.update_config(config.clone()).await.unwrap();
+        backend.handoff_to_muxed_cinema(video.clone(), 2_000, true);
+        config.video_sync_native_audio = true;
+        backend.update_config(config.clone()).await.unwrap();
+        let playing = backend.current_snapshot();
+        assert_eq!(playing.video_mode, Some(CinemaVideoMode::SyncedNative));
+        assert_eq!(playing.audio_media_id.as_deref(), Some(video.id.as_str()));
+        assert_eq!(playing.position_ms, 2_000);
+        wait_for_native_metrics(&backend, |m| m.raw_position_ms > 2_010).await;
+
+        backend.pause().await.unwrap();
+        config.audio_engine = "webview".into();
+        backend.update_config(config.clone()).await.unwrap();
+        assert_eq!(
+            backend.current_snapshot().video_mode,
+            Some(CinemaVideoMode::MuxedBrowser)
+        );
+        backend.seek(3_000).await.unwrap();
+        config.audio_engine = "native".into();
+        backend.update_config(config).await.unwrap();
+        let paused = backend.current_snapshot();
+        assert_eq!(paused.status, PlaybackStatus::Paused);
+        assert_eq!(paused.position_ms, 3_000);
+        backend.resume().await.unwrap();
+        wait_for_native_metrics(&backend, |m| m.raw_position_ms > 3_010).await;
+        drop(backend);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -13501,6 +13902,102 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn native_local_file_can_follow_the_same_session_to_browser_audio() {
+        let dir =
+            std::env::temp_dir().join(format!("rytm-native-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = LiveBackend::new(
+            ConfigManager::from_dir(&dir),
+            dir.clone(),
+            AppAxis::Music,
+            false,
+        )
+        .unwrap();
+        assert!(backend.can_switch_audio_engine());
+        let wav = dir.join("native.wav");
+        write_test_wav_seconds(&wav, 8);
+        let snap = backend
+            .play_local_file(wav.to_string_lossy().into())
+            .await
+            .unwrap();
+        let id = snap.current_track.unwrap().id;
+        assert!(backend.should_use_native_audio());
+        assert!(backend.get_cached_audio_path(id.clone()).await.is_none());
+
+        let mut config = backend.get_config().await.unwrap();
+        config.audio_engine = "webview".into();
+        backend.update_config(config).await.unwrap();
+        assert!(backend.should_use_browser_audio());
+        assert_eq!(
+            backend.get_cached_audio_path(id.clone()).await,
+            Some(wav.canonicalize().unwrap())
+        );
+        backend.seek(1_500).await.unwrap();
+        let mut config = backend.get_config().await.unwrap();
+        config.audio_engine = "native".into();
+        backend.update_config(config).await.unwrap();
+        assert!(backend.get_cached_audio_path(id.clone()).await.is_none());
+        let resumed = backend.current_snapshot();
+        assert_eq!(resumed.audio_media_id.as_ref(), Some(&id));
+        assert_eq!(resumed.position_ms, 1_500);
+        assert!(matches!(
+            resumed.status,
+            PlaybackStatus::Loading | PlaybackStatus::Playing
+        ));
+
+        backend.pause().await.unwrap();
+        for target in ["webview", "native"] {
+            let mut config = backend.get_config().await.unwrap();
+            config.audio_engine = target.into();
+            backend.update_config(config).await.unwrap();
+            let snap = backend.current_snapshot();
+            assert_eq!(snap.status, PlaybackStatus::Paused);
+            assert_eq!(snap.position_ms, 1_500);
+            assert_eq!(
+                backend.inner.audio.snapshot_metrics().status,
+                PlaybackStatus::Stopped
+            );
+        }
+        let restarted = backend.resume().await.unwrap();
+        assert_eq!(restarted.position_ms, 1_500);
+        assert_eq!(restarted.audio_media_id, Some(id));
+
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "rustyoutube")]
+    async fn browser_audio_only_serves_the_current_explicitly_opened_local_source() {
+        let (dir, backend) = security_test_backend();
+        let wav = dir.join("song.wav");
+        let other = dir.join("other.wav");
+        write_test_wav(&wav);
+        write_test_wav(&other);
+        let canonical = wav.canonicalize().unwrap();
+        let id = local_track_id(&canonical);
+        let other = other.canonicalize().unwrap();
+        let other_id = local_track_id(&other);
+        let open = || backend.get_cached_audio_path(id.clone());
+        assert!(open().await.is_none());
+        let snap = backend
+            .play_local_file(wav.to_string_lossy().into())
+            .await
+            .unwrap();
+        assert_eq!(open().await.as_deref(), Some(canonical.as_path()));
+        let mut forged = snap.current_track.unwrap();
+        forged.local_path = Some(other.to_string_lossy().into());
+        backend.inner.player.write().play_track(forged.clone());
+        assert!(open().await.is_none());
+        forged.id = other_id.clone();
+        backend.inner.player.write().play_track(forged);
+        assert!(backend.get_cached_audio_path(other_id).await.is_none());
+        assert!(open().await.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -14792,7 +15289,9 @@ mod tests {
 
         let backend = LiveBackend::new(mgr, dir.clone(), AppAxis::YouTube, true).expect("backend");
         assert!(!backend.should_use_native_audio());
+        assert!(!backend.can_switch_audio_engine());
         backend.set_native_gpui_shell(true);
+        assert!(!backend.can_switch_audio_engine());
         assert!(backend.should_use_native_audio());
         assert!(backend.should_use_synced_cinema_audio());
         assert!(backend.is_native_playback_active(AppAxis::YouTube));

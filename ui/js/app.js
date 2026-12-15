@@ -7,6 +7,8 @@
     more: rowIcon('<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>'),
     grip: rowIcon('<circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/>'),
     add: rowIcon('<path d="M12 5v14M5 12h14"/>'),
+    playNext: rowIcon('<path d="M3 6h8M3 12h8M3 18h18"/><path d="m15 5 6 4-6 4z"/>'),
+    playlistAdd: rowIcon('<path d="M3 6h18M3 12h18M3 18h8"/><path d="M18 15v6M15 18h6"/>'),
     remove: rowIcon('<path d="M6 6l12 12M18 6 6 18"/>'),
     hide: rowIcon('<path d="M10.7 5.1A10.7 10.7 0 0 1 12 5c7 0 10 7 10 7a18.5 18.5 0 0 1-2.2 3.2M6.6 6.6A13.5 13.5 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M2 2l20 20"/>')
   });
@@ -109,6 +111,7 @@
     repeatOptimisticUntil: 0,
     repeatOptimisticValue: null,
     stageLyricsFocus: null,
+    stageArtExpanded: false,
     stageQueueCollapsed: readStagePreference("rytm_stage_queue_collapsed"),
     stageMvOptIn: readStagePreference("rytm_stage_mv_optin"),
     lastTrackId: null,
@@ -161,10 +164,6 @@
 
   function trackCount(count) {
     return tx("queue_tracks_count", "{count} tracks", "{count}曲", { count });
-  }
-
-  function queuedMessage(track) {
-    return `${tx("queue_added_toast", "Added to queue", "キューに追加しました")} · ${track.title}`;
   }
 
   function retryBanner(message, id) {
@@ -869,19 +868,7 @@
     if (!el || !RYTM.discoverView) return;
     RYTM.discoverView.mount(el, {
       playTrack: (tr) => playTrack(tr),
-      queueTrack: async (tr) => {
-        if (!tr) return;
-        try {
-          const nextQueue = await RYTM.api.updateQueue({ tracks: [tr] });
-          if (nextQueue && state.snapshot) {
-            state.snapshot.queue = nextQueue;
-            syncQueueUI();
-          }
-          showToast("info", queuedMessage(tr));
-        } catch (err) {
-          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
-        }
-      },
+      queueTrack: (tr) => addTrackToQueue(tr, "end"),
       toggleLike: (tr) => toggleLikeTrack(tr),
       startRadio: (tr) => tr && startSmartRadio(tr),
       playTracks: async (tracks) => playQueueTracks(tracks, { autoplayRadio: true }),
@@ -1264,12 +1251,14 @@
 
     const homeDev = document.getElementById("homeTelemetryDevice");
     if (homeDev) {
-      const devLabel = snap?.output_device || state.config?.audio_output_device || RYTM.i18n.t("audio_device_default");
+      const devLabel = snap?.output_device === "Headless Clock" ? RYTM.i18n.t("output_none")
+        : snap?.output_device || RYTM.i18n.t("audio_device_default");
       homeDev.textContent = snap?.wasapi_exclusive_active ? `${devLabel} · ${RYTM.i18n.t("audio_exclusive_active")}` : devLabel;
     }
 
     const settingsSignal = document.getElementById("settingsSignalMount");
     if (settingsSignal && document.getElementById("settingsModal")?.classList.contains("open")) {
+      refreshOutputSettings?.(snap, sp, isBrowserAudioMode(snap));
       settingsSignal.innerHTML = `${renderSignalPathHtml(sp)}<div style="margin-top:8px">${renderLoudnessGridHtml(lm)}</div>`;
     }
   }
@@ -1558,7 +1547,10 @@
     banner.id = "browserAudioRecovery";
     banner.className = `toast ${session.failed ? "error" : "info"}`;
     if (session.failed) {
-      banner.innerHTML = retryBanner(tx("playback_stream_error", "Audio playback stopped.", "音声の再生が停止しました。"), "audioStreamRetry");
+      const message = session.id.startsWith("local:")
+        ? RYTM.i18n.t("playback_local_error")
+        : RYTM.i18n.t("playback_stream_error");
+      banner.innerHTML = retryBanner(message, "audioStreamRetry");
       banner.querySelector(".inline-retry-btn").addEventListener("click", () => retryBrowserAudio(session));
     } else {
       banner.setAttribute("role", "status");
@@ -1643,7 +1635,8 @@
     session.stallTimer = null;
     session.pendingMs = browserPositionMs(session);
     session.healthySince = null;
-    if (session.attempts >= 3) {
+    const localFileError = session.id.startsWith("local:") && [3, 4].includes(session.audio.error?.code);
+    if (localFileError || session.attempts >= 3) {
       stopFailedBrowserAudio(session);
       return;
     }
@@ -1686,7 +1679,9 @@
     let session = browserAudio.session;
     const epoch = snap.sync_epoch ?? null;
 
-    if (!track || session?.id !== track.id) {
+    const reopened = session && (session.failed || audio.error) && session.id.startsWith("local:") && epoch !== session.epoch
+      && (snap.status === "playing" || snap.status?.state === "playing");
+    if (!track || session?.id !== track.id || reopened) {
       if (session) {
         clearTimeout(session.loadTimer);
         clearTimeout(session.retryTimer);
@@ -2875,7 +2870,7 @@
     const playing = isPlayingSnapshot(snap);
 
     const art = document.getElementById("dockArt");
-    if (art) art.src = (tr && tr.thumbnail_url) || RYTM.svgArt("#36267d", "#d48d48", "UF");
+    if (art) art.src = mediaCover(tr);
     const title = document.getElementById("dockTitle");
     const artist = document.getElementById("dockArtist");
     if (title) title.textContent = tr ? tr.title : RYTM.i18n.t("select_track");
@@ -2901,7 +2896,7 @@
     }
 
     const q = snap.queue || {};
-    document.getElementById("dockShuffleBtn")?.classList.toggle("active", Boolean(q.shuffle));
+    syncDockTransport(queueOutlook());
     const repBtn = document.getElementById("dockRepeatBtn");
     if (repBtn) {
       const rep = q.repeat || "off";
@@ -3441,6 +3436,7 @@
       if (waveformScrubOverrideRatio === null) {
         renderMusicProgress("dock", pos, dur, ratio);
       }
+      if (state.queueOpen) syncQueueClock(pos, dur);
       if (state.view === "stage") {
         syncStageMv(pos);
         RYTM.lyrics.updateTime(pos);
@@ -3467,7 +3463,171 @@
   function getQueueFingerprint(q) {
     const items = Array.isArray(q?.items) ? q.items : [];
     const ids = items.map((tr) => tr?.id || "").join(",");
-    return `${ids}|${q?.current_index ?? ""}|${q?.repeat || "off"}|${Boolean(q?.shuffle)}|${Boolean(q?.autoplay_radio)}|${items.length}`;
+    return `${q?.revision ?? ""}|${ids}|${q?.current_index ?? ""}|${q?.repeat || "off"}|${Boolean(q?.shuffle)}|${Boolean(q?.autoplay_radio)}|${items.length}`;
+  }
+
+  // The shuffled order lives on the server. Its next-track hint counts only for the queue it arrived with:
+  // a queue-only response (add, reorder, remove, shuffle toggle) reshuffles and leaves the hint behind.
+  let orderHint = { snapshot: null, key: "" };
+
+  // What plays when the current track ends, said only as far as this page can know it.
+  // next.kind: "track" (a named row), "repeat", "shuffle" (on, order not known here), "radio", "end", "idle".
+  function queueOutlook() {
+    const snap = state.snapshot;
+    const q = snap?.queue || {};
+    const items = Array.isArray(q.items) ? q.items : [];
+    const current = Number.isInteger(q.current_index) && items[q.current_index] ? q.current_index : -1;
+    const outlook = { items, current, shuffle: Boolean(q.shuffle), repeat: q.repeat || "off", next: { kind: "idle" } };
+    const key = getQueueFingerprint(q);
+    if (orderHint.snapshot !== snap) orderHint = { snapshot: snap, key };
+    if (state.axis !== "music" || !snap?.current_track || current < 0) return outlook;
+
+    const row = (index) => (index === current ? { kind: "repeat" } : { kind: "track", index, track: items[index] });
+    const ending = { kind: q.autoplay_radio && snap.current_track.source !== "local" ? "radio" : "end" };
+    if (outlook.repeat === "one") {
+      outlook.next = { kind: "repeat" };
+    } else if (!outlook.shuffle || items.length === 1) {
+      outlook.next = current + 1 < items.length ? row(current + 1) : (outlook.repeat === "all" ? row(0) : ending);
+    } else if (orderHint.key !== key) {
+      outlook.next = { kind: "shuffle" };
+    } else if (snap.next_track_id == null) {
+      // A server that reports neighbours and names no next track has reached the end of its shuffled order.
+      outlook.next = snap.prev_track_id != null ? ending : { kind: "shuffle" };
+    } else {
+      const hinted = snap.next_queue_index;
+      const matches = items.flatMap((track, index) => (track.id === snap.next_track_id ? [index] : []));
+      const index = matches.includes(hinted) ? hinted : (matches.length === 1 ? matches[0] : -1);
+      outlook.next = index >= 0 && index !== current ? row(index) : { kind: "shuffle" };
+    }
+    return outlook;
+  }
+
+  function queueNextText(next) {
+    const t = RYTM.i18n.t;
+    if (next.kind === "track") return trackLabel(next.track);
+    return { repeat: t("queue_next_repeat"), shuffle: t("queue_next_shuffle"), radio: t("queue_next_radio"), end: t("queue_next_end") }[next.kind] || "";
+  }
+
+  async function toggleShuffle() {
+    const q = state.snapshot?.queue || { items: [], shuffle: false };
+    try {
+      const next = await RYTM.api.updateQueue({ tracks: [], shuffle: !q.shuffle });
+      if (next && state.snapshot) {
+        state.snapshot.queue = next;
+        syncDockUI();
+        syncQueueUI();
+      }
+    } catch (err) {
+      showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+    }
+  }
+
+  function syncDockTransport(outlook) {
+    const shuffle = document.getElementById("dockShuffleBtn");
+    if (shuffle) {
+      shuffle.classList.toggle("active", outlook.shuffle);
+      shuffle.setAttribute("aria-pressed", String(outlook.shuffle));
+    }
+    const nothingToSkip = !outlook.items.length && !state.snapshot?.current_track;
+    for (const id of ["dockPrevBtn", "dockNextBtn"]) {
+      const button = document.getElementById(id);
+      if (!button) continue;
+      if (nothingToSkip && document.activeElement === button) document.getElementById("dockPlayBtn")?.focus();
+      button.disabled = nothingToSkip;
+    }
+    const next = document.getElementById("dockNextBtn");
+    if (next) {
+      const label = outlook.next.kind === "track"
+        ? RYTM.i18n.t("dock_next_named", { title: outlook.next.track.title })
+        : RYTM.i18n.t("dock_next");
+      next.title = label;
+      next.setAttribute("aria-label", label);
+    }
+  }
+
+  // A countdown is honest only while the list order is the play order and it ends; otherwise the total stands in.
+  let queueClock = { count: 0, counting: false, aheadMs: 0, exact: true };
+
+  function measureQueue(outlook) {
+    const counting = outlook.next.kind !== "idle" && !outlook.shuffle && outlook.repeat === "off";
+    let aheadMs = 0;
+    let exact = true;
+    for (const track of counting ? outlook.items.slice(outlook.current + 1) : outlook.items) {
+      const duration = Number(withKnownDuration(track).duration_ms) || 0;
+      if (duration > 0) aheadMs += duration;
+      else exact = false;
+    }
+    queueClock = { count: outlook.items.length, counting, aheadMs, exact };
+  }
+
+  function syncQueueClock(positionMs = getInterpolatedPosMs(), durationMs = getMusicDurationMs()) {
+    const { count, counting, aheadMs, exact } = queueClock;
+    const leftMs = Math.max(0, durationMs - positionMs);
+    const totalMs = aheadMs + (counting ? leftMs : 0);
+    const time = `${fmtTime(totalMs)}${exact && (!counting || durationMs > 0) ? "" : "+"}`;
+    const summary = totalMs > 0
+      ? `${trackCount(count)} · ${RYTM.i18n.t(counting ? "queue_time_left" : "queue_time_total", { time })}`
+      : trackCount(count);
+    const write = (id, text) => {
+      const el = document.getElementById(id);
+      if (el && el.textContent !== text) el.textContent = text;
+    };
+    write("queueSubtitle", summary);
+    write("queueNowRemain", durationMs > 0 ? `-${fmtTime(leftMs)}` : "");
+  }
+
+  function queueNowCard() {
+    const card = document.getElementById("queueNow");
+    if (card) return card;
+    const bar = document.getElementById("queueDrawer")?.querySelector?.(".section-bar");
+    if (!bar) return null;
+    bar.insertAdjacentHTML("afterend", `
+      <div class="queue-now" id="queueNow" hidden>
+        <button class="queue-now-btn" id="queueNowBtn" type="button">
+          <img class="queue-now-art" id="queueNowArt" alt="">
+          <span class="queue-now-body">
+            <span class="queue-now-head"><span class="queue-now-label" id="queueNowLabel"></span><span class="queue-now-remain mono" id="queueNowRemain"></span></span>
+            <span class="queue-now-title truncate" id="queueNowTitle"></span>
+            <span class="queue-now-artist truncate" id="queueNowArtist"></span>
+          </span>
+        </button>
+        <div class="queue-next"><span class="queue-next-label" id="queueNextLabel"></span><span class="queue-next-text truncate" id="queueNextText"></span></div>
+      </div>`);
+    document.getElementById("queueNowBtn").addEventListener("click", () => revealCurrentQueueRow({ focus: true }));
+    return document.getElementById("queueNow");
+  }
+
+  function syncQueueNow(outlook) {
+    const card = queueNowCard();
+    if (!card) return;
+    const track = outlook.items[outlook.current];
+    card.hidden = outlook.next.kind === "idle";
+    if (card.hidden) return;
+    const t = RYTM.i18n.t;
+    const jump = `${t("queue_jump_current")}: ${trackLabel(track)}`;
+    const button = document.getElementById("queueNowBtn");
+    button.title = t("queue_jump_current");
+    button.setAttribute("aria-label", jump);
+    document.getElementById("queueNowArt").src = mediaCover(track);
+    document.getElementById("queueNowLabel").textContent = t("queue_now");
+    document.getElementById("queueNowTitle").textContent = track.title;
+    document.getElementById("queueNowArtist").textContent = track.artist || "";
+    document.getElementById("queueNextLabel").textContent = t("queue_next");
+    const next = document.getElementById("queueNextText");
+    next.textContent = queueNextText(outlook.next);
+    next.dataset.kind = outlook.next.kind;
+  }
+
+  function revealCurrentQueueRow({ focus = false } = {}) {
+    const row = document.getElementById("queueList")?.querySelector?.(".queue-item.current");
+    if (!row) return;
+    const search = document.getElementById("queueSearchInput");
+    if (search?.value && row.classList.contains("hidden")) {
+      search.value = "";
+      filterQueueRows();
+    }
+    row.scrollIntoView({ block: "center", inline: "nearest", container: "nearest" });
+    if (focus) row.querySelector("[data-qplay]")?.focus({ preventScroll: true });
   }
 
   function filterQueueRows() {
@@ -3488,16 +3648,17 @@
   function syncQueueUI({ force = false } = {}) {
     const q = state.snapshot?.queue || { items: [], current_index: null, autoplay_radio: true };
     renderStageQueuePanel();
+    const outlook = queueOutlook();
     const list = document.getElementById("queueList");
     const radioSwitch = document.getElementById("smartRadioToggle");
-    const sub = document.getElementById("queueSubtitle");
     if (radioSwitch) {
       radioSwitch.classList.toggle("on", Boolean(q.autoplay_radio));
       radioSwitch.setAttribute("aria-checked", String(Boolean(q.autoplay_radio)));
     }
-    if (sub) sub.textContent = q.items.length
-      ? `${trackCount(q.items.length)} · ${RYTM.i18n.t("queue_drag_hint")}`
-      : trackCount(0);
+    measureQueue(outlook);
+    syncQueueClock();
+    syncQueueNow(outlook);
+    syncDockTransport(outlook);
     const clear = document.getElementById("queueClearBtn");
     if (clear) {
       clear.disabled = !q.items.length;
@@ -3511,15 +3672,22 @@
     }
 
     const fp = getQueueFingerprint(q);
-    if (!force && fp === state.lastQueueFingerprint) {
+    const active = outlook.next.kind !== "idle";
+    const nextIndex = outlook.next.kind === "track" ? outlook.next.index : -1;
+    const renderKey = `${fp}|${outlook.next.kind}|${nextIndex}`;
+    if (!force && renderKey === state.lastQueueFingerprint) {
       return;
     }
-    state.lastQueueFingerprint = fp;
+    state.lastQueueFingerprint = renderKey;
     state.pendingQueueSync = false;
 
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const heldRow = focused?.closest?.("[data-qidx]");
+    list.setAttribute("role", q.items.length ? "list" : "none");
     if (!q.items.length) {
       list.innerHTML = `<div class="section-sub" style="padding:18px 8px">${RYTM.i18n.t("empty_queue")}</div>`;
       filterQueueRows();
+      if (focused) document.getElementById("queueCloseBtn")?.focus();
       return;
     }
 
@@ -3533,17 +3701,15 @@
       }
       moving = true;
       try {
-        const nextQueue = await RYTM.api.reorderQueue(from, to);
-        if (nextQueue && state.snapshot) {
-          state.snapshot.queue = nextQueue;
-          syncQueueUI();
+        const nextQueue = await RYTM.api.reorderQueue(from, to, q.revision);
+        if (acceptQueueEdit(nextQueue)) {
           if (focusSelector) {
             const row = list.querySelector(`[data-qidx="${to}"]`);
             (row?.querySelector(`${focusSelector}:not(:disabled)`) || row?.querySelector(".queue-drag-handle"))?.focus();
           }
         }
       } catch (err) {
-        showToast("error", err?.message || String(err));
+        reportQueueEditError(err);
       } finally {
         moving = false;
       }
@@ -3553,23 +3719,42 @@
     const iconRemove = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
     const moveUpLabel = tx("queue_move_up", "Move up", "上へ移動");
     const moveDownLabel = tx("queue_move_down", "Move down", "下へ移動");
-    list.innerHTML = q.items.map((tr, i) => `
-      <div class="queue-item ${i === q.current_index ? "current" : ""}" draggable="true" data-qidx="${i}" data-queue-search="${escapeAttr(`${tr.title ?? ""} ${tr.artist ?? ""}`)}">
-        <button class="tb-icon-btn queue-drag-handle" type="button" draggable="true" title="${escapeAttr(RYTM.i18n.t("queue_drag_hint"))}" aria-label="${escapeAttr(tx("queue_move_track", "Reorder {title}", "{title}を並べ替え", { title: tr.title }))}" style="width:auto" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown">${RYTM.rowIcons.grip}</button>
-        <img class="queue-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="" draggable="false">
+    // Rows before the current one are behind the listener only while the list order is the play order and it ends.
+    const playedBefore = active && !outlook.shuffle && outlook.repeat === "off" ? outlook.current : 0;
+    const reorderHint = escapeAttr(RYTM.i18n.t("queue_reorder_hint"));
+    const nextTag = RYTM.i18n.t("queue_tag_next");
+    list.innerHTML = q.items.map((tr, i) => {
+      const isCurrent = i === q.current_index;
+      const isNext = i === nextIndex;
+      const tag = active && isCurrent ? RYTM.i18n.t("queue_tag_now") : (isNext ? nextTag : "");
+      const label = isNext ? `${nextTag}: ${trackLabel(tr)}` : trackLabel(tr);
+      return `
+      <div class="queue-item ${isCurrent ? "current" : ""} ${isNext ? "is-next" : ""} ${i < playedBefore ? "is-played" : ""}" role="listitem" draggable="true" data-qidx="${i}" data-qtrack="${escapeAttr(tr.id)}" data-queue-search="${escapeAttr(`${tr.title ?? ""} ${tr.artist ?? ""}`)}">
+        <button class="tb-icon-btn queue-drag-handle" data-qact="handle" type="button" draggable="true" title="${reorderHint}" aria-label="${escapeAttr(tx("queue_move_track", "Reorder {title}", "{title}を並べ替え", { title: tr.title }))}" style="width:auto" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown">${RYTM.rowIcons.grip}</button>
+        <img class="queue-thumb" src="${escapeAttr(mediaCover(tr))}" alt="" draggable="false">
         <div style="min-width:0;position:relative">
-          <button class="track-row-trigger truncate" data-qplay="${i}" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-size:12.5px;font-weight:600">${escapeHtml(tr.title)}</button>
-          <div class="truncate" style="font-size:11px;color:var(--text-secondary)">${escapeHtml(tr.artist)}</div>
+          <button class="track-row-trigger truncate" data-qplay="${i}" data-qact="play" type="button" aria-label="${escapeAttr(label)}" ${isCurrent ? 'aria-current="true"' : ""} style="font-size:12.5px;font-weight:600">${escapeHtml(tr.title)}</button>
+          <div class="queue-item-sub truncate" style="font-size:11px;color:var(--text-secondary)">${tag ? `<span class="queue-tag">${escapeHtml(tag)}</span> ` : ""}${escapeHtml(tr.artist)}</div>
         </div>
-        <div style="display:flex">
-          <button class="tb-icon-btn queue-move-up" type="button" style="width:24px;height:24px" title="${escapeAttr(moveUpLabel)}" aria-label="${escapeAttr(moveUpLabel)}" ${i === 0 ? "disabled" : ""}>${iconChevUp}</button>
-          <button class="tb-icon-btn queue-move-down" type="button" style="width:24px;height:24px" title="${escapeAttr(moveDownLabel)}" aria-label="${escapeAttr(moveDownLabel)}" ${i === q.items.length - 1 ? "disabled" : ""}>${iconChevDown}</button>
-          <button class="tb-icon-btn" data-qdel="${i}" type="button" style="width:24px;height:24px" title="${escapeAttr(RYTM.i18n.t("queue_remove"))}" aria-label="${escapeAttr(RYTM.i18n.t("queue_remove"))}">${iconRemove}</button>
+        <div class="queue-item-actions" style="display:flex">
+          <button class="tb-icon-btn queue-move-up" data-qact="up" type="button" title="${escapeAttr(moveUpLabel)}" aria-label="${escapeAttr(moveUpLabel)}" ${i === 0 ? "disabled" : ""}>${iconChevUp}</button>
+          <button class="tb-icon-btn queue-move-down" data-qact="down" type="button" title="${escapeAttr(moveDownLabel)}" aria-label="${escapeAttr(moveDownLabel)}" ${i === q.items.length - 1 ? "disabled" : ""}>${iconChevDown}</button>
+          <button class="tb-icon-btn danger queue-remove" data-qdel="${i}" data-qact="remove" type="button" title="${escapeAttr(RYTM.i18n.t("queue_remove"))}" aria-label="${escapeAttr(RYTM.i18n.t("queue_remove"))}">${iconRemove}</button>
         </div>
-      </div>
-    `).join("");
+      </div>`;
+    }).join("");
 
     filterQueueRows();
+    const control = (row, act) => row?.querySelector(`[data-qact="${act}"]:not(:disabled)`) || row?.querySelector('[data-qact="play"]');
+    if (heldRow) {
+      // A redraw keeps a keyboard user on the same track and control without scrolling the list under them.
+      const rows = Array.from(list.querySelectorAll("[data-qidx]"));
+      const { qidx, qtrack } = heldRow.dataset;
+      const row = rows.find((el) => el.dataset.qidx === qidx && el.dataset.qtrack === qtrack)
+        || rows.find((el) => el.dataset.qtrack === qtrack)
+        || rows[Math.min(Number(qidx), rows.length - 1)];
+      control(row, focused.dataset.qact)?.focus({ preventScroll: true });
+    }
     list.querySelectorAll(".queue-item").forEach((row) => {
       const idx = Number(row.dataset.qidx);
       row.addEventListener("dragstart", (e) => {
@@ -3613,31 +3798,50 @@
         if (Number.isInteger(from) && from >= 0 && from < q.items.length) move(from, idx);
       });
       row.addEventListener("keydown", (e) => {
-        if (e.isComposing || e.keyCode === 229 || !e.altKey || e.ctrlKey || e.metaKey || !["ArrowUp", "ArrowDown"].includes(e.key)) return;
+        if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || !["ArrowUp", "ArrowDown"].includes(e.key)) return;
+        const step = e.key === "ArrowUp" ? -1 : 1;
+        if (!e.altKey && e.shiftKey) return;
         e.preventDefault();
         e.stopPropagation();
-        move(idx, idx + (e.key === "ArrowUp" ? -1 : 1), ".queue-drag-handle");
+        if (e.altKey) {
+          move(idx, idx + step, ".queue-drag-handle");
+          return;
+        }
+        let target = row;
+        do {
+          target = step < 0 ? target.previousElementSibling : target.nextElementSibling;
+        } while (target?.classList.contains("hidden"));
+        control(target, e.target.closest("[data-qact]")?.dataset.qact || "play")?.focus();
       });
       row.querySelector(".queue-move-up")?.addEventListener("click", () => move(idx, idx - 1, ".queue-move-up"));
       row.querySelector(".queue-move-down")?.addEventListener("click", () => move(idx, idx + 1, ".queue-move-down"));
       row.addEventListener("click", (e) => {
         if (e.target.closest("button:not([data-qplay])")) return;
         const tr = q.items[idx];
-        if (tr) playTrack(tr);
+        if (tr) playTrack(tr, { queueIndex: idx, revision: q.revision });
       });
     });
 
     list.querySelectorAll("[data-qdel]").forEach((btn) => {
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
+        if (e.detail > 1 || btn.disabled) return;
+        const index = Number(btn.dataset.qdel);
+        const keepFocus = document.activeElement === btn;
+        btn.disabled = true;
         try {
-          const nextQueue = await RYTM.api.removeQueueIndex(Number(btn.dataset.qdel));
+          const nextQueue = await removeQueueSong(q, index);
           if (nextQueue && state.snapshot) {
-            state.snapshot.queue = nextQueue;
             syncQueueUI({ force: true });
+            // The pressed button left with its row: the row that took its place keeps a keyboard user going.
+            if (keepFocus) {
+              list.querySelector(`[data-qidx="${Math.min(index, nextQueue.items.length - 1)}"] [data-qact="remove"]`)?.focus({ preventScroll: true });
+            }
           }
         } catch (err) {
-          showToast("error", err?.message || String(err));
+          reportQueueEditError(err);
+        } finally {
+          btn.disabled = false;
         }
       });
     });
@@ -3987,9 +4191,17 @@
     if (btn) btn.setAttribute("aria-expanded", String(state.homeHeroMenuOpen));
   }
 
-  let homeCoverPlaceholder;
-  function homeCover(lead) {
-    return lead?.thumbnail_url || (homeCoverPlaceholder ??= RYTM.svgArt("#4b32b8", "#e59a50", "UF"));
+  const coverColors = [
+    ["#4b32b8", "#e59a50"], ["#25446d", "#27a69a"], ["#682653", "#f39871"],
+    ["#244338", "#b3b663"], ["#413775", "#729fe4"], ["#7d333d", "#db9cb4"]
+  ];
+  const coverPlaceholders = [];
+  function mediaCover(track) {
+    if (track?.thumbnail_url) return track.thumbnail_url;
+    let hash = 0;
+    for (const c of track?.id || "") hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
+    const slot = hash % coverColors.length;
+    return coverPlaceholders[slot] ??= RYTM.svgArt(...coverColors[slot], "♪");
   }
 
   function homeLeadTrack() {
@@ -4022,7 +4234,7 @@
     const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
     return `
       <div class="quick-row ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}" style="position:relative;cursor:default">
-        <img class="quick-row-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
+        <img class="quick-row-thumb" src="${escapeAttr(mediaCover(tr))}" alt="">
         <div style="min-width:0">
           <button class="track-row-trigger truncate" type="button" aria-label="${escapeAttr(trackLabel(tr))}" style="font-size:13px;font-weight:600">${escapeHtml(tr.title)}</button>
           <div class="truncate" style="font-size:11.5px;color:var(--text-secondary)">${escapeHtml(tr.artist)}${tr.is_cached ? ` · ${escapeHtml(RYTM.i18n.t("track_cached"))}` : ""}</div>
@@ -4041,7 +4253,7 @@
     return `
       <div class="media-card" data-pl-open="${escapeAttr(pl.id)}">
         <div class="media-thumb-wrap">
-          <img class="media-thumb" src="${escapeAttr(pl.thumbnail_url)}" alt="">
+          <img class="media-thumb" src="${escapeAttr(mediaCover(pl))}" alt="">
           <span class="thumb-play-fab" aria-hidden="true">▶</span>
         </div>
         <button class="media-card-trigger media-title truncate" type="button">${escapeHtml(pl.title)}</button>
@@ -4168,7 +4380,7 @@
     el.innerHTML = `
       ${state.homeError ? retryBanner(tx("home_load_error", "Home could not be refreshed.", "ホームを更新できませんでした。"), "homeRetryBtn") : ""}
       <div class="hero-card" id="homeHeroCard">
-        <img class="hero-art" id="homeHeroArt" src="${escapeAttr(homeCover(lead))}" alt="">
+        <img class="hero-art" id="homeHeroArt" src="${escapeAttr(mediaCover(lead))}" alt="">
         <div class="hero-info">
           <span class="hero-kicker">${escapeHtml(t("nav_home"))}</span>
           <h1 class="hero-title" id="homeHeroTitle" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(lead ? lead.title : t("select_track"))}</h1>
@@ -4285,7 +4497,7 @@
       setHomeHeroMenuOpen(false);
       el.querySelector("#homeHeroMoreBtn")?.focus();
       const track = homeLeadTrack();
-      if (track) playNextTrack(track);
+      if (track) addTrackToQueue(track, "next");
     });
     el.querySelector("#homeAddToPlaylistBtn")?.addEventListener("click", () => {
       setHomeHeroMenuOpen(false);
@@ -4438,7 +4650,7 @@
     const title = document.getElementById("homeHeroTitle");
     const artist = document.getElementById("homeHeroArtist");
     if (art) {
-      const cover = homeCover(lead);
+      const cover = mediaCover(lead);
       if (art.getAttribute("src") !== cover) art.src = cover;
     }
     if (title) title.textContent = lead ? lead.title : RYTM.i18n.t("select_track");
@@ -4745,17 +4957,15 @@
     const focusOn = Boolean(state.stageLyricsFocus);
     const queueCollapsed = state.stageQueueCollapsed;
     const mvOptIn = state.stageMvOptIn;
-    const safeCover = (tr && tr.thumbnail_url) || RYTM.svgArt("#4b32b8", "#e59a50", "LYRICS");
-    const backdropCss = tr?.thumbnail_url
-      ? `background-image:url("${escapeAttr(tr.thumbnail_url)}")`
-      : `background-image:radial-gradient(circle at 40% 35%, color-mix(in srgb, var(--accent-luminous) 48%, #10131b), #07090f 75%)`;
+    const safeCover = mediaCover(tr);
+    const artLabel = () => t(state.stageArtExpanded ? "stage_art_collapse" : "stage_art_expand");
     const abActive = Boolean(state.snapshot?.ab_loop);
     const abPending = state.abPendingA !== null && !abActive;
 
     el.innerHTML = `
       <div class="stage-grid ${focusOn ? "lyrics-focus" : ""} ${queueCollapsed ? "stage-queue-collapsed" : ""}">
-        <div class="stage-left" data-viz-mode="${escapeAttr(mode)}">
-          <div class="stage-backdrop" id="stageBackdrop" style="${backdropCss}"></div>
+        <div class="stage-left ${state.stageArtExpanded ? "art-expanded" : ""}" data-viz-mode="${escapeAttr(mode)}">
+          <div class="stage-backdrop" id="stageBackdrop"></div>
           <canvas class="stage-viz-canvas-full" id="stageVizCanvas"></canvas>
           <div class="stage-mv-layer" id="stageMvLayer" aria-hidden="true">
             <video id="stageMvVideo" class="stage-mv-video" muted playsinline preload="metadata" aria-hidden="true"></video>
@@ -4763,6 +4973,7 @@
           </div>
 
           <div class="stage-left-foreground">
+            <button type="button" class="chip stage-art-toggle" aria-expanded="${state.stageArtExpanded}" aria-controls="stageVizTopbar stageHudControls">${escapeHtml(artLabel())}</button>
             <div class="stage-viz-topbar" id="stageVizTopbar">
               ${["silk", "bars", "vinyl", "prism", "off"].map((m) => `
                 <button class="chip ${mode === m ? "active" : ""}" data-stage-viz="${m}" type="button">${escapeHtml(t(`viz_${m}`))}</button>
@@ -4783,7 +4994,7 @@
                   <div id="stageTrackTitle" class="stage-transport-meta-title truncate">${escapeHtml(tr ? tr.title : t("status_idle"))}</div>
                   <div id="stageTrackArtist" class="stage-transport-meta-sub truncate">${escapeHtml(tr ? tr.artist : t("select_track"))}</div>
                 </div>
-                <div class="stage-hud-head-actions">
+                <div class="stage-hud-head-actions" id="stageHudControls">
                   <div class="stage-ab-group">
                     <button class="chip ${abActive || abPending ? "active" : ""}" id="stageAbBtn" type="button">${escapeHtml(abActive ? t("yt_ab_clear") : (abPending ? t("yt_ab_set_b") : t("stage_ab_loop")))}</button>
                     <button class="chip ${abPending ? "" : "hidden"}" id="stageAbCancelBtn" type="button">${escapeHtml(t("ab_cancel"))}</button>
@@ -4819,6 +5030,12 @@
       if (e.target.closest(".lyrics-scroller")) RYTM.lyrics.userScrollUntil = Date.now() + 4200;
     });
 
+    el.querySelector(".stage-art-toggle")?.addEventListener("click", (event) => {
+      state.stageArtExpanded = !state.stageArtExpanded;
+      el.querySelector(".stage-left").classList.toggle("art-expanded", state.stageArtExpanded);
+      event.currentTarget.setAttribute("aria-expanded", String(state.stageArtExpanded));
+      event.currentTarget.textContent = artLabel();
+    });
     el.querySelector("#stageLikeBtn")?.addEventListener("click", () => {
       toggleLikeTrack(state.snapshot?.current_track || null);
     });
@@ -4835,7 +5052,7 @@
     });
     el.querySelector(".stage-grid")?.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === " " && e.target.closest("#stageQueuePanel button, #stageQueueToggleBtn, #stageMvToggleBtn")) {
+      if (e.key === " " && e.target.closest("#stageQueuePanel button, .stage-left-foreground button")) {
         e.stopPropagation();
       }
     });
@@ -4874,15 +5091,14 @@
     const curRep = state.snapshot?.queue?.repeat || "off";
 
     if (leftPanel) leftPanel.dataset.vizMode = RYTM.visualizer.getMode();
+    const cover = mediaCover(tr);
+    if (img && img.getAttribute("src") !== cover) img.src = cover;
+    if (backdrop) {
+      backdrop.style.backgroundImage = tr?.thumbnail_url
+        ? `url("${tr.thumbnail_url.replaceAll('"', "%22").replace(/[\r\n]/g, "")}")`
+        : "";
+    }
     if (tr) {
-      if (img && tr.thumbnail_url) img.src = tr.thumbnail_url;
-      if (backdrop) {
-        if (tr.thumbnail_url) {
-          backdrop.style.backgroundImage = `url("${tr.thumbnail_url.replaceAll('"', "%22").replace(/[\r\n]/g, "")}")`;
-        } else {
-          backdrop.style.backgroundImage = "";
-        }
-      }
       if (title) title.textContent = tr.title;
       if (artist) artist.textContent = tr.artist;
     } else {
@@ -4953,12 +5169,11 @@
     const q = snap?.queue;
     const items = q?.items || [];
     const current = q?.current_index ?? -1;
-    const nextIdx = q?.shuffle && snap.next_track_id && q.repeat !== "one"
-      ? items.findIndex((track, index) => index !== current && track.id === snap.next_track_id)
-      : -1;
+    const upNext = queueOutlook().next;
+    const nextIdx = q?.shuffle && upNext.kind === "track" ? upNext.index : -1;
     const activeKey = items[current] ? current + ":" + items[current].id : "";
     const fp = JSON.stringify([
-      RYTM.i18n.getLocale(), current, nextIdx, q?.repeat, q?.shuffle, Number(snap?.duration_ms) || 0,
+      RYTM.i18n.getLocale(), q?.revision, current, nextIdx, q?.repeat, q?.shuffle, Number(snap?.duration_ms) || 0,
       items.map((tr) => [tr.id, tr.title, tr.artist, tr.thumbnail_url, withKnownDuration(tr).duration_ms])
     ]);
     const activeChanged = activeKey !== panel.dataset.activeTrack;
@@ -4968,7 +5183,6 @@
     const scrollTop = oldList?.scrollTop || 0;
     const focused = panel.contains(document.activeElement) ? document.activeElement : null;
     const oldRow = focused?.closest("[data-stage-queue-index]");
-    const fallbackArt = RYTM.svgArt("#4b32b8", "#e59a50", "♪");
     const played = [];
     const upcoming = [];
     let nowPlaying = "";
@@ -4990,13 +5204,13 @@
       const row = `
         <div class="stage-queue-item ${isCurrent ? "is-current" : ""} ${isPlayed ? "is-played" : ""} ${isNext ? "is-next" : ""}" data-stage-queue-index="${idx}" data-stage-queue-track="${escapeAttr(tr.id)}">
           <span class="stage-queue-idx">${idx + 1}</span>
-          <img class="stage-queue-thumb" src="${escapeAttr(tr.thumbnail_url || fallbackArt)}" width="36" height="36" loading="lazy" decoding="async" alt="">
+          <img class="stage-queue-thumb" src="${escapeAttr(mediaCover(tr))}" width="36" height="36" loading="lazy" decoding="async" alt="">
           <div class="stage-queue-meta">
             <button class="stage-queue-item-title" data-stage-queue-action="play" type="button" title="${escapeAttr(tr.title)}" aria-label="${escapeAttr(trackLabel(tr))}" ${isCurrent ? 'aria-current="true"' : ""}>${escapeHtml(tr.title)}</button>
             <div class="stage-queue-item-artist" title="${escapeAttr(tr.artist)}">${escapeHtml(tr.artist)}</div>
             ${isCurrent || isNext ? `<div class="stage-queue-badge-row"><span class="stage-queue-pill active">${escapeHtml(t(isCurrent ? "stage_queue_now_playing" : "stage_queue_next"))}</span></div>` : ""}
           </div>
-          <span class="stage-queue-dur">${effectiveDur > 0 ? fmtTime(effectiveDur) : "--:--"}</span>
+          ${effectiveDur > 0 ? `<span class="stage-queue-dur">${fmtTime(effectiveDur)}</span>` : ""}
           <div class="stage-queue-actions">
             ${action("up", t("queue_move_up"), stageChevUp, idx === 0)}
             ${action("down", t("queue_move_down"), stageChevDown, idx === items.length - 1)}
@@ -5088,27 +5302,17 @@
       stageQueueActionPending = true;
       try {
         if (action === "play") {
-          await playTrack(q.items[idx], { openLyrics: false });
+          await playTrack(q.items[idx], { openLyrics: false, queueIndex: idx, revision: q.revision });
           return;
         }
-        if (action === "remove" && idx === q.current_index) {
-          const snap = await changeMusicTrack(async () => {
-            await RYTM.api.removeQueueIndex(idx);
-            return RYTM.api.getPlayerState();
-          });
-          if (snap) applySnapshot(snap);
+        if (action === "remove") {
+          if (!(e.detail > 1)) await removeQueueSong(q, idx);
           return;
         }
-        const receivedSeq = snapshotSeq;
-        const nextQueue = action === "remove"
-          ? await RYTM.api.removeQueueIndex(idx)
-          : await RYTM.api.reorderQueue(idx, idx + (action === "up" ? -1 : 1));
-        if (nextQueue && state.snapshot && receivedSeq === snapshotSeq) {
-          state.snapshot.queue = nextQueue;
-          syncQueueUI();
-        }
+        const nextQueue = await RYTM.api.reorderQueue(idx, idx + (action === "up" ? -1 : 1), q.revision);
+        acceptQueueEdit(nextQueue);
       } catch (err) {
-        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+        reportQueueEditError(err);
       } finally {
         stageQueueActionPending = false;
       }
@@ -6442,9 +6646,12 @@
     return true;
   }
 
+  let refreshOutputSettings = null;
+
   function closeSettingsModal() {
     const modal = document.getElementById("settingsModal");
     if (!closeModal(modal)) return;
+    refreshOutputSettings = null;
     stopUpdatePolling();
     settingsStudioCtrl = null;
     if (state.previewTheme) {
@@ -6466,6 +6673,7 @@
     const c = state.config;
     const t = RYTM.i18n.t;
     const hideShortsVal = c.hide_shorts !== false;
+    const canSwitchEngine = state.health?.can_switch_audio_engine ?? Boolean(RYTM.api.bootstrap?.port);
     const syncNativeVal = c.video_sync_native_audio !== false;
     const videoQualityVal = c.video_preferred_quality || "1080p";
     const densityVal = normalizeDensityId(c.ui_density);
@@ -6515,37 +6723,48 @@
         <button class="switch ${c.youtube_axis_enabled !== false ? "on" : ""}" id="cfgYtAxis" data-cfg-switch type="button" role="switch" aria-checked="${c.youtube_axis_enabled !== false}"></button>
       </div>
 
-      <div class="settings-row">
+      ${canSwitchEngine ? `<div class="settings-row">
         <label for="cfgEngine">${escapeHtml(t("setting_audio_engine"))}</label>
         <select class="tb-pill-btn" id="cfgEngine">
           <option value="native" ${c.audio_engine === "native" ? "selected" : ""}>${escapeHtml(t("audio_engine_native"))}</option>
           <option value="webview" ${c.audio_engine === "webview" ? "selected" : ""}>${escapeHtml(t("audio_engine_webview"))}</option>
         </select>
-      </div>
+      </div>` : ""}
 
-      <div class="settings-row audio-device-row">
-        <label for="cfgAudioDevice">${escapeHtml(t("audio_device"))}</label>
-        <select class="tb-pill-btn" id="cfgAudioDevice" style="max-width:260px">
-          <option value="${escapeAttr(c.audio_output_device || "default")}">${escapeHtml(c.audio_output_device || t("audio_device_default"))}</option>
-        </select>
-      </div>
-
-      <div class="settings-row">
-        <div style="min-width:0">
-          <label for="cfgWasapiExclusive" style="font-size:13px">${escapeHtml(t("wasapi_exclusive"))}</label>
-          <div style="font-size:11px;color:var(--warn);margin-top:2px">${escapeHtml(t("wasapi_exclusive_desc"))}</div>
+      <section class="settings-audio" aria-labelledby="cfgOutputTitle">
+        <div class="output-now">
+          <span id="cfgOutputTitle">${escapeHtml(t("output_current"))}</span>
+          <div class="output-reading" role="status">
+            <strong id="cfgOutputName"></strong>
+            <span id="cfgOutputDetails"></span>
+            <small id="cfgOutputHint"></small>
+          </div>
         </div>
-        <button class="switch ${c.wasapi_exclusive ? "on" : ""}" id="cfgWasapiExclusive" data-cfg-switch type="button" role="switch" aria-checked="${Boolean(c.wasapi_exclusive)}"></button>
-      </div>
-
-      <div class="settings-row">
-        <label for="cfgQuality">${escapeHtml(t("setting_audio_quality"))}</label>
-        <select class="tb-pill-btn" id="cfgQuality">
-          <option value="high" ${c.audio_quality === "high" ? "selected" : ""}>${escapeHtml(t("audio_quality_high"))}</option>
-          <option value="medium" ${c.audio_quality === "medium" ? "selected" : ""}>${escapeHtml(t("audio_quality_medium"))}</option>
-          <option value="low" ${c.audio_quality === "low" ? "selected" : ""}>${escapeHtml(t("audio_quality_low"))}</option>
-        </select>
-      </div>
+        <div class="settings-row audio-device-row">
+          <label for="cfgAudioDevice">${escapeHtml(t("audio_device"))}</label>
+          <div class="output-choice">
+            <select class="tb-pill-btn" id="cfgAudioDevice">
+              <option value="${escapeAttr(c.audio_output_device || "default")}">${escapeHtml(t(c.audio_output_device ? "output_saved" : "audio_device_default"))}</option>
+            </select>
+            <button type="button" class="tb-pill-btn" id="cfgRefreshAudio">${escapeHtml(t("output_refresh"))}</button>
+          </div>
+          <small id="cfgAudioError" role="status" hidden>${escapeHtml(t("output_load_failed"))}</small>
+        </div>
+        <div class="settings-row">
+          <div>
+            <label for="cfgBluetoothMusic">${escapeHtml(t("output_bluetooth_mode"))}</label>
+            <small id="cfgBluetoothHint">${escapeHtml(t("output_bluetooth_mode_hint"))}</small>
+          </div>
+          <button class="switch ${c.bluetooth_music_mode !== false ? "on" : ""}" id="cfgBluetoothMusic" data-cfg-switch type="button" role="switch" aria-describedby="cfgBluetoothHint" aria-checked="${c.bluetooth_music_mode !== false}"></button>
+        </div>
+        <div class="settings-row">
+          <div>
+            <label for="cfgWasapiExclusive">${escapeHtml(t("wasapi_exclusive"))}</label>
+            <small id="cfgExclusiveHint">${escapeHtml(t("wasapi_exclusive_desc"))}</small>
+          </div>
+          <button class="switch ${c.wasapi_exclusive ? "on" : ""}" id="cfgWasapiExclusive" data-cfg-switch type="button" role="switch" aria-describedby="cfgExclusiveHint" aria-checked="${Boolean(c.wasapi_exclusive)}"></button>
+        </div>
+      </section>
 
       <div class="settings-row">
         <label for="cfgVideoQuality">${escapeHtml(t("yt_quality"))}</label>
@@ -6558,10 +6777,10 @@
         </select>
       </div>
 
-      <div class="settings-row">
+      ${canSwitchEngine ? `<div class="settings-row">
         <label for="cfgVideoSyncNativeAudio">${escapeHtml(t("yt_synced_native"))}</label>
         <button class="switch ${syncNativeVal ? "on" : ""}" id="cfgVideoSyncNativeAudio" data-cfg-switch type="button" role="switch" aria-checked="${syncNativeVal}"></button>
-      </div>
+      </div>` : ""}
 
       <div class="settings-row">
         <label for="cfgSbMusic">${escapeHtml(t("setting_sb_music"))}</label>
@@ -6707,21 +6926,6 @@
     });
 
     const deviceSelect = body.querySelector("#cfgAudioDevice");
-    RYTM.api.getAudioDevices().then((res) => {
-      if (!deviceSelect?.isConnected || !modal.classList.contains("open") || !Array.isArray(res?.devices)) return;
-      const desired = deviceSelect.value;
-      const devices = res.devices.slice();
-      if (!devices.some((device) => device.id === "default")) {
-        devices.unshift({ id: "default", name: RYTM.i18n.t("audio_device_default") });
-      }
-      if (!devices.some((device) => device.id === desired)) devices.push({ id: desired, name: desired });
-      deviceSelect.innerHTML = devices.map((d) => {
-        const suffix = d.supports_exclusive ? RYTM.i18n.t("audio_device_exclusive_suffix") : "";
-        return `<option value="${escapeAttr(d.id)}">${escapeHtml(d.name)}${escapeHtml(suffix)}</option>`;
-      }).join("");
-      deviceSelect.value = desired;
-    }).catch((err) => console.warn("Audio output devices could not load", err));
-
     const refreshSettingsCacheCard = async () => {
       const summaryEl = body.querySelector("#settingsCacheSummary");
       const dirEl = body.querySelector("#settingsCacheDir");
@@ -6769,12 +6973,14 @@
         custom_theme: settingsStudioCtrl?.getCustomTheme?.() || state.config?.custom_theme,
         locale: body.querySelector("#cfgLocale").value,
         youtube_axis_enabled: body.querySelector("#cfgYtAxis").classList.contains("on"),
-        audio_engine: body.querySelector("#cfgEngine").value,
         audio_output_device: selectedDevice,
         wasapi_exclusive: wasapiExcl,
-        audio_quality: body.querySelector("#cfgQuality").value,
+        bluetooth_music_mode: body.querySelector("#cfgBluetoothMusic").classList.contains("on"),
         video_preferred_quality: body.querySelector("#cfgVideoQuality").value || "1080p",
-        video_sync_native_audio: body.querySelector("#cfgVideoSyncNativeAudio").classList.contains("on"),
+        ...(canSwitchEngine ? {
+          audio_engine: body.querySelector("#cfgEngine").value,
+          video_sync_native_audio: body.querySelector("#cfgVideoSyncNativeAudio").classList.contains("on")
+        } : {}),
         sponsorblock_music_skip: body.querySelector("#cfgSbMusic").classList.contains("on"),
         sponsorblock_video_categories: Array.from(body.querySelectorAll("[data-sb-cat].active")).map((b) => b.dataset.sbCat),
         discord_rpc_enabled: body.querySelector("#cfgDiscord").classList.contains("on"),
@@ -6794,12 +7000,6 @@
         save.disabled = false;
         return;
       }
-      if (selectedDevice !== (c.audio_output_device || null) || wasapiExcl !== Boolean(c.wasapi_exclusive)) {
-        await RYTM.api.setAudioOutput({ device_id: selectedDevice, exclusive: wasapiExcl }).catch((err) => {
-          showToast("error", err?.message || RYTM.i18n.t("err_update_audio_device"));
-        });
-      }
-
       const effective = saved || { ...state.config, ...patch };
       state.config = effective;
       document.documentElement.dataset.glassMode = normalizeGlassMode(effective.glass_mode);
@@ -6829,6 +7029,8 @@
     renderHiddenSettings();
     loadHiddenTracks();
     openModal(modal);
+    refreshOutputSettings = RYTM.audioOutput.mount(body);
+    refreshOutputSettings(state.snapshot, sp, isBrowserAudioMode(state.snapshot));
 
     if (modalOpts.focusUpdates) {
       requestAnimationFrame(() => {
@@ -6867,6 +7069,7 @@
       [t("shortcut_cmd_palette"), "Ctrl+K / /"],
       [t("shortcut_ai_copilot"), "Ctrl+J"],
       [t("shortcut_play_pause"), "Space"],
+      [t("shortcut_music_skip"), "Shift+P / Shift+N"],
       [t("shortcut_mute"), "M"],
       [t("shortcut_seek"), "← / → / 0 / Home"],
       [tx("playback_speed", "Playback speed", "再生速度"), "< / >"],
@@ -6879,6 +7082,7 @@
       [t("shortcut_eq"), "E"],
       [t("shortcut_queue"), "Q"],
       [t("queue_search"), "Ctrl+F"],
+      [t("shortcut_queue_reorder"), "Alt+↑ / Alt+↓"],
       [t("shortcut_share_time"), "Ctrl+Shift+C"],
       [t("shortcut_music_fullscreen"), "F"],
       [t("shortcut_mini"), "Shift+F"],
@@ -6985,17 +7189,25 @@
     }
   }
 
-  async function playTrack(track, { openLyrics = true } = {}) {
+  async function playTrack(track, { openLyrics = true, queueIndex, revision } = {}) {
     if (!track) return;
+    const jump = Number.isInteger(queueIndex);
+    if (jump && state.snapshot?.queue?.revision !== revision) {
+      reportQueueEditError(new Error("queue_changed"));
+      return;
+    }
     hideAndDetachCornerMini({ pauseIfPlaying: true });
     setAxisUI("music");
-    if (openLyrics) {
-      openLyricsPlayerForTrack(track);
-    }
-    const snap = await changeMusicTrack(() => RYTM.api.play({ track, axis: "music" })).catch((err) => {
-      showToast("error", err.message || RYTM.i18n.t("err_playback"));
+    if (openLyrics && !jump) openLyricsPlayerForTrack(track);
+    const snap = await changeMusicTrack(() => jump
+      ? RYTM.api.playQueueIndex(queueIndex, revision)
+      : RYTM.api.play({ track, axis: "music" })
+    ).catch((err) => {
+      if (jump) reportQueueEditError(err);
+      else showToast("error", err.message || RYTM.i18n.t("err_playback"));
       return null;
     });
+    if (openLyrics && jump && snap?.current_track) openLyricsPlayerForTrack(snap.current_track);
     if (snap) applySnapshot(snap);
     if (openLyrics && snap?.current_track) {
       loadTrackLyrics(snap.current_track);
@@ -7252,19 +7464,108 @@
     return `<button class="tb-icon-btn track-more-btn" data-track-more type="button" aria-haspopup="menu" aria-expanded="false" aria-label="${label}" title="${label}">${RYTM.rowIcons.more}</button>`;
   }
 
-  async function playNextTrack(track) {
-    try {
-      const result = typeof RYTM.api.playNext === "function"
-        ? await RYTM.api.playNext(withKnownDuration(track))
-        : await postJson("/api/queue/play-next", { track: withKnownDuration(track) });
-      if (result?.queue && result.status) applySnapshot(result);
-      else if (state.snapshot && Array.isArray((result?.queue || result)?.items)) {
-        state.snapshot.queue = result.queue || result;
-        syncQueueUI();
+  let queueEditToast = null;
+
+  function reportQueueEditError(err) {
+    if (err?.message?.includes("queue_changed")) showToast("info", RYTM.i18n.t("queue_changed"));
+    else showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+  }
+
+  // A newer state event may already have moved playback forward at the same queue revision.
+  function acceptQueueEdit(queue) {
+    const current = state.snapshot?.queue;
+    if (!state.snapshot || !Array.isArray(queue?.items)) return false;
+    if (Number.isSafeInteger(current?.revision) && Number.isSafeInteger(queue.revision)) {
+      if (current.revision > queue.revision) return false;
+      if (current.revision === queue.revision && current !== queue) return true;
+    }
+    state.snapshot.queue = queue;
+    syncQueueUI();
+    return true;
+  }
+
+  async function removeQueueSong(queue, index) {
+    const { revision, current_index } = queue;
+    const track = queue.items[index];
+    if (!track || revision !== state.snapshot?.queue?.revision) throw new Error("queue_changed");
+    const remove = () => RYTM.api.removeQueueIndex(index, revision);
+    const current = index === current_index && state.axis === "music";
+    const result = current ? await changeMusicTrack(remove) : await remove();
+    if (!acceptQueueEdit(result)) return null;
+
+    const receipt = result.revision;
+    const t = RYTM.i18n.t;
+    queueEditToast?.dismiss();
+    const undo = Number.isSafeInteger(revision) && receipt === revision + 1 ? {
+      label: t("queue_undo"),
+      run: async () => {
+        if (state.snapshot?.queue?.revision !== receipt) {
+          showToast("info", t("queue_undo_stale"));
+          return;
+        }
+        try {
+          const restored = await RYTM.api.undoQueueRemoval(receipt);
+          if (acceptQueueEdit(restored)) showToast("info", `${t("queue_restored")} · ${track.title}`);
+        } catch (err) {
+          reportQueueEditError(err);
+        }
       }
-      showToast("info", `${tx("queue_play_next_toast", "Will play next", "次に再生します")} · ${track.title}`);
+    } : null;
+    queueEditToast = showToast("info", `${t("queue_removed")} · ${track.title}`, undo);
+    if (current && RYTM.api.getPlayerState) {
+      const seq = snapshotSeq;
+      const snap = await RYTM.api.getPlayerState().catch(() => null);
+      if (snap && snapshotSeq === seq && snap.queue?.revision === state.snapshot?.queue?.revision) applySnapshot(snap);
+    }
+    return result;
+  }
+
+  // place "next" plays right after the current track; "end" joins the back of the queue.
+  async function addTrackToQueue(track, place) {
+    if (!track) return;
+    const known = withKnownDuration(track);
+    try {
+      let result;
+      if (place !== "next") result = await RYTM.api.updateQueue({ tracks: [known] });
+      else if (typeof RYTM.api.playNext === "function") result = await RYTM.api.playNext(known);
+      else result = await postJson("/api/queue/play-next", { track: known });
+      if (result?.queue && result.status) applySnapshot(result);
+      else if (!acceptQueueEdit(result?.queue || result)) return;
+      const revision = (result?.queue || result)?.revision;
+      const t = RYTM.i18n.t;
+      // With shuffle on the server mixes an added track into the unplayed rest, so "end" would promise an order.
+      const message = place === "next"
+        ? t("queue_play_next_toast")
+        : t(state.snapshot?.queue?.shuffle ? "queue_added_shuffle_toast" : "queue_added_toast");
+      const index = addedQueueIndex(track, place);
+      queueEditToast?.dismiss();
+      queueEditToast = showToast("info", `${message} · ${track.title}`, index >= 0
+        ? { label: t("queue_undo"), run: () => undoQueueAdd(track, place, revision, index) }
+        : null);
     } catch (err) {
       showToast("error", err?.message || RYTM.i18n.t("err_playback"));
+    }
+  }
+
+  // Where an add from this page still sits, or -1 once playback or another edit has moved the queue on.
+  function addedQueueIndex(track, place) {
+    const q = state.snapshot?.queue;
+    const items = q?.items || [];
+    const current = Number.isInteger(q?.current_index) ? q.current_index : -1;
+    const index = place === "next" ? current + 1 : items.length - 1;
+    return index !== current && items[index]?.id === track.id ? index : -1;
+  }
+
+  async function undoQueueAdd(track, place, revision, index) {
+    if (state.snapshot?.queue?.revision !== revision || addedQueueIndex(track, place) !== index) {
+      showToast("info", RYTM.i18n.t("queue_undo_stale"));
+      return;
+    }
+    try {
+      const nextQueue = await RYTM.api.removeQueueIndex(index, revision);
+      if (acceptQueueEdit(nextQueue)) showToast("info", `${RYTM.i18n.t("queue_undo_done")} · ${track.title}`);
+    } catch (err) {
+      reportQueueEditError(err);
     }
   }
 
@@ -7384,10 +7685,17 @@
     menu.className = "account-popover open track-actions-menu";
     menu.setAttribute("role", "menu");
     menu.setAttribute("aria-label", tx("common_more_actions", "More actions", "その他の操作"));
-    menu.innerHTML = `
-      <button class="account-menu-item" type="button" role="menuitem" data-play-next>${escapeHtml(tx("queue_play_next", "Play Next", "次に再生"))}</button>
-      <button class="account-menu-item" type="button" role="menuitem" data-add-to-playlist>${escapeHtml(tx("queue_add_to_playlist", "Add to Playlist…", "プレイリストに追加…"))}</button>`;
-    menu.style.cssText = "position:fixed;top:0;left:0;right:auto;width:min(220px,calc(100vw - 16px));z-index:75";
+    const t = RYTM.i18n.t;
+    const outlook = queueOutlook();
+    // Both queue placements sit side by side, each saying where the track lands.
+    const actions = [
+      { id: "next", icon: RYTM.rowIcons.playNext, label: t("queue_play_next"), hint: t(outlook.current >= 0 ? "queue_hint_next" : "queue_hint_next_idle"), run: () => addTrackToQueue(track, "next") },
+      { id: "end", icon: RYTM.rowIcons.add, label: t("track_add_queue_title"), hint: t(outlook.shuffle ? "queue_hint_end_shuffle" : "queue_hint_end"), run: () => addTrackToQueue(track, "end") },
+      { id: "playlist", icon: RYTM.rowIcons.playlistAdd, label: tx("queue_add_to_playlist", "Add to Playlist…", "プレイリストに追加…"), hint: "", run: () => openPlaylistPicker(track, trigger) }
+    ];
+    menu.innerHTML = actions.map(({ id, icon, label, hint }) => `
+      <button class="account-menu-item" type="button" role="menuitem" data-track-act="${id}">${icon}<span class="track-menu-text"><span>${escapeHtml(label)}</span> ${hint ? `<span class="track-menu-hint">${escapeHtml(hint)}</span>` : ""}</span></button>`).join("");
+    menu.style.cssText = "position:fixed;top:0;left:0;right:auto;width:min(248px,calc(100vw - 16px));z-index:75";
     document.body.appendChild(menu);
     const rect = trigger.getBoundingClientRect();
     menu.style.top = `${Math.max(8, Math.min(innerHeight - menu.offsetHeight - 8, rect.bottom + 4))}px`;
@@ -7414,22 +7722,22 @@
         e.preventDefault();
         e.stopPropagation();
         closeTrackMenu?.(true);
-      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
         e.preventDefault();
-        items.find((item) => item !== document.activeElement)?.focus();
+        e.stopPropagation();
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        const last = items.length - 1;
+        const to = e.key === "Home" ? 0 : (e.key === "End" ? last : (items.indexOf(document.activeElement) + step + items.length) % items.length);
+        items[to].focus();
       }
     });
     menu.addEventListener("focusout", (e) => {
       if (e.relatedTarget && !menu.contains(e.relatedTarget)) closeTrackMenu?.();
     });
-    items[0].addEventListener("click", () => {
+    items.forEach((item, index) => item.addEventListener("click", () => {
       closeTrackMenu?.(true);
-      playNextTrack(track);
-    });
-    items[1].addEventListener("click", () => {
-      closeTrackMenu?.(true);
-      openPlaylistPicker(track, trigger);
-    });
+      actions[index].run();
+    }));
     items[0].focus();
   }
 
@@ -7439,7 +7747,7 @@
     return `
       <div class="media-card ${isNow ? "playing" : ""}" data-track-id="${escapeAttr(tr.id)}">
         <div class="media-thumb-wrap">
-          <img class="media-thumb" src="${escapeAttr(tr.thumbnail_url)}" alt="">
+          <img class="media-thumb" src="${escapeAttr(mediaCover(tr))}" alt="">
           ${tr.is_cached ? `<span class="thumb-badge">${escapeHtml(RYTM.i18n.t("track_cached"))}</span>` : ""}
           <button class="thumb-like-fab ${liked ? "active" : ""}" data-row-like="${escapeAttr(tr.id)}" type="button" title="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-label="${escapeAttr(tx("common_like", "Like", "高評価"))}" aria-pressed="${liked ? "true" : "false"}">${RYTM.rowIcons.like}</button>
           <span class="thumb-play-fab" aria-hidden="true">▶</span>
@@ -7456,7 +7764,7 @@
   function trackRowHtml(tr, idx, { removeFromPlaylistId = null, rankBadge = null } = {}) {
     const isNow = state.snapshot?.current_track?.id === tr.id;
     const liked = Boolean(tr.is_liked || isTrackLiked(tr.id));
-    const thumbUrl = tr.thumbnail_url || (/^[A-Za-z0-9_-]{11}$/.test(tr.id || "") ? `https://i.ytimg.com/vi/${tr.id}/mqdefault.jpg` : "");
+    const thumbUrl = tr.thumbnail_url || (/^[A-Za-z0-9_-]{11}$/.test(tr.id || "") ? `https://i.ytimg.com/vi/${tr.id}/mqdefault.jpg` : mediaCover(tr));
     return `
       <div class="track-row ${isNow ? "playing" : ""}" data-row-track="${escapeAttr(tr.id)}">
         <span class="track-row-idx">${String(idx + 1).padStart(2, "0")}</span>
@@ -7756,20 +8064,9 @@
     container.querySelectorAll("[data-row-track] [data-row-queue]").forEach((btn) => {
       if (btn.dataset.queueBound === "1") return;
       btn.dataset.queueBound = "1";
-      btn.addEventListener("click", async (e) => {
+      btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        const tr = map.get(btn.dataset.rowQueue);
-        if (!tr) return;
-        try {
-          const nextQueue = await RYTM.api.updateQueue({ tracks: [tr] });
-          if (nextQueue && state.snapshot) {
-            state.snapshot.queue = nextQueue;
-            syncQueueUI();
-            showToast("info", queuedMessage(tr));
-          }
-        } catch (err) {
-          showToast("error", err?.message || RYTM.i18n.t("err_playback"));
-        }
+        addTrackToQueue(map.get(btn.dataset.rowQueue), "end");
       });
     });
   }
@@ -8126,9 +8423,10 @@
     document.getElementById("dockStageBtn")?.addEventListener("click", () => navigateView("stage"));
     document.getElementById("dockEqBtn")?.addEventListener("click", () => navigateView("eq"));
     document.getElementById("dockQueueBtn")?.addEventListener("click", toggleQueueDrawer);
+    document.getElementById("dockQueueBtn")?.setAttribute("aria-keyshortcuts", "Q");
     const drawer = document.getElementById("queueDrawer");
     if (drawer && !document.getElementById("queueBackdrop")) {
-      drawer.insertAdjacentHTML("beforebegin", '<div id="queueBackdrop" class="queue-backdrop" style="position:fixed;inset:var(--titlebar-h) 0 var(--dock-h);z-index:29;background:#0005" hidden></div>');
+      drawer.insertAdjacentHTML("beforebegin", '<div id="queueBackdrop" class="queue-backdrop" hidden></div>');
     }
     document.getElementById("queueBackdrop")?.addEventListener("click", () => setQueueDrawer(false));
     window.addEventListener("resize", syncQueueLayout);
@@ -8136,19 +8434,7 @@
     document.getElementById("queueSearchInput")?.addEventListener("input", filterQueueRows);
     document.getElementById("queueClearBtn")?.addEventListener("click", () => clearQueueAction());
 
-    document.getElementById("dockShuffleBtn")?.addEventListener("click", async () => {
-      const q = state.snapshot?.queue || { items: [], shuffle: false };
-      try {
-        const next = await RYTM.api.updateQueue({ tracks: [], shuffle: !q.shuffle });
-        if (next && state.snapshot) {
-          state.snapshot.queue = next;
-          syncDockUI();
-          syncQueueUI();
-        }
-      } catch (err) {
-        showToast("error", err?.message || RYTM.i18n.t("err_playback"));
-      }
-    });
+    document.getElementById("dockShuffleBtn")?.addEventListener("click", toggleShuffle);
 
     document.getElementById("dockRepeatBtn")?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -8227,6 +8513,13 @@
       }
 
       if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!e.defaultPrevented && !typing && !e.repeat && state.axis === "music" && state.view === "stage"
+            && RYTM.lyrics?.follow === "reading" && !state.queueOpen && !state.repeatPopoverOpen
+            && !state.sleepPopoverOpen && !state.accountMenuOpen && !state.homeHeroMenuOpen && !RYTM.commandPalette.isOpen()) {
+          e.preventDefault();
+          RYTM.lyrics.returnToCurrent();
+          return;
+        }
         closeThemeStudio({ restoreCommitted: true });
         setSleepPopoverOpen(false);
         setRepeatPopoverOpen(false);
@@ -8311,6 +8604,11 @@
         return;
       }
 
+      if (e.shiftKey && (lower === "n" || lower === "p")) {
+        e.preventDefault();
+        if (!e.repeat) movePlayback(lower === "n" ? "next" : "prev");
+        return;
+      }
       const inSlider = Boolean(
         e.target?.closest?.('input[type="range"], [role="slider"]')
         || document.activeElement?.matches?.('input[type="range"], [role="slider"]')
@@ -8377,7 +8675,11 @@
     drawer.setAttribute("aria-hidden", String(!state.queueOpen));
     trigger?.classList.toggle("active", state.queueOpen);
     trigger?.setAttribute("aria-expanded", String(state.queueOpen));
-    if (state.queueOpen) document.getElementById("queueCloseBtn")?.focus();
+    if (state.queueOpen) {
+      document.getElementById("queueCloseBtn")?.focus();
+      syncQueueClock();
+      revealCurrentQueueRow();
+    }
   }
 
   function syncQueueLayout() {

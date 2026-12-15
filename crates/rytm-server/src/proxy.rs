@@ -315,6 +315,37 @@ async fn stream_media(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
 
+    if id.starts_with("local:") {
+        let missing = || BackendError::not_found("local audio is not available");
+        if is_video {
+            return Err(missing());
+        }
+        let path = state
+            .backend
+            .get_cached_audio_path(id.to_owned())
+            .await
+            .ok_or_else(missing)?;
+        let meta = tokio::fs::metadata(&path).await.map_err(|_| missing())?;
+        if !meta.is_file() {
+            return Err(missing());
+        }
+        let mut response = serve_file_range(
+            &path,
+            meta.len(),
+            &mime_for_path(&path),
+            range_header.as_deref(),
+        )
+        .await?;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return Ok(response);
+    }
+
     // 1. In-memory video primer hit: hovered/prefetched videos start from
     //    bytes already resident in localhost RAM.
     if is_video {

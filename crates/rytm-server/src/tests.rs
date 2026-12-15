@@ -157,6 +157,7 @@ async fn health_200_with_header_token() {
     assert_eq!(body["youtube_axis_enabled"], true);
     assert_eq!(body["axis"], "music");
     assert_eq!(body["audio_engine"], "rust-cpal-symphonia");
+    assert_eq!(body["can_switch_audio_engine"], false);
 }
 
 #[tokio::test]
@@ -909,6 +910,28 @@ async fn spawn_upstream() -> u16 {
     port
 }
 
+#[tokio::test]
+async fn browser_audio_local_ids_never_leave_the_player_and_are_not_cached_by_the_browser() {
+    let dir = test_cache_dir("local-browser");
+    let mock = Arc::new(MockBackend::new(&dir));
+    let app = app_with(mock.clone());
+    let url = "/api/stream/audio/local%3Aabc";
+    let missing = call_full(&app, get_auth(url)).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    mock.store_cached_audio("local:abc".into(), "audio/mp4".into(), b"abcdef".to_vec())
+        .await
+        .unwrap();
+    let partial = call_full(&app, get_auth_range(url, Some("bytes=2-4"))).await;
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(partial.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(partial.headers()[header::CONTENT_RANGE], "bytes 2-4/6");
+    assert_eq!(
+        axum::body::to_bytes(partial.into_body(), 3).await.unwrap(),
+        &b"cde"[..]
+    );
+    cleanup_dir(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_audio_caches_then_serves_local_ranges() {
     let port = spawn_upstream().await;
@@ -1203,6 +1226,14 @@ async fn audio_devices_and_output_switching() {
     let updated = json_body(&bytes);
     assert_eq!(updated["active_device"], "wasapi-dac");
     assert_eq!(updated["exclusive_active"], true);
+
+    let (status, bytes) = call(&app, post_json("/api/audio/retry", &json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json_body(&bytes),
+        updated,
+        "retry must not unpin the current DAC"
+    );
 
     let (status, _) = call(
         &app,
@@ -1962,6 +1993,102 @@ async fn video_primer_streams_and_compacts_at_max_entry_bytes() {
         .expect("primed entry stored");
     assert_eq!(primed.bytes.len(), crate::VIDEO_PRIMER_MAX_ENTRY_BYTES);
     cleanup_dir(&cache_dir);
+}
+
+#[tokio::test]
+async fn a_duplicate_queue_row_is_played_by_position_and_stale_moves_are_rejected() {
+    let app = app();
+    let path = "/api/player/queue";
+    let jump = "/api/player/queue/jump";
+    let tracks = json!([
+        mk_track("one", 1500),
+        mk_track("one", 2500),
+        mk_track("two", 3500)
+    ]);
+    let (status, body) = call(
+        &app,
+        post_json(path, &json!({"tracks":tracks, "play_now":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before = json_body(&body);
+    let revision = before["revision"].as_u64().unwrap();
+    let play_second = json!({"index":1, "revision":revision});
+    let (status, body) = call(&app, post_json(jump, &play_second)).await;
+    assert_eq!(status, StatusCode::OK);
+    let started = json_body(&body);
+    assert_eq!(started["queue"]["current_index"], 1);
+    assert_eq!(started["current_track"]["duration_ms"], 2500);
+    let shift = json!({"from_index":1, "to_index":2, "revision":revision});
+    let (status, body) = call(&app, put_json(path, &shift)).await;
+    assert_eq!(status, StatusCode::OK);
+    let moved = json_body(&body);
+    assert_eq!(moved["current_index"], 2);
+    for req in [post_json(jump, &play_second), put_json(path, &shift)] {
+        let (status, body) = call(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&body)["error"], "bad request: queue_changed");
+    }
+    let (_, body) = call(&app, get_auth(path)).await;
+    assert_eq!(json_body(&body), moved);
+    let (status, body) = call(&app, post_json(jump, &json!({"index":0}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["queue"]["current_index"], 0);
+}
+
+#[tokio::test]
+async fn queue_removal_undo_is_one_shot_and_rejects_stale_indices() {
+    let app = app();
+    let path = "/api/player/queue";
+    let undo = "/api/player/queue/undo";
+    let tracks = json!([
+        mk_track("one", 1500),
+        mk_track("one", 2500),
+        mk_track("two", 3500)
+    ]);
+    let (status, body) = call(
+        &app,
+        post_json(
+            path,
+            &json!({
+                "tracks": tracks,
+                "play_now": true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before = json_body(&body);
+    let revision = before["revision"].as_u64().unwrap();
+    let remove = format!("{path}/1?revision={revision}");
+    let (status, body) = call(&app, delete_auth(&remove)).await;
+    assert_eq!(status, StatusCode::OK);
+    let after = json_body(&body);
+    assert_eq!(after["items"][1]["id"], "two");
+    assert_eq!(after["revision"], revision + 1);
+    assert_eq!(
+        call(&app, delete_auth(&remove)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let request = json!({"revision": after["revision"]});
+    let (status, body) = call(&app, post_json(undo, &request)).await;
+    assert_eq!(status, StatusCode::OK);
+    let restored = json_body(&body);
+    assert_eq!(restored["items"], before["items"]);
+    assert_eq!(restored["current_index"], 0);
+    assert_eq!(
+        call(&app, post_json(undo, &request)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, bytes) = call(&app, delete_auth("/api/player/queue/1")).await;
+    let stale = json!({"revision": json_body(&bytes)["revision"]});
+    call(&app, delete_auth(path)).await;
+    assert_eq!(
+        call(&app, post_json(undo, &stale)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, bytes) = call(&app, get_auth(path)).await;
+    assert_eq!(json_body(&bytes)["items"], json!([]));
 }
 
 #[tokio::test]

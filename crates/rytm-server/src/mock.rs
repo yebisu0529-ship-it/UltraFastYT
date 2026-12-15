@@ -170,6 +170,8 @@ fn default_mock_devices() -> Vec<AudioDeviceInfo> {
             supports_exclusive: false,
             device_kind: "system".to_string(),
             interface_kind: "wasapi".to_string(),
+            mix_rate_hz: 48_000,
+            mix_channels: 2,
         },
         AudioDeviceInfo {
             id: "wasapi-dac".to_string(),
@@ -179,6 +181,8 @@ fn default_mock_devices() -> Vec<AudioDeviceInfo> {
             supports_exclusive: true,
             device_kind: "dac".to_string(),
             interface_kind: "usb".to_string(),
+            mix_rate_hz: 48_000,
+            mix_channels: 2,
         },
     ]
 }
@@ -1806,6 +1810,8 @@ impl RytmBackend for MockBackend {
                 inner.config.wasapi_exclusive = exclusive;
                 inner.player.snapshot.output_device = Some(chosen.id.clone());
                 inner.player.snapshot.wasapi_exclusive_active = exclusive_active;
+                inner.player.snapshot.output_revision =
+                    inner.player.snapshot.output_revision.wrapping_add(1);
                 let snapshot = inner.sync_snapshot();
                 Ok::<_, BackendError>((
                     AudioOutputState {
@@ -1880,9 +1886,16 @@ impl RytmBackend for MockBackend {
         })
     }
 
-    fn play_queue_index(&self, index: usize) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
+    fn play_queue_index_at(
+        &self,
+        index: usize,
+        revision: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
             let snapshot = self.with_inner(|inner| -> BackendResult<PlaybackSnapshot> {
+                if revision.is_some_and(|r| r != inner.player.snapshot.queue.revision) {
+                    return Err(BackendError::bad_request("queue_changed"));
+                }
                 let Some(track) = inner.player.jump_to_index(index) else {
                     return Err(BackendError::bad_request(format!(
                         "queue index {index} out of bounds"
@@ -2013,13 +2026,17 @@ impl RytmBackend for MockBackend {
         })
     }
 
-    fn reorder_queue(
+    fn reorder_queue_at(
         &self,
         from_index: usize,
         to_index: usize,
+        revision: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
             let result = self.with_inner(|inner| {
+                if revision.is_some_and(|r| r != inner.player.snapshot.queue.revision) {
+                    return Err(BackendError::bad_request("queue_changed"));
+                }
                 apply_reorder(inner, from_index, to_index)?;
                 Ok(inner.snapshot.clone())
             });
@@ -2033,9 +2050,16 @@ impl RytmBackend for MockBackend {
         })
     }
 
-    fn remove_queue_item(&self, index: usize) -> BoxedFut<'_, BackendResult<QueueState>> {
+    fn remove_queue_item_at(
+        &self,
+        index: usize,
+        revision: Option<u64>,
+    ) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
             let result = self.with_inner(|inner| {
+                if revision.is_some_and(|r| r != inner.player.snapshot.queue.revision) {
+                    return Err(BackendError::bad_request("queue_changed"));
+                }
                 apply_remove(inner, index)?;
                 Ok(inner.snapshot.clone())
             });
@@ -2046,6 +2070,20 @@ impl RytmBackend for MockBackend {
                 }
                 Err(err) => Err(err),
             }
+        })
+    }
+
+    fn undo_queue_removal(&self, revision: u64) -> BoxedFut<'_, BackendResult<QueueState>> {
+        Box::pin(async move {
+            let snapshot = self.with_inner(|inner| {
+                if !inner.player.undo_queue_removal(revision) {
+                    return Err(BackendError::bad_request("queue_changed"));
+                }
+                inner.sync_snapshot();
+                Ok(inner.snapshot.clone())
+            })?;
+            self.emit_state(&snapshot);
+            Ok(snapshot.queue)
         })
     }
 

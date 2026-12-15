@@ -39,6 +39,7 @@ function createPage() {
   const rytm = sandbox.RYTM;
   Object.assign(rytm, {
     api: {},
+    svgArt: (a, b) => "art-" + a + b,
     commandPalette: { isOpen: () => false, close() {}, toggle() { records.palette = (records.palette || 0) + 1; } },
     miniPlayer: { toggle() { records.mini++; } }
   });
@@ -51,7 +52,7 @@ function createPage() {
   });
   run("js/app.js", (source) => source.replace(
     'document.addEventListener("DOMContentLoaded", boot);',
-    "window.testApp = { wireGlobalEvents, state, normalizeGlassMode, syncQueueUI, trackRowHtml, trackCardHtml, activateHomeLead, updateHomeHero };"
+    "window.testApp = { wireGlobalEvents, state, normalizeGlassMode, syncQueueUI, trackRowHtml, trackCardHtml, activateHomeLead, updateHomeHero, scheduleAudioRetry, browserAudio, syncAudioElement };"
   ));
   const { wireGlobalEvents, state, normalizeGlassMode } = sandbox.testApp;
   const makeElement = (id, tagName = "DIV") => {
@@ -84,6 +85,51 @@ function createPage() {
     setModal: (open) => { modal = open; }
   };
 }
+
+test("local decoder failures stop once, and reopening the same file starts a new session", async () => {
+  const { sandbox, document, makeElement, rytm } = createPage();
+  const { scheduleAudioRetry, browserAudio, syncAudioElement } = sandbox.testApp;
+  const audio = makeElement("fallbackAudio", "AUDIO");
+  const stack = makeElement("toastStack");
+  const banners = [];
+  let paused = 0;
+  Object.assign(audio, { error: { code: 4 }, paused: true, pause() {}, hasAttribute: () => false, getAttribute: () => null });
+  document.body.classList.remove = () => {};
+  document.createElement = () => ({ setAttribute() {}, querySelector: () => ({ addEventListener() {} }) });
+  stack.querySelector = () => null;
+  stack.appendChild = (node) => banners.push(node.innerHTML);
+  sandbox.setTimeout = () => 1;
+  sandbox.clearTimeout = () => {};
+  rytm.api.normalizeAxis = (v) => v;
+  rytm.api.pause = async () => { paused++; };
+  const external = { id: "abcdefghijk", audio, intended: true, attempts: 0 };
+  scheduleAudioRetry(external);
+  assert.equal(external.attempts, 1);
+  const local = browserAudio.session = { id: "local:ab9", audio, intended: true, attempts: 0, epoch: 2 };
+  scheduleAudioRetry(local);
+  scheduleAudioRetry(local);
+  await settle();
+  assert.equal(local.attempts, 0);
+  assert.equal(paused, 1);
+  assert.ok(banners.at(-1).includes(rytm.i18n.t("playback_local_error")));
+  assert.match(banners.at(-1), /file|ファイル/i);
+  const snap = { audio_engine: "browser-html5", current_track: { id: local.id }, axis: "music", status: "playing", sync_epoch: 2 };
+  syncAudioElement(snap);
+  assert.ok(browserAudio.session === local);
+  syncAudioElement({ ...snap, sync_epoch: 3 });
+  assert.ok(browserAudio.session !== local);
+  assert.equal(browserAudio.session.intended, true);
+
+  const preloaded = browserAudio.session;
+  preloaded.intended = false;
+  preloaded.failed = false;
+  audio.error = { code: 4 };
+  syncAudioElement({ ...snap, sync_epoch: 3, status: "stopped" });
+  assert.ok(browserAudio.session === preloaded);
+  syncAudioElement({ ...snap, sync_epoch: 4 });
+  assert.ok(browserAudio.session !== preloaded);
+  assert.equal(browserAudio.session.intended, true);
+});
 
 test("late sync frames cannot undo a paused snapshot or a seek, even with the same video ID", () => {
   const { rytm } = createPage();
@@ -133,6 +179,48 @@ test("the palette shortcut accepts Ctrl or Command without consuming other short
   assert.equal(page.records.palette, 2);
 });
 
+test("Escape follows the current lyric after scrolling without stealing input or closing two layers", () => {
+  const page = createPage();
+  const { state, rytm, key } = page;
+  Object.assign(state, { axis: "music", view: "stage" });
+  let returns = 0;
+  rytm.lyrics = { follow: "reading", returnToCurrent() { returns++; } };
+  page.makeElement("queueDrawer");
+  page.makeElement("queueSearchInput", "INPUT");
+  page.makeElement("queueBackdrop");
+  page.makeElement("queueCloseBtn");
+  page.wireGlobalEvents();
+  key("Escape", { isComposing: true });
+  key("Escape", { repeat: true });
+  state.queueOpen = true;
+  key("Escape");
+  assert.equal(state.queueOpen, false);
+  key("Escape", { defaultPrevented: true });
+  page.setModal(true);
+  key("Escape");
+  page.setModal(false);
+  state.view = "home";
+  key("Escape");
+  state.view = "stage";
+  assert.equal(returns, 0);
+  assert.equal(key("Escape"), true);
+  assert.equal(returns, 1);
+});
+
+test("queue and cards show artwork even for a local track without a cover", () => {
+  const page = createPage();
+  const list = page.makeElement("queueList");
+  list.querySelectorAll = () => [];
+  const track = { id: "local:123", title: "Rain", artist: "Sky", thumbnail_url: "" };
+  page.state.snapshot = { queue: { items: [track], current_index: 0 } };
+  const { syncQueueUI, trackRowHtml, trackCardHtml } = page.sandbox.testApp;
+  syncQueueUI();
+  for (const html of [list.innerHTML, trackRowHtml(track, 0), trackCardHtml(track)]) {
+    assert.match(html, /src="art-#[^"]+"/);
+  }
+  assert.match(trackCardHtml({ ...track, thumbnail_url: "real.jpg" }), /src="real.jpg"/);
+});
+
 test("queue, track and playlist controls use named buttons with decorative vector icons", () => {
   const page = createPage();
   const list = page.makeElement("queueList");
@@ -174,6 +262,28 @@ test("Cinema Ctrl+Shift+L reaches Talk once outside text fields, IME and dialogs
   page.makeElement("entry", "INPUT").focus();
   page.key("L", shortcut);
   assert.equal(page.records.translate, 2);
+});
+
+test("Shift+P and Shift+N skip one song in Music and leave typing and Cinema alone", async () => {
+  const page = createPage();
+  page.wireGlobalEvents();
+  const calls = [];
+  page.rytm.api.prev = async () => { calls.push("prev"); };
+  page.rytm.api.next = async () => { calls.push("next"); };
+  const shift = { shiftKey: true };
+  assert.equal(page.key("P", shift), true);
+  assert.equal(page.key("N", shift), true);
+  page.key("N", { ...shift, repeat: true });
+  assert.equal(page.key("p"), false);
+  assert.equal(page.key("N", { ...shift, ctrlKey: true }), false);
+  assert.equal(page.key("P", { ...shift, isComposing: true }), false);
+  page.makeElement("typed", "INPUT").focus();
+  assert.equal(page.key("N", shift), false);
+  page.document.activeElement.blur();
+  page.state.axis = "youtube";
+  page.key("N", shift);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ["prev", "next"]);
 });
 
 test("Music F enters and exits fullscreen, while Shift+F opens Mini", () => {

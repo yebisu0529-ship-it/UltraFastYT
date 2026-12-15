@@ -38,6 +38,7 @@ pub struct ExclusiveStreamHandle {
     inner: Option<win_impl::ExclusiveHandleInner>,
     #[cfg(windows)]
     buffer_frames: u32,
+    pub(crate) device_id: Option<String>,
 }
 
 impl ExclusiveStreamHandle {
@@ -697,8 +698,18 @@ mod win_impl {
                 }
                 let _stream_guard = StreamStopGuard(&client);
 
+                let device_id = unsafe { device.GetId() }
+                    .ok()
+                    .map(pwstr_to_string_and_free)
+                    .filter(|id| !id.is_empty());
                 if tx
-                    .send(Ok((rate, fmt, buffer_frames, Arc::clone(&event))))
+                    .send(Ok((
+                        rate,
+                        fmt,
+                        buffer_frames,
+                        Arc::clone(&event),
+                        device_id,
+                    )))
                     .is_err()
                 {
                     return;
@@ -779,7 +790,7 @@ mod win_impl {
             })
             .map_err(|e| AudioError::OutputStream(format!("spawn exclusive render thread: {e}")))?;
 
-        let (rate, fmt, buffer_frames, wake_event) =
+        let (rate, fmt, buffer_frames, wake_event, device_id) =
             wait_for_stream_start(rx, &stop, DRIVER_TIMEOUT)?;
         Ok((
             rate,
@@ -793,11 +804,12 @@ mod win_impl {
                     finished,
                 }),
                 buffer_frames,
+                device_id,
             },
         ))
     }
 
-    type StreamReady = (u32, ExclusiveFormat, u32, Arc<OwnedEvent>);
+    type StreamReady = (u32, ExclusiveFormat, u32, Arc<OwnedEvent>, Option<String>);
 
     fn wait_for_stream_start(
         ready: mpsc::Receiver<Result<StreamReady, AudioError>>,

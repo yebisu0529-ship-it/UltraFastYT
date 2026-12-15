@@ -75,7 +75,7 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
     }
     for shortcut in crate::app::SHORTCUTS {
         let row = match shortcut.keys {
-            "L" | "Shift+M" if video => continue,
+            "L" | "Shift+M" | "Shift+P" | "Shift+N" if video => continue,
             "V" if !store.config.youtube_axis_enabled || video => continue,
             "Space" => (
                 store.t("Play / pause", "再生・一時停止"),
@@ -89,6 +89,10 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
         };
         rows.push(row);
     }
+    rows.push((
+        store.t("Filter search results", "検索結果の絞り込みを切替"),
+        "Ctrl+Tab / Ctrl+Shift+Tab",
+    ));
     rows.push((store.t("Find in queue", "キュー内を検索"), "Ctrl+F"));
     rows.push((
         store.t("Cycle glass mode", "ガラスモード切替"),

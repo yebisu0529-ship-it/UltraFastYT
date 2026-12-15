@@ -757,6 +757,7 @@ pub(crate) fn render_with_visualizer(
     let y_c = 14.0 + s * 0.5;
 
     let queue = &app.store.playback.queue;
+    let queue_revision = queue.revision;
     let current_track = app.store.playback.current_track.as_ref();
     let current_idx = resolve_current_queue_index(queue, current_track);
     let prev_track_id = app.store.playback.prev_track_id.as_deref();
@@ -1607,7 +1608,7 @@ pub(crate) fn render_with_visualizer(
                     cx.notify();
                     let err_entity = state_for_err.clone();
                     app.playback_with_err(
-                        PlaybackCommand::JumpQueue(target_idx),
+                        PlaybackCommand::JumpQueue(target_idx, queue_revision),
                         move |_app, cx| {
                             err_entity.update(cx, |st, _| {
                                 st.pending_jump = None;
@@ -1755,7 +1756,7 @@ pub(crate) fn render_with_visualizer(
                             cx.notify();
                             let err_entity = state_prev_err.clone();
                             app.playback_with_err(
-                                PlaybackCommand::JumpQueue(target),
+                                PlaybackCommand::JumpQueue(target, queue_revision),
                                 move |_app, cx| {
                                     err_entity.update(cx, |st, _| {
                                         st.pending_jump = None;
@@ -1793,7 +1794,7 @@ pub(crate) fn render_with_visualizer(
                             cx.notify();
                             let err_entity = state_next_err.clone();
                             app.playback_with_err(
-                                PlaybackCommand::JumpQueue(target),
+                                PlaybackCommand::JumpQueue(target, queue_revision),
                                 move |_app, cx| {
                                     err_entity.update(cx, |st, _| {
                                         st.pending_jump = None;
@@ -1872,6 +1873,7 @@ mod tests {
         shuffle: bool,
     ) -> QueueState {
         QueueState {
+            revision: 0,
             items: (0..count).map(|i| sample_track(&format!("t{i}"))).collect(),
             current_index,
             shuffle,
@@ -2282,6 +2284,7 @@ mod tests {
     fn repeat_one_with_duplicate_track_ids_uses_positional_neighbors_in_linear_and_ghosts_in_shuffle()
      {
         let dup_queue = |shuffle: bool| QueueState {
+            revision: 0,
             items: vec![
                 sample_track("t0"),
                 sample_track("dup"),

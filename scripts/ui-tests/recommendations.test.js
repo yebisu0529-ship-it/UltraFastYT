@@ -144,7 +144,7 @@ class El {
 
 const press = (el, extra = {}) => el.dispatch("click", { target: el, currentTarget: el, detail: 1, preventDefault() {}, stopPropagation() {}, ...extra });
 
-async function openPage({ server = createServer(), locale = "ja", storage = {} } = {}) {
+async function openPage({ server = createServer(), locale = "ja", storage = {}, health = {} } = {}) {
   const registry = new Map();
   const apiListeners = new Map();
   const windowListeners = new Map();
@@ -196,7 +196,7 @@ async function openPage({ server = createServer(), locale = "ja", storage = {} }
     bootstrap: { axis: "music" },
     normalizeAxis: (axis) => (axis === "youtube" || axis === "you_tube" ? "youtube" : "music"),
     on: (event, handler) => apiListeners.set(event, handler),
-    init: async () => ({ health: {} }),
+    init: async () => ({ health }),
     request: server.request,
     seek: async () => null,
     getSettings: async () => ({ locale }),
@@ -217,6 +217,7 @@ async function openPage({ server = createServer(), locale = "ja", storage = {} }
     svgArt: () => "placeholder"
   });
   run("js/discover.js");
+  run("js/audio-output.js");
   run("js/app.js", (source) => source.replace('document.addEventListener("DOMContentLoaded", boot);', "window.testBoot = boot;"));
   await sandbox.testBoot();
   await settle(8);
@@ -458,6 +459,17 @@ test("synthesized clicks cannot hide or restore recommendations", async () => {
   assert.deepEqual(page.server.saves(), []);
   assert.deepEqual(page.shown(), ids(A, C, D));
   assert.equal(page.server.count("POST", "/api/player/play"), 0);
+});
+
+test("Settings only offers engine choices when the running player can switch", async () => {
+  for (const canSwitch of [false, true]) {
+    const page = await openPage({ health: { can_switch_audio_engine: canSwitch } });
+    page.rytm.app.openSettingsModal();
+    const markup = page.doc.getElementById("settingsBody").innerHTML;
+    assert.equal(markup.includes('id="cfgEngine"'), canSwitch);
+    assert.equal(markup.includes('id="cfgVideoSyncNativeAudio"'), canSwitch);
+    assert.ok(markup.includes('id="cfgOutputName"'));
+  }
 });
 
 test("Settings offers a retry when the list cannot be read", async () => {

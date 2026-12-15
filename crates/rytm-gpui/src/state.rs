@@ -82,25 +82,7 @@ pub enum CopilotTab {
     Connection,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum VisualizerMode {
-    #[default]
-    Aurora,
-    NeonBar,
-    Radial,
-    Prism,
-    Off,
-}
-
-impl VisualizerMode {
-    pub const ALL: [Self; 5] = [
-        Self::Aurora,
-        Self::NeonBar,
-        Self::Radial,
-        Self::Prism,
-        Self::Off,
-    ];
-}
+pub use rytm_core::{LyricsDisplayMode, VisualizerMode};
 
 #[derive(Debug, Clone)]
 pub struct AiUiMessage {
@@ -240,13 +222,6 @@ impl LyricsOffsetState {
         }
         None
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LyricsDisplayMode {
-    #[default]
-    Calm,
-    Kinetic,
 }
 
 const WAVEFORM_BUCKET_MS: u64 = 250;
@@ -725,6 +700,7 @@ pub struct AppStore {
     pub focus_mode: bool,
     pub locale: Locale,
     pub visualizer_mode: VisualizerMode,
+    saving_stage: Option<rytm_core::StagePreferences>,
     pub playback: PlaybackSnapshot,
     pub config: AppConfig,
     pub account: AccountStatus,
@@ -876,7 +852,8 @@ impl AppStore {
             fullscreen: false,
             focus_mode: false,
             locale: Locale::resolve(&config.locale),
-            visualizer_mode: VisualizerMode::Aurora,
+            visualizer_mode: config.stage.visualizer,
+            saving_stage: None,
             playback: PlaybackSnapshot {
                 axis: cfg.initial_axis,
                 ..Default::default()
@@ -900,9 +877,9 @@ impl AppStore {
             waveform_runtime: WaveformRuntime::default(),
             lyrics: None,
             lyrics_offset: LyricsOffsetState::default(),
-            lyrics_font_scale: 1.0,
-            lyrics_display_mode: LyricsDisplayMode::Calm,
-            focus_lyrics_display_mode: LyricsDisplayMode::Kinetic,
+            lyrics_font_scale: config.stage.font_scale,
+            lyrics_display_mode: config.stage.lyrics,
+            focus_lyrics_display_mode: config.stage.focus_lyrics,
             stage_queue_open: true,
             spectrum_peaks: [0.0; 64],
             spectrum_smooth: [0.0; 64],
@@ -1561,6 +1538,9 @@ impl AppStore {
         }
         self.waveform_frame.fx_mode = config.waveform_fx_mode;
         self.config = config;
+        if self.saving_stage.is_none() {
+            self.restore_stage();
+        }
     }
 
     pub(crate) fn apply_auth_change(&mut self, account: AccountStatus) {
@@ -1692,6 +1672,42 @@ impl AppStore {
     pub fn reset_clock(&mut self, position_ms: u64) {
         self.clock_anchor_ms = position_ms;
         self.clock_anchor_at = Instant::now();
+    }
+
+    fn restore_stage(&mut self) {
+        let stage = self.config.stage;
+        self.visualizer_mode = stage.visualizer;
+        self.lyrics_display_mode = stage.lyrics;
+        self.focus_lyrics_display_mode = stage.focus_lyrics;
+        self.lyrics_font_scale = stage.font_scale;
+    }
+
+    fn stage_preferences(&self) -> rytm_core::StagePreferences {
+        rytm_core::StagePreferences {
+            visualizer: self.visualizer_mode,
+            lyrics: self.lyrics_display_mode,
+            focus_lyrics: self.focus_lyrics_display_mode,
+            font_scale: self.lyrics_font_scale,
+        }
+    }
+
+    pub(crate) fn begin_stage_write(&mut self) -> Option<rytm_core::StagePreferences> {
+        let desired = self.stage_preferences();
+        if self.saving_stage.is_some() || desired == self.config.stage {
+            return None;
+        }
+        self.saving_stage = Some(desired);
+        Some(desired)
+    }
+
+    pub(crate) fn finish_stage_write(&mut self, saved: Option<rytm_core::StagePreferences>) {
+        let submitted = self.saving_stage.take();
+        if let Some(saved) = saved {
+            self.config.stage = saved;
+        }
+        if submitted == Some(self.stage_preferences()) {
+            self.restore_stage();
+        }
     }
 
     pub fn active_lyrics_display_mode(&self) -> LyricsDisplayMode {
@@ -1954,7 +1970,7 @@ pub enum PlaybackCommand {
     Pause,
     Next,
     Previous,
-    JumpQueue(usize),
+    JumpQueue(usize, u64),
     Seek(u64),
     SeekBy(i64),
     VolumeBy(f32),
@@ -1973,7 +1989,9 @@ impl PlaybackCommand {
             Self::Pause => backend.pause().await,
             Self::Next => backend.next().await,
             Self::Previous => backend.prev().await,
-            Self::JumpQueue(index) => backend.play_queue_index(index).await,
+            Self::JumpQueue(index, revision) => {
+                backend.play_queue_index_at(index, Some(revision)).await
+            }
             Self::Seek(position) => backend.seek(position).await,
             Self::SeekBy(delta) => {
                 let state = backend.snapshot().await?;
@@ -2638,6 +2656,41 @@ mod tests {
 
         store.sync_clock_pll(10);
         assert_eq!(store.clock_anchor_ms, 10);
+    }
+
+    #[test]
+    fn stage_preferences_coalesce_while_config_events_arrive() {
+        use super::{LyricsDisplayMode, VisualizerMode};
+
+        let (_rt, mut store) = test_store();
+        assert!(store.begin_stage_write().is_none());
+        store.lyrics_font_scale = 1.125;
+        let first = store.begin_stage_write().unwrap();
+        store.visualizer_mode = VisualizerMode::Prism;
+        store.lyrics_font_scale = 1.25;
+        store.set_active_lyrics_display_mode(LyricsDisplayMode::Kinetic);
+        assert!(store.begin_stage_write().is_none());
+        let mut unrelated = store.config.clone();
+        unrelated.theme = "crimson-studio".into();
+        store.set_config(unrelated);
+        assert_eq!(store.lyrics_font_scale, 1.25);
+
+        store.finish_stage_write(Some(first));
+        let last = store.begin_stage_write().unwrap();
+        assert_eq!(last.font_scale, 1.25);
+        assert_eq!(last.lyrics, LyricsDisplayMode::Kinetic);
+        assert_eq!(last.visualizer, VisualizerMode::Prism);
+        store.finish_stage_write(Some(last));
+        assert!(store.begin_stage_write().is_none());
+        assert_eq!(store.config.theme, "crimson-studio");
+        let (_rt2, mut restored) = test_store();
+        restored.set_config(store.config.clone());
+        assert_eq!(restored.stage_preferences(), last);
+        restored.lyrics_font_scale = 1.5;
+        assert!(restored.begin_stage_write().is_some());
+        restored.finish_stage_write(None);
+        assert_eq!(restored.stage_preferences(), last);
+        assert!(restored.begin_stage_write().is_none());
     }
 
     #[test]

@@ -91,6 +91,9 @@ pub enum RepeatMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct QueueState {
+    /// Changes on structural edits. Older saved queues start at zero.
+    #[serde(default)]
+    pub revision: u64,
     pub items: Vec<Track>,
     pub current_index: Option<usize>,
     pub shuffle: bool,
@@ -302,6 +305,8 @@ pub struct PlaybackSnapshot {
     #[serde(default)]
     pub output_device: Option<String>,
     #[serde(default)]
+    pub output_revision: u64,
+    #[serde(default)]
     pub wasapi_exclusive_active: bool,
 }
 
@@ -397,6 +402,7 @@ impl Default for PlaybackSnapshot {
             sync_epoch: 0,
             audio_media_id: None,
             output_device: None,
+            output_revision: 0,
             wasapi_exclusive_active: false,
         }
     }
@@ -1139,6 +1145,57 @@ pub struct WindowPlacementConfig {
     pub mini_y: Option<f32>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerMode {
+    NeonBar,
+    Radial,
+    Prism,
+    Off,
+    #[default]
+    #[serde(other)]
+    Aurora,
+}
+
+impl VisualizerMode {
+    pub const ALL: [Self; 5] = [
+        Self::Aurora,
+        Self::NeonBar,
+        Self::Radial,
+        Self::Prism,
+        Self::Off,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsDisplayMode {
+    Kinetic,
+    #[default]
+    #[serde(other)]
+    Calm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StagePreferences {
+    pub visualizer: VisualizerMode,
+    pub lyrics: LyricsDisplayMode,
+    pub focus_lyrics: LyricsDisplayMode,
+    pub font_scale: f32,
+}
+
+impl Default for StagePreferences {
+    fn default() -> Self {
+        Self {
+            visualizer: VisualizerMode::Aurora,
+            lyrics: LyricsDisplayMode::Calm,
+            focus_lyrics: LyricsDisplayMode::Kinetic,
+            font_scale: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub locale: String,
@@ -1163,6 +1220,8 @@ pub struct AppConfig {
     pub audio_output_device: Option<String>,
     #[serde(default)]
     pub wasapi_exclusive: bool,
+    #[serde(default = "default_true")]
+    pub bluetooth_music_mode: bool,
     #[serde(default = "default_video_quality")]
     pub video_preferred_quality: String,
     #[serde(default = "default_true")]
@@ -1183,6 +1242,8 @@ pub struct AppConfig {
     pub talk_translate: TalkTranslateConfig,
     #[serde(default)]
     pub waveform_fx_mode: WaveformFxMode,
+    #[serde(default)]
+    pub stage: StagePreferences,
 }
 
 impl Default for AppConfig {
@@ -1212,6 +1273,7 @@ impl Default for AppConfig {
             album_art_adaptive_tint: false,
             audio_output_device: None,
             wasapi_exclusive: false,
+            bluetooth_music_mode: true,
             video_preferred_quality: default_video_quality(),
             video_sync_native_audio: true,
             ui_density: default_ui_density(),
@@ -1222,6 +1284,7 @@ impl Default for AppConfig {
             window_placement: WindowPlacementConfig::default(),
             talk_translate: TalkTranslateConfig::default(),
             waveform_fx_mode: WaveformFxMode::Dynamic,
+            stage: StagePreferences::default(),
         }
     }
 }
@@ -1704,6 +1767,7 @@ mod tests {
                 overall_tier: "enhanced".to_string(),
                 source_summary: "Opus 251".to_string(),
                 output_summary: "WASAPI Shared 48 kHz".to_string(),
+                output: None,
                 stages: vec![SignalStage {
                     name: "Decoder".to_string(),
                     detail: "Symphonia Opus".to_string(),
@@ -1749,6 +1813,7 @@ mod tests {
             "sync_epoch",
             "audio_media_id",
             "output_device",
+            "output_revision",
             "wasapi_exclusive_active",
         ] {
             obj.remove(key);

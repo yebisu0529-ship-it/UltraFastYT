@@ -1,10 +1,10 @@
 use std::{sync::Arc, time::Instant};
 
 use gpui::{
-    Background, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior, Hsla,
+    App, Background, Bounds, Context, Corners, DispatchPhase, FontWeight, HitboxBehavior, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, PaintQuad,
-    ParentElement, Pixels, Rgba, StatefulInteractiveElement, Styled, StyledImage, Window,
-    WindowControlArea, canvas, div, fill, img, linear_color_stop, linear_gradient, point,
+    ParentElement, Pixels, Rgba, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    Window, WindowControlArea, canvas, div, fill, img, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _, px, rgb, size,
 };
 use gpui_component::tooltip::Tooltip;
@@ -25,6 +25,10 @@ use crate::{
     theme::{RytmThemePalette, control_fills, glow, mix_accent},
 };
 
+mod labels;
+mod layout;
+use layout::{CoverBlock, MiniLayout};
+
 const MAX_MINI_BARS: usize = 48;
 const MAX_JEWEL_TICKS: usize = rytm_core::MAX_WAVEFORM_SECTIONS;
 const GHOST_FALLBACK_LEVEL: f32 = 0.26;
@@ -37,6 +41,8 @@ struct MiniPeekState {
     hovered: bool,
     hover_spring: motion::Spring,
     last_tick: Instant,
+    /// Lets go of a volume drag whose release this window never saw.
+    _volume_release: Subscription,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -734,6 +740,30 @@ fn render_mini_progress(
     .cursor_pointer()
 }
 
+/// Keeps a press on a button inside a drag surface from moving the window instead.
+fn swallow_drag(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    window.prevent_default();
+    cx.stop_propagation();
+}
+
+/// Lets `surface` move the window. A double click goes back to the full window. Left to the
+/// system, it would maximise the mini window while it stays on top of every other one.
+fn drag_surface<E: InteractiveElement>(surface: E, cx: &Context<UltraFastApp>) -> E {
+    surface
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|app, event: &MouseDownEvent, window, cx| {
+                if event.click_count == 2 {
+                    cx.stop_propagation();
+                    app.dispatch(ControlAction::Window(WindowAction::ToggleMini), window, cx);
+                } else {
+                    window.start_window_move();
+                }
+            }),
+        )
+}
+
 pub fn render(
     app: &mut UltraFastApp,
     window: &mut Window,
@@ -808,9 +838,29 @@ pub fn render(
     let next_art = next_track
         .as_ref()
         .and_then(|t| sized_cover_url(&t.thumbnail_url, 46.0, scale));
-    let next_tooltip = next_track
-        .as_ref()
-        .map(|t| format!("{}: {}", app.store.t("Next", "次"), t.title));
+    let next_tip = next_track.as_ref().map_or_else(
+        || app.store.tr(Text::Next).to_string(),
+        |t| format!("{}: {}", app.store.t("Next", "次"), t.title),
+    );
+
+    let plan = MiniLayout::plan(viewport_w, viewport_h, next_track.is_some());
+    if !plan.volume_rail {
+        volume::cancel_drag(cx);
+    }
+    let locale = app.store.locale;
+    let return_page =
+        labels::return_target(app.store.axis, app.store.music_view, app.store.yt_view);
+    let return_tip = labels::return_tooltip(locale, return_page);
+    let close_tip = labels::close_tooltip(locale, app.tray_available);
+    let play_tip = labels::play_tooltip(locale, is_playing);
+    let mute_tip = labels::mute_tooltip(locale, pb.muted);
+    let title_tip = (pb.current_track.is_some() || pb.current_video.is_some()).then(|| {
+        if artist.is_empty() {
+            title.clone()
+        } else {
+            format!("{title} · {artist}")
+        }
+    });
 
     let reduce_motion = cx.reduce_motion();
     let fx_mode = app.store.effective_waveform_fx(reduce_motion);
@@ -842,10 +892,17 @@ pub fn render(
         sanitize_hsla(Hsla::from(border).alpha(0.6))
     };
 
-    let peek_state = window.use_state(cx, |_, _| MiniPeekState {
+    let owner = cx.weak_entity();
+    let peek_state = window.use_state(cx, |window, cx| MiniPeekState {
         hovered: false,
         hover_spring: motion::Spring::new(motion::SpringConfig::HOVER, 0.0, reduce_motion),
         last_tick: Instant::now(),
+        _volume_release: cx.observe_window_activation(window, move |_, window, cx| {
+            if !window.is_window_active() {
+                volume::cancel_drag(cx);
+                let _ = owner.update(cx, |_, cx| cx.notify());
+            }
+        }),
     });
     let (cover_hovered, hover_t, needs_frame) = peek_state.update(cx, |state, _| {
         state.hover_spring.reduce_motion = reduce_motion;
@@ -874,9 +931,6 @@ pub fn render(
         window.request_animation_frame();
     }
     let peek_px = 10.0 + 6.0 * hover_t;
-    let show_cover = viewport_w >= 196.0;
-    let show_peek = show_cover && next_track.is_some() && viewport_w >= 250.0;
-    let cover_block_w = if show_peek { 74.0 } else { 58.0 };
     let ending_soon = next_track.is_some() && dur_ms > 10_000 && pos_ms + 10_000 >= dur_ms;
     let show_next_sub = next_track.is_some() && (ending_soon || cover_hovered || hover_t > 0.05);
 
@@ -885,118 +939,116 @@ pub fn render(
     } else {
         app.store.tr(Text::MiniPlayer).to_string()
     };
-    let ja = app.store.locale == Locale::Ja;
-    let strip_height_px = if viewport_h < 84.0 { 6.0 } else { 12.0 };
+    let ja = locale == Locale::Ja;
 
-    let drag_bar = div()
-        .h(px(24.0))
-        .w_full()
+    let return_button = div()
+        .id("mini-expand-btn")
+        .key_context(SHORTCUT_CONTEXT)
+        .h_full()
         .flex_none()
-        .px_2p5()
-        .border_b_1()
-        .border_color(drag_divider_color)
+        .px(px(layout::RETURN_PAD_X))
+        .rounded(px(6.0))
         .flex()
         .items_center()
-        .justify_between()
-        .gap_2()
-        .overflow_hidden()
-        .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
-            window.start_window_move();
-        })
+        .gap(px(layout::RETURN_GAP))
+        .text_color(fg_sec)
+        .cursor_pointer()
+        .hover(|s| s.bg(bg_hover).text_color(fg))
+        .on_mouse_down(MouseButton::Left, swallow_drag)
+        .on_click(cx.listener(|app, _, window, cx| {
+            app.dispatch(ControlAction::Window(WindowAction::ToggleMini), window, cx);
+        }))
+        .tooltip(move |window, cx| Tooltip::new(return_tip.clone()).build(window, cx))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .min_w_0()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .flex_none()
-                        .rounded(px(4.0))
-                        .bg(linear_gradient(
-                            135.0,
-                            linear_color_stop(accent, 0.0),
-                            linear_color_stop(accent2, 1.0),
-                        ))
-                        .text_color(on_accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(IconName::AudioWaveform).size(px(9.0))),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(fg_muted)
-                        .truncate()
-                        .child(time_text),
-                )
-                .when_some(header_badge, |row, badge| {
-                    row.child(render_header_badge(badge, ja, &palette))
-                }),
-        )
-        .child(
-            div()
+                .w(px(layout::RETURN_CHIP))
+                .h(px(layout::RETURN_CHIP))
                 .flex_none()
+                .rounded(px(4.0))
+                .bg(linear_gradient(
+                    135.0,
+                    linear_color_stop(accent, 0.0),
+                    linear_color_stop(accent2, 1.0),
+                ))
+                .text_color(on_accent)
                 .flex()
                 .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id("mini-expand-btn")
-                        .key_context(SHORTCUT_CONTEXT)
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(fg_sec)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(bg_hover).text_color(fg))
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(
-                                ControlAction::Window(WindowAction::ToggleMini),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(icon(IconName::Maximize2).size(px(11.0))),
-                )
-                .child(
-                    div()
-                        .id("mini-close-btn")
-                        .key_context(SHORTCUT_CONTEXT)
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(fg_muted)
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(rgb(palette.danger).alpha(0.2))
-                                .text_color(rgb(palette.danger))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.dispatch(ControlAction::Window(WindowAction::Close), window, cx);
-                        }))
-                        .child(icon(IconName::X).size(px(11.0))),
-                ),
-        );
+                .justify_center()
+                .child(icon(IconName::Maximize2).size(px(10.0))),
+        )
+        .when_some(plan.return_label_w, |button, label_w| {
+            button.child(
+                div()
+                    .max_w(px(label_w))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(app.store.tr(return_page)),
+            )
+        });
+
+    let close_button = div()
+        .id("mini-close-btn")
+        .key_context(SHORTCUT_CONTEXT)
+        .w(px(layout::CLOSE_W))
+        .h_full()
+        .flex_none()
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(fg_muted)
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(rgb(palette.danger).alpha(0.2))
+                .text_color(rgb(palette.danger))
+        })
+        .on_mouse_down(MouseButton::Left, swallow_drag)
+        .on_click(cx.listener(|app, _, window, cx| {
+            app.dispatch(ControlAction::Window(WindowAction::Close), window, cx);
+        }))
+        .tooltip(move |window, cx| Tooltip::new(close_tip.clone()).build(window, cx))
+        .child(icon(IconName::X).size(px(12.0)));
+
+    let drag_bar = drag_surface(
+        div()
+            .h(px(layout::HEADER_H))
+            .w_full()
+            .flex_none()
+            .px(px(layout::HEADER_PAD_X))
+            .border_b_1()
+            .border_color(drag_divider_color)
+            .flex()
+            .items_center()
+            .gap_2()
+            .overflow_hidden(),
+        cx,
+    )
+    .child(return_button)
+    .child(
+        // End-aligned, so a header too narrow for both cuts the badge before the time.
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .when_some(header_badge, |row, badge| {
+                row.child(render_header_badge(badge, ja, &palette))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .font_features(super::stage::tabular_nums())
+                    .text_color(fg_muted)
+                    .whitespace_nowrap()
+                    .child(time_text),
+            ),
+    )
+    .child(close_button);
 
     let cover_border_color = if breath > 0.001 {
         breath_border_color(&palette, breath * 0.65, is_climax_now)
@@ -1004,25 +1056,46 @@ pub fn render(
         sanitize_hsla(Hsla::from(border))
     };
 
+    let prev_tip = app.store.tr(Text::Previous);
+    let round_button = |id: &'static str, side: f32, color: Rgba| {
+        div()
+            .id(id)
+            .key_context(SHORTCUT_CONTEXT)
+            .w(px(side))
+            .h(px(side))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(color)
+            .cursor_pointer()
+            .hover(|s| s.bg(bg_hover).text_color(fg))
+    };
+
     let body = div()
         .flex_1()
         .min_h_0()
         .w_full()
-        .px_3()
+        .px(px(layout::BODY_PAD_X))
         .flex()
         .items_center()
-        .gap_3()
+        .gap(px(layout::BODY_GAP))
         .overflow_hidden()
-        .when(show_cover, |row| {
+        .when(plan.cover != CoverBlock::Hidden, |row| {
             let peek_entity = peek_state.clone();
             let veil_color = rgb(palette.canvas).alpha(0.45);
-            let peek_track = if show_peek { next_track.as_ref() } else { None };
+            let peek_track = if plan.cover == CoverBlock::Peek {
+                next_track.as_ref()
+            } else {
+                None
+            };
             row.child(
                 div()
                     .id("mini-cover-block")
                     .relative()
-                    .w(px(cover_block_w))
-                    .h(px(58.0))
+                    .w(px(plan.cover.width()))
+                    .h(px(layout::COVER))
                     .flex_none()
                     .children(cover_sparks::render(
                         &app.store,
@@ -1039,7 +1112,7 @@ pub fn render(
                         });
                     })
                     .when_some(peek_track, |block, _| {
-                        let sliver_left = 58.0 + peek_px - 46.0;
+                        let sliver_left = layout::COVER + peek_px - 46.0;
                         block.child(
                             div()
                                 .absolute()
@@ -1079,8 +1152,8 @@ pub fn render(
                             .absolute()
                             .left_0()
                             .top_0()
-                            .w(px(58.0))
-                            .h(px(58.0))
+                            .w(px(layout::COVER))
+                            .h(px(layout::COVER))
                             .rounded(px(8.0))
                             .overflow_hidden()
                             .bg(bg_well)
@@ -1109,9 +1182,9 @@ pub fn render(
                                 .id("mini-next-peek")
                                 .key_context(SHORTCUT_CONTEXT)
                                 .absolute()
-                                .left(px(58.0))
+                                .left(px(layout::COVER))
                                 .top(px(6.0))
-                                .w(px(16.0))
+                                .w(px(layout::PEEK_W))
                                 .h(px(46.0))
                                 .cursor_pointer()
                                 .tooltip(move |window, cx| {
@@ -1135,60 +1208,65 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .justify_center()
-                .gap_1()
+                .gap(px(layout::TEXT_ROW_GAP))
                 .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
+                    drag_surface(div().id("mini-title").min_w_0().flex().flex_col(), cx)
+                        .when_some(title_tip, |block, tip| {
+                            block.tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                        })
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.0))
+                                .line_height(px(layout::TITLE_LINE_H))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg)
                                 .min_w_0()
                                 .truncate()
                                 .child(title),
                         )
-                        .child(if show_next_sub {
-                            let next_title = next_track
-                                .as_ref()
-                                .map(|t| t.title.clone())
-                                .unwrap_or_default();
+                        .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
+                                .h(px(layout::SUB_LINE_H))
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(accent)
-                                        .flex_none()
-                                        .child(format!("{} ·", app.store.t("Next", "次"))),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(fg_sec)
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(next_title),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
                                 .text_xs()
-                                .text_color(fg_muted)
-                                .min_w_0()
-                                .truncate()
-                                .child(artist)
-                                .into_any_element()
-                        }),
+                                .line_height(px(layout::SUB_LINE_H))
+                                .map(|line| {
+                                    if show_next_sub {
+                                        let next_title = next_track
+                                            .as_ref()
+                                            .map(|t| t.title.clone())
+                                            .unwrap_or_default();
+                                        line.flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(accent)
+                                                    .flex_none()
+                                                    .child(format!(
+                                                        "{} ·",
+                                                        app.store.t("Next", "次")
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(fg_sec)
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(next_title),
+                                            )
+                                    } else {
+                                        line.text_color(fg_muted).truncate().child(artist)
+                                    }
+                                }),
+                        ),
                 )
                 .child(
                     div()
+                        .h(px(layout::PLAY_BTN))
                         .min_w_0()
                         .overflow_hidden()
                         .flex()
@@ -1196,22 +1274,12 @@ pub fn render(
                         .justify_between()
                         .child(
                             div()
+                                .flex_none()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap(px(layout::TRANSPORT_GAP))
                                 .child(
-                                    div()
-                                        .id("mini-prev")
-                                        .key_context(SHORTCUT_CONTEXT)
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(fg_sec)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bg_hover).text_color(fg))
+                                    round_button("mini-prev", layout::SIDE_BTN, fg_sec)
                                         .on_click(cx.listener(|app, _, window, cx| {
                                             app.dispatch(
                                                 ControlAction::Playback(PlaybackCommand::Previous),
@@ -1219,14 +1287,18 @@ pub fn render(
                                                 cx,
                                             );
                                         }))
-                                        .child(icon(IconName::SkipBack).size(px(14.0))),
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(prev_tip).build(window, cx)
+                                        })
+                                        .child(icon(IconName::SkipBack).size(px(15.0))),
                                 )
                                 .child(
                                     div()
                                         .id("mini-play-pause")
                                         .key_context(SHORTCUT_CONTEXT)
-                                        .w(px(28.0))
-                                        .h(px(28.0))
+                                        .w(px(layout::PLAY_BTN))
+                                        .h(px(layout::PLAY_BTN))
+                                        .flex_none()
                                         .rounded_full()
                                         .bg(linear_gradient(
                                             135.0,
@@ -1251,28 +1323,20 @@ pub fn render(
                                                 cx,
                                             );
                                         }))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(play_tip.clone()).build(window, cx)
+                                        })
                                         .child(
                                             icon(if is_playing {
                                                 IconName::Pause
                                             } else {
                                                 IconName::Play
                                             })
-                                            .size(px(14.0)),
+                                            .size(px(16.0)),
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .id("mini-next")
-                                        .key_context(SHORTCUT_CONTEXT)
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(fg_sec)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bg_hover).text_color(fg))
+                                    round_button("mini-next", layout::SIDE_BTN, fg_sec)
                                         .on_click(cx.listener(|app, _, window, cx| {
                                             app.dispatch(
                                                 ControlAction::Playback(PlaybackCommand::Next),
@@ -1280,35 +1344,39 @@ pub fn render(
                                                 cx,
                                             );
                                         }))
-                                        .when_some(next_tooltip, |btn, tip| {
-                                            btn.tooltip(move |window, cx| {
-                                                Tooltip::new(tip.clone()).build(window, cx)
-                                            })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(next_tip.clone()).build(window, cx)
                                         })
-                                        .child(icon(IconName::SkipForward).size(px(14.0))),
+                                        .child(icon(IconName::SkipForward).size(px(15.0))),
                                 ),
                         )
                         .child(
                             div()
-                                .id("mini-mute")
-                                .key_context(SHORTCUT_CONTEXT)
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded_full()
+                                .flex_none()
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .text_color(if muted { rgb(palette.danger) } else { fg_sec })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_hover).text_color(fg))
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.dispatch(
-                                        ControlAction::Playback(PlaybackCommand::ToggleMute),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(icon(volume::icon_for(shown_volume)).size(px(13.0))),
+                                .gap(px(layout::VOLUME_GAP))
+                                .child(
+                                    round_button(
+                                        "mini-mute",
+                                        layout::MUTE_BTN,
+                                        if muted { rgb(palette.danger) } else { fg_sec },
+                                    )
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.dispatch(
+                                            ControlAction::Playback(PlaybackCommand::ToggleMute),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(mute_tip.clone()).build(window, cx)
+                                    })
+                                    .child(icon(volume::icon_for(shown_volume)).size(px(14.0))),
+                                )
+                                .when(plan.volume_rail, |cluster| {
+                                    cluster.child(volume::render_volume_canvas(app, &palette, cx))
+                                }),
                         ),
                 ),
         );
@@ -1334,7 +1402,7 @@ pub fn render(
             waveform,
             breath,
             is_climax_now,
-            strip_height_px,
+            plan.strip_h,
             cx,
         ))
 }

@@ -81,6 +81,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         // Audio devices & output
         .route("/api/audio/devices", get(audio_devices))
         .route("/api/audio/output", post(set_audio_output))
+        .route("/api/audio/retry", post(retry_audio_output))
         // RustYoutube axis
         .route("/api/youtube/home", get(youtube_home))
         .route("/api/youtube/search", get(youtube_search))
@@ -157,6 +158,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
                 .delete(player_clear_queue),
         )
         .route("/api/player/queue/jump", post(player_queue_jump))
+        .route("/api/player/queue/undo", post(player_undo_removal))
         .route("/api/player/queue/{index}", delete(player_dequeue))
         .route("/api/handoff", post(handoff))
         // Streaming proxy
@@ -249,6 +251,7 @@ struct HealthResponse {
     youtube_axis_enabled: bool,
     axis: AppAxis,
     audio_engine: String,
+    can_switch_audio_engine: bool,
 }
 
 async fn health(
@@ -271,6 +274,7 @@ async fn health(
         youtube_axis_enabled: config.youtube_axis_enabled,
         axis: snapshot.axis,
         audio_engine,
+        can_switch_audio_engine: state.backend.can_switch_audio_engine(),
     }))
 }
 
@@ -902,6 +906,12 @@ struct AudioOutputBody {
     exclusive: bool,
 }
 
+async fn retry_audio_output(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<AudioOutputState>, BackendError> {
+    Ok(Json(state.backend.retry_audio_output().await?))
+}
+
 async fn set_audio_output(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<AudioOutputBody>,
@@ -1180,37 +1190,84 @@ async fn player_enqueue(
 struct ReorderBody {
     from_index: usize,
     to_index: usize,
+    revision: Option<u64>,
 }
 
 async fn player_reorder(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<ReorderBody>,
 ) -> Result<Json<QueueState>, BackendError> {
-    Ok(Json(
-        state
-            .backend
-            .reorder_queue(body.from_index, body.to_index)
-            .await?,
-    ))
+    let queue = match body.revision {
+        Some(_) => {
+            state
+                .backend
+                .reorder_queue_at(body.from_index, body.to_index, body.revision)
+                .await?
+        }
+        None => {
+            state
+                .backend
+                .reorder_queue(body.from_index, body.to_index)
+                .await?
+        }
+    };
+    Ok(Json(queue))
+}
+
+#[derive(Deserialize)]
+struct RemoveQuery {
+    revision: Option<u64>,
 }
 
 async fn player_dequeue(
     State(state): State<Arc<ServerState>>,
     Path(index): Path<usize>,
+    Query(params): Query<RemoveQuery>,
 ) -> Result<Json<QueueState>, BackendError> {
-    Ok(Json(state.backend.remove_queue_item(index).await?))
+    let queue = match params.revision {
+        Some(revision) => {
+            state
+                .backend
+                .remove_queue_item_at(index, Some(revision))
+                .await?
+        }
+        None => state.backend.remove_queue_item(index).await?,
+    };
+    Ok(Json(queue))
+}
+
+#[derive(Deserialize)]
+struct UndoRemoval {
+    revision: u64,
+}
+
+async fn player_undo_removal(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<UndoRemoval>,
+) -> Result<Json<QueueState>, BackendError> {
+    Ok(Json(state.backend.undo_queue_removal(body.revision).await?))
 }
 
 #[derive(Debug, Deserialize)]
 struct QueueJumpBody {
     index: usize,
+    revision: Option<u64>,
 }
 
 async fn player_queue_jump(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<QueueJumpBody>,
 ) -> Result<Json<PlaybackSnapshot>, BackendError> {
-    Ok(Json(state.backend.play_queue_index(body.index).await?))
+    let snapshot = match body.revision {
+        Some(_) => {
+            state
+                .backend
+                .play_queue_index_at(body.index, body.revision)
+                .await?
+        }
+        None => state.backend.play_queue_index(body.index).await?,
+    };
+    Ok(Json(snapshot))
 }
 
 /// `DELETE /api/player/queue` — clears every queued item and `current_index`.

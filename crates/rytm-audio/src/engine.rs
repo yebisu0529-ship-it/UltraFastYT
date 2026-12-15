@@ -18,8 +18,8 @@ use cpal::Sample;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::{Mutex, RwLock};
 use rytm_core::{
-    AudioDeviceInfo, EqSettings, LoudnessMeterSnapshot, PlaybackStatus, SignalPath, SignalStage,
-    TrackWaveformMap, VideoSyncFrame,
+    AudioDeviceInfo, EqSettings, LoudnessMeterSnapshot, OutputFormat, PlaybackStatus, SignalPath,
+    SignalStage, TrackWaveformMap, VideoSyncFrame,
 };
 
 use crate::AudioError;
@@ -40,6 +40,11 @@ use crate::wasapi_excl::{
 };
 
 pub use crate::eq_advice::EqAdvice;
+
+mod bluetooth;
+#[cfg(test)]
+mod route_tests;
+pub use bluetooth::OutputRefresh;
 
 const STATUS_STOPPED: u8 = 0;
 const STATUS_LOADING: u8 = 1;
@@ -538,6 +543,9 @@ struct Inner {
     output_switching: AtomicBool,
     output_bit_depth: AtomicU32,
     device_channels: AtomicU32,
+    output_format: RwLock<Option<OutputFormat>>,
+    bluetooth_music_mode: AtomicBool,
+    bluetooth_headroom: AtomicBool,
     headless: AtomicBool,
     clock_enabled: AtomicBool,
     headless_thread_started: AtomicBool,
@@ -709,6 +717,16 @@ impl Inner {
         }
     }
 
+    fn publish_output_format(&self, format: Option<OutputFormat>) {
+        *self.output_format.write() = format;
+        let guard = format.is_some_and(|out| out.bluetooth && !out.voice)
+            && self.bluetooth_music_mode.load(Ordering::Acquire);
+        if self.bluetooth_headroom.swap(guard, Ordering::AcqRel) != guard {
+            self.eq_dirty.store(true, Ordering::Release);
+            self.refresh_eq_stages_snapshot();
+        }
+    }
+
     fn refresh_eq_stages_snapshot(&self) {
         let eq = self.eq.read().clone();
         let lkfs = self.telemetry.snapshot().track_lkfs;
@@ -718,6 +736,7 @@ impl Inner {
         let mut tmp = EqProcessor::new(rate);
         tmp.set_track_loudness_with_peak(lkfs, peak);
         tmp.apply_settings(&eq);
+        tmp.set_bluetooth_headroom(self.bluetooth_headroom.load(Ordering::Acquire));
         *self.eq_stages.write() = tmp.describe();
     }
 }
@@ -871,11 +890,12 @@ fn render_stereo(inner: &Inner, stereo: &mut [f32]) -> usize {
     let played = pull_res.frames_written;
     if played > 0 {
         if let Some(mut eq_proc) = inner.eq_proc.try_lock() {
-            if inner.eq_dirty.load(Ordering::Acquire) {
-                if let Some(guard) = inner.eq.try_read() {
-                    eq_proc.apply_settings(&guard);
-                    inner.eq_dirty.store(false, Ordering::Release);
-                }
+            if inner.eq_dirty.load(Ordering::Acquire)
+                && let Some(guard) = inner.eq.try_read()
+            {
+                inner.eq_dirty.store(false, Ordering::Release);
+                eq_proc.apply_settings(&guard);
+                eq_proc.set_bluetooth_headroom(inner.bluetooth_headroom.load(Ordering::Acquire));
             }
             if inner.lkfs_dirty.swap(false, Ordering::AcqRel)
                 || inner.peak_dirty.swap(false, Ordering::AcqRel)
@@ -1411,6 +1431,18 @@ fn extract_khz_label(codec_str: &str) -> Option<String> {
     None
 }
 
+fn report_shared_stream_error(inner: &Inner, err: cpal::Error) {
+    if matches!(
+        err.kind(),
+        cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun
+    ) {
+        tracing::warn!(error = %err, "output stream is still running");
+        return;
+    }
+    tracing::error!(error = %err, "cpal stream error");
+    *inner.stream_error.lock() = Some(format!("output stream: {err}"));
+}
+
 fn build_cpal_stream(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -1425,10 +1457,7 @@ fn build_cpal_stream(
                 .build_output_stream::<f32, _, _>(
                     config,
                     move |data: &mut [f32], _| audio_callback(&cb_inner, data),
-                    move |err: cpal::Error| {
-                        tracing::error!(error = %err, "cpal stream error");
-                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
-                    },
+                    move |err| report_shared_stream_error(&err_inner, err),
                     None,
                 )
                 .map_err(|e| AudioError::OutputStream(format!("{e}")))
@@ -1440,10 +1469,7 @@ fn build_cpal_stream(
                 .build_output_stream::<i16, _, _>(
                     config,
                     move |data: &mut [i16], _| audio_callback(&cb_inner, data),
-                    move |err: cpal::Error| {
-                        tracing::error!(error = %err, "cpal stream error");
-                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
-                    },
+                    move |err| report_shared_stream_error(&err_inner, err),
                     None,
                 )
                 .map_err(|e| AudioError::OutputStream(format!("{e}")))
@@ -1455,10 +1481,7 @@ fn build_cpal_stream(
                 .build_output_stream::<u16, _, _>(
                     config,
                     move |data: &mut [u16], _| audio_callback(&cb_inner, data),
-                    move |err: cpal::Error| {
-                        tracing::error!(error = %err, "cpal stream error");
-                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
-                    },
+                    move |err| report_shared_stream_error(&err_inner, err),
                     None,
                 )
                 .map_err(|e| AudioError::OutputStream(format!("{e}")))
@@ -1470,10 +1493,7 @@ fn build_cpal_stream(
                 .build_output_stream::<cpal::I24, _, _>(
                     config,
                     move |data: &mut [cpal::I24], _| audio_callback(&cb_inner, data),
-                    move |err: cpal::Error| {
-                        tracing::error!(error = %err, "cpal stream error");
-                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
-                    },
+                    move |err| report_shared_stream_error(&err_inner, err),
                     None,
                 )
                 .map_err(|e| AudioError::OutputStream(format!("{e}")))
@@ -1485,10 +1505,7 @@ fn build_cpal_stream(
                 .build_output_stream::<i32, _, _>(
                     config,
                     move |data: &mut [i32], _| audio_callback(&cb_inner, data),
-                    move |err: cpal::Error| {
-                        tracing::error!(error = %err, "cpal stream error");
-                        *err_inner.stream_error.lock() = Some(format!("output stream: {err}"));
-                    },
+                    move |err| report_shared_stream_error(&err_inner, err),
                     None,
                 )
                 .map_err(|e| AudioError::OutputStream(format!("{e}")))
@@ -1511,7 +1528,7 @@ fn find_cpal_output_device(
                 let name = dev
                     .description()
                     .map(|d| d.name().to_string())
-                    .unwrap_or_else(|_| id.clone());
+                    .unwrap_or_else(|_| "Audio output".to_string());
                 if id == target_id
                     || raw_id.eq_ignore_ascii_case(target_id)
                     || name.eq_ignore_ascii_case(target_id)
@@ -1528,6 +1545,19 @@ fn find_cpal_output_device(
     let device = host
         .default_output_device()
         .ok_or_else(|| AudioError::NoOutputDevice("no default output device".into()))?;
+    // WASAPI's virtual default follows the OS immediately, before we can
+    // pause a disconnected headset. Only open the concrete endpoint.
+    #[cfg(windows)]
+    let device = {
+        let id = device
+            .id()
+            .map_err(|e| AudioError::NoOutputDevice(e.to_string()))?;
+        host.device_by_id(&id).ok_or_else(|| {
+            AudioError::NoOutputDevice(
+                "default audio endpoint disconnected during selection".into(),
+            )
+        })?
+    };
     let id = device.id().map(|d| d.to_string()).unwrap_or_default();
     let name = device
         .description()
@@ -1546,6 +1576,7 @@ fn commit_output_rate_change(inner: &Inner, new_rate: u32) {
         let mut new_eq = EqProcessor::new(new_rate);
         new_eq.set_track_loudness_with_peak(lkfs, peak);
         new_eq.apply_settings(&eq);
+        new_eq.set_bluetooth_headroom(inner.bluetooth_headroom.load(Ordering::Acquire));
         *inner.eq_proc.lock() = new_eq;
         *inner.meter.lock() = LoudnessMeter::new(new_rate);
         *inner.analyzer.lock() = SpectrumAnalyzer::new(new_rate);
@@ -1585,8 +1616,7 @@ fn cpal_output_latency_ms(buffer_size: cpal::BufferSize, sample_rate: u32) -> u3
 }
 
 struct SharedOutput {
-    rate: u32,
-    channels: u16,
+    pcm: OutputFormat,
     bit_depth: u32,
     latency_ms: u32,
     id: String,
@@ -1609,28 +1639,52 @@ fn open_cpal_output_stream(
     let supported = device
         .default_output_config()
         .map_err(|e| AudioError::NoOutputDevice(format!("default output config: {e}")))?;
-    let device_rate = rate_override.unwrap_or_else(|| supported.sample_rate());
+    let mix = bluetooth::Mix::for_device(&resolved_id, &device, &supported);
+    let prefer_music = inner.bluetooth_music_mode.load(Ordering::Acquire);
+    if mix.try_music_output(prefer_music, device_id.is_some())
+        && let Some((id, _)) = bluetooth::stereo_sibling(&host, &resolved_id)
+    {
+        // Resolve and open by ID. A disconnect or profile change between
+        // enumeration and opening must still leave the original route usable.
+        if let Ok(mut out) = open_cpal_output_stream(Some(&id), Arc::clone(&inner), None)
+            && out.id == id
+            && out.pcm.bluetooth
+            && out.pcm.sample_rate_hz >= 44_100
+            && out.pcm.channels == 2
+        {
+            out.pcm.stereo_preferred = true;
+            return Ok(out);
+        }
+    }
+    let device_rate = mix.shared_rate(rate_override);
     let default_fmt = supported.sample_format();
 
-    let stereo_f32_cfg = cpal::StreamConfig {
-        channels: STEREO as u16,
+    let float_cfg = cpal::StreamConfig {
+        channels: if mix.voice() { 1 } else { STEREO as u16 },
         sample_rate: device_rate,
         buffer_size: cpal::BufferSize::Default,
     };
 
     let (stream, rate, channels, bit_depth, latency_ms, fmt_label) = match build_cpal_stream(
         &device,
-        stereo_f32_cfg,
+        float_cfg,
         cpal::SampleFormat::F32,
         Arc::clone(&inner),
     ) {
         Ok(stream) => {
             let (bits, lbl) = format_cpal_shared_label(cpal::SampleFormat::F32, host_name);
-            let latency_ms = cpal_output_latency_ms(stereo_f32_cfg.buffer_size, device_rate);
-            (stream, device_rate, STEREO as u16, bits, latency_ms, lbl)
+            let latency_ms = cpal_output_latency_ms(float_cfg.buffer_size, device_rate);
+            (
+                stream,
+                device_rate,
+                float_cfg.channels,
+                bits,
+                latency_ms,
+                lbl,
+            )
         }
         Err(first_err) => {
-            tracing::warn!(error = %first_err, "stereo f32 stream failed; falling back to device default config");
+            tracing::warn!(error = %first_err, "f32 stream failed; falling back to device default config");
             let mut fallback: cpal::StreamConfig = supported.into();
             fallback.sample_rate = device_rate;
             let channels = fallback.channels;
@@ -1647,8 +1701,7 @@ fn open_cpal_output_stream(
         .play()
         .map_err(|e| AudioError::OutputStream(format!("stream.play: {e}")))?;
     Ok(SharedOutput {
-        rate,
-        channels,
+        pcm: mix.shared_output(rate, channels),
         bit_depth,
         latency_ms,
         id: resolved_id,
@@ -1662,6 +1715,7 @@ fn open_cpal_output_stream(
 /// Thread-safe, cloneable audio playback engine.
 pub struct AudioEngine {
     inner: Arc<Inner>,
+    allow_silent_clock: bool,
 }
 
 impl Default for AudioEngine {
@@ -1696,6 +1750,7 @@ impl Clone for AudioEngine {
         }
         AudioEngine {
             inner: Arc::clone(&self.inner),
+            allow_silent_clock: self.allow_silent_clock,
         }
     }
 }
@@ -1708,7 +1763,7 @@ impl AudioEngine {
         let mut stream = engine.inner.stream.lock();
         match open_cpal_output_stream(None, Arc::clone(&engine.inner), None) {
             Ok(output) => {
-                tracing::info!(rate = output.rate, channels = output.channels, device = %output.name, "audio output opened");
+                tracing::info!(rate = output.pcm.sample_rate_hz, channels = output.pcm.channels, device = %output.name, "audio output opened");
                 engine.install_shared_output(output, &mut stream);
             }
             Err(e) => {
@@ -1718,6 +1773,40 @@ impl AudioEngine {
         }
         drop(stream);
         engine
+    }
+
+    /// A desktop player must preserve the playhead when no endpoint is available.
+    pub fn for_playback(
+        device: Option<String>,
+        exclusive: bool,
+        bluetooth_music_mode: bool,
+    ) -> Self {
+        let engine = Self::standby(bluetooth_music_mode);
+        if let Err(error) = engine.set_output_device(device, exclusive) {
+            tracing::warn!(%error, "could not open playback output");
+            engine.install_headless_output();
+        }
+        engine
+    }
+
+    /// Keep the native renderer idle while a browser owns playback.
+    pub fn standby(bluetooth_music_mode: bool) -> Self {
+        let mut engine = Self::without_output();
+        engine.allow_silent_clock = false;
+        engine
+            .inner
+            .bluetooth_music_mode
+            .store(bluetooth_music_mode, Ordering::Release);
+        engine.install_headless_output();
+        engine
+    }
+
+    /// Release the endpoint, including any exclusive lock, after stopping playback.
+    pub fn release_output(&self) {
+        let mut stream = self.inner.stream.lock();
+        self.begin_output_switch(&mut stream);
+        *self.inner.stream_error.lock() = None;
+        self.install_headless_output();
     }
 
     /// Run the normal decoder and mixer on a silent realtime clock without opening a device.
@@ -1778,6 +1867,9 @@ impl AudioEngine {
             output_switching: AtomicBool::new(true),
             output_bit_depth: AtomicU32::new(32),
             device_channels: AtomicU32::new(STEREO as u32),
+            output_format: RwLock::new(None),
+            bluetooth_music_mode: AtomicBool::new(true),
+            bluetooth_headroom: AtomicBool::new(false),
             headless: AtomicBool::new(false),
             clock_enabled: AtomicBool::new(false),
             headless_thread_started: AtomicBool::new(false),
@@ -1809,7 +1901,10 @@ impl AudioEngine {
             stream: Mutex::new(None),
             exclusive_stream: Mutex::new(None),
         });
-        Self { inner }
+        Self {
+            inner,
+            allow_silent_clock: true,
+        }
     }
 
     /// Start playing `source`. Returns immediately; playback progress and
@@ -2341,6 +2436,14 @@ impl AudioEngine {
         let desc_opt = self.inner.active_decoder_desc.read().clone();
         let dsp_stages = self.inner.eq_stages.read().clone();
         let eq_snapshot = self.inner.eq.read().clone();
+        let mut output = *self.inner.output_format.read();
+        if let Some(format) = &mut output {
+            format.bluetooth_headroom = self.inner.bluetooth_headroom.load(Ordering::Acquire)
+                && eq_snapshot.enabled
+                && !eq_snapshot.pure_direct
+                && eq_snapshot.true_peak_limiter;
+        }
+        let bluetooth = output.is_some_and(|f| f.bluetooth);
 
         let mut stages = Vec::new();
         let (source_summary, is_lossless_src, is_1to1) = if let Some(desc) = desc_opt {
@@ -2464,34 +2567,37 @@ impl AudioEngine {
         } else {
             "Off"
         };
+        let route = if bluetooth { " · Bluetooth PCM" } else { "" };
         let output_summary = format!(
-            "{mode_label} · {dev_name} · {output_rate} Hz ({:.1} kHz) · {output_bits}-bit · {fmt_label} · Pure Direct: {pure_direct_state}",
+            "{mode_label}{route} · {dev_name} · {output_rate} Hz ({:.1} kHz) · {output_bits}-bit · {fmt_label} · Pure Direct: {pure_direct_state}",
             f64::from(output_rate) / 1000.0
         );
         stages.push(SignalStage {
             name: output_stage_name,
             detail: output_summary.clone(),
-            quality_tier: if exclusive {
+            quality_tier: if exclusive && !bluetooth {
                 "lossless".into()
             } else {
                 "high".into()
             },
         });
 
-        let overall_tier = if is_lossless_src && is_1to1 && is_pure_direct && exclusive {
-            "lossless"
-        } else if !is_pure_direct {
-            "enhanced"
-        } else if exclusive || is_1to1 {
-            "high"
-        } else {
-            "source"
-        };
+        let overall_tier =
+            if is_lossless_src && is_1to1 && is_pure_direct && exclusive && !bluetooth {
+                "lossless"
+            } else if !is_pure_direct {
+                "enhanced"
+            } else if exclusive || is_1to1 {
+                "high"
+            } else {
+                "source"
+            };
 
         SignalPath {
             overall_tier: overall_tier.to_string(),
             source_summary,
             output_summary,
+            output,
             stages,
         }
     }
@@ -2508,11 +2614,12 @@ impl AudioEngine {
         let mut out = Vec::new();
         if let Ok(devices) = host.output_devices() {
             for dev in devices {
-                let id = dev.id().map(|d| d.to_string()).unwrap_or_default();
+                let Ok(device_id) = dev.id() else { continue };
+                let id = device_id.to_string();
                 let name = dev
                     .description()
                     .map(|d| d.name().to_string())
-                    .unwrap_or_else(|_| id.clone());
+                    .unwrap_or_else(|_| "Audio output".to_string());
                 let is_default = default_id.as_deref() == Some(id.as_str());
 
                 let mut rates = Vec::new();
@@ -2528,11 +2635,13 @@ impl AudioEngine {
                         }
                     }
                 }
-                if rates.is_empty() {
-                    if let Ok(def_cfg) = dev.default_output_config() {
-                        rates.push(def_cfg.sample_rate());
-                    }
+                let mix = dev.default_output_config().ok();
+                let mix_rate_hz = mix.as_ref().map_or(0, |fmt| fmt.sample_rate());
+                let mix_channels = mix.as_ref().map_or(0, |fmt| fmt.channels());
+                if mix_rate_hz != 0 && !rates.contains(&mix_rate_hz) {
+                    rates.push(mix_rate_hz);
                 }
+                let bluetooth = bluetooth::is_bluetooth(&dev, &id);
 
                 let (supports_exclusive, excl_rates) =
                     wasapi_excl::probe_exclusive_support(Some(&id));
@@ -2550,28 +2659,51 @@ impl AudioEngine {
                     supported_rates: rates,
                     supports_exclusive,
                     device_kind: String::new(),
-                    interface_kind: String::new(),
+                    interface_kind: if bluetooth {
+                        "bluetooth".into()
+                    } else {
+                        String::new()
+                    },
+                    mix_rate_hz,
+                    mix_channels,
                 });
             }
         }
-        let (default_rates, default_exclusive) = out
+        let default = out
             .iter()
             .find(|d| d.is_default)
-            .map(|d| (d.supported_rates.clone(), d.supports_exclusive))
-            .unwrap_or_else(|| (Vec::new(), false));
+            .cloned()
+            .unwrap_or_default();
         out.insert(
             0,
             AudioDeviceInfo {
                 id: "default".into(),
                 name: "System Default".into(),
                 is_default: true,
-                supported_rates: default_rates,
-                supports_exclusive: default_exclusive,
                 device_kind: "system".into(),
                 interface_kind: if cfg!(windows) { "wasapi" } else { "system" }.into(),
+                ..default
             },
         );
         out
+    }
+
+    /// Update the limiter in place. A changed default endpoint preference
+    /// only needs a re-open when switching to or from a separate music route.
+    pub fn set_bluetooth_music_mode(&self, enabled: bool) -> bool {
+        let _switch = self.inner.stream.lock();
+        if self
+            .inner
+            .bluetooth_music_mode
+            .swap(enabled, Ordering::AcqRel)
+            == enabled
+        {
+            return false;
+        }
+        let format = *self.inner.output_format.read();
+        self.inner.publish_output_format(format);
+        format
+            .is_some_and(|f| !f.exclusive && (f.voice && enabled || f.stereo_preferred && !enabled))
     }
 
     /// Take and clear the latest asynchronous output stream error, if any.
@@ -2586,8 +2718,24 @@ impl AudioEngine {
 
     /// Recover a failed output stream using a shared device.
     pub fn recover_output_stream(&self) -> Result<(), AudioError> {
+        self.recover_output_route().map(drop)
+    }
+
+    /// Returns true if recovery left the previous Bluetooth accessory.
+    pub fn recover_output_route(&self) -> Result<bool, AudioError> {
         let mut stream_guard = self.inner.stream.lock();
-        let preferred_id = self.inner.active_device_id.read().clone();
+        // Recover an automatically selected stereo endpoint via the default
+        // policy, so it remains switchable when music mode is turned off.
+        let via_default = self
+            .inner
+            .output_format
+            .read()
+            .is_some_and(|f| f.stereo_preferred);
+        let preferred_id = if via_default {
+            None
+        } else {
+            self.inner.active_device_id.read().clone()
+        };
         let was_exclusive = self.begin_output_switch(&mut stream_guard);
         *self.inner.stream_error.lock() = None;
         let target = preferred_id.as_deref();
@@ -2604,16 +2752,69 @@ impl AudioEngine {
                 }
             });
         match open {
-            Ok(output) => {
-                tracing::info!(rate = output.rate, device = %output.name, "shared audio output recovered");
+            Ok((output, _)) => {
+                tracing::info!(rate = output.pcm.sample_rate_hz, device = %output.name, "shared audio output recovered");
+                let changed = self.pause_on_wireless_handoff(Some(&output.id));
                 self.install_shared_output(output, &mut stream_guard);
-                Ok(())
+                Ok(changed)
             }
             Err(error) => {
+                self.pause_on_wireless_handoff(None);
                 self.install_headless_output();
                 Err(error)
             }
         }
+    }
+
+    /// Re-evaluate after OS notifications without probing exclusive support
+    /// or interrupting audio when an unrelated endpoint changed.
+    pub fn output_refresh(
+        &self,
+        pin: Option<&str>,
+        default_changed: bool,
+        failed: bool,
+    ) -> OutputRefresh {
+        let host = cpal::default_host();
+        let (current, _, exclusive) = self.active_output_info();
+        let active = *self.inner.output_format.read();
+        let target =
+            bluetooth::resolve_preference(pin, |id| find_cpal_output_device(&host, id).ok());
+        let mut changed_mix = false;
+        let wanted = target.map(|((device, id, _), pinned)| {
+            if !exclusive && let Ok(config) = device.default_output_config() {
+                let mix = bluetooth::Mix::for_device(&id, &device, &config);
+                let prefer = self.inner.bluetooth_music_mode.load(Ordering::Acquire);
+                if mix.try_music_output(prefer, pinned)
+                    && let Some((stereo, stereo_mix)) = bluetooth::stereo_sibling(&host, &id)
+                {
+                    changed_mix = active.is_some_and(|f| stereo_mix.changed(f));
+                    return stereo;
+                }
+                changed_mix = active.is_some_and(|f| mix.changed(f));
+            }
+            id
+        });
+
+        let lost_headphones = active.is_some_and(|f| f.bluetooth)
+            && current != wanted
+            && current.as_deref().is_some_and(|id| {
+                find_cpal_output_device(&host, Some(id)).is_err()
+                    && !wanted
+                        .as_deref()
+                        .is_some_and(|next| crate::endpoint::same_physical_device(id, next))
+            });
+        let reopen = failed || changed_mix || (exclusive && pin.is_none() && default_changed);
+        // Exclusive mode follows the Windows multimedia role. Its ID can
+        // legitimately differ from the shared-mode console default.
+        if exclusive && pin.is_none() && !reopen && !lost_headphones && wanted.is_some() {
+            return OutputRefresh::Keep;
+        }
+        bluetooth::refresh_plan(
+            current.as_deref(),
+            wanted.as_deref(),
+            reopen,
+            lost_headphones,
+        )
     }
 
     /// Active output endpoint `(device_id, device_name, wasapi_exclusive_active)`.
@@ -2633,6 +2834,59 @@ impl AudioEngine {
         device_id: Option<String>,
         exclusive: bool,
     ) -> Result<(String, bool), AudioError> {
+        self.switch_output_device(device_id, exclusive, true)
+            .map(|(name, exclusive, _)| (name, exclusive))
+    }
+
+    /// An OS-initiated switch can resolve to a different output between
+    /// enumeration and open. Check the device while rendering is still gated.
+    pub fn refresh_output_device(
+        &self,
+        device_id: Option<String>,
+        exclusive: bool,
+    ) -> Result<bool, AudioError> {
+        self.apply_output_preference(device_id, exclusive, false)
+    }
+
+    /// A user's explicit endpoint selection may continue playback. A settings
+    /// edit or fallback to an unexpected endpoint must not grant that consent.
+    pub fn apply_output_preference(
+        &self,
+        device_id: Option<String>,
+        exclusive: bool,
+        selected_by_user: bool,
+    ) -> Result<bool, AudioError> {
+        self.switch_output_device(device_id, exclusive, selected_by_user)
+            .map(|(_, _, paused)| paused)
+    }
+
+    fn pause_on_wireless_handoff(&self, opened: Option<&str>) -> bool {
+        if !self.inner.output_format.read().is_some_and(|f| f.bluetooth) {
+            return false;
+        }
+        let previous = self.inner.active_device_id.read().clone();
+        if let (Some(old), Some(new)) = (previous.as_deref(), opened)
+            && !old.is_empty()
+            && (old == new || crate::endpoint::same_physical_device(old, new))
+        {
+            return false;
+        }
+        let running = matches!(
+            self.inner.status.load(Ordering::Acquire),
+            STATUS_PLAYING | STATUS_LOADING
+        );
+        self.pause();
+        // A normal pause intentionally emits the last sample for another 15 ms.
+        self.inner.pause_fade_total.store(0, Ordering::Release);
+        running
+    }
+
+    fn switch_output_device(
+        &self,
+        device_id: Option<String>,
+        exclusive: bool,
+        selected_by_user: bool,
+    ) -> Result<(String, bool, bool), AudioError> {
         let mut stream_guard = self.inner.stream.lock();
         self.begin_output_switch(&mut stream_guard);
         let old_rate = self.output_sample_rate();
@@ -2676,12 +2930,29 @@ impl AudioEngine {
                         .output_latency_ms
                         .store(latency_ms, Ordering::Relaxed);
 
-                    let resolved_name = find_cpal_output_device(&cpal::default_host(), target_id)
-                        .map(|(_, _, n)| n)
-                        .unwrap_or_else(|_| target_id.unwrap_or("Default Output").to_string());
-                    let resolved_id = find_cpal_output_device(&cpal::default_host(), target_id)
-                        .map(|(_, id, _)| Some(id))
-                        .unwrap_or_else(|_| target_id.map(str::to_owned));
+                    let opened_id = handle.device_id.as_deref().or(target_id);
+                    let (resolved_id, resolved_name, bluetooth) =
+                        match find_cpal_output_device(&cpal::default_host(), opened_id) {
+                            Ok((device, id, name)) => {
+                                let bluetooth = bluetooth::is_bluetooth(&device, &id);
+                                (Some(id), name, bluetooth)
+                            }
+                            Err(_) => (
+                                opened_id.map(str::to_owned),
+                                "WASAPI Exclusive".to_string(),
+                                opened_id.is_some_and(crate::endpoint::is_bluetooth),
+                            ),
+                        };
+                    let paused =
+                        !selected_by_user && self.pause_on_wireless_handoff(resolved_id.as_deref());
+                    self.inner.publish_output_format(Some(OutputFormat {
+                        sample_rate_hz: new_rate,
+                        channels,
+                        bluetooth,
+                        voice: bluetooth && channels == 1 && (8_000..=24_000).contains(&new_rate),
+                        exclusive: true,
+                        ..OutputFormat::default()
+                    }));
 
                     *self.inner.active_device_id.write() = resolved_id;
                     *self.inner.active_device_name.write() = resolved_name.clone();
@@ -2693,7 +2964,7 @@ impl AudioEngine {
                     *self.inner.exclusive_stream.lock() = Some(handle);
                     *self.inner.stream_error.lock() = None;
                     self.inner.output_switching.store(false, Ordering::Release);
-                    return Ok((resolved_name, true));
+                    return Ok((resolved_name, true, paused));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -2706,17 +2977,27 @@ impl AudioEngine {
         }
 
         match self.open_shared_output(target_id, None) {
-            Ok(output) => Ok((self.install_shared_output(output, &mut stream_guard), false)),
+            Ok((output, fallback)) => {
+                let paused = (fallback || !selected_by_user)
+                    && self.pause_on_wireless_handoff(Some(&output.id));
+                Ok((
+                    self.install_shared_output(output, &mut stream_guard),
+                    false,
+                    paused,
+                ))
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "no live audio device available; engaging headless clock");
+                let paused = self.pause_on_wireless_handoff(None);
+                tracing::warn!(error = %e, "no live audio device available");
                 self.install_headless_output();
-                Ok(("Headless Clock".to_string(), false))
+                Ok(("Headless Clock".to_string(), false, paused))
             }
         }
     }
 
     fn begin_output_switch(&self, stream: &mut Option<cpal::Stream>) -> bool {
         self.inner.output_switching.store(true, Ordering::Release);
+        self.inner.pause_fade_total.store(0, Ordering::Release);
         self.inner.clock_enabled.store(false, Ordering::Release);
         self.inner.output_latency_ms.store(0, Ordering::Relaxed);
         *stream = None;
@@ -2730,11 +3011,12 @@ impl AudioEngine {
         &self,
         target: Option<&str>,
         rate_override: Option<u32>,
-    ) -> Result<SharedOutput, AudioError> {
-        open_cpal_output_stream(target, Arc::clone(&self.inner), rate_override).or_else(|error| {
+    ) -> Result<(SharedOutput, bool), AudioError> {
+        open_cpal_output_stream(target, Arc::clone(&self.inner), rate_override)
+            .map(|output| (output, false)).or_else(|error| {
             if target.is_some() {
                 tracing::warn!(%error, "requested shared output unavailable; trying default device");
-                open_cpal_output_stream(None, Arc::clone(&self.inner), rate_override)
+                open_cpal_output_stream(None, Arc::clone(&self.inner), None).map(|output| (output, true))
             } else {
                 Err(error)
             }
@@ -2746,10 +3028,11 @@ impl AudioEngine {
         output: SharedOutput,
         stream: &mut Option<cpal::Stream>,
     ) -> String {
-        self.change_output_rate(output.rate);
+        self.change_output_rate(output.pcm.sample_rate_hz);
+        self.inner.publish_output_format(Some(output.pcm));
         self.inner
             .device_channels
-            .store(u32::from(output.channels), Ordering::Relaxed);
+            .store(u32::from(output.pcm.channels), Ordering::Relaxed);
         self.inner
             .output_bit_depth
             .store(output.bit_depth, Ordering::Relaxed);
@@ -2768,13 +3051,18 @@ impl AudioEngine {
     }
 
     fn install_headless_output(&self) {
+        self.inner.publish_output_format(None);
         self.inner.output_bit_depth.store(32, Ordering::Relaxed);
         self.inner.output_latency_ms.store(0, Ordering::Relaxed);
         *self.inner.active_device_id.write() = None;
         *self.inner.active_device_name.write() = "Headless Clock".to_string();
         *self.inner.output_format_label.write() = "Headless PCM Clock".to_string();
+        if self.allow_silent_clock {
+            ensure_headless_clock_running(&self.inner);
+        } else {
+            self.inner.headless.store(true, Ordering::Release);
+        }
         self.inner.output_switching.store(false, Ordering::Release);
-        ensure_headless_clock_running(&self.inner);
     }
 
     fn change_output_rate(&self, new_rate: u32) {
@@ -3007,7 +3295,13 @@ impl AudioEngine {
         self.inner.output_rate.load(Ordering::Relaxed)
     }
 
-    /// True when running on the silent headless clock (no output device).
+    pub fn output_unavailable(&self) -> bool {
+        !self.allow_silent_clock
+            && self.is_headless()
+            && !self.inner.output_switching.load(Ordering::Acquire)
+    }
+
+    /// True when no hardware output is open, including deliberate silent playback.
     pub fn is_headless(&self) -> bool {
         self.inner.headless.load(Ordering::Relaxed)
     }

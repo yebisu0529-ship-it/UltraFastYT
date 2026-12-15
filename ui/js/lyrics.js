@@ -10,6 +10,17 @@
   const OFFSET_STEP_MS = 100;
   const OFFSET_SHIFT_STEP_MS = 500;
   const OFFSET_PREVIEW_PREFIX = "rytm_preview_lyrics_offset:";
+  const FOLLOW_ANCHOR = 0.36;
+  // The share of the list's height where a line reads comfortably. Keyboard focus is kept inside it,
+  // and with reduced motion the list only jumps once the current line leaves it.
+  const READING_BAND = [0.08, 0.8];
+  const REJOIN_SLACK_PX = 12;
+  const GESTURE_HOLD_MS = 1200;
+  const POINTER_HOLD_MS = 4200;
+  const SCROLL_TAIL_MS = 400;
+  const SEEK_SETTLE_MS = 350;
+  // Scroll events inside this window after our own scrollTo are not the user's.
+  const OWN_SCROLL_MS = { smooth: 1000, instant: 150 };
   const VALID_SECTION_KINDS = new Set(["intro", "verse", "chorus", "drop", "bridge", "outro"]);
   const SECTION_FALLBACK_EN = {
     intro: "Intro",
@@ -146,8 +157,12 @@
     return (isJa ? SECTION_FALLBACK_JA[norm] : SECTION_FALLBACK_EN[norm]) || SECTION_FALLBACK_EN[norm] || "";
   }
 
+  let reducedMotionQuery;
   function isReducedMotionActive() {
-    return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    if (reducedMotionQuery === undefined) {
+      reducedMotionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+    }
+    return Boolean(reducedMotionQuery?.matches);
   }
 
   function readActiveWaveformFxMode(sourceObj) {
@@ -277,6 +292,27 @@
       .replaceAll('"', "&quot;");
   }
 
+  function localized(key, en, ja) {
+    const translated = RYTM.i18n?.t?.(key);
+    if (translated && translated !== key) return translated;
+    return RYTM.i18n?.getLocale?.() === "ja" ? ja : en;
+  }
+
+  // Where a row sits in the list's viewport, and the scroll position that puts it on the anchor.
+  function followGeometry(scroller, row) {
+    const height = scroller.clientHeight;
+    const rect = row.getBoundingClientRect();
+    const top = rect.top - scroller.getBoundingClientRect().top;
+    const limit = Number.isFinite(scroller.scrollHeight) ? Math.max(0, scroller.scrollHeight - height) : Infinity;
+    return {
+      height,
+      top,
+      bottom: top + (rect.height || 0),
+      limit,
+      target: clamp(scroller.scrollTop + top - height * FOLLOW_ANCHOR, 0, limit)
+    };
+  }
+
   function lyricSegments(line, nextStart) {
     const text = line.text || "♪";
     const end = line.end_ms > line.time_ms ? line.end_ms : nextStart;
@@ -322,12 +358,6 @@
     stageStyleEl = document.createElement("style");
     stageStyleEl.id = "rytmLyricsStyle";
     stageStyleEl.textContent = `
-      .lyrics-scroller .lyric-item { font-size: calc(20px * var(--lyric-scale, 1)); }
-      .lyrics-scroller .lyric-item.active { font-size: calc(23px * var(--lyric-scale, 1)); }
-      .lyrics-scroller .lyric-translation { font-size: calc(13px * var(--lyric-scale, 1)); }
-      .lyrics-scroller .lyrics-plain { font-size: calc(15px * var(--lyric-scale, 1)); }
-      .lyrics-header-title { font-size: 14px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
-      .lyrics-header-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; min-width: 0; margin-left: auto; }
       .lyrics-header .chip.lyric-ctl { font-size: 11px; padding: 2px 7px; line-height: 1.5; }
       .lyrics-loading { animation: rytmLyricsPulse 1.2s ease-in-out infinite; }
       @keyframes rytmLyricsPulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.9; } }
@@ -367,6 +397,14 @@
       this.lastClimaxFlag = false;
       this.energizedLineEl = null;
       this.lineSegments = [];
+      this.lineEls = [];
+      // "live" keeps the current line on the anchor; "reading" leaves the list where the user put it.
+      this.follow = "live";
+      this.alignPending = false;
+      this.ownScrollUntil = 0;
+      this.tabStopEl = null;
+      this.returnBtn = null;
+      this.resizeObserver = null;
     }
 
     applyWaveformMap(trackId, rawMap, playbackEpoch = null) {
@@ -414,6 +452,7 @@
           this.unsubLocale = RYTM.i18n.onChange(() => {
             this.lastSectionRenderKey = "";
             this.syncWaveformUi(this.lastPositionMs);
+            this.labelReturnControl();
           });
         } catch (_) {}
       }
@@ -538,6 +577,7 @@
       storeScale(this.fontScale);
       const scroller = this.container && this.container.querySelector(".lyrics-scroller");
       if (scroller) scroller.style.setProperty("--lyric-scale", String(this.fontScale));
+      if (this.follow === "live") this.followActiveLine({ instant: true });
     }
 
     async loadOffset(id) {
@@ -656,7 +696,7 @@
           ${sourceLabel ? `<span class="tag-pill">${escapeHtml(sourceLabel)}</span>` : ""}`;
       return `
         <div class="lyrics-header">
-          <strong class="lyrics-header-title">${escapeHtml(headerLabel)}</strong>
+          <strong class="lyrics-header-title" id="lyricsHeaderTitle">${escapeHtml(headerLabel)}</strong>
           <div class="lyrics-header-actions">
             <button class="chip lyric-ctl" data-lyric-ctl="scale-down" type="button" aria-label="${escapeHtml(smallerLabel)}">A-</button>
             <button class="chip lyric-ctl" data-lyric-ctl="scale-up" type="button" aria-label="${escapeHtml(largerLabel)}">A+</button>
@@ -741,18 +781,27 @@
       const headerLabel = isLoading ? t("lyrics_loading") : (isSynced ? t("lyrics_title") : t("lyrics_unsynced"));
       const sourceLabel = this.formatSourceLabel(b && b.source);
 
+      this.resizeObserver?.disconnect();
+      this.resizeObserver = null;
+      this.container.classList?.add("lyrics-host");
       this.container.innerHTML = `
         ${this.renderHeaderHtml({ headerLabel, isSynced, sourceLabel, isLoading })}
         <div class="lyrics-scroller" id="lyricsScrollerEl"></div>
+        <button class="lyrics-return" data-lyric-return type="button" aria-keyshortcuts="Escape" hidden></button>
       `;
 
       const scroller = this.container.querySelector("#lyricsScrollerEl");
+      this.returnBtn = this.container.querySelector("[data-lyric-return]");
       this.lineSegments = [];
+      this.lineEls = [];
+      this.tabStopEl = null;
+      this.follow = "live";
+      this.alignPending = false;
+      this.userScrollUntil = 0;
+      this.ownScrollUntil = 0;
       scroller.style.setProperty("--lyric-scale", String(this.fontScale));
       if (this.focusMode) scroller.classList.add("lyrics-focus-on");
-      scroller.addEventListener("wheel", () => {
-        this.userScrollUntil = Date.now() + 4200;
-      }, { passive: true });
+      this.bindListEvents(scroller);
 
       if (isLoading) {
         const loading = document.createElement("div");
@@ -765,6 +814,7 @@
           const item = document.createElement("button");
           item.type = "button";
           item.className = "lyric-item";
+          item.tabIndex = -1;
           item.dataset.index = String(idx);
           const text = line.text || "♪";
           const main = document.createElement("span");
@@ -791,9 +841,17 @@
               const target = Math.max(0, (line.time_ms || 0) - this.offsetMs);
               this.onSeek(target);
             }
+            this.setFollow("live");
+            this.userScrollUntil = Date.now() + SEEK_SETTLE_MS;
+            this.alignPending = true;
           });
           scroller.appendChild(item);
+          this.lineEls.push(item);
         });
+        scroller.classList.add("lyrics-synced");
+        scroller.setAttribute("role", "group");
+        scroller.setAttribute("aria-labelledby", "lyricsHeaderTitle");
+        this.watchListSize(scroller);
       } else if (hasPlain) {
         const pre = document.createElement("div");
         pre.className = "lyrics-plain selectable";
@@ -808,6 +866,7 @@
       }
 
       this.bindHeaderEvents();
+      this.labelReturnControl();
 
       if (isSynced) {
         const idx = this.recomputeActiveIndex(this.lastPositionMs);
@@ -1011,15 +1070,205 @@
       this.applyActiveLineEnergyClass(ctx.energyTier);
     }
 
-    syncActive(instant) {
-      if (!this.container) return;
-      const scroller = this.container.querySelector("#lyricsScrollerEl");
+    get listEl() {
+      return this.container ? this.container.querySelector("#lyricsScrollerEl") : null;
+    }
+
+    bindListEvents(scroller) {
+      const passive = { passive: true };
+      scroller.addEventListener("wheel", () => this.noteGesture(), passive);
+      scroller.addEventListener("touchmove", () => this.noteGesture(), passive);
+      scroller.addEventListener("pointerdown", () => {
+        this.userScrollUntil = Math.max(this.userScrollUntil, Date.now() + POINTER_HOLD_MS);
+      }, passive);
+      scroller.addEventListener("scroll", () => this.onListScroll(scroller), passive);
+      scroller.addEventListener("scrollend", () => this.onListScrollEnd(), passive);
+      scroller.addEventListener("keydown", (e) => this.onListKeydown(e));
+      scroller.addEventListener("focusin", (e) => this.setTabStop(e.target?.closest?.(".lyric-item")));
+      this.returnBtn?.addEventListener("click", () => this.returnToCurrent());
+    }
+
+    watchListSize(scroller) {
+      const fit = () => {
+        const height = scroller.clientHeight;
+        if (!(height > 0)) return;
+        const lead = Math.round(height * FOLLOW_ANCHOR);
+        scroller.style.setProperty("--lyric-lead", `${lead}px`);
+        scroller.style.setProperty("--lyric-tail", `${height - lead}px`);
+      };
+      fit();
+      if (typeof ResizeObserver !== "function") return;
+      this.resizeObserver = new ResizeObserver(() => {
+        fit();
+        if (this.follow === "live") this.followActiveLine({ instant: true });
+      });
+      this.resizeObserver.observe(scroller, { box: "border-box" });
+    }
+
+    noteGesture() {
+      this.userScrollUntil = Math.max(this.userScrollUntil, Date.now() + GESTURE_HOLD_MS);
+      this.ownScrollUntil = 0;
+    }
+
+    onListScroll(scroller) {
+      const now = Date.now();
+      if (!this.lineEls.length || now <= this.ownScrollUntil || now > this.userScrollUntil) return;
+      this.userScrollUntil = Math.max(this.userScrollUntil, now + SCROLL_TAIL_MS);
+      if (this.follow === "reading") this.syncReturnControl();
+      else if (!this.isAtLivePosition(scroller)) this.setFollow("reading");
+    }
+
+    onListScrollEnd() {
+      const now = Date.now();
+      if (now <= this.ownScrollUntil) {
+        this.ownScrollUntil = 0;
+        return;
+      }
+      if (this.follow !== "reading") return;
+      this.userScrollUntil = Math.min(this.userScrollUntil, now - 1);
+      this.followActiveLine();
+    }
+
+    onListKeydown(e) {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "Escape") {
+        if (this.follow !== "reading") return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.returnToCurrent();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const from = this.lineEls.indexOf(e.target?.closest?.(".lyric-item"));
+        if (from < 0) return;
+        e.preventDefault();
+        this.focusLine(clamp(from + (e.key === "ArrowDown" ? 1 : -1), 0, this.lineEls.length - 1));
+      } else if (e.key === "PageDown" || e.key === "PageUp") {
+        this.noteGesture();
+      }
+    }
+
+    focusLine(index) {
+      const scroller = this.listEl;
+      const row = this.lineEls[index];
+      if (!scroller || !row) return;
+      this.noteGesture();
+      this.setTabStop(row);
+      row.focus?.({ preventScroll: true });
+      const { height, top, bottom, limit } = followGeometry(scroller, row);
+      const shift = top < height * READING_BAND[0]
+        ? top - height * READING_BAND[0]
+        : Math.max(0, bottom - height * READING_BAND[1]);
+      const next = clamp(scroller.scrollTop + shift, 0, limit);
+      if (next === scroller.scrollTop) return;
+      this.scrollList(scroller, next, "instant");
+      this.setFollow("reading");
+    }
+
+    setTabStop(row) {
+      if (!row || row === this.tabStopEl) return;
+      if (this.tabStopEl) this.tabStopEl.tabIndex = -1;
+      row.tabIndex = 0;
+      this.tabStopEl = row;
+    }
+
+    focusCurrentLine() {
+      const row = this.lineEls[Math.max(0, this.activeIndex)];
+      this.setTabStop(row);
+      row?.focus?.({ preventScroll: true });
+    }
+
+    setFollow(mode) {
+      if (this.follow === mode) return;
+      const controlHadFocus = Boolean(this.returnBtn) && document.activeElement === this.returnBtn;
+      this.follow = mode;
+      this.syncReturnControl();
+      if (mode === "live" && controlHadFocus) this.focusCurrentLine();
+    }
+
+    syncReturnControl() {
+      const btn = this.returnBtn;
+      if (!btn) return;
+      const reading = this.follow === "reading";
+      btn.hidden = !reading;
+      if (!reading) return;
+      const scroller = this.listEl;
+      const row = this.lineEls[this.activeIndex];
+      const below = Boolean(scroller && row) && followGeometry(scroller, row).target > scroller.scrollTop;
+      btn.dataset.direction = below ? "down" : "up";
+    }
+
+    labelReturnControl() {
+      const btn = this.returnBtn;
+      if (!btn) return;
+      btn.textContent = localized("lyrics_follow_return", "Back to current line", "現在の行へ戻る");
+      btn.title = localized(
+        "lyrics_follow_return_hint",
+        "Back to the current line and follow it again (Esc)",
+        "現在の行へ戻り、自動追従を再開 (Esc)"
+      );
+    }
+
+    returnToCurrent() {
+      const focusInList = Boolean(this.listEl?.contains?.(document.activeElement));
+      this.userScrollUntil = 0;
+      this.setFollow("live");
+      this.followActiveLine({ force: true });
+      if (focusInList) this.focusCurrentLine();
+    }
+
+    isAtLivePosition(scroller) {
+      const row = this.lineEls[this.activeIndex];
+      if (!row) return !(scroller.scrollTop > 2);
+      const { top, bottom, target } = followGeometry(scroller, row);
+      const shift = target - scroller.scrollTop;
+      return shift <= REJOIN_SLACK_PX && shift >= top - bottom - REJOIN_SLACK_PX;
+    }
+
+    followActiveLine({ instant = false, force = false } = {}) {
+      const scroller = this.listEl;
       if (!scroller) return;
-      const nodes = scroller.querySelectorAll(".lyric-item");
-      nodes.forEach((el, i) => {
+      if (this.follow === "reading") {
+        if (Date.now() <= this.userScrollUntil || !this.isAtLivePosition(scroller)) {
+          this.syncReturnControl();
+          return;
+        }
+        this.setFollow("live");
+      }
+      if (Date.now() <= this.userScrollUntil) {
+        this.alignPending = true;
+        return;
+      }
+      this.alignPending = false;
+      const reduced = isReducedMotionActive();
+      const row = this.lineEls[this.activeIndex];
+      let target = 0;
+      if (row) {
+        const box = followGeometry(scroller, row);
+        const inBand = box.top >= box.height * READING_BAND[0] && box.bottom <= box.height * READING_BAND[1];
+        if (reduced && inBand && !force) return;
+        target = box.target;
+      } else if (!(scroller.scrollTop > 2)) {
+        return;
+      }
+      this.scrollList(scroller, target, instant || reduced ? "instant" : "smooth");
+    }
+
+    scrollList(scroller, top, behavior) {
+      this.ownScrollUntil = Date.now() + OWN_SCROLL_MS[behavior];
+      try {
+        scroller.scrollTo({ top, behavior });
+      } catch (_) {
+        scroller.scrollTop = top;
+      }
+    }
+
+    syncActive(instant) {
+      const scroller = this.listEl;
+      if (!scroller) return;
+      this.lineEls.forEach((el, i) => {
         const isActive = i === this.activeIndex;
         el.classList.toggle("active", isActive);
         el.classList.toggle("past", this.activeIndex >= 0 && i < this.activeIndex);
+        el.classList.toggle("upnext", this.activeIndex < 0 && i === 0);
         if (isActive) el.setAttribute("aria-current", "true");
         else el.removeAttribute("aria-current");
         if (!isActive) {
@@ -1030,33 +1279,11 @@
           this.energizedLineEl = el;
         }
       });
+      if (!scroller.contains?.(document.activeElement)) {
+        this.setTabStop(this.lineEls[Math.max(0, this.activeIndex)]);
+      }
       this.syncLineProgress();
-
-      const scrollBehavior = (instant || isReducedMotionActive())
-        ? "instant"
-        : "smooth";
-
-      if (this.activeIndex < 0) {
-        if (scroller.scrollTop > 2) {
-          try {
-            scroller.scrollTo({ top: 0, behavior: scrollBehavior });
-          } catch (_) {
-            scroller.scrollTop = 0;
-          }
-        }
-        return;
-      }
-
-      const target = nodes[this.activeIndex];
-      if (!target || Date.now() <= this.userScrollUntil) return;
-      const scrollerTop = scroller.getBoundingClientRect().top;
-      const targetTop = target.getBoundingClientRect().top - scrollerTop + scroller.scrollTop;
-      const scrollTop = Math.max(0, targetTop - scroller.clientHeight * 0.36);
-      try {
-        scroller.scrollTo({ top: scrollTop, behavior: scrollBehavior });
-      } catch (_) {
-        scroller.scrollTop = scrollTop;
-      }
+      this.followActiveLine({ instant });
     }
 
     syncLineProgress() {
@@ -1086,6 +1313,7 @@
           this.syncActive(false);
         } else {
           this.syncLineProgress();
+          if (this.alignPending) this.followActiveLine();
         }
       }
       this.syncWaveformUi(this.lastPositionMs, wfContext);

@@ -333,6 +333,7 @@
         output_device: null,
         wasapi_exclusive_active: false,
         queue: {
+          revision: 0,
           items: tracks.slice(),
           current_index: 0,
           shuffle: false,
@@ -880,6 +881,7 @@
 
     // ---- Audio Devices & Output ----
     getAudioDevices() { return this.request("GET", "/api/audio/devices"); }
+    retryAudioOutput() { return this.request("POST", "/api/audio/retry", {}); }
     setAudioOutput(payload) { return this.request("POST", "/api/audio/output", payload); }
 
     // ---- UltraFastYT Cinema Axis ----
@@ -957,8 +959,17 @@
       return this.request("POST", "/api/queue/play-next", body);
     }
     clearQueue() { return this.request("DELETE", "/api/player/queue"); }
-    reorderQueue(from_index, to_index) { return this.request("PUT", "/api/player/queue", { from_index, to_index }); }
-    removeQueueIndex(index) { return this.request("DELETE", `/api/player/queue/${index}`); }
+    playQueueIndex(index, revision) {
+      return this.request("POST", "/api/player/queue/jump", { index, revision });
+    }
+    reorderQueue(from_index, to_index, revision) {
+      return this.request("PUT", "/api/player/queue", { from_index, to_index, revision });
+    }
+    removeQueueIndex(index, revision) {
+      const suffix = Number.isSafeInteger(revision) ? `?revision=${revision}` : "";
+      return this.request("DELETE", `/api/player/queue/${index}${suffix}`);
+    }
+    undoQueueRemoval(revision) { return this.request("POST", "/api/player/queue/undo", { revision }); }
     handoff(toAxis, media_id, position_ms) {
       return this.request("POST", "/api/handoff", {
         to_axis: this.toWireAxis(toAxis),
@@ -1339,7 +1350,7 @@
           mixes
         };
       }
-      if (pn === "/api/audio/devices") {
+      if (pn === "/api/audio/devices" || (pn === "/api/audio/retry" && method === "POST")) {
         return {
           active_device: p.config.audio_output_device || "default",
           exclusive_active: Boolean(p.config.wasapi_exclusive),
@@ -1511,7 +1522,11 @@
           snap.palette = p.palettes[body.track.id] || snap.palette;
           const idx = snap.queue.items.findIndex((t) => t.id === body.track.id);
           if (idx >= 0) snap.queue.current_index = idx;
-          else { snap.queue.items.unshift(body.track); snap.queue.current_index = 0; }
+          else {
+            snap.queue.items.unshift(body.track);
+            snap.queue.current_index = 0;
+            snap.queue.revision++;
+          }
         }
         if (body && body.video) {
           snap.current_video = body.video;
@@ -1592,6 +1607,7 @@
         snap.position_ms = 0;
         snap.status = { state: "playing" };
         snap.queue.items.unshift(localTrack);
+        snap.queue.revision++;
         snap.queue.current_index = 0;
         this.emit("state", snap);
         return snap;
@@ -1599,7 +1615,8 @@
       if (pn === "/api/player/pause") { snap.status = { state: "paused" }; this.emit("state", snap); return snap; }
       if (pn === "/api/player/resume") { snap.status = { state: "playing" }; this.emit("state", snap); return snap; }
       if (pn === "/api/player/next" || pn === "/api/player/prev") {
-        const len = snap.queue.items.length || 1;
+        const len = snap.queue.items.length;
+        if (!len) return snap;
         const cur = snap.queue.current_index ?? 0;
         const nextIdx = pn.endsWith("next") ? (cur + 1) % len : (cur - 1 + len) % len;
         snap.queue.current_index = nextIdx;
@@ -1644,24 +1661,48 @@
       if (pn === "/api/queue/play-next" && method === "POST") {
         const tr = body && (body.track || body);
         if (tr && tr.id) {
-          const insertAt = Math.min(snap.queue.items.length, (snap.queue.current_index || 0) + 1);
+          const insertAt = (snap.queue.current_index ?? -1) + 1;
+          snap.queue.revision++;
           snap.queue.items.splice(insertAt, 0, tr);
           this.emit("state", snap);
         }
         return snap.queue;
       }
+      if (pn === "/api/player/queue/jump" && method === "POST") {
+        const { index, revision } = body;
+        const q = snap.queue;
+        if (!Number.isInteger(index) || !q.items[index] ||
+            (revision != null && q.revision !== revision)) throw new Error("queue_changed");
+        q.current_index = index;
+        snap.axis = "music";
+        snap.current_video = null;
+        snap.video_mode = null;
+        snap.current_track = q.items[index];
+        snap.audio_media_id = snap.current_track.id;
+        snap.duration_ms = snap.current_track.duration_ms || 0;
+        snap.palette = p.palettes[snap.current_track.id] || snap.palette;
+        snap.position_ms = 0;
+        snap.status = { state: "playing" };
+        this.emit("state", snap);
+        return snap;
+      }
       if (pn === "/api/player/queue") {
         if (method === "DELETE") {
           snap.queue.items = [];
           snap.queue.current_index = null;
+          snap.queue.revision++;
           this.emit("state", snap);
           return snap.queue;
         }
         if (method === "POST" && body) {
-          if (typeof body.shuffle === "boolean") snap.queue.shuffle = body.shuffle;
+          if (typeof body.shuffle === "boolean" && snap.queue.shuffle !== body.shuffle) {
+            snap.queue.shuffle = body.shuffle;
+            snap.queue.revision++;
+          }
           if (body.repeat) snap.queue.repeat = body.repeat;
           if (typeof body.autoplay_radio === "boolean") snap.queue.autoplay_radio = body.autoplay_radio;
           if (Array.isArray(body.tracks) && body.tracks.length > 0) {
+            snap.queue.revision += body.play_now ? 1 : body.tracks.length;
             if (body.play_now) {
               const first = body.tracks[0];
               snap.current_track = first;
@@ -1676,17 +1717,56 @@
             }
           }
         } else if (method === "PUT" && body) {
-          const [moved] = snap.queue.items.splice(body.from_index, 1);
-          if (moved) snap.queue.items.splice(body.to_index, 0, moved);
+          const { from_index: from, to_index: to, revision } = body;
+          const q = snap.queue;
+          if (![from, to].every(i => Number.isInteger(i) && q.items[i]) ||
+              (revision != null && q.revision !== revision)) throw new Error("queue_changed");
+          if (from !== to) {
+            const [moved] = q.items.splice(from, 1);
+            q.items.splice(to, 0, moved);
+            if (q.current_index === from) q.current_index = to;
+            else if (from < q.current_index && to >= q.current_index) q.current_index--;
+            else if (from > q.current_index && to <= q.current_index && q.current_index != null) q.current_index++;
+            q.revision++;
+          }
         }
         this.emit("state", snap);
         return snap.queue;
       }
-      if (pn.startsWith("/api/player/queue/") && method === "DELETE") {
-        const idx = Number(pn.split("/").pop());
-        snap.queue.items.splice(idx, 1);
+      if (pn === "/api/player/queue/undo" && method === "POST") {
+        const q = snap.queue, removed = p.lastRemoval;
+        if (!removed || removed.revision !== q.revision || body?.revision !== q.revision) throw new Error("queue_changed");
+        p.lastRemoval = null;
+        q.items.splice(removed.index, 0, removed.track);
+        q.revision++;
+        if (q.current_index != null && q.current_index >= removed.index) q.current_index++;
+        if (q.items.length === 1 && removed.wasCurrent) {
+          q.current_index = 0;
+          snap.current_track = removed.track;
+          snap.duration_ms = removed.track.duration_ms;
+        }
         this.emit("state", snap);
-        return snap.queue;
+        return q;
+      }
+      if (pn.startsWith("/api/player/queue/") && method === "DELETE") {
+        const q = snap.queue;
+        const index = Number(pn.split("/").pop());
+        if (!Number.isInteger(index) || !q.items[index] ||
+            (url.searchParams.has("revision") && q.revision !== Number(url.searchParams.get("revision")))) {
+          throw new Error("queue_changed");
+        }
+        const wasCurrent = index === q.current_index;
+        const [track] = q.items.splice(index, 1);
+        p.lastRemoval = { index, track, wasCurrent, revision: ++q.revision };
+        if (wasCurrent) {
+          q.current_index = q.items.length ? Math.min(index, q.items.length - 1) : null;
+          snap.current_track = q.items[q.current_index] || null;
+          snap.position_ms = 0;
+          snap.duration_ms = snap.current_track?.duration_ms || 0;
+          if (!snap.current_track) snap.status = { state: "stopped" };
+        } else if (q.current_index > index) q.current_index--;
+        this.emit("state", snap);
+        return q;
       }
       if (pn === "/api/axis" && method === "POST" && body && body.axis) {
         snap.axis = this.normalizeAxis(body.axis);

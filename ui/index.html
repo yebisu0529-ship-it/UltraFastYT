@@ -6,6 +6,9 @@
   <title>UltraFastYT — YT &amp; YTM UltraFast</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles/kodama.css">
+  <link rel="stylesheet" href="styles/audio-output.css">
+  <link rel="stylesheet" href="styles/lyrics-focus.css">
+  <link rel="stylesheet" href="styles/transport.css">
 </head>
 <body>
   <div class="custom-wallpaper-layer" id="customWallpaperLayer" aria-hidden="true"></div>
@@ -271,13 +274,13 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
         </button>
         <span class="dock-divider" aria-hidden="true"></span>
-        <button class="ctrl-btn" id="dockPrevBtn" type="button" title="Previous" aria-label="Previous" data-i18n-title="dock_prev" data-i18n-aria-label="dock_prev">
+        <button class="ctrl-btn" id="dockPrevBtn" type="button" aria-keyshortcuts="Shift+P" title="Previous" aria-label="Previous" data-i18n-title="dock_prev" data-i18n-aria-label="dock_prev">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>
         </button>
         <button class="play-orb" id="dockPlayBtn" type="button" title="Play / Pause (Space)" aria-label="Play / Pause (Space)" data-i18n-title="dock_play_pause" data-i18n-aria-label="dock_play_pause">
           <svg id="dockPlayIcon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"/></svg>
         </button>
-        <button class="ctrl-btn" id="dockNextBtn" type="button" title="Next" aria-label="Next" data-i18n-title="dock_next" data-i18n-aria-label="dock_next">
+        <button class="ctrl-btn" id="dockNextBtn" type="button" aria-keyshortcuts="Shift+N" title="Next" aria-label="Next" data-i18n-title="dock_next" data-i18n-aria-label="dock_next">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>
         </button>
         <span class="dock-divider" aria-hidden="true"></span>
@@ -446,6 +449,7 @@
   <script defer src="js/discover.js"></script>
   <script defer src="js/dom-bridge.js"></script>
   <script defer src="js/ai-agent.js"></script>
+  <script defer src="js/audio-output.js"></script>
   <script defer src="js/app.js"></script>
 </body>
 </html>
