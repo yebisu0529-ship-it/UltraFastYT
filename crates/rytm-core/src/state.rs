@@ -6,9 +6,10 @@
 //! xorshift PRNG seeded at construction, so shuffle sequences are
 //! reproducible in tests.
 
+use crate::recording::RecordingKey;
 use crate::types::{
     AdaptivePalette, AppAxis, EqSettings, HandoffPayload, MediaSource, PlaybackSnapshot,
-    PlaybackStatus, RepeatMode, Track, VideoItem,
+    PlaybackStatus, QueueState, RepeatMode, Track, VideoItem,
 };
 
 /// Position of the current track beyond which [`PlayerEngineState::prev`]
@@ -107,8 +108,10 @@ impl PlayerEngineState {
     }
 
     /// Adopt an existing snapshot (e.g. restored from persistence) and
-    /// rebuild the internal invariants from it.
-    pub fn from_snapshot(snapshot: PlaybackSnapshot, seed: u64) -> Self {
+    /// rebuild the internal invariants from it. A saved playing order goes on
+    /// where it was.
+    pub fn from_snapshot(mut snapshot: PlaybackSnapshot, seed: u64) -> Self {
+        let saved_order = std::mem::take(&mut snapshot.queue.order);
         let mut state = Self {
             snapshot,
             shuffle_order: Vec::new(),
@@ -116,7 +119,13 @@ impl PlayerEngineState {
             rng: if seed == 0 { FALLBACK_SEED } else { seed },
         };
         state.set_chosen_len(state.chosen_len());
-        state.rebuild_order();
+        let mut covered = saved_order.clone();
+        covered.sort_unstable();
+        if state.snapshot.queue.shuffle && covered.into_iter().eq(0..state.queue_len()) {
+            state.shuffle_order = saved_order;
+        } else {
+            state.rebuild_order();
+        }
         state
     }
 
@@ -661,6 +670,18 @@ impl PlayerEngineState {
         self.snapshot.queue.radio_from = (chosen < self.queue_len()).then_some(chosen);
     }
 
+    /// Radio songs still to come make way for the same recording at `index`.
+    fn drop_radio_copies(&mut self, index: usize) {
+        let key = RecordingKey::of(&self.snapshot.queue.items[index]);
+        let upcoming = self.current_index().map_or(0, |current| current + 1);
+        let first = self.chosen_len().max(upcoming).max(index + 1);
+        for copy in (first..self.queue_len()).rev() {
+            if RecordingKey::of(&self.snapshot.queue.items[copy]) == key {
+                self.take_item(copy);
+            }
+        }
+    }
+
     /// Put a track the listener chose at `index` in the queue and at `slot` in
     /// the playback order. Radio songs in front of it have been heard, or were
     /// put there by the listener, and count as chosen from now on.
@@ -685,6 +706,7 @@ impl PlayerEngineState {
         };
         self.shuffle_order.insert(slot, index);
         self.set_chosen_len(chosen);
+        self.drop_radio_copies(index);
     }
 
     /// Take an item out of the queue and the playback order. Returns it with
@@ -788,9 +810,9 @@ impl PlayerEngineState {
         true
     }
 
-    /// Remove a queue item by index. Removing the focused item focuses its
-    /// successor (the previous item when it was last) and clears the player
-    /// when the queue becomes empty. Returns `false` for out-of-range
+    /// Remove a queue item by index. Removing the focused item focuses the one
+    /// that plays after it (the one before when it was last) and clears the
+    /// player when the queue becomes empty. Returns `false` for out-of-range
     /// indices.
     pub fn remove_queue_item(&mut self, index: usize) -> bool {
         let len = self.snapshot.queue.items.len();
@@ -818,7 +840,7 @@ impl PlayerEngineState {
                 self.snapshot.position_ms = 0;
                 self.snapshot.duration_ms = 0;
             } else {
-                let focus = index.min(new_len - 1);
+                let focus = self.shuffle_order[order_slot.min(new_len - 1)];
                 self.snapshot.queue.current_index = Some(focus);
                 self.load_current();
                 self.snapshot.position_ms = 0;
@@ -877,6 +899,7 @@ impl PlayerEngineState {
                 self.load_current();
             }
         }
+        self.drop_radio_copies(index);
         true
     }
 
@@ -1009,6 +1032,16 @@ impl PlayerEngineState {
     /// Focused queue index, if any.
     pub fn current_index(&self) -> Option<usize> {
         self.snapshot.queue.current_index
+    }
+
+    /// The queue as it has to be saved, with the playing order that a running
+    /// player keeps to itself.
+    pub fn queue_to_save(&self) -> QueueState {
+        let mut queue = self.snapshot.queue.clone();
+        if queue.shuffle {
+            queue.order.clone_from(&self.shuffle_order);
+        }
+        queue
     }
 
     /// The internal playback order (queue indices). Identity when shuffle is
@@ -1468,6 +1501,24 @@ mod tests {
         assert_eq!(state.snapshot.status, PlaybackStatus::Playing);
         assert_eq!(state.snapshot.position_ms, 0);
         assert_eq!(state.snapshot.duration_ms, 120_000);
+    }
+
+    #[test]
+    fn removing_the_song_that_plays_goes_on_in_playing_order() {
+        for seed in 1..=40 {
+            let mut state = PlayerEngineState::new(seed);
+            state.set_shuffle(true);
+            let list = ["a", "b", "c", "d"].map(|id| track(id, 1)).to_vec();
+            state.replace_queue(list, 0);
+            state.append_radio(vec![track("r1", 1)]);
+            for _ in 0..4 {
+                let next = state.peek_next().unwrap().id;
+                assert!(state.remove_queue_item(state.current_index().unwrap()));
+                let now = state.snapshot.current_track.clone().unwrap().id;
+                assert_eq!(now, next, "seed {seed}");
+            }
+            assert_eq!(ids(&state), "| [r1]", "every chosen song came before the radio");
+        }
     }
 
     #[test]
@@ -2149,6 +2200,78 @@ mod tests {
         assert!(state.undo_queue_removal(revision));
         assert_eq!(ids(&state), "[x] m | r1 r2");
         assert_eq!(state.shuffle_order(), &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_song_the_listener_queues_leaves_the_radio() {
+        let mut state = song_with_radio(70);
+        let mut other_upload = track("r2-video", 10_000);
+        other_upload.title = "Title r2 【MV】".into();
+        assert_eq!(state.enqueue_next(other_upload), 1);
+        assert_eq!(ids(&state), "[x] r2-video | r1 r3");
+        assert_eq!(state.enqueue(track("r1", 10_000)), 2);
+        assert_eq!(ids(&state), "[x] r2-video r1 | r3");
+        // Queueing the same song twice by hand is a choice.
+        state.enqueue_next(track("r1", 10_000));
+        assert_eq!(ids(&state), "[x] r1 r2-video r1 | r3");
+
+        // What the radio already played stays reachable with Previous.
+        let mut state = song_with_radio(71);
+        state.next();
+        state.next();
+        state.enqueue(track("r1", 10_000));
+        assert_eq!(ids(&state), "x r1 [r2] r1 | r3");
+    }
+
+    #[test]
+    fn undoing_a_removal_does_not_double_a_song_the_radio_added_meanwhile() {
+        for removed in ["m", "r1"] {
+            let mut state = PlayerEngineState::new(72);
+            state.play_track(track("x", 1));
+            state.enqueue(track("m", 1));
+            state.append_radio(vec![track("r1", 1), track("r2", 1)]);
+            let index = if removed == "m" { 1 } else { 2 };
+            state.remove_queue_item(index);
+            let revision = state.snapshot.queue.revision;
+            state.append_radio(vec![track(removed, 1), track("r3", 1)]);
+            assert!(state.undo_queue_removal(revision));
+            assert_eq!(ids(&state), "[x] m | r1 r2 r3");
+        }
+    }
+
+    #[test]
+    fn a_restart_goes_on_with_the_shuffled_order() {
+        for seed in 1..=40 {
+            let mut state = PlayerEngineState::new(seed);
+            state.set_shuffle(true);
+            let list = ["a", "b", "c", "d", "e"].map(|id| track(id, 1)).to_vec();
+            state.replace_queue(list, 2);
+            state.append_radio(vec![track("r1", 1), track("r2", 1)]);
+            state.next();
+            state.next();
+            let saved = PlaybackSnapshot {
+                queue: state.queue_to_save(),
+                current_track: state.snapshot.current_track.clone(),
+                ..PlaybackSnapshot::default()
+            };
+            let mut reopened = PlayerEngineState::from_snapshot(saved.clone(), seed + 1);
+            assert_eq!(reopened.shuffle_order(), state.shuffle_order());
+            assert_eq!(reopened.snapshot.queue, state.snapshot.queue);
+            assert_eq!(reopened.peek_next(), state.peek_next());
+            assert_eq!(reopened.peek_prev(), state.peek_prev());
+
+            // An order that does not fit the list is made anew.
+            for order in [vec![0, 1], vec![0; 7], vec![0, 1, 2, 3, 4, 5, 9]] {
+                let mut damaged = saved.clone();
+                damaged.queue.order = order;
+                let reopened = PlayerEngineState::from_snapshot(damaged, seed);
+                let mut order = reopened.shuffle_order().to_vec();
+                order.sort_unstable();
+                assert!(order.into_iter().eq(0..7));
+            }
+            reopened.set_shuffle(false);
+            assert!(reopened.queue_to_save().order.is_empty());
+        }
     }
 
     #[test]

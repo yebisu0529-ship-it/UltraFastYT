@@ -25,7 +25,7 @@ use rytm_core::{
     AppAxis, CinemaPreferences, CinemaVideoMode, GlassMode, PlaybackStatus, SponsorSegment,
     VideoDetails, VideoItem,
 };
-use rytm_server::{BackendResult, PlayRequest, RytmBackend};
+use rytm_server::{BackendError, BackendResult, PlayRequest, RytmBackend};
 
 use crate::{
     WindowAction,
@@ -2729,7 +2729,13 @@ fn load_streams(
             app.store.yt_watch_loading = false;
             match result {
                 Ok(streams) => app.store.yt_streams = Some(streams),
-                Err(error) => state.update(cx, |ui, _| ui.streams_error = Some(error.to_string())),
+                Err(error) => {
+                    let message = match error {
+                        BackendError::Upstream(message) => message,
+                        other => other.to_string(),
+                    };
+                    state.update(cx, |ui, _| ui.streams_error = Some(message));
+                }
             }
         },
         cx,

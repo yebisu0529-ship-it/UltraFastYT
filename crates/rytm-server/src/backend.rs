@@ -183,6 +183,10 @@ pub struct EnqueueRequest {
     pub repeat: Option<rytm_core::RepeatMode>,
     /// Toggle radio autoplay.
     pub autoplay_radio: Option<bool>,
+    /// With `play_now`, what [`RytmBackend::begin_pick`] gave out at the click. When the
+    /// listener has picked something else since, nothing changes.
+    #[serde(skip)]
+    pub pick: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -400,6 +404,12 @@ pub trait RytmBackend: Send + Sync + 'static {
     /// `GET /api/music/home/personal` -> shelves built from what was heard on this device.
     fn music_home_personal(&self) -> BoxedFut<'_, BackendResult<Vec<MusicHomeSection>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// The listener just picked something that has to be loaded before it can play. Handing
+    /// the pick on in [`EnqueueRequest::pick`] keeps a slow answer from replacing something
+    /// they picked later. Whatever plays at once counts as a pick by itself.
+    fn begin_pick(&self) -> u64 {
+        0
     }
     /// `POST /api/player/radio` -> plays the track and lets similar music follow it.
     fn start_radio(&self, track: Track) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
@@ -741,6 +751,9 @@ pub trait RytmBackend: Send + Sync + 'static {
     fn list_liked(&self) -> BoxedFut<'_, BackendResult<Vec<Track>>>;
     /// `POST /api/library/liked` — returns the new liked state of the track.
     fn toggle_like(&self, track: Track) -> BoxedFut<'_, BackendResult<bool>>;
+    /// `POST /api/library/liked` with `liked` — likes the track or takes the like away,
+    /// whatever another client did in the meantime.
+    fn set_liked(&self, track: Track, liked: bool) -> BoxedFut<'_, BackendResult<()>>;
     /// `GET /api/library/playlists`.
     fn list_playlists(&self) -> BoxedFut<'_, BackendResult<Vec<Playlist>>>;
     /// `POST /api/library/playlists`.
@@ -756,14 +769,17 @@ pub trait RytmBackend: Send + Sync + 'static {
         playlist_id: String,
         track: Track,
     ) -> BoxedFut<'_, BackendResult<Playlist>>;
-    /// `DELETE /api/library/playlists/:id/tracks/:track_id` — remove one track from a
-    /// playlist and return the updated playlist.
+    /// `DELETE /api/library/playlists/:id/tracks/:track_id?place=..` — remove one track from
+    /// a playlist and return the updated playlist. `place` counts from the top and tells
+    /// copies of one song apart. When another song is there by now, the answer is
+    /// `playlist_changed` and nothing is removed.
     fn remove_playlist_track(
         &self,
         playlist_id: String,
         track_id: String,
+        place: Option<usize>,
     ) -> BoxedFut<'_, BackendResult<Playlist>> {
-        let _ = (playlist_id, track_id);
+        let _ = (playlist_id, track_id, place);
         Box::pin(async { Err(BackendError::not_found("not implemented")) })
     }
     /// `DELETE /api/library/playlists/:id`.

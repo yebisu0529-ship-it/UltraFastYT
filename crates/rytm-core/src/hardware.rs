@@ -140,6 +140,9 @@ pub struct HardwareDiagnosis {
 #[serde(default)]
 pub struct ApplyHardwareSetupRequest {
     pub dismiss_only: bool,
+    /// The ID of the output the listener said yes to. When another one is active by now,
+    /// nothing is applied: exclusive output silences other apps on the device it takes.
+    pub for_device: Option<String>,
     #[serde(deserialize_with = "deserialize_audio_profile")]
     pub audio_profile: Option<AudioOptimizationProfile>,
     pub set_audio_output_device: bool,
@@ -181,6 +184,13 @@ fn deserialize_sheetsage_tier<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ApplyHardwareSetupRequest {
+    /// Whether the request still speaks about the output that is active now.
+    pub fn holds_for(&self, active: Option<&AudioDeviceInfo>) -> bool {
+        self.for_device
+            .as_deref()
+            .is_none_or(|wanted| active.is_some_and(|device| device.id == wanted))
+    }
+
     pub fn apply_to(self, config: &mut AppConfig) {
         let was_completed = config.hardware_setup_completed;
         config.hardware_setup_completed = true;
@@ -264,6 +274,19 @@ fn is_dedicated_dac_name(name: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The output that plays: the one chosen in Settings, or the one the system uses.
+pub fn active_audio_device<'a>(
+    devices: &'a [AudioDeviceInfo],
+    pinned: Option<&str>,
+) -> Option<&'a AudioDeviceInfo> {
+    let real = || devices.iter().filter(|device| device.id != "default");
+    pinned
+        .and_then(|id| real().find(|device| device.id == id))
+        .or_else(|| real().find(|device| device.is_default))
+        .or_else(|| real().next())
+        .or_else(|| devices.first())
+}
+
 pub fn build_hardware_diagnosis(
     os: String,
     arch: String,
@@ -279,20 +302,7 @@ pub fn build_hardware_diagnosis(
     use AudioOptimizationProfile::*;
     use SheetSageBackendTier::*;
 
-    let active_audio_device = pinned_device_id
-        .and_then(|id| {
-            audio_devices
-                .iter()
-                .find(|d| d.id == id && d.id != "default")
-        })
-        .or_else(|| {
-            audio_devices
-                .iter()
-                .find(|d| d.is_default && d.id != "default")
-        })
-        .or_else(|| audio_devices.iter().find(|d| d.id != "default"))
-        .or_else(|| audio_devices.first())
-        .cloned();
+    let active_audio_device = active_audio_device(&audio_devices, pinned_device_id).cloned();
     let bluetooth = active_audio_device
         .as_ref()
         .is_some_and(|d| d.interface_kind == "bluetooth");
@@ -631,6 +641,34 @@ mod tests {
                 profile
             );
         }
+    }
+
+    #[test]
+    fn a_yes_counts_only_for_the_output_it_was_given_for() {
+        let device = |id: &str, is_default| AudioDeviceInfo {
+            id: id.into(),
+            is_default,
+            ..Default::default()
+        };
+        let devices = [
+            device("default", true),
+            device("speakers", true),
+            device("dac", false),
+        ];
+        let active = |pinned| active_audio_device(&devices, pinned).map(|d| d.id.as_str());
+        assert_eq!(active(None), Some("speakers"));
+        assert_eq!(active(Some("dac")), Some("dac"));
+        assert_eq!(active(Some("unplugged")), Some("speakers"));
+
+        let yes = ApplyHardwareSetupRequest {
+            for_device: Some("dac".into()),
+            audio_profile: Some(BitPerfect),
+            ..Default::default()
+        };
+        assert!(yes.holds_for(active_audio_device(&devices, Some("dac"))));
+        assert!(!yes.holds_for(active_audio_device(&devices, None)));
+        assert!(!yes.holds_for(None));
+        assert!(ApplyHardwareSetupRequest::default().holds_for(None));
     }
 
     #[test]

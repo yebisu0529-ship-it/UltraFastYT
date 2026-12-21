@@ -1879,8 +1879,7 @@ mod tests {
             current_index,
             shuffle,
             repeat,
-            autoplay_radio: false,
-            radio_from: None,
+            ..QueueState::default()
         }
     }
 
@@ -2296,8 +2295,7 @@ mod tests {
             current_index: Some(1),
             repeat: RepeatMode::One,
             shuffle,
-            autoplay_radio: false,
-            radio_from: None,
+            ..QueueState::default()
         };
 
         // Linear mode: RepeatMode::One points prev/next to current_idx (1) with id "dup".

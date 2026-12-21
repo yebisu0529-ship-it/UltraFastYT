@@ -47,6 +47,11 @@ pub enum InnerTubeError {
     #[error("no playable stream found for {0}")]
     NoStream(String),
 
+    /// YouTube wants this connection to sign in and show that it is no bot. That says nothing
+    /// about the media, and every further question makes it last longer.
+    #[error("YouTube asks this connection to show that it is not a bot")]
+    BotCheck,
+
     /// The page answered without content: a wrong or removed id.
     #[error("{0} was not found")]
     NotFound(String),

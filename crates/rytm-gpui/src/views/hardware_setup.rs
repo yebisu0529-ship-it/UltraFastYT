@@ -353,6 +353,8 @@ impl HardwareSetupUi {
         };
         ApplyHardwareSetupRequest {
             dismiss_only: false,
+            // The form names the output itself.
+            for_device: None,
             audio_profile: Some(self.audio_profile),
             set_audio_output_device: self.set_output_device,
             audio_output_device: self.audio_output_device.clone(),
@@ -1486,6 +1488,7 @@ mod tests {
             picks.apply_request(&installed, &first_run),
             ApplyHardwareSetupRequest {
                 dismiss_only: false,
+                for_device: None,
                 audio_profile: Some(AudioOptimizationProfile::BitPerfect),
                 set_audio_output_device: true,
                 audio_output_device: Some("usb".into()),

@@ -518,12 +518,69 @@ mod tests {
             PRAGMA user_version = 6;",
         )?;
         for (track, time, listen_ms) in rows {
+            // A jingle of 20 seconds; the other songs are longer than a minute.
+            let duration_ms = if track.starts_with("jingle") {
+                20_000
+            } else {
+                200_000
+            };
+            let track_json = match *track {
+                "damaged" => "not json".to_owned(),
+                _ => format!("{{\"duration_ms\":{duration_ms}}}"),
+            };
             conn.execute(
-                "INSERT INTO play_history (track_id, track_json, played_at, listen_ms) VALUES (?1, '{}', ?2, ?3)",
-                params![track, format!("2026-12-01T{time}+00:00"), listen_ms],
+                "INSERT INTO play_history (track_id, track_json, played_at, listen_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![track, track_json, format!("2026-12-01T{time}+00:00"), listen_ms],
             )?;
         }
         Ok(conn)
+    }
+
+    /// Old listens are measured by today's rule, `rytm_core::listening::counts_as_play`.
+    #[test]
+    fn old_listens_count_under_the_same_rule_as_new_ones() -> Result<()> {
+        let rows = [
+            // Two starts, a minute each by the clock, and nothing written down: one play.
+            ("twice", "10:00:00", 0),
+            ("twice", "10:01:00", 0),
+            ("quarter", "10:02:00", 15_000),
+            ("half", "10:03:00", 30_000),
+            ("unwritten-short", "10:04:00", 0),
+            ("jingle", "10:04:20", 10_000),
+            ("jingle-skipped", "10:05:00", 9_000),
+            ("damaged", "10:06:00", 40_000),
+            ("last", "10:08:00", 0),
+        ];
+        let conn = v6_history(&rows)?;
+        migrate(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT track_id, SUM(counted), MAX(listen_ms) FROM play_history GROUP BY track_id ORDER BY MIN(seq)",
+        )?;
+        let counted: Vec<(String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let expected = [
+            ("twice", 1),
+            ("quarter", 0),
+            ("half", 1),
+            ("unwritten-short", 0),
+            ("jingle", 1),
+            ("jingle-skipped", 0),
+            ("damaged", 1),
+            ("last", 1),
+        ]
+        .map(|(track, plays)| (track.to_owned(), plays));
+        assert_eq!(counted, expected);
+        for (heard_ms, duration_ms) in [
+            (15_000, 200_000),
+            (30_000, 200_000),
+            (10_000, 20_000),
+            (9_000, 20_000),
+        ] {
+            let counts = rytm_core::listening::counts_as_play(heard_ms, duration_ms);
+            assert_eq!(counts, matches!(heard_ms, 30_000 | 10_000));
+        }
+        Ok(())
     }
 
     #[test]
@@ -560,7 +617,7 @@ mod tests {
             ("unwritten", 0, true),
             ("retried", 0, false),
             ("retried", 150_000, true),
-            ("resumed", 20_000, true),
+            ("resumed", 20_000, false),
             ("last", 90_000, true),
         ];
         let expected: Vec<_> = sorted_out
@@ -617,7 +674,10 @@ mod tests {
         let err = migrate_with_version_writer(&conn, |_| {
             Err(crate::error::DbError::Sql(rusqlite::Error::InvalidQuery))
         });
-        assert!(err.is_err(), "injected version write error must fail migration");
+        assert!(
+            err.is_err(),
+            "injected version write error must fail migration"
+        );
 
         let version_after_fail: i64 =
             conn.query_row("PRAGMA user_version", params![], |row| row.get(0))?;

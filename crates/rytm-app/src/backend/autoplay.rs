@@ -434,6 +434,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_radio_that_hangs_does_not_hold_up_the_next_pick() {
+        let bench = Bench::new(1);
+        *bench.youtube.radio_hangs.lock() = true;
+        play(&bench, song("x", "X", "Me", 1)).await;
+        bench.until("the song plays", playing("x")).await;
+        bench
+            .until("the queue ran out", |snap| {
+                snap.status == PlaybackStatus::Stopped
+            })
+            .await;
+        let list = EnqueueRequest {
+            tracks: songs("s", 3),
+            play_now: Some(true),
+            ..Default::default()
+        };
+        bench.backend.enqueue(list).await.unwrap();
+        bench
+            .until("the second song of the list plays", playing("s-1"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_radio_that_was_asked_for_and_the_shuffled_order() {
+        let bench = Bench::new(6);
+        bench.backend.set_autoplay(false).await.unwrap();
+        radio_of(&bench, "x", songs("r", 10));
+        let asked_for = song("x", "X", "Me", 6);
+        bench.backend.start_radio(asked_for).await.unwrap();
+        bench
+            .until("the radio is lined up", |snap| snap.queue.items.len() > 1)
+            .await;
+        let reopened = Bench::open(bench.dir.clone(), 1);
+        assert_eq!(queue(&reopened), queue(&bench));
+        assert!(!reopened.backend.current_snapshot().queue.autoplay_radio);
+        drop(reopened);
+
+        let list = EnqueueRequest {
+            tracks: songs("s", 12),
+            play_now: Some(true),
+            shuffle: Some(true),
+            ..Default::default()
+        };
+        bench.backend.enqueue(list).await.unwrap();
+        bench.backend.next().await.unwrap();
+        let around = |bench: &Bench| {
+            let snap = bench.backend.current_snapshot();
+            (snap.prev_track_id, snap.next_track_id)
+        };
+        let reopened = Bench::open(bench.dir.clone(), 1);
+        assert_eq!(around(&reopened), around(&bench));
+    }
+
+    #[tokio::test]
     async fn a_radio_that_loads_on_the_second_try_keeps_the_music_going() {
         let mut bench = Bench::new(2);
         *bench.youtube.no_radio.lock() = true;
@@ -515,6 +568,43 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(told, ["この曲のラジオを読み込めませんでした。"]);
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_never_replaces_a_later_pick() {
+        let bench = Bench::new(6);
+        let late = |pick| EnqueueRequest {
+            tracks: songs("late", 3),
+            play_now: Some(true),
+            shuffle: Some(true),
+            pick: Some(pick),
+            ..Default::default()
+        };
+        let current = || {
+            let snap = bench.backend.current_snapshot();
+            (snap.current_track.unwrap().id, snap.queue.shuffle)
+        };
+        let radio_click = bench.backend.begin_pick();
+        play(&bench, song("x", "X", "Me", 6)).await;
+        bench.backend.enqueue(late(radio_click)).await.unwrap();
+        assert_eq!(current(), ("x".to_owned(), false));
+
+        let first_click = bench.backend.begin_pick();
+        let second_click = bench.backend.begin_pick();
+        bench.backend.enqueue(late(first_click)).await.unwrap();
+        assert_eq!(
+            current().0,
+            "x",
+            "the listener clicked something else since"
+        );
+        // A song that only joins the queue is no new pick.
+        bench
+            .backend
+            .play_next(song("m", "M", "Me", 6))
+            .await
+            .unwrap();
+        bench.backend.enqueue(late(second_click)).await.unwrap();
+        assert!(current().0.starts_with("late-"));
     }
 
     #[tokio::test]

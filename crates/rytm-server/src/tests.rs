@@ -1488,6 +1488,9 @@ async fn proxy_itag_quality_206_content_length_hls_and_403_healing() {
         fn toggle_like(&self, t: Track) -> crate::BoxedFut<'_, crate::BackendResult<bool>> {
             self.inner.toggle_like(t)
         }
+        fn set_liked(&self, t: Track, liked: bool) -> crate::BoxedFut<'_, crate::BackendResult<()>> {
+            self.inner.set_liked(t, liked)
+        }
         fn list_playlists(&self) -> crate::BoxedFut<'_, crate::BackendResult<Vec<rytm_core::Playlist>>> {
             self.inner.list_playlists()
         }

@@ -2618,6 +2618,20 @@ impl RytmBackend for MockBackend {
         })
     }
 
+    fn set_liked(&self, track: Track, liked: bool) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.with_inner(|inner| {
+                inner.liked.retain(|other| other.id != track.id);
+                if liked {
+                    let mut track = track.clone();
+                    track.is_liked = true;
+                    inner.liked.push(track);
+                }
+            });
+            Ok(())
+        })
+    }
+
     fn list_playlists(&self) -> BoxedFut<'_, BackendResult<Vec<Playlist>>> {
         Box::pin(async move { Ok(self.with_inner(|inner| inner.playlists.clone())) })
     }
@@ -2668,6 +2682,7 @@ impl RytmBackend for MockBackend {
         &self,
         playlist_id: String,
         track_id: String,
+        place: Option<usize>,
     ) -> BoxedFut<'_, BackendResult<Playlist>> {
         Box::pin(async move {
             self.with_inner(|inner| {
@@ -2676,13 +2691,18 @@ impl RytmBackend for MockBackend {
                     .iter_mut()
                     .find(|playlist| playlist.id == playlist_id)
                     .ok_or_else(|| BackendError::not_found(format!("playlist {playlist_id}")))?;
-                let before = playlist.tracks.len();
-                playlist.tracks.retain(|track| track.id != track_id);
-                if playlist.tracks.len() == before {
-                    return Err(BackendError::not_found(format!(
-                        "track {track_id} in playlist {playlist_id}"
-                    )));
-                }
+                let here = |(index, track): (usize, &Track)| {
+                    track.id == track_id && place.is_none_or(|place| place == index)
+                };
+                let Some(index) = playlist.tracks.iter().enumerate().position(here) else {
+                    return Err(match place {
+                        Some(_) => BackendError::bad_request("playlist_changed"),
+                        None => BackendError::not_found(format!(
+                            "track {track_id} in playlist {playlist_id}"
+                        )),
+                    });
+                };
+                playlist.tracks.remove(index);
                 playlist.updated_at = now_iso();
                 Ok(playlist.clone())
             })

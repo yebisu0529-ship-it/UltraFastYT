@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use rytm_core::i18n::Locale;
 use rytm_core::recording::{RecordingKey, lead_artist};
-use rytm_core::{MediaSource, MusicHomeSection, Track};
+use rytm_core::{MediaSource, MusicChartsData, MusicHomeData, MusicHomeSection, Track};
 use rytm_db::HeardPlay;
 use rytm_innertube::InnerTubeError;
 use rytm_server::BackendResult;
@@ -21,6 +21,8 @@ const AGAIN_LEN: usize = 12;
 const SIMILAR_LEN: usize = 20;
 /// Fewer songs than this do not make a shelf worth scrolling to.
 const SIMILAR_MIN: usize = 4;
+const QUICK_PICKS: usize = 12;
+const POPULAR_LEN: usize = 40;
 const FAVOURITE_DAYS: i64 = 14;
 /// After this many days a play weighs half as much.
 const HALF_LIFE_DAYS: f64 = 14.0;
@@ -39,6 +41,27 @@ struct DayShelves {
 struct Favourite {
     artist: String,
     song: Track,
+}
+
+/// Gives a Home that came without a single song the songs of the charts, under their own name.
+pub(super) fn fill_with_charts(home: &mut MusicHomeData, charts: MusicChartsData, locale: Locale) {
+    let mut popular = charts.top_tracks;
+    popular.extend(charts.trending_videos);
+    let mut seen = HashSet::new();
+    popular.retain(|track| seen.insert(RecordingKey::of(track)));
+    popular.truncate(POPULAR_LEN);
+    if popular.is_empty() {
+        return;
+    }
+    let title = match locale {
+        Locale::En => "Popular songs",
+        Locale::Ja => "人気の曲",
+    };
+    home.quick_picks = popular.iter().take(QUICK_PICKS).cloned().collect();
+    home.sections = vec![MusicHomeSection {
+        title: title.to_owned(),
+        items: popular,
+    }];
 }
 
 impl LiveBackend {
@@ -248,6 +271,29 @@ mod tests {
 
     fn titles(tracks: &[Track]) -> Vec<&str> {
         tracks.iter().map(|track| track.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_home_without_songs_shows_the_charts() {
+        let charts = |songs: usize| MusicChartsData {
+            top_tracks: (0..songs)
+                .map(|n| song(&format!("t{n}"), &format!("Song {n}"), "A", 180))
+                .collect(),
+            // The music video of the first chart song is no second song.
+            trending_videos: vec![song("v0", "Song 0 【MV】", "A", 180)],
+            ..Default::default()
+        };
+        let mut home = MusicHomeData::default();
+        fill_with_charts(&mut home, charts(60), Locale::Ja);
+        assert_eq!(home.quick_picks.len(), QUICK_PICKS);
+        assert_eq!(home.sections[0].title, "人気の曲");
+        assert_eq!(home.sections[0].items.len(), POPULAR_LEN);
+
+        let mut home = MusicHomeData::default();
+        fill_with_charts(&mut home, charts(3), Locale::En);
+        assert_eq!(titles(&home.quick_picks), ["Song 0", "Song 1", "Song 2"]);
+        fill_with_charts(&mut home, MusicChartsData::default(), Locale::En);
+        assert_eq!(home.quick_picks.len(), 3, "empty charts change nothing");
     }
 
     #[test]

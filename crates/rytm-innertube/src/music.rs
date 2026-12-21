@@ -1645,10 +1645,14 @@ pub(crate) fn playlist_rows(root: &Value) -> (Vec<&Value>, Option<String>) {
     if lists.is_empty() {
         collect_by_keys(root, &["musicPlaylistShelfRenderer"], &mut lists);
     }
+    if lists.is_empty() {
+        // Some pages list the songs in a plain shelf. One with a heading holds suggestions,
+        // which is all there is on the page of an empty playlist.
+        collect_by_keys(root, &["musicShelfRenderer"], &mut lists);
+        lists.retain(|shelf| shelf.get("title").is_none());
+    }
     let Some(list) = lists.first() else {
-        let mut rows = Vec::new();
-        collect_by_keys(root, &["musicResponsiveListItemRenderer"], &mut rows);
-        return (rows, None);
+        return (Vec::new(), None);
     };
     let items = list
         .get("contents")
@@ -2716,6 +2720,38 @@ mod tests {
         assert_eq!(out.author.as_deref(), Some("YouTube Music"));
         assert_eq!(out.description.as_deref(), Some("冬の R&B"));
         assert_eq!(out.cover_url.as_deref(), Some("https://cover"));
+    }
+
+    /// YouTube fills the page of an empty playlist with songs it suggests.
+    #[test]
+    fn suggestions_are_not_the_songs_of_a_playlist() {
+        let row = |id: &str| {
+            json!({ "musicResponsiveListItemRenderer": {
+                "flexColumns": [ { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    { "text": "Song", "navigationEndpoint": { "watchEndpoint": { "videoId": id } } }
+                ] } } } ],
+                "playlistItemData": { "videoId": id }
+            } })
+        };
+        let page = |shelf: Value| {
+            json!({
+                "header": { "musicDetailHeaderRenderer": { "title": { "runs": [ { "text": "Mine" } ] } } },
+                "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [ { "tabRenderer": { "content": {
+                    "sectionListRenderer": { "contents": [ shelf ] }
+                } } } ] } }
+            })
+        };
+        let suggested = page(json!({ "musicShelfRenderer": {
+            "title": { "runs": [ { "text": "おすすめ" } ] },
+            "contents": [ row("aaaaaaaaaaa") ]
+        } }));
+        let empty = parse_playlist_response(&suggested, "PLmine");
+        assert_eq!(empty.title, "Mine");
+        assert!(empty.tracks.is_empty(), "{:?}", empty.tracks);
+
+        // A list without a heading is the playlist itself.
+        let plain = page(json!({ "musicShelfRenderer": { "contents": [ row("bbbbbbbbbbb") ] } }));
+        assert_eq!(parse_playlist_response(&plain, "PLmine").tracks.len(), 1);
     }
 
     #[test]

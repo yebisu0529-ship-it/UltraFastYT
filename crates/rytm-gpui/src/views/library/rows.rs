@@ -325,7 +325,7 @@ fn list_row(
                 let (playlist_id, track_id) = (playlist_id.clone(), track_id.clone());
                 app.run_backend(
                     move |backend| async move {
-                        backend.remove_playlist_track(playlist_id, track_id).await
+                        backend.remove_playlist_track(playlist_id, track_id, None).await
                     },
                     |app, playlist, _| update_playlist(app, playlist),
                     cx,

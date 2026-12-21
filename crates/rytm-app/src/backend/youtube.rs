@@ -26,6 +26,9 @@ impl LiveBackend {
     pub(super) async fn ask_radio(&self, id: &str) -> Answer<Vec<Track>> {
         #[cfg(test)]
         if let Some(fake) = self.fake_youtube() {
+            while *fake.radio_hangs.lock() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             return fake.radio(id);
         }
         self.innertube().music_radio(id).await
@@ -72,7 +75,11 @@ pub(super) mod fake {
     pub(crate) struct FakeYouTube {
         pub offline: Mutex<bool>,
         pub no_radio: Mutex<bool>,
+        pub radio_hangs: Mutex<bool>,
         pub gone: Mutex<HashSet<String>>,
+        pub bot_check: Mutex<bool>,
+        /// Songs whose stream host does not answer, although YouTube does.
+        pub dead_hosts: Mutex<HashSet<String>>,
         pub radios: Mutex<HashMap<String, Vec<Track>>>,
         pub songs: Mutex<Vec<Track>>,
         pub audio_url: Mutex<String>,
@@ -106,6 +113,12 @@ pub(super) mod fake {
 
         pub fn audio(&self, id: &str) -> Answer<ResolvedStream> {
             self.note(format!("audio {id}"))?;
+            if *self.bot_check.lock() {
+                return Err(InnerTubeError::BotCheck);
+            }
+            if self.dead_hosts.lock().contains(id) {
+                return Err(InnerTubeError::Unreachable("stream timed out".into()));
+            }
             if self.gone.lock().contains(id) {
                 return Err(InnerTubeError::NoStream(format!(
                     "{id} (UNPLAYABLE: Video unavailable)"

@@ -108,6 +108,10 @@ pub struct QueueState {
     /// listener. `None` while everything in the queue was chosen by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radio_from: Option<usize>,
+    /// The playing order of a shuffled queue, as positions in `items`. Only a saved queue has
+    /// it: without it, songs already heard would come back after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

@@ -3,6 +3,8 @@
 //! YouTube Music offers one recording under several IDs: the song, its video, an upload on the
 //! artist's own channel. Comparing IDs alone lets the same song play twice in a row.
 
+use std::collections::BTreeSet;
+
 use icu_normalizer::ComposingNormalizerBorrowed;
 
 use crate::types::Track;
@@ -84,10 +86,55 @@ pub fn can_stand_in(wanted: &Track, candidate: &Track) -> bool {
         && wanted.duration_ms.abs_diff(candidate.duration_ms) <= MAX_LENGTH_DIFF_MS
         && RecordingKey::of(wanted) == RecordingKey::of(candidate)
         && version_marks(wanted) == version_marks(candidate)
+        && title_details(wanted) == title_details(candidate)
+        && !are_namesakes(wanted, candidate)
+}
+
+/// Whether the lead artists have different pages, although they share a name.
+fn are_namesakes(a: &Track, b: &Track) -> bool {
+    let page = |track: &Track| match track.artists.first() {
+        Some(lead) => lead.id.clone(),
+        None => track.artist_id.clone(),
+    };
+    matches!((page(a), page(b)), (Some(a), Some(b)) if a != b)
+}
+
+/// What the brackets of a title say about the recording: "Part II", "English Version". Credits,
+/// the film a song is from, how a word is read and what kind of upload this is say nothing
+/// about it.
+fn title_details(track: &Track) -> BTreeSet<String> {
+    const NOT_THE_SONG: [&str; 7] = ["feat", "ft", "featuring", "with", "prod", "from", "公式"];
+    const KIND_OF_UPLOAD: [&str; 18] = [
+        "official", "music", "video", "audio", "lyric", "lyrics", "visualizer", "visualiser", "mv",
+        "m", "v", "pv", "hd", "hq", "4k", "remaster", "remastered", "explicit",
+    ];
+    let is_reading = |text: &str| {
+        text.chars()
+            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '・' | ' '))
+    };
+    let is_year = |word: &str| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit());
+    let title = nfkc(&track.title).to_lowercase();
+    let mut details = BTreeSet::new();
+    for bracket in split_brackets(&title).1 {
+        let words: Vec<&str> = bracket
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        if is_reading(bracket) || words.first().is_some_and(|word| NOT_THE_SONG.contains(word)) {
+            continue;
+        }
+        let remastered = words.iter().any(|word| word.starts_with("remaster"));
+        let kept = words
+            .into_iter()
+            .filter(|word| !KIND_OF_UPLOAD.contains(word) && !(remastered && is_year(word)));
+        details.extend(kept.map(str::to_owned));
+    }
+    details
 }
 
 fn version_marks(track: &Track) -> [bool; VERSION_MARKS.len()] {
-    let mut text = split_brackets(&nfkc(&track.title).to_lowercase()).1;
+    let title = nfkc(&track.title).to_lowercase();
+    let mut text = split_brackets(&title).1.join(" ");
     if let Some(album) = &track.album {
         text.push(' ');
         text.push_str(&nfkc(album).to_lowercase());
@@ -120,10 +167,11 @@ fn base_text(text: &str) -> String {
         .unwrap_or_else(|| text.trim().to_owned())
 }
 
-/// The text outside and inside of brackets. A bracket that never closes is plain text.
-fn split_brackets(text: &str) -> (String, String) {
+/// The text outside of brackets, and what each bracket holds. A bracket that never closes is
+/// plain text.
+fn split_brackets(text: &str) -> (String, Vec<&str>) {
     const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('【', '】')];
-    let (mut outside, mut inside) = (String::new(), String::new());
+    let (mut outside, mut inside) = (String::new(), Vec::new());
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         let after = &rest[c.len_utf8()..];
@@ -133,8 +181,7 @@ fn split_brackets(text: &str) -> (String, String) {
             .and_then(|&(open, close)| matching_close(after, open, close));
         match closing {
             Some((at, len)) => {
-                inside.push_str(&after[..at]);
-                inside.push(' ');
+                inside.push(&after[..at]);
                 rest = &after[at + len..];
             }
             None => {
@@ -376,6 +423,29 @@ mod tests {
             );
         }
 
+        for (wanted_title, candidate_title, allowed) in [
+            ("Song (Part I)", "Song (Part II)", false),
+            ("Song (Part 1)", "Song (Part 1)", true),
+            ("Song", "Song (English Version)", false),
+            ("Song", "Song (TV Size)", false),
+            ("曲名", "曲名 (ピアノ ver.)", false),
+            ("Song (2020)", "Song (1995)", false),
+            ("Song", "Song (2011 Remaster)", true),
+            ("Song 【Official Music Video】 [4K]", "Song", true),
+            ("Song (feat. Someone Else)", "Song", true),
+            ("Blue in Green (From \"Kind of Blue\")", "Blue in Green", true),
+            ("奏", "奏(かなで)", true),
+        ] {
+            assert_eq!(
+                can_stand_in(
+                    &wanted(wanted_title, "Artist", 200),
+                    &other(candidate_title, "Artist", 200)
+                ),
+                allowed,
+                "{wanted_title} / {candidate_title}"
+            );
+        }
+
         let mut on_a_live_album = other("踊り子", "Vaundy", 232);
         on_a_live_album.album = Some("LIVE TOUR 2025".into());
         assert!(!can_stand_in(
@@ -393,5 +463,24 @@ mod tests {
             !can_stand_in(&song, &song),
             "the upload that failed is no replacement"
         );
+    }
+
+    #[test]
+    fn a_namesake_never_stands_in() {
+        let by = |id: &str, page: Option<&str>| {
+            let mut song = track(id, "Home", "Joy", 200);
+            song.artists = vec![ArtistRef {
+                name: "Joy".into(),
+                id: page.map(Into::into),
+            }];
+            song
+        };
+        let wanted = by("wanted", Some("UC-one"));
+        assert!(can_stand_in(&wanted, &by("same", Some("UC-one"))));
+        assert!(!can_stand_in(&wanted, &by("namesake", Some("UC-two"))));
+        assert!(can_stand_in(&wanted, &by("unlinked", None)));
+        let mut older = track("older", "Home", "Joy", 200);
+        older.artist_id = Some("UC-two".into());
+        assert!(!can_stand_in(&wanted, &older));
     }
 }

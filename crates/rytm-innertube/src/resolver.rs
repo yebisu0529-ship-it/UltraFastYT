@@ -107,6 +107,7 @@ enum FlightError {
     TimedOut(String),
     NoStream(String),
     Unreachable(String),
+    BotCheck,
 }
 
 impl FlightError {
@@ -120,6 +121,7 @@ impl FlightError {
             // found for …") for every follower of the flight.
             InnerTubeError::NoStream(inner) => Self::NoStream(inner.clone()),
             InnerTubeError::Unreachable(inner) => Self::Unreachable(inner.clone()),
+            InnerTubeError::BotCheck => Self::BotCheck,
             other if other.is_unreachable() => Self::Unreachable(other.to_string()),
             other => Self::NoStream(other.to_string()),
         }
@@ -131,6 +133,7 @@ impl FlightError {
             Self::TimedOut(msg) => InnerTubeError::TimedOut(msg),
             Self::NoStream(msg) => InnerTubeError::NoStream(msg),
             Self::Unreachable(msg) => InnerTubeError::Unreachable(msg),
+            Self::BotCheck => InnerTubeError::BotCheck,
         }
     }
 }
@@ -145,18 +148,45 @@ fn tier_error_text(e: &InnerTubeError) -> String {
     }
 }
 
+/// Whether yt-dlp says that the video itself is the problem.
+fn blames_the_video(ytdlp: &InnerTubeError) -> bool {
+    let text = ytdlp.to_string().to_ascii_lowercase();
+    [
+        "video unavailable",
+        "video is unavailable",
+        "video is not available",
+        "private video",
+        "video is private",
+        "members",
+        "music premium",
+        "has been removed",
+        "copyright",
+        "confirm your age",
+    ]
+    .iter()
+    .any(|reason| text.contains(reason))
+}
+
 /// Combine two tier failures into one concise, single-wrapped `NoStream`. When YouTube did not
-/// answer, yt-dlp could not reach it either, and the result stays a connection failure.
+/// answer, yt-dlp could not reach it either, and the result stays a connection failure. When a
+/// stream was refused and yt-dlp does not blame the video, the refusal stays what it is. A bot
+/// check, whoever heard of it, is about the connection.
 fn combine_tier_errors(first: &InnerTubeError, second: &InnerTubeError) -> InnerTubeError {
     let detail = format!(
         "{}; yt-dlp: {}",
         tier_error_text(first),
         tier_error_text(second),
     );
-    if first.is_unreachable() {
-        InnerTubeError::Unreachable(detail)
-    } else {
-        InnerTubeError::no_stream(detail)
+    match first {
+        InnerTubeError::BotCheck => InnerTubeError::BotCheck,
+        _ if first.is_unreachable() => InnerTubeError::Unreachable(detail),
+        InnerTubeError::HttpStatus(_) if second.to_string().contains("not a bot") => {
+            InnerTubeError::BotCheck
+        }
+        InnerTubeError::HttpStatus(status) if !blames_the_video(second) => {
+            InnerTubeError::HttpStatus(*status)
+        }
+        _ => InnerTubeError::no_stream(detail),
     }
 }
 
@@ -728,14 +758,21 @@ impl StreamResolver {
                         e
                     }
                 };
-                let ytdlp_err = match self.resolve_ytdlp_candidates(video_id).await {
-                    Ok(candidates) if !candidates.is_empty() => {
-                        let entry = self.make_catalog_entry(candidates, Vec::new());
-                        self.catalog_cache_store(video_id.to_string(), entry.clone());
-                        return Ok(entry);
+                // yt-dlp asks from the same connection. Without a login it only adds to the
+                // questions that made YouTube suspicious.
+                let logged_in = self.auth_snapshot().is_some() || self.config.cookies_path.is_some();
+                let ytdlp_err = if matches!(first_err, InnerTubeError::BotCheck) && !logged_in {
+                    InnerTubeError::BotCheck
+                } else {
+                    match self.resolve_ytdlp_candidates(video_id).await {
+                        Ok(candidates) if !candidates.is_empty() => {
+                            let entry = self.make_catalog_entry(candidates, Vec::new());
+                            self.catalog_cache_store(video_id.to_string(), entry.clone());
+                            return Ok(entry);
+                        }
+                        Ok(_) => InnerTubeError::NoStream(video_id.to_string()),
+                        Err(e) => e,
                     }
-                    Ok(_) => InnerTubeError::NoStream(video_id.to_string()),
-                    Err(e) => e,
                 };
                 if let Ok(candidates) = self.resolve_invidious_candidates(video_id).await {
                     if !candidates.is_empty() {
@@ -883,6 +920,11 @@ impl StreamResolver {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             tracing::debug!(client = spec.client, status, reason, video_id, "player not playable");
+            // Every language of the sentence has the word. Private and age-restricted videos ask
+            // for a login too, but not because of a bot.
+            if status == "LOGIN_REQUIRED" && reason.to_lowercase().contains("bot") {
+                return Err(InnerTubeError::BotCheck);
+            }
             let detail = if reason.is_empty() {
                 format!("{video_id} ({status})")
             } else {
@@ -898,12 +940,13 @@ impl StreamResolver {
         Ok((candidates, captions))
     }
 
+    /// `false` when the server refuses the stream. An error means that it did not answer.
     async fn probe_url_reachable(
         &self,
         url: &str,
         user_agent: Option<&str>,
         content_length: Option<u64>,
-    ) -> bool {
+    ) -> Result<bool> {
         let ua = user_agent.map(str::trim).filter(|s| !s.is_empty());
         let build_req = |range: &str| {
             let mut req = self
@@ -917,12 +960,10 @@ impl StreamResolver {
             }
             req
         };
-        let Ok(resp) = build_req("bytes=0-0").send().await else {
-            return false;
-        };
+        let resp = build_req("bytes=0-0").send().await?;
         let status = resp.status();
-        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return false;
+        if !status.is_success() {
+            return Ok(false);
         }
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let total = resp
@@ -936,22 +977,17 @@ impl StreamResolver {
             if let Some(total) = total.filter(|&len| len > 65_536) {
                 let tail = total - 1;
                 let tail_range = format!("bytes={tail}-{tail}");
-                return match build_req(&tail_range).send().await {
-                    Ok(tail_resp) => {
-                        tail_resp.status().is_success()
-                            || tail_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                    }
-                    Err(_) => false,
-                };
+                let tail_resp = build_req(&tail_range).send().await?;
+                return Ok(tail_resp.status().is_success());
             }
         }
-        true
+        Ok(true)
     }
 
     /// Probe one direct HTTP(S) candidate before caching a client's catalog so
     /// 403/broken clients (for instance signed-in endpoints returning stale URLs)
     /// fall through to the next playable client.
-    async fn probe_stream_reachable(&self, candidates: &[StreamCandidate]) -> bool {
+    async fn probe_stream_reachable(&self, candidates: &[StreamCandidate]) -> Result<bool> {
         let direct_audio: Vec<StreamCandidate> = candidates
             .iter()
             .filter(|c| {
@@ -976,7 +1012,7 @@ impl StreamResolver {
                 select_video_with_max_height(&direct_video, 1080)
             });
         let Some(stream) = probe_stream else {
-            return false;
+            return Ok(false);
         };
         self.probe_url_reachable(&stream.url, stream.user_agent.as_deref(), stream.content_length)
             .await
@@ -989,25 +1025,26 @@ impl StreamResolver {
         candidates: Vec<StreamCandidate>,
         captions: Vec<CaptionTrack>,
         hls_fallback: &mut Option<(Vec<StreamCandidate>, Vec<CaptionTrack>)>,
-    ) -> Option<CatalogCacheEntry> {
+    ) -> Result<CatalogCacheEntry> {
+        let refused = InnerTubeError::HttpStatus(403);
         let has_direct = candidates.iter().any(|c| !c.is_hls && !c.url.is_empty());
         if !has_direct {
             if hls_fallback.is_none() {
                 *hls_fallback = Some((candidates, captions));
             }
-            return None;
+            return Err(refused);
         }
-        if self.probe_stream_reachable(&candidates).await {
-            let entry = self.make_catalog_entry(candidates, captions);
-            self.catalog_cache_store(video_id.to_string(), entry.clone());
-            return Some(entry);
-        }
-        tracing::debug!(
-            client,
-            video_id,
-            "innertube client returned unreachable stream URL; trying next client"
-        );
-        None
+        let error = match self.probe_stream_reachable(&candidates).await {
+            Ok(true) => {
+                let entry = self.make_catalog_entry(candidates, captions);
+                self.catalog_cache_store(video_id.to_string(), entry.clone());
+                return Ok(entry);
+            }
+            Ok(false) => refused,
+            Err(error) => error,
+        };
+        tracing::debug!(client, video_id, %error, "no stream from this client; trying the next one");
+        Err(error)
     }
 
     async fn resolve_innertube_catalog(&self, video_id: &str) -> Result<CatalogCacheEntry> {
@@ -1018,6 +1055,7 @@ impl StreamResolver {
         // Meaningful gating reason captured from the authenticated attempts,
         // preferred over a generic last error when every client fails.
         let mut premium_err: Option<InnerTubeError> = None;
+        let mut bot_check = false;
         let mut last_err: Option<InnerTubeError> = None;
         let mut hls_fallback: Option<(Vec<StreamCandidate>, Vec<CaptionTrack>)> = None;
 
@@ -1042,20 +1080,19 @@ impl StreamResolver {
                     .await
                 {
                     Ok((candidates, captions)) => {
-                        if let Some(entry) = self
-                            .accept_verified_catalog(
-                                spec.client,
-                                video_id,
-                                candidates,
-                                captions,
-                                &mut hls_fallback,
-                            )
-                            .await
-                        {
-                            return Ok(entry);
+                        let accepted = self.accept_verified_catalog(
+                            spec.client,
+                            video_id,
+                            candidates,
+                            captions,
+                            &mut hls_fallback,
+                        );
+                        match accepted.await {
+                            Ok(entry) => return Ok(entry),
+                            Err(error) => last_err = Some(error),
                         }
-                        last_err = Some(InnerTubeError::HttpStatus(403));
                     }
+                    Err(InnerTubeError::BotCheck) => bot_check = true,
                     Err(e) => {
                         if is_premium_playability_error(&e) {
                             premium_err.get_or_insert(e);
@@ -1081,20 +1118,19 @@ impl StreamResolver {
                 };
                 match self.try_innertube_client(video_id, spec, None, vd).await {
                     Ok((candidates, captions)) => {
-                        if let Some(entry) = self
-                            .accept_verified_catalog(
-                                spec.client,
-                                video_id,
-                                candidates,
-                                captions,
-                                &mut hls_fallback,
-                            )
-                            .await
-                        {
-                            return Ok(entry);
+                        let accepted = self.accept_verified_catalog(
+                            spec.client,
+                            video_id,
+                            candidates,
+                            captions,
+                            &mut hls_fallback,
+                        );
+                        match accepted.await {
+                            Ok(entry) => return Ok(entry),
+                            Err(error) => last_err = Some(error),
                         }
-                        last_err = Some(InnerTubeError::HttpStatus(403));
                     }
+                    Err(InnerTubeError::BotCheck) => bot_check = true,
                     Err(e) => last_err = Some(e),
                 }
                 // Refresh a stale or previously-tainted visitorData once before
@@ -1117,6 +1153,7 @@ impl StreamResolver {
             return Ok(entry);
         }
         Err(premium_err
+            .or(bot_check.then_some(InnerTubeError::BotCheck))
             .or(last_err)
             .unwrap_or_else(|| InnerTubeError::NoStream(video_id.to_string())))
     }
@@ -3268,6 +3305,79 @@ mod tests {
         }
         let gone = InnerTubeError::NoStream("abc (UNPLAYABLE)".into());
         assert!(!combine_tier_errors(&gone, &ytdlp).is_unreachable());
+
+        // A refused stream says nothing about the song either, until someone says it is gone.
+        let refused = InnerTubeError::HttpStatus(403);
+        let combined = combine_tier_errors(&refused, &ytdlp);
+        assert!(!matches!(combined, InnerTubeError::NoStream(_)), "{combined}");
+        for (stderr, gone) in [
+            ("ERROR: [youtube] abc: Video unavailable", true),
+            ("ERROR: [youtube] abc: Private video. Sign in", true),
+            ("ERROR: [youtube] abc: This video has been removed by the uploader", true),
+            ("ERROR: [youtube] abc: Requested format is not available", false),
+        ] {
+            let ytdlp = InnerTubeError::YtDlpFailed {
+                code: Some(1),
+                stderr: stderr.into(),
+            };
+            let combined = combine_tier_errors(&refused, &ytdlp);
+            assert_eq!(matches!(combined, InnerTubeError::NoStream(_)), gone, "{stderr}");
+        }
+    }
+
+    /// YouTube answers in the language of the request, and this app asks in Japanese.
+    #[tokio::test]
+    async fn a_bot_check_is_told_apart_from_a_video_that_needs_a_login() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let answers = [
+            ("ログインして bot ではないことを確認してください", true),
+            ("Sign in to confirm you’re not a bot", true),
+            ("これは非公開動画です", false),
+            ("年齢を確認するため、ログインしてください", false),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (reason, _) in answers {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let body = json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": reason } });
+                let body = body.to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all((head + &body).as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let resolver = StreamResolver::new(ResolverConfig::default());
+        let endpoint = Box::leak(format!("http://127.0.0.1:{port}/player").into_boxed_str());
+        let spec = PlayerClientSpec {
+            endpoint,
+            ..PLAYER_CLIENTS[0]
+        };
+        for (reason, is_bot_check) in answers {
+            let error = resolver
+                .try_innertube_client("abc", &spec, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(matches!(error, InnerTubeError::BotCheck), is_bot_check, "{reason}");
+        }
+        let _ = server.await;
+
+        // Whatever yt-dlp adds, it stays a bot check, also for those who waited for the answer.
+        let ytdlp = |stderr: &str| InnerTubeError::YtDlpFailed {
+            code: Some(1),
+            stderr: stderr.into(),
+        };
+        let asked_too = ytdlp("ERROR: [youtube] abc: Sign in to confirm you’re not a bot.");
+        for (first, second) in [
+            (InnerTubeError::BotCheck, &ytdlp("ERROR: [youtube] abc: timed out")),
+            (InnerTubeError::HttpStatus(403), &asked_too),
+        ] {
+            let combined = combine_tier_errors(&first, second);
+            let shared = FlightError::from_err(&combined).into_err();
+            assert!(matches!(shared, InnerTubeError::BotCheck), "{first}: {shared}");
+        }
     }
 
     #[test]
@@ -3541,9 +3651,12 @@ mod tests {
             user_agent: ua.map(str::to_string),
         };
 
-        assert!(!resolver.probe_stream_reachable(&[make_cand(Some("WrongUA/1.0"))]).await);
-        assert!(resolver.probe_stream_reachable(&[make_cand(Some("custom-client-ua/9.0"))]).await);
+        assert!(!resolver.probe_stream_reachable(&[make_cand(Some("WrongUA/1.0"))]).await.unwrap());
+        assert!(resolver.probe_stream_reachable(&[make_cand(Some("custom-client-ua/9.0"))]).await.unwrap());
         let _ = server.await;
+        // Now nobody listens there: no answer is not a refusal.
+        let silent = resolver.probe_stream_reachable(&[make_cand(None)]).await;
+        assert!(silent.unwrap_err().is_unreachable());
     }
 
     #[tokio::test]
@@ -3595,8 +3708,8 @@ mod tests {
             user_agent: None,
         };
 
-        assert!(!resolver.probe_stream_reachable(&[mk_audio("prefix-only")]).await);
-        assert!(resolver.probe_stream_reachable(&[mk_audio("ok")]).await);
+        assert!(!resolver.probe_stream_reachable(&[mk_audio("prefix-only")]).await.unwrap());
+        assert!(resolver.probe_stream_reachable(&[mk_audio("ok")]).await.unwrap());
         let _ = server.await;
     }
 
@@ -3660,7 +3773,7 @@ mod tests {
             user_agent: None,
         };
 
-        assert!(!resolver.probe_stream_reachable(&[video, audio]).await);
+        assert!(!resolver.probe_stream_reachable(&[video, audio]).await.unwrap());
         let _ = server.await;
     }
 
