@@ -277,6 +277,10 @@ pub trait RytmBackend: Send + Sync + 'static {
     }
     /// Load the persisted [`AppConfig`].
     fn get_config(&self) -> BoxedFut<'_, BackendResult<AppConfig>>;
+    /// `POST /api/system/logs/open` -> shows the folder with the log files in the file manager.
+    fn open_log_folder(&self) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async { Err(BackendError::not_found("not implemented")) })
+    }
 
     fn hardware_diagnosis(&self) -> BoxedFut<'_, BackendResult<HardwareDiagnosis>>;
 

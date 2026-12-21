@@ -707,7 +707,7 @@ impl LiveBackend {
                         (Some(session), provisional)
                     }
                     Ok(_) => {
-                        tracing::warn!("stored DPAPI session contained no valid SAPISID cookies");
+                        tracing::warn!("stored DPAPI session holds no valid sign-in");
                         (None, AccountStatus::default())
                     }
                     Err(err) => {
@@ -1011,7 +1011,7 @@ impl LiveBackend {
         let session = match serde_json::from_slice::<YouTubeAuthSession>(&bytes) {
             Ok(session) if session.is_authenticated() => session,
             Ok(_) => {
-                tracing::warn!("harvested session contained no valid SAPISID cookies");
+                tracing::warn!("harvested session holds no valid sign-in");
                 return;
             }
             Err(error) => {
@@ -1038,7 +1038,7 @@ impl LiveBackend {
         expected_epoch: Option<u64>,
     ) {
         if !session.is_authenticated() {
-            tracing::warn!("complete_webview_login called without valid SAPISID cookies");
+            tracing::warn!("complete_webview_login called without a valid sign-in");
             return;
         }
 
@@ -1093,7 +1093,7 @@ impl LiveBackend {
             }
         };
 
-        let display_name = {
+        {
             let _guard = self.inner.auth_op_lock.lock().await;
             if self.auth_epoch() != start_epoch {
                 if self.inner.auth_session.read().is_none() {
@@ -1118,20 +1118,14 @@ impl LiveBackend {
                 .name
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("YouTube Music Account")
-                .to_string();
-            let message = if acct.is_premium {
-                format!("Signed in as {display_name} · YouTube Music Premium")
-            } else {
-                format!("Signed in to YouTube Music as {display_name}")
-            };
-            self.emit_ws(WsEvent::Toast {
-                level: "info".to_string(),
-                message,
-            });
-            display_name
-        };
-        let _ = display_name;
+                .unwrap_or("YouTube Music Account");
+            let premium = if acct.is_premium { " · Premium" } else { "" };
+            self.tell(
+                "info",
+                format!("Signed in to YouTube Music as {display_name}{premium}"),
+                format!("YouTube Music に {display_name} でログインしました{premium}"),
+            );
+        }
     }
 
     fn apply_auth_session(&self, session: Option<YouTubeAuthSession>) {
@@ -2229,6 +2223,7 @@ impl LiveBackend {
                         sponsors.segments.clear();
                         sponsors.skipped_uuids.clear();
                     }
+                    tracing::info!(track_id = %track.id, "song follows without a gap");
                     self.begin_listen(&track, 0);
                     self.note_heard(&track);
                     self.announce_stand_in(&track);
@@ -4925,6 +4920,7 @@ impl LiveBackend {
                 sponsors.skipped_uuids.clear();
             }
 
+            tracing::info!(track_id = %track.id, position_ms = initial_pos, recovering, "song starts");
             self.note_heard(&track);
             if !recovering {
                 self.begin_listen(&track, initial_pos);
@@ -6473,14 +6469,21 @@ fn browser_signal_path(snap: &PlaybackSnapshot) -> SignalPath {
     }
 }
 
-fn exclusive_audio_unavailable_message() -> &'static str {
+/// English and Japanese.
+fn exclusive_audio_unavailable_message() -> (&'static str, &'static str) {
     #[cfg(windows)]
     {
-        "WASAPI Exclusive unavailable on this device; using Shared Mode."
+        (
+            "WASAPI Exclusive unavailable on this device; using Shared Mode.",
+            "この機器では WASAPI の排他モードを使えないため、共有モードで再生します。",
+        )
     }
     #[cfg(not(windows))]
     {
-        "Exclusive audio output is unavailable on this platform; using the system audio mixer."
+        (
+            "Exclusive audio output is unavailable on this platform; using the system audio mixer.",
+            "この環境では排他モードを使えないため、共有モードで再生します。",
+        )
     }
 }
 
@@ -6706,10 +6709,8 @@ impl LiveBackend {
                     && config.wasapi_exclusive
                     && !snap.wasapi_exclusive_active
                 {
-                    self.emit_ws(WsEvent::Toast {
-                        level: "warn".to_string(),
-                        message: exclusive_audio_unavailable_message().to_string(),
-                    });
+                    let (en, ja) = exclusive_audio_unavailable_message();
+                    self.tell("warn", en, ja);
                 }
                 self.emit_ws(WsEvent::SignalPath(self.inner.audio.signal_path()));
             }
@@ -6833,6 +6834,16 @@ impl RytmBackend for LiveBackend {
             let mut cfg = self.inner.config.read().clone();
             cfg.theme = normalize_config_theme(&cfg.theme);
             Ok(cfg)
+        })
+    }
+
+    fn open_log_folder(&self) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            let folder = self.inner.data_dir.join(crate::applog::LOG_DIR_NAME);
+            std::fs::create_dir_all(&folder)
+                .map_err(|error| BackendError::internal(format!("log folder: {error}")))?;
+            open_with_system(&folder.to_string_lossy());
+            Ok(())
         })
     }
 
@@ -7018,10 +7029,11 @@ impl RytmBackend for LiveBackend {
                 tx(DesktopSignal::ClearAuthWebView);
             }
             self.emit_ws(WsEvent::Auth(signed_out.clone()));
-            self.emit_ws(WsEvent::Toast {
-                level: "info".to_string(),
-                message: "Signed out of YouTube Music.".to_string(),
-            });
+            self.tell(
+                "info",
+                "Signed out of YouTube Music.",
+                "YouTube Music からログアウトしました。",
+            );
             Ok(signed_out)
         })
     }
@@ -7878,10 +7890,8 @@ impl RytmBackend for LiveBackend {
             self.inner.output_revision.fetch_add(1, Ordering::Release);
             let state = self.current_audio_output_state();
             if exclusive && !state.exclusive_active && self.should_use_native_audio() {
-                self.emit_ws(WsEvent::Toast {
-                    level: "warn".to_string(),
-                    message: exclusive_audio_unavailable_message().to_string(),
-                });
+                let (en, ja) = exclusive_audio_unavailable_message();
+                self.tell("warn", en, ja);
             }
             let snap = self.current_snapshot();
             if self.should_use_native_audio() {
@@ -11837,7 +11847,7 @@ fn map_service_err(err: ServiceError) -> BackendError {
 
 fn open_oauth_browser(raw: &str) -> BackendResult<()> {
     let url = parse_oauth_browser_url(raw)?;
-    launch_oauth_browser(url.as_str());
+    open_with_system(url.as_str());
     Ok(())
 }
 
@@ -11864,8 +11874,9 @@ fn parse_oauth_browser_url(raw: &str) -> BackendResult<reqwest::Url> {
     Ok(url)
 }
 
+/// Opens a web address in the browser, or a folder in the file manager.
 #[cfg(all(windows, not(test)))]
-fn launch_oauth_browser(url: &str) {
+fn open_with_system(target: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt as _;
 
@@ -11882,7 +11893,7 @@ fn launch_oauth_browser(url: &str) {
     }
 
     let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
-    let file: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
     // SAFETY: `op` and `file` are valid null-terminated UTF-16 strings that outlive the call.
     let rc = unsafe {
         ShellExecuteW(
@@ -11895,30 +11906,30 @@ fn launch_oauth_browser(url: &str) {
         )
     };
     if rc <= 32 {
-        tracing::warn!(rc, "ShellExecuteW failed to open OAuth consent URL");
+        tracing::warn!(rc, "ShellExecuteW could not open the target");
     }
 }
 
 #[cfg(all(not(windows), not(test)))]
-fn launch_oauth_browser(url: &str) {
+fn open_with_system(target: &str) {
     #[cfg(target_os = "macos")]
     let cmd_name = "open";
     #[cfg(not(target_os = "macos"))]
     let cmd_name = "xdg-open";
 
     let res = std::process::Command::new(cmd_name)
-        .arg(url)
+        .arg(target)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
     if let Err(err) = res {
-        tracing::warn!(error = %err, cmd = cmd_name, "failed to launch browser for OAuth URL");
+        tracing::warn!(error = %err, cmd = cmd_name, "could not open the target");
     }
 }
 
 #[cfg(test)]
-fn launch_oauth_browser(_url: &str) {}
+fn open_with_system(_target: &str) {}
 
 /// Resolve the application's data directory (`rytm-portable` next to the binary
 /// in portable mode, or `rytm_win::ipc::default_data_dir()` otherwise).
@@ -12763,10 +12774,9 @@ mod tests {
 
     #[test]
     fn exclusive_output_warning_names_wasapi_only_on_windows() {
-        assert_eq!(
-            exclusive_audio_unavailable_message().contains("WASAPI"),
-            cfg!(windows)
-        );
+        let (en, ja) = exclusive_audio_unavailable_message();
+        assert_eq!(en.contains("WASAPI"), cfg!(windows));
+        assert_eq!(ja.contains("WASAPI"), cfg!(windows));
     }
 
     #[test]

@@ -204,6 +204,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
             axum::routing::put(set_lyrics_instrumental),
         )
         .route("/api/tracks/{id}/chord-chart", get(get_track_chord_chart))
+        .route("/api/system/logs/open", post(open_log_folder))
         .route("/api/system/hardware", get(hardware_diagnosis))
         .route("/api/system/hardware/apply", post(apply_hardware_setup))
         .route("/api/sheetsage/status", get(sheetsage_status))
@@ -1559,6 +1560,13 @@ async fn get_track_chord_chart(
         .track_chord_chart(id, params.transcribe.unwrap_or_default())
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(chart)).into_response())
+}
+
+async fn open_log_folder(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<Value>, BackendError> {
+    state.backend.open_log_folder().await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn hardware_diagnosis(
