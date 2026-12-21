@@ -14,6 +14,7 @@ use gpui::{
 use gpui_component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::Cancel,
     menu::{PopupMenu, PopupMenuItem},
 };
 use rytm_core::{ArtistRef, MediaSource, Playlist, Track};
@@ -210,6 +211,8 @@ pub(crate) struct OpenMenu {
     menu: Entity<PopupMenu>,
     at: Point<Pixels>,
     back_to: FocusHandle,
+    /// Escape was pressed in a submenu, so only the submenu closes.
+    stays: bool,
     _dismissed: Subscription,
 }
 
@@ -246,24 +249,36 @@ fn open(
         })
     });
     menu.focus_handle(cx).focus(window, cx);
-    let dismissed = cx.subscribe(&menu, |app, menu, _: &DismissEvent, cx| {
-        if app
-            .track_menu
-            .as_ref()
-            .is_some_and(|open| open.menu == menu)
-        {
+    let dismissed = cx.subscribe_in(&menu, window, |app, menu, _: &DismissEvent, window, cx| {
+        let open = app.track_menu.as_mut().filter(|open| open.menu == *menu);
+        let Some(open) = open else {
+            return;
+        };
+        if std::mem::take(&mut open.stays) {
+            menu.focus_handle(cx).focus(window, cx);
+        } else {
             app.track_menu = None;
-            cx.notify();
         }
+        cx.notify();
     });
     app.track_menu = Some(OpenMenu {
         menu,
         at,
         back_to,
+        stays: false,
         _dismissed: dismissed,
     });
     refresh_playlists(app, maker, lists, choices, window, cx);
     cx.notify();
+}
+
+/// The component library answers Escape in a submenu by dismissing every menu up to the first.
+/// This hears the key before it does and lets the first one stay.
+fn before_escape(app: &mut UltraFastApp, window: &Window, cx: &Context<UltraFastApp>) {
+    if let Some(open) = &mut app.track_menu {
+        let menu = open.menu.focus_handle(cx);
+        open.stays = menu.contains_focused(window, cx) && !menu.is_focused(window);
+    }
 }
 
 fn close(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<UltraFastApp>) {
@@ -302,12 +317,19 @@ pub(crate) fn layer(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Option<An
     .inset_0();
     Some(
         deferred(
-            div().absolute().inset_0().child(guard).child(
-                anchored()
-                    .position(open.at)
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(open.menu.clone()),
-            ),
+            div()
+                .absolute()
+                .inset_0()
+                .capture_action(cx.listener(|app, _: &Cancel, window, cx| {
+                    before_escape(app, window, cx);
+                }))
+                .child(guard)
+                .child(
+                    anchored()
+                        .position(open.at)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(open.menu.clone()),
+                ),
         )
         .with_priority(LAYER)
         .into_any_element(),
