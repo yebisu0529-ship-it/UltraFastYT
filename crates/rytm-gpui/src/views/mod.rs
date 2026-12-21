@@ -130,13 +130,14 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
         };
         rows.push(row);
     }
+    let page_navigation = store.t("Previous / next page", "前・次のページ");
+    rows.push((page_navigation, "Alt + ← / →"));
+    if cfg!(target_os = "macos") {
+        rows.push((page_navigation, "Cmd + [ / ]"));
+    }
     rows.push((
-        store.t("Previous / next page", "前・次のページ"),
-        if cfg!(target_os = "macos") {
-            "Cmd + [ / ]"
-        } else {
-            "Alt + ← / →"
-        },
+        page_navigation,
+        store.t("Mouse back / forward", "マウスの戻る・進むボタン"),
     ));
     rows.push((
         store.t("Filter search results", "検索結果の絞り込みを切替"),
