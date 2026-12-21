@@ -99,7 +99,9 @@ pub(crate) fn like_pending(id: &str, cx: &App) -> bool {
         .is_some_and(|changes| changes.pending.contains(id))
 }
 
-pub(crate) fn toggle_like(app: &UltraFastApp, track: Track, cx: &mut AppCx<'_>) {
+/// Likes a song or takes the like away. The caller names the outcome its heart or menu entry
+/// promised, because another client may have changed the like since that was drawn.
+pub(crate) fn set_liked(app: &UltraFastApp, track: Track, liked: bool, cx: &mut AppCx<'_>) {
     let id = track.id.clone();
     if !cx
         .default_global::<LikeChanges>()
@@ -110,8 +112,8 @@ pub(crate) fn toggle_like(app: &UltraFastApp, track: Track, cx: &mut AppCx<'_>) 
     }
     let request_track = track.clone();
     app.run_backend_with_err(
-        move |backend| async move { backend.toggle_like(request_track).await },
-        move |app, liked, cx| {
+        move |backend| async move { backend.set_liked(request_track, liked).await },
+        move |app, (), cx| {
             app.store.mark_liked(&track.id, liked);
             cx.default_global::<LikeChanges>()
                 .apply(&mut app.store.liked, track, liked);

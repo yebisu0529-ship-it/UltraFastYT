@@ -117,7 +117,8 @@ enum Entry {
     Queue(QueueAction),
     Radio,
     AddToPlaylist,
-    Like { liked: bool },
+    /// Likes the song, or takes the like away with `false`.
+    SetLiked(bool),
     Artists(Vec<ArtistRef>),
     Album,
     CopyLink,
@@ -137,7 +138,7 @@ fn entries(track: &Track, place: &TrackPlace, liked: bool) -> Vec<Entry> {
     if on_youtube {
         entries.push(Entry::Radio);
     }
-    entries.extend([Entry::Line, Entry::AddToPlaylist, Entry::Like { liked }]);
+    entries.extend([Entry::Line, Entry::AddToPlaylist, Entry::SetLiked(!liked)]);
 
     let artists = Credit::from(track).doors();
     let has_album = track
@@ -451,18 +452,20 @@ impl MenuMaker {
                 IconName::Radio,
                 |app, song, _, cx| start_radio(app, song.track.clone(), cx),
             ),
-            Entry::Like { liked } => self.item(
+            Entry::SetLiked(liked) => self.item(
                 if liked {
-                    self.t("Remove like", "高評価を取り消す")
-                } else {
                     self.t("Like", "高評価")
+                } else {
+                    self.t("Remove like", "高評価を取り消す")
                 },
                 if liked {
-                    IconName::HeartOff
-                } else {
                     IconName::Heart
+                } else {
+                    IconName::HeartOff
                 },
-                |app, song, _, cx| library::toggle_like(app, song.track.clone(), cx),
+                move |app, song, _, cx| {
+                    library::set_liked(app, song.track.clone(), liked, cx);
+                },
             ),
             Entry::Album => self.item(
                 self.t("Go to album", "アルバムを開く"),
@@ -768,7 +771,7 @@ mod tests {
             Entry::Queue(QueueAction::AddToEnd),
             Entry::Radio,
             Entry::AddToPlaylist,
-            Entry::Like { liked: false },
+            Entry::SetLiked(true),
             Entry::Artists(vec![ArtistRef {
                 name: "ヨルシカ".into(),
                 id: Some("UCa".into()),
@@ -820,7 +823,7 @@ mod tests {
                 Entry::Queue(QueueAction::PlayNext),
                 Entry::Queue(QueueAction::AddToEnd),
                 Entry::AddToPlaylist,
-                Entry::Like { liked: false },
+                Entry::SetLiked(true),
                 Entry::RemoveFromQueue,
             ]
         );
@@ -847,9 +850,12 @@ mod tests {
     fn the_like_entry_knows_a_song_liked_anywhere_and_a_like_reaches_every_copy() {
         let (_rt, mut store) = test_store();
         let track = song();
-        assert!(!is_liked(&store, &track));
+        let offers = |store: &AppStore, entry: Entry| {
+            entries(&track, &TrackPlace::List, is_liked(store, &track)).contains(&entry)
+        };
+        assert!(offers(&store, Entry::SetLiked(true)));
         store.liked.push(track.clone());
-        assert!(is_liked(&store, &track));
+        assert!(offers(&store, Entry::SetLiked(false)));
 
         store.playback.current_track = Some(track.clone());
         store.playback.queue.items = vec![track.clone(), Track::default(), track.clone()];

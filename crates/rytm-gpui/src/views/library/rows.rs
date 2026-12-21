@@ -19,7 +19,7 @@ use super::{
     AppCx, LibraryUi, Start, like_pending,
     listing::{self, Listing, Order},
     playlists::{PLAYLIST_SPLIT_WIDTH, picker_width, update_playlist},
-    render_active_waveform_pill, resolve_active_track_pill, toggle_like,
+    render_active_waveform_pill, resolve_active_track_pill, set_liked,
 };
 use crate::{
     app::{ControlAction, UltraFastApp},
@@ -290,7 +290,7 @@ fn list_row(
             .disabled(like_pending(&track.id, cx))
             .on_click(cx.listener(move |app, _, _, cx| {
                 cx.stop_propagation();
-                toggle_like(app, track.clone(), cx);
+                set_liked(app, track.clone(), !liked, cx);
             }))
     };
     let own_action = match list {

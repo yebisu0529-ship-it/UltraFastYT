@@ -14,7 +14,7 @@ use gpui_component::{
 use rytm_core::{CatalogCard, GlassMode, PlaybackStatus, Track};
 
 use super::{
-    library::{render_active_waveform_pill, resolve_active_track_pill, toggle_like},
+    library::{render_active_waveform_pill, resolve_active_track_pill, set_liked},
     palette, stage,
 };
 use crate::{
@@ -601,7 +601,7 @@ fn like_button(
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
-            toggle_like(app, track.clone(), cx);
+            set_liked(app, track.clone(), !liked, cx);
         }))
 }
 
