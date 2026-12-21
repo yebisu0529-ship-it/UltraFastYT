@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::cards;
 use crate::error::{InnerTubeError, Result};
-use crate::music::{MusicClient, locked_video_ids, track_from_list_item};
+use crate::music::{MusicClient, locked_video_ids, track_from_list_item, visitor_of};
 use crate::search::ARTISTS_FILTER;
 use crate::util::{best_thumbnail_url, collect_by_keys, runs_text};
 
@@ -216,14 +216,14 @@ impl MusicClient {
         if let Some(params) = &more.params {
             body["params"] = json!(params);
         }
-        let (mut releases, mut token) = parse_release_grid(&self.post("browse", body).await?);
+        let first = self.post("browse", body).await?;
+        let visitor = visitor_of(&first);
+        let (mut releases, mut token) = parse_release_grid(&first);
         for _ in 1..MAX_GRID_PAGES {
             let Some(current) = token.take() else {
                 break;
             };
-            let page = self
-                .post("browse", json!({ "continuation": current }))
-                .await?;
+            let page = self.post_continuation(&current, visitor.as_deref()).await?;
             let (next_releases, next) = parse_release_grid(&page);
             releases.extend(next_releases);
             token = next;

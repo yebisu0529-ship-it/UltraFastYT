@@ -14,6 +14,7 @@ use crate::search::ARTISTS_FILTER;
 struct Fake {
     client: MusicClient,
     asked: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fake {
@@ -30,6 +31,8 @@ async fn fake(routes: Vec<(&'static str, &'static str, Value)>) -> Fake {
         .with_api_base(format!("http://{}", listener.local_addr().unwrap()));
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = asked.clone();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut request = Vec::new();
@@ -64,6 +67,7 @@ async fn fake(routes: Vec<(&'static str, &'static str, Value)>) -> Fake {
                 Some((endpoint, marker, _)) => format!("{endpoint} {marker}"),
                 None => format!("unrouted {body}"),
             });
+            seen.lock().push(body.clone());
             let answer = route
                 .map(|(_, _, answer)| answer.clone())
                 .unwrap_or_else(|| json!({ "microformat": {} }))
@@ -75,7 +79,11 @@ async fn fake(routes: Vec<(&'static str, &'static str, Value)>) -> Fake {
             let _ = socket.write_all(response.as_bytes()).await;
         }
     });
-    Fake { client, asked }
+    Fake {
+        client,
+        asked,
+        bodies,
+    }
 }
 
 fn fixture(text: &str) -> Value {
@@ -249,7 +257,8 @@ fn continuation(token: &str) -> Value {
 
 #[tokio::test]
 async fn a_long_playlist_is_read_to_its_last_page() {
-    let first = json!({ "contents": { "musicPlaylistShelfRenderer": {
+    let first = json!({ "responseContext": { "visitorData": "visitor-1" },
+        "contents": { "musicPlaylistShelfRenderer": {
         "contents": [ row("aaaaaaaaaaa"), continuation("page-2") ] } } });
     let second = json!({ "onResponseReceivedActions": [ { "appendContinuationItemsAction": {
         "continuationItems": [ row("bbbbbbbbbbb"), continuation("page-3") ] } } ] });
@@ -271,6 +280,20 @@ async fn a_long_playlist_is_read_to_its_last_page() {
         ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]
     );
     assert_eq!(ids(preview.tracks), ["aaaaaaaaaaa"]);
+    let followups: Vec<_> = fake
+        .bodies
+        .lock()
+        .iter()
+        .filter(|body| body.contains("\"continuation\""))
+        .cloned()
+        .collect();
+    assert_eq!(followups.len(), 2);
+    assert!(
+        followups
+            .iter()
+            .all(|body| body.contains("\"visitorData\":\"visitor-1\"")),
+        "{followups:?}"
+    );
 }
 
 #[tokio::test]

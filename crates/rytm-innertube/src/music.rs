@@ -187,6 +187,36 @@ impl MusicClient {
         self.post_with_gl(endpoint, body, None).await
     }
 
+    /// The browse page after `token`. A list only advances when the request names the
+    /// visitor its first page was served to (see [`visitor_of`]); without it YouTube
+    /// Music sends mostly the same rows again.
+    pub(crate) async fn post_continuation(
+        &self,
+        token: &str,
+        visitor: Option<&str>,
+    ) -> Result<Value> {
+        let mut context = self.context();
+        let mut headers = self.headers();
+        if let Some(visitor) = visitor {
+            context["client"]["visitorData"] = json!(visitor);
+            if let Ok(value) = HeaderValue::from_str(visitor) {
+                headers.insert("X-Goog-Visitor-Id", value);
+            }
+        }
+        innertube_post(
+            &self.http,
+            &self.api_base,
+            API_KEY,
+            &headers,
+            "browse",
+            json!({ "continuation": token }),
+            context,
+            self.auth_snapshot().as_ref(),
+            ORIGIN,
+        )
+        .await
+    }
+
     /// InnerTube context with `hl` / `gl` overrides, so charts / explore
     /// requests pin one country and account requests pin one language.
     fn context_with_locale(&self, gl_override: Option<&str>, hl_override: Option<&str>) -> Value {
@@ -654,6 +684,7 @@ impl MusicClient {
             self.post("browse", json!({ "browseId": browse_id }))
                 .await?,
         ];
+        let visitor = visitor_of(&pages[0]);
         let mut seen = HashSet::new();
         while pages.len() < max_pages {
             let Some(token) = pages.last().and_then(|page| playlist_rows(page).1) else {
@@ -662,7 +693,7 @@ impl MusicClient {
             if !seen.insert(token.clone()) {
                 break;
             }
-            match self.post("browse", json!({ "continuation": token })).await {
+            match self.post_continuation(&token, visitor.as_deref()).await {
                 Ok(page) => pages.push(page),
                 Err(error) => {
                     tracing::warn!(browse_id, %error, "list continuation failed");
@@ -1486,6 +1517,14 @@ fn linked_track(root: &Value, id: &str) -> Option<Track> {
         .into_iter()
         .filter_map(track_from_panel_video)
         .find(|t| t.id == id)
+}
+
+/// The visitor id a response was served to.
+pub(crate) fn visitor_of(response: &Value) -> Option<String> {
+    response
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// Parse a `/next` radio response into its queued tracks.
