@@ -13,7 +13,6 @@ const PAGE_TYPE_PATH: [&str; 3] = [
     "pageType",
 ];
 
-/// Where a link leads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Browse<'a> {
     pub id: &'a str,
@@ -77,21 +76,18 @@ pub(crate) fn item_browse(item: &Value) -> Option<Browse<'_>> {
     })
 }
 
-/// The queue or playlist a play or radio button starts.
 pub(crate) fn watch_playlist_id(endpoint: &Value) -> Option<&str> {
     ["watchEndpoint", "watchPlaylistEndpoint"]
         .iter()
         .find_map(|key| endpoint.get(key)?.get("playlistId")?.as_str())
 }
 
-/// The `runs` of a text object; empty when it has none.
 pub(crate) fn runs(text: &Value) -> &[Value] {
     text.get("runs")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
-/// The text object of one column of a list row.
 fn flex_column(item: &Value, column: usize) -> Option<&Value> {
     item.get("flexColumns")?
         .get(column)?
@@ -217,7 +213,6 @@ pub(crate) fn credits(segment: &[Piece<'_>]) -> Vec<ArtistRef> {
         .collect()
 }
 
-/// What a track's byline says about it.
 #[derive(Debug, Default)]
 pub(crate) struct Byline {
     pub artist: String,

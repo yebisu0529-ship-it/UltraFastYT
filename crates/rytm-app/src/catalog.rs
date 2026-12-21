@@ -22,7 +22,6 @@ const ARTIST_TTL: Duration = Duration::from_secs(300);
 const ALBUM_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_PAGES_KEPT: usize = 32;
 
-/// The catalog pages fetched so far.
 pub(super) struct Catalog {
     artists: PageCache<ArtistPage>,
     releases: PageCache<Vec<CatalogCard>>,
@@ -493,14 +492,17 @@ mod tests {
     async fn opening_an_album_id_as_a_playlist_gives_the_album() {
         let (backend, _, _scratch) = backend(album_routes()).await;
 
-        let playlist = backend.music_playlist(ALBUM.into()).await.unwrap();
+        for id in [ALBUM.to_string(), format!("VL{ALBUM}")] {
+            let playlist = backend.music_playlist(id).await.unwrap();
 
-        assert_eq!(
-            playlist.name,
-            "Black Panther The Album Music From And Inspired By"
-        );
-        assert!(playlist.cover_url.is_some());
-        assert_eq!(playlist.tracks.len(), 4);
+            assert_eq!(playlist.id, ALBUM);
+            assert_eq!(
+                playlist.name,
+                "Black Panther The Album Music From And Inspired By"
+            );
+            assert!(playlist.cover_url.is_some());
+            assert_eq!(playlist.tracks.len(), 4);
+        }
     }
 
     #[tokio::test]

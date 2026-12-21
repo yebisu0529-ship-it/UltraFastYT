@@ -7532,8 +7532,9 @@ impl RytmBackend for LiveBackend {
             if let Ok(Some(local)) = self.inner.db.get_playlist(&id) {
                 return Ok(local);
             }
-            if id.trim().starts_with("MPRE") {
-                return self.catalog_album_playlist(id.trim()).await;
+            let bare = id.trim().strip_prefix("VL").unwrap_or(id.trim());
+            if bare.starts_with("MPRE") {
+                return self.catalog_album_playlist(bare).await;
             }
             let mut remote = self
                 .innertube()
