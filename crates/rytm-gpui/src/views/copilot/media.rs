@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::{AiUiMessage, AppCx, Drawer, UltraFastApp, field};
 use crate::{
     app::ControlAction,
+    components::names::{self, Credit},
     glass::glass_mode,
     icons::{IconName, icon},
     theme::selected_fill,
@@ -192,19 +193,20 @@ fn play(app: &mut UltraFastApp, axis: AppAxis, id: &str, window: &mut Window, cx
     palette::play_link(app, request(axis, id), window, cx);
 }
 
-/// The grey line under a title: the kind for a video, who made it, how long it runs.
+/// The grey line under a title: the kind for a video, its channel, how long it runs. The artist
+/// of a song stands before it as a name of its own.
 fn meta_line(item: &Candidate<'_>, ja: bool) -> String {
-    let kind = match (item.axis, ja) {
-        (AppAxis::Music, _) => "",
-        (AppAxis::YouTube, true) => "動画",
-        (AppAxis::YouTube, false) => "Video",
+    let (kind, maker) = match (item.axis, ja) {
+        (AppAxis::Music, _) => ("", ""),
+        (AppAxis::YouTube, true) => ("動画", item.byline.as_ref()),
+        (AppAxis::YouTube, false) => ("Video", item.byline.as_ref()),
     };
     let time = if item.duration_ms > 0 {
         duration_label(item.duration_ms)
     } else {
         String::new()
     };
-    [kind, item.byline.as_ref(), time.as_str()]
+    [kind, maker, time.as_str()]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -269,6 +271,10 @@ fn row(
         (false, false) => format!("Play {}", item.title),
         (false, true) => format!("Play video {}", item.title),
     };
+    let artist = (item.axis == AppAxis::Music && !item.byline.is_empty()).then(|| {
+        let id = ("copilot-artists", button);
+        names::artist_names(id, Credit::named(&item.byline, None), cx)
+    });
     div()
         .flex()
         .items_center()
@@ -311,8 +317,27 @@ fn row(
                         .text_color(tone.ink)
                         .child(item.title.to_string()),
                 )
-                .when(!meta.is_empty(), |col| {
-                    col.child(div().truncate().text_xs().text_color(tone.soft).child(meta))
+                .when(artist.is_some() || !meta.is_empty(), |col| {
+                    let gap = if artist.is_some() && !meta.is_empty() {
+                        " · "
+                    } else {
+                        ""
+                    };
+                    col.child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(tone.soft)
+                            .children(artist)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w_full()
+                                    .truncate()
+                                    .child(format!("{gap}{meta}")),
+                            ),
+                    )
                 }),
         )
         .child(
@@ -676,11 +701,12 @@ mod tests {
     }
 
     #[test]
-    fn the_grey_line_joins_kind_artist_and_time_in_both_languages() {
+    fn the_grey_line_joins_kind_channel_and_time_and_leaves_the_artist_to_its_own_name() {
         let step = final_step("r", json!([music(MUSIC, "Song"), video(VIDEO, "Clip")]));
         let list = candidates(&step, true);
-        assert_eq!(meta_line(&list[0], true), "Artist · 3:35");
-        assert_eq!(meta_line(&list[0], false), "Artist · 3:35");
+        assert_eq!(list[0].byline, "Artist");
+        assert_eq!(meta_line(&list[0], true), "3:35");
+        assert_eq!(meta_line(&list[0], false), "3:35");
         assert_eq!(meta_line(&list[1], true), "動画 · Channel · 1:01");
         assert_eq!(meta_line(&list[1], false), "Video · Channel · 1:01");
         let long = json!([{"axis":"youtube","id":VIDEO,"title":"Long","duration_ms":3_725_000}]);

@@ -14,7 +14,7 @@ use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
     components::{
-        SHORTCUT_CONTEXT, cover_flow, cover_sparks, dock::next_queued_track, motion, volume,
+        SHORTCUT_CONTEXT, cover_flow, cover_sparks, dock::next_queued_track, motion, names, volume,
         waveform,
     },
     glass::{self, Surface},
@@ -1258,6 +1258,12 @@ pub fn render(
                                                     .truncate()
                                                     .child(next_title),
                                             )
+                                    } else if let Some(track) = &pb.current_track {
+                                        // The text around it moves the window. The name does not.
+                                        line.flex().text_color(fg_muted).child(
+                                            names::artist_names("mini-artists", track, cx)
+                                                .occlude(),
+                                        )
                                     } else {
                                         line.text_color(fg_muted).truncate().child(artist)
                                     }
