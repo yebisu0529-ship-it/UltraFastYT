@@ -1,10 +1,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    BoxShadow, Context, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    StyledImage, WeakEntity, Window, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px, rgb,
+    AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Rgba, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::tooltip::Tooltip;
 use rytm_core::{AppAxis, GlassMode, MusicHomeData, MusicShelfPlaylist, Track, VideoItem};
@@ -12,7 +12,12 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, cover_flow::missing_cover, cover_sparks, loading},
+    components::{
+        SHORTCUT_CONTEXT,
+        cover_flow::missing_cover,
+        cover_sparks, loading,
+        track_menu::{TrackMenuExt as _, TrackPlace},
+    },
     glass::{
         self, Surface, cast, glass_bevel, glass_flare, glass_hover, glass_mode, glass_plate,
         jacket_shadow, plate,
@@ -20,22 +25,29 @@ use crate::{
     http_client::{sized_cover_url, video_thumb_url},
     i18n::{Locale, tr_pair},
     icons::{IconName, icon},
+    navigation,
     state::{AppStore, MusicView, YtView},
     theme::{RytmThemePalette, mix_accent, selected_fill},
 };
 
 use super::{
-    library::{ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill},
+    library::{
+        ActiveTrackPill, render_active_waveform_pill, resolve_active_track_pill, toggle_like,
+    },
     recommendations,
 };
 
+pub(crate) mod first_run;
 mod layout;
 mod queueing;
 mod session;
+mod shelves;
 
 use layout::HomeLayout;
 use queueing::QueueAction;
 use session::{Lineup, Session, Standing};
+
+const CARD_PADDING: f32 = 10.0;
 
 fn card_radii(palette: &RytmThemePalette) -> (f32, f32) {
     let r_card = (u16::from(palette.radius_large) + 6).clamp(8, 14) as f32;
@@ -153,10 +165,36 @@ fn fetch_home(app: &mut UltraFastApp, failed: WeakEntity<bool>, cx: &mut Context
             Fetched::Outdated => fetch_home(app, failed, cx),
             fetched => {
                 let _ = failed.update(cx, |failed, _| *failed = fetched == Fetched::Failed);
+                fetch_personal(app, cx);
             }
         },
         cx,
     );
+}
+
+/// Asks for the shelves built from what was heard on this device. Home is already on screen and
+/// does without them when they fail.
+fn fetch_personal(app: &UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    let requested_at = app.store.recommendation_generation;
+    let job = app
+        .store
+        .spawn_backend(|backend| async move { backend.music_home_personal().await });
+    cx.spawn(async move |view, cx| {
+        let shelves = match job.await {
+            Ok(Ok(shelves)) => shelves,
+            Ok(Err(error)) => return tracing::debug!(%error, "no personal shelves"),
+            Err(error) => return tracing::debug!(%error, "no personal shelves"),
+        };
+        let _ = view.update(cx, |app, cx| {
+            if app.store.recommendation_generation == requested_at {
+                app.store.home_personal_next = Some(shelves);
+                cx.notify();
+            } else {
+                fetch_personal(app, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 fn finish_home(
@@ -171,8 +209,7 @@ fn finish_home(
     store.home_visibility.refresh = false;
     match outcome {
         Ok(data) => {
-            store.home_visibility = Default::default();
-            store.home = Some(data);
+            shelves::take_feed(store, data);
             Fetched::Fresh
         }
         Err(_) => {
@@ -221,35 +258,6 @@ fn queue_track(
     app.run_backend(
         move |backend| async move { action.send(&*backend, track).await },
         move |app, queue, _| queueing::confirm(&mut app.store, action, queue, &title),
-        cx,
-    );
-}
-
-fn toggle_like_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) {
-    let tid = track.id.clone();
-    app.run_backend(
-        move |backend| async move { backend.toggle_like(track).await },
-        move |app, liked, _| {
-            if let Some(cur) = app.store.playback.current_track.as_mut()
-                && cur.id == tid
-            {
-                cur.is_liked = liked;
-            }
-            if let Some(home) = app.store.home.as_mut() {
-                for t in &mut home.quick_picks {
-                    if t.id == tid {
-                        t.is_liked = liked;
-                    }
-                }
-                for sec in &mut home.sections {
-                    for t in &mut sec.items {
-                        if t.id == tid {
-                            t.is_liked = liked;
-                        }
-                    }
-                }
-            }
-        },
         cx,
     );
 }
@@ -415,8 +423,9 @@ fn render_quick_pick_row(
     state: SongState,
     portrait: bool,
     style: SongStyle<'_>,
-    cx: &Context<UltraFastApp>,
-) -> impl IntoElement {
+    app: &UltraFastApp,
+    cx: &mut Context<UltraFastApp>,
+) -> AnyElement {
     let SongStyle {
         palette,
         glass,
@@ -465,7 +474,7 @@ fn render_quick_pick_row(
             like_label(locale, liked),
             24.0,
             cx,
-            move |app, cx| toggle_like_track(app, (*track).clone(), cx),
+            move |app, cx| toggle_like(app, (*track).clone(), cx),
         )
         .text_color(if liked { accent } else { fg_muted })
         .hover(move |s| s.bg(chip_hover).text_color(accent))
@@ -515,6 +524,7 @@ fn render_quick_pick_row(
         .key_context(SHORTCUT_CONTEXT)
         .group("home-qp-row")
         .relative()
+        .w_full()
         .h(px(52.0))
         .when(portrait, |row| row.h(px(80.0)).pb(px(28.0)))
         .px_2()
@@ -639,15 +649,18 @@ fn render_quick_pick_row(
             }
         })
         .child(actions)
+        .track_menu(&track, TrackPlace::Recommendation, app, cx)
 }
 
 fn render_track_card(
     key: String,
     track: Track,
     state: SongState,
+    width: f32,
     style: SongStyle<'_>,
-    cx: &Context<UltraFastApp>,
-) -> impl IntoElement {
+    app: &UltraFastApp,
+    cx: &mut Context<UltraFastApp>,
+) -> AnyElement {
     let SongStyle {
         palette,
         glass,
@@ -670,7 +683,7 @@ fn render_track_card(
     let (r_card, r_thumb) = card_radii(palette);
     let dark = palette.dark;
 
-    let art = sized_cover_url(&track.thumbnail_url, 164.0, scale);
+    let art = sized_cover_url(&track.thumbnail_url, width - 2.0 * CARD_PADDING, scale);
     let liked = track.is_liked;
     let title = track.title.clone();
     let artist = track.artist.trim().to_owned();
@@ -707,7 +720,7 @@ fn render_track_card(
             like_label(locale, liked),
             22.0,
             cx,
-            move |app, cx| toggle_like_track(app, (*track).clone(), cx),
+            move |app, cx| toggle_like(app, (*track).clone(), cx),
         )
         .text_color(if liked { accent } else { fg_muted })
         .opacity(if liked { 1.0 } else { 0.0 })
@@ -741,8 +754,8 @@ fn render_track_card(
         .id(ElementId::Name(format!("home-card-{key}").into()))
         .key_context(SHORTCUT_CONTEXT)
         .group("home-track-card")
-        .w(px(184.0))
-        .p(px(10.0))
+        .w(px(width))
+        .p(px(CARD_PADDING))
         .rounded(px(r_card))
         .border_1()
         .map(|card| match glass {
@@ -873,11 +886,67 @@ fn render_track_card(
                         .child(like_chip),
                 ),
         )
+        .track_menu(&track, TrackPlace::Recommendation, app, cx)
+}
+
+/// A titled row of song cards. `key` keeps the elements of one shelf apart from the others.
+struct SongShelf<'a> {
+    key: String,
+    title: SharedString,
+    songs: Vec<&'a Track>,
+}
+
+impl SongShelf<'_> {
+    fn render(
+        self,
+        page: &HomeLayout,
+        song_state: &impl Fn(&Track) -> SongState,
+        style: SongStyle<'_>,
+        app: &UltraFastApp,
+        cx: &mut Context<UltraFastApp>,
+    ) -> Option<Div> {
+        let shown = page.shelf_len(self.songs.len());
+        if shown == 0 {
+            return None;
+        }
+        let cards: Vec<_> = self.songs[..shown]
+            .iter()
+            .enumerate()
+            .map(|(i, &track)| {
+                render_track_card(
+                    format!("{}-{i}", self.key),
+                    track.clone(),
+                    song_state(track),
+                    page.card_width,
+                    style,
+                    app,
+                    cx,
+                )
+            })
+            .collect();
+        Some(shelf(shelf_heading(self.title, None, style.palette), cards))
+    }
+}
+
+fn shelf(heading: Div, cards: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    div().flex().flex_col().gap(px(12.0)).child(heading).child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(layout::GAP))
+            .children(cards),
+    )
+}
+
+/// YouTube Music lists albums among its featured playlists.
+fn is_album(id: &str) -> bool {
+    id.starts_with("MPREb_")
 }
 
 fn render_playlist_card(
     idx: usize,
     pl: MusicShelfPlaylist,
+    width: f32,
     scale: f32,
     palette: &RytmThemePalette,
     glass: Option<GlassMode>,
@@ -894,14 +963,14 @@ fn render_playlist_card(
     let (r_card, r_thumb) = card_radii(palette);
     let dark = palette.dark;
 
-    let art = sized_cover_url(&pl.thumbnail_url, 156.0, scale);
-    let pid = pl.id.clone();
+    let art = sized_cover_url(&pl.thumbnail_url, width - 2.0 * CARD_PADDING, scale);
+    let (id, title) = (pl.id.clone(), pl.title.clone());
 
     div()
         .id(("home-pl-card", idx))
         .key_context(SHORTCUT_CONTEXT)
-        .w(px(176.0))
-        .p(px(10.0))
+        .w(px(width))
+        .p(px(CARD_PADDING))
         .rounded(px(r_card))
         .border_1()
         .map(|card| match glass {
@@ -919,8 +988,12 @@ fn render_playlist_card(
         .flex_col()
         .gap_2()
         .cursor_pointer()
-        .on_click(cx.listener(move |app, _, _, cx| {
-            play_playlist(app, pid.clone(), cx);
+        .on_click(cx.listener(move |app, _, window, cx| {
+            if is_album(&id) {
+                navigation::open_album(app, id.clone(), title.clone(), window, cx);
+            } else {
+                play_playlist(app, id.clone(), cx);
+            }
         }))
         .child(cover(
             div()
@@ -965,11 +1038,9 @@ fn render_playlist_card(
         })
 }
 
-/// A shelf's heading. A long title is cut instead of pushing its count out of line.
 fn shelf_heading(
     title: impl Into<SharedString>,
     glyph: Option<IconName>,
-    count: Option<usize>,
     palette: &RytmThemePalette,
 ) -> Div {
     div()
@@ -989,15 +1060,6 @@ fn shelf_heading(
                 .text_color(rgb(palette.foreground))
                 .child(title.into()),
         )
-        .when_some(count, |heading, count| {
-            heading.child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(rgb(palette.muted_text))
-                    .child(count.to_string()),
-            )
-        })
 }
 
 fn hidden_songs_button(
@@ -1056,9 +1118,19 @@ pub fn render(
     }
     let failed = *load_failed.read(cx);
     let retry = load_failed.downgrade();
+    let scroll = window
+        .use_keyed_state("home-scroll-position", cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    // They push the feed down, so they wait while the listener is further down the page.
+    if scroll.offset().y > px(-1.0)
+        && let Some(personal) = app.store.home_personal_next.take()
+    {
+        shelves::take_personal(&mut app.store, personal);
+    }
 
+    let app = &*app;
     let scale = window.scale_factor();
-    let page = HomeLayout::new(app.content_width(window));
     let palette = current_palette(app);
     let glass = glass_mode(app);
     let overlay = glass.map(|mode| glass::surface(&palette, mode, Surface::Overlay));
@@ -1113,11 +1185,12 @@ pub fn render(
     let visibility = &app.store.home_visibility;
     let picks = visibility.tracks(&data.quick_picks);
     let pick_count = visibility.count(&data.quick_picks);
+    let page = HomeLayout::new(app.content_width(window), pick_count);
+    let shelves = app.store.home_personal.iter().chain(&data.sections);
     let is_empty = pick_count == 0
         && data.featured_playlists.is_empty()
-        && data
-            .sections
-            .iter()
+        && shelves
+            .clone()
             .all(|s| visibility.tracks(&s.items).next().is_none());
     let nothing_to_show = is_empty && current_track.is_none();
 
@@ -1215,6 +1288,7 @@ pub fn render(
         .id("home-scroll")
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&scroll)
         .p(px(page.padding))
         .flex()
         .flex_col()
@@ -1228,59 +1302,50 @@ pub fn render(
             phase,
             is_ja,
             &[
-                (
-                    "Spinning up your Quick Picks & mixes…",
-                    "今日のサウンドをセレクト中…",
-                ),
-                (
-                    "Warming up hi-fi 48 kHz studio feeds…",
-                    "高音質スタジオフィードを準備中…",
-                ),
-                ("Almost ready to play", "まもなく再生の準備が整います"),
+                ("Picking songs for today…", "今日の曲を選んでいます…"),
+                ("Almost ready to play", "もうすぐ表示します…"),
             ],
         );
-        let skeleton_bento = div()
-            .flex()
-            .flex_col()
-            .gap(px(28.0))
-            .child(loading::music_loading_card(
-                phase,
-                &palette,
-                app.store
-                    .t("Curating Music Studio", "ミュージック・スタジオを準備中"),
-                sub,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .p_4()
-                    .rounded(radius_lg)
-                    .border_1()
-                    .map(|panel| plate(panel, glass, &palette, Surface::Card, bg_elevated, border))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .children((0..4).map(|_| {
-                        loading::shimmer_rect(
-                            phase,
-                            0.0,
-                            palette.panel,
-                            palette.panel,
-                            None,
-                            44.0,
-                            r_thumb,
-                        )
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(16.0))
-                    .children((0..5).map(|_| {
+        let skeleton_bento =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(28.0))
+                .child(loading::music_loading_card(
+                    phase,
+                    &palette,
+                    app.store.t("Loading Home", "ホームを読み込んでいます"),
+                    sub,
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .p_4()
+                        .rounded(radius_lg)
+                        .border_1()
+                        .map(|panel| {
+                            plate(panel, glass, &palette, Surface::Card, bg_elevated, border)
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children((0..4).map(|_| {
+                            loading::shimmer_rect(
+                                phase,
+                                0.0,
+                                palette.panel,
+                                palette.panel,
+                                None,
+                                44.0,
+                                r_thumb,
+                            )
+                        })),
+                )
+                .child(div().flex().flex_wrap().gap(px(16.0)).children(
+                    (0..page.card_columns).map(|_| {
                         div()
-                            .w(px(184.0))
-                            .p(px(10.0))
+                            .w(px(page.card_width))
+                            .p(px(CARD_PADDING))
                             .rounded(radius_lg)
                             .border_1()
                             .map(|card| {
@@ -1295,7 +1360,7 @@ pub fn render(
                                 palette.well,
                                 palette.well,
                                 None,
-                                164.0,
+                                page.card_width - 2.0 * CARD_PADDING,
                                 r_thumb,
                             ))
                             .child(loading::shimmer_rect(
@@ -1307,15 +1372,13 @@ pub fn render(
                                 12.0,
                                 4.0,
                             ))
-                    })),
-            );
+                    }),
+                ));
         return content.child(skeleton_bento);
     }
 
     if nothing_to_show {
-        let hid_what_was_here = data
-            .sections
-            .iter()
+        let hid_what_was_here = shelves
             .map(|section| &section.items)
             .chain([&data.quick_picks])
             .any(|songs| visibility.count(songs) != songs.len());
@@ -1421,17 +1484,17 @@ pub fn render(
             .cloned()
             .or_else(|| picks.clone().next().cloned())
             .or_else(|| {
-                data.sections
-                    .iter()
+                shelves
+                    .clone()
                     .find_map(|s| visibility.tracks(&s.items).next().cloned())
             });
+        let hero_menu = hero_track.clone();
         let portrait = page.portrait;
         let stack_picks = page.stack_picks;
         let art_size = page.cover;
 
-        let hero_left = div()
-            .when(stack_picks, |el| el.flex_none().w_full())
-            .when(!stack_picks, |el| el.flex_1().min_w_0())
+        let hero_card = div()
+            .size_full()
             .p(px(layout::HERO_PADDING))
             .rounded(radius_lg)
             .border_1()
@@ -1854,10 +1917,60 @@ pub fn render(
                 )
             });
 
+        let hero_card = match hero_menu {
+            Some(track) => {
+                let place = if session.is_some() {
+                    TrackPlace::List
+                } else {
+                    TrackPlace::Recommendation
+                };
+                hero_card.track_menu(&track, place, app, cx)
+            }
+            None => hero_card.into_any_element(),
+        };
+        let hero = div()
+            .map(|slot| match page.hero_width {
+                Some(width) => slot.flex_none().w(px(width)),
+                None if stack_picks => slot.flex_none().w_full(),
+                None => slot.flex_1().min_w_0(),
+            })
+            .child(hero_card);
+
+        let in_panel = page.pick_columns * layout::PICKS_PER_COLUMN;
+        let beside_hero: Vec<_> = picks.clone().take(in_panel).collect();
+        let pick_columns: Vec<_> = beside_hero
+            .chunks(layout::PICKS_PER_COLUMN)
+            .enumerate()
+            .map(|(column, songs)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(layout::PICKS_GAP))
+                    .children(songs.iter().enumerate().map(|(row, &track)| {
+                        render_quick_pick_row(
+                            column * layout::PICKS_PER_COLUMN + row,
+                            track.clone(),
+                            song_state(track),
+                            portrait,
+                            song_style,
+                            app,
+                            cx,
+                        )
+                    }))
+            })
+            .collect();
         let qp_panel = div()
-            .when(stack_picks, |el| el.w_full())
-            .when(!stack_picks, |el| el.w(px(layout::PICKS_WIDTH)))
-            .flex_none()
+            .map(|panel| {
+                if stack_picks {
+                    panel.w_full().flex_none()
+                } else if page.hero_width.is_some() {
+                    panel.flex_1().min_w_0()
+                } else {
+                    panel.w(px(layout::PICKS_WIDTH)).flex_none()
+                }
+            })
             .p_4()
             .rounded(radius_lg)
             .border_1()
@@ -1912,107 +2025,73 @@ pub fn render(
                             .child(format!("{} {}", pick_count, app.store.t("tracks", "曲"))),
                     ),
             )
-            .children(picks.clone().take(4).enumerate().map(|(i, t)| {
-                render_quick_pick_row(i, t.clone(), song_state(t), portrait, song_style, cx)
-            }));
+            .child(
+                div()
+                    .flex()
+                    .gap(px(layout::PICKS_GAP))
+                    .children(pick_columns),
+            );
 
         content = content.child(
             div()
                 .flex()
                 .when(stack_picks, |el| el.flex_col())
                 .gap(px(layout::GAP))
-                .child(hero_left)
+                .child(hero)
                 .when(pick_count > 0, |row| row.child(qp_panel)),
         );
+        // Below the music, so nothing the listener is about to press moves when it appears.
+        content = content.children(first_run::card(&app.store, &palette, glass, radius_lg, cx));
 
-        // Remaining Quick Picks grid if more than 4
-        if pick_count > 4 {
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(shelf_heading(
-                        app.store.t("More Quick Picks", "その他のクイックピック"),
-                        None,
-                        None,
-                        &palette,
-                    ))
-                    .child(div().flex().flex_wrap().gap(px(layout::GAP)).children(
-                        picks.skip(4).take(12).enumerate().map(|(i, t)| {
-                            render_track_card(
-                                format!("qp-{i}"),
-                                t.clone(),
-                                song_state(t),
-                                song_style,
-                                cx,
-                            )
-                        }),
-                    )),
-            );
+        let more_picks = SongShelf {
+            key: "qp".into(),
+            title: app
+                .store
+                .t("More Quick Picks", "その他のクイックピック")
+                .into(),
+            songs: picks.take(shelves::QUICK_PICKS).skip(in_panel).collect(),
+        };
+        let own_shelves = app.store.home_personal.iter().enumerate();
+        let above_playlists: Vec<_> = own_shelves
+            .map(|(i, own)| SongShelf {
+                key: format!("own-{i}"),
+                title: own.title.clone().into(),
+                songs: visibility
+                    .tracks(&own.items)
+                    .take(shelves::SHELF_SONGS)
+                    .collect(),
+            })
+            .chain([more_picks])
+            .collect();
+        for songs in above_playlists {
+            content = content.children(songs.render(&page, &song_state, song_style, app, cx));
         }
 
-        // Featured Playlists shelf
-        if !data.featured_playlists.is_empty() {
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(shelf_heading(
-                        app.store.t("Featured Playlists", "注目プレイリスト"),
-                        Some(IconName::ListMusic),
-                        None,
-                        &palette,
-                    ))
-                    .child(
-                        div().flex().flex_wrap().gap(px(layout::GAP)).children(
-                            data.featured_playlists
-                                .iter()
-                                .take(10)
-                                .enumerate()
-                                .map(|(i, pl)| {
-                                    render_playlist_card(i, pl.clone(), scale, &palette, glass, cx)
-                                }),
-                        ),
-                    ),
+        let playlists = &data.featured_playlists;
+        if !playlists.is_empty() {
+            let shown = page.shelf_len(playlists.len().min(shelves::SHELF_SONGS));
+            let heading = shelf_heading(
+                app.store.t("Featured Playlists", "注目プレイリスト"),
+                Some(IconName::ListMusic),
+                &palette,
             );
+            let cards = playlists[..shown].iter().enumerate().map(|(i, playlist)| {
+                let playlist = playlist.clone();
+                render_playlist_card(i, playlist, page.card_width, scale, &palette, glass, cx)
+            });
+            content = content.child(shelf(heading, cards));
         }
 
-        // Scrollable Music Home Sections
-        for (sec_idx, section) in data.sections.iter().enumerate() {
-            let count = visibility.count(&section.items);
-            if count == 0 {
-                continue;
-            }
-            content =
-                content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(shelf_heading(
-                            section.title.clone(),
-                            None,
-                            Some(count),
-                            &palette,
-                        ))
-                        .child(
-                            div().flex().flex_wrap().gap(px(layout::GAP)).children(
-                                visibility.tracks(&section.items).take(12).enumerate().map(
-                                    |(i, t)| {
-                                        render_track_card(
-                                            format!("sec-{sec_idx}-{i}"),
-                                            t.clone(),
-                                            song_state(t),
-                                            song_style,
-                                            cx,
-                                        )
-                                    },
-                                ),
-                            ),
-                        ),
-                );
+        for (i, section) in data.sections.iter().enumerate() {
+            let songs = SongShelf {
+                key: format!("sec-{i}"),
+                title: section.title.clone().into(),
+                songs: visibility
+                    .tracks(&section.items)
+                    .take(shelves::SHELF_SONGS)
+                    .collect(),
+            };
+            content = content.children(songs.render(&page, &song_state, song_style, app, cx));
         }
     }
 
@@ -2032,7 +2111,6 @@ pub fn render(
                     .child(shelf_heading(
                         sec.title.clone(),
                         Some(IconName::Monitor),
-                        None,
                         &palette,
                     ))
                     .child(div().flex().flex_wrap().gap(px(layout::GAP)).children(

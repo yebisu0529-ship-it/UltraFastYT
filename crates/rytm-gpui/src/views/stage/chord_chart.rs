@@ -29,11 +29,6 @@ use crate::{
     views::settings::CONFIG_WRITE,
 };
 
-#[cfg(windows)]
-const INSTALL_COMMAND: &str =
-    "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-sheetsage2.ps1";
-#[cfg(not(windows))]
-const INSTALL_COMMAND: &str = "bash scripts/install-sheetsage2.sh";
 const BARS_PER_LINE: usize = 4;
 const SECTION_W: f32 = 72.0;
 const SECTION_GAP: f32 = 8.0;
@@ -53,7 +48,7 @@ enum ChartPane<'a> {
     Chart(&'a TrackChordChart),
     Working(ChordChartJobStage, Option<&'a str>),
     Checking,
-    NotInstalled(&'a str),
+    NotInstalled,
     Disabled,
     Failed(Option<&'a str>),
     Untranscribed,
@@ -81,7 +76,7 @@ impl<'a> ChartPane<'a> {
             return Self::Checking;
         }
         match status {
-            Some(status) if !status.installed => return Self::NotInstalled(&status.install_hint),
+            Some(status) if !status.installed => return Self::NotInstalled,
             Some(_) if !enabled => return Self::Disabled,
             None if !enabled => return Self::Checking,
             _ => {}
@@ -213,7 +208,23 @@ pub(super) fn render(
         );
         return (notice(&p, title, None, Vec::new()), None);
     }
+    if pane == ChartPane::NotInstalled {
+        recheck_engine_on_return(window, cx);
+    }
     (render_notice(app, cx, &p, pane), None)
+}
+
+/// The engine is installed in a terminal, outside this window. Coming back to the window looks
+/// for it again.
+fn recheck_engine_on_return(window: &mut Window, cx: &mut Context<UltraFastApp>) {
+    let app = cx.entity().downgrade();
+    window.use_keyed_state("stage-chord-engine", cx, |window, cx| {
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                let _ = app.update(cx, |app, cx| app.refresh_sheetsage_status(cx));
+            }
+        })
+    });
 }
 
 fn notice(
@@ -285,14 +296,6 @@ fn render_notice(
             .child(store.t("Recheck", "再確認"))
             .into_any_element()
     };
-    let hardware_setup = |cx: &mut Context<UltraFastApp>| {
-        lyrics_action("stage-chord-hardware", p, true, true)
-            .on_click(cx.listener(|app, _, window, cx| {
-                app.dispatch(ControlAction::Toggle(Overlay::HardwareSetup), window, cx);
-            }))
-            .child(store.t("Hardware setup", "PC環境を診断"))
-            .into_any_element()
-    };
     match pane {
         ChartPane::Chart(_) | ChartPane::Checking => {
             let title = store.t(
@@ -328,62 +331,33 @@ fn render_notice(
                 vec![wave.into_any_element(), license()],
             )
         }
-        ChartPane::NotInstalled(hint) => {
-            let command = if hint.is_empty() {
-                INSTALL_COMMAND
-            } else {
-                hint
-            };
-            let command = div()
-                .max_w_full()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(rgb(p.well))
-                .text_xs()
-                .text_color(rgb(p.foreground))
-                .child(command.to_owned())
+        ChartPane::NotInstalled => {
+            let how = lyrics_action("stage-chord-install", p, true, true)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    app.dispatch(ControlAction::Toggle(Overlay::HardwareSetup), window, cx);
+                }))
+                .child(store.t("See how to add it", "入れ方を見る"))
                 .into_any_element();
             notice(
                 p,
                 store.t(
-                    "SheetSage2 is not installed.",
-                    "SheetSage2 がインストールされていません。",
+                    "Chord charts need an extra engine that this PC does not have yet.",
+                    "コード譜を作るには、追加のエンジンを入れる必要があります。",
                 ),
-                Some(
-                    store
-                        .t(
-                            "Run this to add the local transcription engine:",
-                            "次のコマンドでローカル採譜エンジンを追加できます:",
-                        )
-                        .into(),
-                ),
-                vec![
-                    command,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(hardware_setup(cx))
-                        .child(recheck(cx))
-                        .into_any_element(),
-                    license(),
-                ],
+                None,
+                vec![how],
             )
         }
         ChartPane::Disabled => {
             let enable = lyrics_action("stage-chord-enable", p, true, true)
                 .on_click(cx.listener(|app, _, _, cx| enable_sheetsage_and_transcribe(app, cx)))
-                .child(store.t(
-                    "Enable SheetSage2 & transcribe",
-                    "SheetSage2 を有効にして採譜",
-                ))
+                .child(store.t("Make the chord chart", "コード譜を作る"))
                 .into_any_element();
             notice(
                 p,
                 store.t(
-                    "SheetSage2 can write a chord chart for this track.",
-                    "この曲のコード譜を自動で採譜できます。",
+                    "A chord chart can be made from this track.",
+                    "この曲からコード譜を作れます。",
                 ),
                 None,
                 vec![enable, license()],
@@ -838,7 +812,7 @@ mod tests {
             model_name: None,
             engine_label: SHEETSAGE_ENGINE_LABEL.into(),
             license: SHEETSAGE_LICENSE_LABEL.into(),
-            install_hint: INSTALL_COMMAND.into(),
+            install_hint: String::new(),
             error: None,
         }
     }
@@ -876,7 +850,7 @@ mod tests {
         }
         assert_eq!(
             ChartPane::resolve(Some(&failed), false, Some(&missing), true),
-            ChartPane::NotInstalled(INSTALL_COMMAND)
+            ChartPane::NotInstalled
         );
         assert_eq!(
             ChartPane::resolve(Some(&failed), false, Some(&installed), false),
@@ -898,13 +872,6 @@ mod tests {
             ChartPane::resolve(None, false, Some(&installed), true),
             ChartPane::Checking
         );
-    }
-
-    #[test]
-    fn the_install_command_names_the_script_this_os_can_run() {
-        assert_eq!(INSTALL_COMMAND.contains(".ps1"), cfg!(windows));
-        assert_eq!(INSTALL_COMMAND.contains(".sh"), !cfg!(windows));
-        assert!(!INSTALL_COMMAND.contains("pwsh"));
     }
 
     fn chords(entries: &[(&str, f32)]) -> Vec<ChordChartBarChord> {

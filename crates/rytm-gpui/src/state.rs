@@ -16,7 +16,7 @@ use tokio::{runtime::Handle, sync::broadcast, task::JoinHandle};
 use crate::{
     GpuiDesktopConfig, WindowAction,
     i18n::{Locale, Text, tr_pair},
-    views::palette::PaletteSearch,
+    views::{home::first_run::SoundCard, palette::PaletteSearch},
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -738,6 +738,8 @@ pub struct AppStore {
     pub hardware_setup_applying: bool,
     /// The first-run setup waits for the full window when the app starts as the mini player.
     pub pending_hardware_setup: bool,
+    /// What Home says about the sound on a first start, until it is answered or closed.
+    pub(crate) sound_card: Option<SoundCard>,
     pub talk_translate_open: bool,
     pub(crate) talk_translate_generation: u64,
     pub mini_mode: bool,
@@ -797,6 +799,10 @@ pub struct AppStore {
     pub eq_live_gains: [f32; 10],
     pub eq_preset_name: String,
     pub home: Option<MusicHomeData>,
+    /// Shelves from this listener's own history, shown above the feed.
+    pub(crate) home_personal: Vec<MusicHomeSection>,
+    /// The latest such shelves, until Home can take them in without moving what is on screen.
+    pub(crate) home_personal_next: Option<Vec<MusicHomeSection>>,
     pub(crate) recommendation_generation: u64,
     pub(crate) home_visibility: RecommendationVisibility,
     pub(crate) discover_visibility: RecommendationVisibility,
@@ -914,6 +920,7 @@ impl AppStore {
             hardware_setup_session: 0,
             hardware_setup_applying: false,
             pending_hardware_setup: false,
+            sound_card: None,
             talk_translate_open: false,
             talk_translate_generation: 0,
             mini_mode: cfg.initial_mini,
@@ -980,6 +987,8 @@ impl AppStore {
             eq_live_gains: config.eq.bands_db,
             eq_preset_name: config.eq.preset.clone(),
             home: None,
+            home_personal: Vec::new(),
+            home_personal_next: None,
             recommendation_generation: 0,
             home_visibility: Default::default(),
             discover_visibility: Default::default(),
@@ -1128,6 +1137,42 @@ impl AppStore {
             || self.cinema_search_status == YtSearchStatus::Loading
             || self.lyrics_loading_for.is_some()
             || self.ai_busy
+    }
+
+    /// Records a like on every copy of the song that is on a page, so all its hearts agree.
+    pub(crate) fn mark_liked(&mut self, id: &str, liked: bool) {
+        let mark = |tracks: &mut [Track]| {
+            for track in tracks.iter_mut().filter(|track| track.id == id) {
+                track.is_liked = liked;
+            }
+        };
+        mark(self.playback.current_track.as_mut_slice());
+        for list in [
+            &mut self.playback.queue.items,
+            &mut self.liked,
+            &mut self.history,
+            &mut self.cloud_liked,
+            &mut self.cloud_history,
+        ] {
+            mark(list);
+        }
+        for playlist in self.playlists.iter_mut().chain(&mut self.selected_playlist) {
+            mark(&mut playlist.tracks);
+        }
+        if let Some(home) = &mut self.home {
+            mark(&mut home.quick_picks);
+        }
+        let feed = self.home.iter_mut().flat_map(|home| &mut home.sections);
+        let personal = self
+            .home_personal
+            .iter_mut()
+            .chain(self.home_personal_next.iter_mut().flatten());
+        for shelf in feed.chain(personal) {
+            mark(&mut shelf.items);
+        }
+        for pick in self.discover.iter_mut().flat_map(|feed| &mut feed.tracks) {
+            mark(std::slice::from_mut(&mut pick.track));
+        }
     }
 
     /// Shows a library page. The other pages then open with the same source.
@@ -2008,8 +2053,8 @@ impl AppStore {
         self.hardware_setup_session == session
     }
 
-    /// Whether the first-run setup opens now. The mini player holds it back until the window
-    /// grows, and a finished setup drops the wait.
+    /// Whether the first-run setup starts now. Its card needs Home, so the mini player holds it
+    /// back until the window grows, and a finished setup drops the wait.
     pub(crate) fn first_run_hardware_setup_due(&mut self) -> bool {
         let first_run = !self.config.hardware_setup_completed;
         self.pending_hardware_setup = first_run && self.mini_mode;
@@ -2122,10 +2167,19 @@ impl AppStore {
             WsEvent::RecommendationChanged { track, hidden } => {
                 self.recommendation_generation = self.recommendation_generation.wrapping_add(1);
                 if let Some(home) = &self.home {
+                    let personal = self
+                        .home_personal
+                        .iter()
+                        .chain(self.home_personal_next.iter().flatten());
                     let available = home
                         .quick_picks
                         .iter()
-                        .chain(home.sections.iter().flat_map(|section| &section.items))
+                        .chain(
+                            home.sections
+                                .iter()
+                                .chain(personal)
+                                .flat_map(|section| &section.items),
+                        )
                         .any(|t| t.id == track.id);
                     self.home_visibility.change(&track.id, hidden, available);
                 }

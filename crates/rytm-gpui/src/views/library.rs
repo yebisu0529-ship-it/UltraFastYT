@@ -140,16 +140,7 @@ pub(crate) fn toggle_like(app: &UltraFastApp, track: Track, cx: &mut AppCx<'_>) 
     app.run_backend_with_err(
         move |backend| async move { backend.toggle_like(request_track).await },
         move |app, liked, cx| {
-            let playback = &mut app.store.playback;
-            for item in playback
-                .current_track
-                .iter_mut()
-                .chain(&mut playback.queue.items)
-            {
-                if item.id == track.id {
-                    item.is_liked = liked;
-                }
-            }
+            app.store.mark_liked(&track.id, liked);
             cx.default_global::<LikeChanges>()
                 .apply(&mut app.store.liked, track, liked);
         },

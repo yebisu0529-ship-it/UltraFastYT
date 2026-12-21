@@ -2240,7 +2240,7 @@ impl UltraFastApp {
                 self.window_focus.focus(window, cx);
                 self.window_action(WindowAction::Show, window, cx);
                 if self.store.pending_hardware_setup && self.store.first_run_hardware_setup_due() {
-                    self.open_hardware_setup(cx);
+                    views::home::first_run::begin(self, cx);
                 }
             }
             WindowAction::ToggleFullscreen => {
