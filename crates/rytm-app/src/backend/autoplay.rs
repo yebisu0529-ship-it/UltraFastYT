@@ -518,6 +518,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_answer_never_replaces_a_later_pick() {
+        let bench = Bench::new(6);
+        let late = |pick| EnqueueRequest {
+            tracks: songs("late", 3),
+            play_now: Some(true),
+            shuffle: Some(true),
+            pick: Some(pick),
+            ..Default::default()
+        };
+        let current = || {
+            let snap = bench.backend.current_snapshot();
+            (snap.current_track.unwrap().id, snap.queue.shuffle)
+        };
+        let radio_click = bench.backend.begin_pick();
+        play(&bench, song("x", "X", "Me", 6)).await;
+        bench.backend.enqueue(late(radio_click)).await.unwrap();
+        assert_eq!(current(), ("x".to_owned(), false));
+
+        let first_click = bench.backend.begin_pick();
+        let second_click = bench.backend.begin_pick();
+        bench.backend.enqueue(late(first_click)).await.unwrap();
+        assert_eq!(current().0, "x", "the listener clicked something else since");
+        // A song that only joins the queue is no new pick.
+        bench.backend.play_next(song("m", "M", "Me", 6)).await.unwrap();
+        bench.backend.enqueue(late(second_click)).await.unwrap();
+        assert!(current().0.starts_with("late-"));
+    }
+
+    #[tokio::test]
     async fn a_list_starts_where_it_was_clicked_and_anywhere_when_shuffled() {
         let bench = Bench::new(6);
         let list = |start_index, shuffle| EnqueueRequest {

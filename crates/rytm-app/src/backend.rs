@@ -535,6 +535,8 @@ struct LiveInner {
     palette_cache: RwLock<HashMap<String, AdaptivePalette>>,
     active_sponsors: RwLock<ActiveSponsors>,
     play_generation: AtomicU64,
+    /// Counts what the listener picked, so that a slow answer to an earlier pick is dropped.
+    picks: AtomicU64,
     link_request_seq: AtomicU64,
     active_video_seq: AtomicU64,
     sync_epoch: AtomicU64,
@@ -837,6 +839,7 @@ impl LiveBackend {
                 palette_cache: RwLock::new(HashMap::new()),
                 active_sponsors: RwLock::new(ActiveSponsors::default()),
                 play_generation: AtomicU64::new(0),
+                picks: AtomicU64::new(0),
                 link_request_seq: AtomicU64::new(0),
                 active_video_seq: AtomicU64::new(0),
                 sync_epoch: AtomicU64::new(1),
@@ -2720,6 +2723,34 @@ impl LiveBackend {
 
     fn innertube(&self) -> Arc<InnerTubeClient> {
         self.inner.innertube.read().clone()
+    }
+
+    /// Shows a new like everywhere the song is, and tells YouTube Music.
+    fn like_changed(&self, id: &str, liked: bool) {
+        let is_current = {
+            let mut player = self.inner.player.write();
+            for item in &mut player.snapshot.queue.items {
+                if item.id == id {
+                    item.is_liked = liked;
+                }
+            }
+            let current = player.snapshot.current_track.as_mut();
+            current.filter(|track| track.id == id).map(|track| {
+                track.is_liked = liked;
+            })
+        };
+        if is_current.is_some() {
+            self.emit_ws(WsEvent::State(self.current_snapshot()));
+        }
+        let it = self.innertube();
+        if it.is_authenticated() {
+            let id = id.to_owned();
+            tokio::spawn(async move {
+                if let Err(error) = it.music.set_like_status(&id, liked).await {
+                    tracing::debug!(video_id = %id, liked, %error, "cloud like status sync failed");
+                }
+            });
+        }
     }
 
     fn begin_link_lookup(&self) -> impl Fn() -> bool + '_ {
@@ -6312,6 +6343,7 @@ fn write_wallpaper_atomically(wallpapers_dir: &Path, ext: &str, bytes: &[u8]) ->
 fn map_db_err(err: rytm_db::DbError) -> BackendError {
     match err {
         rytm_db::DbError::PlaylistNotFound(id) => BackendError::not_found(format!("playlist {id}")),
+        rytm_db::DbError::PlaylistChanged(_) => BackendError::bad_request("playlist_changed"),
         other => BackendError::internal(other.to_string()),
     }
 }
@@ -6500,7 +6532,7 @@ fn exclusive_audio_unavailable_message() -> (&'static str, &'static str) {
 impl LiveBackend {
     fn update_config_impl(
         &self,
-        candidate: impl FnOnce(&AppConfig) -> (AppConfig, bool) + Send + 'static,
+        candidate: impl FnOnce(&AppConfig) -> BackendResult<(AppConfig, bool)> + Send + 'static,
     ) -> BoxedFut<'_, BackendResult<AppConfig>> {
         Box::pin(async move {
             let (
@@ -6517,7 +6549,7 @@ impl LiveBackend {
                 let prev = self.inner.config.read().clone();
                 let live_eq = self.inner.player.read().snapshot.eq.clone();
                 let eq_was_set = self.inner.eq_from_set_eq.load(Ordering::Acquire);
-                let (mut config, force_audio_profile) = candidate(&prev);
+                let (mut config, force_audio_profile) = candidate(&prev)?;
                 #[cfg(not(feature = "rustyoutube"))]
                 {
                     config.youtube_axis_enabled = false;
@@ -6900,18 +6932,26 @@ impl RytmBackend for LiveBackend {
         &self,
         req: ApplyHardwareSetupRequest,
     ) -> BoxedFut<'_, BackendResult<AppConfig>> {
+        let backend = self.clone();
         self.update_config_impl(move |prev| {
+            if req.for_device.is_some() {
+                let devices = backend.current_audio_output_state().devices;
+                let pinned = prev.audio_output_device.as_deref();
+                if !req.holds_for(rytm_core::hardware::active_audio_device(&devices, pinned)) {
+                    return Err(BackendError::bad_request("output_changed"));
+                }
+            }
             let force_audio_profile = !req.dismiss_only
                 && req.audio_profile.is_some()
                 && (!prev.hardware_setup_completed || prev.audio_profile != req.audio_profile);
             let mut config = prev.clone();
             req.apply_to(&mut config);
-            (config, force_audio_profile)
+            Ok((config, force_audio_profile))
         })
     }
 
     fn update_config(&self, config: AppConfig) -> BoxedFut<'_, BackendResult<AppConfig>> {
-        self.update_config_impl(move |_| (config, false))
+        self.update_config_impl(move |_| Ok((config, false)))
     }
 
     // ------------------------------------------------- theme / wallpaper & axis switching
@@ -7169,6 +7209,10 @@ impl RytmBackend for LiveBackend {
 
     fn music_album(&self, id: String) -> BoxedFut<'_, BackendResult<AlbumPage>> {
         Box::pin(async move { self.catalog_album(&id).await })
+    }
+
+    fn begin_pick(&self) -> u64 {
+        self.inner.picks.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn start_radio(&self, track: Track) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
@@ -7929,6 +7973,9 @@ impl RytmBackend for LiveBackend {
 
     fn play(&self, request: PlayRequest) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
+            if request.append_queue != Some(true) {
+                self.begin_pick();
+            }
             let mut request = request;
             resolve_play_link(&mut request)?;
             let target_axis = request.axis.unwrap_or_else(|| {
@@ -8351,6 +8398,7 @@ impl RytmBackend for LiveBackend {
                 )));
             }
 
+            self.begin_pick();
             self.reset_music_recovery();
             self.checkpoint_playback(Checkpoint::Boundary);
             self.inner
@@ -8532,7 +8580,17 @@ impl RytmBackend for LiveBackend {
 
     fn enqueue(&self, mut request: EnqueueRequest) -> BoxedFut<'_, BackendResult<QueueState>> {
         Box::pin(async move {
-            if request.play_now == Some(true) && !request.tracks.is_empty() {
+            let picked = request.play_now == Some(true) && !request.tracks.is_empty();
+            let pick = request
+                .pick
+                .or_else(|| picked.then(|| self.begin_pick()))
+                .filter(|_| picked);
+            let superseded =
+                || pick.is_some_and(|pick| self.inner.picks.load(Ordering::Acquire) != pick);
+            if superseded() {
+                return self.get_queue().await;
+            }
+            if picked {
                 self.checkpoint_playback(Checkpoint::Boundary);
             }
             self.hydrate_tracks(&mut request.tracks);
@@ -8540,13 +8598,16 @@ impl RytmBackend for LiveBackend {
                 self.switch_autoplay(on)?;
             }
             let play_first = self.edit_music_queue(|player| {
+                if superseded() {
+                    return None;
+                }
                 if let Some(shuffle) = request.shuffle {
                     player.set_shuffle(shuffle);
                 }
                 if let Some(repeat) = request.repeat {
                     player.set_repeat(repeat);
                 }
-                if request.play_now == Some(true) && !request.tracks.is_empty() {
+                if picked {
                     let start = request
                         .start_index
                         .unwrap_or_else(|| player.opening_index(request.tracks.len()));
@@ -9191,39 +9252,19 @@ impl RytmBackend for LiveBackend {
     fn toggle_like(&self, track: Track) -> BoxedFut<'_, BackendResult<bool>> {
         Box::pin(async move {
             let liked = self.inner.db.toggle_like(&track).map_err(map_db_err)?;
-            let mut updated_snapshot = false;
-            {
-                let mut player = self.inner.player.write();
-                if let Some(cur) = player.snapshot.current_track.as_mut() {
-                    if cur.id == track.id {
-                        cur.is_liked = liked;
-                        updated_snapshot = true;
-                    }
-                }
-                for item in &mut player.snapshot.queue.items {
-                    if item.id == track.id {
-                        item.is_liked = liked;
-                    }
-                }
-            }
-            if updated_snapshot {
-                self.emit_ws(WsEvent::State(self.current_snapshot()));
-            }
-            let it = self.innertube();
-            if it.is_authenticated() {
-                let id = track.id.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = it.music.set_like_status(&id, liked).await {
-                        tracing::debug!(
-                            video_id = %id,
-                            liked,
-                            error = %err,
-                            "cloud like status sync failed"
-                        );
-                    }
-                });
-            }
+            self.like_changed(&track.id, liked);
             Ok(liked)
+        })
+    }
+
+    fn set_liked(&self, track: Track, liked: bool) -> BoxedFut<'_, BackendResult<()>> {
+        Box::pin(async move {
+            self.inner
+                .db
+                .set_liked(&track, liked)
+                .map_err(map_db_err)?;
+            self.like_changed(&track.id, liked);
+            Ok(())
         })
     }
 
@@ -9262,11 +9303,12 @@ impl RytmBackend for LiveBackend {
         &self,
         playlist_id: String,
         track_id: String,
+        place: Option<usize>,
     ) -> BoxedFut<'_, BackendResult<Playlist>> {
         Box::pin(async move {
             self.inner
                 .db
-                .remove_playlist_track(&playlist_id, &track_id)
+                .remove_playlist_track(&playlist_id, &track_id, place)
                 .map_err(map_db_err)
         })
     }
@@ -15354,7 +15396,7 @@ mod tests {
             .await
             .expect("create playlist");
         let updated = backend
-            .remove_playlist_track(pl.id, "t1".to_string())
+            .remove_playlist_track(pl.id, "t1".to_string(), None)
             .await
             .expect("remove track");
         assert_eq!(updated.tracks.len(), 1);

@@ -174,7 +174,7 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         // Library & external services
         .route(
             "/api/library/liked",
-            get(library_liked).post(library_toggle_like),
+            get(library_liked).post(library_like),
         )
         .route(
             "/api/library/playlists",
@@ -1391,13 +1391,21 @@ async fn library_liked(State(state): State<Arc<ServerState>>) -> Result<Json<Val
 #[derive(Debug, Deserialize)]
 struct LikeBody {
     track: rytm_core::Track,
+    /// What the client wants. Without it, the like switches to what it is not now.
+    liked: Option<bool>,
 }
 
-async fn library_toggle_like(
+async fn library_like(
     State(state): State<Arc<ServerState>>,
     Json(body): Json<LikeBody>,
 ) -> Result<Json<Value>, BackendError> {
-    let liked = state.backend.toggle_like(body.track).await?;
+    let liked = match body.liked {
+        Some(liked) => {
+            state.backend.set_liked(body.track, liked).await?;
+            liked
+        }
+        None => state.backend.toggle_like(body.track).await?,
+    };
     Ok(Json(json!({ "liked": liked })))
 }
 
@@ -1428,25 +1436,37 @@ async fn library_create_playlist(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+struct AddTrackBody {
+    track: rytm_core::Track,
+}
+
 async fn library_add_track(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
-    Json(body): Json<LikeBody>,
+    Json(body): Json<AddTrackBody>,
 ) -> Result<Json<rytm_core::Playlist>, BackendError> {
     Ok(Json(
         state.backend.add_playlist_track(id, body.track).await?,
     ))
 }
 
-/// `DELETE /api/library/playlists/:id/tracks/:track_id` — removes one track and
+#[derive(Debug, Deserialize)]
+struct RemoveTrackParams {
+    place: Option<usize>,
+}
+
+/// `DELETE /api/library/playlists/:id/tracks/:track_id?place=..` — removes one track and
 /// returns the updated playlist.
 async fn library_remove_track(
     State(state): State<Arc<ServerState>>,
     Path((id, track_id)): Path<(String, String)>,
+    Query(params): Query<RemoveTrackParams>,
 ) -> Result<Json<rytm_core::Playlist>, BackendError> {
-    Ok(Json(
-        state.backend.remove_playlist_track(id, track_id).await?,
-    ))
+    let removed = state
+        .backend
+        .remove_playlist_track(id, track_id, params.place);
+    Ok(Json(removed.await?))
 }
 
 async fn library_delete_playlist(
@@ -2516,6 +2536,47 @@ mod route_tests {
         let (status, _, bytes) = call(&app, req("DELETE", "/api/player/queue")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(json_of(&bytes)["current_index"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_like_can_be_asked_for_by_name() {
+        let app = app();
+        let like = |liked: Value| {
+            let mut body = json!({ "track": track_json("t9") });
+            if !liked.is_null() {
+                body["liked"] = liked;
+            }
+            json_req("POST", "/api/library/liked", &body)
+        };
+        for (asked, now) in [
+            (json!(true), true),
+            (json!(true), true),
+            (Value::Null, false),
+            (json!(false), false),
+        ] {
+            let (status, _, bytes) = call(&app, like(asked.clone())).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json_of(&bytes)["liked"], now, "asked for {asked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_playlist_track_route_removes_the_copy_at_its_place() {
+        let app = app();
+        let tracks = ["a", "b", "a"].map(track_json);
+        let new = json!({ "name": "Copies", "tracks": tracks });
+        let (_, _, bytes) = call(&app, json_req("POST", "/api/library/playlists", &new)).await;
+        let id = json_of(&bytes)["id"].as_str().unwrap().to_string();
+        let remove = |place: usize| {
+            let path = format!("/api/library/playlists/{id}/tracks/a?place={place}");
+            req("DELETE", &path)
+        };
+        let (status, _, bytes) = call(&app, remove(2)).await;
+        assert_eq!(status, StatusCode::OK);
+        let left = json_of(&bytes)["tracks"].as_array().unwrap().clone();
+        assert_eq!(left.iter().map(|t| &t["id"]).collect::<Vec<_>>(), ["a", "b"]);
+        let (status, _, _) = call(&app, remove(1)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

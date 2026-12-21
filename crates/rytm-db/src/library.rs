@@ -167,14 +167,27 @@ impl LibraryDb {
     /// Likes the track, or removes the like when it is already stored.
     /// Returns whether the track is liked after the call.
     pub fn toggle_like(&self, track: &Track) -> Result<bool> {
+        self.change_like(track, |liked| !liked)
+    }
+
+    /// Likes the track or takes the like away, whatever it was before.
+    pub fn set_liked(&self, track: &Track, liked: bool) -> Result<()> {
+        self.change_like(track, |_| liked).map(drop)
+    }
+
+    fn change_like(&self, track: &Track, wanted: impl FnOnce(bool) -> bool) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let already_liked: bool = tx.query_row(
+        let was_liked: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM liked_tracks WHERE id = ?1)",
             params![track.id],
             |row| row.get(0),
         )?;
-        if already_liked {
+        let liked = wanted(was_liked);
+        if liked == was_liked {
+            return Ok(liked);
+        }
+        if !liked {
             tx.execute("DELETE FROM liked_tracks WHERE id = ?1", params![track.id])?;
             tx.commit()?;
             return Ok(false);
@@ -358,11 +371,18 @@ impl LibraryDb {
         Ok(playlist)
     }
 
-    /// Removes the first row in the playlist whose stored track has
-    /// `track.id == track_id`, normalizes the remaining `position` values
-    /// sequentially (`0..N`), bumps `playlists.updated_at` when a row is
-    /// deleted, and returns the hydrated playlist.
-    pub fn remove_playlist_track(&self, playlist_id: &str, track_id: &str) -> Result<Playlist> {
+    /// Removes one row with `track.id == track_id` from the playlist: the one
+    /// at `place`, counted from the top, or the first one when no place is
+    /// given. Normalizes the remaining `position` values sequentially
+    /// (`0..N`), bumps `playlists.updated_at` when a row is deleted, and
+    /// returns the hydrated playlist. When another song is at `place` by now,
+    /// nothing is removed.
+    pub fn remove_playlist_track(
+        &self,
+        playlist_id: &str,
+        track_id: &str,
+        place: Option<usize>,
+    ) -> Result<Playlist> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let exists: bool = tx.query_row(
@@ -393,8 +413,8 @@ impl LibraryDb {
 
         let mut target_rowid: Option<i64> = None;
         let mut remaining: Vec<(i64, i64, String)> = Vec::with_capacity(rows.len());
-        for (rowid, position, track_json) in rows {
-            if target_rowid.is_none() {
+        for (index, (rowid, position, track_json)) in rows.into_iter().enumerate() {
+            if target_rowid.is_none() && place.is_none_or(|place| place == index) {
                 let track: Track = serde_json::from_str(&track_json)?;
                 if track.id == track_id {
                     target_rowid = Some(rowid);
@@ -404,6 +424,9 @@ impl LibraryDb {
             remaining.push((rowid, position, track_json));
         }
 
+        if target_rowid.is_none() && place.is_some() {
+            return Err(DbError::PlaylistChanged(playlist_id.to_string()));
+        }
         if let Some(rowid) = target_rowid {
             tx.execute(
                 "DELETE FROM playlist_tracks WHERE rowid = ?1",
@@ -1601,7 +1624,7 @@ mod tests {
         let created = db.create_playlist("Mix", None, vec![t1.clone(), t2, t1, t3])?;
         std::thread::sleep(std::time::Duration::from_millis(5));
 
-        let updated = db.remove_playlist_track(&created.id, "t1")?;
+        let updated = db.remove_playlist_track(&created.id, "t1", None)?;
         assert_eq!(
             updated
                 .tracks
@@ -1617,7 +1640,7 @@ mod tests {
         let loaded = db.get_playlist(&created.id)?.expect("playlist exists");
         assert_eq!(loaded, updated);
 
-        let err = db.remove_playlist_track("missing", "t2").unwrap_err();
+        let err = db.remove_playlist_track("missing", "t2", None).unwrap_err();
         assert!(matches!(err, DbError::PlaylistNotFound(_)));
         Ok(())
     }
@@ -1630,7 +1653,7 @@ mod tests {
         db.add_track_to_playlist(&created.id, &dup)?;
         db.add_track_to_playlist(&created.id, &dup)?;
 
-        let after_first = db.remove_playlist_track(&created.id, "dup")?;
+        let after_first = db.remove_playlist_track(&created.id, "dup", None)?;
         assert_eq!(after_first.tracks.len(), 1);
         assert_eq!(after_first.tracks[0].id, "dup");
 
@@ -1644,8 +1667,41 @@ mod tests {
             assert_eq!(positions, vec![0]);
         }
 
-        let after_second = db.remove_playlist_track(&created.id, "dup")?;
+        let after_second = db.remove_playlist_track(&created.id, "dup", None)?;
         assert!(after_second.tracks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn of_two_copies_the_one_that_was_pointed_at_goes() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let ids = |list: &Playlist| {
+            let ids = list.tracks.iter().map(|t| t.id.clone());
+            ids.collect::<Vec<_>>().join(" ")
+        };
+        let (a, b) = (track("a", "One", "A"), track("b", "Two", "B"));
+        let list = db.create_playlist("Mix", None, vec![a.clone(), b.clone(), a, b])?;
+
+        let after = db.remove_playlist_track(&list.id, "a", Some(2))?;
+        assert_eq!(ids(&after), "a b b");
+        // The list on screen was older than the list itself: nothing goes instead of the wrong song.
+        for (song, place) in [("a", 2), ("a", 9)] {
+            let err = db.remove_playlist_track(&list.id, song, Some(place));
+            assert!(matches!(err, Err(DbError::PlaylistChanged(_))), "{song} at {place}");
+        }
+        assert_eq!(ids(&db.get_playlist(&list.id)?.expect("still there")), "a b b");
+        Ok(())
+    }
+
+    #[test]
+    fn a_like_can_be_set_twice_without_changing_back() -> Result<()> {
+        let db = LibraryDb::open_in_memory()?;
+        let song = track("a", "One", "A");
+        for liked in [true, true, false, false, true] {
+            db.set_liked(&song, liked)?;
+            assert_eq!(db.is_liked("a")?, liked);
+        }
+        assert_eq!(db.list_liked()?.len(), 1);
         Ok(())
     }
 
@@ -1928,6 +1984,7 @@ mod tests {
             repeat: RepeatMode::One,
             autoplay_radio: true,
             radio_from: Some(1),
+            order: vec![1, 0],
         };
         db.save_queue(&queue)?;
         assert_eq!(db.load_queue()?, Some(queue));

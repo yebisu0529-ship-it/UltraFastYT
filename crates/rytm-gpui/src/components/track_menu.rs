@@ -657,7 +657,7 @@ fn remove_from_playlist(
     cx: &mut Context<UltraFastApp>,
 ) {
     app.run_backend(
-        move |backend| async move { backend.remove_playlist_track(playlist, track).await },
+        move |backend| async move { backend.remove_playlist_track(playlist, track, None).await },
         |app, playlist, _| {
             let message = match app.store.locale {
                 Locale::En => format!("Removed from {}", playlist.name),

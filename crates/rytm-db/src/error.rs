@@ -23,6 +23,10 @@ pub enum DbError {
     #[error("playlist {0} not found")]
     PlaylistNotFound(String),
 
+    /// The playlist no longer has the named song at the named place.
+    #[error("playlist {0} changed in the meantime")]
+    PlaylistChanged(String),
+
     /// A stored `source` value could not be interpreted.
     #[error("unknown media source in database: {0}")]
     UnknownSource(String),
