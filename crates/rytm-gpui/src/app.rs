@@ -1586,6 +1586,8 @@ impl UltraFastApp {
             req,
             move |app, config, cx| {
                 app.apply_config(config, cx);
+                // Whatever Home still asked about the sound has its answer now.
+                app.store.sound_card = None;
                 if app.store.finish_hardware_setup_apply(session)
                     && app.overlay() == Some(Overlay::HardwareSetup)
                 {
@@ -2347,9 +2349,6 @@ impl UltraFastApp {
                 }
                 self.window_focus.focus(window, cx);
                 self.window_action(WindowAction::Show, window, cx);
-                if self.store.pending_hardware_setup && self.store.first_run_hardware_setup_due() {
-                    views::home::first_run::begin(self, cx);
-                }
             }
             WindowAction::ToggleFullscreen => {
                 if self.store.mini_mode {
@@ -2729,6 +2728,80 @@ impl UltraFastApp {
     pub fn drop_files(&self, paths: Vec<PathBuf>) {
         (self.store.on_drop_files)(paths);
     }
+
+    /// Border and background of a panel that lies over the page.
+    fn panel_style(&self, cx: &App) -> (gpui::Hsla, gpui::Background) {
+        let mode = self.store.config.glass_mode;
+        if mode.is_glass() {
+            (
+                crate::glass::edge(mode).into(),
+                crate::glass::surface(&self.applied_palette, mode, crate::glass::Surface::Overlay),
+            )
+        } else {
+            (cx.theme().border, cx.theme().popover.into())
+        }
+    }
+
+    /// The Copilot or the queue. It covers the page and leaves the title bar and the dock alone.
+    fn drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        match self.overlay()? {
+            Overlay::Copilot => Some(views::copilot::render(self, window, cx).into_any_element()),
+            Overlay::Queue => Some(self.queue_drawer(window, cx)),
+            _ => None,
+        }
+    }
+
+    fn queue_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
+        let queue_title = views::stage::queue_heading(self, cx);
+        let (border_c, popover_c) = self.panel_style(cx);
+        let queue_body = views::stage::render_queue_drawer(self, window, cx);
+        div()
+            .id("queue-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_end()
+            .bg(gpui::rgba(0x00000055))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|app, _, window, cx| {
+                    app.dispatch(ControlAction::CloseOverlay, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("queue-overlay")
+                    .flex()
+                    .flex_col()
+                    .w(px(360.0))
+                    .max_w_full()
+                    .h_full()
+                    .min_h_0()
+                    .p_4()
+                    .border_l_1()
+                    .border_color(border_c)
+                    .bg(popover_c)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .pb_3()
+                            .mb_3()
+                            .border_b_1()
+                            .border_color(border_c)
+                            .child(queue_title)
+                            .child(close_btn),
+                    )
+                    .child(queue_body),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for UltraFastApp {
@@ -2813,14 +2886,15 @@ impl Render for UltraFastApp {
             }))
             .child(Self::mouse_page_buttons(cx));
         if self.store.mini_mode {
-            shell = shell.child(views::mini_player::render(self, window, cx));
+            shell = shell
+                .child(views::mini_player::render(self, window, cx))
+                .children(self.drawer(window, cx));
         } else {
             let main = match self.store.axis {
                 AppAxis::Music => views::music_view(self.store.music_view, self, window, cx),
                 AppAxis::YouTube => views::yt_view(self.store.yt_view, self, window, cx),
             };
-            let copilot_drawer = (self.overlay() == Some(Overlay::Copilot))
-                .then(|| views::copilot::render(self, window, cx).into_any_element());
+            let drawer = self.drawer(window, cx);
             if !self.store.fullscreen && !self.store.focus_mode {
                 shell = shell.child(titlebar::render(self, window, cx));
             }
@@ -2872,7 +2946,7 @@ impl Render for UltraFastApp {
                                 })
                                 .child(main),
                         )
-                        .when_some(copilot_drawer, |view, drawer| view.child(drawer)),
+                        .children(drawer),
                 )
                 .when(
                     !self.store.fullscreen && !self.store.focus_mode && !self.watching_video(),
@@ -2880,26 +2954,9 @@ impl Render for UltraFastApp {
                 );
         }
         if let Some(overlay) = self.overlay() {
-            let panel_style = |cx: &gpui::App| -> (gpui::Hsla, gpui::Background) {
-                if mode.is_glass() {
-                    (
-                        crate::glass::edge(mode).into(),
-                        crate::glass::surface(
-                            &self.applied_palette,
-                            mode,
-                            crate::glass::Surface::Overlay,
-                        ),
-                    )
-                } else {
-                    (cx.theme().border, cx.theme().popover.into())
-                }
-            };
             match overlay {
-                Overlay::Copilot => {
-                    if self.store.mini_mode {
-                        shell = shell.child(views::copilot::render(self, window, cx));
-                    }
-                }
+                // Drawn with the page.
+                Overlay::Copilot | Overlay::Queue => {}
                 Overlay::Palette => {
                     shell = shell.child(views::palette::render(self, window, cx));
                 }
@@ -2916,7 +2973,7 @@ impl Render for UltraFastApp {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
                     let body = views::shortcuts(self, cx).into_any_element();
                     let shortcut_title = self.store.tr(Text::Shortcuts);
-                    let (border_c, popover_c) = panel_style(cx);
+                    let (border_c, popover_c) = self.panel_style(cx);
                     shell = shell.child(
                         div()
                             .id("shortcuts-backdrop")
@@ -2962,59 +3019,6 @@ impl Render for UltraFastApp {
                                             .child(close_btn),
                                     )
                                     .child(body),
-                            ),
-                    );
-                }
-                Overlay::Queue => {
-                    let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
-                    let queue_title = views::stage::queue_heading(self, cx);
-                    let (border_c, popover_c) = panel_style(cx);
-                    let queue_body =
-                        views::stage::render_queue_drawer(self, window, cx).into_any_element();
-                    shell = shell.child(
-                        div()
-                            .id("queue-backdrop")
-                            .occlude()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .justify_end()
-                            .bg(gpui::rgba(0x00000055))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|app, _, window, cx| {
-                                    app.dispatch(ControlAction::CloseOverlay, window, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .id("queue-overlay")
-                                    .flex()
-                                    .flex_col()
-                                    .w(px(360.0))
-                                    .max_w_full()
-                                    .h_full()
-                                    .min_h_0()
-                                    .p_4()
-                                    .border_l_1()
-                                    .border_color(border_c)
-                                    .bg(popover_c)
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .pb_3()
-                                            .mb_3()
-                                            .border_b_1()
-                                            .border_color(border_c)
-                                            .child(queue_title)
-                                            .child(close_btn),
-                                    )
-                                    .child(queue_body),
                             ),
                     );
                 }

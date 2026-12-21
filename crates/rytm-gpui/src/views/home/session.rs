@@ -93,7 +93,7 @@ impl Session {
 /// not taken for a start from the top.
 pub(super) fn main_action(session: Option<Session>, locale: Locale) -> String {
     let Some(session) = session else {
-        return tr_pair(locale, "Play now", "今すぐ再生").into();
+        return tr_pair(locale, "Play", "再生").into();
     };
     match (session, session.resume_at().map(format_duration)) {
         (Session::Playing | Session::Loading, _) => tr_pair(locale, "Pause", "一時停止").into(),
@@ -298,6 +298,12 @@ mod tests {
                 interrupted.unwrap().label(locale)
             );
         }
+    }
+
+    #[test]
+    fn a_song_that_is_not_loaded_offers_the_same_play_as_every_other_page() {
+        assert_eq!(main_action(None, Locale::Ja), "再生");
+        assert_eq!(main_action(None, Locale::En), "Play");
     }
 
     #[test]

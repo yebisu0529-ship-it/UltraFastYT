@@ -733,7 +733,7 @@ fn video(app: &UltraFastApp, cx: &AppCx<'_>) -> Div {
                 .child(toggle(
                     "sponsorblock-music",
                     app.store
-                        .t("Skip segments in music", "楽曲内の区間をスキップ"),
+                        .t("Skip segments in music", "曲の余分な区間をスキップ"),
                     config.sponsorblock_music_skip,
                     app,
                     cx,

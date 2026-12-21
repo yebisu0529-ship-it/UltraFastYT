@@ -336,7 +336,7 @@ fn subscribe(
                 if let Ok(update) = update { app.store.update_status = update; }
                 if let Ok(sleep) = sleep { app.store.sleep_timer = sleep; }
                 if let Ok(config) = config && config != app.store.config { app.apply_config(config, cx); }
-                if app.store.first_run_hardware_setup_due() {
+                if !app.store.config.hardware_setup_completed {
                     cx.on_next_frame(window, |app, _, cx| views::home::first_run::begin(app, cx));
                 }
                 app.sync_theme(cx);

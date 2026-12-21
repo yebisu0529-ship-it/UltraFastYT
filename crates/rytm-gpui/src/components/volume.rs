@@ -32,6 +32,7 @@ const MAX_STEPS_PER_EVENT: i32 = 5;
 const PIXELS_PER_NOTCH: f32 = 48.0;
 
 const RAIL_W: f32 = 76.0;
+const COMPACT_RAIL_W: f32 = 60.0;
 const RAIL_H: f32 = 22.0;
 const TRACK_H: f32 = 4.0;
 const KNOB_REST: f32 = 8.0;
@@ -264,6 +265,8 @@ impl WheelStep {
 /// How large the rail is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RailSize {
+    /// For a row without room to spare. The level shows above the rail instead of beside it.
+    Compact,
     Regular,
     /// One and a half times, beside the large controls of a fullscreen video.
     Big,
@@ -272,9 +275,35 @@ pub(crate) enum RailSize {
 impl RailSize {
     fn scale(self) -> f32 {
         match self {
-            Self::Regular => 1.0,
+            Self::Compact | Self::Regular => 1.0,
             Self::Big => 1.5,
         }
+    }
+
+    /// Length of the rail before it is scaled.
+    fn rail(self) -> f32 {
+        match self {
+            Self::Compact => COMPACT_RAIL_W,
+            Self::Regular | Self::Big => RAIL_W,
+        }
+    }
+
+    /// Width a row needs for the rail and its level.
+    pub(crate) fn width(self) -> f32 {
+        match self {
+            Self::Compact => COMPACT_RAIL_W,
+            Self::Regular | Self::Big => CANVAS_WIDTH * self.scale(),
+        }
+    }
+
+    /// Pointer offset from the rail's left edge to the percent under the knob centre.
+    fn percent_at(self, offset: f32) -> Percent {
+        Percent::from_ratio((offset / self.scale() - KNOB_PAD) / (self.rail() - 2.0 * KNOB_PAD))
+    }
+
+    /// The knob centre before scaling.
+    fn knob_offset(self, level: Percent) -> f32 {
+        KNOB_PAD + level.ratio() * (self.rail() - 2.0 * KNOB_PAD)
     }
 }
 
@@ -395,15 +424,6 @@ fn drag_intent(shown: Shown, level: Percent) -> Option<Intent> {
     })
 }
 
-/// Pointer offset from the rail's left edge to the percent under the knob centre.
-fn percent_at(offset: f32) -> Percent {
-    Percent::from_ratio((offset - KNOB_PAD) / (RAIL_W - 2.0 * KNOB_PAD))
-}
-
-fn knob_offset(level: Percent) -> f32 {
-    KNOB_PAD + level.ratio() * (RAIL_W - 2.0 * KNOB_PAD)
-}
-
 /// What a mouse move means for a rail that may be held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sweep {
@@ -520,14 +540,14 @@ fn land(
     cx.notify();
 }
 
-/// The colours of the rail and how many times its regular size it is drawn.
+/// The colours of the rail and how large it is drawn.
 struct Look {
     track: Rgba,
     accent: Rgba,
     fg: Rgba,
     muted: Rgba,
     danger: Rgba,
-    scale: f32,
+    size: RailSize,
 }
 
 pub(crate) fn render_volume_canvas(
@@ -539,30 +559,30 @@ pub(crate) fn render_volume_canvas(
 ) -> impl IntoElement {
     let shown = shown_for(cx, &app.store.playback);
     let held = is_held(cx);
-    let scale = rail_size.scale();
     let look = Look {
         track: rgb(palette.border),
         accent: rgb(palette.accent),
         fg: rgb(palette.foreground),
         muted: rgb(palette.muted_text),
         danger: rgb(palette.danger),
-        scale,
+        size: rail_size,
     };
     let entity = cx.entity().downgrade();
 
     canvas(
         move |bounds, window, _cx| {
-            let rail = Bounds::new(bounds.origin, size(px(RAIL_W * scale), bounds.size.height));
+            let length = px(rail_size.rail() * rail_size.scale());
+            let rail = Bounds::new(bounds.origin, size(length, bounds.size.height));
             window.insert_hitbox(rail, HitboxBehavior::Normal)
         },
         move |bounds, hitbox, window, cx| {
             paint(bounds, &hitbox, shown, held, &look, window, cx);
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-            listen(window, (bounds.origin.x, scale), hitbox, wheel, entity);
+            listen(window, (bounds.origin.x, rail_size), hitbox, wheel, entity);
         },
     )
-    .w(px(CANVAS_WIDTH * scale))
-    .h(px(RAIL_H * scale))
+    .w(px(rail_size.width()))
+    .h(px(RAIL_H * rail_size.scale()))
     .flex_none()
 }
 
@@ -577,17 +597,17 @@ fn paint(
 ) {
     // A held rail stays lit when the drag strays off it, so the knob and the readout stay put.
     let hot = held || hitbox.is_hovered(window);
-    let scaled = |length: f32| px(length * look.scale);
+    let scaled = |length: f32| px(length * look.size.scale());
     let left = bounds.origin.x;
     let mid = bounds.origin.y + bounds.size.height * 0.5;
     let level_color = if shown.muted { look.muted } else { look.accent };
 
     let track = Bounds::new(
         point(left, mid - scaled(TRACK_H * 0.5)),
-        size(scaled(RAIL_W), scaled(TRACK_H)),
+        size(scaled(look.size.rail()), scaled(TRACK_H)),
     );
     window.paint_quad(rounded_quad(track, scaled(TRACK_H * 0.5), look.track));
-    let knob_x = left + scaled(knob_offset(shown.level));
+    let knob_x = left + scaled(look.size.knob_offset(shown.level));
     if shown.level > Percent::MIN {
         let filled = Bounds::new(track.origin, size(knob_x - left, scaled(TRACK_H)));
         window.paint_quad(rounded_quad(filled, scaled(TRACK_H * 0.5), level_color));
@@ -611,22 +631,19 @@ fn paint(
         } else {
             look.fg
         };
-        let origin = point(
-            left + scaled(RAIL_W + LABEL_GAP),
-            bounds.origin.y + (bounds.size.height - scaled(LABEL_LINE)) * 0.5,
-        );
-        paint_label(shown, color, origin, look.scale, window, cx);
+        paint_label(shown, color, bounds, look.size, window, cx);
     }
 }
 
 fn paint_label(
     shown: Shown,
     color: Rgba,
-    origin: gpui::Point<Pixels>,
-    scale: f32,
+    rail: Bounds<Pixels>,
+    size: RailSize,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let scaled = |length: f32| px(length * size.scale());
     let color = Hsla::from(color);
     let text = SharedString::from(shown.level.to_string());
     let run = TextRun {
@@ -642,10 +659,20 @@ fn paint_label(
     };
     let line = window
         .text_system()
-        .shape_line(text, px(LABEL_SIZE * scale), &[run], None);
+        .shape_line(text, scaled(LABEL_SIZE), &[run], None);
+    let origin = match size {
+        RailSize::Compact => point(
+            rail.center().x - line.width * 0.5,
+            rail.top() - scaled(LABEL_LINE),
+        ),
+        RailSize::Regular | RailSize::Big => point(
+            rail.left() + scaled(RAIL_W + LABEL_GAP),
+            rail.center().y - scaled(LABEL_LINE) * 0.5,
+        ),
+    };
     let _ = line.paint(
         origin,
-        px(LABEL_LINE * scale),
+        scaled(LABEL_LINE),
         TextAlign::Left,
         None,
         window,
@@ -655,16 +682,16 @@ fn paint_label(
 
 /// Pointer handling for one painted frame. A drag belongs to the rail only if the press began on
 /// it, so a seek dragged across the rail leaves the volume alone. `rail` is the left edge of the
-/// rail and the scale it is drawn at.
+/// rail and the size it is drawn at.
 fn listen(
     window: &mut Window,
-    rail: (Pixels, f32),
+    rail: (Pixels, RailSize),
     hitbox: Hitbox,
     wheel: WheelStep,
     entity: WeakEntity<UltraFastApp>,
 ) {
-    let (left, scale) = rail;
-    let level_at = move |x: Pixels| percent_at(f32::from(x - left) / scale);
+    let (left, size) = rail;
+    let level_at = move |x: Pixels| size.percent_at(f32::from(x - left));
     window.on_mouse_event({
         let (hitbox, entity) = (hitbox.clone(), entity.clone());
         move |event: &MouseDownEvent, phase, window, cx| {
@@ -761,9 +788,9 @@ mod tests {
     use gpui::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
 
     use super::{
-        Dispatch, Intent, KNOB_PAD, Landed, MAX_STEPS_PER_EVENT, PIXELS_PER_NOTCH, Percent, RAIL_W,
-        Relay, STALL, Shown, Sweep, WHEEL_IDLE, Wheel, WheelStep, drag_intent, icon_for,
-        knob_offset, percent_at, sweep, wheel_intent,
+        Dispatch, Intent, KNOB_PAD, Landed, MAX_STEPS_PER_EVENT, PIXELS_PER_NOTCH, Percent,
+        RailSize, Relay, STALL, Shown, Sweep, WHEEL_IDLE, Wheel, WheelStep, drag_intent, icon_for,
+        sweep, wheel_intent,
     };
     use crate::icons::IconName;
 
@@ -820,14 +847,18 @@ mod tests {
 
     #[test]
     fn the_knob_sits_under_the_pointer_at_every_percent() {
-        for value in 0..=100 {
-            assert_eq!(percent_at(knob_offset(pct(value))), pct(value));
+        for size in [RailSize::Compact, RailSize::Regular, RailSize::Big] {
+            let at = |offset: f32| size.percent_at(offset * size.scale());
+            for value in 0..=100 {
+                let knob = size.knob_offset(pct(value));
+                assert_eq!(at(knob), pct(value), "{size:?}");
+            }
+            assert_eq!(at(-40.0), pct(0));
+            assert_eq!(at(KNOB_PAD), pct(0));
+            assert_eq!(at(size.rail() - KNOB_PAD), pct(100));
+            assert_eq!(at(size.rail() + 40.0), pct(100));
+            assert_eq!(at(f32::NAN), pct(0));
         }
-        assert_eq!(percent_at(-40.0), pct(0));
-        assert_eq!(percent_at(KNOB_PAD), pct(0));
-        assert_eq!(percent_at(RAIL_W - KNOB_PAD), pct(100));
-        assert_eq!(percent_at(RAIL_W + 40.0), pct(100));
-        assert_eq!(percent_at(f32::NAN), pct(0));
     }
 
     #[test]
