@@ -43,7 +43,7 @@ mod chord_chart;
 mod layout;
 mod lyric_rows;
 pub(crate) mod queue_filter;
-mod queue_undo;
+pub(crate) mod queue_undo;
 
 use layout::{CompactTrack, HeroDensity, LyricsFit, StagePlan, StageSpace};
 use lyric_rows::{LyricEmphasis, LyricRowMetrics, LyricRowRole, ROW_HOVER_ALPHA};

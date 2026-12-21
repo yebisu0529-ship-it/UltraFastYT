@@ -1,3 +1,6 @@
+pub mod album;
+pub mod artist;
+mod catalog;
 pub mod cinema;
 pub mod copilot;
 pub mod discover;
@@ -9,7 +12,7 @@ pub(super) mod kinetic_pv;
 pub mod library;
 pub mod mini_player;
 pub mod palette;
-mod recommendations;
+pub(crate) mod recommendations;
 pub mod settings;
 pub mod stage;
 pub mod talk_translate;
@@ -43,7 +46,8 @@ pub fn music_view(
         MusicView::Stage => stage::render(app, window, cx).into_any_element(),
         MusicView::Eq => eq::render(app, window, cx).into_any_element(),
         MusicView::Search => palette::render_inline_search(app, window, cx).into_any_element(),
-        MusicView::Artist | MusicView::Album => gpui::Empty.into_any_element(),
+        MusicView::Artist => artist::render(app, window, cx).into_any_element(),
+        MusicView::Album => album::render(app, window, cx).into_any_element(),
     }
 }
 
@@ -126,6 +130,14 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
         };
         rows.push(row);
     }
+    rows.push((
+        store.t("Previous / next page", "前・次のページ"),
+        if cfg!(target_os = "macos") {
+            "Cmd + [ / ]"
+        } else {
+            "Alt + ← / →"
+        },
+    ));
     rows.push((
         store.t("Filter search results", "検索結果の絞り込みを切替"),
         "Ctrl+Tab / Ctrl+Shift+Tab",

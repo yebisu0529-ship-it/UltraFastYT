@@ -16,6 +16,7 @@ use tokio::{runtime::Handle, sync::broadcast, task::JoinHandle};
 use crate::{
     GpuiDesktopConfig, WindowAction,
     i18n::{Locale, Text, tr_pair},
+    navigation::History,
     views::palette::PaletteSearch,
 };
 
@@ -690,6 +691,7 @@ pub struct AppStore {
     pub axis: AppAxis,
     pub music_view: MusicView,
     pub yt_view: YtView,
+    pub(crate) pages: History,
     pub copilot_open: bool,
     pub palette_open: bool,
     pub settings_open: bool,
@@ -868,6 +870,7 @@ impl AppStore {
             axis: cfg.initial_axis,
             music_view: MusicView::Home,
             yt_view: YtView::Home,
+            pages: History::starting_at(cfg.initial_axis),
             copilot_open: false,
             palette_open: false,
             settings_open: false,
@@ -1092,6 +1095,42 @@ impl AppStore {
             || self.ai_busy
     }
 
+    /// Records a like on every copy of the song that is on a page, so all its hearts agree.
+    pub(crate) fn mark_liked(&mut self, id: &str, liked: bool) {
+        let mark = |tracks: &mut [Track]| {
+            for track in tracks.iter_mut().filter(|track| track.id == id) {
+                track.is_liked = liked;
+            }
+        };
+        mark(self.playback.current_track.as_mut_slice());
+        for list in [
+            &mut self.playback.queue.items,
+            &mut self.liked,
+            &mut self.history,
+            &mut self.cloud_liked,
+            &mut self.cloud_history,
+        ] {
+            mark(list);
+        }
+        for playlist in self.playlists.iter_mut().chain(&mut self.selected_playlist) {
+            mark(&mut playlist.tracks);
+        }
+        if let Some(home) = &mut self.home {
+            mark(&mut home.quick_picks);
+            for shelf in &mut home.sections {
+                mark(&mut shelf.items);
+            }
+        }
+        for pick in self.discover.iter_mut().flat_map(|feed| &mut feed.tracks) {
+            mark(std::slice::from_mut(&mut pick.track));
+        }
+        if let Some(charts) = &mut self.charts {
+            mark(&mut charts.top_tracks);
+        }
+        self.palette_search.mark_liked(id, liked);
+        self.pages.mark_liked(id, liked);
+    }
+
     pub fn close_popovers(&mut self) {
         self.theme_popover_open = false;
         self.account_popover_open = false;
@@ -1122,7 +1161,8 @@ impl AppStore {
                 MusicView::Discover => self.discover_loading,
                 MusicView::Library => self.library_loading,
                 MusicView::Stage => self.lyrics_loading_for.is_some(),
-                MusicView::Eq | MusicView::Search | MusicView::Artist | MusicView::Album => false,
+                MusicView::Artist | MusicView::Album => self.pages.page_loading(),
+                MusicView::Eq | MusicView::Search => false,
             },
             AppAxis::YouTube => match self.yt_view {
                 YtView::Home => self.yt_home_loading,

@@ -477,6 +477,7 @@ pub fn render(
         .id("discover-scroll")
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&crate::navigation::page_scroll(app))
         .p_6()
         .flex()
         .flex_col()

@@ -30,7 +30,7 @@ use super::{
 };
 
 mod layout;
-mod queueing;
+pub(crate) mod queueing;
 mod session;
 
 use layout::HomeLayout;
@@ -1215,6 +1215,7 @@ pub fn render(
         .id("home-scroll")
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&crate::navigation::page_scroll(app))
         .p(px(page.padding))
         .flex()
         .flex_col()

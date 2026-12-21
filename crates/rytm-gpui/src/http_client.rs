@@ -976,6 +976,21 @@ pub(crate) fn sized_cover_url(raw: &str, logical_px: f32, scale_factor: f32) -> 
     Some(url.into())
 }
 
+/// Like [`sized_cover_url`] for a round portrait. An artist's picture can be a wide banner, so
+/// Google is asked to crop it square around the face instead of shrinking it to fit.
+pub(crate) fn portrait_url(raw: &str, logical_px: f32, scale_factor: f32) -> Option<String> {
+    let sized = sized_cover_url(raw, logical_px, scale_factor)?;
+    let mut url = Url::parse(&sized).ok()?;
+    if url.host_str().is_some_and(is_google_cover_host)
+        && let Some((size, quality)) = sized
+            .rsplit_once('=')
+            .and_then(|(_, token)| token.split_once("-l"))
+    {
+        rewrite_google_size_token(&mut url, &format!("={size}-p-l{quality}"));
+    }
+    Some(url.into())
+}
+
 /// Select a crisp cover URL for a [`rytm_core::Track`] sized for `logical_px`,
 /// falling back to YouTube's standard `mqdefault.jpg` thumbnail when `thumbnail_url`
 /// is blank on an 11-character YouTube video ID.
@@ -1180,6 +1195,20 @@ mod tests {
         let signed_g = "https://lh3.googleusercontent.com/abc123=w226-h226?auth=1";
         assert_eq!(hero_cover_url(signed_g).as_deref(), Some(signed_g));
         assert!(hero_cover_url("http://192.168.1.10/cover.jpg").is_none());
+    }
+
+    #[test]
+    fn portraits_are_cropped_square_whatever_shape_they_come_in() {
+        for raw in [
+            "https://lh3.googleusercontent.com/abc=w2880-h1200-p-l90-rj",
+            "https://yt3.googleusercontent.com/abc=s88-c-k-c0x00ffffff-no-rj",
+        ] {
+            let url = portrait_url(raw, 168.0, 2.0).unwrap();
+            assert!(url.ends_with("/abc=w360-h360-p-l90-rj"), "{url}");
+        }
+        let still = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg";
+        assert_eq!(portrait_url(still, 40.0, 1.0).as_deref(), Some(still));
+        assert!(portrait_url("http://127.0.0.1/a.jpg", 40.0, 1.0).is_none());
     }
 
     #[test]

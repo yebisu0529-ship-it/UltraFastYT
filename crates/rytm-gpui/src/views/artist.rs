@@ -1,0 +1,373 @@
+//! An artist: who they are, their popular songs, and what they released.
+
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder as _,
+};
+use gpui_component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+use rytm_core::{ArtistPage, Track};
+use rytm_server::{BackendError, EnqueueRequest};
+
+use super::{
+    catalog::{self, Lead, Look, Shape, SongRow},
+    palette::{ResultFilter, play_track},
+};
+use crate::{
+    app::UltraFastApp,
+    components::names::{self, Credit},
+    icons::IconName,
+    navigation::{self, ArtistVisit, Load},
+};
+
+pub fn render(
+    app: &mut UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) -> AnyElement {
+    let Some(visit) = app.store.pages.artist().cloned() else {
+        return gpui::Empty.into_any_element();
+    };
+    let radio = window.use_keyed_state("artist-radio-awaited", cx, |_, _| false);
+    let look = Look::new(app, window);
+    let picture = catalog::picture(
+        visit.picture(),
+        &visit.known.id,
+        look.picture(),
+        Shape::Portrait,
+        &look,
+    );
+    let audience = visit
+        .page
+        .ready()
+        .and_then(|page| page.audience.as_deref())
+        .or(visit.known.subtitle.as_deref())
+        .map(catalog::subtitle)
+        .filter(|audience| !audience.is_empty());
+    let (audience, actions) = match &visit.page {
+        Load::Loading if audience.is_none() => {
+            (Some(catalog::awaited_line(app, &look, 160.0, 18.0)), None)
+        }
+        page => (
+            audience.map(|audience| catalog::fact(audience, &look)),
+            match page {
+                Load::Loading => None,
+                Load::Ready(page) => Some(actions(page, &visit, &radio, app, cx)),
+                Load::Failed(_) => Some(Vec::new()),
+            },
+        ),
+    };
+    let hero = catalog::hero(picture, visit.name(), audience, actions, &look);
+    let content = div().child(hero);
+    let content = match &visit.page {
+        Load::Loading => content
+            .child(section(
+                catalog::heading(popular(app), None, &look),
+                catalog::awaited_songs(app, &look, 5),
+            ))
+            .child(catalog::awaited_cards(app, &look)),
+        Load::Failed(failure) => content.child(catalog::failed(
+            *failure,
+            app.store.t(
+                "This artist is not on YouTube Music",
+                "YouTube Music に見つからないアーティストです",
+            ),
+            &look,
+            app,
+            cx,
+        )),
+        Load::Ready(page) if page.top_tracks.is_empty() && page.shelves.is_empty() => {
+            content.child(no_music(visit.name(), &look, app, cx))
+        }
+        Load::Ready(page) => content
+            .when(!page.top_tracks.is_empty(), |content| {
+                content.child(songs(&visit, &look, app, cx))
+            })
+            .children(shelves(page, &visit, &look, app, cx)),
+    };
+    catalog::page("artist-page", visit.name(), &look, content, app, cx).into_any_element()
+}
+
+fn popular(app: &UltraFastApp) -> &'static str {
+    app.store.t("Popular songs", "人気の曲")
+}
+
+fn section(heading: impl IntoElement, body: impl IntoElement) -> gpui::Div {
+    div().flex().flex_col().gap_3().child(heading).child(body)
+}
+
+fn actions(
+    page: &Rc<ArtistPage>,
+    visit: &ArtistVisit,
+    radio: &Entity<bool>,
+    app: &UltraFastApp,
+    cx: &Context<UltraFastApp>,
+) -> Vec<Button> {
+    let mut actions = Vec::with_capacity(2);
+    if !page.top_tracks.is_empty() {
+        let (songs, rest) = (
+            visit.songs().to_vec(),
+            visit.unread_songs().map(str::to_owned),
+        );
+        actions.push(
+            catalog::main_action("artist-play", IconName::Play, app.store.t("Play", "再生"))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    play_popular(app, songs.clone(), rest.clone(), cx);
+                })),
+        );
+    }
+    if let Some(id) = page.radio_id.clone() {
+        let waiting = radio.clone();
+        let button = catalog::action(
+            "artist-radio",
+            IconName::Radio,
+            app.store.t("Radio", "ラジオ"),
+        );
+        actions.push(
+            catalog::waiting(button, *radio.read(cx)).on_click(
+                cx.listener(move |app, _, _, cx| play_radio(app, id.clone(), &waiting, cx)),
+            ),
+        );
+    }
+    actions
+}
+
+/// Starts with the songs on screen, so there is no wait, and adds the rest of the list behind
+/// them. If the listener has changed the queue meanwhile, the rest stays out of it.
+fn play_popular(
+    app: &UltraFastApp,
+    songs: Vec<Track>,
+    rest: Option<String>,
+    cx: &mut Context<UltraFastApp>,
+) {
+    app.run_backend(
+        move |backend| async move {
+            let started = backend
+                .enqueue(EnqueueRequest {
+                    tracks: songs,
+                    play_now: Some(true),
+                    ..Default::default()
+                })
+                .await?;
+            let Some(list) = rest else {
+                return Ok(started);
+            };
+            let Ok(all) = backend.music_playlist(list).await else {
+                return Ok(started);
+            };
+            let queue = backend.get_queue().await?;
+            let tracks = songs_behind(&started.items, all.tracks);
+            if queue.revision != started.revision || tracks.is_empty() {
+                return Ok(queue);
+            }
+            backend
+                .enqueue(EnqueueRequest {
+                    tracks,
+                    play_now: Some(false),
+                    ..Default::default()
+                })
+                .await
+        },
+        |app, queue, _| app.store.playback.queue = queue,
+        cx,
+    );
+}
+
+fn songs_behind(started: &[Track], all: Vec<Track>) -> Vec<Track> {
+    all.into_iter()
+        .filter(|track| !started.iter().any(|first| first.id == track.id))
+        .collect()
+}
+
+fn play_radio(
+    app: &UltraFastApp,
+    id: String,
+    waiting: &Entity<bool>,
+    cx: &mut Context<UltraFastApp>,
+) {
+    waiting.update(cx, |waiting, _| *waiting = true);
+    let (done, failed) = (waiting.downgrade(), waiting.downgrade());
+    app.run_backend_with_err(
+        move |backend| async move {
+            let tracks = backend.music_radio(id).await?;
+            if tracks.is_empty() {
+                return Err(BackendError::not_found("no songs in this radio"));
+            }
+            backend
+                .enqueue(EnqueueRequest {
+                    tracks,
+                    play_now: Some(true),
+                    ..Default::default()
+                })
+                .await
+        },
+        move |app, queue, cx| {
+            app.store.playback.queue = queue;
+            let _ = done.update(cx, |waiting, _| *waiting = false);
+        },
+        move |_, cx| {
+            let _ = failed.update(cx, |waiting, _| *waiting = false);
+        },
+        cx,
+    );
+    cx.notify();
+}
+
+fn songs(
+    visit: &ArtistVisit,
+    look: &Look,
+    app: &UltraFastApp,
+    cx: &Context<UltraFastApp>,
+) -> gpui::Div {
+    let rows = visit
+        .shown_songs()
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            let song = track.clone();
+            catalog::song(
+                SongRow {
+                    index,
+                    track,
+                    lead: Lead::Cover,
+                    line: song_line(track, cx),
+                    playable: true,
+                },
+                look,
+                app,
+                cx,
+                move |app, cx| play_track(app, song.clone(), cx),
+            )
+        });
+    let reading = matches!(visit.all_songs(), Some(Load::Loading));
+    let store = &app.store;
+    let more = (visit.has_more_songs() || reading).then(|| {
+        catalog::waiting(
+            Button::new("artist-more-songs")
+                .ghost()
+                .small()
+                .label(store.t("Show more", "もっと見る")),
+            reading,
+        )
+        .on_click(cx.listener(|app, _, _, cx| navigation::show_more_songs(app, cx)))
+    });
+    let fewer = visit.shows_extra_songs().then(|| {
+        Button::new("artist-fewer-songs")
+            .ghost()
+            .small()
+            .label(store.t("Show less", "表示を減らす"))
+            .on_click(cx.listener(|app, _, _, cx| navigation::show_few_songs(app, cx)))
+    });
+    section(
+        catalog::heading(popular(app), None, look),
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(catalog::songs(rows))
+            .child(div().flex().gap_2().children(more).children(fewer)),
+    )
+}
+
+/// The page already says whose song it is, so the line names the album, and the artists only
+/// when there are several.
+fn song_line(track: &Track, cx: &Context<UltraFastApp>) -> Option<AnyElement> {
+    let several = Credit::from(track).doors().len() > 1;
+    let album = names::album_name("song-album", track, cx);
+    let line = div().flex().min_w_0();
+    Some(
+        match album {
+            Some(album) if several => line
+                .child(names::artist_names("song-artists", track, cx))
+                .child(div().flex_none().child(" · "))
+                .child(album),
+            Some(album) => line.child(album),
+            None => line.child(names::artist_names("song-artists", track, cx)),
+        }
+        .into_any_element(),
+    )
+}
+
+fn shelves(
+    page: &ArtistPage,
+    visit: &ArtistVisit,
+    look: &Look,
+    app: &UltraFastApp,
+    cx: &Context<UltraFastApp>,
+) -> Vec<gpui::Div> {
+    page.shelves
+        .iter()
+        .enumerate()
+        .filter(|(_, shelf)| !shelf.items.is_empty())
+        .map(|(index, shelf)| {
+            let reading = visit.reads_shelf(index);
+            let more = (reading || visit.unread_shelf(index).is_some()).then(|| {
+                catalog::waiting(
+                    Button::new(("artist-shelf-more", index))
+                        .ghost()
+                        .small()
+                        .label(app.store.t("Show all", "すべて見る")),
+                    reading,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    navigation::show_whole_shelf(app, index, cx);
+                }))
+            });
+            section(
+                catalog::heading(shelf.title.clone(), more, look),
+                catalog::cards(index, visit.shelf(index), look, app, cx),
+            )
+        })
+        .collect()
+}
+
+/// A channel that makes no music can still be the name on a song.
+fn no_music(name: &str, look: &Look, app: &UltraFastApp, cx: &Context<UltraFastApp>) -> gpui::Div {
+    let store = &app.store;
+    let name = name.to_owned();
+    catalog::notice(
+        IconName::Music,
+        store.t(
+            "This channel has no music of its own",
+            "このチャンネルには曲がありません",
+        ),
+        store.t(
+            "Songs by others may carry the name.",
+            "この名前がつく曲は、検索で見つかることがあります。",
+        ),
+        look,
+    )
+    .child(
+        catalog::main_action(
+            "artist-search",
+            IconName::Search,
+            store.t("Search for this name", "この名前で検索"),
+        )
+        .on_click(cx.listener(move |app, _, window, cx| {
+            navigation::search_for(app, &name, ResultFilter::All, window, cx);
+        })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rest_of_the_list_follows_without_repeating_what_already_plays() {
+        let song = |id: &str| Track {
+            id: id.into(),
+            ..Default::default()
+        };
+        let behind = songs_behind(
+            &[song("a"), song("b")],
+            vec![song("b"), song("c"), song("a"), song("d")],
+        );
+        let ids: Vec<_> = behind.iter().map(|track| track.id.as_str()).collect();
+        assert_eq!(ids, ["c", "d"]);
+    }
+}

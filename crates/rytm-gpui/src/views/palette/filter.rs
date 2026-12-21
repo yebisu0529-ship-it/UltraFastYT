@@ -1,7 +1,8 @@
 //! The filter chips of a normal keyword search.
 //!
-//! A chip narrows the rows a search has already collected, so choosing one never asks a provider
-//! again. Only a keyword search has chips: an empty box and a pasted link list all they have.
+//! A chip narrows the rows a search has already collected. Only albums and artists are asked for
+//! again, because the general search names just a few of them. Only a keyword search has chips: an
+//! empty box and a pasted link list all they have.
 
 use gpui::{
     Context, Div, Focusable as _, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _,
@@ -11,28 +12,35 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
 };
 
-use super::{ResultRow, Section};
+use super::{
+    choose_filter,
+    rows::{ResultRow, Section, albums, artists},
+};
 use crate::{app::UltraFastApp, i18n::Locale, state::AppStore};
 
 /// Which results of a keyword search are listed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ResultFilter {
+pub(crate) enum ResultFilter {
     #[default]
     All,
-    Music,
-    Videos,
+    Songs,
+    Albums,
+    Artists,
     Playlists,
+    Videos,
     /// Quick actions and themes.
     Commands,
 }
 
 impl ResultFilter {
-    /// Chips in display order.
-    const ORDER: [Self; 5] = [
+    /// Chips in display order, which is also the order of the sections they list.
+    const ORDER: [Self; 7] = [
         Self::All,
-        Self::Music,
-        Self::Videos,
+        Self::Songs,
+        Self::Albums,
+        Self::Artists,
         Self::Playlists,
+        Self::Videos,
         Self::Commands,
     ];
 
@@ -54,9 +62,11 @@ impl ResultFilter {
     pub(super) fn shows(self, section: Section) -> bool {
         match self {
             Self::All => true,
-            Self::Music => section == Section::Music,
-            Self::Videos => section == Section::Videos,
+            Self::Songs => section == Section::Songs,
+            Self::Albums => section == Section::Albums,
+            Self::Artists => section == Section::Artists,
             Self::Playlists => section == Section::Playlists,
+            Self::Videos => section == Section::Videos,
             Self::Commands => matches!(section, Section::Quick | Section::Themes),
         }
     }
@@ -64,9 +74,11 @@ impl ResultFilter {
     fn id(self) -> &'static str {
         match self {
             Self::All => "filter-all",
-            Self::Music => "filter-music",
-            Self::Videos => "filter-videos",
+            Self::Songs => "filter-songs",
+            Self::Albums => "filter-albums",
+            Self::Artists => "filter-artists",
             Self::Playlists => "filter-playlists",
+            Self::Videos => "filter-videos",
             Self::Commands => "filter-commands",
         }
     }
@@ -74,9 +86,11 @@ impl ResultFilter {
     fn label(self, store: &AppStore) -> &'static str {
         match self {
             Self::All => store.t("All", "すべて"),
-            Self::Music => store.t("Music", "音楽"),
-            Self::Videos => store.t("Videos", "動画"),
+            Self::Songs => store.t("Songs", "曲"),
+            Self::Albums => store.t("Albums", "アルバム"),
+            Self::Artists => store.t("Artists", "アーティスト"),
             Self::Playlists => store.t("Playlists", "プレイリスト"),
+            Self::Videos => store.t("Videos", "動画"),
             Self::Commands => store.t("Commands", "コマンド"),
         }
     }
@@ -85,9 +99,11 @@ impl ResultFilter {
     pub(super) fn empty_message(self, store: &AppStore) -> &'static str {
         match self {
             Self::All => store.t("No matches", "一致する結果がありません"),
-            Self::Music => store.t("No songs match", "一致する楽曲がありません"),
-            Self::Videos => store.t("No videos match", "一致する動画がありません"),
+            Self::Songs => store.t("No songs match", "一致する楽曲がありません"),
+            Self::Albums => store.t("No albums match", "一致するアルバムがありません"),
+            Self::Artists => store.t("No artists match", "一致するアーティストがいません"),
             Self::Playlists => store.t("No playlists match", "一致するプレイリストがありません"),
+            Self::Videos => store.t("No videos match", "一致する動画がありません"),
             Self::Commands => store.t("No commands match", "一致するコマンドがありません"),
         }
     }
@@ -123,7 +139,14 @@ pub(super) fn chips(store: &AppStore, rows: &[ResultRow]) -> Vec<Chip> {
         .into_iter()
         .filter(|filter| filter.available(store))
         .filter_map(|filter| {
-            let listed = rows.iter().filter(|row| filter.shows(row.section)).count();
+            let listed = match filter {
+                ResultFilter::Albums => albums(store, true).count(),
+                ResultFilter::Artists => artists(store, true).count(),
+                _ => rows
+                    .iter()
+                    .filter(|row| filter.shows(row.action.section()))
+                    .count(),
+            };
             let offered = filter != ResultFilter::Commands || listed > 0 || filter == active;
             offered.then(|| Chip {
                 filter,
@@ -175,11 +198,10 @@ pub(super) fn bar(app: &UltraFastApp, chips: &[Chip], cx: &Context<UltraFastApp>
                 .accessibility_label(chip.name(store))
                 .tooltip(hint)
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.store.palette_search.set_filter(filter);
+                    choose_filter(app, filter, cx);
                     if let Some(input) = &app.store.palette_input {
                         input.read(cx).focus_handle(cx).focus(window, cx);
                     }
-                    cx.notify();
                 }))
         }))
 }
@@ -187,17 +209,19 @@ pub(super) fn bar(app: &UltraFastApp, chips: &[Chip], cx: &Context<UltraFastApp>
 #[cfg(test)]
 mod tests {
     use gpui::Keystroke;
-    use rytm_core::{MusicSearchResults, MusicShelfPlaylist, Playlist, Track, VideoItem};
+    use rytm_core::{
+        AlbumCard, MusicSearchResults, MusicShelfPlaylist, Playlist, Track, VideoItem,
+    };
     use rytm_server::BackendError;
 
     use super::{
         super::{
-            Action, Listing, SearchKey, SearchResponse, SearchScope, SelectionStep,
+            Action, Listing, SearchKey, SearchResponse, SearchScope, SelectionStep, Source,
             apply_search_response, highlighted, is_current_search, rows_for_store,
             submitted_action,
             tests::{music_response, search_status, test_store, video_response},
         },
-        ResultFilter::{All, Commands, Music, Playlists, Videos},
+        ResultFilter::{Albums, All, Artists, Commands, Playlists, Songs, Videos},
         *,
     };
     use crate::{app::ControlAction, state::MusicView, theme::THEME_REGISTRY};
@@ -259,7 +283,7 @@ mod tests {
     }
 
     fn song_and_playlist() -> SearchResponse {
-        SearchResponse::Music(Ok(MusicSearchResults {
+        SearchResponse::music(Ok(MusicSearchResults {
             tracks: vec![Track {
                 id: "song".into(),
                 title: "A song".into(),
@@ -303,9 +327,11 @@ mod tests {
                 counts(&store),
                 [
                     (All, None),
-                    (Music, None),
-                    (Videos, None),
-                    (Playlists, None)
+                    (Songs, None),
+                    (Albums, None),
+                    (Artists, None),
+                    (Playlists, None),
+                    (Videos, None)
                 ],
                 "a count waits for the searches its filter lists"
             );
@@ -319,9 +345,11 @@ mod tests {
                 counts(&store),
                 [
                     (All, None),
-                    (Music, Some(2)),
-                    (Videos, None),
-                    (Playlists, Some(2))
+                    (Songs, Some(2)),
+                    (Albums, Some(0)),
+                    (Artists, Some(0)),
+                    (Playlists, Some(2)),
+                    (Videos, None)
                 ]
             );
 
@@ -334,9 +362,11 @@ mod tests {
                 counts(&store),
                 [
                     (All, Some(5)),
-                    (Music, Some(2)),
-                    (Videos, Some(1)),
-                    (Playlists, Some(2))
+                    (Songs, Some(2)),
+                    (Albums, Some(0)),
+                    (Artists, Some(0)),
+                    (Playlists, Some(2)),
+                    (Videos, Some(1))
                 ]
             );
             store.locale = Locale::En;
@@ -344,9 +374,11 @@ mod tests {
                 names(&store),
                 [
                     "All, 5 results",
-                    "Music, 2 results",
-                    "Videos, 1 result",
-                    "Playlists, 2 results"
+                    "Songs, 2 results",
+                    "Albums, 0 results",
+                    "Artists, 0 results",
+                    "Playlists, 2 results",
+                    "Videos, 1 result"
                 ]
             );
             store.locale = Locale::Ja;
@@ -354,9 +386,11 @@ mod tests {
                 names(&store),
                 [
                     "すべて、5 件",
-                    "音楽、2 件",
-                    "動画、1 件",
-                    "プレイリスト、2 件"
+                    "曲、2 件",
+                    "アルバム、0 件",
+                    "アーティスト、0 件",
+                    "プレイリスト、2 件",
+                    "動画、1 件"
                 ]
             );
 
@@ -390,9 +424,9 @@ mod tests {
         let everything = actions(&store);
         assert_eq!(everything.len(), 2);
 
-        store.palette_search.set_filter(Videos);
+        assert_eq!(store.palette_search.set_filter(Videos), None);
         assert!(matches!(actions(&store)[..], [Action::Video(_)]));
-        store.palette_search.set_filter(Music);
+        assert_eq!(store.palette_search.set_filter(Songs), None);
         assert!(matches!(actions(&store)[..], [Action::Track(_)]));
 
         assert!(
@@ -404,9 +438,11 @@ mod tests {
             counts(&store),
             [
                 (All, Some(2)),
-                (Music, Some(1)),
-                (Videos, Some(1)),
-                (Playlists, Some(0))
+                (Songs, Some(1)),
+                (Albums, Some(0)),
+                (Artists, Some(0)),
+                (Playlists, Some(0)),
+                (Videos, Some(1))
             ]
         );
         store.palette_search.set_filter(All);
@@ -524,14 +560,20 @@ mod tests {
         ));
         assert_eq!(
             counts(&store),
-            [(All, Some(1)), (Music, Some(1)), (Playlists, Some(0))]
+            [
+                (All, Some(1)),
+                (Songs, Some(1)),
+                (Albums, Some(0)),
+                (Artists, Some(0)),
+                (Playlists, Some(0))
+            ]
         );
         assert_eq!(active(&store), Some(All));
         assert!(matches!(actions(&store)[..], [Action::Track(_)]));
         assert_eq!(search_status(&store, false), None);
 
         let chips = Listing::of(&store).chips;
-        assert_eq!(neighbor(&chips, true), Some(Music));
+        assert_eq!(neighbor(&chips, true), Some(Songs));
         assert_eq!(neighbor(&chips, false), Some(Playlists));
     }
 
@@ -559,13 +601,13 @@ mod tests {
         assert!(apply_search_response(
             &mut store,
             generation,
-            SearchResponse::Music(Ok(MusicSearchResults::default())),
+            SearchResponse::music(Ok(MusicSearchResults::default())),
         ));
         assert!(apply_search_response(&mut store, generation, videos(&[])));
 
         for (filter, english, japanese) in [
             (All, "No matches", "一致する結果がありません"),
-            (Music, "No songs match", "一致する楽曲がありません"),
+            (Songs, "No songs match", "一致する楽曲がありません"),
             (Videos, "No videos match", "一致する動画がありません"),
             (
                 Playlists,
@@ -596,7 +638,7 @@ mod tests {
         add_local_matches(&mut store);
         let generation = searching(&mut store, "test123", false);
         for failed in [
-            SearchResponse::Music(Err(BackendError::internal("offline"))),
+            SearchResponse::music(Err(BackendError::internal("offline"))),
             SearchResponse::Videos(Err(BackendError::internal("offline"))),
         ] {
             assert!(apply_search_response(&mut store, generation, failed));
@@ -605,13 +647,15 @@ mod tests {
             counts(&store),
             [
                 (All, Some(2)),
-                (Music, Some(1)),
-                (Videos, Some(0)),
-                (Playlists, Some(1))
+                (Songs, Some(1)),
+                (Albums, Some(0)),
+                (Artists, Some(0)),
+                (Playlists, Some(1)),
+                (Videos, Some(0))
             ]
         );
 
-        store.palette_search.set_filter(Music);
+        store.palette_search.set_filter(Songs);
         assert!(actions(&store) == [Action::Track("local-song".into())]);
         assert_eq!(
             search_status(&store, false),
@@ -625,6 +669,82 @@ mod tests {
             search_status(&store, true),
             Some("YouTube search is unavailable")
         );
+    }
+
+    fn album(id: &str) -> AlbumCard {
+        AlbumCard {
+            id: id.into(),
+            title: id.to_uppercase(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_album_chip_searches_for_albums_alone_once_and_keeps_the_ones_shown_in_place() {
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = false;
+        let generation = searching(&mut store, "test123", false);
+        let few = MusicSearchResults {
+            albums: vec![album("b"), album("a")],
+            ..Default::default()
+        };
+        apply_search_response(&mut store, generation, SearchResponse::music(Ok(few)));
+        let everything = actions(&store);
+
+        assert_eq!(
+            store.palette_search.set_filter(Albums),
+            Some(Source::Albums)
+        );
+        let shown = [Action::Album("b".into()), Action::Album("a".into())];
+        assert_eq!(
+            actions(&store),
+            shown,
+            "the first albums show while more load"
+        );
+        assert!(counts(&store).contains(&(Albums, None)));
+        assert_eq!(
+            store.palette_search.set_filter(Albums),
+            None,
+            "the search is already on its way"
+        );
+
+        let found = vec![album("a"), album("c"), album("b")];
+        assert!(apply_search_response(
+            &mut store,
+            generation,
+            SearchResponse::Albums(Ok(found))
+        ));
+        assert_eq!(
+            actions(&store),
+            [
+                Action::Album("b".into()),
+                Action::Album("a".into()),
+                Action::Album("c".into())
+            ]
+        );
+        assert!(counts(&store).contains(&(Albums, Some(3))));
+
+        store.palette_search.set_filter(All);
+        assert_eq!(
+            actions(&store),
+            everything,
+            "the first view stays as it was"
+        );
+        assert_eq!(store.palette_search.set_filter(Albums), None);
+    }
+
+    #[test]
+    fn typing_on_under_the_artist_chip_keeps_searching_for_artists_alone() {
+        let (_rt, mut store) = test_store();
+        store.config.youtube_axis_enabled = false;
+        searching(&mut store, "test", false);
+        store.palette_search.set_filter(Artists);
+        searching(&mut store, "test123", false);
+        assert_eq!(
+            store.palette_search.pending(),
+            [Source::Music, Source::Artists]
+        );
+        assert!(counts(&store).contains(&(Artists, None)));
     }
 
     #[test]
@@ -713,11 +833,9 @@ mod tests {
             store.palette_search.set_filter(next);
             ResultFilter::applied(&store)
         };
-        assert_eq!(
-            [step(true), step(true), step(true), step(true)],
-            [Music, Videos, Playlists, All]
-        );
-        assert_eq!([step(false), step(false)], [Playlists, Videos]);
+        let forward: Vec<_> = (0..6).map(|_| step(true)).collect();
+        assert_eq!(forward, [Songs, Albums, Artists, Playlists, Videos, All]);
+        assert_eq!([step(false), step(false)], [Videos, Playlists]);
 
         store.palette_query.clear();
         assert_eq!(neighbor(&Listing::of(&store).chips, true), None);

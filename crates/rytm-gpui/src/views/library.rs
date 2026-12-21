@@ -140,16 +140,7 @@ pub(crate) fn toggle_like(app: &UltraFastApp, track: Track, cx: &mut AppCx<'_>) 
     app.run_backend_with_err(
         move |backend| async move { backend.toggle_like(request_track).await },
         move |app, liked, cx| {
-            let playback = &mut app.store.playback;
-            for item in playback
-                .current_track
-                .iter_mut()
-                .chain(&mut playback.queue.items)
-            {
-                if item.id == track.id {
-                    item.is_liked = liked;
-                }
-            }
+            app.store.mark_liked(&track.id, liked);
             cx.default_global::<LikeChanges>()
                 .apply(&mut app.store.liked, track, liked);
         },
@@ -873,7 +864,7 @@ fn track_list(
         )
 }
 
-fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
+pub(crate) fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
     if app.store.selected_playlist_id.as_ref() == Some(&playlist.id) {
         app.store.selected_playlist = Some(playlist.clone());
     }
@@ -1900,7 +1891,7 @@ pub fn render(
     let filter_label = app
         .store
         .t("Filter liked tracks", "高評価した楽曲を絞り込む");
-    let ui = window.use_keyed_state("library-view", cx, |window, cx| {
+    let ui = crate::navigation::page_state(app, window, cx, |window, cx| {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(filter_label));
         cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
