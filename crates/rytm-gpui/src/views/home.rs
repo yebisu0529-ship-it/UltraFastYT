@@ -39,6 +39,7 @@ use super::{
 
 pub(crate) mod first_run;
 mod layout;
+mod offscreen;
 pub(in crate::views) mod queueing;
 pub(in crate::views) mod session;
 mod shelves;
@@ -926,28 +927,32 @@ impl SongShelf<'_> {
         song_state: &impl Fn(&Track) -> SongState,
         style: SongStyle<'_>,
         app: &UltraFastApp,
+        window: &mut Window,
         cx: &mut Context<UltraFastApp>,
     ) -> Option<Div> {
         let shown = page.shelf_len(self.songs.len());
         if shown == 0 {
             return None;
         }
-        let cards: Vec<_> = self.songs[..shown]
-            .iter()
-            .enumerate()
-            .map(|(i, &track)| {
-                render_track_card(
-                    format!("{}-{i}", self.key),
-                    track.clone(),
-                    song_state(track),
-                    page.card_width,
-                    style,
-                    app,
-                    cx,
-                )
-            })
-            .collect();
-        Some(shelf(shelf_heading(self.title, None, style.palette), cards))
+        let id = ElementId::Name(format!("home-shelf-{}", self.key).into());
+        Some(offscreen::shelf(id, page.shape(shown), window, cx, |cx| {
+            let cards: Vec<_> = self.songs[..shown]
+                .iter()
+                .enumerate()
+                .map(|(i, &track)| {
+                    render_track_card(
+                        format!("{}-{i}", self.key),
+                        track.clone(),
+                        song_state(track),
+                        page.card_width,
+                        style,
+                        app,
+                        cx,
+                    )
+                })
+                .collect();
+            shelf(shelf_heading(self.title, None, style.palette), cards)
+        }))
     }
 }
 
@@ -2087,22 +2092,36 @@ pub fn render(
             .chain([more_picks])
             .collect();
         for songs in above_playlists {
-            content = content.children(songs.render(&page, &song_state, song_style, app, cx));
+            content =
+                content.children(songs.render(&page, &song_state, song_style, app, window, cx));
         }
 
         let playlists = &data.featured_playlists;
         if !playlists.is_empty() {
             let shown = page.shelf_len(playlists.len().min(shelves::SHELF_SONGS));
-            let heading = shelf_heading(
-                app.store.t("Featured Playlists", "注目プレイリスト"),
-                Some(IconName::ListMusic),
-                &palette,
-            );
-            let cards = playlists[..shown].iter().enumerate().map(|(i, playlist)| {
-                let playlist = playlist.clone();
-                render_playlist_card(i, playlist, page.card_width, scale, &palette, glass, cx)
-            });
-            content = content.child(shelf(heading, cards));
+            let shape = page.shape(shown);
+            let playlist_shelf =
+                offscreen::shelf("home-shelf-playlists".into(), shape, window, cx, |cx| {
+                    let heading = shelf_heading(
+                        app.store.t("Featured Playlists", "注目プレイリスト"),
+                        Some(IconName::ListMusic),
+                        &palette,
+                    );
+                    let cards = playlists[..shown].iter().enumerate().map(|(i, playlist)| {
+                        let playlist = playlist.clone();
+                        render_playlist_card(
+                            i,
+                            playlist,
+                            page.card_width,
+                            scale,
+                            &palette,
+                            glass,
+                            cx,
+                        )
+                    });
+                    shelf(heading, cards)
+                });
+            content = content.child(playlist_shelf);
         }
 
         for (i, section) in data.sections.iter().enumerate() {
@@ -2114,7 +2133,8 @@ pub fn render(
                     .take(shelves::SHELF_SONGS)
                     .collect(),
             };
-            content = content.children(songs.render(&page, &song_state, song_style, app, cx));
+            content =
+                content.children(songs.render(&page, &song_state, song_style, app, window, cx));
         }
     }
 

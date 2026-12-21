@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Anchor, AppContext as _, Div, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Stateful, StatefulInteractiveElement, Styled, StyledImage, Window,
-    div, img, prelude::FluentBuilder as _, px, rgb,
+    Anchor, AnyElement, AppContext as _, Div, ElementId, Entity, FontWeight, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, prelude::FluentBuilder as _, px, rgb, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -36,6 +36,8 @@ const PICKER_GROUP: &str = "library-playlist";
 const PICTURE: f32 = 132.0;
 const SMALL_PICTURE: f32 = 84.0;
 const PICKER_PICTURE: f32 = 44.0;
+/// Two lines of a name, one of detail, and the padding.
+const PICKER_ROW: f32 = 68.0;
 
 pub(super) fn picker_width(content: f32) -> f32 {
     (content * 0.25).clamp(248.0, 340.0)
@@ -101,8 +103,8 @@ fn picture(
 fn song_count(locale: Locale, songs: usize) -> String {
     match (locale, songs) {
         (Locale::Ja, _) => format!("{songs} 曲"),
-        (Locale::En, 1) => "1 song".to_owned(),
-        (Locale::En, _) => format!("{songs} songs"),
+        (Locale::En, 1) => "1 track".to_owned(),
+        (Locale::En, _) => format!("{songs} tracks"),
     }
 }
 
@@ -118,11 +120,11 @@ fn picker_row(
     let accent = rgb(app.active_palette().accent);
     let row = div()
         .w_full()
-        .flex_none()
+        .h(px(PICKER_ROW))
         .flex()
         .items_center()
         .gap_2p5()
-        .p_1p5()
+        .px_1p5()
         .rounded(px(8.0))
         .border_1()
         .border_color(gpui::transparent_black())
@@ -159,9 +161,26 @@ fn picker_row(
         )
 }
 
-fn picker(id: &'static str, content: f32, cx: &AppCx<'_>) -> Stateful<Div> {
+/// The column of playlists under `top`. Only the rows on screen are built, each by `row`.
+fn picker(
+    id: &'static str,
+    content: f32,
+    top: Option<Div>,
+    playlists: usize,
+    row: impl Fn(&UltraFastApp, usize, f32, &mut AppCx<'_>) -> Option<AnyElement> + 'static,
+    cx: &mut AppCx<'_>,
+) -> Div {
+    let rows = uniform_list(
+        id,
+        playlists,
+        cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
+            let scale = window.scale_factor();
+            range
+                .filter_map(|index| row(app, index, scale, cx))
+                .collect()
+        }),
+    );
     div()
-        .id(id)
         .map(|list| {
             if content >= PLAYLIST_SPLIT_WIDTH {
                 list.w(px(picker_width(content))).pr_3().border_r_1()
@@ -172,11 +191,11 @@ fn picker(id: &'static str, content: f32, cx: &AppCx<'_>) -> Stateful<Div> {
         .flex_shrink_0()
         .h_full()
         .min_h_0()
-        .overflow_y_scroll()
         .border_color(cx.theme().border)
         .flex()
         .flex_col()
-        .gap_1()
+        .children(top)
+        .child(rows.flex_1().min_h_0())
 }
 
 fn action(id: &'static str, label: &'static str, symbol: IconName) -> Button {
@@ -402,48 +421,47 @@ pub(super) fn local(
     let app = &*app;
     let store = &app.store;
     let content = app.content_width(window);
-    let scale = window.scale_factor();
     let split = content >= PLAYLIST_SPLIT_WIDTH;
     let create = store.t("Create playlist", "プレイリストを作成");
-    let picker = picker("library-playlist-master", content, cx)
+    let new_playlist = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .pb_2()
         .child(
             div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .pb_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&input).aria_label(new_name)),
-                )
-                .child(
-                    Button::new("playlist-create")
-                        .icon(IconName::Plus)
-                        .tooltip(create)
-                        .accessibility_label(create)
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            create_playlist(app, &input, window, cx)
-                        })),
-                ),
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&input).aria_label(new_name)),
         )
-        .children(store.playlists.iter().enumerate().map(|(index, playlist)| {
-            let id = playlist.id.clone();
-            let open = store.selected_playlist_id.as_ref() == Some(&id);
-            picker_row(
-                ("playlist-select", index),
-                picture(
-                    &id,
-                    playlist.cover_url.as_deref(),
-                    &playlist.tracks,
-                    PICKER_PICTURE,
-                    scale,
-                    cx,
+        .child(
+            Button::new("playlist-create")
+                .icon(IconName::Plus)
+                .tooltip(create)
+                .accessibility_label(create)
+                .on_click(
+                    cx.listener(move |app, _, window, cx| create_playlist(app, &input, window, cx)),
                 ),
-                playlist.name.clone(),
-                song_count(store.locale, playlist.tracks.len()),
+        );
+    let picker = picker(
+        "library-playlist-master",
+        content,
+        Some(new_playlist),
+        store.playlists.len(),
+        |app, index, scale, cx| {
+            let playlist = app.store.playlists.get(index)?;
+            let id = playlist.id.clone();
+            let open = app.store.selected_playlist_id.as_ref() == Some(&id);
+            let cover = playlist.cover_url.as_deref();
+            let picture = picture(&id, cover, &playlist.tracks, PICKER_PICTURE, scale, cx);
+            let songs = song_count(app.store.locale, playlist.tracks.len());
+            let name = playlist.name.clone();
+            let row = picker_row(
+                ("playlist-select", index),
+                picture,
+                name,
+                songs,
                 open,
                 app,
                 cx,
@@ -454,9 +472,11 @@ pub(super) fn local(
                 app.store.selected_playlist = chosen;
                 app.store.confirm_delete_playlist_id = None;
                 cx.notify();
-            }))
-        }));
-
+            }));
+            Some(row.into_any_element())
+        },
+        cx,
+    );
     let open = store.selected_playlist.as_ref().map(|playlist| {
         div()
             .when(!split, |detail| {
@@ -500,34 +520,35 @@ pub(super) fn cloud(
 ) -> Div {
     let store = &app.store;
     let content = app.content_width(window);
-    let scale = window.scale_factor();
     let split = content >= PLAYLIST_SPLIT_WIDTH;
     let chosen = ui.read(cx).cloud_selected.clone();
-    let picker = picker("cloud-playlist-master", content, cx).children(
-        store
-            .cloud_playlists
-            .iter()
-            .enumerate()
-            .map(|(index, playlist)| {
-                let (id, ui) = (playlist.id.clone(), ui.clone());
-                picker_row(
-                    ("cloud-playlist", index),
-                    picture(
-                        &id,
-                        Some(&playlist.thumbnail_url),
-                        &[],
-                        PICKER_PICTURE,
-                        scale,
-                        cx,
-                    ),
-                    playlist.title.clone(),
-                    playlist.subtitle.clone().unwrap_or_default(),
-                    chosen.as_ref() == Some(&id),
-                    app,
-                    cx,
-                )
-                .on_click(cx.listener(move |app, _, _, cx| open_cloud(app, &ui, id.clone(), cx)))
-            }),
+    let choose = ui.clone();
+    let picker = picker(
+        "cloud-playlist-master",
+        content,
+        None,
+        store.cloud_playlists.len(),
+        move |app, index, scale, cx| {
+            let playlist = app.store.cloud_playlists.get(index)?;
+            let (id, ui) = (playlist.id.clone(), choose.clone());
+            let open = ui.read(cx).cloud_selected.as_ref() == Some(&id);
+            let cover = Some(playlist.thumbnail_url.as_str());
+            let picture = picture(&id, cover, &[], PICKER_PICTURE, scale, cx);
+            let detail = playlist.subtitle.clone().unwrap_or_default();
+            let name = playlist.title.clone();
+            let row = picker_row(
+                ("cloud-playlist", index),
+                picture,
+                name,
+                detail,
+                open,
+                app,
+                cx,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| open_cloud(app, &ui, id.clone(), cx)));
+            Some(row.into_any_element())
+        },
+        cx,
     );
     let open = chosen.map(|_| {
         let back = ui.clone();

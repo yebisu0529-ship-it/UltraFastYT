@@ -113,12 +113,21 @@ impl RowLayout {
     }
 }
 
-pub(super) fn cover_thumb(track: &Track, side: f32, radius: f32, scale: f32, cx: &App) -> Div {
+/// A song's cover that shows, under the pointer, what a click on its row does.
+pub(super) fn pressable_cover(
+    group: &'static str,
+    track: &Track,
+    side: f32,
+    scale: f32,
+    app: &UltraFastApp,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
+    let session = Session::of(&app.store.playback).filter(|_| is_loaded(&app.store, track));
     div()
         .relative()
         .size(px(side))
-        .rounded(px(radius))
+        .rounded(px(6.0))
         .flex_shrink_0()
         .overflow_hidden()
         .border_1()
@@ -137,32 +146,19 @@ pub(super) fn cover_thumb(track: &Track, side: f32, radius: f32, scale: f32, cx:
                 .size(px((side * 0.45).round()))
                 .into_any_element(),
         })
-}
-
-/// A song's cover that shows, under the pointer, what a click on its row does.
-pub(super) fn pressable_cover(
-    group: &'static str,
-    track: &Track,
-    side: f32,
-    scale: f32,
-    app: &UltraFastApp,
-    cx: &App,
-) -> Div {
-    let playback = &app.store.playback;
-    let session = Session::of(playback).filter(|_| is_loaded(&app.store, track));
-    cover_thumb(track, side, 6.0, scale, cx).child(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::black().alpha(0.45))
-            .text_color(gpui::white())
-            .opacity(0.0)
-            .group_hover(group, |shade| shade.opacity(1.0))
-            .child(icon(press_glyph(session)).size(px(14.0))),
-    )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().alpha(0.45))
+                .text_color(gpui::white())
+                .opacity(0.0)
+                .group_hover(group, |shade| shade.opacity(1.0))
+                .child(icon(press_glyph(session)).size(px(14.0))),
+        )
 }
 
 pub(super) fn is_loaded(store: &AppStore, track: &Track) -> bool {
@@ -261,7 +257,7 @@ fn list_row(
     let accent = rgb(palette.accent);
     let muted = cx.theme().muted_foreground;
     let loaded = is_loaded(store, track);
-    let liked = track.is_liked || list.is_liked();
+    let liked = track.is_liked;
 
     let queue_button = |id: &'static str, action: QueueAction| {
         let track = track.clone();

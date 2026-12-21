@@ -185,8 +185,14 @@ fn refresh(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, cx: &mut AppCx<'_>) {
                         Box::new(move |app| app.store.stats = Some(stats))
                     }
                     LibraryTab::CloudLiked => {
-                        let liked = backend.music_cloud_liked().await?;
-                        Box::new(move |app| app.store.cloud_liked = liked)
+                        let (liked, playlists) = tokio::try_join!(
+                            backend.music_cloud_liked(),
+                            backend.list_playlists()
+                        )?;
+                        Box::new(move |app| {
+                            app.store.cloud_liked = liked;
+                            app.store.playlists = playlists;
+                        })
                     }
                     LibraryTab::CloudPlaylists => {
                         let playlists = backend.music_cloud_playlists().await?;

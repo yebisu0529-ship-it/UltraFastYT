@@ -99,6 +99,11 @@ impl HomeLayout {
             cards
         }
     }
+
+    /// What decides how tall a shelf with this many cards is.
+    pub(super) fn shape(&self, cards: usize) -> super::offscreen::Shape {
+        (cards, self.card_columns, self.card_width as u32)
+    }
 }
 
 fn picks_width(columns: usize) -> f32 {
