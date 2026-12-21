@@ -15,6 +15,7 @@ pub mod config;
 pub mod copilot;
 pub mod hardware;
 pub mod i18n;
+pub mod listening;
 pub mod palette;
 pub mod recording;
 pub mod request_policy;

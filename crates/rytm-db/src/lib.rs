@@ -18,5 +18,6 @@ pub use artwork_cache::ArtworkCache;
 pub use cache::AudioCacheManager;
 pub use error::{DbError, Result};
 pub use library::{
-    AudioCacheEntry, CachedWaveformRow, LibraryDb, VideoProgress, WAVEFORM_CACHE_MAX_ROWS,
+    AudioCacheEntry, CachedWaveformRow, HeardPlay, KnownMusic, LibraryDb, VideoProgress,
+    WAVEFORM_CACHE_MAX_ROWS,
 };

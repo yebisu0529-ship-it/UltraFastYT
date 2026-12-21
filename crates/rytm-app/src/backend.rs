@@ -18,6 +18,7 @@ use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::config::{ConfigManager, ConfigProblem};
 use rytm_core::i18n::Locale;
 use rytm_core::palette::extract_palette_from_bytes;
+use rytm_core::recording::RecordingKey;
 use rytm_core::state::{Advance, NextOutcome, PlayerEngineState};
 use rytm_core::{
     AccountStatus, AdaptivePalette, AppAxis, AppConfig, ApprovePlaylistProposalRequest,
@@ -32,7 +33,7 @@ use rytm_core::{
     UpdateStatus, VideoDetails, VideoItem, VideoProgressItem, VideoStreamCatalog, WAVEFORM_VERSION,
     WaveformUpdate, WsEvent, YouTubeComment, YouTubeHomeData,
 };
-use rytm_db::{AudioCacheManager, LibraryDb};
+use rytm_db::{AudioCacheManager, KnownMusic, LibraryDb};
 use rytm_innertube::{InnerTubeClient, ResolvedStream, ResolverConfig, YouTubeAuthSession};
 use rytm_server::backend::SignInResponse;
 use rytm_server::{
@@ -58,6 +59,7 @@ mod autoplay;
 #[path = "copilot/mod.rs"]
 mod copilot;
 mod failures;
+mod listening;
 mod output_changes;
 mod youtube;
 
@@ -564,6 +566,7 @@ struct LiveInner {
     last_error_handled_gen: AtomicU64,
     recovery: Mutex<failures::Recovery>,
     autoplay: Mutex<autoplay::Autoplay>,
+    listening: Mutex<listening::Listening>,
     /// Waits for a client that can show it.
     config_problem: Mutex<Option<ConfigProblem>>,
     #[cfg(test)]
@@ -863,6 +866,7 @@ impl LiveBackend {
                 last_error_handled_gen: AtomicU64::new(0),
                 recovery: Mutex::default(),
                 autoplay: Mutex::default(),
+                listening: Mutex::default(),
                 config_problem: Mutex::new(config_problem),
                 #[cfg(test)]
                 fake_youtube: Mutex::default(),
@@ -1427,6 +1431,7 @@ impl LiveBackend {
     /// Stop audio playback cleanly (used on app shutdown or SMTC Stop).
     pub fn stop_playback(&self) {
         self.checkpoint_playback(Checkpoint::Boundary);
+        self.save_listen();
         self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
         self.reset_music_recovery();
         self.inner.active_video_seq.fetch_add(1, Ordering::AcqRel);
@@ -1552,6 +1557,7 @@ impl LiveBackend {
     }
 
     fn on_music_seek(&self, position_ms: u64) {
+        self.listen_jumps();
         *self.inner.stall_watchdog.lock() = StallWatchdogState::default();
         if let Some(retry) = self.inner.midtrack_retry.lock().as_mut() {
             retry.position_ms = position_ms;
@@ -1643,6 +1649,7 @@ impl LiveBackend {
     async fn ticker_step(&self, tick_count: u64) {
         self.expire_eq_preview(Instant::now());
         self.tick_sleep_timer().await;
+        self.measure_listen();
         if tick_count.is_multiple_of(10) {
             self.keep_music_going();
         }
@@ -2151,22 +2158,6 @@ impl LiveBackend {
         }
     }
 
-    fn record_listen_duration(&self, track: &Track, listen_ms: u64) {
-        if listen_ms == 0 {
-            return;
-        }
-        match self
-            .inner
-            .db
-            .update_latest_play_listen_ms(&track.id, listen_ms)
-        {
-            Ok(true) => {}
-            Ok(false) | Err(_) => {
-                let _ = self.inner.db.record_play(track, listen_ms);
-            }
-        }
-    }
-
     fn handle_gapless_promotions(&self) -> bool {
         self.apply_gapless_promotions(&mut self.inner.gapless_state.lock())
     }
@@ -2180,13 +2171,12 @@ impl LiveBackend {
         let allow_music = self.inner.video_mode.read().is_none();
         for promo in promotions {
             let sleep_triggered = self.disarm_end_of_track_sleep_timer();
-            let (prev_track, next_track, outcome) = {
+            let (next_track, outcome) = {
                 let mut player = self.inner.player.write();
                 if player.snapshot.axis != AppAxis::Music && !allow_music {
                     continue;
                 }
                 let was_paused = player.snapshot.status == PlaybackStatus::Paused;
-                let prev = player.snapshot.current_track.clone();
                 let outcome = player.next();
                 if outcome != Advance::Stopped {
                     self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
@@ -2207,8 +2197,7 @@ impl LiveBackend {
                         PlaybackStatus::Playing
                     };
                 }
-                let next = player.snapshot.current_track.clone();
-                (prev, next, outcome)
+                (player.snapshot.current_track.clone(), outcome)
             };
             self.reset_music_recovery();
 
@@ -2221,9 +2210,6 @@ impl LiveBackend {
                 });
             }
 
-            if let Some(prev) = prev_track {
-                self.record_listen_duration(&prev, prev.duration_ms);
-            }
             self.inner.gapless_generation.fetch_add(1, Ordering::AcqRel);
             state.reset();
 
@@ -2243,9 +2229,7 @@ impl LiveBackend {
                         sponsors.segments.clear();
                         sponsors.skipped_uuids.clear();
                     }
-                    if !sleep_triggered {
-                        let _ = self.inner.db.record_play(&track, 0);
-                    }
+                    self.begin_listen(&track, 0);
                     self.note_heard(&track);
                     self.announce_stand_in(&track);
                     let thumb =
@@ -2591,23 +2575,6 @@ impl LiveBackend {
     }
 
     async fn handle_track_eof(&self) {
-        // Record completed listen duration before advancing.
-        let (finished_track, pos_ms) = {
-            let player = self.inner.player.read();
-            (
-                player.snapshot.current_track.clone(),
-                player.snapshot.position_ms,
-            )
-        };
-        if let Some(track) = finished_track {
-            let listen_ms = if track.duration_ms > 0 {
-                track.duration_ms
-            } else {
-                pos_ms
-            };
-            self.record_listen_duration(&track, listen_ms);
-        }
-
         if self.disarm_end_of_track_sleep_timer() {
             self.inner.audio.set_sleep_fade_gain(1.0);
             {
@@ -4959,8 +4926,8 @@ impl LiveBackend {
             }
 
             self.note_heard(&track);
-            if !recovering && let Err(err) = self.inner.db.record_play(&track, 0) {
-                tracing::debug!(error = %err, track_id = %track.id, "failed to record play history");
+            if !recovering {
+                self.begin_listen(&track, initial_pos);
             }
 
             self.spawn_palette_update(track.id.clone(), thumb_url);
@@ -5636,6 +5603,7 @@ impl LiveBackend {
                     local_path,
                     WaveformCaptureMode::Same,
                 );
+                self.begin_listen(&track, 0);
                 self.inner.audio.seek_ms(0);
                 self.inner.audio.resume();
                 self.inner
@@ -5700,22 +5668,10 @@ impl LiveBackend {
     }
 
     async fn advance_next_user(&self) -> BackendResult<PlaybackSnapshot> {
-        let (axis, prev_track, prev_pos) = {
-            let player = self.inner.player.read();
-            (
-                player.snapshot.axis,
-                player.snapshot.current_track.clone(),
-                player.snapshot.position_ms,
-            )
-        };
-        if axis == AppAxis::YouTube {
+        if self.current_axis() == AppAxis::YouTube {
             return Ok(self.current_snapshot());
         }
         self.reset_music_recovery();
-
-        if let Some(prev) = prev_track {
-            self.record_listen_duration(&prev, prev_pos);
-        }
 
         self.inner
             .consecutive_skip_failures
@@ -5748,7 +5704,7 @@ impl LiveBackend {
     async fn build_popular_mixes(
         &self,
         raw_mixes: Vec<MusicShelfPlaylist>,
-        known_ids: &HashSet<String>,
+        known: &KnownMusic,
         fallback_mood: &str,
     ) -> Vec<PopularMix> {
         let mut selected: Vec<MusicShelfPlaylist> = raw_mixes.into_iter().take(16).collect();
@@ -5785,7 +5741,7 @@ impl LiveBackend {
                 if let Some(mut tracks) = hydrated.remove(&idx) {
                     self.hydrate_tracks(&mut tracks);
                     let total = tracks.len();
-                    let unheard = tracks.iter().filter(|t| !known_ids.contains(&t.id)).count();
+                    let unheard = tracks.iter().filter(|t| !known.contains(t)).count();
                     let unheard_ratio = (total > 0).then_some(unheard as f32 / total as f32);
                     let count_hint = u32::try_from(total).ok();
                     tracks.truncate(12);
@@ -7260,20 +7216,14 @@ impl RytmBackend for LiveBackend {
             let norm_mode = normalize_discover_mode(&mode);
             let filter_new_artists = new_artists_only || norm_mode == "new_artists";
 
-            let (known_ids, known_artists) = self
-                .inner
-                .db
-                .known_track_ids_and_artists(500)
-                .unwrap_or_default();
+            let known = self.inner.db.known_music(500).unwrap_or_default();
 
             let mut seeds: Vec<Track> = Vec::new();
             let mut seen_seed_ids: HashSet<String> = HashSet::new();
-            for t in self
-                .inner
-                .db
-                .list_history(24)
-                .unwrap_or_default()
+            let plays = self.inner.db.recent_plays(24).unwrap_or_default();
+            for t in plays
                 .into_iter()
+                .map(|play| play.track)
                 .chain(self.inner.db.list_liked().unwrap_or_default())
             {
                 if !t.id.starts_with("local:") && seen_seed_ids.insert(t.id.clone()) {
@@ -7366,7 +7316,7 @@ impl RytmBackend for LiveBackend {
 
             let raw_mixes = raw_mixes_res.unwrap_or_default();
             let mixes = self
-                .build_popular_mixes(raw_mixes, &known_ids, canon_mood)
+                .build_popular_mixes(raw_mixes, &known, canon_mood)
                 .await;
 
             let hidden = self
@@ -7374,7 +7324,7 @@ impl RytmBackend for LiveBackend {
                 .db
                 .hidden_recommendation_ids()
                 .map_err(map_db_err)?;
-            let mut seen_candidates: HashSet<String> = HashSet::new();
+            let mut seen_candidates: HashSet<RecordingKey> = HashSet::new();
             let mut excluded_known_count = 0usize;
             let mut discovered: Vec<DiscoveryTrack> = Vec::new();
 
@@ -7384,17 +7334,15 @@ impl RytmBackend for LiveBackend {
                 for mut track in tracks {
                     if track.id.trim().is_empty()
                         || hidden.contains(&track.id)
-                        || !seen_candidates.insert(track.id.clone())
+                        || !seen_candidates.insert(RecordingKey::of(&track))
                     {
                         continue;
                     }
-                    if known_ids.contains(&track.id) {
+                    if known.contains(&track) {
                         excluded_known_count += 1;
                         continue;
                     }
-                    let artist_norm = track.artist.trim().to_lowercase();
-                    let is_new_artist =
-                        !artist_norm.is_empty() && !known_artists.contains(&artist_norm);
+                    let is_new_artist = known.is_new_artist(&track);
                     if filter_new_artists && !is_new_artist {
                         continue;
                     }
@@ -7432,18 +7380,14 @@ impl RytmBackend for LiveBackend {
         Box::pin(async move {
             let mood_clean = mood.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
             let (canon_mood, _) = mood_search_queries(mood_clean.as_deref());
-            let (known_ids, _) = self
-                .inner
-                .db
-                .known_track_ids_and_artists(500)
-                .unwrap_or_default();
+            let known = self.inner.db.known_music(500).unwrap_or_default();
             let raw_mixes = self
                 .innertube()
                 .music_explore_mixes(mood_clean.as_deref())
                 .await
                 .map_err(map_innertube_err)?;
             Ok(self
-                .build_popular_mixes(raw_mixes, &known_ids, canon_mood)
+                .build_popular_mixes(raw_mixes, &known, canon_mood)
                 .await)
         })
     }
@@ -8169,14 +8113,7 @@ impl RytmBackend for LiveBackend {
             }
             let start_pos = request.position_ms;
 
-            let (has_current, prev_track, prev_pos) = {
-                let player = self.inner.player.read();
-                (
-                    player.snapshot.current_track.is_some(),
-                    player.snapshot.current_track.clone(),
-                    player.snapshot.position_ms,
-                )
-            };
+            let has_current = self.inner.player.read().snapshot.current_track.is_some();
             if request.append_queue == Some(true) && has_current {
                 self.edit_music_queue(|player| player.enqueue(track));
                 self.persist_queue_best_effort();
@@ -8185,9 +8122,6 @@ impl RytmBackend for LiveBackend {
                 return Ok(snap);
             }
 
-            if let Some(prev) = prev_track {
-                self.record_listen_duration(&prev, prev_pos);
-            }
             self.checkpoint_playback(Checkpoint::Boundary);
             self.inner
                 .consecutive_skip_failures
@@ -8324,23 +8258,11 @@ impl RytmBackend for LiveBackend {
 
     fn prev(&self) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
-            let (axis, prev_track, prev_pos) = {
-                let player = self.inner.player.read();
-                (
-                    player.snapshot.axis,
-                    player.snapshot.current_track.clone(),
-                    player.snapshot.position_ms,
-                )
-            };
-            if axis == AppAxis::YouTube {
+            if self.current_axis() == AppAxis::YouTube {
                 return Ok(self.current_snapshot());
             }
 
             self.reset_music_recovery();
-            if let Some(prev) = prev_track {
-                self.record_listen_duration(&prev, prev_pos);
-            }
-
             self.inner
                 .consecutive_skip_failures
                 .store(0, Ordering::Release);
@@ -8391,16 +8313,12 @@ impl RytmBackend for LiveBackend {
         revision: Option<u64>,
     ) -> BoxedFut<'_, BackendResult<PlaybackSnapshot>> {
         Box::pin(async move {
-            let (prev_track, prev_pos, len) = {
+            let len = {
                 let player = self.inner.player.read();
                 if revision.is_some_and(|r| r != player.snapshot.queue.revision) {
                     return Err(BackendError::bad_request("queue_changed"));
                 }
-                (
-                    player.snapshot.current_track.clone(),
-                    player.snapshot.position_ms,
-                    player.snapshot.queue.items.len(),
-                )
+                player.queue_len()
             };
             if index >= len {
                 return Err(BackendError::bad_request(format!(
@@ -8410,10 +8328,6 @@ impl RytmBackend for LiveBackend {
 
             self.reset_music_recovery();
             self.checkpoint_playback(Checkpoint::Boundary);
-            if let Some(prev) = prev_track {
-                self.record_listen_duration(&prev, prev_pos);
-            }
-
             self.inner
                 .consecutive_skip_failures
                 .store(0, Ordering::Release);
@@ -12053,7 +11967,7 @@ mod tests {
         };
         let db = &backend.inner.db;
         db.toggle_like(&a).unwrap();
-        db.record_play(&a, 10_000).unwrap();
+        db.record_listen(&a, 40_000).unwrap();
         let playlist = db.create_playlist("saved", None, vec![a.clone()]).unwrap();
         let liked = db.list_liked().unwrap();
         let history = db.list_history(2).unwrap();
