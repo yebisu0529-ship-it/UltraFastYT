@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    catalog::subtitle,
+    catalog::{SONGS_WIDTH, subtitle},
     discover::mood_name,
     facts::song_count,
     home::queueing::QueueAction,
@@ -485,6 +485,8 @@ pub fn render(
         let queue_all_tracks = data.top_tracks.clone();
         page = page.child(
             div()
+                .w_full()
+                .max_w(px(SONGS_WIDTH))
                 .p_4()
                 .rounded(radius_lg)
                 .bg(bg_elevated)

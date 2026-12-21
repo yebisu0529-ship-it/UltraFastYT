@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// A list of songs wider than this is hard to read across.
-const SONGS_WIDTH: f32 = 1120.0;
+pub(super) const SONGS_WIDTH: f32 = 1120.0;
 /// About as wide as a card on Home.
 const CARD_WIDTH: f32 = 176.0;
 const CARD_PADDING: f32 = 10.0;

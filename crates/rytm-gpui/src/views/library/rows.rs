@@ -32,6 +32,7 @@ use crate::{
     icons::{IconName, icon},
     state::{AppStore, MusicView},
     views::{
+        catalog::SONGS_WIDTH,
         home::{
             queue_track,
             queueing::QueueAction,
@@ -308,6 +309,7 @@ fn list_row(
     let row = div()
         .h(px(46.) + row_padding(app) * 2.0)
         .w_full()
+        .max_w(px(SONGS_WIDTH))
         .px_2()
         .rounded(px(6.0))
         .border_1()
@@ -416,7 +418,7 @@ pub(super) fn track_list(
         .min_h_0()
         .w_full()
         .gap_2()
-        .child(header)
+        .child(header.w_full().max_w(px(SONGS_WIDTH)))
         .child(
             div()
                 .relative()

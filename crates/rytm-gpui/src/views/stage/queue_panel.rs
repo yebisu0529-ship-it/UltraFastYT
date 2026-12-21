@@ -266,6 +266,9 @@ pub(crate) fn render_queue_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .pt_1()
+                .border_t_1()
+                .border_color(rgb(p.border))
                 .child(list)
                 .child(Scrollbar::vertical(&scroll_handle).viewport_from_layout()),
         )
