@@ -107,7 +107,7 @@ pub fn shortcuts(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> impl IntoEle
             ),
             (store.t("Captions", "字幕"), "C"),
             (store.t("Caption size", "字幕サイズ"), "+ / = / -"),
-            (store.t("Miniplayer", "ミニプレーヤー"), "I"),
+            (store.tr(Text::MiniPlayer), "I"),
             (store.t("Talk translation", "トーク翻訳"), "Ctrl+Shift+L"),
             (store.t("Theater mode", "シアターモード"), "T"),
             (store.t("Loop this video", "この動画をリピート"), "Shift+L"),
