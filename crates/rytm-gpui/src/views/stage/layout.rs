@@ -20,6 +20,7 @@ use rytm_core::Track;
 use super::active_palette;
 use crate::{
     app::UltraFastApp,
+    components::names::{self, Credit},
     i18n::Text,
     icons::{IconName, icon},
 };
@@ -303,11 +304,14 @@ pub(super) fn render_compact_track(
         |track| track.title.clone(),
     );
     let byline = track.map(|track| {
-        let album = track.album.as_deref().filter(|album| !album.is_empty());
-        album.map_or_else(
-            || track.artist.clone(),
-            |album| format!("{} · {album}", track.artist),
-        )
+        let artists = names::artist_names("stage-artists", track, cx);
+        let album = names::album_name("stage-album", track, cx);
+        let separated = album.is_some() && !Credit::from(track).is_empty();
+        div()
+            .flex()
+            .child(artists)
+            .when(separated, |line| line.child(div().flex_none().child(" · ")))
+            .children(album)
     });
     let tip: SharedString = store
         .t(
@@ -394,7 +398,6 @@ pub(super) fn render_compact_track(
                                     .text_size(px(13.0))
                                     .line_height(px(18.0))
                                     .text_color(rgb(p.secondary_text))
-                                    .truncate()
                                     .child(byline),
                             )
                         }),
