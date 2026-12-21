@@ -16,6 +16,7 @@ use tokio::{runtime::Handle, sync::broadcast, task::JoinHandle};
 use crate::{
     GpuiDesktopConfig, WindowAction,
     i18n::{Locale, Text, tr_pair},
+    navigation::History,
     views::{home::first_run::SoundCard, palette::PaletteSearch},
 };
 
@@ -726,6 +727,7 @@ pub struct AppStore {
     pub axis: AppAxis,
     pub music_view: MusicView,
     pub yt_view: YtView,
+    pub(crate) pages: History,
     pub copilot_open: bool,
     pub palette_open: bool,
     pub settings_open: bool,
@@ -913,6 +915,7 @@ impl AppStore {
             axis: cfg.initial_axis,
             music_view: MusicView::Home,
             yt_view: YtView::Home,
+            pages: History::starting_at(cfg.initial_axis),
             copilot_open: false,
             palette_open: false,
             settings_open: false,
@@ -1181,6 +1184,11 @@ impl AppStore {
         for pick in self.discover.iter_mut().flat_map(|feed| &mut feed.tracks) {
             mark(std::slice::from_mut(&mut pick.track));
         }
+        if let Some(charts) = &mut self.charts {
+            mark(&mut charts.top_tracks);
+        }
+        self.palette_search.mark_liked(id, liked);
+        self.pages.mark_liked(id, liked);
     }
 
     /// Shows a library page. The other pages then open with the same source.
@@ -1220,7 +1228,8 @@ impl AppStore {
                 MusicView::Discover => self.discover_loading,
                 MusicView::Library => self.library_loading,
                 MusicView::Stage => self.lyrics_loading_for.is_some(),
-                MusicView::Eq | MusicView::Search | MusicView::Artist | MusicView::Album => false,
+                MusicView::Artist | MusicView::Album => self.pages.page_loading(),
+                MusicView::Eq | MusicView::Search => false,
             },
             AppAxis::YouTube => match self.yt_view {
                 YtView::Home => self.yt_home_loading,

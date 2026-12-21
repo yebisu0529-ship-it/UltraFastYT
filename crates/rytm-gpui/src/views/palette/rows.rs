@@ -1,0 +1,587 @@
+//! What a search lists, in the order it is shown. The keyboard walks the same order.
+
+use std::collections::HashSet;
+
+use rytm_core::{
+    AlbumCard, AppAxis, ArtistCard, MusicSearchResults, MusicSearchTop, Track, VideoItem,
+    WaveformSectionKind,
+};
+
+use super::{
+    filter::{self, ResultFilter},
+    format_mmss,
+    links::{self, LinkQuery, VideoLink},
+};
+use crate::{
+    app::{ControlAction, Overlay},
+    icons::IconName,
+    state::{AppStore, MusicView},
+    theme::THEME_REGISTRY,
+    views::catalog::subtitle,
+};
+
+/// Songs listed at most, from this device and from YouTube Music.
+const SONGS: usize = 24;
+const VIDEOS: usize = 18;
+const PLAYLISTS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Action {
+    Control(ControlAction),
+    JumpToClimax,
+    CycleWaveformFx,
+    Track(String),
+    Artist(String),
+    Album(String),
+    Video(String),
+    Link(VideoLink, AppAxis),
+    Theme(&'static str),
+    LocalPlaylist(String),
+    CloudPlaylist(String),
+}
+
+impl Action {
+    /// The section a result belongs to, also when it is shown as the top result.
+    pub(super) fn section(&self) -> Section {
+        match self {
+            Self::Control(_) | Self::JumpToClimax | Self::CycleWaveformFx => Section::Quick,
+            Self::Link(..) => Section::Link,
+            Self::Track(_) => Section::Songs,
+            Self::Album(_) => Section::Albums,
+            Self::Artist(_) => Section::Artists,
+            Self::LocalPlaylist(_) | Self::CloudPlaylist(_) => Section::Playlists,
+            Self::Video(_) => Section::Videos,
+            Self::Theme(_) => Section::Themes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Section {
+    Quick,
+    Link,
+    /// YouTube Music's own best match.
+    Top,
+    Songs,
+    Albums,
+    Artists,
+    Playlists,
+    Videos,
+    Themes,
+}
+
+impl Section {
+    pub(super) fn title(self, store: &AppStore) -> &'static str {
+        match self {
+            Self::Quick => store.t("Quick Actions", "クイック操作"),
+            Self::Link => store.t("Link", "リンク"),
+            Self::Top => store.t("Top result", "上位の検索結果"),
+            Self::Songs => store.t("Songs", "楽曲"),
+            Self::Albums => store.t("Albums", "アルバム"),
+            Self::Artists => store.t("Artists", "アーティスト"),
+            Self::Playlists => store.t("Playlists", "プレイリスト"),
+            Self::Videos => store.t("YouTube Videos", "YouTube 動画"),
+            Self::Themes => store.t("Themes", "テーマ"),
+        }
+    }
+}
+
+pub(super) struct ResultRow {
+    pub(super) section: Section,
+    pub(super) title: String,
+    pub(super) detail: String,
+    pub(super) icon: IconName,
+    /// The address of a cover or portrait. `None` for a row that is no media.
+    pub(super) picture: Option<String>,
+    pub(super) duration_ms: u64,
+    /// The song behind the row, for its artists and its menu.
+    pub(super) song: Option<Track>,
+    pub(super) action: Action,
+}
+
+impl ResultRow {
+    fn new(
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        icon: IconName,
+        action: Action,
+    ) -> Self {
+        Self {
+            section: action.section(),
+            title: title.into(),
+            detail: detail.into(),
+            icon,
+            picture: None,
+            duration_ms: 0,
+            song: None,
+            action,
+        }
+    }
+
+    fn song(track: &Track) -> Self {
+        Self {
+            picture: Some(track.thumbnail_url.clone()),
+            duration_ms: track.duration_ms,
+            song: Some(track.clone()),
+            ..Self::new(
+                &track.title,
+                &track.artist,
+                IconName::Music,
+                Action::Track(track.id.clone()),
+            )
+        }
+    }
+
+    fn artist(card: &ArtistCard, store: &AppStore) -> Self {
+        let kind = store.t("Artist", "アーティスト");
+        let facts = card.subtitle.as_deref().map(subtitle).unwrap_or_default();
+        Self {
+            picture: Some(card.thumbnail_url.clone()),
+            ..Self::new(
+                &card.name,
+                if facts.is_empty() { kind } else { &facts },
+                IconName::UserRound,
+                Action::Artist(card.id.clone()),
+            )
+        }
+    }
+
+    fn album(card: &AlbumCard, store: &AppStore) -> Self {
+        let kind = card
+            .release_kind
+            .as_deref()
+            .unwrap_or(store.t("Album", "アルバム"));
+        let detail = [
+            card.artist.as_deref().unwrap_or_default(),
+            kind,
+            card.year.as_deref().unwrap_or_default(),
+        ];
+        Self {
+            picture: Some(card.thumbnail_url.clone()),
+            ..Self::new(
+                &card.title,
+                joined(&detail),
+                IconName::DiscAlbum,
+                Action::Album(card.id.clone()),
+            )
+        }
+    }
+
+    fn video(video: &VideoItem) -> Self {
+        Self {
+            picture: Some(video.thumbnail_url.clone()),
+            duration_ms: video.duration_ms,
+            ..Self::new(
+                &video.title,
+                &video.channel,
+                IconName::Play,
+                Action::Video(video.id.clone()),
+            )
+        }
+    }
+}
+
+/// Joins what is known and leaves out what is not.
+fn joined(parts: &[&str]) -> String {
+    let known: Vec<_> = parts
+        .iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect();
+    known.join(" · ")
+}
+
+/// What a query puts on screen: its rows and, for a keyword search, the filter chips above them.
+pub(super) struct Listing {
+    pub(super) rows: Vec<ResultRow>,
+    pub(super) chips: Vec<filter::Chip>,
+}
+
+impl Listing {
+    pub(super) fn of(store: &AppStore) -> Self {
+        Self::for_query(store, links::classify(&store.palette_query))
+    }
+
+    pub(super) fn for_query(store: &AppStore, link: LinkQuery) -> Self {
+        let filter = filter_for(store, &link);
+        let mut rows = rows_for_link(store, link);
+        let Some(filter) = filter else {
+            return Self {
+                rows,
+                chips: Vec::new(),
+            };
+        };
+        let chips = filter::chips(store, &rows);
+        match filter {
+            ResultFilter::All => {}
+            ResultFilter::Albums => {
+                rows = albums(store, true)
+                    .map(|card| ResultRow::album(card, store))
+                    .collect();
+            }
+            ResultFilter::Artists => {
+                rows = artists(store, true)
+                    .map(|card| ResultRow::artist(card, store))
+                    .collect();
+            }
+            _ => {
+                rows.retain(|row| filter.shows(row.action.section()));
+                for row in &mut rows {
+                    row.section = row.action.section();
+                }
+            }
+        }
+        Self { rows, chips }
+    }
+}
+
+/// The filter a query lists under. Only a normal keyword search has one: an empty box and a
+/// pasted link list all they have.
+pub(super) fn filter_for(store: &AppStore, link: &LinkQuery) -> Option<ResultFilter> {
+    (link.is_keywords() && !store.palette_query.trim().is_empty())
+        .then(|| ResultFilter::applied(store))
+}
+
+pub(super) fn is_match(query: &str, fields: &[&str]) -> bool {
+    let text = fields.join(" ").to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
+}
+
+fn found(store: &AppStore) -> Option<&MusicSearchResults> {
+    store.palette_search.music.data()
+}
+
+fn top_song(store: &AppStore) -> Option<&Track> {
+    match found(store)?.top.as_ref()? {
+        MusicSearchTop::Track(track) => Some(track),
+        _ => None,
+    }
+}
+
+fn matching_tracks<'a>(store: &'a AppStore, query: &'a str) -> impl Iterator<Item = &'a Track> {
+    store
+        .liked
+        .iter()
+        .chain(&store.history)
+        .chain(&store.playback.queue.items)
+        .chain(store.playlists.iter().flat_map(|playlist| &playlist.tracks))
+        .filter(move |track| {
+            is_match(
+                query,
+                &[
+                    &track.title,
+                    &track.artist,
+                    track.album.as_deref().unwrap_or(""),
+                ],
+            )
+        })
+        .chain(found(store).into_iter().flat_map(|found| &found.tracks))
+}
+
+pub(super) fn find_track(store: &AppStore, id: &str) -> Option<Track> {
+    let query = store.palette_query.to_lowercase();
+    top_song(store)
+        .into_iter()
+        .chain(matching_tracks(store, &query))
+        .find(|track| track.id == id)
+        .cloned()
+}
+
+/// The albums found, best match first. `whole` adds what the search for albums alone found.
+pub(super) fn albums(store: &AppStore, whole: bool) -> impl Iterator<Item = &AlbumCard> {
+    let mut seen = HashSet::new();
+    let found = found(store);
+    let best = found.and_then(|found| match &found.top {
+        Some(MusicSearchTop::Album(card)) => Some(card),
+        _ => None,
+    });
+    let more = store.palette_search.albums.data().filter(|_| whole);
+    best.into_iter()
+        .chain(found.into_iter().flat_map(|found| &found.albums))
+        .chain(more.into_iter().flatten())
+        .filter(move |card| seen.insert(card.id.as_str()))
+}
+
+/// The artists found, best match first. `whole` adds what the search for artists alone found.
+pub(super) fn artists(store: &AppStore, whole: bool) -> impl Iterator<Item = &ArtistCard> {
+    let mut seen = HashSet::new();
+    let found = found(store);
+    let best = found.and_then(|found| match &found.top {
+        Some(MusicSearchTop::Artist(card)) => Some(card),
+        _ => None,
+    });
+    let more = store.palette_search.artists.data().filter(|_| whole);
+    best.into_iter()
+        .chain(found.into_iter().flat_map(|found| &found.artists))
+        .chain(more.into_iter().flatten())
+        .filter(move |card| seen.insert(card.id.as_str()))
+}
+
+pub(super) fn video_results(store: &AppStore) -> impl Iterator<Item = &VideoItem> {
+    store
+        .palette_search
+        .videos
+        .data()
+        .filter(|_| store.config.youtube_axis_enabled)
+        .into_iter()
+        .flatten()
+}
+
+fn link_title(store: &AppStore, axis: AppAxis, position_ms: Option<u64>) -> String {
+    let label = match axis {
+        AppAxis::YouTube => store.t("Play as video", "動画で再生"),
+        AppAxis::Music => store.t("Play as music", "音楽で再生"),
+    };
+    match position_ms {
+        Some(ms) => format!("{label} · {}", format_mmss(ms)),
+        None => label.to_owned(),
+    }
+}
+
+fn link_rows(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
+    match link {
+        LinkQuery::Keywords | LinkQuery::Unsupported(_) => Vec::new(),
+        LinkQuery::Playlist(id) => vec![ResultRow {
+            section: Section::Link,
+            ..ResultRow::new(
+                store.t("Play playlist", "プレイリストを再生"),
+                &id,
+                IconName::ListMusic,
+                Action::CloudPlaylist(id.clone()),
+            )
+        }],
+        LinkQuery::Video(video) => video
+            .axes(store.config.youtube_axis_enabled)
+            .iter()
+            .map(|&axis| {
+                ResultRow::new(
+                    link_title(store, axis, video.position_ms),
+                    match axis {
+                        AppAxis::YouTube => "YouTube",
+                        AppAxis::Music => "YouTube Music",
+                    },
+                    match axis {
+                        AppAxis::YouTube => IconName::Play,
+                        AppAxis::Music => IconName::Music,
+                    },
+                    Action::Link(video.clone(), axis),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Every row of a query, before a filter narrows them.
+fn rows_for_link(store: &AppStore, link: LinkQuery) -> Vec<ResultRow> {
+    if !link.is_keywords() {
+        return link_rows(store, link);
+    }
+    let query = store.palette_query.trim().to_lowercase();
+    let mut rows = commands(store, &query);
+    if query.is_empty() {
+        rows.extend(playlists(store, &query));
+        rows.extend(themes(store, &query));
+        return rows;
+    }
+    let videos = {
+        let mut seen = HashSet::new();
+        video_results(store)
+            .filter(|video| seen.insert(&video.id))
+            .take(VIDEOS)
+            .map(ResultRow::video)
+            .collect::<Vec<_>>()
+    };
+    if store.axis == AppAxis::YouTube {
+        rows.extend(videos);
+        rows.extend(music(store, &query));
+    } else {
+        rows.extend(music(store, &query));
+        rows.extend(videos);
+    }
+    rows.extend(themes(store, &query));
+    rows
+}
+
+fn music(store: &AppStore, query: &str) -> Vec<ResultRow> {
+    let top = found(store)
+        .and_then(|found| found.top.as_ref())
+        .map(|top| ResultRow {
+            section: Section::Top,
+            ..match top {
+                MusicSearchTop::Artist(card) => ResultRow::artist(card, store),
+                MusicSearchTop::Album(card) => ResultRow::album(card, store),
+                MusicSearchTop::Track(track) => ResultRow::song(track),
+            }
+        });
+    let best = top.as_ref().map(|row| row.action.clone());
+    let other = |row: &ResultRow| Some(&row.action) != best.as_ref();
+
+    let mut seen = HashSet::new();
+    let songs = matching_tracks(store, query)
+        .filter(|track| seen.insert(&track.id))
+        .take(SONGS)
+        .map(ResultRow::song)
+        .filter(other);
+    let mut rows: Vec<_> = songs.collect();
+    rows.extend(
+        albums(store, false)
+            .map(|card| ResultRow::album(card, store))
+            .filter(other),
+    );
+    rows.extend(
+        artists(store, false)
+            .map(|card| ResultRow::artist(card, store))
+            .filter(other),
+    );
+    rows.extend(playlists(store, query));
+    rows.splice(0..0, top);
+    rows
+}
+
+fn playlists(store: &AppStore, query: &str) -> Vec<ResultRow> {
+    let local = store
+        .playlists
+        .iter()
+        .filter(|playlist| is_match(query, &[&playlist.name, "playlist プレイリスト"]))
+        .take(PLAYLISTS)
+        .map(|playlist| ResultRow {
+            picture: playlist
+                .cover_url
+                .clone()
+                .or_else(|| Some(playlist.tracks.first()?.thumbnail_url.clone())),
+            ..ResultRow::new(
+                &playlist.name,
+                store.t("On this device", "端末のプレイリスト"),
+                IconName::ListMusic,
+                Action::LocalPlaylist(playlist.id.clone()),
+            )
+        });
+    let cloud = found(store)
+        .into_iter()
+        .flat_map(|found| &found.playlists)
+        .take(PLAYLISTS)
+        .map(|playlist| ResultRow {
+            picture: Some(playlist.thumbnail_url.clone()),
+            ..ResultRow::new(
+                &playlist.title,
+                playlist
+                    .subtitle
+                    .as_deref()
+                    .map_or_else(|| "YouTube Music".to_owned(), subtitle),
+                IconName::ListMusic,
+                Action::CloudPlaylist(playlist.id.clone()),
+            )
+        });
+    local.chain(cloud).collect()
+}
+
+fn themes(store: &AppStore, query: &str) -> Vec<ResultRow> {
+    THEME_REGISTRY
+        .iter()
+        .filter(|theme| {
+            is_match(
+                query,
+                &[theme.id, theme.name_en, theme.name_ja, "theme テーマ"],
+            )
+        })
+        .map(|theme| {
+            ResultRow::new(
+                theme.name(store.locale),
+                store.t("Switch theme", "テーマを切り替え"),
+                IconName::Palette,
+                Action::Theme(theme.id),
+            )
+        })
+        .collect()
+}
+
+fn commands(store: &AppStore, query: &str) -> Vec<ResultRow> {
+    let actions = [
+        (
+            "Open Player",
+            "プレイヤーを開く",
+            "player stage lyrics",
+            IconName::Disc3,
+            ControlAction::Music(MusicView::Stage),
+        ),
+        (
+            "Open EQ",
+            "EQ を開く",
+            "equalizer audio",
+            IconName::SlidersHorizontal,
+            ControlAction::Music(MusicView::Eq),
+        ),
+        (
+            "Open Library",
+            "ライブラリを開く",
+            "liked tracks",
+            IconName::Library,
+            ControlAction::Music(MusicView::Library),
+        ),
+        (
+            "Open Settings",
+            "設定を開く",
+            "preferences",
+            IconName::Settings,
+            ControlAction::Toggle(Overlay::Settings),
+        ),
+        (
+            "Open AI Copilot",
+            "AI Copilot を開く",
+            "codex",
+            IconName::Sparkles,
+            ControlAction::Toggle(Overlay::Copilot),
+        ),
+        (
+            "Hardware & Sound Setup",
+            "環境診断と音質セットアップ",
+            "hardware audio dac exclusive bluetooth cuda gpu cpu sheetsage 音質 環境診断 セットアップ 排他",
+            IconName::SlidersHorizontal,
+            ControlAction::Toggle(Overlay::HardwareSetup),
+        ),
+        (
+            "Talk-style Live Translate (PLaMo)",
+            "Talk風Live翻訳 (PLaMo)",
+            "talk line translate plamo labs 翻訳 ライブ翻訳",
+            IconName::Sparkles,
+            ControlAction::ToggleTalkTranslate,
+        ),
+    ];
+    let mut rows: Vec<_> = actions
+        .into_iter()
+        .filter(|(en, ja, keywords, ..)| is_match(query, &[en, ja, keywords]))
+        .map(|(en, ja, _, icon, action)| {
+            ResultRow::new(store.t(en, ja), "", icon, Action::Control(action))
+        })
+        .collect();
+    if let Some(target) = store.next_climax_jump() {
+        let (en, ja) = if target.kind == WaveformSectionKind::Drop {
+            ("Jump to Drop", "ドロップへジャンプ")
+        } else {
+            ("Jump to Chorus", "サビへジャンプ")
+        };
+        let keywords = "jump chorus drop climax hook peak seek サビ ドロップ クライマックス 盛り上がり ジャンプ";
+        if is_match(query, &[en, ja, keywords]) {
+            rows.push(ResultRow::new(
+                store.t(en, ja),
+                format_mmss(target.start_ms),
+                IconName::Zap,
+                Action::JumpToClimax,
+            ));
+        }
+    }
+    let (en, ja) = ("Cycle waveform & particles", "波形と粒子の演出を切り替え");
+    let keywords = "cycle waveform fx mode animation motion dynamic subtle off cover particles \
+                    波形演出モード切替 ジャケット カバー 粒子 光の粒";
+    let (mode_en, mode_ja) =
+        crate::views::settings::waveform_fx_mode_labels(store.config.waveform_fx_mode);
+    if is_match(query, &[en, ja, keywords, mode_en, mode_ja]) {
+        rows.push(ResultRow::new(
+            store.t(en, ja),
+            store.t(mode_en, mode_ja),
+            IconName::Sparkles,
+            Action::CycleWaveformFx,
+        ));
+    }
+    rows
+}

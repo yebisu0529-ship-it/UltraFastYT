@@ -10,12 +10,18 @@ use rytm_server::{EnqueueRequest, PlayRequest};
 
 use crate::{
     app::UltraFastApp,
-    components::{SHORTCUT_CONTEXT, loading},
+    components::{
+        SHORTCUT_CONTEXT, loading, names,
+        track_menu::{TrackPlace, queue_track, track_menu_button, with_track_menu},
+    },
     http_client::sized_cover_url,
-    i18n::Text,
+    i18n::{Locale, Text},
     icons::{IconName, icon},
+    navigation,
     theme::RytmThemePalette,
 };
+
+use super::home::queueing::QueueAction;
 
 const COUNTRIES: &[(&str, &str, &str)] = &[
     ("JP", "JP · Japan", "JP · 日本"),
@@ -121,40 +127,6 @@ fn play_track(app: &UltraFastApp, track: Track, cx: &mut Context<UltraFastApp>) 
                 .await
         },
         |app, snap, _| app.store.set_playback(snap),
-        cx,
-    );
-}
-
-fn enqueue_track(
-    app: &UltraFastApp,
-    track: Track,
-    play_next: bool,
-    cx: &mut Context<UltraFastApp>,
-) {
-    let title = track.title.clone();
-    let msg = if play_next {
-        format!("{}: {title}", app.store.t("Up next", "次に再生"))
-    } else {
-        format!("{}: {title}", app.store.t("Added to queue", "キューに追加"))
-    };
-    app.run_backend(
-        move |backend| async move {
-            if play_next {
-                backend.play_next(track).await
-            } else {
-                backend
-                    .enqueue(EnqueueRequest {
-                        tracks: vec![track],
-                        play_now: Some(false),
-                        ..Default::default()
-                    })
-                    .await
-            }
-        },
-        move |app, q, _| {
-            app.store.playback.queue = q;
-            app.store.toast("info", msg);
-        },
         cx,
     );
 }
@@ -320,6 +292,7 @@ pub fn render(
         .id("explore-scroll")
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&navigation::page_scroll(app))
         .p_6()
         .flex()
         .flex_col()
@@ -612,7 +585,7 @@ pub fn render(
                                 2 | 3 => accent2,
                                 _ => fg_muted,
                             };
-                            div()
+                            let row = div()
                                 .id(("explore-rank-row", i))
                                 .key_context(SHORTCUT_CONTEXT)
                                 .px_2p5()
@@ -682,13 +655,9 @@ pub fn render(
                                                 .truncate()
                                                 .child(track.title.clone()),
                                         )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(fg_muted)
-                                                .truncate()
-                                                .child(track.artist.clone()),
-                                        ),
+                                        .child(div().flex().text_xs().text_color(fg_muted).child(
+                                            names::artist_names("explore-artists", track, cx),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -721,7 +690,12 @@ pub fn render(
                                                     |_, _, cx| cx.stop_propagation(),
                                                 )
                                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                                    enqueue_track(app, t_next.clone(), true, cx);
+                                                    queue_track(
+                                                        app,
+                                                        t_next.clone(),
+                                                        QueueAction::PlayNext,
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(
                                                     icon(IconName::CornerDownRight).size(px(13.0)),
@@ -743,11 +717,24 @@ pub fn render(
                                                     |_, _, cx| cx.stop_propagation(),
                                                 )
                                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                                    enqueue_track(app, t_queue.clone(), false, cx);
+                                                    queue_track(
+                                                        app,
+                                                        t_queue.clone(),
+                                                        QueueAction::AddToEnd,
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(icon(IconName::ListPlus).size(px(13.0))),
-                                        ),
-                                )
+                                        )
+                                        .child(track_menu_button(
+                                            ("exp-more", i),
+                                            track,
+                                            TrackPlace::List,
+                                            app,
+                                            cx,
+                                        )),
+                                );
+                            with_track_menu(row, track, TrackPlace::List, cx)
                         }),
                 ),
         );
@@ -778,7 +765,10 @@ pub fn render(
                     mixes.into_iter().take(12).enumerate().map(|(i, mix)| {
                         let art = sized_cover_url(&mix.thumbnail_url, 184.0, scale);
                         let mood = mix.mood.clone();
-                        let count_badge = mix.track_count_hint.map(|n| format!("{n} tracks"));
+                        let count_badge = mix.track_count_hint.map(|n| match app.store.locale {
+                            Locale::En => format!("{n} tracks"),
+                            Locale::Ja => format!("{n}曲"),
+                        });
                         let title = mix.title.clone();
                         let sub = mix.subtitle.clone();
                         let mix_click = mix;

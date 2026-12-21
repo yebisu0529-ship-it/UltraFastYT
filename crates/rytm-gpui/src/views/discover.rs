@@ -15,6 +15,7 @@ use crate::{
     app::UltraFastApp,
     components::{
         SHORTCUT_CONTEXT, loading,
+        names::artist_names,
         track_menu::{TrackMenuExt as _, TrackPlace},
     },
     glass::glass_mode,
@@ -312,11 +313,9 @@ fn pick_card(
                                 .child(track.title.clone()),
                         )
                         .child(
-                            div()
+                            artist_names(("discover-artist", idx), &*track, cx)
                                 .text_xs()
-                                .text_color(rgb(palette.muted_text))
-                                .truncate()
-                                .child(track.artist.clone()),
+                                .text_color(rgb(palette.muted_text)),
                         ),
                 ),
         )
@@ -697,6 +696,7 @@ pub fn render(
         .id("discover-scroll")
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&crate::navigation::page_scroll(app))
         .p_6()
         .flex()
         .flex_col()

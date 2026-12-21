@@ -7,10 +7,11 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, ImageCache, ImageCacheError,
-    ImageCacheItem, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
-    ParentElement, Pixels, Render, RenderImage, Resource, Size, StatefulInteractiveElement, Styled,
-    StyledImage, Window, WindowBounds, div, hash, img, prelude::FluentBuilder as _, px, size,
+    App, AppContext as _, Context, DispatchPhase, Entity, ExternalPaths, FocusHandle, ImageCache,
+    ImageCacheError, ImageCacheItem, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, NavigationDirection, ObjectFit, ParentElement, Pixels, Render,
+    RenderImage, Resource, Size, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowBounds, canvas, div, hash, img, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{ActiveTheme as _, WindowExt as _, notification::Notification};
 use rytm_core::{AppAxis, PlaybackStatus, SheetSageStatus, WaveformFxMode};
@@ -20,10 +21,14 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::{
     GpuiDesktopConfig, GpuiSignal, WindowAction,
-    components::{SHORTCUT_CONTEXT, control_button, dock, sidebar, titlebar},
+    components::{
+        SHORTCUT_CONTEXT, control_button, dock, sidebar, titlebar,
+        track_menu::{self, OpenMenu, new_playlist::NewPlaylist},
+    },
     http_client::image_url,
     i18n::Text,
     icons::IconName,
+    navigation::{self, Step},
     state::{
         AppStore, LibraryTab, MusicView, PlaybackCommand, SettingsTab, VisualizerMode, YtView,
     },
@@ -432,6 +437,8 @@ pub struct UltraFastApp {
     artwork_cache: Entity<BoundedImageCache>,
     pub(crate) queue_scroll: gpui::UniformListScrollHandle,
     pub(crate) queue_scroll_target: Option<usize>,
+    pub(crate) track_menu: Option<OpenMenu>,
+    pub(crate) new_playlist: Option<NewPlaylist>,
     wallpaper: Option<Arc<RenderImage>>,
     pub(crate) glass: crate::glass::Backdrop,
     wallpaper_task: Option<gpui::Task<()>>,
@@ -471,6 +478,7 @@ pub enum Overlay {
     Shortcuts,
     Queue,
     HardwareSetup,
+    NewPlaylist,
 }
 
 #[derive(Clone, Copy)]
@@ -568,6 +576,21 @@ impl KeyFocus {
     /// with Tab takes Space and Enter for itself.
     pub(crate) fn takes_shortcuts(self) -> bool {
         !self.text_input && (self.window || self.own_control)
+    }
+}
+
+/// Alt with an arrow walks the pages, as in a browser. On macOS, Option with an arrow moves by
+/// words in a text field, and Cmd+[ and Cmd+] walk the pages too.
+fn page_step(key: &str, mods: gpui::Modifiers, typing: bool, macos: bool) -> Option<Step> {
+    if mods.control || mods.shift || mods.function || mods.alt == mods.platform {
+        return None;
+    }
+    match key {
+        "left" if mods.alt && !(macos && typing) => Some(Step::Back),
+        "right" if mods.alt && !(macos && typing) => Some(Step::Forward),
+        "[" if macos && mods.platform => Some(Step::Back),
+        "]" if macos && mods.platform => Some(Step::Forward),
+        _ => None,
     }
 }
 
@@ -751,6 +774,8 @@ impl UltraFastApp {
             artwork_cache,
             queue_scroll: gpui::UniformListScrollHandle::new(),
             queue_scroll_target: None,
+            track_menu: None,
+            new_playlist: None,
             wallpaper: None,
             glass: crate::glass::Backdrop::default(),
             wallpaper_task: None,
@@ -1266,7 +1291,72 @@ impl UltraFastApp {
         if in_first_run_setup && self.overlay() != Some(Overlay::HardwareSetup) {
             self.dismiss_hardware_setup(cx);
         }
+        navigation::follow(&mut self.store);
         cx.notify();
+    }
+
+    /// Takes away what covers the page: a dialog, the search window, the mini player. The
+    /// Copilot drawer sits beside the page and stays.
+    pub(crate) fn uncover_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.close_popovers();
+        if self.page_covered() {
+            self.set_overlay(None);
+        }
+        if self.store.mini_mode {
+            self.window_action(WindowAction::ToggleMini, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn page_covered(&self) -> bool {
+        self.overlay()
+            .is_some_and(|overlay| overlay != Overlay::Copilot)
+    }
+
+    /// Walks the pages from a key or a mouse button. Going back first closes what covers the
+    /// page.
+    fn walk_pages(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.mini_mode {
+            return;
+        }
+        match step {
+            Step::Back if self.page_covered() => {
+                self.dispatch(ControlAction::CloseOverlay, window, cx);
+            }
+            Step::Forward if self.page_covered() => {}
+            Step::Back => {
+                navigation::go_back(self, window, cx);
+            }
+            Step::Forward => {
+                navigation::go_forward(self, window, cx);
+            }
+        }
+    }
+
+    /// Hears the back and forward buttons of a mouse wherever the pointer is.
+    fn mouse_page_buttons(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    let MouseButton::Navigate(direction) = event.button else {
+                        return;
+                    };
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let step = match direction {
+                        NavigationDirection::Back => Step::Back,
+                        NavigationDirection::Forward => Step::Forward,
+                    };
+                    let _ = view.update(cx, |app, cx| app.walk_pages(step, window, cx));
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     pub(crate) fn load_cached_image(
@@ -1781,6 +1871,7 @@ impl UltraFastApp {
             (self.store.shortcuts_open, Overlay::Shortcuts),
             (self.store.queue_open, Overlay::Queue),
             (self.store.hardware_setup_open, Overlay::HardwareSetup),
+            (self.new_playlist.is_some(), Overlay::NewPlaylist),
         ]
         .into_iter()
         .find_map(|(open, overlay)| open.then_some(overlay))
@@ -1799,6 +1890,14 @@ impl UltraFastApp {
         self.store.shortcuts_open = overlay == Some(Overlay::Shortcuts);
         self.store.queue_open = overlay == Some(Overlay::Queue);
         self.store.hardware_setup_open = overlay == Some(Overlay::HardwareSetup);
+        if overlay != Some(Overlay::NewPlaylist) {
+            self.new_playlist = None;
+        }
+    }
+
+    pub(crate) fn show_new_playlist(&mut self, dialog: NewPlaylist) {
+        self.set_overlay(None);
+        self.new_playlist = Some(dialog);
     }
 
     pub(crate) fn active_palette(&self) -> RytmThemePalette {
@@ -2039,6 +2138,17 @@ impl UltraFastApp {
             }
             return;
         }
+        let chapter_chord =
+            self.watching_video() && views::cinema::is_chapter_chord(&key.key, mods);
+        if !chapter_chord
+            && let Some(step) = page_step(&key.key, mods, input_focused, cfg!(target_os = "macos"))
+        {
+            if !event.is_held {
+                self.walk_pages(step, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         let primary = primary_modifier(mods, cfg!(target_os = "macos"));
         if primary {
             if !mods.shift
@@ -2071,8 +2181,6 @@ impl UltraFastApp {
         if event.prefer_character_input || !self.shortcuts_focused(window, cx) {
             return;
         }
-        let chapter_chord =
-            self.watching_video() && views::cinema::is_chapter_chord(&key.key, mods);
         if !chapter_chord && (mods.alt || (mods.platform && !primary) || mods.function) {
             return;
         }
@@ -2636,6 +2744,7 @@ impl Render for UltraFastApp {
         self.artwork_cache
             .update(cx, |cache, _| cache.begin_frame());
         self.store.fullscreen = window.is_fullscreen();
+        navigation::follow_player(&mut self.store);
         views::cinema::sync_interactions(self, window, cx);
         if self.store.axis != AppAxis::Music || self.store.music_view != MusicView::Stage {
             self.store.focus_mode = false;
@@ -2658,7 +2767,12 @@ impl Render for UltraFastApp {
                 AppAxis::YouTube => self.watching_video(),
                 AppAxis::Music => matches!(
                     self.store.music_view,
-                    MusicView::Library | MusicView::Eq | MusicView::Explore | MusicView::Discover
+                    MusicView::Library
+                        | MusicView::Eq
+                        | MusicView::Explore
+                        | MusicView::Discover
+                        | MusicView::Artist
+                        | MusicView::Album
                 ),
             };
         let mut shell = div()
@@ -2682,7 +2796,8 @@ impl Render for UltraFastApp {
             .capture_key_up(cx.listener(Self::key_up))
             .on_drop(cx.listener(|app, paths: &ExternalPaths, _, _| {
                 app.drop_files(paths.paths().to_vec())
-            }));
+            }))
+            .child(Self::mouse_page_buttons(cx));
         if self.store.mini_mode {
             shell = shell.child(views::mini_player::render(self, window, cx));
         } else {
@@ -2779,6 +2894,9 @@ impl Render for UltraFastApp {
                 }
                 Overlay::HardwareSetup => {
                     shell = shell.child(views::hardware_setup::render(self, window, cx));
+                }
+                Overlay::NewPlaylist => {
+                    shell = shell.children(track_menu::new_playlist::render(self, cx));
                 }
                 Overlay::Shortcuts => {
                     let close_btn = control_button(CLOSE_OVERLAY, self, cx).into_any_element();
@@ -2888,7 +3006,7 @@ impl Render for UltraFastApp {
                 }
             }
         }
-        shell
+        shell.children(track_menu::layer(self, cx))
     }
 }
 
@@ -3204,6 +3322,48 @@ mod tests {
         }
         assert_eq!(command_toggle("l", true, false, false), None);
         assert_eq!(command_toggle("l", false, true, false), None);
+    }
+
+    #[test]
+    fn alt_and_an_arrow_walk_the_pages_and_nothing_else_does() {
+        use super::{Step, page_step};
+        use gpui::Modifiers;
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+        for typing in [false, true] {
+            assert_eq!(page_step("left", alt, typing, false), Some(Step::Back));
+            assert_eq!(page_step("right", alt, typing, false), Some(Step::Forward));
+            assert_eq!(page_step("[", cmd, typing, true), Some(Step::Back));
+            assert_eq!(page_step("]", cmd, typing, true), Some(Step::Forward));
+        }
+        assert_eq!(page_step("left", alt, false, true), Some(Step::Back));
+        assert_eq!(
+            page_step("left", alt, true, true),
+            None,
+            "Option+Left moves by words in a macOS text field"
+        );
+        let plain = Modifiers::default();
+        for (key, mods) in [
+            ("left", plain),
+            ("up", alt),
+            ("[", cmd),
+            (
+                "left",
+                Modifiers {
+                    control: true,
+                    ..alt
+                },
+            ),
+            ("left", Modifiers { shift: true, ..alt }),
+        ] {
+            assert_eq!(page_step(key, mods, false, false), None, "{key} {mods:?}");
+        }
     }
 
     #[test]

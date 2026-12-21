@@ -626,7 +626,7 @@ fn open_cloud(app: &mut UltraFastApp, ui: &Entity<LibraryUi>, id: String, cx: &m
     );
 }
 
-pub(super) fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
+pub(crate) fn update_playlist(app: &mut UltraFastApp, playlist: Playlist) {
     if app.store.selected_playlist_id.as_ref() == Some(&playlist.id) {
         app.store.selected_playlist = Some(playlist.clone());
     }

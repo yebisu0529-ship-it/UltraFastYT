@@ -1101,16 +1101,16 @@ pub fn render(
         .or_else(|| account.email.clone())
         .unwrap_or_else(|| {
             app.store
-                .t("Sign in to sync YT Music Cloud", "YT Music クラウドと同期")
+                .t("Sign in to see your YouTube Music library", "ログインすると YouTube Music のライブラリを使えます")
                 .to_string()
         });
     let sign_in_label = app.store.tr(Text::SignIn);
     let switch_label = app.store.tr(Text::SwitchAccount);
     let sign_out_label = app.store.t("Sign out", "サインアウト");
-    let cloud_jump_heading = app.store.t("YT Music Cloud", "YT Music クラウド");
-    let cloud_liked_label = app.store.t("Cloud Liked", "クラウド高評価");
-    let cloud_playlists_label = app.store.t("Cloud Playlists", "クラウドプレイリスト");
-    let cloud_history_label = app.store.t("Cloud History", "クラウド再生履歴");
+    let cloud_jump_heading = app.store.t("Your YouTube Music", "あなたの YouTube Music");
+    let cloud_liked_label = app.store.tr(Text::Liked);
+    let cloud_playlists_label = app.store.tr(Text::Playlists);
+    let cloud_history_label = app.store.tr(Text::History);
     let premium_badge = app.store.t("PREMIUM", "PREMIUM");
 
     let account_trigger = div()

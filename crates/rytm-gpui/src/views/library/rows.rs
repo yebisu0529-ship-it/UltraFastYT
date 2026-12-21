@@ -23,7 +23,10 @@ use super::{
 };
 use crate::{
     app::{ControlAction, UltraFastApp},
-    components::track_menu::{TrackMenuExt as _, TrackPlace},
+    components::{
+        names::artist_names,
+        track_menu::{TrackMenuExt as _, TrackPlace},
+    },
     http_client::track_cover_url,
     i18n::Text,
     icons::{IconName, icon},
@@ -375,11 +378,9 @@ fn list_row(
                 )
                 .when(!track.artist.is_empty(), |text| {
                     text.child(
-                        div()
+                        artist_names(("lib-artist", index), track, cx)
                             .text_xs()
-                            .text_color(muted)
-                            .truncate()
-                            .child(track.artist.clone()),
+                            .text_color(muted),
                     )
                 }),
         )

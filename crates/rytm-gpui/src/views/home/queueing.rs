@@ -17,7 +17,7 @@ use crate::{
 const TITLE_CHARS: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::views) enum QueueAction {
+pub(crate) enum QueueAction {
     /// Right after the song that is playing.
     PlayNext,
     /// Behind everything already waiting.
@@ -25,21 +25,21 @@ pub(in crate::views) enum QueueAction {
 }
 
 impl QueueAction {
-    pub(in crate::views) fn label(self, locale: Locale) -> &'static str {
+    pub(crate) fn label(self, locale: Locale) -> &'static str {
         match self {
             Self::PlayNext => tr_pair(locale, "Play next", "次に再生"),
             Self::AddToEnd => tr_pair(locale, "Add to end of queue", "キューの末尾に追加"),
         }
     }
 
-    pub(in crate::views) fn glyph(self) -> IconName {
+    pub(crate) fn glyph(self) -> IconName {
         match self {
             Self::PlayNext => IconName::CornerDownRight,
             Self::AddToEnd => IconName::ListPlus,
         }
     }
 
-    pub(super) async fn send(
+    pub(crate) async fn send(
         self,
         backend: &dyn RytmBackend,
         track: Track,
@@ -86,7 +86,7 @@ impl Turn {
 
 /// Takes the player's answer to a queue action: the queue has the song at once, and the
 /// listener is told where it went.
-pub(super) fn confirm(store: &mut AppStore, action: QueueAction, queue: QueueState, title: &str) {
+pub(crate) fn confirm(store: &mut AppStore, action: QueueAction, queue: QueueState, title: &str) {
     let message = confirmation(store.locale, action, Turn::of(action, &queue), title);
     store.playback.queue = queue;
     store.toast("success", message);

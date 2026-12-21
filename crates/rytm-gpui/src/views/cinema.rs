@@ -942,6 +942,11 @@ fn scroll(id: &'static str) -> gpui::Stateful<Div> {
         .py_3()
 }
 
+/// A page that is still where the listener left it when they come back to it.
+fn scroll_page(app: &UltraFastApp, id: &'static str) -> gpui::Stateful<Div> {
+    scroll(id).track_scroll(&crate::navigation::page_scroll(app))
+}
+
 fn title(label: impl Into<SharedString>) -> Div {
     div()
         .text_lg()
@@ -1139,7 +1144,7 @@ fn home(
 ) -> impl IntoElement + use<> {
     let hide = app.store.cinema_hide_shorts;
     let change = ui.clone();
-    let mut content = scroll("youtube-home").child(
+    let mut content = scroll_page(app, "youtube-home").child(
         div()
             .flex()
             .items_center()
@@ -1897,7 +1902,7 @@ fn subscriptions(
     let palette = current_palette(app);
     let glass = glass_mode(app);
     let is_ja = app.store.locale == Locale::Ja;
-    scroll("youtube-subscriptions").child(
+    scroll_page(app, "youtube-subscriptions").child(
         div()
             .flex()
             .flex_col()
@@ -2029,7 +2034,7 @@ fn watch_later(
     let watch_later_loading = ui.read(cx).watch_later_loading == Some(app.store.auth_generation);
     let palette = current_palette(app);
     let is_ja = app.store.locale == Locale::Ja;
-    scroll("youtube-watch-later").child(
+    scroll_page(app, "youtube-watch-later").child(
         div()
             .flex()
             .flex_col()
@@ -2162,7 +2167,7 @@ fn search_results(
             cx,
         ))
     };
-    scroll("youtube-search-results").child(content)
+    scroll_page(app, "youtube-search-results").child(content)
 }
 
 impl CinemaState {

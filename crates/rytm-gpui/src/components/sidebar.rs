@@ -561,16 +561,8 @@ pub fn render(
         return root.child(div().flex().justify_center().py_2().child(shortcuts));
     }
     let pb = &app.store.playback;
-    let ram_label = if pb.ram_mb > 0.1 {
-        format!("{:.0} MB", pb.ram_mb)
-    } else {
-        "— MB".to_string()
-    };
-    let codec_compact = if !pb.codec_info.is_empty() && pb.codec_info != "Idle" {
-        pb.codec_info.clone()
-    } else {
-        pb.audio_engine.clone()
-    };
+    let memory = (pb.ram_mb > 0.1).then(|| format!("{:.0} MB", pb.ram_mb));
+    let codec = Some(pb.codec_info.clone()).filter(|codec| !codec.is_empty() && codec != "Idle");
     let output_summary = pb
         .signal_path
         .as_ref()
@@ -719,16 +711,27 @@ pub fn render(
                                     .child(cache_label.clone()),
                             ),
                     )
-                    .when_some(lufs_label.clone(), |card, lufs| {
-                        card.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_color(fg_muted).child("LUFS"))
-                                .child(div().text_color(fg_sec).child(lufs)),
-                        )
-                    }),
+                    .children(
+                        [
+                            (app.store.t("Format", "形式"), codec),
+                            ("LUFS", lufs_label),
+                            (app.store.t("Memory", "メモリ"), memory),
+                        ]
+                        .into_iter()
+                        .filter_map(|(name, value)| {
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().flex_none().text_color(fg_muted).child(name))
+                                    .child(
+                                        div().min_w_0().truncate().text_color(fg_sec).child(value?),
+                                    ),
+                            )
+                        }),
+                    ),
             )
         })
         .child(
@@ -775,17 +778,9 @@ pub fn render(
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(fg)
-                                        .flex_none()
-                                        .child(ram_label),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
                                         .text_color(fg_muted)
                                         .truncate()
-                                        .child(format!("· {codec_compact}")),
+                                        .child(app.store.t("Sound details", "音の情報")),
                                 ),
                         )
                         .child(

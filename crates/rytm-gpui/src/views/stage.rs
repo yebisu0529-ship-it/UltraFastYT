@@ -12,12 +12,11 @@ use gpui::{
     IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Pixels, ScrollHandle,
     SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, StyledText,
     UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px,
-    rgb, size, svg, uniform_list,
+    rgb, size, svg,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
-    scroll::Scrollbar,
     tooltip::Tooltip,
 };
 use rytm_core::{
@@ -28,7 +27,11 @@ use rytm_core::{
 use crate::{
     WindowAction,
     app::{ControlAction, UltraFastApp},
-    components::{loading, motion, waveform},
+    components::{
+        loading, motion, names,
+        track_menu::{TrackPlace, track_menu_button},
+        waveform,
+    },
     glass::{Surface, glass_bevel, glass_mode, glass_plate},
     i18n::Text,
     icons::{IconName, icon},
@@ -43,12 +46,15 @@ mod chord_chart;
 mod layout;
 mod lyric_rows;
 pub(crate) mod queue_filter;
-mod queue_undo;
+mod queue_panel;
+mod queue_rows;
+pub(crate) mod queue_undo;
+
+pub(crate) use queue_panel::{queue_heading, render_queue_drawer};
 
 use layout::{CompactTrack, HeroDensity, LyricsFit, StagePlan, StageSpace};
 use lyric_rows::{LyricEmphasis, LyricRowMetrics, LyricRowRole, ROW_HOVER_ALPHA};
 
-const TRASH2: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6m3 0V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m-6 4v7m4-7v7"/></svg>"#;
 const CROSSHAIR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>"#;
 const ROTATE_CCW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"#;
 
@@ -651,11 +657,12 @@ fn render_track(
         || store.tr(Text::NothingPlaying).to_owned(),
         |track| track.title.clone(),
     );
-    let artist = track.as_ref().map(|track| track.artist.clone());
+    let artists = track
+        .as_ref()
+        .map(|track| names::artist_names("stage-artists", track, cx));
     let album = track
         .as_ref()
-        .and_then(|track| track.album.clone())
-        .filter(|album| !album.is_empty());
+        .and_then(|track| names::album_name("stage-album", track, cx));
     let transport =
         (app.store.focus_mode || app.store.fullscreen).then(|| inline_transport(app, cx));
     let mode = store.visualizer_mode;
@@ -723,6 +730,9 @@ fn render_track(
                                 .child(title),
                         )
                         .when_some(track, |view, track| {
+                            let more =
+                                track_menu_button("stage-more", &track, TrackPlace::List, app, cx)
+                                    .small();
                             let label = if track.is_liked {
                                 store.t("Unlike track", "高評価を取り消す")
                             } else {
@@ -752,16 +762,17 @@ fn render_track(
                                         );
                                     })),
                             )
+                            .child(more)
                         }),
                 )
-                .when_some(artist, |view, artist| {
+                .when_some(artists, |view, artists| {
                     view.child(
                         div()
+                            .flex()
                             .text_size(px(13.0))
                             .line_height(px(18.0))
                             .text_color(rgb(p.secondary_text))
-                            .truncate()
-                            .child(artist),
+                            .child(artists),
                     )
                 })
                 .when_some(album, |view, album| {
@@ -770,7 +781,7 @@ fn render_track(
                             .mt(px(2.0))
                             .self_start()
                             .max_w_full()
-                            .truncate()
+                            .flex()
                             .rounded_full()
                             .map(|pill| match glass {
                                 Some(mode) => glass_plate(pill, mode, &p, Surface::Card).border_1(),
@@ -4003,10 +4014,7 @@ fn render_lyrics(
                 "曲を再生すると歌詞が表示されます。",
             )
         } else if matches!(content, LyricsContent::Instrumental(_)) {
-            store.t(
-                "This track is instrumental.",
-                "この曲はインストゥルメンタルです。",
-            )
+            store.t("This song has no lyrics.", "歌詞のない曲です。")
         } else {
             store.t(
                 "Lyrics are unavailable for this track.",
@@ -4014,18 +4022,39 @@ fn render_lyrics(
             )
         };
         let repair = content.lacks_lyrics().then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_center()
-                .gap(px(8.0))
-                .children(lyrics_repair_actions(
+            let chart = lyrics_action("stage-lyrics-chart", &p, true, true)
+                .on_click(cx.listener(|app, _, _, cx| {
+                    choose_lyrics_mode(app, LyricsDisplayMode::ChordChart, cx);
+                }))
+                .child(store.t("Show the chords", "コード譜を見る"))
+                .into_any_element();
+            let search = if matches!(content, LyricsContent::Instrumental(_)) {
+                // A song marked by mistake: this takes the mark back and searches again.
+                vec![
+                    lyrics_action("stage-lyrics-retry", &p, false, true)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            set_current_track_instrumental(app, false, cx);
+                        }))
+                        .child(store.t("Search for lyrics", "歌詞を探し直す"))
+                        .into_any_element(),
+                ]
+            } else {
+                lyrics_repair_actions(
                     ["stage-lyrics-retry", "stage-lyrics-mark"],
                     store,
                     &p,
                     content,
                     cx,
-                ))
+                )
+                .into()
+            };
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(8.0))
+                .child(chart)
+                .children(search)
         });
         lines = lines.child(
             div()
@@ -4160,371 +4189,6 @@ fn plain_lyrics(bundle: &LyricsBundle) -> Option<String> {
                 .join("\n");
             (!text.trim().is_empty()).then_some(text)
         })
-}
-
-pub(crate) fn queue_heading(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> AnyElement {
-    let queue = &app.store.playback.queue;
-    let count = queue.items.len();
-    let current = queue.current_index.filter(|&index| index < count);
-    let locate = app.store.t("Show current track", "現在の曲を表示");
-    div()
-        .flex()
-        .when(app.store.queue_open, |el| el.flex_1().mr_2())
-        .when(!app.store.queue_open, |el| el.w_full().flex_none())
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .font_semibold()
-                .child(app.store.t("Queue", "再生キュー")),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_1()
-                .when(count > 0, |el| {
-                    el.child(queue_filter::search_button(app, cx))
-                })
-                .when_some(current, |el, index| {
-                    el.child(
-                        Button::new("queue-locate")
-                            .ghost()
-                            .xsmall()
-                            .compact()
-                            .accessibility_label(locate)
-                            .tooltip(locate)
-                            .child(
-                                svg()
-                                    .data(CROSSHAIR)
-                                    .size(px(12.0))
-                                    .text_color(rgb(active_palette(app).secondary_text)),
-                            )
-                            .child(format!("{} / {count}", index + 1))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                queue_filter::locate(app, index, window, cx);
-                            })),
-                    )
-                })
-                .when(current.is_none(), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(active_palette(app).muted_text))
-                            .child(count.to_string()),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-pub fn render_queue_drawer(
-    app: &mut UltraFastApp,
-    window: &mut Window,
-    cx: &mut Context<UltraFastApp>,
-) -> AnyElement {
-    let p = active_palette(app);
-    let item_count = app.store.playback.queue.items.len();
-    let current = app
-        .store
-        .playback
-        .queue
-        .current_index
-        .filter(|&i| i < item_count);
-    let queue_filter::Frame {
-        bar,
-        hits,
-        selected,
-    } = if item_count == 0 {
-        queue_filter::reset(window, cx);
-        queue_filter::Frame::default()
-    } else {
-        queue_filter::frame(app, window, cx)
-    };
-    if hits.is_none() && app.queue_scroll_target != current {
-        let position = current.and_then(|index| queue_filter::position_of(hits.as_deref(), index));
-        if let Some(position) = position {
-            if app.queue_scroll_target.is_none() {
-                app.queue_scroll
-                    .scroll_to_item_strict(position, gpui::ScrollStrategy::Center);
-            } else {
-                app.queue_scroll
-                    .scroll_to_item(position, gpui::ScrollStrategy::Center);
-            }
-        }
-        app.queue_scroll_target = current;
-    }
-    if item_count == 0 {
-        return div()
-            .id("stage-queue-list")
-            .p_3()
-            .text_sm()
-            .text_color(rgb(p.muted_text))
-            .child(
-                app.store
-                    .t("The queue is empty.", "キューに曲がありません。"),
-            )
-            .into_any_element();
-    }
-    let scroll_handle = app.queue_scroll.clone();
-    let shown = hits.as_ref().map_or(item_count, |hits| hits.len());
-    let index_width = (6.0 * (item_count.ilog10() + 1) as f32).max(17.0);
-    let list = div()
-        .relative()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .child(
-            uniform_list(
-                "stage-queue-virtual",
-                shown,
-                cx.processor(move |app, range: std::ops::Range<usize>, window, cx| {
-                    let p = active_palette(app);
-                    let scale_factor = window.scale_factor();
-                    let queue = &app.store.playback.queue;
-                    let revision = queue.revision;
-                    let next_index =
-                        crate::components::dock::next_queued_index(&app.store.playback);
-                    let filtered = hits.is_some();
-                    queue_filter::rows_in(hits.as_deref(), range)
-                        .into_iter()
-                        .filter_map(|index| {
-                            let track = queue.items.get(index)?;
-                            let current = queue.current_index == Some(index);
-                            let next = !current && next_index == Some(index);
-                            let art = crate::http_client::sized_cover_url(
-                                &track.thumbnail_url,
-                                30.0,
-                                scale_factor,
-                            );
-                            let play_label = format!(
-                                "{} {} · {}",
-                                app.store.tr(Text::Play),
-                                index + 1,
-                                track.title
-                            );
-                            let subtitle = if next {
-                                format!("{} · {}", app.store.t("Next", "次の曲"), track.artist)
-                            } else {
-                                track.artist.clone()
-                            };
-                            let sleeve = match art {
-                                Some(url) => img(url)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element(),
-                                None => crate::components::cover_flow::missing_cover(&track.id),
-                            };
-                            let move_up = app.store.t("Move up", "上へ移動");
-                            let move_down = app.store.t("Move down", "下へ移動");
-                            let remove = app.store.t("Remove from queue", "キューから削除");
-                            let can_move_down = index + 1 < queue.items.len();
-                            Some(
-                                div().h(px(50.0)).pr(px(7.0)).pb_1().child(
-                                    div()
-                                        .flex()
-                                        .size_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_1()
-                                        .p_1()
-                                        .rounded(px(8.0))
-                                        .when(filtered, |row| {
-                                            row.border_1().border_color(rgb(p.accent).alpha(
-                                                if selected == Some(index) { 0.86 } else { 0.0 },
-                                            ))
-                                        })
-                                        .when(current, |row| row.bg(rgb(p.accent).alpha(0.13)))
-                                        .when(!current, |row| {
-                                            row.hover(|s| s.bg(rgb(p.hover).alpha(0.56)))
-                                        })
-                                        .child(
-                                            Button::new(("stage-queue-play", index))
-                                                .ghost()
-                                                .h_auto()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .px_1()
-                                                .py_1()
-                                                .accessibility_label(play_label)
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .text_left()
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .w(px(index_width))
-                                                                .text_right()
-                                                                .text_size(px(10.0))
-                                                                .text_color(rgb(if current {
-                                                                    p.accent
-                                                                } else {
-                                                                    p.muted_text
-                                                                }))
-                                                                .child((index + 1).to_string()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .size(px(30.0))
-                                                                .flex_none()
-                                                                .overflow_hidden()
-                                                                .rounded(px(4.0))
-                                                                .bg(rgb(p.well))
-                                                                .child(sleeve),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .child(
-                                                                    div()
-                                                                        .truncate()
-                                                                        .text_sm()
-                                                                        .text_color(rgb(
-                                                                            if current {
-                                                                                p.accent
-                                                                            } else {
-                                                                                p.foreground
-                                                                            },
-                                                                        ))
-                                                                        .child(track.title.clone()),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .truncate()
-                                                                        .text_xs()
-                                                                        .text_color(rgb(if next {
-                                                                            p.accent
-                                                                        } else {
-                                                                            p.muted_text
-                                                                        }))
-                                                                        .child(subtitle),
-                                                                ),
-                                                        ),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |app, _, window, cx| {
-                                                        app.playback(
-                                                            PlaybackCommand::JumpQueue(index, revision),
-                                                            cx,
-                                                        );
-                                                        if filtered {
-                                                            queue_filter::finish(
-                                                                app,
-                                                                Some(index),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    },
-                                                )),
-                                        )
-                                        .children(
-                                            [
-                                                (
-                                                    index.checked_sub(1),
-                                                    IconName::ChevronUp,
-                                                    move_up,
-                                                ),
-                                                (
-                                                    can_move_down.then_some(index + 1),
-                                                    IconName::ChevronDown,
-                                                    move_down,
-                                                ),
-                                            ]
-                                            .into_iter()
-                                            .filter(|_| !filtered)
-                                            .enumerate()
-                                            .map(
-                                                |(direction, (target, glyph, label))| {
-                                                    Button::new((
-                                                        if direction == 0 {
-                                                            "stage-queue-up"
-                                                        } else {
-                                                            "stage-queue-down"
-                                                        },
-                                                        index,
-                                                    ))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .compact()
-                                                    .icon(glyph)
-                                                    .disabled(target.is_none())
-                                                    .tooltip(label)
-                                                    .accessibility_label(label)
-                                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                                        if let Some(target) = target {
-                                                            app.run_backend(
-                                                                move |backend| async move {
-                                                                    backend
-                                                                        .reorder_queue_at(
-                                                                            index, target, Some(revision),
-                                                                        )
-                                                                        .await
-                                                                },
-                                                                |_, _, _| {},
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }))
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            Button::new(("stage-queue-remove", index))
-                                                .ghost()
-                                                .xsmall()
-                                                .compact()
-                                                .accessibility_label(remove)
-                                                .tooltip(remove)
-                                                .child(
-                                                    svg()
-                                                        .data(TRASH2)
-                                                        .size(px(13.0))
-                                                        .text_color(rgb(p.muted_text)),
-                                                )
-                                                .on_click(cx.listener(move |app, event: &gpui::ClickEvent, window, cx| {
-                                                    if event.click_count() == 1 {
-                                                        queue_undo::remove(app, index, revision, window, cx);
-                                                    }
-                                                })),
-                                        ),
-                                ),
-                            )
-                        })
-                        .collect()
-                }),
-            )
-            .size_full()
-            .track_scroll(&scroll_handle),
-        )
-        .child(Scrollbar::vertical(&scroll_handle).viewport_from_layout());
-    div()
-        .id("stage-queue-list")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .children(bar)
-        .child(if shown == 0 {
-            queue_filter::no_match(app)
-        } else {
-            list.into_any_element()
-        })
-        .into_any_element()
 }
 
 fn timestamp(ms: u64) -> String {

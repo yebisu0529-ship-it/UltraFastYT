@@ -17,7 +17,10 @@ use super::{
 };
 use crate::{
     app::UltraFastApp,
-    components::track_menu::{TrackMenuExt as _, TrackPlace},
+    components::{
+        names::artist_names,
+        track_menu::{TrackMenuExt as _, TrackPlace},
+    },
     i18n::{Locale, Text},
     navigation,
     theme::{mix_accent, theme},
@@ -167,11 +170,9 @@ pub(super) fn page(app: &UltraFastApp, window: &Window, cx: &mut AppCx<'_>) -> D
                         )
                         .when(!track.artist.is_empty(), |text| {
                             text.child(
-                                div()
+                                artist_names(("stats-track-artist", index), track, cx)
                                     .text_xs()
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(track.artist.clone()),
+                                    .text_color(muted),
                             )
                         }),
                 )

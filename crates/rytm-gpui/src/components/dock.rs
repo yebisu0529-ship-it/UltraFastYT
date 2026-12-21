@@ -28,7 +28,11 @@ use self::{
 };
 use crate::{
     app::{ControlAction, Overlay, UltraFastApp},
-    components::{SHORTCUT_CONTEXT, loading, volume, waveform},
+    components::{
+        SHORTCUT_CONTEXT, loading, names,
+        track_menu::{TrackPlace, with_track_menu},
+        volume, waveform,
+    },
     glass::{self, Surface},
     http_client::sized_cover_url,
     i18n::{Locale, Text},
@@ -1232,13 +1236,11 @@ pub fn render(
                         .child(media_title),
                 )
                 .when_some(media_sub, |column, subtitle| {
-                    column.child(
-                        div()
-                            .text_xs()
-                            .text_color(fg_muted)
-                            .truncate()
-                            .child(subtitle),
-                    )
+                    let line = div().flex().min_w_0().text_xs().text_color(fg_muted);
+                    column.child(match &current_track {
+                        Some(track) => line.child(names::artist_names("dock-artists", track, cx)),
+                        None => line.child(div().truncate().child(subtitle)),
+                    })
                 }),
         )
         .child({
@@ -1307,6 +1309,10 @@ pub fn render(
                     .child("V"),
             )
         });
+    let left_zone = match &current_track {
+        Some(track) => with_track_menu(left_zone, track, TrackPlace::List, cx),
+        None => left_zone.into_any_element(),
+    };
 
     // CENTER ZONE: Transport row + Custom GPU Canvas Scrub Bar
     let orb_grad_end = rgb(mix_accent(palette.accent, palette.secondary_accent, 0.35));

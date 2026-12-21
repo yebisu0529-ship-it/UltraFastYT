@@ -27,7 +27,7 @@ const LIST_PAGE: usize = 30;
 
 /// The entry the backend keeps for a hidden song, or `None` when the backend would refuse it
 /// (a local file, for one), so no hide control is offered for that song.
-pub(super) fn hide_target(track: &Track) -> Option<HiddenRecommendation> {
+pub(crate) fn hide_target(track: &Track) -> Option<HiddenRecommendation> {
     HiddenRecommendation {
         id: track.id.clone(),
         title: track.title.clone(),
@@ -80,7 +80,7 @@ pub(super) fn open_hidden_songs(
     app.dispatch(ControlAction::SettingsTab(SettingsTab::Account), window, cx);
 }
 
-fn hide(
+pub(crate) fn hide(
     app: &UltraFastApp,
     target: HiddenRecommendation,
     window: &mut Window,

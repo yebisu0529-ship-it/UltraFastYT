@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Rgba, ScrollHandle, SharedString, Stateful,
+    IntoElement, ObjectFit, ParentElement, Rgba, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
@@ -16,6 +16,7 @@ use crate::{
         SHORTCUT_CONTEXT,
         cover_flow::missing_cover,
         cover_sparks, loading,
+        names::{album_name, artist_names},
         track_menu::{TrackMenuExt as _, TrackPlace},
     },
     glass::{
@@ -40,7 +41,7 @@ use super::{
 pub(crate) mod first_run;
 mod layout;
 mod offscreen;
-pub(in crate::views) mod queueing;
+pub(crate) mod queueing;
 pub(in crate::views) mod session;
 mod shelves;
 
@@ -471,8 +472,27 @@ pub(super) fn over_the_text(actions: Div, group: &'static str, style: SongStyle<
         }))
 }
 
+/// Who made a song and, when `with_length`, how long it is. Every artist is a door to their page.
+fn song_credit(
+    id: impl Into<ElementId>,
+    track: &Track,
+    with_length: bool,
+    cx: &Context<UltraFastApp>,
+) -> Div {
+    let length = Some(format_duration(track.duration_ms)).filter(|l| with_length && !l.is_empty());
+    let credited = !track.artist.trim().is_empty();
+    div()
+        .flex()
+        .min_w_0()
+        .when(credited, |line| line.child(artist_names(id, track, cx)))
+        .when_some(length, |line, length| {
+            let length = if credited { format!(" · {length}") } else { length };
+            line.child(div().flex_none().child(length))
+        })
+}
+
 /// The line under a song's title: what the player will do with the song, then who made it.
-fn song_meta(mark: Option<&'static str>, detail: String, strong: Rgba, quiet: Rgba) -> Div {
+fn song_meta(mark: Option<&'static str>, detail: Div, strong: Rgba, quiet: Rgba) -> Div {
     div()
         .flex()
         .items_center()
@@ -490,12 +510,10 @@ fn song_meta(mark: Option<&'static str>, detail: String, strong: Rgba, quiet: Rg
             )
         })
         .child(
-            div()
+            detail
                 .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(quiet)
-                .child(detail),
+                .overflow_hidden()
+                .text_color(quiet),
         )
 }
 
@@ -529,7 +547,7 @@ fn render_quick_pick_row(
 
     let art = sized_cover_url(&track.thumbnail_url, 40.0, scale);
     let title = track.title.clone();
-    let detail = song_line(&[&track.artist, &format_duration(track.duration_ms)]);
+    let detail = song_credit(("home-qp-artist", idx), &track, true, cx);
     let track = Rc::new(track);
 
     let actions = song_actions("home-qp", idx, &track, style, cx);
@@ -710,7 +728,12 @@ fn render_track_card(
     let art = sized_cover_url(&track.thumbnail_url, width - 2.0 * CARD_PADDING, scale);
     let liked = track.is_liked;
     let title = track.title.clone();
-    let artist = track.artist.trim().to_owned();
+    let credit = song_credit(
+        ElementId::Name(format!("hc-artist-{key}").into()),
+        &track,
+        false,
+        cx,
+    );
     let dur = format_duration(track.duration_ms);
     let hide = recommendations::hide_button(
         ElementId::Name(format!("hc-hide-{key}").into()),
@@ -873,7 +896,7 @@ fn render_track_card(
                 )
                 .child(song_meta(
                     state.standing.mark(locale),
-                    artist,
+                    credit,
                     fg_sec,
                     fg_muted,
                 )),
@@ -1146,10 +1169,7 @@ pub fn render(
     }
     let failed = *load_failed.read(cx);
     let retry = load_failed.downgrade();
-    let scroll = window
-        .use_keyed_state("home-scroll-position", cx, |_, _| ScrollHandle::new())
-        .read(cx)
-        .clone();
+    let scroll = crate::navigation::page_scroll(app);
     // They push the feed down, so they wait while the listener is further down the page.
     if scroll.offset().y > px(-1.0)
         && let Some(personal) = app.store.home_personal_next.take()
@@ -1595,10 +1615,18 @@ pub fn render(
                 };
                 let art = sized_cover_url(&track.thumbnail_url, art_size, scale);
                 let title = track.title.clone();
-                let credit = song_line(&[
-                    &track.artist,
-                    track.album.as_deref().unwrap_or_default(),
-                ]);
+                let credited = !track.artist.trim().is_empty();
+                let album = album_name("home-hero-album", &track, cx);
+                let credit = div()
+                    .flex()
+                    .min_w_0()
+                    .when(credited, |line| {
+                        line.child(artist_names("home-hero-artist", &track, cx))
+                    })
+                    .when(credited && album.is_some(), |line| {
+                        line.child(div().flex_none().child(" · "))
+                    })
+                    .children(album);
                 let play_t = track.clone();
                 let queue_t = track;
                 let badge_text = session.map_or(
@@ -1795,16 +1823,12 @@ pub fn render(
                                         .line_clamp(2)
                                         .child(title),
                                 )
-                                .when(!credit.is_empty(), |text| {
-                                    text.child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .line_height(px(18.0))
-                                            .text_color(fg_sec)
-                                            .truncate()
-                                            .child(credit),
-                                    )
-                                }),
+                                .child(
+                                    credit
+                                        .text_size(px(13.0))
+                                        .line_height(px(18.0))
+                                        .text_color(fg_sec),
+                                ),
                         )
                         .child(
                             div()

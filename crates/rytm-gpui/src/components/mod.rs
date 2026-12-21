@@ -3,6 +3,7 @@ pub(crate) mod cover_sparks;
 pub mod dock;
 pub mod loading;
 pub mod motion;
+pub(crate) mod names;
 pub mod sidebar;
 pub mod titlebar;
 pub mod track_menu;

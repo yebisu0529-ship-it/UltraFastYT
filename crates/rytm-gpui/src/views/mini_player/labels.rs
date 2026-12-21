@@ -105,7 +105,7 @@ pub(super) fn mute_tooltip(locale: Locale, muted: bool) -> String {
 mod tests {
     use super::*;
 
-    const MUSIC_VIEWS: [MusicView; 7] = [
+    const MUSIC_VIEWS: [MusicView; 9] = [
         MusicView::Home,
         MusicView::Explore,
         MusicView::Discover,
@@ -113,6 +113,8 @@ mod tests {
         MusicView::Stage,
         MusicView::Eq,
         MusicView::Search,
+        MusicView::Artist,
+        MusicView::Album,
     ];
     const VIDEO_VIEWS: [YtView; 5] = [
         YtView::Home,

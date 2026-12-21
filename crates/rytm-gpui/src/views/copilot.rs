@@ -774,7 +774,7 @@ fn render_proposal_card(
             let open_label = if playing {
                 app.store.t("Open player", "プレイヤーを開く")
             } else if cloud {
-                app.store.t("Cloud playlists", "クラウドのプレイリスト")
+                app.store.t("YouTube Music playlists", "YouTube Music のプレイリスト")
             } else {
                 app.store.t("Open playlist", "プレイリストを開く")
             };

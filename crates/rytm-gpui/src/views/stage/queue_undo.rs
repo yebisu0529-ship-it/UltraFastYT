@@ -16,7 +16,7 @@ fn stale(app: &mut UltraFastApp) {
     );
 }
 
-pub(super) fn remove(
+pub(crate) fn remove(
     app: &mut UltraFastApp,
     index: usize,
     revision: u64,

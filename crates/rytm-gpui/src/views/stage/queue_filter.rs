@@ -8,7 +8,6 @@
 //! nothing per frame, and a steady frame with a query costs a few comparisons.
 
 use std::{
-    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -24,9 +23,8 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use rytm_core::Track;
-use smallvec::SmallVec;
 
-use super::active_palette;
+use super::{active_palette, queue_panel::rows_of};
 use crate::{
     app::UltraFastApp,
     i18n::Locale,
@@ -471,24 +469,8 @@ impl FilterCore {
     }
 }
 
-/// Queue indexes shown at `range` of the list: the range itself for the whole queue, the hits
-/// at that range while filtering.
-pub(super) fn rows_in(hits: Option<&[u32]>, range: Range<usize>) -> SmallVec<[usize; 32]> {
-    match hits {
-        None => range.collect(),
-        Some(hits) => {
-            let end = range.end.min(hits.len());
-            let start = range.start.min(end);
-            hits[start..end]
-                .iter()
-                .map(|&index| index as usize)
-                .collect()
-        }
-    }
-}
-
-/// Position of queue index `index` in the list: itself for the whole queue, its place among
-/// the hits while filtering, `None` when it is filtered out.
+/// Position of queue index `index` among the songs listed: itself for the whole queue, its place
+/// among the hits while filtering, `None` when it is filtered out.
 pub(super) fn position_of(hits: Option<&[u32]>, index: usize) -> Option<usize> {
     match hits {
         None => Some(index),
@@ -593,9 +575,9 @@ pub(super) fn finish(
     let target = reveal
         .or(queue.current_index)
         .filter(|&index| index < queue.items.len());
-    if let Some(index) = target {
+    if let Some(position) = target.and_then(|index| rows_of(app, None).position_of(index)) {
         app.queue_scroll
-            .scroll_to_item_strict(index, ScrollStrategy::Center);
+            .scroll_to_item_strict(position, ScrollStrategy::Center);
     }
     app.window_focus.focus(window, cx);
     cx.notify();
@@ -629,7 +611,7 @@ pub(super) fn locate(
         .try_global::<QueueFilter>()
         .filter(|filter| filter.active)
         .and_then(|filter| filter.core.current_hits());
-    match position_of(hits.as_deref(), index) {
+    match rows_of(app, hits).position_of(index) {
         Some(position) => {
             app.queue_scroll
                 .scroll_to_item_strict(position, ScrollStrategy::Center);
@@ -801,9 +783,11 @@ pub(super) fn frame(
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
         }
         ScrollIntent::Current => {
-            if let Some(index) = queue.current_index.filter(|&i| i < queue.items.len()) {
+            let current = queue.current_index.filter(|&i| i < queue.items.len());
+            if let Some(position) = current.and_then(|index| rows_of(app, None).position_of(index))
+            {
                 app.queue_scroll
-                    .scroll_to_item_strict(index, ScrollStrategy::Center);
+                    .scroll_to_item_strict(position, ScrollStrategy::Center);
             }
         }
         _ => {}
@@ -1096,25 +1080,14 @@ mod tests {
         ]);
         let hits = find(&items, "same");
         assert_eq!(hits, [0, 2, 3]);
-        assert_eq!(rows_in(Some(&hits[..]), 0..3).as_slice(), [0, 2, 3]);
-        assert_eq!(rows_in(Some(&hits[..]), 1..2).as_slice(), [2]);
         assert_eq!(position_of(Some(&hits[..]), 2), Some(1));
         assert_eq!(position_of(Some(&hits[..]), 1), None);
     }
 
     #[test]
-    fn rows_and_positions_cover_the_whole_queue_without_hits() {
-        assert_eq!(rows_in(None, 3..6).as_slice(), [3, 4, 5]);
+    fn positions_cover_the_whole_queue_without_hits() {
         assert_eq!(position_of(None, 9), Some(9));
-    }
-
-    #[test]
-    fn rows_in_clamps_ranges_past_the_hits() {
-        let hits: [u32; 3] = [4, 8, 15];
-        assert_eq!(rows_in(Some(&hits), 1..10).as_slice(), [8, 15]);
-        assert!(rows_in(Some(&hits), 5..9).is_empty());
-        assert!(rows_in(Some(&[]), 0..3).is_empty());
-        assert_eq!(position_of(Some(&hits), usize::MAX), None);
+        assert_eq!(position_of(Some(&[4, 8, 15]), usize::MAX), None);
     }
 
     #[test]
@@ -1301,7 +1274,7 @@ mod tests {
         core.set_query("zzz");
         let none = core.sync(&items, tick(1)).expect("hits");
         assert!(none.is_empty());
-        assert!(rows_in(Some(&none[..]), 0..5).is_empty());
+        assert_eq!(position_of(Some(&none[..]), 0), None);
     }
 
     #[test]

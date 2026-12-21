@@ -31,6 +31,7 @@ use crate::{
 
 mod listing;
 mod playlists;
+pub(crate) use playlists::update_playlist;
 mod rows;
 mod stats;
 
@@ -762,7 +763,7 @@ pub fn render(
     let filter_label = app
         .store
         .t("Filter liked tracks", "高評価した楽曲を絞り込む");
-    let ui = window.use_keyed_state("library-view", cx, |window, cx| {
+    let ui = crate::navigation::page_state(app, window, cx, |window, cx| {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(filter_label));
         cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
