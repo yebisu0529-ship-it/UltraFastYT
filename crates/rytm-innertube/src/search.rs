@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 use rytm_core::{
-    ArtistCard, MediaSource, MusicSearchResults, MusicSearchTop, MusicShelfPlaylist, Track,
+    ArtistCard, ArtistRef, MediaSource, MusicSearchResults, MusicSearchTop, MusicShelfPlaylist,
+    Track,
 };
 use serde_json::Value;
 
@@ -64,7 +65,24 @@ pub fn parse_search_response(root: &Value) -> MusicSearchResults {
     for item in shelves.into_iter().flat_map(shelf_items) {
         add_result(&mut out, &mut seen, item);
     }
+    if let Some(MusicSearchTop::Artist(artist)) = &out.top {
+        name_the_card_artist(&mut out.tracks, artist);
+    }
     out
+}
+
+/// Songs under an artist's card name no artist in their columns, only in their play label.
+/// One labelled with exactly the card's name is by that artist.
+fn name_the_card_artist(tracks: &mut [Track], artist: &ArtistCard) {
+    for track in tracks {
+        if track.artists.is_empty() && track.artist == artist.name {
+            track.artist_id = Some(artist.id.clone());
+            track.artists = vec![ArtistRef {
+                name: artist.name.clone(),
+                id: Some(artist.id.clone()),
+            }];
+        }
+    }
 }
 
 fn add_result(out: &mut MusicSearchResults, seen: &mut HashSet<String>, item: &Value) {
@@ -236,6 +254,37 @@ mod tests {
         let video = out.tracks.iter().find(|t| t.id == "KDorKy-13ak").unwrap();
         assert_eq!(video.artist, "NFL");
         assert!(out.playlists.is_empty(), "{:?}", out.playlists);
+    }
+
+    #[test]
+    fn songs_under_an_artist_card_get_that_artists_link() {
+        let row = |id: &str, label: &str| {
+            serde_json::json!({ "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": id },
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": id } ] } } },
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                        { "text": "曲" }, { "text": " • " }, { "text": "3:59" } ] } } }
+                ],
+                "overlay": { "musicItemThumbnailOverlayRenderer": { "content": { "musicPlayButtonRenderer": {
+                    "accessibilityPlayData": { "accessibilityData": { "label": label } } } } } }
+            } })
+        };
+        let root = serde_json::json!({ "contents": [ { "musicCardShelfRenderer": {
+            "title": { "runs": [ { "text": "ヨルシカ" } ] },
+            "onTap": { "browseEndpoint": { "browseId": "UCab" } },
+            "contents": [
+                row("aaaaaaaaaaa", "aaaaaaaaaaa - ヨルシカ を再生"),
+                row("bbbbbbbbbbb", "bbbbbbbbbbb - n-buna を再生"),
+            ]
+        } } ] });
+
+        let out = parse_search_response(&root);
+
+        assert_eq!(out.tracks[0].artist_id.as_deref(), Some("UCab"));
+        assert_eq!(out.tracks[0].artists[0].name, "ヨルシカ");
+        assert_eq!(out.tracks[1].artist, "n-buna");
+        assert_eq!(out.tracks[1].artist_id, None);
     }
 
     #[test]
