@@ -12,11 +12,13 @@ use gpui::{
     WeakEntity, Window, anchored, canvas, deferred, div, px,
 };
 use gpui_component::{
-    Sizable as _,
+    Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::Cancel,
     menu::{PopupMenu, PopupMenuItem},
 };
 use rytm_core::{ArtistRef, MediaSource, Playlist, Track};
+use rytm_server::{BackendError, BackendResult, RytmBackend};
 
 use crate::{
     app::UltraFastApp,
@@ -27,20 +29,26 @@ use crate::{
     state::AppStore,
     views::{
         home::queueing::{self, QueueAction},
-        library, recommendations, stage,
+        library, recommendations,
+        stage::{queue_rows::QueuePlace, queue_undo},
     },
 };
 
 /// Where the song is shown. It decides which extra choices the menu offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrackPlace {
+pub(crate) enum TrackPlace {
     List,
     Recommendation,
-    Queue { index: usize },
-    Playlist { id: String },
+    Queue(QueuePlace),
+    /// A playlist of this device. `index` is the song's place in the playlist as it is stored,
+    /// however the list is ordered on screen.
+    Playlist {
+        id: String,
+        index: usize,
+    },
 }
 
-pub trait TrackMenuExt: IntoElement + Sized {
+pub(crate) trait TrackMenuExt: IntoElement + Sized {
     /// Opens the track menu on a right click.
     fn track_menu(
         self,
@@ -104,7 +112,17 @@ pub(crate) fn track_menu_button(
         .icon(icon(IconName::Ellipsis))
         .accessibility_label(name)
         .tooltip(label)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|app, _, window, cx| {
+                cx.stop_propagation();
+                // Whatever Tab reached before would get Space back once the menu closes, instead
+                // of the music. A search field goes on typing.
+                if !window.has_focused_input(cx) {
+                    app.window_focus.focus(window, cx);
+                }
+            }),
+        )
         .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
             cx.stop_propagation();
             open(app, &track, place.clone(), event.position(), window, cx);
@@ -117,7 +135,8 @@ enum Entry {
     Queue(QueueAction),
     Radio,
     AddToPlaylist,
-    Like { liked: bool },
+    /// Likes the song, or takes the like away with `false`.
+    SetLiked(bool),
     Artists(Vec<ArtistRef>),
     Album,
     CopyLink,
@@ -137,7 +156,7 @@ fn entries(track: &Track, place: &TrackPlace, liked: bool) -> Vec<Entry> {
     if on_youtube {
         entries.push(Entry::Radio);
     }
-    entries.extend([Entry::Line, Entry::AddToPlaylist, Entry::Like { liked }]);
+    entries.extend([Entry::Line, Entry::AddToPlaylist, Entry::SetLiked(!liked)]);
 
     let artists = Credit::from(track).doors();
     let has_album = track
@@ -163,7 +182,7 @@ fn entries(track: &Track, place: &TrackPlace, liked: bool) -> Vec<Entry> {
         TrackPlace::Recommendation => {
             recommendations::hide_target(track).map(|_| Entry::HideRecommendation)
         }
-        TrackPlace::Queue { .. } => Some(Entry::RemoveFromQueue),
+        TrackPlace::Queue(_) => Some(Entry::RemoveFromQueue),
         TrackPlace::Playlist { .. } => Some(Entry::RemoveFromPlaylist),
     };
     if let Some(entry) = here {
@@ -182,17 +201,18 @@ pub(crate) fn is_liked(store: &AppStore, track: &Track) -> bool {
     track.is_liked || store.liked.iter().any(|liked| liked.id == track.id)
 }
 
-/// The song a menu was opened on, and the queue it was opened over.
+/// The song a menu was opened on.
 struct Song {
     track: Track,
     place: TrackPlace,
-    revision: u64,
 }
 
 pub(crate) struct OpenMenu {
     menu: Entity<PopupMenu>,
     at: Point<Pixels>,
     back_to: FocusHandle,
+    /// Escape was pressed in a submenu, so only the submenu closes.
+    stays: bool,
     _dismissed: Subscription,
 }
 
@@ -208,7 +228,6 @@ fn open(
     let song = Rc::new(Song {
         track: track.clone(),
         place,
-        revision: app.store.playback.queue.revision,
     });
     let back_to = window
         .focused(cx)
@@ -230,24 +249,36 @@ fn open(
         })
     });
     menu.focus_handle(cx).focus(window, cx);
-    let dismissed = cx.subscribe(&menu, |app, menu, _: &DismissEvent, cx| {
-        if app
-            .track_menu
-            .as_ref()
-            .is_some_and(|open| open.menu == menu)
-        {
+    let dismissed = cx.subscribe_in(&menu, window, |app, menu, _: &DismissEvent, window, cx| {
+        let open = app.track_menu.as_mut().filter(|open| open.menu == *menu);
+        let Some(open) = open else {
+            return;
+        };
+        if std::mem::take(&mut open.stays) {
+            menu.focus_handle(cx).focus(window, cx);
+        } else {
             app.track_menu = None;
-            cx.notify();
         }
+        cx.notify();
     });
     app.track_menu = Some(OpenMenu {
         menu,
         at,
         back_to,
+        stays: false,
         _dismissed: dismissed,
     });
     refresh_playlists(app, maker, lists, choices, window, cx);
     cx.notify();
+}
+
+/// The component library answers Escape in a submenu by dismissing every menu up to the first.
+/// This hears the key before it does and lets the first one stay.
+fn before_escape(app: &mut UltraFastApp, window: &Window, cx: &Context<UltraFastApp>) {
+    if let Some(open) = &mut app.track_menu {
+        let menu = open.menu.focus_handle(cx);
+        open.stays = menu.contains_focused(window, cx) && !menu.is_focused(window);
+    }
 }
 
 fn close(app: &mut UltraFastApp, window: &mut Window, cx: &mut Context<UltraFastApp>) {
@@ -286,12 +317,19 @@ pub(crate) fn layer(app: &UltraFastApp, cx: &Context<UltraFastApp>) -> Option<An
     .inset_0();
     Some(
         deferred(
-            div().absolute().inset_0().child(guard).child(
-                anchored()
-                    .position(open.at)
-                    .snap_to_window_with_margin(px(8.0))
-                    .child(open.menu.clone()),
-            ),
+            div()
+                .absolute()
+                .inset_0()
+                .capture_action(cx.listener(|app, _: &Cancel, window, cx| {
+                    before_escape(app, window, cx);
+                }))
+                .child(guard)
+                .child(
+                    anchored()
+                        .position(open.at)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(open.menu.clone()),
+                ),
         )
         .with_priority(LAYER)
         .into_any_element(),
@@ -451,18 +489,20 @@ impl MenuMaker {
                 IconName::Radio,
                 |app, song, _, cx| start_radio(app, song.track.clone(), cx),
             ),
-            Entry::Like { liked } => self.item(
+            Entry::SetLiked(liked) => self.item(
                 if liked {
-                    self.t("Remove like", "高評価を取り消す")
-                } else {
                     self.t("Like", "高評価")
+                } else {
+                    self.t("Remove like", "高評価を取り消す")
                 },
                 if liked {
-                    IconName::HeartOff
-                } else {
                     IconName::Heart
+                } else {
+                    IconName::HeartOff
                 },
-                |app, song, _, cx| library::toggle_like(app, song.track.clone(), cx),
+                move |app, song, _, cx| {
+                    library::set_liked(app, song.track.clone(), liked, cx);
+                },
             ),
             Entry::Album => self.item(
                 self.t("Go to album", "アルバムを開く"),
@@ -503,8 +543,8 @@ impl MenuMaker {
                 self.t("Remove from queue", "キューから外す"),
                 IconName::ListX,
                 |app, song, window, cx| {
-                    if let TrackPlace::Queue { index } = song.place {
-                        stage::queue_undo::remove(app, index, song.revision, window, cx);
+                    if let TrackPlace::Queue(place) = song.place {
+                        queue_undo::remove(app, place, window, cx);
                     }
                 },
             ),
@@ -512,8 +552,8 @@ impl MenuMaker {
                 self.t("Remove from playlist", "プレイリストから外す"),
                 IconName::ListX,
                 |app, song, _, cx| {
-                    if let TrackPlace::Playlist { id } = &song.place {
-                        remove_from_playlist(app, id.clone(), song.track.id.clone(), cx);
+                    if let TrackPlace::Playlist { id, index } = &song.place {
+                        remove_from_playlist(app, id.clone(), *index, song.track.id.clone(), cx);
                     }
                 },
             ),
@@ -574,35 +614,32 @@ fn queue_song(
     cx: &mut Context<UltraFastApp>,
 ) {
     let queue = &app.store.playback.queue;
-    let slot = match (&song.place, action) {
-        (TrackPlace::Queue { index }, QueueAction::PlayNext) if !queue.shuffle => {
-            slot_after_current(*index, queue.current_index)
+    let waiting = match song.place {
+        TrackPlace::Queue(place) if action == QueueAction::PlayNext && !queue.shuffle => {
+            index_after_current(place.index(), queue.current_index).map(|to| (place, to))
         }
         _ => None,
     };
-    let (Some((from, to)), revision) = (slot, song.revision) else {
+    let Some((place, to)) = waiting else {
         queue_track(app, song.track.clone(), action, cx);
         return;
     };
     let title = song.track.title.clone();
     app.run_backend(
-        move |backend| async move { backend.reorder_queue_at(from, to, Some(revision)).await },
+        move |backend| async move { place.move_to(to, &*backend).await },
         move |app, queue, _| queueing::confirm(&mut app.store, action, queue, &title),
         cx,
     );
 }
 
 /// Where a waiting song goes to play next. `None` for the song that plays now.
-fn slot_after_current(index: usize, current: Option<usize>) -> Option<(usize, usize)> {
+fn index_after_current(index: usize, current: Option<usize>) -> Option<usize> {
     let current = current.filter(|&current| current != index)?;
-    Some((
-        index,
-        if index > current {
-            current + 1
-        } else {
-            current
-        },
-    ))
+    Some(if index > current {
+        current + 1
+    } else {
+        current
+    })
 }
 
 /// Plays the song now and lets similar music follow it.
@@ -653,21 +690,50 @@ fn add_to_playlist(
 fn remove_from_playlist(
     app: &UltraFastApp,
     playlist: String,
+    index: usize,
     track: String,
     cx: &mut Context<UltraFastApp>,
 ) {
     app.run_backend(
-        move |backend| async move { backend.remove_playlist_track(playlist, track, None).await },
-        |app, playlist, _| {
-            let message = match app.store.locale {
-                Locale::En => format!("Removed from {}", playlist.name),
-                Locale::Ja => format!("「{}」から外しました", playlist.name),
+        move |backend| async move { take_out(&*backend, playlist, index, track).await },
+        |app, (playlist, removed), _| {
+            let (level, message) = if removed {
+                let message = match app.store.locale {
+                    Locale::En => format!("Removed from {}", playlist.name),
+                    Locale::Ja => format!("「{}」から外しました", playlist.name),
+                };
+                ("success", message)
+            } else {
+                let message = app.store.t(
+                    "The playlist has changed. Please try again.",
+                    "プレイリストが変わりました。もう一度お試しください。",
+                );
+                ("info", message.to_owned())
             };
             library::update_playlist(app, playlist);
-            app.store.toast("success", message);
+            app.store.toast(level, message);
         },
         cx,
     );
+}
+
+/// Takes the song at `index` out of a playlist. The answer is the playlist as it is now, and
+/// whether the song was still there to be taken out.
+async fn take_out(
+    backend: &dyn RytmBackend,
+    playlist: String,
+    index: usize,
+    track: String,
+) -> BackendResult<(Playlist, bool)> {
+    let answer = backend
+        .remove_playlist_track(playlist.clone(), track, Some(index))
+        .await;
+    match answer {
+        Err(BackendError::BadRequest(reason)) if reason == "playlist_changed" => {
+            Ok((backend.music_playlist(playlist).await?, false))
+        }
+        answer => answer.map(|playlist| (playlist, true)),
+    }
 }
 
 type OpenAt = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
@@ -740,6 +806,8 @@ impl Element for MenuTarget {
 
 #[cfg(test)]
 mod tests {
+    use rytm_core::QueueState;
+
     use super::*;
     use crate::state::tests::test_store;
 
@@ -762,13 +830,17 @@ mod tests {
             .collect()
     }
 
+    fn queued(index: usize) -> TrackPlace {
+        TrackPlace::Queue(QueuePlace::new(&QueueState::default(), index))
+    }
+
     fn common() -> Vec<Entry> {
         vec![
             Entry::Queue(QueueAction::PlayNext),
             Entry::Queue(QueueAction::AddToEnd),
             Entry::Radio,
             Entry::AddToPlaylist,
-            Entry::Like { liked: false },
+            Entry::SetLiked(true),
             Entry::Artists(vec![ArtistRef {
                 name: "ヨルシカ".into(),
                 id: Some("UCa".into()),
@@ -783,9 +855,12 @@ mod tests {
         for (place, own) in [
             (TrackPlace::List, None),
             (TrackPlace::Recommendation, Some(Entry::HideRecommendation)),
-            (TrackPlace::Queue { index: 3 }, Some(Entry::RemoveFromQueue)),
+            (queued(3), Some(Entry::RemoveFromQueue)),
             (
-                TrackPlace::Playlist { id: "mix".into() },
+                TrackPlace::Playlist {
+                    id: "mix".into(),
+                    index: 3,
+                },
                 Some(Entry::RemoveFromPlaylist),
             ),
         ] {
@@ -815,12 +890,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            offered(&file, TrackPlace::Queue { index: 0 }),
+            offered(&file, queued(0)),
             [
                 Entry::Queue(QueueAction::PlayNext),
                 Entry::Queue(QueueAction::AddToEnd),
                 Entry::AddToPlaylist,
-                Entry::Like { liked: false },
+                Entry::SetLiked(true),
                 Entry::RemoveFromQueue,
             ]
         );
@@ -830,7 +905,7 @@ mod tests {
     #[test]
     fn lines_only_separate_groups_that_are_there() {
         for track in [song(), Track::default()] {
-            for place in [TrackPlace::List, TrackPlace::Queue { index: 0 }] {
+            for place in [TrackPlace::List, queued(0)] {
                 let entries = entries(&track, &place, true);
                 assert_ne!(entries.first(), Some(&Entry::Line));
                 assert_ne!(entries.last(), Some(&Entry::Line));
@@ -847,9 +922,12 @@ mod tests {
     fn the_like_entry_knows_a_song_liked_anywhere_and_a_like_reaches_every_copy() {
         let (_rt, mut store) = test_store();
         let track = song();
-        assert!(!is_liked(&store, &track));
+        let offers = |store: &AppStore, entry: Entry| {
+            entries(&track, &TrackPlace::List, is_liked(store, &track)).contains(&entry)
+        };
+        assert!(offers(&store, Entry::SetLiked(true)));
         store.liked.push(track.clone());
-        assert!(is_liked(&store, &track));
+        assert!(offers(&store, Entry::SetLiked(false)));
 
         store.playback.current_track = Some(track.clone());
         store.playback.queue.items = vec![track.clone(), Track::default(), track.clone()];
@@ -870,21 +948,61 @@ mod tests {
 
     #[test]
     fn a_waiting_song_moves_right_behind_the_current_one() {
-        assert_eq!(slot_after_current(5, Some(1)), Some((5, 2)));
-        assert_eq!(slot_after_current(0, Some(3)), Some((0, 3)));
-        assert_eq!(slot_after_current(2, Some(2)), None);
-        assert_eq!(slot_after_current(2, None), None);
+        assert_eq!(index_after_current(2, Some(2)), None);
+        assert_eq!(index_after_current(2, None), None);
 
-        let order = |from: usize, to: usize| {
+        let order = |from: usize| {
             let mut songs = vec!["a", "b", "now", "c", "d"];
+            let to = index_after_current(from, Some(2)).unwrap();
             let song = songs.remove(from);
             songs.insert(to, song);
             songs
         };
-        let (from, to) = slot_after_current(4, Some(2)).unwrap();
-        assert_eq!(order(from, to), ["a", "b", "now", "d", "c"]);
-        let (from, to) = slot_after_current(0, Some(2)).unwrap();
-        assert_eq!(order(from, to), ["b", "now", "a", "c", "d"]);
+        assert_eq!(order(4), ["a", "b", "now", "d", "c"]);
+        assert_eq!(order(0), ["b", "now", "a", "c", "d"]);
+    }
+
+    fn ids(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().map(|track| track.id.as_str()).collect()
+    }
+
+    fn copies(ids: &[&str]) -> Vec<Track> {
+        let copy = |id: &&str| Track {
+            id: (*id).into(),
+            ..song()
+        };
+        ids.iter().map(copy).collect()
+    }
+
+    #[test]
+    fn only_the_chosen_copy_of_a_song_leaves_a_playlist() {
+        let (runtime, store) = test_store();
+        let backend = store.server_state.backend.clone();
+        runtime.block_on(async {
+            let songs = copies(&["a", "b", "a"]);
+            let made = backend.create_playlist("Mix".into(), None, songs);
+            let id = made.await.unwrap().id;
+            let (list, removed) = take_out(&*backend, id, 2, "a".into()).await.unwrap();
+            assert!(removed);
+            assert_eq!(ids(&list.tracks), ["a", "b"]);
+        });
+    }
+
+    #[test]
+    fn a_playlist_changed_elsewhere_keeps_its_songs_and_is_read_again() {
+        let (runtime, store) = test_store();
+        let backend = store.server_state.backend.clone();
+        runtime.block_on(async {
+            let songs = copies(&["a", "b", "a", "c"]);
+            let made = backend.create_playlist("Mix".into(), None, songs);
+            let id = made.await.unwrap().id;
+            let elsewhere = backend.remove_playlist_track(id.clone(), "b".into(), None);
+            elsewhere.await.unwrap();
+            // On screen "a" is still the third song. By now "c" is.
+            let (list, removed) = take_out(&*backend, id, 2, "a".into()).await.unwrap();
+            assert!(!removed);
+            assert_eq!(ids(&list.tracks), ["a", "a", "c"]);
+        });
     }
 
     #[test]

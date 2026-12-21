@@ -1,9 +1,9 @@
 //! The first start. The app looks at the PC by itself and sets the sound, and Home says what it
-//! did. Exclusive output is the one thing it asks about first, because it silences other apps.
+//! did. Exclusive output is the one thing it only asks about, because it silences other apps.
 
 use gpui::{
-    Context, Div, FontWeight, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder as _,
-    px, rgb,
+    Context, Div, FontWeight, IntoElement, ParentElement, Styled, Window, div,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Sizable as _,
@@ -12,7 +12,7 @@ use gpui_component::{
 use rytm_core::{
     AppConfig, ApplyHardwareSetupRequest, AudioOptimizationProfile, GlassMode, HardwareDiagnosis,
 };
-use rytm_server::{BackendResult, RytmBackend};
+use rytm_server::{BackendError, BackendResult, RytmBackend};
 
 use crate::{
     app::{ControlAction, UltraFastApp},
@@ -31,11 +31,9 @@ enum Plan {
     Done,
     /// The listener already changed how the app sounds. That stays, without a word.
     KeepOwnSound,
-    /// Shared output surprises nobody.
-    Apply(AudioOptimizationProfile),
-    Ask {
-        device: String,
-    },
+    /// Shared output surprises nobody, so it is set at once. The card says so, or asks whether
+    /// a DAC may have more.
+    Set(SoundCard),
 }
 
 impl Plan {
@@ -50,35 +48,38 @@ impl Plan {
             diagnosis.recommended_audio_profile,
             &diagnosis.active_audio_device,
         ) {
-            (AudioOptimizationProfile::BitPerfect, Some(device)) => Self::Ask {
-                device: if diagnosis.os == "windows" {
+            (AudioOptimizationProfile::BitPerfect, Some(device)) => Self::Set(SoundCard::Offer {
+                id: device.id.clone(),
+                name: if diagnosis.os == "windows" {
                     adapter_name(&device.name).to_owned()
                 } else {
                     device.name.clone()
                 },
-            },
+            }),
             (AudioOptimizationProfile::BitPerfect, None) => {
-                Self::Apply(AudioOptimizationProfile::StudioBalanced)
+                Self::Set(SoundCard::Tuned(AudioOptimizationProfile::StudioBalanced))
             }
-            (shared, _) => Self::Apply(shared),
+            (shared, _) => Self::Set(SoundCard::Tuned(shared)),
         }
     }
 
-    /// What is saved at once. A question saves nothing, so it returns at the next start until it
-    /// is answered.
+    /// What is saved at once. It always finishes the setup, so nothing here returns at the next
+    /// start.
     fn request(&self) -> Option<ApplyHardwareSetupRequest> {
         match self {
-            Self::Done | Self::Ask { .. } => None,
+            Self::Done => None,
             Self::KeepOwnSound => Some(dismiss_request()),
-            Self::Apply(profile) => Some(sound_only(*profile)),
+            Self::Set(SoundCard::Tuned(profile)) => Some(sound_only(*profile)),
+            Self::Set(SoundCard::Offer { .. }) => {
+                Some(sound_only(AudioOptimizationProfile::StudioBalanced))
+            }
         }
     }
 
     fn card(self) -> Option<SoundCard> {
         match self {
             Self::Done | Self::KeepOwnSound => None,
-            Self::Apply(profile) => Some(SoundCard::Tuned(profile)),
-            Self::Ask { device } => Some(SoundCard::Offer { device }),
+            Self::Set(card) => Some(card),
         }
     }
 }
@@ -100,6 +101,14 @@ fn sound_only(profile: AudioOptimizationProfile) -> ApplyHardwareSetupRequest {
     }
 }
 
+/// The original sound for one output, and for no other that may be active by then.
+fn exclusive_on(id: &str) -> ApplyHardwareSetupRequest {
+    ApplyHardwareSetupRequest {
+        for_device: Some(id.to_owned()),
+        ..sound_only(AudioOptimizationProfile::BitPerfect)
+    }
+}
+
 /// Windows names an output "Speakers (FiiO K7)". The part in brackets is the device.
 fn adapter_name(output: &str) -> &str {
     output
@@ -114,15 +123,19 @@ fn adapter_name(output: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SoundCard {
     Tuned(AudioOptimizationProfile),
-    Offer { device: String },
+    /// Asks about the output with this ID, and stands only while that one is active.
+    Offer {
+        id: String,
+        name: String,
+    },
 }
 
 impl SoundCard {
-    /// The full dialog can finish or change the setup while the card is up.
-    fn still_holds(&self, config: &AppConfig) -> bool {
+    /// Settings can change the sound, and the PC its output, while the card is up.
+    fn still_holds(&self, config: &AppConfig, active_output: &str) -> bool {
         match self {
             Self::Tuned(profile) => config.audio_profile == Some(*profile),
-            Self::Offer { .. } => !config.hardware_setup_completed,
+            Self::Offer { id, .. } => id == active_output && !config.wasapi_exclusive,
         }
     }
 
@@ -147,13 +160,13 @@ impl SoundCard {
                     Locale::Ja => format!("この PC に合わせて音を整えました。{suits}"),
                 }
             }
-            Self::Offer { device } => match locale {
+            Self::Offer { name, .. } => match locale {
                 Locale::En => format!(
-                    "{device} can play the original sound as it is. Other apps stay silent while music plays."
+                    "{name} can play the original sound as it is. Other apps stay silent while music plays. You can change this in Settings later."
                 ),
-                Locale::Ja => {
-                    format!("{device} で原音のまま聴けます。再生中はほかのアプリの音が鳴りません。")
-                }
+                Locale::Ja => format!(
+                    "{name} で原音のまま聴けます。再生中はほかのアプリの音が鳴りません。あとから設定で変えられます。"
+                ),
             },
         }
     }
@@ -197,31 +210,71 @@ pub(crate) fn begin(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
     .detach();
 }
 
-fn answer(app: &mut UltraFastApp, use_exclusive: bool, cx: &mut Context<UltraFastApp>) {
-    let offer = app.store.sound_card.take();
-    let request = if use_exclusive {
-        sound_only(AudioOptimizationProfile::BitPerfect)
-    } else {
-        dismiss_request()
-    };
-    let confirmed = app.store.t(
-        "Playing the original sound. You can change this in Settings, under Audio & output.",
-        "原音のまま再生します。設定の「音声と出力」でいつでも戻せます。",
-    );
-    app.run_backend_with_err(
-        move |backend| async move {
-            let _guard = CONFIG_WRITE.lock().await;
-            backend.apply_hardware_setup(request).await
+/// Asks which output is active whenever that may have changed, as long as the card asks about
+/// one of them.
+pub(super) fn follow_output(
+    app: &UltraFastApp,
+    window: &mut Window,
+    cx: &mut Context<UltraFastApp>,
+) {
+    if !matches!(app.store.sound_card, Some(SoundCard::Offer { .. })) {
+        return;
+    }
+    let revision = app.store.playback.output_revision;
+    let asked = window.use_keyed_state("home-output-revision", cx, |_, _| None);
+    if *asked.read(cx) == Some(revision) {
+        return;
+    }
+    asked.update(cx, |asked, _| *asked = Some(revision));
+    app.run_backend(
+        |backend| async move { backend.audio_devices().await },
+        move |app, output, _| {
+            if app.store.playback.output_revision == revision {
+                app.store.audio_output = output;
+            }
         },
-        move |app, config, cx| {
-            app.apply_config(config, cx);
-            if use_exclusive {
-                app.store.toast("success", confirmed);
+        cx,
+    );
+}
+
+/// Takes a yes to the output with this ID. The answer is `None` when another one is active by
+/// now, and then everything stays as it was.
+async fn consent(backend: &dyn RytmBackend, id: &str) -> BackendResult<Option<AppConfig>> {
+    let _guard = CONFIG_WRITE.lock().await;
+    match backend.apply_hardware_setup(exclusive_on(id)).await {
+        Err(BackendError::BadRequest(reason)) if reason == "output_changed" => Ok(None),
+        answer => answer.map(Some),
+    }
+}
+
+fn accept(app: &mut UltraFastApp, id: String, cx: &mut Context<UltraFastApp>) {
+    let offer = app.store.sound_card.take();
+    app.run_backend_with_err(
+        move |backend| async move { consent(&*backend, &id).await },
+        |app, config, cx| {
+            if let Some(config) = config {
+                app.apply_config(config, cx);
+                let message = app.store.t(
+                    "Playing the original sound. You can change this in Settings, under Audio & output.",
+                    "原音のまま再生します。設定の「音声と出力」でいつでも戻せます。",
+                );
+                app.store.toast("success", message);
+            } else {
+                let message = app.store.t(
+                    "The output has changed, so nothing was changed.",
+                    "出力先が変わったため、設定は変えていません。",
+                );
+                app.store.toast("info", message);
             }
         },
         move |app, _| app.store.sound_card = offer,
         cx,
     );
+    cx.notify();
+}
+
+fn close(app: &mut UltraFastApp, cx: &mut Context<UltraFastApp>) {
+    app.store.sound_card = None;
     cx.notify();
 }
 
@@ -235,7 +288,7 @@ pub(super) fn card(
     let card = store
         .sound_card
         .as_ref()
-        .filter(|card| card.still_holds(&store.config))?;
+        .filter(|card| card.still_holds(&store.config, &store.audio_output.active_device))?;
     let choices = match card {
         SoundCard::Tuned(_) => [
             Button::new("home-sound-settings")
@@ -247,20 +300,20 @@ pub(super) fn card(
             Button::new("home-sound-close")
                 .ghost()
                 .label(store.t("Close", "閉じる"))
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.store.sound_card = None;
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|app, _, _, cx| close(app, cx))),
         ],
-        SoundCard::Offer { .. } => [
-            Button::new("home-sound-use")
-                .primary()
-                .label(store.t("Use it", "使う"))
-                .on_click(cx.listener(|app, _, _, cx| answer(app, true, cx))),
-            Button::new("home-sound-decline")
-                .label(store.t("Don't use it", "使わない"))
-                .on_click(cx.listener(|app, _, _, cx| answer(app, false, cx))),
-        ],
+        SoundCard::Offer { id, .. } => {
+            let id = id.clone();
+            [
+                Button::new("home-sound-use")
+                    .primary()
+                    .label(store.t("Use it", "使う"))
+                    .on_click(cx.listener(move |app, _, _, cx| accept(app, id.clone(), cx))),
+                Button::new("home-sound-decline")
+                    .label(store.t("Don't use it", "使わない"))
+                    .on_click(cx.listener(|app, _, _, cx| close(app, cx))),
+            ]
+        }
     };
     Some(
         div()
@@ -365,7 +418,7 @@ mod tests {
             let before = config.clone();
 
             let plan = Plan::for_pc(&config, &pc);
-            assert_eq!(plan, Plan::Apply(profile));
+            assert_eq!(plan, Plan::Set(SoundCard::Tuned(profile)));
             plan.request().unwrap().apply_to(&mut config);
             assert_eq!(config.audio_profile, Some(profile));
             assert!(config.hardware_setup_completed && !config.wasapi_exclusive);
@@ -373,29 +426,69 @@ mod tests {
             assert_eq!(config.audio_output_device, before.audio_output_device);
 
             let card = plan.card().unwrap();
-            assert!(card.still_holds(&config));
+            assert!(card.still_holds(&config, "out"));
             config.audio_profile = Some(AudioOptimizationProfile::BitPerfect);
-            assert!(!card.still_holds(&config), "the dialog chose another sound");
+            assert!(
+                !card.still_holds(&config, "out"),
+                "the dialog chose another sound"
+            );
         }
     }
 
     #[test]
-    fn a_dac_is_asked_about_by_name_and_nothing_is_saved_before_the_answer() {
-        let config = AppConfig::default();
+    fn a_dac_gets_the_ordinary_sound_at_once_and_the_question_leaves_nothing_open() {
+        let mut config = AppConfig::default();
         let plan = Plan::for_pc(&config, &dac());
-        assert_eq!(plan.request(), None);
-        let card = plan.card().unwrap();
-        assert!(card.text(Locale::Ja).starts_with("FiiO K7 で"));
-        assert!(card.still_holds(&config));
+        plan.request().unwrap().apply_to(&mut config);
+        assert!(config.hardware_setup_completed && !config.wasapi_exclusive);
+        assert_eq!(
+            config.audio_profile,
+            Some(AudioOptimizationProfile::StudioBalanced)
+        );
+        assert_eq!(Plan::for_pc(&config, &dac()), Plan::Done);
 
-        let mut used = config.clone();
-        sound_only(AudioOptimizationProfile::BitPerfect).apply_to(&mut used);
+        let card = plan.card().unwrap();
+        assert!(card.still_holds(&config, "out"));
+        assert_eq!(
+            card.text(Locale::Ja),
+            "FiiO K7 で原音のまま聴けます。再生中はほかのアプリの音が鳴りません。\
+             あとから設定で変えられます。"
+        );
+        assert_eq!(
+            card.text(Locale::En),
+            "FiiO K7 can play the original sound as it is. Other apps stay silent while music \
+             plays. You can change this in Settings later."
+        );
+    }
+
+    #[test]
+    fn the_question_stands_only_while_its_output_is_active_and_not_exclusive_already() {
+        let mut config = AppConfig::default();
+        let card = Plan::for_pc(&config, &dac()).card().unwrap();
+        assert!(card.still_holds(&config, "out"));
+        for elsewhere in ["speakers", "Headless Clock"] {
+            assert!(!card.still_holds(&config, elsewhere), "{elsewhere}");
+        }
+        config.wasapi_exclusive = true;
+        assert!(!card.still_holds(&config, "out"), "nothing is left to ask");
+    }
+
+    #[test]
+    fn a_yes_turns_exclusive_output_on_for_the_output_it_named_and_for_no_other() {
+        let (runtime, store) = test_store();
+        let answers = store.spawn_backend(|backend| async move {
+            // The mock PC plays through a DAC with the ID "wasapi-dac".
+            let before = backend.get_config().await?;
+            let elsewhere = consent(&*backend, "speakers").await?;
+            let after = backend.get_config().await?;
+            let here = consent(&*backend, "wasapi-dac").await?;
+            BackendResult::Ok((before, elsewhere, after, here))
+        });
+        let (before, elsewhere, after, here) = runtime.block_on(answers).unwrap().unwrap();
+        assert_eq!(elsewhere, None);
+        assert_eq!(after, before);
+        let used = here.unwrap();
         assert!(used.wasapi_exclusive && used.hardware_setup_completed);
-        let mut declined = config.clone();
-        dismiss_request().apply_to(&mut declined);
-        assert!(!card.still_holds(&used) && !card.still_holds(&declined));
-        declined.hardware_setup_completed = false;
-        assert_eq!(declined, config);
     }
 
     #[test]
@@ -424,29 +517,30 @@ mod tests {
     }
 
     #[test]
-    fn a_question_returns_until_it_is_answered_and_a_tuned_sound_ends_the_setup() {
+    fn the_first_start_finishes_the_setup_whatever_it_finds_and_the_next_one_is_silent() {
         let (runtime, store) = test_store();
         let starts = store.spawn_backend(|backend| async move {
             let mut config = backend.get_config().await?;
             config.hardware_setup_completed = false;
             backend.update_config(config.clone()).await?;
             // The mock PC plays through a DAC.
-            let asked = [settle(&*backend).await?, settle(&*backend).await?];
+            let dac = [settle(&*backend).await?, settle(&*backend).await?];
 
             config.bluetooth_music_mode = false;
             backend.update_config(config).await?;
-            let tuned = settle(&*backend).await?;
-            BackendResult::Ok((asked, tuned, settle(&*backend).await?))
+            let tuned = [settle(&*backend).await?, settle(&*backend).await?];
+            BackendResult::Ok((dac, tuned))
         });
-        let (asked, tuned, later) = runtime.block_on(starts).unwrap().unwrap();
-        for (plan, saved) in asked {
-            assert!(matches!(plan, Plan::Ask { .. }), "{plan:?}");
-            assert_eq!(saved, None);
-        }
+        let ([asked, later], [tuned, later_too]) = runtime.block_on(starts).unwrap().unwrap();
+        assert!(matches!(asked.0.card(), Some(SoundCard::Offer { .. })));
+        let saved = asked.1.unwrap();
+        assert!(saved.hardware_setup_completed && !saved.wasapi_exclusive);
+        assert_eq!(later, (Plan::Done, None));
+
         assert_eq!(tuned.0, Plan::KeepOwnSound);
         let saved = tuned.1.unwrap();
         assert!(saved.hardware_setup_completed && !saved.bluetooth_music_mode);
-        assert_eq!(later, (Plan::Done, None));
+        assert_eq!(later_too, (Plan::Done, None));
     }
 
     #[test]

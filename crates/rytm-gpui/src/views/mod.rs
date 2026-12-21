@@ -6,6 +6,7 @@ pub mod copilot;
 pub mod discover;
 pub mod eq;
 pub mod explore;
+mod facts;
 pub mod hardware_setup;
 pub mod home;
 pub(super) mod kinetic_pv;

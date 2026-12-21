@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ObjectFit,
+    AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, MouseButton, ObjectFit,
     ParentElement, ScrollStrategy, Styled, StyledImage, Window, div, img, px, rgb, svg,
     uniform_list,
 };
@@ -18,7 +18,7 @@ use rytm_core::{RepeatMode, Track};
 
 use super::{
     CROSSHAIR, active_palette, queue_filter,
-    queue_rows::{Line, QueueRows},
+    queue_rows::{Line, QueuePlace, QueueRows},
     queue_undo,
 };
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
     glass::{self, Surface},
     i18n::Text,
     icons::{IconName, icon},
-    state::{AppStore, PlaybackCommand},
+    state::AppStore,
     theme::RytmThemePalette,
 };
 
@@ -266,6 +266,9 @@ pub(crate) fn render_queue_drawer(
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .pt_1()
+                .border_t_1()
+                .border_color(rgb(p.border))
                 .child(list)
                 .child(Scrollbar::vertical(&scroll_handle).viewport_from_layout()),
         )
@@ -316,9 +319,10 @@ fn song_row(
     let queue = &app.store.playback.queue;
     let track = queue.items.get(index)?;
     let current = queue.current_index == Some(index);
+    let place = QueuePlace::new(queue, index);
     let song = Song {
         track,
-        index,
+        place,
         current,
         next: !current && next == Some(index),
     };
@@ -346,11 +350,11 @@ fn song_row(
             row.hover(|s| s.bg(rgb(p.hover).alpha(0.56)))
         })
         .child(play_button(app, song, look, window.scale_factor(), cx))
-        .child(row_actions(app, &p, index, filtered, cx))
+        .child(row_actions(app, &p, place, filtered, cx))
         .child(track_menu_button(
             ("stage-queue-more", index),
             track,
-            TrackPlace::Queue { index },
+            TrackPlace::Queue(place),
             app,
             cx,
         ));
@@ -359,14 +363,14 @@ fn song_row(
             .h(px(ROW_HEIGHT))
             .pr(px(7.0))
             .pb_1()
-            .child(with_track_menu(row, track, TrackPlace::Queue { index }, cx))
+            .child(with_track_menu(row, track, TrackPlace::Queue(place), cx))
             .into_any_element(),
     )
 }
 
 struct Song<'a> {
     track: &'a Track,
-    index: usize,
+    place: QueuePlace,
     current: bool,
     next: bool,
 }
@@ -381,12 +385,12 @@ fn play_button(
 ) -> Button {
     let Song {
         track,
-        index,
+        place,
         current,
         next,
     } = song;
+    let index = place.index();
     let p = active_palette(app);
-    let revision = app.store.playback.queue.revision;
     let filtered = look.filtered;
     let label = format!(
         "{} {} · {}",
@@ -468,7 +472,7 @@ fn play_button(
                 ),
         )
         .on_click(cx.listener(move |app, _, window, cx| {
-            app.playback(PlaybackCommand::JumpQueue(index, revision), cx);
+            app.playback(place.jump(), cx);
             if filtered {
                 queue_filter::finish(app, Some(index), window, cx);
             }
@@ -480,13 +484,13 @@ fn play_button(
 fn row_actions(
     app: &UltraFastApp,
     p: &RytmThemePalette,
-    index: usize,
+    place: QueuePlace,
     filtered: bool,
     cx: &Context<UltraFastApp>,
 ) -> Div {
     let store = &app.store;
     let queue = &store.playback.queue;
-    let revision = queue.revision;
+    let index = place.index();
     let mode = store.config.glass_mode;
     let backing = if mode.is_glass() {
         glass::surface(p, mode, Surface::Overlay)
@@ -527,11 +531,7 @@ fn row_actions(
             .on_click(cx.listener(move |app, _, _, cx| {
                 if let Some(target) = target {
                     app.run_backend(
-                        move |backend| async move {
-                            backend
-                                .reorder_queue_at(index, target, Some(revision))
-                                .await
-                        },
+                        move |backend| async move { place.move_to(target, &*backend).await },
                         |_, _, _| {},
                         cx,
                     );
@@ -552,6 +552,8 @@ fn row_actions(
                 .items_center()
                 .rounded(px(6.0))
                 .group_hover(HOVER, move |bar| bar.bg(backing))
+                // The play button lies underneath and would hear the same press.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(moves)
                 .child(
                     shown_when_needed(Button::new(("stage-queue-remove", index)))
@@ -565,7 +567,7 @@ fn row_actions(
                         )
                         .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
                             if event.click_count() == 1 {
-                                queue_undo::remove(app, index, revision, window, cx);
+                                queue_undo::remove(app, place, window, cx);
                             }
                         })),
                 ),

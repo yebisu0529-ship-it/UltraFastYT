@@ -27,6 +27,8 @@ use crate::{
 };
 
 use super::{
+    catalog,
+    explore::play_mix,
     home::{SongStyle, activate, over_the_text, song_actions},
     recommendations,
 };
@@ -48,7 +50,8 @@ const MOODS: &[(Option<&str>, &str, &str)] = &[
     (Some("energy"), "Energy", "エナジー"),
 ];
 
-fn mood_name(key: &str, locale: Locale) -> Option<&'static str> {
+/// A mood in words. `None` for a key that names no mood, such as "all".
+pub(super) fn mood_name(key: &str, locale: Locale) -> Option<&'static str> {
     MOODS
         .iter()
         .find(|(mood, ..)| *mood == Some(key))
@@ -185,35 +188,6 @@ fn finish_discover(
         }
     }
     false
-}
-
-fn play_mix(app: &UltraFastApp, mix: PopularMix, cx: &mut Context<UltraFastApp>) {
-    app.run_backend(
-        move |backend| async move {
-            let tracks = if !mix.tracks.is_empty() {
-                mix.tracks
-            } else {
-                backend.music_playlist(mix.id).await?.tracks
-            };
-            if tracks.is_empty() {
-                return Ok(None);
-            }
-            let q = backend
-                .enqueue(EnqueueRequest {
-                    tracks,
-                    play_now: Some(true),
-                    ..Default::default()
-                })
-                .await?;
-            Ok(Some(q))
-        },
-        |app, maybe_q, _| {
-            if let Some(q) = maybe_q {
-                app.store.playback.queue = q;
-            }
-        },
-        cx,
-    );
 }
 
 fn chip(text: impl Into<SharedString>, color: Rgba, fill: Rgba) -> Div {
@@ -366,7 +340,7 @@ fn mix_card(
         }
     });
     let mood = mood_name(&mix.mood, style.locale);
-    let (title, subtitle) = (mix.title.clone(), mix.subtitle.clone());
+    let (title, subtitle) = (mix.title.clone(), catalog::subtitle(&mix.subtitle));
     div()
         .id(("discover-mix-card", idx))
         .key_context(SHORTCUT_CONTEXT)
@@ -494,7 +468,7 @@ pub fn render(
         .filter(|f| f.excluded_known_count > 0)
         .map(|f| match app.store.locale {
             Locale::En => format!("{} songs you know left out", f.excluded_known_count),
-            Locale::Ja => format!("聴いた曲 {} 曲を除外", f.excluded_known_count),
+            Locale::Ja => format!("聴いた{}曲を除外", f.excluded_known_count),
         });
 
     let other_songs = app.store.t("Show other songs", "ほかの曲を見る");

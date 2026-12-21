@@ -14,7 +14,7 @@ use gpui_component::{
 use rytm_core::{CatalogCard, GlassMode, PlaybackStatus, Track};
 
 use super::{
-    library::{render_active_waveform_pill, resolve_active_track_pill, toggle_like},
+    library::{render_active_waveform_pill, resolve_active_track_pill, set_liked},
     palette, stage,
 };
 use crate::{
@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// A list of songs wider than this is hard to read across.
-const SONGS_WIDTH: f32 = 1120.0;
+pub(super) const SONGS_WIDTH: f32 = 1120.0;
 /// About as wide as a card on Home.
 const CARD_WIDTH: f32 = 176.0;
 const CARD_PADDING: f32 = 10.0;
@@ -72,16 +72,23 @@ impl Look {
             272.0
         } else if self.width >= 900.0 {
             216.0
-        } else if self.width >= 520.0 {
+        } else if self.width >= 584.0 {
             168.0
+        } else if self.width >= 520.0 {
+            144.0
         } else {
             112.0
         }
     }
 
-    /// Whether the labels of four actions fit next to the picture.
+    /// Between that picture and the text beside it.
+    fn hero_gap(&self) -> f32 {
+        if self.width >= 520.0 { 24.0 } else { 16.0 }
+    }
+
+    /// Whether four actions with their words fit next to the picture, on two rows if need be.
     pub(super) fn has_room_for_labels(&self) -> bool {
-        self.width >= 780.0
+        self.width >= 560.0
     }
 
     /// How many cards stand next to each other, and how wide each is to fill the row.
@@ -203,7 +210,7 @@ pub(super) fn hero(
     div()
         .flex()
         .items_center()
-        .gap(px(if look.width >= 520.0 { 24.0 } else { 16.0 }))
+        .gap(px(look.hero_gap()))
         .child(picture)
         .child(
             div()
@@ -257,7 +264,7 @@ pub(super) fn subtitle(text: &str) -> String {
         .split('•')
         .map(str::trim)
         .filter(|fact| !fact.is_empty() && !KINDS.contains(fact))
-        .map(|fact| fact.replace("万 人", "万人"))
+        .map(|fact| fact.replace("万 人", "万人").replace(" 曲", "曲"))
         .collect();
     facts.join(" · ")
 }
@@ -601,7 +608,7 @@ fn like_button(
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
-            toggle_like(app, track.clone(), cx);
+            set_liked(app, track.clone(), !liked, cx);
         }))
 }
 
@@ -979,7 +986,7 @@ mod tests {
             ("Artist • 27.8M monthly audience", "27.8M monthly audience"),
             (
                 "プレイリスト • YouTube Music • 47 曲",
-                "YouTube Music · 47 曲",
+                "YouTube Music · 47曲",
             ),
             ("アーティスト", ""),
         ] {
@@ -987,15 +994,32 @@ mod tests {
         }
     }
 
+    fn page_of(width: f32) -> Look {
+        Look {
+            palette: RytmThemePalette::resolve(&rytm_core::AppConfig::default(), None),
+            glass: None,
+            scale: 1.0,
+            width,
+        }
+    }
+
+    #[test]
+    fn actions_keep_their_words_down_to_the_width_that_holds_two_rows_of_them() {
+        /// "Add to end of queue" beside "Save as playlist", as measured on screen.
+        const WIDEST_PAIR: f32 = 340.0;
+        assert!(!page_of(559.0).has_room_for_labels());
+        for width in 560..2600 {
+            let look = page_of(width as f32);
+            assert!(look.has_room_for_labels(), "{width}px");
+            let beside = look.width - 2.0 * look.padding() - look.picture() - look.hero_gap();
+            assert!(beside >= WIDEST_PAIR, "{width}px leaves {beside}px");
+        }
+    }
+
     #[test]
     fn cards_fill_the_row_at_every_width() {
         for width in (300..2600).step_by(7) {
-            let look = Look {
-                palette: RytmThemePalette::resolve(&rytm_core::AppConfig::default(), None),
-                glass: None,
-                scale: 1.0,
-                width: width as f32,
-            };
+            let look = page_of(width as f32);
             let (count, card) = look.card_row();
             let room = look.width - 2.0 * look.padding();
             let used = count as f32 * (card + CARD_GAP) - CARD_GAP;

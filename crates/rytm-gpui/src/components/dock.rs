@@ -21,8 +21,8 @@ use rytm_server::EnqueueRequest;
 use self::{
     hints::Hinted as _,
     layout::{
-        CENTER_MAX, CINEMA_BUTTON, COVER, DockLayout, DockRow, EDGE, ICON_BUTTON, OUTPUT_SLOT,
-        STACKED_EDGE, TOOL_GAP, TRACK_GAP, ZONE_GAP, jump_label_fits,
+        CENTER_MAX, COVER, DockLayout, DockRow, EDGE, ICON_BUTTON, OUTPUT_SLOT, STACKED_EDGE,
+        TOOL_GAP, TRACK_GAP, VIDEO_BUTTON, ZONE_GAP, jump_label_fits,
     },
     output::OutputBadge,
 };
@@ -987,7 +987,7 @@ pub fn render(
     let stacked = layout == DockLayout::Stacked;
     let navigation = layout.navigation();
     let volume_rail = layout.volume_rail();
-    if !volume_rail {
+    if volume_rail.is_none() {
         volume::cancel_drag(cx);
     }
     let cover_size = if stacked { 36.0 } else { COVER };
@@ -1080,14 +1080,14 @@ pub fn render(
     let dur_ms = pb.duration_ms;
     let locale = app.store.locale;
     let ja = locale == Locale::Ja;
-    let cinema_button = yt_enabled && navigation;
+    let video_button = yt_enabled && layout.video_button();
     let output = layout
         .output_badge()
         .then(|| pb.signal_path.as_ref()?.output.as_ref())
         .flatten()
         .and_then(OutputBadge::of);
     let single_row =
-        (!stacked).then(|| DockRow::plan(viewport_w, layout, cinema_button, output.is_some()));
+        (!stacked).then(|| DockRow::plan(viewport_w, layout, video_button, output.is_some()));
     let jump_labelled =
         jump_label_fits(single_row.map_or(viewport_w - 2.0 * STACKED_EDGE, |plan| plan.center));
     let stage_hint = hints::keyed(app.store.tr(Text::Stage), Text::Stage);
@@ -1168,7 +1168,7 @@ pub fn render(
         Text::Queue,
     );
 
-    // LEFT ZONE: cover art + title/artist + Like heart + Cinema handoff V
+    // LEFT ZONE: cover art + title/artist + Like heart + video button
     let left_zone = div()
         .map(|zone| match single_row {
             Some(plan) => zone.w(px(plan.left)).flex_none(),
@@ -1273,17 +1273,17 @@ pub fn render(
                     let Some(track) = like_track.clone() else {
                         return;
                     };
-                    library::toggle_like(app, track, cx);
+                    library::set_liked(app, track, !is_liked, cx);
                 }))
                 .child(icon(IconName::Heart).size(px(14.0)))
                 .when(is_liked, |button| button.child(state_dot(accent)))
         })
-        .when(cinema_button, |left| {
+        .when(video_button, |left| {
             left.child(
                 div()
                     .id("dock-handoff-cinema")
                     .key_context(SHORTCUT_CONTEXT)
-                    .w(px(CINEMA_BUTTON))
+                    .w(px(VIDEO_BUTTON))
                     .h(px(26.0))
                     .flex_none()
                     .rounded(radius_sm)
@@ -1306,7 +1306,7 @@ pub fn render(
                     .hint(video_hint)
                     .on_click(cx.listener(|app, _, window, cx| app.open_current_video(window, cx)))
                     .child(icon(IconName::Clapperboard).size(px(12.0)))
-                    .child("V"),
+                    .child(app.store.t("Video", "動画")),
             )
         });
     let left_zone = match &current_track {
@@ -2199,7 +2199,7 @@ pub fn render(
                 }))
                 .child(icon(IconName::ListMusic).size(px(14.0))),
         )
-        .when(volume_rail, |zone| {
+        .when(volume_rail == Some(volume::RailSize::Regular), |zone| {
             zone.child(div().w(px(1.0)).h(px(18.0)).mx_0p5().bg(border))
         })
         .child(
@@ -2225,12 +2225,12 @@ pub fn render(
                 }))
                 .child(icon(vol_icon).size(px(15.0))),
         )
-        .when(volume_rail, |zone| {
+        .when_some(volume_rail, |zone, size| {
             zone.child(render_volume_canvas(
                 app,
                 &palette,
                 volume::WheelStep::Fine,
-                volume::RailSize::Regular,
+                size,
                 cx,
             ))
         });

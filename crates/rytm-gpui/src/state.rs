@@ -752,8 +752,6 @@ pub struct AppStore {
     pub hardware_setup_session: u64,
     /// One Apply runs at a time. The button stays off until the backend answers.
     pub hardware_setup_applying: bool,
-    /// The first-run setup waits for the full window when the app starts as the mini player.
-    pub pending_hardware_setup: bool,
     /// What Home says about the sound on a first start, until it is answered or closed.
     pub(crate) sound_card: Option<SoundCard>,
     pub talk_translate_open: bool,
@@ -942,7 +940,6 @@ impl AppStore {
             hardware_setup_open: false,
             hardware_setup_session: 0,
             hardware_setup_applying: false,
-            pending_hardware_setup: false,
             sound_card: None,
             talk_translate_open: false,
             talk_translate_generation: 0,
@@ -2129,14 +2126,6 @@ impl AppStore {
         self.hardware_setup_session == session
     }
 
-    /// Whether the first-run setup starts now. Its card needs Home, so the mini player holds it
-    /// back until the window grows, and a finished setup drops the wait.
-    pub(crate) fn first_run_hardware_setup_due(&mut self) -> bool {
-        let first_run = !self.config.hardware_setup_completed;
-        self.pending_hardware_setup = first_run && self.mini_mode;
-        first_run && !self.mini_mode
-    }
-
     pub fn toast(&mut self, level: impl Into<String>, message: impl Into<String>) {
         const MAX_TOASTS: usize = 8;
         if self.toasts.len() >= MAX_TOASTS {
@@ -2794,27 +2783,6 @@ pub(crate) mod tests {
         assert_eq!(store.begin_hardware_setup_apply(), Some(2));
         assert!(store.finish_hardware_setup_apply(2));
         assert!(!store.hardware_setup_applying);
-    }
-
-    #[test]
-    fn the_first_run_setup_waits_for_the_full_window_and_a_finished_setup_never_waits() {
-        let (_rt, mut store) = test_store();
-        assert!(!store.config.hardware_setup_completed);
-        store.mini_mode = true;
-        assert!(!store.first_run_hardware_setup_due());
-        assert!(store.pending_hardware_setup);
-
-        store.mini_mode = false;
-        assert!(store.first_run_hardware_setup_due());
-        assert!(!store.pending_hardware_setup);
-
-        store.mini_mode = true;
-        store.first_run_hardware_setup_due();
-        store.config.hardware_setup_completed = true;
-        assert!(!store.first_run_hardware_setup_due());
-        assert!(!store.pending_hardware_setup);
-        store.mini_mode = false;
-        assert!(!store.first_run_hardware_setup_due());
     }
 
     #[test]
