@@ -49,12 +49,27 @@ pub enum InnerTubeError {
     /// Every tier failed to produce a playable stream.
     #[error("no playable stream found for {0}")]
     NoStream(String),
+
+    /// YouTube did not answer on any tier.
+    #[error("YouTube could not be reached: {0}")]
+    Unreachable(String),
 }
 
 /// Standard prefix rendered by [`InnerTubeError::NoStream`]'s `Display`.
 const NO_STREAM_PREFIX: &str = "no playable stream found for ";
 
 impl InnerTubeError {
+    /// True when no usable answer came back: the connection is down, or YouTube
+    /// is too busy. Such a failure says nothing about the media itself.
+    pub fn is_unreachable(&self) -> bool {
+        match self {
+            Self::Network(error) => !error.is_decode() && !error.is_builder(),
+            Self::HttpStatus(status) => matches!(status, 408 | 429 | 500..),
+            Self::Unreachable(_) | Self::TimedOut(_) => true,
+            _ => false,
+        }
+    }
+
     /// Wrap `detail` in a [`InnerTubeError::NoStream`] exactly once.
     ///
     /// A detail that already starts with the rendered `NoStream` prefix

@@ -8,7 +8,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
 use rytm_core::copilot::{
@@ -146,6 +146,8 @@ pub fn api_router() -> Router<Arc<ServerState>> {
         .route("/api/player/ab-loop", post(player_ab_loop))
         .route("/api/player/prefetch", post(player_prefetch))
         .route("/api/player/video-ended", post(player_video_ended))
+        .route("/api/player/autoplay", put(player_autoplay))
+        .route("/api/player/radio", post(player_radio))
         .route(
             "/api/player/sleep-timer",
             get(player_sleep_timer).post(player_set_sleep_timer),
@@ -1181,6 +1183,25 @@ async fn player_play_next(
     Json(body): Json<PlayNextBody>,
 ) -> Result<Json<QueueState>, BackendError> {
     Ok(Json(state.backend.play_next(body.track).await?))
+}
+
+async fn player_radio(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<PlayNextBody>,
+) -> Result<Json<PlaybackSnapshot>, BackendError> {
+    Ok(Json(state.backend.start_radio(body.track).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoplayBody {
+    on: bool,
+}
+
+async fn player_autoplay(
+    State(state): State<Arc<ServerState>>,
+    Json(body): Json<AutoplayBody>,
+) -> Result<Json<QueueState>, BackendError> {
+    Ok(Json(state.backend.set_autoplay(body.on).await?))
 }
 
 async fn player_queue(
@@ -2334,6 +2355,48 @@ mod route_tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(json_of(&bytes), json!({ "ok": true, "cancelled": false }));
         }
+    }
+
+    #[tokio::test]
+    async fn radio_and_autoplay_routes_keep_the_two_parts_of_the_queue_apart() {
+        let app = app();
+        let (status, _, bytes) = call(
+            &app,
+            json_req(
+                "POST",
+                "/api/player/queue",
+                &json!({
+                    "tracks": [track_json("a"), track_json("b"), track_json("c")],
+                    "play_now": true,
+                    "start_index": 1,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&bytes)["current_index"], 1);
+
+        let radio = json_req(
+            "POST",
+            "/api/player/radio",
+            &json!({ "track": track_json("x") }),
+        );
+        let (status, _, bytes) = call(&app, radio).await;
+        assert_eq!(status, StatusCode::OK);
+        let snapshot = json_of(&bytes);
+        assert_eq!(snapshot["current_track"]["id"], "x");
+        assert_eq!(snapshot["queue"]["radio_from"], 1);
+        assert!(snapshot["queue"]["items"].as_array().unwrap().len() > 1);
+
+        let off = json_req("PUT", "/api/player/autoplay", &json!({ "on": false }));
+        let (status, _, bytes) = call(&app, off).await;
+        assert_eq!(status, StatusCode::OK);
+        let queue = json_of(&bytes);
+        assert_eq!(queue["autoplay_radio"], false);
+        assert_eq!(queue["items"].as_array().unwrap().len(), 1);
+        assert_eq!(queue["radio_from"], Value::Null);
+        let (_, _, bytes) = call(&app, req("GET", "/api/settings")).await;
+        assert_eq!(json_of(&bytes)["autoplay_radio"], false);
     }
 
     #[tokio::test]

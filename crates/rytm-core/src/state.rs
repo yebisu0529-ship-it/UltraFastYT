@@ -7,8 +7,8 @@
 //! reproducible in tests.
 
 use crate::types::{
-    AdaptivePalette, AppAxis, EqSettings, HandoffPayload, PlaybackSnapshot, PlaybackStatus,
-    RepeatMode, Track, VideoItem,
+    AdaptivePalette, AppAxis, EqSettings, HandoffPayload, MediaSource, PlaybackSnapshot,
+    PlaybackStatus, RepeatMode, Track, VideoItem,
 };
 
 /// Position of the current track beyond which [`PlayerEngineState::prev`]
@@ -88,6 +88,9 @@ struct RemovedItem {
     track: Track,
     order_slot: usize,
     was_current: bool,
+    was_chosen: bool,
+    /// Queue revision right after the removal.
+    revision: u64,
 }
 
 impl Default for PlayerEngineState {
@@ -112,6 +115,7 @@ impl PlayerEngineState {
             last_removal: None,
             rng: if seed == 0 { FALLBACK_SEED } else { seed },
         };
+        state.set_chosen_len(state.chosen_len());
         state.rebuild_order();
         state
     }
@@ -161,38 +165,35 @@ impl PlayerEngineState {
 
     // --------------------------------------------------------------- media
 
-    /// Start playing a track.
+    /// Start playing a single track the listener picked.
     ///
-    /// * If a queue item with the same id exists it is focused (metadata
-    ///   refreshed) instead of duplicated.
-    /// * Otherwise the track is inserted right after the current item
-    ///   ("play next" semantics; appended when nothing is focused) and
-    ///   focused.
+    /// It goes right after the current item and becomes the current one, so
+    /// tracks the listener queued stay next. The radio songs that were still to
+    /// come belonged to the previous pick and are dropped. An entry with the
+    /// same id moves here instead of being duplicated, and picking the track
+    /// that is already current just restarts it.
     ///
     /// Returns `true` when a new queue entry was added. Switches the axis to
     /// [`AppAxis::Music`], drops any loaded video and resets transport state.
     pub fn play_track(&mut self, track: Track) -> bool {
-        let existing = self
-            .snapshot
-            .queue
-            .items
-            .iter()
-            .position(|item| item.id == track.id);
-        let added = match existing {
-            Some(index) => {
-                self.snapshot.queue.current_index = Some(index);
-                self.snapshot.queue.items[index] = track.clone();
-                false
+        let same_id = |item: &Track| item.id == track.id;
+        let current = self.snapshot.queue.current_index;
+        let added = if let Some(item) = current
+            .and_then(|index| self.snapshot.queue.items.get_mut(index))
+            .filter(|item| same_id(item))
+        {
+            *item = track.clone();
+            false
+        } else {
+            self.drop_upcoming_radio();
+            let existing = self.snapshot.queue.items.iter().position(same_id);
+            if let Some(index) = existing {
+                self.queue_edited();
+                self.take_item(index);
             }
-            None => {
-                let insert_at = match self.snapshot.queue.current_index {
-                    Some(current) => current + 1,
-                    None => self.snapshot.queue.items.len(),
-                };
-                self.snapshot.queue.items.insert(insert_at, track.clone());
-                self.snapshot.queue.current_index = Some(insert_at);
-                true
-            }
+            let index = self.enqueue_next(track.clone());
+            self.snapshot.queue.current_index = Some(index);
+            existing.is_none()
         };
         self.snapshot.axis = AppAxis::Music;
         self.snapshot.current_video = None;
@@ -200,10 +201,6 @@ impl PlayerEngineState {
         self.snapshot.current_track = Some(track);
         self.reset_transport();
         self.snapshot.status = PlaybackStatus::Loading;
-        if added || self.snapshot.queue.shuffle {
-            self.queue_edited();
-        }
-        self.rebuild_order();
         added
     }
 
@@ -261,11 +258,10 @@ impl PlayerEngineState {
             None => match self.snapshot.queue.repeat {
                 RepeatMode::All => {
                     if self.snapshot.queue.shuffle && queue_len > 1 {
-                        let mut rest: Vec<usize> =
-                            (0..queue_len).filter(|&index| index != current).collect();
                         let mut rng = self.rng;
-                        Self::shuffle_slice_with_rng(&mut rng, &mut rest);
-                        rest.first().copied()
+                        self.fresh_order(&mut rng)
+                            .into_iter()
+                            .find(|&index| index != current)
                     } else {
                         Some(0)
                     }
@@ -434,8 +430,8 @@ impl PlayerEngineState {
                 if self.snapshot.queue.shuffle && queue_len > 1 {
                     self.queue_edited();
                     self.rebuild_order();
-                    let index = self.shuffle_order[1];
-                    self.jump_to(index)
+                    let index = self.shuffle_order.iter().find(|&&index| index != current);
+                    self.jump_to(index.copied().unwrap_or(0))
                 } else {
                     self.jump_to(0)
                 }
@@ -511,14 +507,22 @@ impl PlayerEngineState {
         }
     }
 
-    /// Set the repeat mode.
+    /// Set the repeat mode. Repeating everything means repeating what the
+    /// listener chose, so the radio songs still to come make way.
     pub fn set_repeat(&mut self, mode: RepeatMode) {
         self.snapshot.queue.repeat = mode;
+        if mode == RepeatMode::All {
+            self.drop_upcoming_radio();
+        }
     }
 
-    /// Toggle YouTube-Music style autoplay radio after the queue drains.
+    /// Switch whether similar music follows the queue. Switching it off also
+    /// drops the radio songs still to come.
     pub fn set_autoplay_radio(&mut self, on: bool) {
         self.snapshot.queue.autoplay_radio = on;
+        if !on {
+            self.drop_upcoming_radio();
+        }
     }
 
     /// Set output volume, clamped to `0.0..=1.0`.
@@ -564,43 +568,175 @@ impl PlayerEngineState {
 
     // --------------------------------------------------------------- queue
 
-    /// Append a track to the end of the queue without focusing it.
+    /// Add a track behind everything the listener chose, without focusing it.
     /// Returns the new item's index.
     ///
-    /// With shuffle on and a playback order already built, the played prefix
-    /// of the order (up to and including the focused item) is kept untouched
-    /// and only the unplayed suffix is reshuffled together with the new item,
-    /// so an append (e.g. autoplay radio) never makes already played tracks
-    /// immediately reappear.
+    /// Radio songs still to come stay behind it. While one of them is playing,
+    /// the new track is next. With shuffle on it lands somewhere among the
+    /// listener's tracks still to come, and the played ones never reappear.
     pub fn enqueue(&mut self, track: Track) -> usize {
-        self.queue_edited();
-        self.snapshot.queue.items.push(track);
-        let index = self.snapshot.queue.items.len() - 1;
-        self.append_to_shuffle_order(index);
+        self.ensure_order();
+        let after_current = self.current_index().map_or(0, |current| current + 1);
+        let index = self.chosen_len().max(after_current);
+        let slot = self.upcoming_slot(index);
+        self.insert_chosen(track, index, slot);
         index
     }
 
     /// Insert directly after the current track in both queue and playback order.
     pub fn enqueue_next(&mut self, track: Track) -> usize {
-        self.queue_edited();
-        let current = self.snapshot.queue.current_index;
-        let index = current.map_or(0, |i| i + 1);
-        self.snapshot.queue.items.insert(index, track);
-        if !self.snapshot.queue.shuffle {
-            self.rebuild_order();
-            return index;
-        }
+        self.ensure_order();
+        let index = self.current_index().map_or(0, |current| current + 1);
+        let slot = self.focus_slot().map_or(0, |slot| slot + 1);
+        self.insert_chosen(track, index, slot);
+        index
+    }
 
-        let next_position = current
-            .and_then(|i| self.shuffle_order.iter().position(|&queued| queued == i))
-            .map_or(0, |position| position + 1);
+    // ---------------------------------------------------------- radio tail
+
+    /// Whether similar music has to be lined up now: it is switched on, nothing
+    /// repeats, and at most one track is left after the current one.
+    pub fn wants_radio(&self) -> bool {
+        let queue = &self.snapshot.queue;
+        queue.autoplay_radio
+            && queue.repeat == RepeatMode::Off
+            && self.snapshot.current_track.is_some()
+            && queue.current_index.is_some()
+            && self.queue_tail().len() <= 2
+    }
+
+    /// The track the radio follows on from: the last one the listener chose, in
+    /// the order they hear it. Local files are passed over, nothing online
+    /// resembles them.
+    pub fn radio_seed(&self) -> Option<&Track> {
+        let chosen = self.chosen_len();
+        let order = self.shuffle_order.iter().rev();
+        order
+            .filter(|&&index| index < chosen)
+            .filter_map(|&index| self.snapshot.queue.items.get(index))
+            .find(|track| track.source != MediaSource::Local)
+    }
+
+    /// Append songs the app picked itself. They start the radio tail or make it
+    /// longer. Nothing before them moves, so a removal can still be undone.
+    pub fn append_radio(&mut self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.ensure_order();
+        let queue = &mut self.snapshot.queue;
+        let start = queue.items.len();
+        queue.radio_from.get_or_insert(start);
+        queue.items.extend(tracks);
+        queue.revision = queue.revision.wrapping_add(1);
+        self.shuffle_order.extend(start..queue.items.len());
+    }
+
+    /// Drop the radio songs still to come. Those heard already stay behind the
+    /// current one, so Previous still reaches them.
+    pub fn drop_upcoming_radio(&mut self) {
+        let Some(from) = self.snapshot.queue.radio_from else {
+            return;
+        };
+        let keep = from.max(self.current_index().map_or(0, |current| current + 1));
+        if keep >= self.queue_len() {
+            return;
+        }
+        self.queue_edited();
+        self.snapshot.queue.items.truncate(keep);
+        self.shuffle_order.retain(|&index| index < keep);
+        self.set_chosen_len(from);
+    }
+
+    /// How many items, from the front, the listener chose.
+    fn chosen_len(&self) -> usize {
+        let len = self.queue_len();
+        self.snapshot
+            .queue
+            .radio_from
+            .map_or(len, |from| from.min(len))
+    }
+
+    fn set_chosen_len(&mut self, chosen: usize) {
+        self.snapshot.queue.radio_from = (chosen < self.queue_len()).then_some(chosen);
+    }
+
+    /// Put a track the listener chose at `index` in the queue and at `slot` in
+    /// the playback order. Radio songs in front of it have been heard, or were
+    /// put there by the listener, and count as chosen from now on.
+    fn insert_chosen(&mut self, track: Track, index: usize, slot: usize) {
+        self.queue_edited();
+        let chosen = self.chosen_len().max(index) + 1;
+        self.snapshot.queue.items.insert(index, track);
+        if let Some(current) = &mut self.snapshot.queue.current_index
+            && *current >= index
+        {
+            *current += 1;
+        }
         for queued in &mut self.shuffle_order {
             if *queued >= index {
                 *queued += 1;
             }
         }
-        self.shuffle_order.insert(next_position, index);
-        index
+        let slot = if self.snapshot.queue.shuffle {
+            slot
+        } else {
+            index
+        };
+        self.shuffle_order.insert(slot, index);
+        self.set_chosen_len(chosen);
+    }
+
+    /// Take an item out of the queue and the playback order. Returns it with
+    /// its former slot in that order. The caller moves the focus when it was on
+    /// this item.
+    fn take_item(&mut self, index: usize) -> (Track, usize) {
+        self.ensure_order();
+        let chosen = self.chosen_len();
+        let slot = self
+            .shuffle_order
+            .iter()
+            .position(|&queued| queued == index)
+            .expect("the order covers every item");
+        self.shuffle_order.remove(slot);
+        for queued in &mut self.shuffle_order {
+            if *queued > index {
+                *queued -= 1;
+            }
+        }
+        if let Some(current) = &mut self.snapshot.queue.current_index
+            && *current > index
+        {
+            *current -= 1;
+        }
+        let track = self.snapshot.queue.items.remove(index);
+        self.set_chosen_len(chosen - usize::from(index < chosen));
+        (track, slot)
+    }
+
+    fn focus_slot(&self) -> Option<usize> {
+        let current = self.current_index()?;
+        self.shuffle_order
+            .iter()
+            .position(|&index| index == current)
+    }
+
+    /// A slot for a new item among the listener's tracks still to come: a random
+    /// one, or the last while nothing plays. `upcoming_radio` is where the radio
+    /// songs still to come start in the queue.
+    fn upcoming_slot(&mut self, upcoming_radio: usize) -> usize {
+        let end = self
+            .shuffle_order
+            .iter()
+            .position(|&index| index >= upcoming_radio)
+            .unwrap_or(self.shuffle_order.len());
+        match self.focus_slot() {
+            Some(focus) if self.snapshot.queue.shuffle => {
+                let first = (focus + 1).min(end);
+                first + self.random_below(end - first + 1)
+            }
+            _ => end,
+        }
     }
 
     /// Move a queue item from `from` to `to` (final position). Keeps the
@@ -611,25 +747,44 @@ impl PlayerEngineState {
         if from >= len || to >= len || from == to {
             return false;
         }
+        self.ensure_order();
         self.queue_edited();
+        let chosen = self.chosen_len();
         let item = self.snapshot.queue.items.remove(from);
         self.snapshot.queue.items.insert(to, item);
-        if let Some(current) = self.snapshot.queue.current_index {
-            let adjusted = if current == from {
-                to
-            } else {
-                let mut adjusted = current;
-                if from < current {
-                    adjusted -= 1;
-                }
-                if to <= adjusted {
-                    adjusted += 1;
-                }
-                adjusted
-            };
-            self.snapshot.queue.current_index = Some(adjusted);
+        let moved = |index: usize| {
+            if index == from {
+                return to;
+            }
+            let index = index - usize::from(from < index);
+            index + usize::from(to <= index)
+        };
+        let queue = &mut self.snapshot.queue;
+        queue.current_index = queue.current_index.map(moved);
+        let picked_from_radio = from >= chosen && to < chosen;
+        self.set_chosen_len(match (from >= chosen, to >= chosen) {
+            (true, false) => chosen + 1,
+            // A track of the listener's in between radio songs: they put it there, so
+            // the ones before it are part of what they want to hear.
+            (false, true) => to + 1,
+            _ => chosen,
+        });
+        if !self.snapshot.queue.shuffle {
+            self.rebuild_order();
+            return true;
         }
-        self.rebuild_order();
+        for index in &mut self.shuffle_order {
+            *index = moved(*index);
+        }
+        // Shuffle leaves the radio in the order of the list.
+        let chosen = self.chosen_len();
+        self.shuffle_order.retain(|&index| index < chosen);
+        if picked_from_radio && self.current_index() != Some(to) {
+            self.shuffle_order.retain(|&index| index != to);
+            let slot = self.upcoming_slot(chosen);
+            self.shuffle_order.insert(slot, to);
+        }
+        self.shuffle_order.extend(chosen..len);
         true
     }
 
@@ -643,48 +798,31 @@ impl PlayerEngineState {
             return false;
         }
         let was_current = self.snapshot.queue.current_index == Some(index);
+        let was_chosen = index < self.chosen_len();
         self.queue_edited();
-        if self.shuffle_order.len() != len {
-            self.rebuild_order();
-        }
-        let order_slot = self.shuffle_order.iter().position(|&i| i == index);
-        let track = self.snapshot.queue.items.remove(index);
-        if let Some(order_slot) = order_slot {
-            self.shuffle_order.remove(order_slot);
-            for item in &mut self.shuffle_order {
-                if *item > index {
-                    *item -= 1;
-                }
+        let (track, order_slot) = self.take_item(index);
+        self.last_removal = Some(RemovedItem {
+            index,
+            track,
+            order_slot,
+            was_current,
+            was_chosen,
+            revision: self.snapshot.queue.revision,
+        });
+        if was_current {
+            let new_len = self.snapshot.queue.items.len();
+            if new_len == 0 {
+                self.snapshot.queue.current_index = None;
+                self.snapshot.current_track = None;
+                self.snapshot.status = PlaybackStatus::Stopped;
+                self.snapshot.position_ms = 0;
+                self.snapshot.duration_ms = 0;
+            } else {
+                let focus = index.min(new_len - 1);
+                self.snapshot.queue.current_index = Some(focus);
+                self.load_current();
+                self.snapshot.position_ms = 0;
             }
-            self.last_removal = Some(RemovedItem {
-                index,
-                track,
-                order_slot,
-                was_current,
-            });
-        } else {
-            self.rebuild_order();
-        }
-        match self.snapshot.queue.current_index {
-            Some(current) if current > index => {
-                self.snapshot.queue.current_index = Some(current - 1);
-            }
-            Some(_) if was_current => {
-                let new_len = self.snapshot.queue.items.len();
-                if new_len == 0 {
-                    self.snapshot.queue.current_index = None;
-                    self.snapshot.current_track = None;
-                    self.snapshot.status = PlaybackStatus::Stopped;
-                    self.snapshot.position_ms = 0;
-                    self.snapshot.duration_ms = 0;
-                } else {
-                    let focus = index.min(new_len - 1);
-                    self.snapshot.queue.current_index = Some(focus);
-                    self.load_current();
-                    self.snapshot.position_ms = 0;
-                }
-            }
-            _ => {}
         }
         true
     }
@@ -694,16 +832,20 @@ impl PlayerEngineState {
         self.last_removal = None;
     }
 
+    /// Whether the last removal can still be undone by a caller who saw the
+    /// queue at `revision`. Radio songs added since then do not stand in the way.
+    pub fn can_undo_removal(&self, revision: u64) -> bool {
+        self.last_removal.as_ref().is_some_and(|removal| {
+            (removal.revision..=self.snapshot.queue.revision).contains(&revision)
+                && removal.index <= self.queue_len()
+                && removal.order_slot <= self.shuffle_order.len()
+        })
+    }
+
     /// Undo only the most recent removal. Playback stays on the current
     /// track, even when a different occurrence of the same song is restored.
     pub fn undo_queue_removal(&mut self, revision: u64) -> bool {
-        let Some(removal) = &self.last_removal else {
-            return false;
-        };
-        if revision != self.snapshot.queue.revision
-            || removal.index > self.queue_len()
-            || removal.order_slot > self.shuffle_order.len()
-        {
+        if !self.can_undo_removal(revision) {
             return false;
         }
         let RemovedItem {
@@ -711,7 +853,10 @@ impl PlayerEngineState {
             track,
             order_slot,
             was_current,
+            was_chosen,
+            revision: _,
         } = self.last_removal.take().expect("removal checked above");
+        let chosen = self.chosen_len() + usize::from(was_chosen);
         self.queue_edited();
         for item in &mut self.shuffle_order {
             if *item >= index {
@@ -719,8 +864,9 @@ impl PlayerEngineState {
             }
         }
         self.shuffle_order.insert(order_slot, index);
+        self.snapshot.queue.items.insert(index, track);
+        self.set_chosen_len(chosen);
         let queue = &mut self.snapshot.queue;
-        queue.items.insert(index, track);
         if let Some(current) = &mut queue.current_index {
             if *current >= index {
                 *current += 1;
@@ -783,6 +929,7 @@ impl PlayerEngineState {
     pub fn replace_queue(&mut self, tracks: Vec<Track>, start_index: usize) -> Option<Track> {
         self.queue_edited();
         self.snapshot.queue.items = tracks;
+        self.snapshot.queue.radio_from = None;
         let selected = if self.snapshot.queue.items.is_empty() {
             self.snapshot.queue.current_index = None;
             None
@@ -820,6 +967,7 @@ impl PlayerEngineState {
     pub fn clear_queue(&mut self) {
         self.queue_edited();
         self.snapshot.queue.items.clear();
+        self.snapshot.queue.radio_from = None;
         self.snapshot.queue.current_index = None;
         self.shuffle_order.clear();
         self.snapshot.next_track_id = None;
@@ -830,6 +978,16 @@ impl PlayerEngineState {
         self.snapshot.duration_ms = 0;
         self.reset_transport();
         self.snapshot.status = PlaybackStatus::Stopped;
+    }
+
+    /// Where a list of `len` tracks starts when the listener named no track:
+    /// anywhere with shuffle on, at the top otherwise.
+    pub fn opening_index(&mut self, len: usize) -> usize {
+        if self.snapshot.queue.shuffle && len > 0 {
+            self.random_below(len)
+        } else {
+            0
+        }
     }
 
     /// Number of queue items.
@@ -952,92 +1110,37 @@ impl PlayerEngineState {
         Advance::Restarted
     }
 
-    /// Rebuild the shuffle playback order. With shuffle on, the focused item
-    /// stays first and the rest is shuffled with the internal PRNG; with
-    /// shuffle off the order is the identity permutation.
+    /// Rebuild the playback order from scratch.
     fn rebuild_order(&mut self) {
-        let len = self.snapshot.queue.items.len();
-        if len == 0 {
-            self.shuffle_order.clear();
-            return;
-        }
-        if !self.snapshot.queue.shuffle {
-            self.shuffle_order = (0..len).collect();
-            return;
-        }
-        let current = self
-            .snapshot
-            .queue
-            .current_index
-            .filter(|&index| index < len);
-        let mut rest: Vec<usize> = (0..len).filter(|&index| Some(index) != current).collect();
-        self.shuffle_slice(&mut rest);
-        let mut order = Vec::with_capacity(len);
-        if let Some(current) = current {
-            order.push(current);
-        }
-        order.extend(rest);
-        self.shuffle_order = order;
+        let mut rng = self.rng;
+        self.shuffle_order = self.fresh_order(&mut rng);
+        self.rng = rng;
     }
 
-    /// Integrate the freshly appended items `added_start..items.len()` into
-    /// the playback order without disturbing what has already been played.
-    ///
-    /// * Shuffle off: the identity order simply grows by the new indices.
-    /// * Shuffle on with a focused item inside the pre-existing items:
-    ///   `shuffle_order[..=current_pos]` is kept untouched and the unplayed
-    ///   suffix is reshuffled together with the new indices right after the
-    ///   focused slot.
-    /// * Shuffle on without such a focus: the existing order is kept and the
-    ///   new indices are shuffled onto its end.
-    ///
-    /// Falls back to [`Self::rebuild_order`] when the stored order does not
-    /// cover exactly the pre-append items.
-    fn append_to_shuffle_order(&mut self, added_start: usize) {
-        let total_len = self.snapshot.queue.items.len();
-        if self.shuffle_order.len() != added_start {
-            // The stored order does not match the pre-append items; rebuild
-            // it from scratch instead of corrupting it.
+    /// A new playback order. Shuffle mixes what the listener chose, with the
+    /// focused item first, and the radio tail follows as it is. Without shuffle,
+    /// or once playback has reached the radio, the order is the list itself.
+    fn fresh_order(&self, rng: &mut u64) -> Vec<usize> {
+        let len = self.queue_len();
+        let chosen = self.chosen_len();
+        let current = self.current_index().filter(|&index| index < len);
+        if !self.snapshot.queue.shuffle || current.is_some_and(|index| index >= chosen) {
+            return (0..len).collect();
+        }
+        let mut rest: Vec<usize> = (0..chosen)
+            .filter(|&index| Some(index) != current)
+            .collect();
+        Self::shuffle_slice_with_rng(rng, &mut rest);
+        current.into_iter().chain(rest).chain(chosen..len).collect()
+    }
+
+    /// Rebuild the playback order when it does not cover the queue, for example
+    /// after a restored queue was swapped in.
+    fn ensure_order(&mut self) {
+        let focus_missing = self.current_index().is_some() && self.focus_slot().is_none();
+        if self.shuffle_order.len() != self.queue_len() || focus_missing {
             self.rebuild_order();
-            return;
         }
-        if !self.snapshot.queue.shuffle {
-            self.shuffle_order.push(added_start);
-            return;
-        }
-        let focused_before = self
-            .snapshot
-            .queue
-            .current_index
-            .filter(|&current| current < added_start);
-        let focus_position = focused_before.and_then(|current| {
-            self.shuffle_order
-                .iter()
-                .position(|&index| index == current)
-        });
-        if focused_before.is_some() && focus_position.is_none() {
-            // Focused item missing from the stored order: start over.
-            self.rebuild_order();
-            return;
-        }
-        let mut tail: Vec<usize> = match focus_position {
-            Some(position) => {
-                // Keep everything up to and including the focused slot, then
-                // reshuffle the unplayed suffix together with the new items
-                // right after it.
-                let mut tail = self.shuffle_order[position + 1..].to_vec();
-                self.shuffle_order.truncate(position + 1);
-                tail.extend(added_start..total_len);
-                tail
-            }
-            None => {
-                // Nothing focused ahead of the append: keep the existing
-                // order and shuffle the new items onto its end.
-                (added_start..total_len).collect()
-            }
-        };
-        self.shuffle_slice(&mut tail);
-        self.shuffle_order.extend(tail);
     }
 
     /// Next xorshift64* value; never zero for a non-zero state.
@@ -1058,16 +1161,15 @@ impl PlayerEngineState {
         }
     }
 
-    /// In-place Fisher-Yates shuffle driven by [`Self::next_rand`].
-    fn shuffle_slice(&mut self, slice: &mut [usize]) {
-        Self::shuffle_slice_with_rng(&mut self.rng, slice);
+    /// A random number in `0..bound`. `bound` must not be zero.
+    fn random_below(&mut self, bound: usize) -> usize {
+        (Self::next_rand_from(&mut self.rng) % bound as u64) as usize
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::MediaSource;
 
     fn track(id: &str, duration_ms: u64) -> Track {
         Track {
@@ -1184,7 +1286,7 @@ mod tests {
         for id in ["a", "b"] {
             state.enqueue(track(id, 10_000));
         }
-        state.play_track(track("b", 10_000));
+        state.jump_to_index(1);
         state.set_status(PlaybackStatus::Playing);
         assert_eq!(state.next(), Advance::Stopped);
         assert_eq!(state.snapshot.status, PlaybackStatus::Stopped);
@@ -1824,7 +1926,7 @@ mod tests {
     fn advance_next_user_wraps_at_end_under_repeat_one_and_all_but_off_stops() {
         // Repeat One on the last track wraps to the first.
         let mut state = playing_queue(48);
-        state.play_track(track("c", 120_000)); // focus the last item
+        state.jump_to_index(2);
         state.set_repeat(RepeatMode::One);
         match state.advance_next_user() {
             NextOutcome::Advanced(advanced) => {
@@ -1836,7 +1938,7 @@ mod tests {
 
         // Repeat All wraps as before.
         let mut state = playing_queue(49);
-        state.play_track(track("c", 120_000));
+        state.jump_to_index(2);
         state.set_repeat(RepeatMode::All);
         match state.advance_next_user() {
             NextOutcome::Advanced(advanced) => assert_eq!(advanced.id, "a"),
@@ -1845,7 +1947,7 @@ mod tests {
 
         // Repeat Off stops at the end and keeps the last media visible.
         let mut state = playing_queue(50);
-        state.play_track(track("c", 120_000));
+        state.jump_to_index(2);
         assert_eq!(state.advance_next_user(), NextOutcome::Stopped);
         assert_eq!(state.snapshot.status, PlaybackStatus::Stopped);
         assert_eq!(state.current_index(), Some(2));
@@ -1878,6 +1980,251 @@ mod tests {
                 assert_eq!(state.snapshot.status, PlaybackStatus::Playing);
             }
             other => panic!("expected Advanced, got {other:?}"),
+        }
+    }
+
+    // ---------------------------------------------------------- radio tail
+
+    fn ids(state: &PlayerEngineState) -> String {
+        let queue = &state.snapshot.queue;
+        let mut out = Vec::new();
+        for (index, item) in queue.items.iter().enumerate() {
+            if queue.radio_from == Some(index) {
+                out.push("|".to_owned());
+            }
+            let current = queue.current_index == Some(index);
+            out.push(if current {
+                format!("[{}]", item.id)
+            } else {
+                item.id.clone()
+            });
+        }
+        out.join(" ")
+    }
+
+    /// `x` playing, then three songs the app lined up.
+    fn song_with_radio(seed: u64) -> PlayerEngineState {
+        let mut state = PlayerEngineState::new(seed);
+        state.set_autoplay_radio(true);
+        state.play_track(track("x", 10_000));
+        assert!(state.wants_radio());
+        state.append_radio(["r1", "r2", "r3"].map(|id| track(id, 10_000)).to_vec());
+        assert!(!state.wants_radio());
+        assert_eq!(ids(&state), "[x] | r1 r2 r3");
+        state
+    }
+
+    #[test]
+    fn queued_songs_play_before_the_radio_and_survive_a_new_pick() {
+        let mut state = song_with_radio(60);
+        state.enqueue(track("m1", 10_000));
+        state.enqueue(track("m2", 10_000));
+        state.enqueue_next(track("m0", 10_000));
+        assert_eq!(ids(&state), "[x] m0 m1 m2 | r1 r2 r3");
+        assert_eq!(state.radio_seed().unwrap().id, "m2");
+
+        state.play_track(track("y", 10_000));
+        assert_eq!(ids(&state), "x [y] m0 m1 m2");
+        // A queued song that is picked directly moves up instead of skipping the others.
+        state.play_track(track("m2", 10_000));
+        assert_eq!(ids(&state), "x y [m2] m0 m1");
+        // The song that is on already only restarts.
+        state.append_radio(vec![track("r4", 10_000)]);
+        state.play_track(track("m2", 10_000));
+        assert_eq!(ids(&state), "x y [m2] m0 m1 | r4");
+    }
+
+    #[test]
+    fn songs_queued_while_nothing_plays_follow_the_first_pick() {
+        let mut state = PlayerEngineState::new(61);
+        state.enqueue(track("a", 10_000));
+        state.enqueue(track("b", 10_000));
+        state.play_track(track("y", 10_000));
+        assert_eq!(ids(&state), "[y] a b");
+    }
+
+    #[test]
+    fn a_pick_made_during_the_radio_keeps_previous_working() {
+        let mut state = song_with_radio(62);
+        state.next();
+        state.next();
+        assert_eq!(ids(&state), "x | r1 [r2] r3");
+        state.enqueue(track("m", 10_000));
+        assert_eq!(ids(&state), "x r1 [r2] m | r3");
+        state.play_track(track("y", 10_000));
+        assert_eq!(ids(&state), "x r1 r2 [y] m");
+        state.prev();
+        assert_eq!(state.snapshot.current_track.as_ref().unwrap().id, "r2");
+    }
+
+    #[test]
+    fn radio_is_wanted_only_near_the_end_and_never_while_repeating() {
+        let mut state = song_with_radio(63);
+        state.jump_to_index(1);
+        assert!(!state.wants_radio(), "two songs are left");
+        state.next();
+        assert!(state.wants_radio(), "one song is left");
+        assert_eq!(state.radio_seed().unwrap().id, "x");
+        state.set_repeat(RepeatMode::One);
+        assert!(!state.wants_radio());
+        state.set_repeat(RepeatMode::Off);
+        state.set_autoplay_radio(false);
+        assert_eq!(
+            ids(&state),
+            "x | r1 [r2]",
+            "switching it off ends the music here"
+        );
+        assert!(!state.wants_radio());
+        state.set_autoplay_radio(true);
+        assert!(state.wants_radio());
+
+        let mut state = song_with_radio(64);
+        state.set_repeat(RepeatMode::All);
+        assert_eq!(ids(&state), "[x]");
+        assert_eq!(state.next(), Advance::Advanced);
+        assert_eq!(state.current_index(), Some(0));
+
+        let mut state = PlayerEngineState::new(65);
+        state.set_autoplay_radio(true);
+        assert!(!state.wants_radio(), "nothing to follow on from");
+    }
+
+    #[test]
+    fn a_list_replaces_the_radio_and_clearing_forgets_it() {
+        let mut state = song_with_radio(66);
+        state.replace_queue(vec![track("a", 1), track("b", 2)], 1);
+        assert_eq!(ids(&state), "a [b]");
+        state.append_radio(vec![track("r9", 3)]);
+        state.clear_queue();
+        assert_eq!(state.snapshot.queue.radio_from, None);
+        state.play_track(track("z", 4));
+        assert_eq!(ids(&state), "[z]");
+    }
+
+    #[test]
+    fn shuffle_mixes_the_listeners_songs_and_leaves_the_radio_last() {
+        for seed in 1..40 {
+            let mut state = PlayerEngineState::new(seed);
+            let list = ["a", "b", "c", "d", "e"].map(|id| track(id, 1)).to_vec();
+            state.replace_queue(list, 2);
+            state.append_radio(vec![track("r1", 1), track("r2", 1)]);
+            state.set_shuffle(true);
+            state.enqueue(track("m", 1));
+            let mut heard = vec![state.snapshot.current_track.clone().unwrap().id];
+            while state.next() == Advance::Advanced {
+                heard.push(state.snapshot.current_track.clone().unwrap().id);
+            }
+            assert_eq!(heard[0], "c");
+            assert_eq!(&heard[6..], ["r1", "r2"], "{heard:?}");
+            heard.sort();
+            assert_eq!(heard, ["a", "b", "c", "d", "e", "m", "r1", "r2"]);
+            // Reached with shuffle on, the radio goes on where it is.
+            state.set_shuffle(false);
+            state.jump_to_index(6);
+            state.set_shuffle(true);
+            assert_eq!(state.peek_next().unwrap().id, "r2");
+        }
+    }
+
+    #[test]
+    fn a_shuffled_list_does_not_always_open_with_its_first_song() {
+        let mut state = PlayerEngineState::new(67);
+        assert_eq!(state.opening_index(8), 0);
+        state.set_shuffle(true);
+        let starts: std::collections::HashSet<_> =
+            (0..50).map(|_| state.opening_index(8)).collect();
+        assert!(starts.len() > 4 && starts.iter().all(|&start| start < 8));
+        assert_eq!(state.opening_index(0), 0);
+    }
+
+    #[test]
+    fn a_removal_can_be_undone_after_the_radio_grew() {
+        let mut state = PlayerEngineState::new(68);
+        state.play_track(track("x", 1));
+        state.enqueue(track("m", 1));
+        state.remove_queue_item(1);
+        let revision = state.snapshot.queue.revision;
+        state.append_radio(vec![track("r1", 1), track("r2", 1)]);
+        assert!(state.can_undo_removal(revision));
+        assert!(state.undo_queue_removal(revision));
+        assert_eq!(ids(&state), "[x] m | r1 r2");
+        assert_eq!(state.shuffle_order(), &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_saved_queue_with_an_impossible_boundary_still_loads() {
+        let mut snapshot = song_with_radio(69).snapshot;
+        let restored = PlayerEngineState::from_snapshot(snapshot.clone(), 0);
+        assert_eq!(ids(&restored), "[x] | r1 r2 r3");
+        snapshot.queue.radio_from = Some(9);
+        let restored = PlayerEngineState::from_snapshot(snapshot, 0);
+        assert_eq!(ids(&restored), "[x] r1 r2 r3");
+    }
+
+    /// Whatever the listener does to the queue, their songs never end up in the part that a
+    /// new pick throws away, and they play before it.
+    #[test]
+    fn no_edit_puts_a_listeners_song_into_the_radio() {
+        for seed in 1..=400u64 {
+            let mut dice = seed;
+            let mut roll = |bound: usize| {
+                (PlayerEngineState::next_rand_from(&mut dice) % bound as u64) as usize
+            };
+            let mut state = song_with_radio(seed);
+            for step in 0..30 {
+                let len = state.queue_len();
+                let edit = roll(11);
+                match edit {
+                    0 => drop(state.enqueue(track(&format!("m{step}"), 1))),
+                    1 => drop(state.enqueue_next(track(&format!("n{step}"), 1))),
+                    2 if len > 1 => {
+                        let from = roll(len);
+                        let to = roll(len);
+                        let moved = state.snapshot.queue.items[from].clone();
+                        if state.reorder_queue(from, to) {
+                            assert_eq!(state.snapshot.queue.items[to], moved);
+                        }
+                    }
+                    3 if len > 1 => {
+                        let before = state.snapshot.queue.clone();
+                        let order = state.shuffle_order().to_vec();
+                        state.remove_queue_item(roll(len));
+                        if roll(2) == 0 {
+                            assert!(state.undo_queue_removal(state.snapshot.queue.revision));
+                            assert_eq!(state.snapshot.queue.items, before.items);
+                            assert_eq!(state.snapshot.queue.radio_from, before.radio_from);
+                            assert_eq!(state.shuffle_order(), order);
+                        }
+                    }
+                    4 => state.set_shuffle(roll(2) == 0),
+                    5 => state.append_radio(vec![track(&format!("r{seed}-{step}"), 1)]),
+                    6 => drop(state.play_track(track(&format!("p{step}"), 1))),
+                    7 if len > 0 => drop(state.jump_to_index(roll(len))),
+                    8 => drop(state.advance_next_user()),
+                    9 => drop(state.prev()),
+                    _ => state.set_repeat([RepeatMode::Off, RepeatMode::All][roll(2)]),
+                }
+                let queue = &state.snapshot.queue;
+                let from = queue.radio_from.unwrap_or(queue.items.len());
+                let shown = ids(&state);
+                assert!(queue.radio_from.is_none_or(|from| from < queue.items.len()));
+                assert!(
+                    queue.items[from..]
+                        .iter()
+                        .all(|item| item.id.starts_with('r')),
+                    "seed {seed} step {step} edit {edit}: {shown}"
+                );
+                let mut order = state.shuffle_order().to_vec();
+                order.sort_unstable();
+                assert!(order.into_iter().eq(0..queue.items.len()), "{shown}");
+                let first_radio = state.queue_tail().iter().position(|&index| index >= from);
+                let after_radio = &state.queue_tail()[first_radio.unwrap_or(0)..];
+                assert!(
+                    first_radio.is_none() || after_radio.iter().all(|&index| index >= from),
+                    "seed {seed} step {step} edit {edit}: {shown} {:?}",
+                    state.shuffle_order()
+                );
+            }
         }
     }
 
@@ -2103,7 +2450,11 @@ mod tests {
     fn replace_queue_on_nonempty_queue_with_duplicates_and_clear() {
         let mut state = playing_queue(19);
         let selected = state.replace_queue(
-            vec![track("dup", 10_000), track("mid", 10_000), track("dup", 10_000)],
+            vec![
+                track("dup", 10_000),
+                track("mid", 10_000),
+                track("dup", 10_000),
+            ],
             0,
         );
         assert_eq!(selected.as_ref().map(|t| t.id.as_str()), Some("dup"));
