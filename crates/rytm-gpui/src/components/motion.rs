@@ -37,10 +37,6 @@ impl SpringConfig {
         self.velocity_epsilon = velocity_epsilon;
         self
     }
-
-    pub fn critical_damping(&self) -> f32 {
-        2.0 * (self.stiffness * self.mass).sqrt()
-    }
 }
 
 /// Frame-rate-independent 1D spring using 120 Hz sub-stepped semi-implicit Euler integration.

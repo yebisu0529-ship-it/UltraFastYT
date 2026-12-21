@@ -1109,8 +1109,6 @@
     cancelAiRun(runId) {
       return this.request("POST", "/api/ai/cancel", { run_id: runId || null });
     }
-    sendUiCommand(action) { return this.request("POST", "/api/ui/command", action); }
-    submitUiCommandResult(payload) { return this.request("POST", "/api/ui/command-result", payload); }
 
     // ---- Cloud Playlist Mutations ----
     createCloudPlaylist(payload) {
