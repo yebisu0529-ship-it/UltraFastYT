@@ -340,10 +340,18 @@ async fn get_settings(
     Ok(Json(state.backend.get_config().await?))
 }
 
+/// A key the client leaves out keeps its saved value.
 async fn put_settings(
     State(state): State<Arc<ServerState>>,
-    Json(config): Json<AppConfig>,
+    Json(changes): Json<serde_json::Map<String, Value>>,
 ) -> Result<Json<AppConfig>, BackendError> {
+    let invalid = |error| BackendError::bad_request(format!("invalid settings: {error}"));
+    let saved = state.backend.get_config().await?;
+    let mut merged = serde_json::to_value(saved).map_err(invalid)?;
+    if let Some(settings) = merged.as_object_mut() {
+        settings.extend(changes);
+    }
+    let config = serde_json::from_value(merged).map_err(invalid)?;
     Ok(Json(state.backend.update_config(config).await?))
 }
 
@@ -2355,6 +2363,24 @@ mod route_tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(json_of(&bytes), json!({ "ok": true, "cancelled": false }));
         }
+    }
+
+    #[tokio::test]
+    async fn settings_left_out_of_an_update_keep_their_saved_value() {
+        let app = app();
+        let update = |changes: Value| json_req("PUT", "/api/settings", &changes);
+        let changes = json!({ "locale": "ja", "cache_max_mb": 512 });
+        let (status, _, _) = call(&app, update(changes)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = call(&app, update(json!({ "theme": "oled-ink" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = json_of(&bytes);
+        assert_eq!(saved["locale"], "ja");
+        assert_eq!(saved["cache_max_mb"], 512);
+        assert_eq!(saved["theme"], "oled-ink");
+
+        let (status, _, _) = call(&app, update(json!({ "cache_max_mb": "lots" }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

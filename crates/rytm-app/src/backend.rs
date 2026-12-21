@@ -15,7 +15,7 @@ use rytm_audio::vocal_map::VocalEnvelope;
 use rytm_audio::waveform::LyricHooks;
 use rytm_audio::{AudioEngine, AudioInput, AudioMetrics};
 use rytm_core::{ApplyHardwareSetupRequest, HardwareDiagnosis};
-use rytm_core::config::ConfigManager;
+use rytm_core::config::{ConfigManager, ConfigProblem};
 use rytm_core::i18n::Locale;
 use rytm_core::palette::extract_palette_from_bytes;
 use rytm_core::state::{Advance, NextOutcome, PlayerEngineState};
@@ -564,6 +564,8 @@ struct LiveInner {
     last_error_handled_gen: AtomicU64,
     recovery: Mutex<failures::Recovery>,
     autoplay: Mutex<autoplay::Autoplay>,
+    /// Waits for a client that can show it.
+    config_problem: Mutex<Option<ConfigProblem>>,
     #[cfg(test)]
     fake_youtube: Mutex<Option<Arc<youtube::fake::FakeYouTube>>>,
     unplayable_ids: RwLock<HashSet<String>>,
@@ -656,8 +658,7 @@ impl LiveBackend {
         web_only: bool,
         portable: bool,
     ) -> Result<Self, String> {
-        #[allow(unused_mut)]
-        let mut config = config_manager.load_or_default();
+        let (mut config, config_problem) = config_manager.open();
         config.theme = normalize_config_theme(&config.theme);
         config.eq.crossfade_secs = sanitize_crossfade(config.eq.crossfade_secs);
         #[cfg(not(feature = "rustyoutube"))]
@@ -862,6 +863,7 @@ impl LiveBackend {
                 last_error_handled_gen: AtomicU64::new(0),
                 recovery: Mutex::default(),
                 autoplay: Mutex::default(),
+                config_problem: Mutex::new(config_problem),
                 #[cfg(test)]
                 fake_youtube: Mutex::default(),
                 unplayable_ids: RwLock::new(HashSet::new()),
@@ -1644,6 +1646,10 @@ impl LiveBackend {
         if tick_count.is_multiple_of(10) {
             self.keep_music_going();
         }
+        // Two seconds in, the window is up and can show a message.
+        if tick_count >= 40 && tick_count.is_multiple_of(20) {
+            self.report_config_problem();
+        }
 
         let use_native = self.should_use_native_audio();
         self.poll_audio_outputs(use_native);
@@ -2031,6 +2037,25 @@ impl LiveBackend {
             }
             None => {}
         }
+    }
+
+    fn report_config_problem(&self) {
+        let hub = self.inner.ws_hub.get().and_then(Weak::upgrade);
+        if !hub.is_some_and(|hub| hub.ws.has_listeners()) {
+            return;
+        }
+        let (en, ja) = match self.inner.config_problem.lock().take() {
+            None => return,
+            Some(ConfigProblem::Repaired { .. }) => (
+                "Some settings could not be read and are back at their defaults. The old file is kept as config.toml.bad.",
+                "設定の一部を読み取れなかったため、初期設定に戻しました。元のファイルは config.toml.bad に残しています。",
+            ),
+            Some(ConfigProblem::NotSaving) => (
+                "Your settings could not be opened. Changes are not saved this time.",
+                "設定を開けませんでした。今回の変更は保存されません。",
+            ),
+        };
+        self.tell("warn", en, ja);
     }
 
     fn sleep_timer_message(&self, at_end: bool) -> &'static str {

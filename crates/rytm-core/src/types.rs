@@ -146,22 +146,6 @@ pub const EQ_FREQUENCIES_HZ: [f32; 10] = [
     32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
 ];
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_crossfeed() -> String {
-    "off".to_string()
-}
-
-fn default_video_quality() -> String {
-    "1080p".to_string()
-}
-
-fn default_ui_density() -> String {
-    "standard".to_string()
-}
-
 fn default_wallpaper_alpha() -> f32 {
     0.48
 }
@@ -239,6 +223,7 @@ pub fn filter_shorts(items: Vec<VideoItem>, hide_shorts: bool) -> Vec<VideoItem>
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct EqSettings {
     pub enabled: bool,
     pub preset: String,
@@ -246,13 +231,9 @@ pub struct EqSettings {
     pub loudness_norm: bool,
     pub crossfade_secs: f32,
     pub bass_boost: f32,
-    #[serde(default)]
     pub pure_direct: bool,
-    #[serde(default = "default_true")]
     pub true_peak_limiter: bool,
-    #[serde(default = "default_true")]
     pub auto_headroom: bool,
-    #[serde(default = "default_crossfeed")]
     pub crossfeed: String,
 }
 
@@ -827,10 +808,11 @@ pub enum WaveformSectionKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaveformFxMode {
-    #[default]
-    Dynamic,
     Subtle,
     Off,
+    #[default]
+    #[serde(other)]
+    Dynamic,
 }
 
 impl WaveformFxMode {
@@ -1328,6 +1310,7 @@ impl Default for CinemaPreferences {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AppConfig {
     pub locale: String,
     pub theme: String,
@@ -1343,48 +1326,28 @@ pub struct AppConfig {
     pub tray_hibernate_webview: bool,
     pub cache_max_mb: u64,
     pub eq: EqSettings,
-    #[serde(default = "default_true")]
     pub hide_shorts: bool,
     /// Whether similar music follows when the queue runs out.
-    #[serde(default = "default_true")]
     pub autoplay_radio: bool,
-    #[serde(default)]
     pub album_art_adaptive_tint: bool,
-    #[serde(default)]
     pub audio_output_device: Option<String>,
-    #[serde(default)]
     pub wasapi_exclusive: bool,
-    #[serde(default = "default_true")]
     pub bluetooth_music_mode: bool,
-    #[serde(default = "default_video_quality")]
     pub video_preferred_quality: String,
-    #[serde(default = "default_true")]
     pub video_sync_native_audio: bool,
-    #[serde(default = "default_ui_density")]
     pub ui_density: String,
-    #[serde(default)]
     pub custom_theme: CustomThemeConfig,
-    #[serde(default)]
     pub glass_mode: GlassMode,
-    #[serde(default = "default_true")]
     pub auto_check_updates: bool,
-    #[serde(default = "default_true")]
     pub update_include_prereleases: bool,
-    #[serde(default)]
     pub window_placement: WindowPlacementConfig,
-    #[serde(default)]
     pub talk_translate: TalkTranslateConfig,
-    #[serde(default)]
     pub sheetsage: crate::SheetSageConfig,
-    #[serde(default)]
     pub hardware_setup_completed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_profile: Option<crate::AudioOptimizationProfile>,
-    #[serde(default)]
     pub waveform_fx_mode: WaveformFxMode,
-    #[serde(default)]
     pub stage: StagePreferences,
-    #[serde(default)]
     pub cinema: CinemaPreferences,
 }
 
@@ -1417,9 +1380,9 @@ impl Default for AppConfig {
             audio_output_device: None,
             wasapi_exclusive: false,
             bluetooth_music_mode: true,
-            video_preferred_quality: default_video_quality(),
+            video_preferred_quality: "1080p".to_string(),
             video_sync_native_audio: true,
-            ui_density: default_ui_density(),
+            ui_density: "standard".to_string(),
             custom_theme: CustomThemeConfig::default(),
             glass_mode: GlassMode::Off,
             auto_check_updates: true,
