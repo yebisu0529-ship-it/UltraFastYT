@@ -53,7 +53,7 @@ Server pushes JSON-serialized `rytm_core::WsEvent` (`#[serde(tag = "type", conte
   - Only the legacy WebView shell can change playback engine at runtime. Browser-only and GPUI sessions keep their active engine when saving unrelated preferences.
 - `POST /api/system/logs/open` -> `{ "ok": true }`. Shows the folder with the log files (`logs/ultrafastyt.log` and up to four older ones, 2 MB each) in the file manager. Tokens, cookies, and the login and query of web addresses are removed before a line is written.
 - `GET /api/settings` -> `<AppConfig>`
-- `PUT /api/settings` (body `<AppConfig>`; keys you leave out keep their saved value, `400` for a value of the wrong type) -> `<AppConfig>` (normalizes legacy theme IDs `obsidian-vinyl`/`kyoto-paper`/`oled-pure`/`phosphor-studio` to their canonical IDs while allowing custom strings to round-trip, and applies live `audio_output_device` / `wasapi_exclusive` / `eq` changes)
+- `PUT /api/settings` (body `<AppConfig>`; keys you leave out keep their saved value, also inside a section such as `eq`, `400` for a value of the wrong type) -> `<AppConfig>` (normalizes legacy theme IDs `obsidian-vinyl`/`kyoto-paper`/`oled-pure`/`phosphor-studio` to their canonical IDs while allowing custom strings to round-trip, and applies live `audio_output_device` / `wasapi_exclusive` / `eq` changes)
   - `AppConfig` fields:
     - `locale: String` (default `"auto"`)
     - `theme: String` (default `"studio-noir"`)
@@ -211,11 +211,12 @@ Endpoints:
 
 ## Library & External Services
 - `GET /api/library/liked` -> `{ "tracks": Vec<Track> }`
-- `POST /api/library/liked` (body `{ "track": Track }`) -> `{ "liked": bool }`
+- `POST /api/library/liked` (body `{ "track": Track, "liked": Option<bool> }`) -> `{ "liked": bool }`. With `liked` the track ends up liked or not, as asked, whatever another client did meanwhile. Without it the like is switched.
 - `GET /api/library/playlists` -> `{ "playlists": Vec<Playlist> }`
 - `POST /api/library/playlists` (body `{ "name": String, "description": Option<String>, "tracks": Option<Vec<Track>> }`) -> `<Playlist>`
 - `POST /api/library/playlists/:id/tracks` (body `{ "track": Track }`) -> `<Playlist>`
-- `DELETE /api/library/playlists/{id}/tracks/{track_id}` -> removes the track with `track_id` from playlist `id` and returns updated `<Playlist>` (`404 Not Found` if playlist or track is missing)
+- `DELETE /api/library/playlists/{id}/tracks/{track_id}?place=N` -> removes one track with `track_id` from playlist `id` and returns updated `<Playlist>` (`404 Not Found` if playlist or track is missing)
+  - `place` counts from 0 and tells copies of one song apart. When another song is there by now, the answer is `400` with `playlist_changed` and nothing is removed. Without `place` the first copy goes.
 - `DELETE /api/library/playlists/:id` -> `{ "ok": true }`
 - `GET /api/library/playlists/:id/export?format=m3u8|json` -> text/m3u8 or json download
 - `GET /api/library/history` -> `{ "tracks": Vec<Track> }`. Songs heard for at least 5 seconds, newest first, each recording at most once per local day.

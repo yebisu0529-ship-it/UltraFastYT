@@ -345,7 +345,19 @@ async fn get_settings(
     Ok(Json(state.backend.get_config().await?))
 }
 
-/// A key the client leaves out keeps its saved value.
+/// Lays `changes` over `saved`, section by section.
+fn merge_settings(saved: &mut Value, changes: Value) {
+    match (saved, changes) {
+        (Value::Object(saved), Value::Object(changes)) => {
+            for (key, change) in changes {
+                merge_settings(saved.entry(key).or_insert(Value::Null), change);
+            }
+        }
+        (saved, change) => *saved = change,
+    }
+}
+
+/// A key the client leaves out keeps its saved value, also inside a section.
 async fn put_settings(
     State(state): State<Arc<ServerState>>,
     Json(changes): Json<serde_json::Map<String, Value>>,
@@ -353,9 +365,7 @@ async fn put_settings(
     let invalid = |error| BackendError::bad_request(format!("invalid settings: {error}"));
     let saved = state.backend.get_config().await?;
     let mut merged = serde_json::to_value(saved).map_err(invalid)?;
-    if let Some(settings) = merged.as_object_mut() {
-        settings.extend(changes);
-    }
+    merge_settings(&mut merged, Value::Object(changes));
     let config = serde_json::from_value(merged).map_err(invalid)?;
     Ok(Json(state.backend.update_config(config).await?))
 }
@@ -2426,6 +2436,17 @@ mod route_tests {
     async fn settings_left_out_of_an_update_keep_their_saved_value() {
         let app = app();
         let update = |changes: Value| json_req("PUT", "/api/settings", &changes);
+        // Also inside a section: one switch of the equalizer leaves its bands alone.
+        let bands = [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0];
+        let mine = json!({ "eq": { "preset": "Mine", "bands_db": bands } });
+        assert_eq!(call(&app, update(mine)).await.0, StatusCode::OK);
+        let off = json!({ "eq": { "enabled": false } });
+        let (_, _, bytes) = call(&app, update(off)).await;
+        let eq = &json_of(&bytes)["eq"];
+        assert_eq!(eq["enabled"], false);
+        assert_eq!(eq["preset"], "Mine");
+        assert_eq!(eq["bands_db"], json!(bands));
+
         let changes = json!({ "locale": "ja", "cache_max_mb": 512 });
         let (status, _, _) = call(&app, update(changes)).await;
         assert_eq!(status, StatusCode::OK);

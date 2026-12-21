@@ -8,6 +8,7 @@
 //! as [`ConfigError::Parse`]; [`ConfigManager::load_or_default`] and
 //! [`ConfigManager::open`] keep every value in it that can still be read.
 
+use std::borrow::Cow;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,8 +42,9 @@ pub enum ConfigError {
     #[error("failed to serialize configuration: {0}")]
     Serialize(#[from] toml::ser::Error),
     /// The configuration file exists but is not a valid document for
-    /// [`AppConfig`].
-    #[error("failed to parse configuration: {0}")]
+    /// [`AppConfig`]. The source of the error quotes the file, which can hold
+    /// addresses and passwords, so the message leaves it out.
+    #[error("the configuration file is damaged")]
     Parse(#[from] toml::de::Error),
 }
 
@@ -167,11 +169,14 @@ impl ConfigManager {
             }
         };
         let text = String::from_utf8_lossy(&bytes);
+        let every_byte_is_text = matches!(text, Cow::Borrowed(_));
         let text = text.trim_start_matches('\u{feff}');
         let (mut config, lost) = match toml::from_str(text) {
-            Ok(config) => (config, None),
-            Err(error) => {
-                tracing::warn!(%error, "config does not parse as a whole");
+            Ok(config) if every_byte_is_text => (config, None),
+            parsed => {
+                let at = parsed.err().and_then(|error| error.span());
+                let line = at.map(|at| 1 + text[..at.start].matches('\n').count());
+                tracing::warn!(?line, "config does not parse as a whole");
                 let (config, lost) = salvage(text);
                 (config, Some(lost))
             }
@@ -217,7 +222,7 @@ fn adopt(kept: &mut Table, path: &mut Vec<String>, found: Table, lost: &mut Vec<
         let mut attempt = kept.clone();
         table_at(&mut attempt, path).insert(key.clone(), value.clone());
         path.push(key);
-        if AppConfig::deserialize(attempt.clone()).is_ok() {
+        if is_readable(&value) && AppConfig::deserialize(attempt.clone()).is_ok() {
             *kept = attempt;
         } else if let Value::Table(entries) = value {
             adopt(kept, path, entries, lost);
@@ -225,6 +230,16 @@ fn adopt(kept: &mut Table, path: &mut Vec<String>, found: Table, lost: &mut Vec<
             lost.push(path.join("."));
         }
         path.pop();
+    }
+}
+
+/// Whether every text in it is what was saved. A byte that is no text reads as U+FFFD.
+fn is_readable(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.contains('\u{fffd}'),
+        Value::Array(items) => items.iter().all(is_readable),
+        Value::Table(entries) => entries.values().all(is_readable),
+        _ => true,
     }
 }
 
@@ -263,32 +278,41 @@ fn read_statements(text: &str, known: &Table, lost: &mut Vec<String>) -> Table {
         } else if let Some(section) = &section {
             match statement.parse::<Table>() {
                 Ok(values) => table_at(&mut found, section).extend(values),
-                Err(_) => {
+                Err(_) if starts_with_key(&statement) => {
                     let mut path = section.clone();
                     path.push(name.to_owned());
                     lost.push(path.join("."));
                 }
+                // No setting. What it says is left out of the names, and so of the log.
+                Err(_) => {}
             }
         }
     }
     found
 }
 
-/// Splits a document where a heading or a `key =` starts a line. Lines in
-/// between belong to the statement above them: a list, or a long text.
+fn starts_with_key(line: &str) -> bool {
+    let line = line.trim_start();
+    let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"');
+    let after_key = line.trim_start_matches(is_key);
+    after_key.len() < line.len() && after_key.trim_start().starts_with('=')
+}
+
+/// Splits a document into statements. One ends where it can be read by itself, or
+/// where the next line starts with a heading or a `key =`. Lines in between belong
+/// to it: a list, or a long text.
 fn split_statements(text: &str) -> Vec<String> {
     let starts_statement = |line: &str| {
-        let line = line.trim_start();
-        let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '"');
-        let after_key = line.trim_start_matches(is_key);
-        let has_key = after_key.len() < line.len() && after_key.trim_start().starts_with('=');
-        let heading = line.strip_prefix('[').and_then(|rest| rest.chars().next());
-        has_key || heading.is_some_and(|first| first.is_ascii_alphabetic() || first == '[')
+        let heading = line.trim_start().strip_prefix('[');
+        let heading = heading.and_then(|rest| rest.chars().next());
+        starts_with_key(line)
+            || heading.is_some_and(|first| first.is_ascii_alphabetic() || first == '[')
     };
+    let is_complete = |statement: &String| statement.parse::<Table>().is_ok();
     let mut statements: Vec<String> = Vec::new();
     let mut in_long_text = false;
     for line in text.lines() {
-        if !in_long_text && starts_statement(line) || statements.is_empty() {
+        if !in_long_text && starts_statement(line) || statements.last().is_none_or(is_complete) {
             statements.push(String::new());
         }
         let quotes = line.matches("\"\"\"").count() + line.matches("'''").count();
@@ -829,6 +853,15 @@ bass_boost = 0.0
                 },
             ),
             (
+                "a line that is no setting",
+                with(
+                    "autoplay_radio = false",
+                    "autoplay_radio = false\nMY-SECRET-TOKEN pasted here",
+                ),
+                &[],
+                nothing,
+            ),
+            (
                 "a heading that never closes",
                 with("[stage]", "[stage"),
                 &[],
@@ -862,6 +895,58 @@ bass_boost = 0.0
             assert_eq!(manager.open(), (expected, None), "{what}");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn an_unreadable_byte_costs_the_value_it_is_in_and_the_file_stays_as_it_was() {
+        let dir = temp_dir("bytes");
+        let manager = ConfigManager::from_dir(&dir);
+        let mut saved = personal_config();
+        saved.sponsorblock_video_categories = vec!["intro".into(), "XX".into()];
+        saved.eq.preset = "Voc@l".into();
+        let text = toml::to_string_pretty(&saved).unwrap();
+        let bytes: Vec<u8> = text
+            .replacen("\"XX\"", "\"\u{1}\"", 1)
+            .replacen("Voc@l", "Voc\u{1}l", 1)
+            .bytes()
+            .map(|byte| if byte == 1 { 0xff } else { byte })
+            .collect();
+        std::fs::write(manager.config_path(), &bytes).unwrap();
+
+        let (config, problem) = manager.open();
+        let defaults = AppConfig::default();
+        saved.sponsorblock_video_categories = defaults.sponsorblock_video_categories;
+        saved.eq.preset = defaults.eq.preset;
+        assert_eq!(config, saved);
+        let Some(ConfigProblem::Repaired { mut lost }) = problem else {
+            panic!("{problem:?}")
+        };
+        lost.sort();
+        assert_eq!(lost, ["eq.preset", "sponsorblock_video_categories"]);
+        assert_eq!(
+            std::fs::read(dir.join(BROKEN_CONFIG_FILE_NAME)).unwrap(),
+            bytes
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The message goes into the log file, and listeners send that file to strangers.
+    #[test]
+    fn a_damaged_file_is_not_quoted_in_messages() {
+        let dir = temp_dir("quoted");
+        let manager = ConfigManager::from_dir(&dir);
+        for damaged in [
+            "cache_max_mb = 'oops' # token='DEMO_FAKE'",
+            "cache_max_mb = \"DEMO_FAKE\"",
+            "DEMO_FAKE",
+        ] {
+            std::fs::write(manager.config_path(), damaged).unwrap();
+            let message = manager.load().unwrap_err().to_string();
+            assert!(!message.contains("DEMO_FAKE"), "{message}");
+            let (_, problem) = manager.open();
+            assert!(!format!("{problem:?}").contains("DEMO_FAKE"), "{problem:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

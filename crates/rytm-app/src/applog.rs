@@ -227,8 +227,8 @@ impl MakeWriter<'_> for ToLogFile {
 }
 
 /// Removes everything that identifies or authorizes: the session's own secrets, credentials
-/// by name, and what a web address says beyond where it leads. Stream addresses carry the
-/// listener's IP after the `?`, others a token.
+/// by name, the listener's folder name, and what a web address says beyond where it leads.
+/// Stream addresses carry the listener's IP after the `?`, others a token.
 fn scrub(text: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(text);
     for secret in SESSION_SECRETS.lock().iter() {
@@ -236,7 +236,7 @@ fn scrub(text: &str) -> Cow<'_, str> {
             text = text.replace(secret.as_str(), REDACTED).into();
         }
     }
-    for clean in [shorten_addresses, strip_credentials] {
+    for clean in [shorten_addresses, strip_credentials, hide_profile_names] {
         if let Some(cleaned) = clean(&text) {
             text = cleaned.into();
         }
@@ -263,6 +263,40 @@ fn shorten_addresses(text: &str) -> Option<String> {
     }
     out.push_str(rest);
     (out.len() < text.len()).then_some(out)
+}
+
+/// Writes `C:\Users\~\Music` for `C:\Users\Taro Yamada\Music`: Windows names the folder after
+/// the person. `None` when there was nothing to hide.
+fn hide_profile_names(text: &str) -> Option<String> {
+    const FOLDERS: [&str; 4] = ["\\\\users\\\\", "\\users\\", "/users/", "/home/"];
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let found = FOLDERS
+            .iter()
+            .filter_map(|folder| lower.find(folder).map(|at| (at, at + folder.len())))
+            .min();
+        let Some((_, name_at)) = found else { break };
+        let (before, name) = rest.split_at(name_at);
+        let end = name
+            .find(['\\', '/', '"', '\'', '\n'])
+            .unwrap_or(name.len());
+        // Only a folder below it shows where a name with a space ends.
+        let end = if name[end..].starts_with(['\\', '/']) {
+            end
+        } else {
+            name[..end].find(char::is_whitespace).unwrap_or(end)
+        };
+        out.push_str(before);
+        out.push('~');
+        rest = &name[end..];
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Removes `name=value`, `name: value` and `"name":"value"` for every name of a credential.
@@ -332,17 +366,14 @@ fn credential_len(name: &str, value: &str) -> usize {
     if name.contains("cookie") || name.contains("authorization") {
         return value.find('\n').unwrap_or(value.len());
     }
-    let quoted = value.starts_with('"');
-    let body = value.strip_prefix('"').unwrap_or(value);
-    let end = body.find(|c: char| {
-        if quoted {
-            c == '"'
-        } else {
-            c.is_whitespace() || matches!(c, ';' | ',' | '&' | '"' | '\'' | ')' | '}')
-        }
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let quoted = usize::from(quote.is_some());
+    let body = &value[quoted..];
+    let end = body.find(|c: char| match quote {
+        Some(quote) => c == quote,
+        None => c.is_whitespace() || matches!(c, ';' | ',' | '&' | '"' | '\'' | ')' | '}'),
     });
-    let end = end.map_or(body.len(), |at| at + usize::from(quoted));
-    end + usize::from(quoted)
+    quoted + end.map_or(body.len(), |at| at + quoted)
 }
 
 #[cfg(test)]
@@ -383,6 +414,11 @@ mod tests {
             "WARN body {\"access_token\":\"ya29.c0Ad8\",\"expires_in\":3599,\"refresh_token\": \"1//0gLu\"}",
             "INFO visitor_data=CgtBQkNERUZHSElKSw%3D%3D client=VISIONOS",
             "7 | invidious_url = \"https://me:hunter2@tube.example/api?x=1\" # home",
+            "7 | cache_max_mb = 'oops' # token='DEMO_FAKE', password = 'two words'",
+            "WARN could not open C:\\Users\\Taro Yamada\\AppData\\Roaming\\library.db: denied",
+            "WARN path=\"C:\\\\Users\\\\Taro\\\\Music\\\\a.flac\" failed",
+            "WARN no config in /home/taro/.config/rytm",
+            "INFO data folder c:\\users\\taro",
         ] {
             log.append(&format!("{line}\n"));
         }
@@ -403,6 +439,10 @@ mod tests {
             "1//0g",
             "CgtBQ",
             "hunter2",
+            "DEMO_FAKE",
+            "two words",
+            "Taro",
+            "taro",
         ] {
             assert!(!text.contains(secret), "{secret} leaked:\n{text}");
         }
@@ -416,6 +456,10 @@ mod tests {
             "and retried",
             "client=VISIONOS",
             "invidious_url = \"https://tube.example/api\" # home",
+            "could not open C:\\Users\\~\\AppData\\Roaming\\library.db: denied",
+            "path=\"C:\\\\Users\\\\~\\\\Music\\\\a.flac\" failed",
+            "/home/~/.config/rytm",
+            "data folder c:\\users\\~\n",
         ] {
             assert!(text.contains(useful), "{useful} is missing:\n{text}");
         }
