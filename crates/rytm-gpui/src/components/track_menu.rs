@@ -27,20 +27,21 @@ use crate::{
     state::AppStore,
     views::{
         home::queueing::{self, QueueAction},
-        library, recommendations, stage,
+        library, recommendations,
+        stage::{queue_rows::QueuePlace, queue_undo},
     },
 };
 
 /// Where the song is shown. It decides which extra choices the menu offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrackPlace {
+pub(crate) enum TrackPlace {
     List,
     Recommendation,
-    Queue { index: usize },
+    Queue(QueuePlace),
     Playlist { id: String },
 }
 
-pub trait TrackMenuExt: IntoElement + Sized {
+pub(crate) trait TrackMenuExt: IntoElement + Sized {
     /// Opens the track menu on a right click.
     fn track_menu(
         self,
@@ -164,7 +165,7 @@ fn entries(track: &Track, place: &TrackPlace, liked: bool) -> Vec<Entry> {
         TrackPlace::Recommendation => {
             recommendations::hide_target(track).map(|_| Entry::HideRecommendation)
         }
-        TrackPlace::Queue { .. } => Some(Entry::RemoveFromQueue),
+        TrackPlace::Queue(_) => Some(Entry::RemoveFromQueue),
         TrackPlace::Playlist { .. } => Some(Entry::RemoveFromPlaylist),
     };
     if let Some(entry) = here {
@@ -183,11 +184,10 @@ pub(crate) fn is_liked(store: &AppStore, track: &Track) -> bool {
     track.is_liked || store.liked.iter().any(|liked| liked.id == track.id)
 }
 
-/// The song a menu was opened on, and the queue it was opened over.
+/// The song a menu was opened on.
 struct Song {
     track: Track,
     place: TrackPlace,
-    revision: u64,
 }
 
 pub(crate) struct OpenMenu {
@@ -209,7 +209,6 @@ fn open(
     let song = Rc::new(Song {
         track: track.clone(),
         place,
-        revision: app.store.playback.queue.revision,
     });
     let back_to = window
         .focused(cx)
@@ -506,8 +505,8 @@ impl MenuMaker {
                 self.t("Remove from queue", "キューから外す"),
                 IconName::ListX,
                 |app, song, window, cx| {
-                    if let TrackPlace::Queue { index } = song.place {
-                        stage::queue_undo::remove(app, index, song.revision, window, cx);
+                    if let TrackPlace::Queue(place) = song.place {
+                        queue_undo::remove(app, place, window, cx);
                     }
                 },
             ),
@@ -577,35 +576,32 @@ fn queue_song(
     cx: &mut Context<UltraFastApp>,
 ) {
     let queue = &app.store.playback.queue;
-    let slot = match (&song.place, action) {
-        (TrackPlace::Queue { index }, QueueAction::PlayNext) if !queue.shuffle => {
-            slot_after_current(*index, queue.current_index)
+    let waiting = match song.place {
+        TrackPlace::Queue(place) if action == QueueAction::PlayNext && !queue.shuffle => {
+            index_after_current(place.index(), queue.current_index).map(|to| (place, to))
         }
         _ => None,
     };
-    let (Some((from, to)), revision) = (slot, song.revision) else {
+    let Some((place, to)) = waiting else {
         queue_track(app, song.track.clone(), action, cx);
         return;
     };
     let title = song.track.title.clone();
     app.run_backend(
-        move |backend| async move { backend.reorder_queue_at(from, to, Some(revision)).await },
+        move |backend| async move { place.move_to(to, &*backend).await },
         move |app, queue, _| queueing::confirm(&mut app.store, action, queue, &title),
         cx,
     );
 }
 
 /// Where a waiting song goes to play next. `None` for the song that plays now.
-fn slot_after_current(index: usize, current: Option<usize>) -> Option<(usize, usize)> {
+fn index_after_current(index: usize, current: Option<usize>) -> Option<usize> {
     let current = current.filter(|&current| current != index)?;
-    Some((
-        index,
-        if index > current {
-            current + 1
-        } else {
-            current
-        },
-    ))
+    Some(if index > current {
+        current + 1
+    } else {
+        current
+    })
 }
 
 /// Plays the song now and lets similar music follow it.
@@ -743,6 +739,8 @@ impl Element for MenuTarget {
 
 #[cfg(test)]
 mod tests {
+    use rytm_core::QueueState;
+
     use super::*;
     use crate::state::tests::test_store;
 
@@ -763,6 +761,10 @@ mod tests {
             .into_iter()
             .filter(|entry| *entry != Entry::Line)
             .collect()
+    }
+
+    fn queued(index: usize) -> TrackPlace {
+        TrackPlace::Queue(QueuePlace::new(&QueueState::default(), index))
     }
 
     fn common() -> Vec<Entry> {
@@ -786,7 +788,7 @@ mod tests {
         for (place, own) in [
             (TrackPlace::List, None),
             (TrackPlace::Recommendation, Some(Entry::HideRecommendation)),
-            (TrackPlace::Queue { index: 3 }, Some(Entry::RemoveFromQueue)),
+            (queued(3), Some(Entry::RemoveFromQueue)),
             (
                 TrackPlace::Playlist { id: "mix".into() },
                 Some(Entry::RemoveFromPlaylist),
@@ -818,7 +820,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            offered(&file, TrackPlace::Queue { index: 0 }),
+            offered(&file, queued(0)),
             [
                 Entry::Queue(QueueAction::PlayNext),
                 Entry::Queue(QueueAction::AddToEnd),
@@ -833,7 +835,7 @@ mod tests {
     #[test]
     fn lines_only_separate_groups_that_are_there() {
         for track in [song(), Track::default()] {
-            for place in [TrackPlace::List, TrackPlace::Queue { index: 0 }] {
+            for place in [TrackPlace::List, queued(0)] {
                 let entries = entries(&track, &place, true);
                 assert_ne!(entries.first(), Some(&Entry::Line));
                 assert_ne!(entries.last(), Some(&Entry::Line));
@@ -876,21 +878,18 @@ mod tests {
 
     #[test]
     fn a_waiting_song_moves_right_behind_the_current_one() {
-        assert_eq!(slot_after_current(5, Some(1)), Some((5, 2)));
-        assert_eq!(slot_after_current(0, Some(3)), Some((0, 3)));
-        assert_eq!(slot_after_current(2, Some(2)), None);
-        assert_eq!(slot_after_current(2, None), None);
+        assert_eq!(index_after_current(2, Some(2)), None);
+        assert_eq!(index_after_current(2, None), None);
 
-        let order = |from: usize, to: usize| {
+        let order = |from: usize| {
             let mut songs = vec!["a", "b", "now", "c", "d"];
+            let to = index_after_current(from, Some(2)).unwrap();
             let song = songs.remove(from);
             songs.insert(to, song);
             songs
         };
-        let (from, to) = slot_after_current(4, Some(2)).unwrap();
-        assert_eq!(order(from, to), ["a", "b", "now", "d", "c"]);
-        let (from, to) = slot_after_current(0, Some(2)).unwrap();
-        assert_eq!(order(from, to), ["b", "now", "a", "c", "d"]);
+        assert_eq!(order(4), ["a", "b", "now", "d", "c"]);
+        assert_eq!(order(0), ["b", "now", "a", "c", "d"]);
     }
 
     #[test]

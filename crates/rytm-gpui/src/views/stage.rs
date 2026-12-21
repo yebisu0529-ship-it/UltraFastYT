@@ -47,7 +47,7 @@ mod layout;
 mod lyric_rows;
 pub(crate) mod queue_filter;
 mod queue_panel;
-mod queue_rows;
+pub(crate) mod queue_rows;
 pub(crate) mod queue_undo;
 
 pub(crate) use queue_panel::{queue_heading, render_queue_drawer};

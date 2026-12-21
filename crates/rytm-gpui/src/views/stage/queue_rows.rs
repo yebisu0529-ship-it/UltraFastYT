@@ -6,9 +6,65 @@
 
 use std::rc::Rc;
 
-use rytm_core::{MediaSource, QueueState, RepeatMode};
+use rytm_core::{MediaSource, QueueState, RepeatMode, Track};
+use rytm_server::{BackendResult, RytmBackend};
 
 use super::queue_filter;
+use crate::state::PlaybackCommand;
+
+/// A song's place in the queue as a row showed it. Once the queue has changed, the same index
+/// may be another song, so the index never leaves here without the revision it was read at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueuePlace {
+    index: usize,
+    revision: u64,
+}
+
+impl QueuePlace {
+    pub(crate) fn new(queue: &QueueState, index: usize) -> Self {
+        Self {
+            index,
+            revision: queue.revision,
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.index
+    }
+
+    /// The song in this place, or nothing once the queue has changed.
+    pub(super) fn song(self, queue: &QueueState) -> Option<&Track> {
+        queue
+            .items
+            .get(self.index)
+            .filter(|_| queue.revision == self.revision)
+    }
+
+    /// Whether `queue` is the one of this place after exactly one change.
+    pub(super) fn is_one_change_before(self, queue: &QueueState) -> bool {
+        self.revision.wrapping_add(1) == queue.revision
+    }
+
+    pub(super) fn jump(self) -> PlaybackCommand {
+        PlaybackCommand::JumpQueue(self.index, self.revision)
+    }
+
+    pub(super) async fn remove(self, backend: &dyn RytmBackend) -> BackendResult<QueueState> {
+        backend
+            .remove_queue_item_at(self.index, Some(self.revision))
+            .await
+    }
+
+    pub(crate) async fn move_to(
+        self,
+        index: usize,
+        backend: &dyn RytmBackend,
+    ) -> BackendResult<QueueState> {
+        backend
+            .reorder_queue_at(self.index, index, Some(self.revision))
+            .await
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Line {
@@ -78,9 +134,44 @@ impl QueueRows {
 
 #[cfg(test)]
 mod tests {
-    use rytm_core::Track;
+    use rytm_server::EnqueueRequest;
 
     use super::*;
+    use crate::state::tests::test_store;
+
+    #[test]
+    fn a_row_drawn_before_the_queue_changed_never_touches_another_song() {
+        let (runtime, store) = test_store();
+        let backend = store.server_state.backend.clone();
+        let ids = |queue: &QueueState| -> Vec<String> {
+            queue.items.iter().map(|track| track.id.clone()).collect()
+        };
+        runtime.block_on(async {
+            let request = EnqueueRequest {
+                tracks: queue(4, None).items,
+                play_now: Some(true),
+                ..Default::default()
+            };
+            let drawn = backend.enqueue(request).await.unwrap();
+            let now = backend.remove_queue_item(1).await.unwrap();
+            assert_eq!(ids(&now), ["s0", "s2", "s3"]);
+
+            // On screen the third row is still "s2". By now it is "s3".
+            let row = QueuePlace::new(&drawn, 2);
+            let _ = row.remove(&*backend).await;
+            let _ = row.move_to(0, &*backend).await;
+            let _ = row.jump().execute(&*backend).await;
+            let after = backend.get_queue().await.unwrap();
+            assert_eq!((ids(&after), after.current_index), (ids(&now), Some(0)));
+            assert_eq!(row.song(&now), None);
+            assert_eq!(row.song(&drawn).map(|track| track.id.as_str()), Some("s2"));
+
+            let row = QueuePlace::new(&now, 1);
+            let after = row.remove(&*backend).await.unwrap();
+            assert_eq!(ids(&after), ["s0", "s3"]);
+            assert!(row.is_one_change_before(&after));
+        });
+    }
 
     fn queue(songs: usize, radio_from: Option<usize>) -> QueueState {
         QueueState {

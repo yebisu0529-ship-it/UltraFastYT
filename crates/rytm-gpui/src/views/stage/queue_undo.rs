@@ -2,6 +2,7 @@ use gpui::{ClickEvent, Context, IntoElement, ParentElement, Styled, Window, div}
 use gpui_component::{WindowExt as _, button::Button, notification::Notification};
 use rytm_server::BackendError;
 
+use super::queue_rows::QueuePlace;
 use crate::app::UltraFastApp;
 
 struct UndoRemoval;
@@ -18,30 +19,24 @@ fn stale(app: &mut UltraFastApp) {
 
 pub(crate) fn remove(
     app: &mut UltraFastApp,
-    index: usize,
-    revision: u64,
+    place: QueuePlace,
     window: &mut Window,
     cx: &mut Context<UltraFastApp>,
 ) {
-    let queue = &app.store.playback.queue;
-    let Some(track) = queue
-        .items
-        .get(index)
-        .filter(|_| queue.revision == revision)
-    else {
+    let Some(track) = place.song(&app.store.playback.queue) else {
         return stale(app);
     };
     let title = gpui::SharedString::from(track.title.clone());
-    let job = app.store.spawn_backend(move |backend| async move {
-        backend.remove_queue_item_at(index, Some(revision)).await
-    });
+    let job = app
+        .store
+        .spawn_backend(move |backend| async move { place.remove(&*backend).await });
     cx.spawn_in(window, async move |view, cx| {
         let outcome = job.await;
         let _ = cx.update(|window, cx| {
             view.update(cx, |app, cx| {
                 match outcome {
                     Ok(Ok(result)) => {
-                        if revision.wrapping_add(1) == result.revision {
+                        if place.is_one_change_before(&result) {
                             offer(app, title, result.revision, window, cx);
                         }
                     }
